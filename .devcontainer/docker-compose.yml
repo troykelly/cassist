@@ -1,0 +1,59 @@
+# Standardized devcontainer compose — rendered by `remoteclip init-devcontainer`.
+# Repo name, the deterministic IPv6 ULA subnet, and any opt-in extra services
+# are filled in at render time.
+
+# Org-aware compose project name. Without it, tools that derive the project
+# from the workspace folder basename (devcontainer CLI, VS Code) make two
+# same-named repos in different orgs share one compose project — and adopt or
+# destroy each other's containers. remoteclip additionally pins the same value
+# via COMPOSE_PROJECT_NAME, so all tools agree.
+name: troykelly-casssist-devcontainer
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # Host UID/GID, written to .devcontainer/.env by initializeCommand so
+        # bind-mount writes from the in-container vscode user line up with the
+        # host owner (avoids macOS gRPC-FUSE chmod EACCES on host-owned files).
+        USER_UID: ${USER_UID:-1000}
+        USER_GID: ${USER_GID:-1000}
+    env_file:
+      # Repo-root .env (provisioned from 1Password by remoteclip). Optional so a
+      # missing .env never breaks `docker compose config` or a manual up.
+      - path: ../.env
+        required: false
+    volumes:
+      - ..:/workspaces/casssist:cached
+      # Keep the pnpm content-addressable store off the bind mount.
+      - casssist-pnpm-store:/home/vscode/.local/share/pnpm/store
+    command: sleep infinity
+    # Mirrors devcontainer.json's `init: true` for a plain `docker compose up`
+    # (that property only reaches compose via the devcontainer CLI's override).
+    init: true
+    # Agent-fleet sized (see _dci_mem_limit); a cap, not a reservation.
+    mem_limit: 32g
+    # Docker's 64m /dev/shm crashes headless Chromium (Playwright/Puppeteer).
+    shm_size: 2g
+    # Backstop for spawn leaks `init` cannot reap (a living parent that never
+    # wait()s): one container once held ~109k zombies, 96% of the host task
+    # table (aperim/really-ai #1264).
+    pids_limit: 20000
+    networks:
+      - devnet
+
+volumes:
+  casssist-pnpm-store:
+
+networks:
+  devnet:
+    # Deterministic per-repo IPv6 ULA (RFC 4193): fd + 40-bit Global ID derived
+    # from sha256("<org>/<repo>"). Stable across hosts/rebuilds, collision-free
+    # across repos — replaces hand-picked fd00:… prefixes. Docker assigns a
+    # dual-stack IPv4 subnet automatically alongside this.
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: "fd15:ad6d:cc90:1::/64"
