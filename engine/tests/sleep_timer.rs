@@ -150,6 +150,39 @@ fn crossfade_keeps_session_alive_until_source_disconnects() {
 }
 
 #[test]
+fn loss_after_deadline_completes_at_first_silent_frame_not_old_deadline() {
+    let (owner, mut timer) = timer(0, 1);
+    let local = LocalAmbience::from_approved_input(owner).unwrap();
+    let ticket = timer.schedule(owner, 4, frames(4), Some(local)).unwrap();
+    let mut initial = [1.; 4];
+    assert_eq!(
+        timer.render(0..4, &mut initial, Some(local.block(0, &[-1.; 4]))),
+        Ok(None)
+    );
+    let mut ambience_only = [1.; 6];
+    assert_eq!(
+        timer.render(4..10, &mut ambience_only, Some(local.block(4, &[-1.; 6]))),
+        Ok(None)
+    );
+    assert_eq!(ambience_only, [-1.; 6]);
+    let mut lost = [1.; 3];
+    let completion = timer.render(10..13, &mut lost, None).unwrap().unwrap();
+    assert_eq!(lost, [0.; 3]);
+    assert_eq!(
+        (completion.owner(), completion.timer(), completion.frame()),
+        (owner, ticket, 10)
+    );
+    assert!(timer.completion_is_current(completion));
+    assert!(!timer.completion_is_current(completion));
+    let mut resumed = [1.; 2];
+    assert_eq!(
+        timer.render(13..15, &mut resumed, Some(local.block(13, &[-1.; 2]))),
+        Ok(None)
+    );
+    assert_eq!(resumed, [0.; 2]);
+}
+
+#[test]
 fn malformed_blocks_and_deadlines_do_not_consume_state() {
     let (owner, mut timer) = timer(u64::MAX - 4, 2);
     assert_eq!(

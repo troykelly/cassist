@@ -53,8 +53,11 @@ and local input resolver own their respective verification and authorization.
 
 ## Cost and evidence
 
-The stage retains 192 bytes on the tested ARM64 ABI. It uses no heap, locks,
-blocking I/O, threads or network. The configured block/sample bounds cap work;
+The stage retains 192 inline bytes on the tested ARM64 ABI, measured with
+`size_of::<SleepTimer>()`. This includes the optional plan, recovery and
+completion state, but excludes caller-owned PCM and render stack storage. The
+stage uses no heap, locks, blocking I/O, threads or network. The configured
+block/sample bounds cap work;
 idle blocks do not read or write PCM. The control path computes reciprocals,
 while transition frames perform fixed arithmetic and channel loops. The bypass
 baseline and active stage both copy one preallocated stereo PCM block in the
@@ -65,7 +68,9 @@ cargo test --manifest-path engine/Cargo.toml --release --test sleep_timer_cost -
 ```
 
 On the Linux aarch64 Apple-hosted worker, Rust 1.100.0, synthetic 48 kHz stereo,
-480 frames per block, 20,000 blocks per trial, median of seven trials:
+480 frames per block, 20,000 blocks per trial, median of seven trials in one
+execution of the probe. These measurements describe that run, not guarantees
+or worst-case limits:
 
 | Path | ns/stereo frame (median) | Trial range |
 | --- | ---: | ---: |
