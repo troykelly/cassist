@@ -1,0 +1,571 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Single-host release coordinator. All external observations are caller supplied."""
+
+from collections.abc import Callable, Sequence
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from enum import Enum
+import fcntl
+import json
+import os
+from pathlib import Path
+import sqlite3
+import stat
+import threading
+import time
+
+from release.android import ANDROID_MAX_CODE, AndroidLedger, ReservationError
+from release.authority.policy import VerifiedRelease
+from release.inventory import preflight as gate
+from release.versions import Version
+
+_APPLICATION_ID = 0x43535244  # CSRD: cassist release decision
+_SCHEMA = 1
+_TERMINAL = ('complete', 'restored', 'superseded')
+
+
+class Refused(ValueError):
+    """A state or input cannot authorize the requested transition."""
+
+
+class Busy(Refused):
+    """Another local worker owns the delivery lease, across both channels."""
+
+
+class Result(Enum):
+    ABSENT = 'absent'  # confirmed safe to issue (not merely a missing HTTP result)
+    PENDING = 'pending'  # includes ambiguous and eventually consistent reads
+    MATCH = 'match'  # exact desired state; activation includes healthy service
+    UNHEALTHY = 'unhealthy'  # known exposed matching activation, failed health
+    CONFLICT = 'conflict'  # mismatched scope, identity, bytes, or unsafe mutation
+
+
+@dataclass(frozen=True, slots=True)
+class Target:
+    name: str
+    irreversible: bool
+    baseline_sha256: str  # trusted, scoped prior-state/recovery evidence
+
+
+@dataclass(frozen=True, slots=True)
+class Binding:
+    repository_id: int
+    release_id: int
+    publisher_id: int
+    version: str
+    channel: str
+    commit: str
+    inventory_sha256: str
+    manifest_sha256: str
+    plan_sha256: str
+    android_code: int
+
+
+@dataclass(frozen=True, slots=True)
+class Operation:
+    binding: Binding
+    target: Target
+    phase: str
+    key: str  # stable idempotency key, including across restart and health rechecks
+
+
+@dataclass(frozen=True, slots=True)
+class Observation:
+    operation: Operation
+    result: Result
+    evidence_sha256: str
+    retry_at: int | None = None  # UTC Unix seconds, required only if pending
+
+
+@dataclass(frozen=True, slots=True)
+class Permit:
+    """One immediate dispatch after reconcile, under this lease only."""
+
+    operation: Operation
+
+
+@dataclass(frozen=True, slots=True)
+class Status:
+    binding: Binding
+    decision: str
+    forward_only: bool
+    exposed: tuple[str, ...]
+    uncertain_exposure: str | None
+    pending: Operation | None
+    retry_at: int | None
+    conflict: bool
+
+
+def _check(test, message):
+    if not test:
+        raise Refused(message)
+
+
+def _digest(value):
+    _check(gate.match(gate.HEX, value), 'expected a lowercase SHA-256 digest')
+    return value
+
+
+def _document(blob):
+    _check(type(blob) is bytes and 0 < len(blob) <= gate.MAX_DOCUMENT_BYTES,
+           'expected bounded, nonempty immutable document bytes')
+    return blob
+
+
+def _positive_id(value):
+    return type(value) is int and 0 < value <= (1 << 63) - 1
+
+
+class Store:
+    """Use one pre-provisioned directory and authority ID on a durable POSIX host."""
+
+    def __init__(self, directory: str | Path, *, repository_id: int, authority_id: str,
+                 android: AndroidLedger):
+        _check(_positive_id(repository_id), 'invalid repository ID')
+        self._config = (repository_id, _digest(authority_id))
+        directory = Path(directory).resolve(strict=True)
+        self._lock_path = directory / 'delivery.lock'
+        self._uri = (directory / 'decision.sqlite3').as_uri()
+        self._android = android
+
+    @contextmanager
+    def _lease(self, *, initialize=False):
+        flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+        if initialize:
+            flags |= os.O_CREAT
+        fd = os.open(self._lock_path, flags, 0o600)
+        try:
+            _check(stat.S_ISREG(os.fstat(fd).st_mode), 'delivery lock is not a regular file')
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise Busy('a delivery lease is already held') from error
+            yield
+        finally:
+            os.close(fd)
+
+    @contextmanager
+    def _transaction(self, mode='rw'):
+        with closing(sqlite3.connect(f'{self._uri}?mode={mode}', uri=True,
+                                     isolation_level=None, timeout=10)) as db, db:
+            db.execute('PRAGMA foreign_keys = ON')
+            if mode != 'ro':
+                db.execute('PRAGMA synchronous = EXTRA')
+            db.execute('BEGIN' if mode == 'ro' else 'BEGIN IMMEDIATE')
+            yield db
+
+    def initialize(self):
+        """Provision once in an authoritative directory; not a recovery operation."""
+        with self._lease(initialize=True), self._transaction('rwc') as db:
+            if _schema(db) == (_APPLICATION_ID, _SCHEMA):
+                self._validate(db)
+                return
+            _check(_schema(db) == (0, 0) and not db.execute(
+                'SELECT 1 FROM sqlite_schema LIMIT 1').fetchone(), 'not an empty decision database')
+            # Execute separately: executescript would implicitly commit the transaction.
+            for ddl in _DDL:
+                db.execute(ddl)
+            db.execute('INSERT INTO configuration VALUES (?, ?)', self._config)
+            db.execute(f'PRAGMA application_id = {_APPLICATION_ID}')
+            db.execute(f'PRAGMA user_version = {_SCHEMA}')
+
+    def _validate(self, db):
+        _check(_schema(db) == (_APPLICATION_ID, _SCHEMA), 'unsupported decision database')
+        _check(db.execute('SELECT repository, authority FROM configuration').fetchall() == [self._config],
+               'not the configured release authority')
+
+    @contextmanager
+    def delivery(self):
+        """Acquire the global, non-expiring lease; always close after one work turn."""
+        with self._lease():
+            with self._transaction('ro') as db:
+                self._validate(db)
+            session = _Delivery(self)
+            try:
+                yield session
+            finally:
+                session._closed = True
+
+    def current(self, channel: str) -> Binding | None:
+        _check(channel in gate.ENVIRONMENTS, 'unknown release channel')
+        with self._transaction('ro') as db:
+            self._validate(db)
+            row = db.execute(f'SELECT {_BINDING} FROM releases WHERE seq = '
+                             '(SELECT release FROM pointers WHERE channel = ?)', (channel,)).fetchone()
+            return Binding(*row) if row else None
+
+    def status(self, version: Version) -> Status:
+        with self._transaction('ro') as db:
+            self._validate(db)
+            return _status(db, version)
+
+    def pending_admission(self) -> str | None:
+        """Expose an interrupted admission even before a release row exists."""
+        with self._transaction('ro') as db:
+            self._validate(db)
+            row = db.execute('SELECT version FROM admission').fetchone()
+            return row[0] if row else None
+
+
+class _Delivery:
+    """An exclusive, single-thread delivery turn. Use Store.delivery(), not directly."""
+
+    def __init__(self, store):
+        self._store = store
+        self._owner = (os.getpid(), threading.get_ident())
+        self._closed = False
+        self._in_callback = False
+
+    def _live(self):
+        _check(not self._closed and not self._in_callback
+               and self._owner == (os.getpid(), threading.get_ident()), 'not a live delivery turn')
+
+    def _read(self, callback, *args):
+        self._in_callback = True
+        try:
+            return callback(*args)
+        finally:
+            self._in_callback = False
+
+    def admit(self, authorized: VerifiedRelease, *, manifest: bytes, manifest_pin: str,
+              evidence: bytes, targets: Sequence[Target], has_record: Callable,
+              successor_of: Version | None = None, compatibility_sha256: str | None = None) -> Binding:
+        """Pin a complete candidate and verified preflight; never call a provider."""
+        self._live()
+        _check(isinstance(authorized, VerifiedRelease) and isinstance(authorized.version, Version)
+               and type(authorized.repository_id) is int and authorized.repository_id == self._store._config[0]
+               and _positive_id(authorized.release_id) and _positive_id(authorized.publisher_id),
+               'expected an authorized release for this repository')
+        _document(manifest)
+        _document(evidence)
+        inventory, exists = gate.candidate(authorized.commit)
+        gate.validate(_document(inventory), manifest, evidence, _digest(manifest_pin),
+                      authorized.commit, 'preflight', exists,
+                      lambda *args: self._read(has_record, *args))
+        man = gate.decode(manifest, 'manifest')
+        version = authorized.version
+        _check(man['version'] == str(version) and man['channel'] == version.channel,
+               'manifest does not bind the authorized CalVer/channel')
+        targets = tuple(targets)
+        for target in targets:
+            _check(isinstance(target, Target) and gate.match(gate.IDENTIFIER, target.name)
+                   and type(target.irreversible) is bool, 'invalid recovery target')
+            _digest(target.baseline_sha256)
+        _check(len(targets) == len(man['targets']) and {t.name for t in targets} == man['targets'].keys(),
+               'recovery plan must cover the exact inventory')
+        _check(all(t.irreversible for t in targets if t.name in ('android-play', 'release-assets')),
+               'published Play and release assets are irreversible')
+        plan = gate.sha(json.dumps([(t.name, t.irreversible, t.baseline_sha256) for t in targets],
+                                   separators=(',', ':')).encode('ascii'))
+        android = man['targets']['android-play']['platform_mappings']
+        code_text = android['versionCode']
+        _check(android['versionName'] == str(version)
+               and android['track'] == ('open-testing' if version.channel == 'preview' else 'production')
+               and code_text.isascii() and code_text.isdecimal() and len(code_text) <= 10
+               and not code_text.startswith('0'), 'invalid Android manifest mappings')
+        binding = Binding(authorized.repository_id, authorized.release_id, authorized.publisher_id,
+                          str(version), version.channel, authorized.commit, man['inventory_sha256'],
+                          manifest_pin, plan, int(code_text))
+        _check(binding.android_code <= ANDROID_MAX_CODE, 'Android versionCode exceeds platform limit')
+        if successor_of is None:
+            _check(compatibility_sha256 is None, 'compatibility proof needs a predecessor')
+        else:
+            _check(isinstance(successor_of, Version), 'expected a parsed predecessor CalVer')
+            _digest(compatibility_sha256)
+        predecessor = str(successor_of) if successor_of else None
+        identity = (*_values(binding), predecessor, compatibility_sha256)
+        ticket = gate.sha(json.dumps(identity, separators=(',', ':')).encode('ascii'))
+        with self._store._transaction() as db:
+            prior = db.execute(f'SELECT {_BINDING}, predecessor, compatibility FROM releases '
+                               'WHERE version = ?', (binding.version,)).fetchone()
+            if prior:
+                _check(prior == identity, 'release binding conflict')
+                return binding
+            _check(not db.execute('SELECT 1 FROM releases WHERE release_id = ?',
+                                  (binding.release_id,)).fetchone(), 'release publication ID reused')
+            latest = db.execute('SELECT version, android_code FROM releases ORDER BY seq DESC LIMIT 1').fetchone()
+            _check(latest is None or (version > Version.parse(latest[0]) and binding.android_code > latest[1]),
+                   'stale release identity across channels')
+            active = db.execute('SELECT seq, version, channel, decision FROM releases WHERE '
+                                "decision IN ('running', 'rollback', 'forward')").fetchone()
+            if successor_of is None:
+                _check(active is None, 'another release remains unresolved')
+            else:
+                _check(active is not None and active[1:] == (str(successor_of), binding.channel, 'forward')
+                       and not _pending(db, active[0]), 'successor requires a quiescent same-channel forward failure')
+            prior_ticket = db.execute('SELECT ticket FROM admission').fetchone()
+            _check(prior_ticket in (None, (ticket,)), 'another admission must be reconciled first')
+            if prior_ticket is None:
+                db.execute('INSERT INTO admission VALUES (1, ?, ?)', (binding.version, ticket))
+        # The two stores cannot commit together. Reserve first; a crash can leave a
+        # consumed reservation but never an admitted candidate with an unbound code.
+        try:
+            self._store._android.reserve(version, expected_code=binding.android_code,
+                                        commit=binding.commit, manifest_sha256=binding.manifest_sha256)
+        except ReservationError:
+            # A definite ledger refusal performed no reservation. For ambiguous
+            # database errors retain the ticket and require exact reconciliation.
+            with self._store._transaction() as db:
+                db.execute('DELETE FROM admission')
+            raise
+        with self._store._transaction() as db:
+            if active:
+                db.execute("UPDATE releases SET decision = 'superseded' WHERE seq = ?", (active[0],))
+                _audit(db, active[0], 'superseded', digest=compatibility_sha256)
+            row = db.execute(f'INSERT INTO releases ({_BINDING}, predecessor, compatibility, inventory, manifest, '
+                             'forward_only) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                             (*identity, inventory, manifest, int(active is not None)))
+            seq = row.lastrowid
+            db.executemany('INSERT INTO targets (release, name, position, irreversible, baseline) VALUES (?, ?, ?, ?, ?)',
+                           ((seq, t.name, i, t.irreversible, t.baseline_sha256) for i, t in enumerate(targets)))
+            _audit(db, seq, 'admitted', digest=gate.sha(evidence))
+            db.execute('DELETE FROM admission')
+        return binding
+
+    def next_operation(self, version: Version) -> Operation | None:
+        """Persist an intent, or return the unfinished intent; neither permits dispatch."""
+        self._live()
+        with self._store._transaction() as db:
+            _require_no_admission(db)
+            seq, binding, decision, _ = _release(db, version)
+            if decision in _TERMINAL:
+                return None
+            pending = _pending(db, seq)
+            if pending:
+                return _operation(db, seq, binding, *pending[:2])
+            if decision == 'forward':
+                return None  # quiesce until same-byte continuation or a successor is authorized
+            if decision == 'rollback':
+                target = _target(db, seq, "state IN ('active', 'unhealthy') AND NOT irreversible", 'position DESC')
+                phase = 'restore'
+            else:
+                target = _target(db, seq, "state = 'new'")
+                phase = 'stage'
+                if not target:
+                    target = _target(db, seq, "state IN ('staged', 'unhealthy')", 'irreversible, position')
+                    phase = 'activate'
+            if not target:
+                return None
+            db.execute('INSERT INTO pending (release, target, phase) VALUES (?, ?, ?)', (seq, target, phase))
+            _audit(db, seq, 'intent', target, phase)
+            return _operation(db, seq, binding, target, phase)
+
+    def reconcile(self, operation: Operation, inspect: Callable[[Operation], Observation]) -> Permit | None:
+        """Read remote state now, then commit its disposition before issuing a permit."""
+        self._live()
+        _check(isinstance(operation, Operation), 'expected an operation')
+        version = Version.parse(operation.binding.version)
+        with self._store._transaction('ro') as db:
+            _require_no_admission(db)
+            seq, binding, decision, _ = _release(db, version)
+            pending = _pending(db, seq)
+            _check(decision not in _TERMINAL and pending and
+                   operation == _operation(db, seq, binding, *pending[:2]), 'operation is not current')
+            retry_at = pending[2]
+            if retry_at is not None and time.time() < retry_at:
+                return None
+        observation = self._read(inspect, operation)
+        _check(isinstance(observation, Observation) and observation.operation == operation
+               and isinstance(observation.result, Result), 'observation does not bind the current operation')
+        digest = _digest(observation.evidence_sha256)
+        result, delay = observation.result, observation.retry_at
+        _check((result is Result.PENDING and _positive_id(delay) and delay > time.time()) or
+               (result is not Result.PENDING and delay is None), 'invalid retry deadline')
+        target, phase, _, dispatched, conflicted = pending
+        _check(result is not Result.UNHEALTHY or phase == 'activate', 'unexpected unhealthy observation')
+        with self._store._transaction() as db:
+            _audit(db, seq, result.value, target, phase, digest, delay)
+            db.execute('UPDATE pending SET retry_at = ? WHERE release = ?', (delay, seq))
+            if result is Result.PENDING:
+                return None
+            if result is Result.CONFLICT:
+                db.execute('UPDATE pending SET conflict = 1 WHERE release = ?', (seq,))
+                _failure(db, seq)
+                return None
+            if result in (Result.MATCH, Result.UNHEALTHY):
+                state = {'stage': 'staged', 'activate': 'active', 'restore': 'restored'}[phase]
+                if phase == 'activate' and operation.target.irreversible:
+                    db.execute('UPDATE releases SET forward_only = 1 WHERE seq = ?', (seq,))
+                    if decision == 'rollback':
+                        _failure(db, seq)  # discovered irreversible exposure while reconciling
+                if result is Result.UNHEALTHY:
+                    state = 'unhealthy'
+                    _failure(db, seq)
+                db.execute('UPDATE targets SET state = ? WHERE release = ? AND name = ?', (state, seq, target))
+                db.execute('DELETE FROM pending WHERE release = ?', (seq,))
+                return None
+            if decision == 'forward' or (decision == 'rollback' and phase != 'restore'):
+                # A known exposed unhealthy target cannot become safe by disappearing.
+                if conflicted or phase == 'activate' and _target(
+                    db, seq, "state = 'unhealthy' AND name = ?", params=(target,)
+                ):
+                    db.execute('UPDATE pending SET conflict = 1 WHERE release = ?', (seq,))
+                else:
+                    db.execute('DELETE FROM pending WHERE release = ?', (seq,))
+                return None
+            if conflicted or (phase == 'activate' and _target(
+                db, seq, "state = 'unhealthy' AND name = ?", params=(target,)
+            )):
+                # Do not overwrite unknown or previously observable provider state.
+                db.execute('UPDATE pending SET conflict = 1 WHERE release = ?', (seq,))
+                return None
+            if phase == 'activate' and operation.target.irreversible:
+                # Even if the worker now dies before sending, never assume recall is safe.
+                db.execute('UPDATE releases SET forward_only = 1 WHERE seq = ?', (seq,))
+            if not dispatched:
+                db.execute('UPDATE pending SET dispatched = 1 WHERE release = ?', (seq,))
+            _audit(db, seq, 'permit', target, phase, digest)
+            return Permit(operation)
+
+    def fail(self, version: Version, evidence_sha256: str, *, unsafe_to_restore: bool = False):
+        """Stop rollout for a failed check; preserve unresolved intent for inspection."""
+        self._live()
+        _check(type(unsafe_to_restore) is bool, 'expected a restore safety decision')
+        with self._store._transaction() as db:
+            _require_no_admission(db)
+            seq, _, decision, _ = _release(db, version)
+            _check(decision not in _TERMINAL, 'release decision is already terminal')
+            _audit(db, seq, 'unsafe-restore' if unsafe_to_restore else 'failure', digest=_digest(evidence_sha256))
+            _failure(db, seq, force_forward=unsafe_to_restore)
+
+    def resume_forward(self, version: Version, evidence_sha256: str):
+        """Accept trusted proof that continuing the original immutable rollout is safe."""
+        self._live()
+        with self._store._transaction() as db:
+            _require_no_admission(db)
+            seq, _, decision, _ = _release(db, version)
+            _check(decision == 'forward' and not _pending(db, seq) and
+                   not _target(db, seq, "state = 'restored'"),
+                   'forward continuation requires quiescence and no restored targets')
+            db.execute("UPDATE releases SET decision = 'running' WHERE seq = ?", (seq,))
+            _audit(db, seq, 'resume-forward', digest=_digest(evidence_sha256))
+
+    def finish_rollback(self, version: Version):
+        """Close a failed release only after every exposed reversible target is restored."""
+        self._live()
+        with self._store._transaction() as db:
+            _require_no_admission(db)
+            seq, _, decision, forward = _release(db, version)
+            _check(decision == 'rollback' and not forward and not _pending(db, seq) and
+                   not _target(db, seq, "state IN ('active', 'unhealthy')"), 'rollback is incomplete or unsafe')
+            db.execute("UPDATE releases SET decision = 'restored' WHERE seq = ?", (seq,))
+            _audit(db, seq, 'restored')
+
+    def complete(self, version: Version, observe: Callable[[Binding], bytes], has_record: Callable) -> Binding:
+        """Reverify the whole release; atomically commit its decision and channel pointer."""
+        self._live()
+        with self._store._transaction('ro') as db:
+            _require_no_admission(db)
+            seq, binding, decision, _ = _release(db, version)
+            if decision == 'complete':
+                return binding  # historical duplicate; never rewrites the pointer
+            _check(decision == 'running' and not _pending(db, seq) and
+                   not _target(db, seq, "state != 'active'"), 'release does not have a healthy full rollout')
+            inventory, manifest = db.execute('SELECT inventory, manifest FROM releases WHERE seq = ?', (seq,)).fetchone()
+        evidence = _document(self._read(observe, binding))
+        # Candidate paths were checked against the authorized tree at admission. The
+        # exact inventory and manifest bytes were committed with that admission.
+        gate.validate(inventory, manifest, evidence, binding.manifest_sha256, binding.commit,
+                      'completion', lambda _: True, lambda *args: self._read(has_record, *args))
+        with self._store._transaction() as db:
+            db.execute("UPDATE releases SET decision = 'complete' WHERE seq = ?", (seq,))
+            db.execute('INSERT INTO pointers VALUES (?, ?) ON CONFLICT(channel) DO UPDATE SET release=excluded.release',
+                       (binding.channel, seq))
+            _audit(db, seq, 'complete', digest=gate.sha(evidence))
+        return binding
+
+
+_BINDING = ('repository, release_id, publisher, version, channel, commit_oid, inventory_sha256, '
+            'manifest_sha256, plan_sha256, android_code')
+_DDL = (
+    'CREATE TABLE configuration (repository INTEGER NOT NULL, authority TEXT PRIMARY KEY)',
+    'CREATE TABLE admission (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), version TEXT NOT NULL, ticket TEXT NOT NULL)',
+    '''CREATE TABLE releases (
+        seq INTEGER PRIMARY KEY, repository INTEGER NOT NULL, release_id INTEGER NOT NULL UNIQUE,
+        publisher INTEGER NOT NULL, version TEXT NOT NULL UNIQUE, channel TEXT NOT NULL,
+        commit_oid TEXT NOT NULL, inventory_sha256 TEXT NOT NULL, manifest_sha256 TEXT NOT NULL,
+        plan_sha256 TEXT NOT NULL, android_code INTEGER NOT NULL UNIQUE,
+        predecessor TEXT REFERENCES releases(version), compatibility TEXT,
+        inventory BLOB NOT NULL, manifest BLOB NOT NULL,
+        decision TEXT NOT NULL DEFAULT 'running', forward_only INTEGER NOT NULL DEFAULT 0
+    )''',
+    """CREATE UNIQUE INDEX one_outstanding_release ON releases ((1))
+        WHERE decision IN ('running', 'rollback', 'forward')""",
+    '''CREATE TABLE targets (
+        release INTEGER NOT NULL REFERENCES releases, name TEXT NOT NULL, position INTEGER NOT NULL,
+        irreversible INTEGER NOT NULL, baseline TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'new',
+        PRIMARY KEY (release, name), UNIQUE (release, position)
+    )''',
+    '''CREATE TABLE pending (
+        release INTEGER PRIMARY KEY, target TEXT NOT NULL, phase TEXT NOT NULL,
+        retry_at INTEGER, dispatched INTEGER NOT NULL DEFAULT 0, conflict INTEGER NOT NULL DEFAULT 0,
+        FOREIGN KEY (release, target) REFERENCES targets(release, name)
+    )''',
+    '''CREATE TABLE audit (
+        seq INTEGER PRIMARY KEY, release INTEGER NOT NULL REFERENCES releases, at INTEGER NOT NULL,
+        event TEXT NOT NULL, target TEXT, phase TEXT, evidence_sha256 TEXT, retry_at INTEGER
+    )''',
+    'CREATE TABLE pointers (channel TEXT PRIMARY KEY, release INTEGER NOT NULL REFERENCES releases)',
+)
+
+
+def _schema(db):
+    return tuple(db.execute(f'PRAGMA {name}').fetchone()[0] for name in ('application_id', 'user_version'))
+
+
+def _require_no_admission(db):
+    _check(not db.execute('SELECT 1 FROM admission').fetchone(), 'reconcile interrupted admission first')
+
+
+def _values(b):
+    return (b.repository_id, b.release_id, b.publisher_id, b.version, b.channel, b.commit, b.inventory_sha256,
+            b.manifest_sha256, b.plan_sha256, b.android_code)
+
+
+def _release(db, version):
+    _check(isinstance(version, Version), 'expected a parsed CalVer')
+    row = db.execute(f'SELECT seq, {_BINDING}, decision, forward_only FROM releases WHERE version = ?',
+                     (str(version),)).fetchone()
+    _check(row is not None, 'release has not been admitted')
+    return row[0], Binding(*row[1:-2]), row[-2], bool(row[-1])
+
+
+def _pending(db, seq):
+    return db.execute('SELECT target, phase, retry_at, dispatched, conflict FROM pending WHERE release = ?',
+                      (seq,)).fetchone()
+
+
+def _target(db, seq, condition, order='position', params=()):
+    row = db.execute(f'SELECT name FROM targets WHERE release = ? AND ({condition}) ORDER BY {order} LIMIT 1',
+                     (seq, *params)).fetchone()
+    return row[0] if row else None
+
+
+def _operation(db, seq, binding, name, phase):
+    irreversible, baseline = db.execute('SELECT irreversible, baseline FROM targets WHERE release = ? AND name = ?',
+                                        (seq, name)).fetchone()
+    key = gate.sha(f'{binding.repository_id}:{binding.release_id}:{binding.manifest_sha256}:'
+                   f'{binding.plan_sha256}:{name}:{phase}'.encode())
+    return Operation(binding, Target(name, bool(irreversible), baseline), phase, key)
+
+
+def _audit(db, seq, event, target=None, phase=None, digest=None, delay=None):
+    db.execute('INSERT INTO audit (release, at, event, target, phase, evidence_sha256, retry_at) '
+               'VALUES (?, ?, ?, ?, ?, ?, ?)', (seq, int(time.time()), event, target, phase, digest, delay))
+
+
+def _failure(db, seq, *, force_forward=False):
+    db.execute("UPDATE releases SET decision = CASE WHEN forward_only OR ? THEN 'forward' ELSE 'rollback' END, "
+               'forward_only = forward_only OR ? WHERE seq = ?', (force_forward, force_forward, seq))
+
+
+def _status(db, version):
+    seq, binding, decision, forward = _release(db, version)
+    pending = _pending(db, seq)
+    exposed = tuple(row[0] for row in db.execute(
+        "SELECT name FROM targets WHERE release = ? AND state IN ('active', 'unhealthy') ORDER BY position", (seq,)))
+    uncertain = (pending[0] if pending and pending[1] in ('activate', 'restore')
+                 and (pending[2] is not None or pending[3] or pending[4]) else None)
+    return Status(binding, decision, forward, exposed, uncertain,
+                  _operation(db, seq, binding, *pending[:2]) if pending else None,
+                  pending[2] if pending else None, bool(pending and pending[4]))

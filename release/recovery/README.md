@@ -1,0 +1,132 @@
+# Durable release decisions
+
+This standard-library Python slice implements local admission, checkpointing,
+recovery decisions and the single atomic completion decision in the
+[release policy](../../docs/releases.md). **It does not enable delivery.** It has
+no provider adapters, credentials, networking, webhook, scheduler, live health
+checks or publication. The checked-in inventory still fails admission.
+
+## Authority and state
+
+- Run trusted automation from protected `main`. Admit only the `VerifiedRelease`
+  returned by the [authority verifier](../authority/policy.py), not an object
+  constructed from a webhook. Use the pre-pinned manifest digest and trusted
+  content-addressed [evidence](../inventory/README.md). Admission reads the exact
+  inventory from the authorized Git commit, checks all required paths and targets,
+  and commits the immutable inventory and manifest bytes, publication identity,
+  and ordered recovery plan. A duplicate must match the full binding. Do not
+  re-verify an old tag against today's `main` as a substitute for preserving its
+  authorized identity. Trusted automation must retain authorized inputs.
+- Give the coordinator the one shared [Android ledger](../README.md) for both
+  tracks. In the Android manifest mappings supply the canonical `versionName`,
+  decimal `versionCode`, and logical `track` (`open-testing` or `production`).
+  Actual provider track IDs must be verified by the future adapter. Reserve under
+  the delivery lease, after recording a durable admission ticket. If the host
+  dies before admission commits, `pending_admission()` identifies the CalVer
+  to replay with the identical binding. No delivery or new admission proceeds
+  until the interruption is reconciled. A reservation is never recycled.
+  This is **not** a cross-database transaction. All allocator users must follow
+  the same global delivery coordination; do not race out-of-band reservations.
+- Provision one `Store` in one protected pre-existing directory on a durable
+  local POSIX filesystem, with a trusted repository ID and stable authority ID
+  (a 64-digit lowercase hex identifier). Initialize explicitly once. Routine
+  operations never create a missing database or lock. Protect the directory,
+  database, SQLite journals and lock inode from replacement or deletion. Use
+  consistent backups of both stores while quiescent. Missing, stale or rolled
+  back authoritative state is not recovered by initializing a new store. An
+  authority ID is a configuration check, not proof against a stale disk image.
+- `Store.delivery()` takes a non-expiring OS lease across **both** channels.
+  Only one unresolved release is admitted across both channels; lease release
+  during pending review does not remove that restriction. Never act on a
+  permit outside its lease. Do not fork or detach a mutation worker; remote
+  work may outlive a process and must be reconciled independently. This is
+  single-host coordination, not a distributed lock or remote fencing token.
+
+## Checkpoint protocol
+
+1. `admit()` requires an exact inventory-sized ordered list of `Target`s with a
+   recovery classification and scoped baseline digest for each. Trusted
+   automation derives it from proven plans and readiness evidence, including
+   the prior remote state and any compatibility/backups necessary to restore it.
+   The plan is separately pinned with admission, not chosen again on retries.
+2. `next_operation()` persists **intent**, not permission. It stages every
+   target before activation. Stage must be isolated, idempotent and incapable
+   of serving new bytes or changing any live state. Within a phase, plan order
+   carries dependencies; reversible targets activate and pass health checks
+   before irreversible publication. Granular migrations, declarative infra
+   convergence, provider-level atomic switches and no-loss restore are obligations
+   of target implementations, not inferred from the target classification.
+3. `reconcile()` calls a trusted inspector **now**, while holding the lease.
+   Return a content-addressed observation for the exact operation, environment,
+   channel, manifest, target and baseline. `MATCH` means exact desired bytes and
+   state, including successful health checks for activation or safe baseline
+   restoration for restore. It advances the checkpoint without any write.
+   `ABSENT` means it is *proven safe* to issue the operation: inspect scoped
+   provider state and exclude an unsafe in-flight or late write, or rely on
+   a provider-enforced idempotency or compare-and-set guarantee for that key.
+   A 404, timed-out mutation or eventually consistent read alone is not proof.
+   `PENDING` persists a future UTC Unix retry deadline and suppresses inspection
+   until it arrives; do not keep the lease while waiting. `CONFLICT` stops
+   dependent work; a later `ABSENT` cannot clear the conflict into permission
+   to overwrite. Reconcile exact observed state or remain blocked.
+4. Only a committed `Permit` authorizes one immediate dispatch in that turn,
+   using the same operation key and unchanged bytes across retry. A permit
+   is a Python value, not a credential or external fencing mechanism. The
+   trusted caller must enforce one use and perform a new inspection after
+   dispatch, error, restart or uncertain response. The coordinator never calls
+   a mutation callback. Hold the lease from inspection through synchronous
+   dispatch; only an independently read observation can resolve intent.
+5. On known unhealthy exposure or failure, stop the rollout. Reconcile pending
+   mutations first. Restore safe reversible activations in reverse order;
+   `finish_rollback()` refuses while exposed or uncertain. Isolated staged
+   content is not exposure; target implementations own safe staging retention
+   and garbage collection. An irreversible activation permit (even if the
+   process crashes before sending it), observed irreversible exposure, or
+   unsafe-to-restore evidence latches forward-only. `status()` reports known
+   and unresolved exposure separately. No rollback permit is issued once
+   forward-only is reached. A trusted compatible continuation may resume the
+   same bytes; changed bytes require a new authorized, higher CalVer and a
+   quiescent same-channel predecessor with compatibility proof. The successor
+   inherits forward-only and the predecessor's audit/exposure remains recorded.
+6. `complete()` requires every checkpoint to be healthy, no unresolved intent,
+   no outstanding failure, and freshly gathered full-inventory delivery and
+   verification evidence. The trusted caller must report known completion-check
+   failures through `fail()`; a rejected or unavailable evidence index does not
+   itself prove exposure or restore safety. SQLite commits the decision, that
+   channel's current pointer, and the audit record in one transaction. A retry
+   of an already completed release never rewrites a pointer. A current pointer
+   records the last fully verified release, not a guarantee that no later
+   partial deployment is exposed. Provider operations cannot commit atomically
+   across services, and installed clients cannot be recalled.
+
+The state machine checks bindings and transition rules, not the truth of
+remote reports, compatibility proof, backup checks, prepared artifacts or
+health checks. A trusted executor, delayed retry scheduling, alerting and each
+target's supported integration must be added and tested before enabling
+release credentials. No operator action or manual console path is supplied.
+
+## Verification and cost
+
+Run `python3 -B -m unittest -v release.recovery.test_state` from the repository
+root. Fixtures use no credentials, provider calls or network. They cover lease
+contention across processes, process exit before checkpoint, pointer transaction
+interruption, skipped matching work, durable delay, conflict, rollback,
+mixed channels, forward-only failure, supersession and incomplete inventory.
+
+Admission and final verification scan and hash bounded documents and evidence;
+Git candidate inspection is local. Each intent or reconciled transition costs a
+short durable SQLite write transaction and bounded per-operation fields. Reads
+and provider observation never hold a SQLite write transaction. Targets are
+ordered by per-release indexes; phase selection and exposure reads scan at most
+that release's target rows. Retention is one manifest and inventory pair and one
+row per target per release, plus a fixed-width audit entry per transition or
+observation. Audit retention is unbounded by design; do not prune without a
+verified archival/restore policy. The coordinator allocates no provider clients,
+uses no network and is not on an engine/device/media path. Tests exercise local
+SQLite on this host, not power-loss behavior on production media, cross-host
+fencing, provider costs, or real rollback/restore.
+
+A local CPython 3.13.5 Linux run of the 10 recovery cases (including setup,
+subprocesses and filesystem sync) took 2.62 s wall time, 0.42 s CPU time and
+27.4 MiB peak test-runner RSS. This is a regression-suite cost, not a release
+latency target or a production storage benchmark.
