@@ -3,9 +3,9 @@
 Open the repository root with Dev Containers. Use only a trusted checkout:
 the baseline mounts the Docker socket. Never pass private provider settings to
 build contexts, labs or CI. Use `bin/check` from the root (Git, Python 3.13+,
-Bash, Docker Compose v2.30+ with `--no-env-resolution`, uv and Rust with
-rustfmt and Clippy). CI pins Python 3.13.5, Rust 1.100.0 and the uv install
-from the [tool versions](../.devcontainer/tool-versions.sh). Component
+Bash, Docker Compose v2.30+ with `--no-env-resolution`, Node 26, uv and Rust
+with rustfmt and Clippy). CI pins Node 26.15.0, Python 3.13.5, Rust 1.100.0 and
+the uv install from the [tool versions](../.devcontainer/tool-versions.sh). Component
 instructions follow the [scoped AGENTS.md convention](https://developers.openai.com/codex/guides/agents-md);
 keep them short, executable and current.
 
@@ -28,13 +28,15 @@ The validation workflow needs none. Never inject credentials into PR builds.
 
 `bin/check` preserves the scaffold checks and runs the CalVer and Android
 version reservation tests, release authority and inventory tests, synthetic
-sync-lab tests, the offline Emby matrix checker and its tests,
-OpenAPI/generated-client contract tests, and the engine timeline, graph,
-file-source and PCM reuse suites. Engine
-formatting, Clippy (warnings denied), debug tests and release tests use the
+sync-lab tests, ARM lab Python unit tests, the offline Emby matrix checker and
+its tests, OpenAPI/generated-client contract tests, and remote control and
+telemetry Node tests. The Node tests use built-ins only and require a passing
+test in each suite. ARM lab benchmarks and hardware checks are not part of CI.
+Engine formatting, Clippy (warnings denied), debug tests and release tests use the
 workspace; Cargo lint, test and build commands use the committed lockfile offline.
-The root check verifies Cargo discovers each listed engine suite, so an
-accidentally omitted module cannot pass with reduced coverage. Run
+Cargo discovers integration and doc tests through the workspace. The root check
+also verifies discovery of the graph and LAN unit test modules, which Cargo
+cannot find if the module declarations are missing. Run
 `cargo fetch --locked` before the root check on a cold development machine; CI
 fetches only the targets it will test or build. The Emby checks never fetch the
 upstream reference or contact a service.
@@ -50,9 +52,11 @@ python3 -B -m unittest -v release.test_android release.test_versions
 python3 -B -m unittest -v release.authority.test_policy
 python3 -B -m unittest -v release.inventory.test_preflight
 python3 -B -m unittest discover -s tools/sync-lab -v
+python3 -B -m unittest discover -s tools/arm-lab -v
 python3 -B docs/emby/check_parity.py
 python3 -B docs/emby/test_check_parity.py
 api/v1/tests/check
+node --test --test-forbid-only cloud/backend/remote-control/policy.test.mts cloud/telemetry/policy.test.mjs
 cargo fmt --all -- --check
 cargo clippy --locked --offline --workspace --all-targets -- -D warnings
 cargo test --locked --offline --workspace

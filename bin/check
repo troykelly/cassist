@@ -32,22 +32,43 @@ python3 -B -m unittest -v release.test_android release.test_versions
 python3 -B -m unittest -v release.authority.test_policy
 python3 -B -m unittest -v release.inventory.test_preflight
 python3 -B -m unittest discover -s tools/sync-lab -v
+python3 -B -m unittest discover -s tools/arm-lab -v
 python3 -B docs/emby/check_parity.py
 python3 -B docs/emby/test_check_parity.py
 bash -n api/v1/tests/check
 api/v1/tests/check
 
+# Node treats a file with no registered tests as a passing file-level test.
+# Require a successful per-file test summary with real passes from each suite.
+node --test-forbid-only - cloud/backend/remote-control/policy.test.mts cloud/telemetry/policy.test.mjs <<'JS'
+const { resolve } = require('node:path');
+const { run } = require('node:test');
+const { tap } = require('node:test/reporters');
+
+const files = process.argv.slice(2).map(file => resolve(file));
+const pending = new Set(files);
+const runner = run({ files });
+runner.on('test:summary', ({ file, success, counts }) => {
+  if (!success) process.exitCode = 1;
+  if (file && success && counts.passed > 0) pending.delete(file);
+});
+runner.on('end', () => {
+  for (const file of pending) {
+    console.error(`Missing successful Node test suite: ${file}`);
+    process.exitCode = 1;
+  }
+});
+runner.compose(tap).pipe(process.stdout);
+JS
+
 cargo fmt --all -- --check
 cargo clippy --locked --offline --workspace --all-targets -- -D warnings
-# Rust may still compile after a merge drops a module declaration. Check what
-# Cargo actually discovers, not just whether a test source file exists.
-discovered=$(cargo test --locked --offline --workspace -- --list)
-for test_name in actual_presentation_is_intersection_not_render_or_fastest_sink \
-  graph::tests::output_as_input_and_complete_boundary_visibility \
-  decoded_pcm_seeks_and_switches_without_resetting_programme_time \
-  compatible_fanout_reuses_pcm_and_separates_map_format_parameter_and_state; do
-  [[ $'\n'"$discovered"$'\n' == *$'\n'"$test_name: test"$'\n'* ]] || {
-    printf 'Missing required engine test in Cargo discovery: %s\n' "$test_name" >&2
+# Cargo auto-discovers integration targets, but it cannot discover orphaned
+# inline test modules. Check the module prefixes, independent of test names.
+discovered=$(cargo test --locked --offline -p cassist-engine --lib -- --list)
+for module in graph lan; do
+  [[ $'\n'"$discovered" == *$'\n'"$module::tests::"* ]] || {
+    printf 'Missing engine unit test module in Cargo discovery: %s\n' "$module" >&2
     exit 1
   }
 done
