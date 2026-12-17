@@ -93,6 +93,20 @@ public class LanContractTest {
         }
     }
 
+    @Test public void bearerUnauthorizedFencesTheExistingClient() throws Exception {
+        HeldCertificate held = new HeldCertificate.Builder().addSubjectAlternativeName("engine.local").build();
+        try (MockWebServer server = new MockWebServer()) {
+            server.useHttps(new HandshakeCertificates.Builder().heldCertificate(held).build().sslSocketFactory(), false);
+            server.enqueue(new MockResponse().setResponseCode(401));
+            String pin = Trust.encoded(MessageDigest.getInstance("SHA-256").digest(held.keyPair().getPublic().getEncoded()));
+            var api = new LanApi(SocketFactory.getDefault(), host -> Collections.singletonList(InetAddress.getLoopbackAddress()),
+                    Trust.Origin.parse("https://engine.local:" + server.getPort()), pin, "A".repeat(43));
+            assertEquals(401, assertThrows(LanApi.Failure.class, api::sessions).status);
+            assertEquals(401, assertThrows(LanApi.Failure.class, api::sessions).status);
+            assertEquals(1, server.getRequestCount());
+        }
+    }
+
     static JSONObject snapshot() throws Exception {
         return new JSONObject("""
                 {"id":"s1","cursor":"c1","targetSetId":"t1","commandedState":"playing",

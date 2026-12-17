@@ -68,7 +68,7 @@ final class LanApi {
     private final String token;
     private final OkHttpClient base;
     private Call activeCall;
-    private boolean cancelled;
+    private boolean cancelled, revoked;
     private boolean control;
     private String engineInstance;
     private String feature = "unsupported";
@@ -123,11 +123,15 @@ final class LanApi {
         }
         Call call = client.newCall(builder.build());
         synchronized (this) {
+            if (revoked) throw new Failure(401, 0);
             if (cancelled) throw new IOException("Request cancelled");
             activeCall = call;
         }
         try (Response response = call.execute()) {
             if (response.code() != expected) {
+                if (response.code() == 401 && token != null) {
+                    synchronized (this) { revoked = true; }
+                }
                 long delay = 0;
                 String header = response.header("Retry-After", "");
                 if (header.matches("[0-9]{1,18}")) delay = Long.parseLong(header);

@@ -85,7 +85,10 @@ public final class MainActivity extends Activity {
 
     @Override public void onBackPressed() {
         if (queueScreen) { queueScreen = false; player = null; controller.render(); }
-        else if (!playingScreen && !discovery && !lanDenied()) findEngines();
+        else if (pairingInFlight) {
+            controller.stop();
+            disconnected("Pairing was interrupted. If a grant may have been sent, ask the engine operator to revoke it before using new details.");
+        } else if (!playingScreen && !discovery && !lanDenied()) findEngines();
         else super.onBackPressed();
     }
 
