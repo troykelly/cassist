@@ -12,7 +12,7 @@ import preflight as gate
 
 ROOT = Path(__file__).resolve().parent
 HEX = "a" * 64
-COMMIT = "b" * 40
+COMMIT = "b" * 64
 
 
 def encoded(obj):
@@ -154,7 +154,7 @@ class GateTests(unittest.TestCase):
         for args, message in [
             ((inv, man+b" ", ev, digest(man), COMMIT), "manifest SHA-256"),
             ((inv+b" ", man, ev, digest(man), COMMIT), "inventory SHA-256"),
-            ((inv, man, ev, digest(man), "c"*40), "commit"),
+            ((inv, man, ev, digest(man), "c"*64), "commit"),
             ((inv, man, encoded(dict(self.evidence, manifest_sha256=HEX)), digest(man), COMMIT), "evidence manifest"),
         ]:
             with self.subTest(message=message):
@@ -194,14 +194,14 @@ class GateTests(unittest.TestCase):
             path.write_bytes(record + b" ")
             self.assertFalse(lookup(*args))
 
-    def test_candidate_only_accepts_nonempty_committed_regular_files(self):
+    def check_candidate(self, object_format):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
 
             def git(*args):
                 return subprocess.check_output(["git", "-C", tmp, *args], stderr=subprocess.PIPE)
 
-            git("init", "--object-format=sha1")
+            git("init", f"--object-format={object_format}")
             inventory = root / "release/inventory/targets.json"
             inventory.parent.mkdir(parents=True)
             inventory.write_text("committed")
@@ -218,6 +218,14 @@ class GateTests(unittest.TestCase):
             self.assertTrue(exists("run.py"))
             for path in ("empty.py", "link.py", "untracked.py", "release"):
                 self.assertFalse(exists(path), path)
+            if object_format == "sha256":
+                with self.assertRaisesRegex(gate.Invalid, "full object ID"):
+                    gate.candidate(commit[:40], root)
+
+    def test_candidate_only_accepts_nonempty_committed_regular_files(self):
+        for object_format in ("sha1", "sha256"):
+            with self.subTest(object_format=object_format):
+                self.check_candidate(object_format)
 
 
 if __name__ == "__main__":

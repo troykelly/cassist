@@ -39,7 +39,7 @@ REQUIRED = {
     "release-assets": ("release-assets checksums signatures sboms provenance", "", "", ""),
 }
 HEX = re.compile(r"[0-9a-f]{64}")
-COMMIT = re.compile(r"[0-9a-f]{40}")
+COMMIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 IDENTIFIER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]*")
 PATH_SEGMENT = re.compile(r"[a-zA-Z0-9_.-]+")
 VERSION_SHAPE = re.compile(r"([0-9]{4})\.([0-9]{2})\.([0-9]{2})\.[1-9][0-9]*(?:(-preview)\.[1-9][0-9]*)?")
@@ -186,6 +186,8 @@ def candidate(commit, root=Path(__file__).resolve().parents[2]):
     require(match(COMMIT, commit), "invalid expected commit")
     def git(*args):
         return subprocess.check_output(["git", "--no-replace-objects", "-C", str(root), *args], stderr=subprocess.PIPE)
+    size = {b"sha1": 40, b"sha256": 64}.get(git("rev-parse", "--show-object-format").strip())
+    require(len(commit) == size, "commit must use the repository's full object ID format")
     require(git("cat-file", "-t", commit).strip() == b"commit", "expected commit is not a commit")
     objects = {}
     for entry in git("ls-tree", "-r", "-z", commit).split(b"\0"):
