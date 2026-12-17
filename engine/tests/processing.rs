@@ -439,6 +439,123 @@ fn max_graph_fanout_reserves_bounded_scratch_and_reuses_it_each_block() {
 }
 
 #[test]
+fn output_bus_edges_keep_identity_without_copying_pcm() {
+    let (mut control, _) = graph();
+    let (bus_a, bus_b) = (NodeId(2), NodeId(3));
+    let mut changes = vec![
+        Add(SOURCE, Source),
+        Add(bus_a, Output),
+        Add(bus_b, Output),
+        Connect(SOURCE, bus_a),
+        Connect(SOURCE, bus_b),
+    ];
+    let mut specs = vec![
+        source(SOURCE, SCOPE, 500),
+        output(bus_a, SCOPE),
+        output(bus_b, SCOPE),
+    ];
+    for (id, upstream, reuse) in [
+        (4, SOURCE, Reuse::Stateless),
+        (5, bus_a, Reuse::Stateless),
+        (6, bus_a, Reuse::Stateless),
+        (7, bus_b, Reuse::Stateless),
+        (8, bus_a, Reuse::Continuity(1)),
+        (9, bus_a, Reuse::Continuity(2)),
+        (10, bus_a, Reuse::Isolated),
+        (11, bus_a, Reuse::Isolated),
+        (12, NodeId(5), Reuse::Stateless),
+        (13, NodeId(6), Reuse::Stateless),
+    ] {
+        let (node, tap) = (NodeId(id), NodeId(id + 100));
+        changes.extend([
+            Add(node, Transform),
+            Connect(upstream, node),
+            Add(tap, Output),
+            Connect(node, tap),
+        ]);
+        specs.extend([gain(node, 0.5, &[0, 1], reuse), output(tap, SCOPE)]);
+    }
+    control.submit(0, &changes).unwrap();
+    let mut plan = Plan::compile(control.latest(), DOMAIN, 1, &specs).unwrap();
+    assert_eq!(plan.stats().kernels, 8);
+    let pcm = [0.5, 0.25];
+    let inputs = [input(&plan, 0, 500, &pcm)];
+    let block = plan.render(DOMAIN, 100, 1, &inputs).unwrap();
+    let read = |id| block.output(SCOPE, NodeId(id)).unwrap();
+    assert!(std::ptr::eq(read(2), &pcm[..]));
+    assert!(std::ptr::eq(read(3), &pcm[..]));
+    assert!(std::ptr::eq(read(105), read(106)));
+    assert!(std::ptr::eq(read(112), read(113)));
+    for (a, b) in [(104, 105), (105, 107), (105, 108), (108, 109), (110, 111)] {
+        assert_eq!(read(a), read(b));
+        assert_ne!(read(a).as_ptr(), read(b).as_ptr());
+    }
+}
+
+#[test]
+fn chained_gain_and_mix_cover_every_frame_at_varying_block_lengths() {
+    let (mut control, _) = graph();
+    let [gain_a, gain_b, bus, mix, narrow, tap] = [2, 3, 4, 5, 6, 7].map(NodeId);
+    control
+        .submit(
+            0,
+            &[
+                Add(SOURCE, Source),
+                Add(gain_a, Transform),
+                Add(gain_b, Transform),
+                Add(bus, Output),
+                Add(mix, Mix),
+                Add(narrow, Transform),
+                Add(tap, Output),
+                Connect(SOURCE, gain_a),
+                Connect(SOURCE, gain_b),
+                Connect(gain_a, bus),
+                Connect(bus, mix),
+                Connect(gain_b, mix),
+                Connect(mix, narrow),
+                Connect(narrow, tap),
+            ],
+        )
+        .unwrap();
+    let specs = [
+        source(SOURCE, SCOPE, 500),
+        gain(gain_a, 0.5, &[1, 0, 1], Reuse::Stateless),
+        gain(gain_b, 0.25, &[0, 1, 1], Reuse::Stateless),
+        output(bus, SCOPE),
+        Spec {
+            node: mix,
+            permission: SCOPE,
+            operation: Operation::Mix {
+                reuse: Reuse::Stateless,
+            },
+        },
+        gain(narrow, 1.0, &[2, 1], Reuse::Stateless),
+        output(tap, SCOPE),
+    ];
+    let mut plan = Plan::compile(control.latest(), DOMAIN, 4, &specs).unwrap();
+    let mut offset = 0;
+    for (frames, pcm, expected) in [
+        (
+            4,
+            &[0.0, 1.0, 1.0, 0.0, -1.0, 0.5, 0.5, -1.0][..],
+            &[0.75, 0.25, 0.0, 0.5, 0.375, -0.375, -0.75, 0.0][..],
+        ),
+        (1, &[0.5, 0.25][..], &[0.1875, 0.3125][..]),
+        (
+            3,
+            &[-0.5, -0.5, 0.5, -0.5, 1.0, 0.5][..],
+            &[-0.375, -0.375, -0.375, 0.125, 0.375, 0.625][..],
+        ),
+    ] {
+        let inputs = [input(&plan, 0, 500 + offset, pcm)];
+        let block = plan.render(DOMAIN, 100 + offset, frames, &inputs).unwrap();
+        assert_eq!(block.output(SCOPE, bus).unwrap().len(), frames * 3);
+        assert_eq!(block.output(SCOPE, tap).unwrap(), expected);
+        offset += frames as u64;
+    }
+}
+
+#[test]
 #[ignore = "elapsed-time probe; run optimized and in isolation"]
 fn processing_cost_probe() {
     use std::{hint::black_box, time::Instant};

@@ -128,12 +128,26 @@ pub struct Stats {
     pub scratch_bytes: usize,
 }
 
-// Within one plan this is a complete upstream identity: distinct source slots
-// never alias, and a scratch offset denotes exactly one canonical work result.
+// Physical PCM location and format, not necessarily the logical edge identity.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Signal {
     storage: Storage,
     format: Format,
+}
+
+// Within one plan bare signals identify unique source slots or canonical
+// kernels. An output bus is a separate logical port even if it borrows the
+// same samples as another edge. Bus IDs are scoped to this compiled snapshot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Edge {
+    signal: Signal,
+    bus: Option<NodeId>,
+}
+
+impl Edge {
+    fn samples<'a>(&self, frames: usize, scratch: &'a [f32], inputs: &[Input<'a>]) -> &'a [f32] {
+        self.signal.samples(frames, scratch, inputs)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -158,11 +172,11 @@ impl Signal {
 #[derive(PartialEq, Eq)]
 enum Kernel {
     Gain {
-        input: Signal,
+        input: Edge,
         gain_bits: u32,
         map: [u8; MAX_CHANNELS],
     },
-    Mix(Box<[Signal]>),
+    Mix(Box<[Edge]>),
 }
 
 struct Work {
@@ -175,7 +189,7 @@ struct Work {
 #[derive(Clone, Copy)]
 struct Port {
     permission: Permission,
-    signal: Signal,
+    edge: Edge,
 }
 
 /// One control-compiled plan and its exclusive render scratch. No buffers
@@ -249,7 +263,8 @@ impl Plan {
                 Ok(upstream)
             };
 
-            let signal = match (snapshot.kind(node).expect("validated topology"), operation) {
+            let (signal, bus) = match (snapshot.kind(node).expect("validated topology"), operation)
+            {
                 (NodeKind::Source, Operation::Source { format, anchor }) => {
                     if !(1..=MAX_CHANNELS).contains(&usize::from(format.channels)) {
                         return Err(CompileError::Descriptor(node));
@@ -271,22 +286,27 @@ impl Plan {
                         format,
                         anchor,
                     });
-                    Signal {
-                        format,
-                        storage: Storage::Source(slot),
-                    }
+                    (
+                        Signal {
+                            format,
+                            storage: Storage::Source(slot),
+                        },
+                        None,
+                    )
                 }
                 (NodeKind::Transform, Operation::Gain { gain, map, reuse }) => {
-                    let input = port(inputs[0])?.signal;
+                    let input = port(inputs[0])?.edge;
                     if !gain.is_finite()
                         || !(1..=MAX_CHANNELS).contains(&map.len())
-                        || map.iter().any(|&channel| channel >= input.format.channels)
+                        || map
+                            .iter()
+                            .any(|&channel| channel >= input.signal.format.channels)
                     {
                         return Err(CompileError::Descriptor(node));
                     }
                     let format = Format {
                         channels: map.len() as u8,
-                        ..input.format
+                        ..input.signal.format
                     };
                     let mut mapping = [0; MAX_CHANNELS];
                     mapping[..map.len()].copy_from_slice(map);
@@ -295,36 +315,45 @@ impl Plan {
                         gain_bits: gain.to_bits(),
                         map: mapping,
                     };
-                    plan.intern(permission, reuse, format, kernel, &mut scratch_len)
+                    (
+                        plan.intern(permission, reuse, format, kernel, &mut scratch_len),
+                        None,
+                    )
                 }
                 (NodeKind::Mix, Operation::Mix { reuse }) => {
-                    let format = port(inputs[0])?.signal.format;
+                    let format = port(inputs[0])?.edge.signal.format;
                     let ordered = inputs
                         .iter()
                         .map(|&id| {
-                            let signal = port(id)?.signal;
-                            if signal.format != format {
+                            let edge = port(id)?.edge;
+                            if edge.signal.format != format {
                                 return Err(CompileError::Format(node));
                             }
-                            Ok(signal)
+                            Ok(edge)
                         })
                         .collect::<Result<Box<[_]>, _>>()?;
-                    plan.intern(
-                        permission,
-                        reuse,
-                        format,
-                        Kernel::Mix(ordered),
-                        &mut scratch_len,
+                    (
+                        plan.intern(
+                            permission,
+                            reuse,
+                            format,
+                            Kernel::Mix(ordered),
+                            &mut scratch_len,
+                        ),
+                        None,
                     )
                 }
-                (NodeKind::Output, Operation::Output) => {
-                    let upstream = port(inputs[0])?;
-                    plan.taps.push((node, upstream));
-                    upstream.signal
-                }
+                (NodeKind::Output, Operation::Output) => (port(inputs[0])?.edge.signal, Some(node)),
                 _ => return Err(CompileError::Kind(node)),
             };
-            ports[i] = Some(Port { permission, signal });
+            let port = Port {
+                permission,
+                edge: Edge { signal, bus },
+            };
+            if bus.is_some() {
+                plan.taps.push((node, port));
+            }
+            ports[i] = Some(port);
         }
 
         plan.taps.sort_unstable_by_key(|entry| entry.0);
@@ -428,6 +457,11 @@ impl Plan {
             }
         }
 
+        // Every scratch input comes from an earlier work item, whose disjoint
+        // slot reserves max_frames * channels. Both its writer and reader use
+        // the current frames * channels prefix; source lengths were validated
+        // above. Equal-format mixes therefore receive exact-length slices, and
+        // gain sees exactly `frames` complete input and destination chunks.
         for work in &self.work {
             let Storage::Scratch(start) = work.result.storage else {
                 unreachable!("kernel storage")
@@ -444,7 +478,7 @@ impl Plan {
                     let samples = input.samples(frames, previous, inputs);
                     let channels = usize::from(work.result.format.channels);
                     for (frame, dest) in samples
-                        .chunks_exact(usize::from(input.format.channels))
+                        .chunks_exact(usize::from(input.signal.format.channels))
                         .zip(out.chunks_exact_mut(channels))
                     {
                         for (sample, &channel) in dest.iter_mut().zip(map) {
@@ -490,7 +524,7 @@ impl Block<'_> {
             .binary_search_by_key(&node, |entry| entry.0)
             .ok()?;
         let port = self.taps[i].1;
-        (port.permission == permission).then_some(port.signal)
+        (port.permission == permission).then_some(port.edge.signal)
     }
 
     pub fn output(&self, permission: Permission, node: NodeId) -> Option<&[f32]> {
