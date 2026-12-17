@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod graph;
+pub mod sleep_timer;
 
 use std::{
     collections::VecDeque,
