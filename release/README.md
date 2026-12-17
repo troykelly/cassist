@@ -1,0 +1,66 @@
+# Release identity primitives
+
+This Python 3.10+ library implements the identity part of the [release policy](../docs/releases.md). It does not create tags, approve or publish releases, build or sign artifacts, or access any provider. There are no third-party runtime dependencies.
+
+## Parse and map
+
+Pass canonical CalVer text without a `v` prefix to `release.versions.Version.parse`. The calendar fields describe a Gregorian UTC day (year `0001`–`9999`); the parser checks the date, not the current time. Counters are canonical positive ASCII integers with no padding, bounded to unsigned 64-bit values so every accepted candidate can be mapped into Cargo's SemVer core. Compare `Version` objects numerically: a preview precedes its candidate's stable and preview 2 precedes preview 10. The releasing caller must determine and verify the UTC day for new authorized identities, not rename a retry to today's date.
+
+Use `release.versions.platform_versions(version)` for the reversible text mappings:
+
+| Field | Example preview | Example stable | Ordering |
+| --- | --- | --- | --- |
+| Canonical / OCI tag / Android `versionName` | `2026.01.09.2-preview.10` | `2026.01.09.2` | Parse as CalVer; tags and display strings do not define precedence. |
+| `semver` (e.g. Cargo) | `2026.109.2-preview.10` | `2026.109.2` | Core is `year.(100*month+day).candidate`. The numeric preview identifier sorts by number, before stable; dividing the minor by 100 recovers the month and day. |
+| `pep440` (for consumers requiring PEP 440) | `2026.1.9.2rc10` | `2026.1.9.2` | Four numeric release fields plus an RC number for previews. Restore date padding to recover the canonical form. |
+
+The canonical string is at most 60 ASCII characters and fits the [OCI tag syntax and 128-character limit](https://specs.opencontainers.org/distribution-spec/). Use the mapped strings with a [SemVer](https://semver.org/) or [PEP 440](https://peps.python.org/pep-0440/) parser as appropriate, never lexicographic sort. These are metadata representations, not evidence that any target accepts or serves an artifact: a future target must test its actual version parser and upgrade/distribution path.
+
+## Bind an Android code to an immutable manifest
+
+Trusted automation uses one `release.android.AndroidLedger(state_path)` for **both** tracks. Provision it once with `initialize()` on the authoritative durable local volume. If adopting an already-distributed app with no cassist ledger, initialize with `previous_code=` set to the verified maximum already assigned across all tracks. This is a code floor, not an import of earlier CalVers. Repeating initialization with the same baseline is non-destructive; ordinary allocation opens an existing ledger only. Never reset or reinitialize an authority to recover lost history.
+
+1. Parse the authorized version and call `ledger.proposed_code(version)`. The result is advisory, not a lock or a reservation. Include it alongside the deterministic mappings in the exact immutable manifest bytes; also use it in any artifact whose digest depends on the code.
+2. Once the manifest is complete, call `ledger.reserve(version, expected_code=code, commit=full_git_oid, manifest_sha256=digest)` with the lowercase SHA-256 hex digest of those bytes. Use the returned `version_name` and `version_code` only after it returns successfully. The caller supplies and verifies the manifest, digest, commit and authorization; the ledger binds values, not artifacts or provider state.
+3. On an ambiguous write or duplicate request, repeat `reserve` with the original version, code, commit and digest. The exact tuple returns the original mapping, including after newer reservations and at code exhaustion. Mismatched tuples fail closed. If a concurrent reservation changed the proposed code **before** this identity was bound, discard the unbound manifest and any code-dependent builds and reconcile under the release coordinator; never rewrite a bound manifest. Delivery must still validate remote state and reject stale rollout events; this API can return historical bindings for audit/retry and does not authorize rolling them out.
+
+For example, these are synthetic **identity fields only**, not complete or publishable release manifests. The proposed codes are 1 for the preview and 2 for stable on a newly initialized ledger; the stable and preview are separate identities even with the same reviewed commit.
+
+```json
+[
+  {
+    "version": "2026.01.09.1-preview.1",
+    "channel": "preview",
+    "commit": "1111111111111111111111111111111111111111",
+    "platforms": {
+      "oci_tag": "2026.01.09.1-preview.1",
+      "semver": "2026.109.1-preview.1",
+      "pep440": "2026.1.9.1rc1",
+      "android_version_name": "2026.01.09.1-preview.1",
+      "android_version_code": 1
+    }
+  },
+  {
+    "version": "2026.01.09.1",
+    "channel": "stable",
+    "commit": "1111111111111111111111111111111111111111",
+    "platforms": {
+      "oci_tag": "2026.01.09.1",
+      "semver": "2026.109.1",
+      "pep440": "2026.1.9.1",
+      "android_version_name": "2026.01.09.1",
+      "android_version_code": 2
+    }
+  }
+]
+```
+
+New reservations increase in CalVer order across both tracks. A new day starts at candidate 1; on the same day the next candidate number is contiguous. Preview numbers are contiguous within a candidate starting at 1. Stable can follow its preview or be the first reservation of a candidate. Once stable is reserved, no new preview of that candidate can be reserved (so there can be none added after stable publication); any new reservation also makes lower unreserved identities stale. An invalid or failed transaction consumes no code. Fresh allocation starts at 1 by default and cannot exceed the [Google Play maximum of 2,100,000,000](https://developer.android.com/studio/publish/versioning).
+
+SQLite acquires a writer lock before checking identity/order and commits the record with full sync before returning. Multiple processes may use the **same** database on a filesystem that provides SQLite's local locking and durability guarantees. Store the database and journal on the same durable volume, back up consistently (e.g. SQLite backup API), and protect it from deletion or mutation. The release coordinator must fail closed if it cannot prove this is current authoritative state; a fresh runner-local copy, stale restore, or copying only a database file mid-write is not supported. Cross-host coordination, provider reconciliation, and publication are outside this slice and must be added before enabling delivery.
+
+## Verification and cost
+
+From the repository root, run `python3 -B -m unittest discover -s release -v`. No SDK, private settings, or network access are used. The tests cover boundary dates, numeric precedence, mapping vectors, monotonic allocation, conflicts, concurrent writers, reopening and rollback.
+
+Mapping is bounded formatting with constant memory. The canonical lookup uses a unique index; selecting the allocation high-water mark reads the end of the code primary-key index. Each newly bound identity retains one row and index entry, with no in-memory history or network calls. A successful new reservation costs one durable write transaction; retry and proposal do not write a reservation. Release frequency is low and correctness takes precedence over batching commits or relaxing sync. It is not an engine, device, or provider hot path; no media, battery or network throughput benchmarks apply.
