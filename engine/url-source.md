@@ -24,6 +24,18 @@ a DNS refresh, library integration or cloud fallback.
   each URL to 4 KiB and each grant to eight distinct origin rules. Authorization
   for redirects covers the complete origin, not path prefixes. A grant provides
   only its initial URL, with no external per-call request parameters.
+- Origin checks authorize a network destination, not a resource within it. Use
+  the parsed canonical scheme/host/port, not raw string comparisons: WHATWG URL
+  normalizes hosts (including case, IDNA, and numeric IP spellings), default
+  ports and dot segments. The origin may decode paths differently. Query strings
+  are sent as part of the canonical request target; a relative redirect may
+  inherit the query (e.g. an empty-path reference), and a new Location may
+  supply a different query. Header stripping does not sanitize a URL or stop an
+  approved origin from constructing a new target. **Never put provider secrets
+  in media URLs**, including signed URLs and tokens in paths or queries over
+  HTTPS; use private headers only. A grantor must reject integrations that rely
+  on secret-bearing redirect URLs or otherwise guarantee trusted origins never
+  emit them. The transport cannot identify arbitrary secrets in URL text.
 - HTTP/1.1 GET over a fresh direct connection, no proxy, cookies jar, referrer,
   connection reuse, implicit retry, decompression or forwarding. HTTPS verifies
   the original URL host (not the pin) and certificate chain with explicit
@@ -32,8 +44,7 @@ a DNS refresh, library integration or cloud fallback.
   anchor installation/rotation and certificate policy for actual providers remain
   integration work. Rustls with ring provides classical TLS 1.2/1.3; do not
   infer support for post-quantum exchange. HTTP is cleartext, only appropriate
-  for explicitly trusted uncredentialed sources. No confidential URL/query values
-  should be placed on HTTP by the grantor.
+  for explicitly trusted uncredentialed sources.
 - The only private request fields are validated Authorization and Cookie, each
   bounded to 2 KiB and permitted only for an HTTPS initial origin. Forward them
   on same-origin redirects, but discard for the entire remaining chain at the
@@ -43,11 +54,16 @@ a DNS refresh, library integration or cloud fallback.
   redirects (301, 302, 303, 307, 308), requiring exactly one valid Location. Never
   consume redirect bodies. No response mutation of the grant.
 - Use the established Hyper [HTTP/1 codec](https://www.rfc-editor.org/rfc/rfc9112).
-  Accept 200 only, no content coding and explicit fixed-length or plain chunked
-  framing. Hyper normalizes Transfer-Encoding over Content-Length per RFC 9112;
-  no second parser, connection reuse or forwarded response makes that precedence
-  ambiguous. Close-delimited input is rejected because abrupt EOF could be
-  mistaken for completion. Invalid framing and premature EOF fail closed. The
+  Accept 200 only, no content coding, and exactly one decimal Content-Length or
+  one plain `chunked` Transfer-Encoding in **Hyper's parsed header map**. Hyper
+  trims field-edge whitespace and applies RFC 9112 precedence: when transfer
+  encoding is present it removes Content-Length, so a raw mixed CL+TE response
+  may be accepted as one chunked response, subject to the chunked body limit.
+  Duplicate lengths (even equal) and comma lists are rejected when visible on
+  the parsed map; Hyper may instead reject invalid or conflicting lengths first.
+  We do not inspect raw lines or reparse framing; no connection reuse or response
+  forwarding occurs. Close-delimited input is rejected because abrupt EOF could
+  be mistaken for completion. Invalid framing and premature EOF fail closed. The
   byte ceiling applies to decoded HTTP body data, not framing overhead; don't
   equate fetched bytes with codec completion or presentation evidence. No range,
   seek, manifest/segment, ICY or media codec support in this transport slice.

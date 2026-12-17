@@ -324,6 +324,9 @@ impl HttpSource {
                     let headers = response.headers();
                     let mut length = headers.get_all(CONTENT_LENGTH).iter();
                     let mut encoding = headers.get_all(TRANSFER_ENCODING).iter();
+                    // Inspect only Hyper's parsed headers. It trims field-edge
+                    // whitespace and removes Content-Length when TE is present.
+                    // Never recover raw framing or attempt a second parse.
                     // Close-delimited responses cannot distinguish truncation
                     // from normal completion. Require explicit framing instead.
                     let framed = match (length.next(), encoding.next()) {

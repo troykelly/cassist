@@ -217,16 +217,72 @@ async fn transfer_encoding_precedence_decodes_one_body_and_never_reuses_socket()
     // Hyper normalizes Content-Length away when Transfer-Encoding is present
     // per RFC 9112. We consume exactly its one chunked body and close.
     let (listener, origin) = listener().await;
-    let grant = source(&origin, vec![rule(&origin)], 16);
+    let grant = source(&origin, vec![rule(&origin)], 2);
     let server = tokio::spawn(async move {
-        answer(&listener, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n").await;
+        for (chunk, advertised) in [("2\r\nok", 999), ("3\r\nbad", 0), ("2\r\nok", 0)] {
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {advertised}\r\nTransfer-Encoding: \tchunked \t\r\n\r\n{chunk}\r\n0\r\n\r\n");
+            let (mut socket, _) = answer(&listener, response.as_bytes()).await;
+            assert_eq!(
+                timeout(Duration::from_secs(2), socket.read(&mut [0]))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+        }
     });
-    let mut read = grant.open().await.unwrap();
-    let mut dst = [0; 8];
-    assert_eq!(read.read(&mut dst).await, Ok(2));
-    assert_eq!(&dst[..2], b"ok");
-    assert_eq!(read.read(&mut dst).await, Ok(0));
+    for succeeds in [true, false, true] {
+        let mut read = grant.open().await.unwrap();
+        let mut dst = [0x55; 8];
+        if succeeds {
+            assert_eq!(read.read(&mut dst).await, Ok(2));
+            assert_eq!(&dst[..2], b"ok");
+            assert_eq!(read.read(&mut dst).await, Ok(0));
+        } else {
+            assert_eq!(read.read(&mut dst).await, Err(Error::BodyLimit));
+            assert_eq!(dst, [0x55; 8]);
+            assert_eq!(read.read(&mut dst).await, Err(Error::Closed));
+        }
+    }
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn normalized_content_length_requires_one_decimal_value_and_checks_its_limit() {
+    for (length_fields, expected) in [
+        ("Content-Length: \t2 \t\r\n", None),
+        ("Content-Length: \t3 \t\r\n", Some(Error::BodyLimit)),
+        (
+            "Content-Length: 2\r\nContent-Length: 2\r\n",
+            Some(Error::Response),
+        ),
+        (
+            "Content-Length: 2\r\nContent-Length: 3\r\n",
+            Some(Error::Transport),
+        ),
+        ("Content-Length: 2, 2\r\n", Some(Error::Response)),
+    ] {
+        let (listener, origin) = listener().await;
+        let grant = source(&origin, vec![rule(&origin)], 2);
+        let response = format!("HTTP/1.1 200 OK\r\n{length_fields}\r\nok");
+        let server = tokio::spawn(async move {
+            answer(&listener, response.as_bytes()).await;
+        });
+        match (grant.open().await, expected) {
+            (Err(actual), Some(expected)) => assert_eq!(actual, expected),
+            (Ok(mut read), None) => {
+                let mut dst = [0; 8];
+                assert_eq!(read.read(&mut dst).await, Ok(2));
+                assert_eq!(&dst[..2], b"ok");
+                assert_eq!(read.read(&mut dst).await, Ok(0));
+            }
+            (result, expected) => panic!(
+                "unexpected synthetic framing result: {:?}; expected {expected:?}",
+                result.err()
+            ),
+        }
+        server.await.unwrap();
+    }
 }
 
 #[tokio::test]
