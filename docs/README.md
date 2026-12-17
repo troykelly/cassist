@@ -1,7 +1,8 @@
 # Cast Assist requirements
 
 These are targets, not claims of implementation. See [architecture](architecture.md)
-for non-negotiable behavior and [development](development.md) for tools and sources.
+for non-negotiable behavior, [development](development.md) for tools and sources,
+and [releases](releases.md) for versioning, deployment and publication rules.
 
 ## Audio MVP
 
