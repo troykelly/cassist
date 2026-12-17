@@ -6,10 +6,13 @@
 #![forbid(unsafe_code)]
 
 pub mod abs_progress;
+pub mod announcement;
 pub mod cast_discovery;
 pub mod file_source;
 pub mod graph;
 pub mod processing;
+pub mod rtp;
+pub mod sleep_timer;
 
 use std::{
     collections::VecDeque,

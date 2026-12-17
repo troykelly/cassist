@@ -50,11 +50,12 @@ encoder, transport, sink queue or clock.
   counts. No stale scratch suffix is read or exposed. The chained gain/mix test
   checks every output sample for 4, 1 and 3 frames in that order with channel
   expansion and contraction, changing PCM and both direct scratch and bus inputs.
-- **Integration outstanding:** build the descriptor and plan from a topology
-  candidate and publish them together at the graph's boundary, retiring the old
-  plan off the render thread. The current public graph API commits topology
-  before descriptors can be validated. Do not use a plan's numeric revision as
-  proof that it belongs to a given graph or publish topology and plan separately.
+- **Integration:** `graph::processing_graph` compiles from the private validated
+  candidate and publishes topology and plan together, retiring the old pair
+  off the render thread. The [publication contract](graph.md) requires source
+  bindings from the active block handle and rejects a transaction if either
+  topology or descriptors are invalid. The standalone plan API is not a graph
+  attachment mechanism; numeric revisions alone do not prove graph identity.
 
 ## Bounds and evidence
 
