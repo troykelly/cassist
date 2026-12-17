@@ -1,0 +1,311 @@
+//! Post-primary PCM announcement stage for an existing live bus.
+//!
+//! Feed the same programme frame range and interleaved PCM that would otherwise
+//! go to the encoder. This stage does not own the clock, sources, or playback.
+//! Serialize commands and rendering on the same owner; the next sample is the
+//! boundary for all commands. Tokens guard engine lifetime, not authentication.
+
+use std::{
+    num::{NonZeroU32, NonZeroUsize},
+    ops::Range,
+};
+
+/// Process-local handle to the current attachment of one live session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveSession(u64);
+
+/// Process-local handle to one announcement, never recycled with its slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Announcement(u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Capacity,
+    AlreadyLive,
+    StaleSession,
+    StaleAnnouncement,
+    InvalidBlock,
+    UnexpectedFrame,
+    InvalidGain,
+    InvalidClip,
+    IdentityExhausted,
+}
+
+/// Allocation and runtime limits in the live bus's already-decoded PCM format.
+pub struct Limits {
+    pub channels: NonZeroUsize,
+    pub max_block_frames: NonZeroUsize,
+    pub max_announcements: NonZeroUsize,
+    pub max_clip_frames: NonZeroUsize,
+    /// Steps to the new target when the programme gets quieter.
+    pub attack_frames: NonZeroU32,
+    /// Steps to the new target when the programme gets louder.
+    pub release_frames: NonZeroU32,
+}
+
+struct Playback {
+    handle: Announcement,
+    duck: f32,
+    offset: usize,
+    end: usize,
+}
+
+struct Slot {
+    pcm: Vec<f32>,
+    playing: Option<Playback>,
+}
+
+struct Envelope {
+    from: f32,
+    current: f32,
+    target: f32,
+    elapsed: u32,
+    steps: u32,
+}
+
+impl Envelope {
+    fn unity() -> Self {
+        Self {
+            from: 1.0,
+            current: 1.0,
+            target: 1.0,
+            elapsed: 0,
+            steps: 0,
+        }
+    }
+
+    fn retarget(&mut self, target: f32, limits: &Limits) {
+        if target == self.target {
+            return;
+        }
+        self.from = self.current;
+        self.target = target;
+        self.elapsed = 0;
+        self.steps = if target == self.current {
+            0
+        } else if target < self.current {
+            limits.attack_frames.get()
+        } else {
+            limits.release_frames.get()
+        };
+    }
+
+    fn apply(&mut self, channels: usize, pcm: &mut [f32]) {
+        let ramp_frames = ((self.steps - self.elapsed) as usize).min(pcm.len() / channels);
+        let (ramp, steady) = pcm.split_at_mut(ramp_frames * channels);
+        if ramp_frames != 0 {
+            let slope = (self.target - self.from) / self.steps as f32;
+            for frame in ramp.chunks_exact_mut(channels) {
+                self.elapsed += 1;
+                self.current = if self.elapsed == self.steps {
+                    self.target
+                } else {
+                    (self.from + slope * self.elapsed as f32)
+                        .clamp(self.from.min(self.target), self.from.max(self.target))
+                };
+                for sample in frame {
+                    *sample *= self.current;
+                }
+            }
+        }
+        if self.current != 1.0 {
+            for sample in steady {
+                *sample *= self.current;
+            }
+        }
+    }
+}
+
+/// Bounded live overlay processor. Allocation occurs at construction, not on
+/// clip admission or during render. One slot stores one complete short clip.
+pub struct Mixer {
+    limits: Limits,
+    slots: Vec<Slot>,
+    envelope: Envelope,
+    session: Option<LiveSession>,
+    head: u64,
+}
+
+impl Mixer {
+    pub fn new(limits: Limits) -> Result<Self, Error> {
+        let slot_samples = limits
+            .max_clip_frames
+            .get()
+            .checked_mul(limits.channels.get())
+            .ok_or(Error::Capacity)?;
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(limits.max_announcements.get())
+            .map_err(|_| Error::Capacity)?;
+        for _ in 0..limits.max_announcements.get() {
+            let mut pcm = Vec::new();
+            pcm.try_reserve_exact(slot_samples)
+                .map_err(|_| Error::Capacity)?;
+            slots.push(Slot { pcm, playing: None });
+        }
+        Ok(Self {
+            limits,
+            slots,
+            envelope: Envelope::unity(),
+            session: None,
+            head: 0,
+        })
+    }
+
+    /// Attach to an existing live session at its render head. This operation
+    /// never takes over another attachment or starts a programme.
+    pub fn begin_live(&mut self, start_frame: u64) -> Result<LiveSession, Error> {
+        if self.session.is_some() {
+            return Err(Error::AlreadyLive);
+        }
+        let session = LiveSession(super::identity().map_err(|_| Error::IdentityExhausted)?);
+        self.session = Some(session);
+        self.head = start_frame;
+        Ok(session)
+    }
+
+    /// Detach only the matching session. Its clips and duck envelope must not
+    /// carry into the next session. Does not stop any external playback.
+    pub fn end_live(&mut self, session: LiveSession) -> Result<(), Error> {
+        self.interrupt(session)?;
+        self.envelope = Envelope::unity();
+        self.session = None;
+        Ok(())
+    }
+
+    /// Drop all clips for the matching live session (for example on device
+    /// loss). Release the duck starting at the next sample; keep rendering the
+    /// clock through receiver outages if the session stays live.
+    pub fn interrupt(&mut self, session: LiveSession) -> Result<(), Error> {
+        self.check_live(session)?;
+        for slot in &mut self.slots {
+            slot.playing = None;
+            slot.pcm.clear();
+        }
+        Ok(())
+    }
+
+    /// Admit already-authorized local PCM starting at the next render frame.
+    /// Duck is the programme multiplier, between 0 (silent) and 1 (unchanged).
+    /// Overlap uses the minimum multiplier, not a product of multipliers.
+    pub fn announce(
+        &mut self,
+        session: LiveSession,
+        duck: f32,
+        pcm: &[f32],
+    ) -> Result<Announcement, Error> {
+        self.check_live(session)?;
+        if !(0.0..=1.0).contains(&duck) {
+            return Err(Error::InvalidGain);
+        }
+        let channels = self.limits.channels.get();
+        if pcm.is_empty()
+            || pcm.len() / channels > self.limits.max_clip_frames.get()
+            || pcm.len() / channels * channels != pcm.len()
+        {
+            return Err(Error::InvalidClip);
+        }
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.playing.is_none())
+            .ok_or(Error::Capacity)?;
+        if pcm.iter().any(|x| !(-1.0..=1.0).contains(x)) {
+            return Err(Error::InvalidClip);
+        }
+        let handle = Announcement(super::identity().map_err(|_| Error::IdentityExhausted)?);
+        slot.pcm.extend_from_slice(pcm);
+        slot.playing = Some(Playback {
+            handle,
+            duck,
+            offset: 0,
+            end: pcm.len(),
+        });
+        Ok(handle)
+    }
+
+    /// Drop only the specified clip at the next boundary. Stale operations
+    /// fail without modifying state, including during slot or session reuse.
+    pub fn cancel(&mut self, session: LiveSession, id: Announcement) -> Result<(), Error> {
+        self.check_live(session)?;
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.playing.as_ref().is_some_and(|clip| clip.handle == id))
+            .ok_or(Error::StaleAnnouncement)?;
+        slot.playing = None;
+        slot.pcm.clear();
+        Ok(())
+    }
+
+    /// Drop invalidated queued PCM exactly as on cancellation. Failures before
+    /// admission should not call `announce` and never affect the live bus.
+    pub fn source_failed(&mut self, session: LiveSession, id: Announcement) -> Result<(), Error> {
+        self.cancel(session, id)
+    }
+
+    /// Apply duck to the supplied live contribution and add active clip PCM.
+    /// PCM is finite interleaved `f32`; output preserves floating-point headroom
+    /// (limit once downstream, after all contributions). Invalid ranges leave
+    /// both state and PCM untouched. Call even on silence or during device loss.
+    pub fn mix(
+        &mut self,
+        session: LiveSession,
+        frames: Range<u64>,
+        pcm: &mut [f32],
+    ) -> Result<(), Error> {
+        self.check_live(session)?;
+        let channels = self.limits.channels.get();
+        let frame_count = pcm.len() / channels;
+        if frame_count == 0
+            || frame_count > self.limits.max_block_frames.get()
+            || frame_count * channels != pcm.len()
+            || frames.end.checked_sub(frames.start) != Some(frame_count as u64)
+        {
+            return Err(Error::InvalidBlock);
+        }
+        if frames.start != self.head {
+            return Err(Error::UnexpectedFrame);
+        }
+        let mut remaining = pcm;
+        while !remaining.is_empty() {
+            // Each span ends at the next clip boundary or the end of this
+            // render block. Retarget only on a change to the deepest duck.
+            let mut target = 1.0_f32;
+            let mut span = remaining.len();
+            for slot in &self.slots {
+                if let Some(clip) = &slot.playing {
+                    target = target.min(clip.duck);
+                    span = span.min(clip.end - clip.offset);
+                }
+            }
+            self.envelope.retarget(target, &self.limits);
+            let (block, tail) = remaining.split_at_mut(span);
+            self.envelope.apply(channels, block);
+            for slot in &mut self.slots {
+                if let Some(clip) = &mut slot.playing {
+                    let end = clip.offset + span;
+                    for (out, &sample) in block.iter_mut().zip(&slot.pcm[clip.offset..end]) {
+                        *out += sample;
+                    }
+                    clip.offset = end;
+                    if end == clip.end {
+                        slot.playing = None;
+                        slot.pcm.clear();
+                    }
+                }
+            }
+            remaining = tail;
+        }
+        self.head = frames.end;
+        Ok(())
+    }
+
+    fn check_live(&self, session: LiveSession) -> Result<(), Error> {
+        if self.session == Some(session) {
+            Ok(())
+        } else {
+            Err(Error::StaleSession)
+        }
+    }
+}

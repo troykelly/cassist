@@ -2,11 +2,12 @@
 
 Open the repository root with Dev Containers. Use only a trusted checkout:
 the baseline mounts the Docker socket. Never pass private provider settings to
-build contexts, labs or CI. Use `bin/check` from the root (Git, Python 3, Bash,
-Docker Compose v2.30+ with `--no-env-resolution`). CI also runs ShellCheck and
-links both macOS targets. Component instructions follow the [scoped AGENTS.md
-convention](https://developers.openai.com/codex/guides/agents-md); keep them
-short, executable and current. No product manifests until implementation.
+build contexts, labs or CI. Use `bin/check` from the root (Git, Python 3.13+,
+Bash, Docker Compose v2.30+ with `--no-env-resolution`, uv and Rust with
+rustfmt and Clippy). CI pins Python 3.13.5, Rust 1.100.0 and the uv install
+from the [tool versions](../.devcontainer/tool-versions.sh). Component
+instructions follow the [scoped AGENTS.md convention](https://developers.openai.com/codex/guides/agents-md);
+keep them short, executable and current.
 
 Allow concurrent Rust builds, Home Assistant and development services on both
 hosts. Inherit the host CPU allocation; cap memory at 32 GiB, shared memory
@@ -21,7 +22,49 @@ choosing an emulator. Use a dedicated device runner if unavailable.
 Use a project-only 1Password service account for development. Never share
 the developer account with CI. The `cassist-ci` GitHub environment is restricted
 to `main`; only trusted jobs that actually need credentials may select it.
-The scaffold workflow needs none. Never inject credentials into PR builds.
+The validation workflow needs none. Never inject credentials into PR builds.
+
+## Required change checks
+
+`bin/check` preserves the scaffold checks and runs the CalVer and Android
+version reservation tests, release authority and inventory tests, synthetic
+sync-lab tests, the offline Emby matrix checker and its tests,
+OpenAPI/generated-client contract tests, and the engine timeline, graph,
+file-source and PCM reuse suites. Engine
+formatting, Clippy (warnings denied), debug tests and release tests use the
+workspace; Cargo lint, test and build commands use the committed lockfile offline.
+The root check verifies Cargo discovers each listed engine suite, so an
+accidentally omitted module cannot pass with reduced coverage. Run
+`cargo fetch --locked` before the root check on a cold development machine; CI
+fetches only the targets it will test or build. The Emby checks never fetch the
+upstream reference or contact a service.
+The API runner may download locked public dependencies on a cold cache. It
+does not need a running service, credentials or generated files in the checkout.
+CI also runs ShellCheck. Missing checks are errors; merge prerequisite features
+before enabling their checks on `main`.
+
+For focused checks from the repository root:
+
+```sh
+python3 -B -m unittest -v release.test_android release.test_versions
+python3 -B -m unittest -v release.authority.test_policy
+python3 -B -m unittest -v release.inventory.test_preflight
+python3 -B -m unittest discover -s tools/sync-lab -v
+python3 -B docs/emby/check_parity.py
+python3 -B docs/emby/test_check_parity.py
+api/v1/tests/check
+cargo fmt --all -- --check
+cargo clippy --locked --offline --workspace --all-targets -- -D warnings
+cargo test --locked --offline --workspace
+cargo test --locked --offline --workspace --release
+```
+
+The release tests use local fixtures, not live GitHub evidence or release
+preflight. Sync-lab tests use synthetic measurements, not physical devices.
+Neither those tests nor engine unit tests establish audible skew, drift, rejoin
+or load performance.
+Follow the [physical measurement gate](architecture.md#synchronisation-is-a-release-requirement)
+before claiming synchronised hardware support.
 
 ## Google Cast SDK registration
 
@@ -59,12 +102,20 @@ Use system Chromium for browser work. Add Playwright or Puppeteer as a local
 test dependency only when a project needs it. This avoids global CLI conflicts
 and a second browser download on every fresh container.
 
-Linux links x86-64 and ARM64 (including Pi OS 64-bit); Darwin object
-compilation is not linking. Use a Mac with Xcode Command Line Tools and the
-[Apple SDK](https://doc.rust-lang.org/rustc/platform-support/apple-darwin.html)
-for the final links. Add both Darwin targets with `rustup target add
-aarch64-apple-darwin x86_64-apple-darwin`. Execute on target hardware before
-release. Each native dependency needs matching target libraries.
+CI runs release engine builds on Linux for `aarch64-unknown-linux-gnu` and
+`x86_64-unknown-linux-gnu`, and on macOS for `aarch64-apple-darwin` and
+`x86_64-apple-darwin`. For each target, install its Rust standard library with
+`rustup target add <triple>`, fetch dependencies with
+`cargo fetch --locked --target <triple>`, and run
+`cargo build --locked --offline --workspace --release --target <triple>`.
+CI also executes release engine tests on the native macOS runner and links
+standalone executable probes for both Darwin targets with `bin/check-toolchain`.
+
+Library builds are not final product executable links. Use the matching Linux
+linker and sysroot (including for Pi OS 64-bit), or a Mac with Xcode Command
+Line Tools and the [Apple SDK](https://doc.rust-lang.org/rustc/platform-support/apple-darwin.html)
+for the final links. Each native dependency needs matching target libraries.
+Execute on target hardware before release.
 
 ## Android
 
