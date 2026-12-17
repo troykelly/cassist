@@ -2,12 +2,19 @@ package app.cassist.android;
 
 import android.net.Network;
 import android.os.SystemClock;
+import android.util.JsonReader;
+import android.util.JsonToken;
 import java.io.IOException;
+import java.io.StringReader;
+import java.nio.ByteBuffer;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import java.math.BigInteger;
 import java.net.Proxy;
 import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.HashMap;
@@ -68,8 +75,8 @@ final class LanApi {
         this.base = new OkHttpClient.Builder().proxy(Proxy.NO_PROXY).followRedirects(false)
                 .followSslRedirects(false).retryOnConnectionFailure(false)
                 .socketFactory(network.getSocketFactory()).dns(host -> Trust.localOnly(network.getAllByName(host)))
-                .protocols(List.of(Protocol.HTTP_1_1))
-                .connectionSpecs(List.of(new ConnectionSpec.Builder(true)
+                .protocols(Collections.singletonList(Protocol.HTTP_1_1))
+                .connectionSpecs(Collections.singletonList(new ConnectionSpec.Builder(true)
                         .tlsVersions(TlsVersion.TLS_1_3, TlsVersion.TLS_1_2)
                         .cipherSuites(CipherSuite.TLS_AES_128_GCM_SHA256, CipherSuite.TLS_AES_256_GCM_SHA384,
                                 CipherSuite.TLS_CHACHA20_POLY1305_SHA256,
@@ -131,7 +138,46 @@ final class LanApi {
                 || response.body() == null || response.body().contentLength() > 65536) throw new IOException("Invalid response");
         var source = response.body().source();
         if (source.request(65537)) throw new IOException("Response too large");
-        return new JSONObject(source.readUtf8());
+        String text = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(source.readByteArray())).toString();
+        try (JsonReader reader = new JsonReader(new StringReader(text))) {
+            Object value = readValue(reader, 0);
+            if (!(value instanceof JSONObject) || reader.peek() != JsonToken.END_DOCUMENT)
+                throw new JSONException("Expected one response object");
+            return (JSONObject) value;
+        } catch (IllegalStateException malformed) { throw new JSONException("Invalid response JSON"); }
+    }
+
+    private static Object readValue(JsonReader reader, int depth) throws IOException, JSONException {
+        if (depth > 12) throw new JSONException("Response nesting exceeds limit");
+        switch (reader.peek()) {
+            case BEGIN_OBJECT:
+                JSONObject object = new JSONObject();
+                reader.beginObject();
+                while (reader.hasNext()) {
+                    String key = reader.nextName();
+                    if (object.has(key)) throw new JSONException("Duplicate response field");
+                    object.put(key, readValue(reader, depth + 1));
+                }
+                reader.endObject();
+                return object;
+            case BEGIN_ARRAY:
+                JSONArray array = new JSONArray();
+                reader.beginArray();
+                while (reader.hasNext()) array.put(readValue(reader, depth + 1));
+                reader.endArray();
+                return array;
+            case STRING: return reader.nextString();
+            case BOOLEAN: return reader.nextBoolean();
+            case NULL: reader.nextNull(); return JSONObject.NULL;
+            case NUMBER:
+                String number = reader.nextString();
+                // Only integral protocol fields are consumed. Preserve other JSON
+                // numbers as an uninterpreted value that cannot be mistaken for text.
+                try { return Long.valueOf(number); }
+                catch (NumberFormatException invalid) { return new Object(); }
+            default: throw new JSONException("Invalid response value");
+        }
     }
 
     static JSONObject redemption(Trust.Envelope envelope) throws JSONException {
@@ -185,7 +231,7 @@ final class LanApi {
         if (state.equals("stopped") ? active != null || generation != null
                 : active == null || generation == null || !seen.contains(active)) throw new JSONException("Invalid selection");
         return new Session(id, revision, cursor(s, "cursor"), state, active, generation,
-                Boolean.TRUE.equals(s.opt("controlAllowed")), List.copyOf(queue));
+                Boolean.TRUE.equals(s.opt("controlAllowed")), Collections.unmodifiableList(queue));
     }
 
     Map<String, String> sourceNames(Session snapshot) throws IOException, JSONException, GeneralSecurityException {
@@ -212,7 +258,7 @@ final class LanApi {
             after = cursor(page, "nextCursor");
             if (!cursors.add(after)) throw new JSONException("Repeated catalogue cursor");
         }
-        return Map.copyOf(names);
+        return Collections.unmodifiableMap(names);
     }
 
     boolean invalidated(Session session) throws IOException, JSONException, GeneralSecurityException {
@@ -322,6 +368,6 @@ final class LanApi {
             if (!unique.add(id)) throw new JSONException("Duplicate ID");
             out.add(id);
         }
-        return List.copyOf(out);
+        return Collections.unmodifiableList(out);
     }
 }

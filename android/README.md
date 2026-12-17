@@ -40,8 +40,9 @@ checksums. No SDK, proprietary Cast library, media or signing material is bundle
   engine age and client monotonic request start. Foreground reads use at most
   one change and one evidence poll per second per selected session. Link failure
   triggers bounded jittered backoff; revocation/trust failure stops auto-retry.
-- A scrolling single column preserves large font and keyboard order; the pair
-  button sits above the IME. No duration is present in v1, so the UI shows
+- Landscape places session and controls in two columns when they fit. A scrolling
+  single column preserves large font and keyboard order elsewhere; the pair button
+  sits above the IME. No duration is present in v1, so the UI shows
   elapsed position as text instead of inventing a progress fraction. No target
   group status, browse, editing, seek, sync, or production capability is claimed.
 

@@ -3,8 +3,10 @@ package app.cassist.android;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.annotation.SuppressLint;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Typeface;
@@ -47,7 +49,11 @@ public final class MainActivity extends Activity {
     private NsdManager.DiscoveryListener search;
     private int resolveEpoch;
     private Controller controller;
-    private LinearLayout root, body, footer;
+    private LinearLayout root, body, footer, content;
+    private ScrollView scrolling;
+    private TextView heading;
+    private String statusAnnounced;
+    private String recoverFocusTag;
     private boolean started, discovery, searching, discoveryDenied, restoredAccess, playingScreen, queueScreen, resolving, pairingInFlight;
     private String discoveryNotice = "";
     private LanApi.View player;
@@ -241,9 +247,9 @@ public final class MainActivity extends Activity {
         else if (!addressHint.isEmpty()) origin.setText(addressHint);
         TextView fingerprint = type(locked == null ? "Engine key fingerprint: available after import"
                 : "Engine key fingerprint (SHA-256):\n" + lockedPin, 14, MUTED, false);
-        add(body, fingerprint, 8);
         TextView error = type("", 14, CORAL, false); error.setVisibility(View.GONE);
         error.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE); add(body, error, 4);
+        add(body, fingerprint, 8);
         card("We’ll verify the engine first", "We’ll send the one-use grant only if the address and key match the trusted details.", CYAN);
         final Trust.Envelope[] imported = {null};
         Button verify = action(footer, "Verify & pair", true, false, () -> {
@@ -254,7 +260,14 @@ public final class MainActivity extends Activity {
         Runnable validate = () -> {
             boolean valid = imported[0] != null && origin.getText().toString().equals(imported[0].origin.text);
             verify.setEnabled(valid);
-            if (imported[0] != null && !valid) error(error, "Use the exact HTTPS address issued by your operator.");
+            String value = origin.getText().toString();
+            boolean canonical = value.isEmpty();
+            if (!canonical) {
+                try { Trust.Origin.parse(value); canonical = true; }
+                catch (IllegalArgumentException invalid) { /* Keep the inline instruction. */ }
+            }
+            if (!canonical || (imported[0] != null && !valid))
+                error(error, "Use the exact HTTPS address issued by your operator.");
             else if (imported[0] != null || envelope.getText().length() == 0) error(error, "");
         };
         watch(origin, validate);
@@ -274,6 +287,8 @@ public final class MainActivity extends Activity {
             validate.run();
         });
         action(body, "Back to engines", false, true, this::findEngines);
+        foot("No account or internet required.");
+        if (!notice.isEmpty()) focusHeading();
     }
 
     void pairWaiting() {
@@ -290,6 +305,7 @@ public final class MainActivity extends Activity {
             add(body, type(details.origin.text, 14, MUTED, false), 10);
             action(body, "Verify same address again", true, true, () -> controller.pair(details, hint));
             action(body, "Back to engines", false, true, this::findEngines);
+            focusHeading();
         } else pairForm(hint, message, details.origin, details.pin, "");
     }
 
@@ -302,14 +318,20 @@ public final class MainActivity extends Activity {
                 && view.engine().equals(player.engine()) && view.observed() == player.observed()
                 && view.control() == player.control() && view.temporarilyUnavailable() == player.temporarilyUnavailable()
                 && view.queue().equals(player.queue()) && (view.seconds() == null) == (player.seconds() == null)) {
+            Long previousSeconds = player.seconds();
             player = view;
-            if (position != null && view.seconds() != null) position.setText(time(view.seconds()));
+            if (position != null && view.seconds() != null && !view.seconds().equals(previousSeconds)) updatePosition(view.seconds());
             return;
         }
+        View previousFocus = playingScreen ? getCurrentFocus() : null;
+        Object focusTag = previousFocus == null ? null : previousFocus.getTag();
+        if (focusTag instanceof String) recoverFocusTag = (String) focusTag;
+        int scrollY = playingScreen && scrolling != null ? scrolling.getScrollY() : 0;
         stopSearch(); playingScreen = true; discovery = false; player = view; playbackNote = note; playbackBusy = busy;
         position = null;
-        screen("02 / LOCAL PLAYBACK", "Now playing", view == null ? null : view.engine());
         boolean stale = view != null && view.state().startsWith("last-");
+        boolean split = view != null && !view.state().equals("stopped") && widePlayback();
+        screen("02 / LOCAL PLAYBACK", "Now playing", view == null ? null : view.engine(), split);
         if (view == null) {
             if (busy) card("Checking playback…", "Getting a current session snapshot from the engine.", CYAN);
             else card("Playback unavailable", "A current engine snapshot is not available.", AMBER);
@@ -324,17 +346,20 @@ public final class MainActivity extends Activity {
             if (!stale) {
                 add(body, type(view.observed() ? "• Programme playback observed" : "Playback evidence unavailable or stale", 15,
                         view.observed() ? CYAN : AMBER, true), 12);
+                if (split) rightColumn();
                 if (view.observed() && view.seconds() != null) {
                     add(body, label("LAST OBSERVED POSITION", CYAN), 12);
-                    position = type(time(view.seconds()), 17, TEXT, false); add(body, position, 0);
+                    position = type(time(view.seconds()), 17, TEXT, false);
+                    updatePosition(view.seconds()); add(body, position, 0);
                 }
             }
         }
+        if (stale && split) rightColumn();
         if (note != null && !note.isEmpty()) card("Playback status", note, AMBER);
         if (view != null && (view.control() || view.temporarilyUnavailable())) {
             String actionName = view.state().endsWith("playing") ? "Pause" : "Play";
-            action(body, actionName + (busy || view.temporarilyUnavailable() ? " unavailable" : ""), true,
-                    !stale && !busy && view.control(), playPause);
+            action(body, actionName + (busy ? " pending" : stale || view.temporarilyUnavailable() ? " unavailable" : ""), true,
+                    !stale && !busy && view.control(), playPause).setTag("play-pause");
         }
         if (view != null && view.temporarilyUnavailable())
             add(body, type("Engine session control is temporarily unavailable.", 14, AMBER, false), 8);
@@ -342,6 +367,43 @@ public final class MainActivity extends Activity {
         if (!busy) action(body, stale || view == null ? "Reconnect & refresh" : "Refresh", stale || view == null, true, refresh);
         if (controller != null && !busy) action(body, "Forget this engine", false, true, this::confirmForget);
         foot("Controls apply to the engine session. No account or internet required.");
+        if (scrollY != 0) scrolling.post(() -> scrolling.scrollTo(0, scrollY));
+        if (recoverFocusTag != null) {
+            View replacement = root.findViewWithTag(recoverFocusTag);
+            if (replacement != null && replacement.isEnabled()) {
+                replacement.requestFocus(); recoverFocusTag = null;
+            } else if (!busy) { focusHeading(); recoverFocusTag = null; }
+        }
+        if (note != null && !note.equals(statusAnnounced)) {
+            root.announceForAccessibility(note);
+            statusAnnounced = note;
+        } else if (note == null) statusAnnounced = null;
+    }
+
+    private void updatePosition(long seconds) {
+        position.setText(time(seconds));
+        position.setContentDescription("Last observed position: " + seconds / 60 + " minutes, " + seconds % 60 + " seconds");
+    }
+
+    private boolean widePlayback() {
+        Configuration config = getResources().getConfiguration();
+        return config.orientation == Configuration.ORIENTATION_LANDSCAPE && config.screenWidthDp >= 600
+                && config.fontScale <= 1.2f;
+    }
+
+    private void rightColumn() {
+        View divider = new View(this);
+        divider.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        divider.setBackgroundColor(EDGE);
+        LinearLayout.LayoutParams line = new LinearLayout.LayoutParams(dp(1), -1);
+        line.setMargins(dp(18), 0, dp(18), 0); content.addView(divider, line);
+        body = new LinearLayout(this); body.setOrientation(LinearLayout.VERTICAL);
+        content.addView(body, new LinearLayout.LayoutParams(0, -2, 1));
+    }
+
+    private void focusHeading() {
+        heading.setFocusableInTouchMode(true);
+        heading.requestFocus();
     }
 
     private void confirmForget() {
@@ -373,26 +435,34 @@ public final class MainActivity extends Activity {
         return String.format(Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60);
     }
 
-    private void screen(String section, String title, String subtitle) {
+    private void screen(String section, String title, String subtitle) { screen(section, title, subtitle, false); }
+
+    @SuppressLint("NewApi") // The insets callback is installed only on API 30+.
+    private void screen(String section, String title, String subtitle, boolean split) {
         root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL); root.setBackgroundColor(BACK);
-        root.setOnApplyWindowInsetsListener((v, insets) -> {
+        if (Build.VERSION.SDK_INT >= 30) root.setOnApplyWindowInsetsListener((v, insets) -> {
             var area = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
             v.setPadding(area.left, area.top, area.right, area.bottom);
             return insets;
         });
-        ScrollView scroll = new ScrollView(this); scroll.setFillViewport(true); scroll.setClipToPadding(false);
-        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
-        body = new LinearLayout(this); body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(dp(20), dp(10), dp(20), dp(16)); scroll.addView(body);
+        else root.setFitsSystemWindows(true);
+        scrolling = new ScrollView(this); scrolling.setFillViewport(true); scrolling.setClipToPadding(false);
+        root.addView(scrolling, new LinearLayout.LayoutParams(-1, 0, 1));
+        LinearLayout column = new LinearLayout(this); column.setOrientation(LinearLayout.VERTICAL);
+        column.setPadding(dp(20), dp(10), dp(20), dp(16)); scrolling.addView(column);
         footer = new LinearLayout(this); footer.setOrientation(LinearLayout.VERTICAL);
-        footer.setPadding(dp(20), 0, dp(20), 0); root.addView(footer);
+        footer.setPadding(dp(20), 0, dp(20), dp(8)); root.addView(footer);
         LinearLayout header = new LinearLayout(this); header.setGravity(Gravity.CENTER_VERTICAL);
         header.addView(new SignalBadge(true), new LinearLayout.LayoutParams(dp(36), dp(36)));
         TextView brand = type("Cast Assist", 17, TEXT, true);
         LinearLayout.LayoutParams brandParams = new LinearLayout.LayoutParams(0, -2, 1); brandParams.setMargins(dp(10), 0, dp(10), 0);
-        header.addView(brand, brandParams); header.addView(label("LAN ONLY", CYAN)); add(body, header, 0);
-        add(body, label(section, LIME), 22);
-        TextView heading = type(title, 30, TEXT, true); heading.setAccessibilityHeading(true); add(body, heading, 4);
+        header.addView(brand, brandParams); header.addView(label("LAN ONLY", CYAN)); add(column, header, 0);
+        content = new LinearLayout(this); content.setOrientation(split ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        add(column, content, split ? 10 : 22);
+        body = new LinearLayout(this); body.setOrientation(LinearLayout.VERTICAL);
+        content.addView(body, split ? new LinearLayout.LayoutParams(0, -2, 1) : new LinearLayout.LayoutParams(-1, -2));
+        add(body, label(section, LIME), 0);
+        heading = type(title, 30, TEXT, true); heading.setAccessibilityHeading(true); add(body, heading, 4);
         if (subtitle != null) add(body, type(subtitle, 15, MUTED, false), 6);
         setContentView(root); root.requestApplyInsets();
     }
@@ -412,10 +482,13 @@ public final class MainActivity extends Activity {
     private EditText field(String label, String hint, boolean secret, int max) {
         EditText input = new EditText(this); input.setId(View.generateViewId()); input.setSaveEnabled(false);
         input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+        input.setImportantForContentCapture(View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS);
+        input.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
         input.setInputType(InputType.TYPE_CLASS_TEXT | (secret ? InputType.TYPE_TEXT_VARIATION_PASSWORD : InputType.TYPE_TEXT_VARIATION_URI));
         input.setSingleLine(true); input.setHint(hint); input.setTextSize(14); input.setMinimumHeight(dp(48));
         input.setTextColor(TEXT); input.setHintTextColor(MUTED); input.setPadding(dp(12), dp(8), dp(12), dp(8));
-        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(max)}); input.setBackground(focusBackground(false));
+        input.setFilters(new InputFilter[]{(source, start, end, destination, replaceStart, replaceEnd) ->
+                destination.length() - (replaceEnd - replaceStart) + (end - start) > max ? "" : null}); input.setBackground(focusBackground(false));
         TextView name = type(label, 14, TEXT, true); name.setLabelFor(input.getId()); add(body, name, 11); add(body, input, 3);
         return input;
     }
@@ -439,7 +512,7 @@ public final class MainActivity extends Activity {
         b.setGravity(Gravity.CENTER_VERTICAL | Gravity.START); b.setPadding(dp(16), dp(8), dp(16), dp(8));
         b.setBackground(focusBackground(primary)); b.setTextColor(new ColorStateList(new int[][]{{-android.R.attr.state_enabled}, {}},
                 new int[]{MUTED, primary ? 0xff172008 : TEXT}));
-        b.setEnabled(enabled); b.setOnClickListener(v -> run.run()); add(parent, b, 10); return b;
+        b.setTag(value); b.setEnabled(enabled); b.setOnClickListener(v -> run.run()); add(parent, b, 10); return b;
     }
 
     private StateListDrawable focusBackground(boolean primary) {

@@ -8,6 +8,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -28,13 +29,14 @@ final class Controller {
     private LanApi.Session current;
     private LanApi.Observation evidence;
     private String selected, instance, title, note;
+    private String acceptedRevision;
     private boolean busy, offline, blocked, commandPending;
     private long retryNotBefore;
     private int epoch;
     private volatile boolean closed;
     private long backoff = 1000;
-    private List<String> queue = List.of();
-    private Map<String, String> names = Map.of();
+    private List<String> queue = Collections.emptyList();
+    private Map<String, String> names = Collections.emptyMap();
     private final Runnable tick = () -> poll(false);
     private final Runnable freshness = this::render;
 
@@ -128,7 +130,7 @@ final class Controller {
         if (credential == null || ui.lanDenied() || closed || SystemClock.elapsedRealtime() < retryNotBefore) return;
         int attempt = ++epoch; currentEpoch = epoch;
         main.removeCallbacks(tick); main.removeCallbacks(freshness);
-        busy = true; offline = false; blocked = false; evidence = null; render();
+        busy = true; offline = current != null; blocked = false; evidence = null; render();
         LanApi.Credential saved = credential;
         String desired = selected;
         worker.execute(() -> {
@@ -138,11 +140,17 @@ final class Controller {
                 List<String> ids = fresh.sessions();
                 String choice = ids.contains(desired == null ? "" : desired) ? desired : ids.size() == 1 ? ids.get(0) : null;
                 LanApi.Session snapshot = choice == null ? null : fresh.session(choice);
-                Map<String, String> labels = snapshot == null ? Map.of() : labels(fresh, snapshot);
+                Map<String, String> labels = snapshot == null ? Collections.emptyMap() : labels(fresh, snapshot);
                 LanApi.Observation observation = snapshot == null || snapshot.active() == null ? null : fresh.observe(snapshot);
                 deliver(attempt, () -> {
-                    if (instance != null && !fresh.engineInstance().equals(instance)) note = commandPending
-                            ? "The engine restarted. The previous action was not confirmed or resent." : "The engine restarted. This is a new snapshot.";
+                    if (instance != null && !fresh.engineInstance().equals(instance)) {
+                        note = commandPending || acceptedRevision != null
+                                ? "The engine restarted. The previous action was not confirmed or resent."
+                                : "The engine restarted. This is a new snapshot.";
+                        acceptedRevision = null;
+                    } else if ("Connection lost or response unavailable. Check your local network and refresh.".equals(note)) {
+                        note = null;
+                    }
                     api = fresh; instance = fresh.engineInstance(); selected = choice;
                     if (ids.size() > 1 && choice == null) {
                         current = null; busy = false; commandPending = false;
@@ -173,7 +181,13 @@ final class Controller {
                 }
                 Map<String, String> labels = snapshot.queue().equals(before.queue()) ? null : labels(client, snapshot);
                 LanApi.Observation observation = snapshot.active() == null ? null : client.observe(snapshot);
-                deliver(attempt, () -> { if (labels != null) names = labels; publish(snapshot, observation); commandPending = false; schedule(1000); });
+                deliver(attempt, () -> {
+                    if (labels != null) names = labels;
+                    if (afterWrite && acceptedRevision != null && !acceptedRevision.equals(snapshot.revision()))
+                        note = "The engine accepted the request, but this snapshot has a different revision. Check the current session.";
+                    acceptedRevision = null;
+                    publish(snapshot, observation); commandPending = false; schedule(1000);
+                });
             } catch (Exception ex) {
                 deliver(attempt, () -> {
                     if (ex instanceof LanApi.Failure f && f.status == 404) { selected = null; refresh(); }
@@ -187,7 +201,7 @@ final class Controller {
         try { return client.sourceNames(snapshot); }
         catch (LanApi.Failure f) { if (f.status == 401 || f.status == 429 || f.status == 503) throw f; }
         catch (Exception invalid) { /* Optional labels do not confer authority. */ }
-        return Map.of();
+        return Collections.emptyMap();
     }
 
     private void publish(LanApi.Session snapshot, LanApi.Observation observation) {
@@ -201,7 +215,7 @@ final class Controller {
                 if (entry.id().equals(snapshot.active())) title = name;
             }
         }
-        queue = List.copyOf(list);
+        queue = Collections.unmodifiableList(list);
         render();
         main.removeCallbacks(freshness);
         if (observation != null && observation.until() > 0)
@@ -218,8 +232,9 @@ final class Controller {
         evidence = null; busy = true; commandPending = true; note = action + " requested. Playback is not confirmed."; render();
         worker.execute(() -> {
             try {
-                client.send(snapshot);
+                LanApi.Receipt receipt = client.send(snapshot);
                 deliver(attempt, () -> {
+                    acceptedRevision = receipt.revision();
                     note = "The engine accepted " + action + " as intent. The audible change is not confirmed.";
                     render(); main.postDelayed(() -> { if (attempt == epoch) poll(true); }, 1000);
                 });
@@ -272,7 +287,7 @@ final class Controller {
             view = new LanApi.View(api.engineLabel(), offline || !coherent ? "last-" + current.state() : current.state(), title,
                     observed, observed ? evidence.seconds() : null, can, api.temporarilyUnavailable(current), queue);
         } else if (credential != null && !busy && !offline && !blocked) {
-            view = new LanApi.View(credential.origin().host, "stopped", "", false, null, false, false, List.of());
+            view = new LanApi.View(credential.origin().host, "stopped", "", false, null, false, false, Collections.emptyList());
         }
         ui.showPlayback(view, note, busy, this::refresh, this::command, ui::showQueue);
     }
@@ -284,7 +299,7 @@ final class Controller {
                 store.clear();
                 deliver(attempt, () -> {
                     credential = null; api = null; current = null; selected = null; instance = null; evidence = null;
-                    queue = List.of(); note = null; retryNotBefore = 0; ui.disconnected("");
+                    queue = Collections.emptyList(); note = null; retryNotBefore = 0; ui.disconnected("");
                 });
             } catch (Exception ex) { deliver(attempt, () -> { note = "Could not remove the saved pairing. Try again."; render(); }); }
         });
@@ -293,7 +308,7 @@ final class Controller {
     void stop() {
         epoch++; currentEpoch = epoch; main.removeCallbacksAndMessages(null); evidence = null;
         if (commandPending) note = "The playback action wasn’t confirmed. It was not resent.";
-        commandPending = false;
+        commandPending = false; acceptedRevision = null;
         busy = false; offline = true;
     }
 
