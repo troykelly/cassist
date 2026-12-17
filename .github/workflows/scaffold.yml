@@ -13,7 +13,7 @@ jobs:
         with:
           persist-credentials: false
       - run: bin/check
-      - run: shellcheck bin/* .devcontainer/android-sdk
+      - run: shellcheck -x bin/* .devcontainer/android-sdk .devcontainer/post-*.sh .devcontainer/test-tools.sh
   macos:
     runs-on: macos-latest
     steps:

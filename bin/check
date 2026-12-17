@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 for script in bin/* .devcontainer/*.sh .devcontainer/android-sdk; do bash -n "$script"; done
+bash .devcontainer/test-tools.sh
 git diff --check
 git diff --cached --check
 for path in .env .env.local .devcontainer/.env .dev.vars android/local.properties .ha/configuration.yaml; do

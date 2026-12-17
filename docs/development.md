@@ -32,8 +32,18 @@ docker run --rm -i cassist-dev bash -s < bin/check-toolchain
 
 This tests the base Dockerfile without mounting the checkout or credentials.
 The Dev Containers features add Node, GitHub CLI and Docker; post-create adds
-uv, pnpm, Wrangler and browser tools. Run `bin/check-toolchain` again after
-rebuild. Linux links x86-64 and ARM64 (including Pi OS 64-bit); Darwin object
+uv/uvx, pnpm, Claude Code and Wrangler. Run `bin/check-toolchain --devcontainer`
+after a rebuild. If the lifecycle hook was skipped, run
+`bash .devcontainer/post-create.sh --tools-only` and retry the probe. This mode
+skips account, Git and shell configuration. The [tool versions](../.devcontainer/tool-versions.sh)
+are install pins and minimums: keep newer working versions on PATH. Provisioning
+fails if required tools cannot be installed or verified.
+
+Use system Chromium for browser work. Add Playwright or Puppeteer as a local
+test dependency only when a project needs it. This avoids global CLI conflicts
+and a second browser download on every fresh container.
+
+Linux links x86-64 and ARM64 (including Pi OS 64-bit); Darwin object
 compilation is not linking. Use a Mac with Xcode Command Line Tools and the
 [Apple SDK](https://doc.rust-lang.org/rustc/platform-support/apple-darwin.html)
 for the final links. Add both Darwin targets with `rustup target add
