@@ -54,7 +54,7 @@ public final class MainActivity extends Activity {
     private TextView heading;
     private String statusAnnounced;
     private String recoverFocusTag;
-    private boolean started, discovery, searching, discoveryDenied, restoredAccess, playingScreen, queueScreen, resolving, pairingInFlight;
+    private boolean started, discovery, searching, discoveryDenied, discoveryFailed, restoredAccess, playingScreen, queueScreen, resolving, pairingInFlight;
     private String discoveryNotice = "";
     private LanApi.View player;
     private String playbackNote;
@@ -121,7 +121,7 @@ public final class MainActivity extends Activity {
     void findEngines() {
         if (lanDenied()) { showPermission(); return; }
         stopSearch(); pairingInFlight = false; discovery = true; playingScreen = false; queueScreen = false; searching = true;
-        discoveryDenied = false; nearby.clear(); showDiscovery();
+        discoveryDenied = false; discoveryFailed = false; nearby.clear(); showDiscovery();
         NsdManager manager = getSystemService(NsdManager.class);
         NsdManager.DiscoveryListener listener = new NsdManager.DiscoveryListener() {
             @Override public void onDiscoveryStarted(String type) {}
@@ -130,7 +130,7 @@ public final class MainActivity extends Activity {
             @Override public void onStartDiscoveryFailed(String type, int error) { main.post(() -> failure(false)); }
             private void failure(boolean denied) {
                 if (search != this) return;
-                stopSearch(); searching = false; discoveryDenied = denied; showDiscovery();
+                discoveryFailure(denied);
             }
             @Override public void onServiceFound(NsdServiceInfo info) {
                 main.post(() -> {
@@ -150,14 +150,18 @@ public final class MainActivity extends Activity {
         };
         search = listener;
         try { manager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener); }
-        catch (SecurityException ex) { searching = false; discoveryDenied = true; stopSearch(); showDiscovery(); }
-        catch (RuntimeException ex) { searching = false; stopSearch(); showDiscovery(); }
+        catch (SecurityException ex) { discoveryFailure(true); }
+        catch (RuntimeException ex) { discoveryFailure(false); }
         main.postDelayed(() -> {
             if (search == listener) {
                 stopSearch(); searching = false;
                 if (nearby.isEmpty()) showDiscovery();
             }
         }, 5000);
+    }
+
+    void discoveryFailure(boolean denied) {
+        stopSearch(); searching = false; discoveryDenied = denied; discoveryFailed = !denied; showDiscovery();
     }
 
     void stopSearch() {
@@ -181,13 +185,17 @@ public final class MainActivity extends Activity {
             screen("01 / LOCAL CONNECTION", "Can’t search for nearby engines", "Nearby discovery isn’t allowed, but you can try a direct address.");
             card("Connect by address", "Use the pairing details from your engine operator.", CYAN);
             action(body, "Manage discovery access", false, true, this::settings);
+        } else if (discoveryFailed) {
+            screen("01 / LOCAL CONNECTION", "Nearby search unavailable", "Android could not start discovery. Local connections may still work.");
+            card("Connect by address", "Use the pairing details from your engine operator.", CYAN);
+            action(body, "Search again", false, true, this::findEngines);
         } else {
             screen("01 / LOCAL CONNECTION", "No engines found nearby", "Check that your phone and engine are on the same local network.");
             card("Discovery can be blocked", "You can connect without discovery.", CYAN);
             action(body, "Search again", true, true, this::findEngines);
         }
         if (!discoveryNotice.isEmpty()) card("Local connection", discoveryNotice, AMBER);
-        action(body, "Enter engine address", discoveryDenied, true, () -> showPair(""));
+        action(body, "Enter engine address", discoveryDenied || discoveryFailed, true, () -> showPair(""));
         foot("No account or internet required.");
     }
 

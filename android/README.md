@@ -4,7 +4,8 @@ This debug candidate connects to the local v1 control API. It has no hosted endp
 registration, telemetry, provider credentials, artwork fetches, or media access.
 Its UI uses Android framework views. The only production dependency is OkHttp
 4.12.0 and its transitive Okio/Kotlin libraries (Apache-2.0). Tests use JUnit 4
-(EPL-1.0), JSON-java (public domain) and OkHttp TLS tooling (Apache-2.0).
+(EPL-1.0), JSON-java (public domain), OkHttp TLS/mock web server tooling and AndroidX
+Test runner 1.7.0 (Apache-2.0).
 The Gradle wrapper distribution and wrapper JAR match Gradle's published SHA-256
 checksums. No SDK, proprietary Cast library, media or signing material is bundled.
 
