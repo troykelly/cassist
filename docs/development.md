@@ -8,11 +8,13 @@ links both macOS targets. Component instructions follow the [scoped AGENTS.md
 convention](https://developers.openai.com/codex/guides/agents-md); keep them
 short, executable and current. No product manifests until implementation.
 
-Defaults for shared Mac and headless Linux hosts: 6 CPUs, 12 GiB memory,
-1 GiB shared memory and 4096 tasks. Set `CASSIST_DEV_CPUS` and
+Allow concurrent Rust builds, Home Assistant and development services on both
+hosts. Inherit the host CPU allocation; cap memory at 32 GiB, shared memory
+at 2 GiB and tasks at 20,000. These are ceilings, not reservations or measured
+peak requirements. Set `CASSIST_DEV_CPUS` and
 `CASSIST_DEV_MEMORY` in the host shell before launch if needed. Docker Desktop
-VM limits still apply. Sibling Docker jobs have separate limits: use
-`--cpus 4 --memory 6g --pids-limit 2048` for the Android helper. On headless
+VM limits still apply. Sibling Docker jobs have separate limits; include the
+Supervisor lab and Android helper when assessing total host load. On headless
 x86-64 use the native toolchain, not emulation. Check KVM availability before
 choosing an emulator. Use a dedicated device runner if unavailable.
 
@@ -49,7 +51,7 @@ with amd64 emulation, then run the installer inside the shell:
 
 ```sh
 docker build --platform linux/amd64 -f .devcontainer/Android.Dockerfile -t cassist-android .devcontainer
-docker run --rm -it --platform linux/amd64 --cpus 4 --memory 6g --pids-limit 2048 -v "$PWD/android:/project" -v cassist-sdk:/home/vscode/Android cassist-android
+docker run --rm -it --platform linux/amd64 -v "$PWD/android:/project" -v cassist-sdk:/home/vscode/Android cassist-android
 ```
 
 Use `cassist-android avd` once on native x86-64 Linux with KVM available to the
