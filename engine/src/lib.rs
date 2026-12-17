@@ -6,7 +6,9 @@
 #![forbid(unsafe_code)]
 
 pub mod announcement;
+pub mod file_source;
 pub mod graph;
+pub mod processing;
 
 use std::{
     collections::VecDeque,
