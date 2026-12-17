@@ -14,7 +14,7 @@ USER vscode
 # remoteclip standardized baseline tooling — IDENTICAL across every template.
 # Appended verbatim after each language's Dockerfile.head. Installs the system-
 # level, root-owned tools shared by all stacks; the per-user tools (pnpm,
-# uv, claude, wrangler, Playwright/Puppeteer browsers) are installed by
+# uv, claude, wrangler) are installed by
 # post-create.sh once the node feature has put Node 26 on PATH.
 # ===========================================================================
 USER root
@@ -102,7 +102,7 @@ RUN set -eux; \
 # the codex executable and fails closed on every command without it, so the
 # pair is installed together. Pins older than the first host-shipping release
 # must drop the second fetch (the asset does not exist for them).
-ARG CODEX_VERSION=0.153.1
+ARG CODEX_VERSION=0.178.0
 RUN set -eux; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
     case "$arch" in \

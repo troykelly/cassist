@@ -1,5 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
+case ${1:-} in
+  --devcontainer)
+    # Full user environment; the base-image and macOS probes have no checkout.
+    # shellcheck source=.devcontainer/tool-versions.sh
+    source "$(dirname "$0")/../.devcontainer/tool-versions.sh"
+    ;;
+  '') ;;
+  *) echo "Usage: $0 [--devcontainer]" >&2; exit 2 ;;
+esac
 d=$(mktemp -d)
 trap 'rm -rf -- "$d"' EXIT
 cd "$d"
@@ -26,4 +35,13 @@ if [[ $(uname) == Linux ]]; then
   avdmanager list device >/dev/null
   adb version
   ffmpeg -version >/dev/null
+fi
+if [[ ${1:-} == --devcontainer ]]; then
+  export WRANGLER_SEND_METRICS=false
+  check_user_tools
+  [[ $(node --version) == v26.* ]]
+  gh --version >/dev/null
+  docker compose version
+  codex --version
+  command -v codex-code-mode-host
 fi
