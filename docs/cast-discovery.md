@@ -1,0 +1,86 @@
+# Cast discovery: bounded local presence
+
+**Decision for [#18](https://github.com/troykelly/cassist/issues/18), first slice.**
+The engine owns a local cache of resolved Cast service presence, not a Cast
+sender. This slice does not open a socket, contact a device, accept SDK terms,
+launch an application or exercise playback controls. See the separate
+[group capability and terms decision](cast-groups.md).
+
+## Input boundary
+
+Google describes `_googlecast._tcp.local` in its [discovery troubleshooting
+reference](https://developers.google.com/cast/docs/discovery). Use the fully
+qualified `_googlecast._tcp.local.` service only. The cache's input adapter is a
+borrowed `Event` with a complete resolver snapshot or effective withdrawal;
+it can accept production resolver callbacks without retaining raw DNS packets,
+TXT data, hostnames or other services. The platform integration must:
+
+- Use a local, interface-scoped DNS-SD resolver implementing
+  [RFC 6762](https://www.rfc-editor.org/rfc/rfc6762) and
+  [RFC 6763](https://www.rfc-editor.org/rfc/rfc6763). Browse only the selected
+  service on approved LAN interfaces; do not send to public DNS or the cloud.
+- Open a new interface token per browse generation and close it on interface
+  loss, resolver restart or event loss. A recycled OS index is not the old
+  generation. Serialize callbacks in source order and assign a positive,
+  strictly increasing sequence per token, before handing them to the cache.
+- Supply the decoded instance label (not its presentation escaping or full
+  service name), SRV port, and the complete currently usable A/AAAA set on that
+  interface. Use the minimum remaining lifetime of the contributing PTR, SRV
+  and address records (and any record supplying metadata). Emit a withdrawal
+  after the resolver has applied RFC 6762 goodbye/cache-flush semantics, not
+  simply on receipt of a zero-TTL packet. Refresh before the lease expires.
+- Timestamp at source observation on the same monotonic clock used to query the
+  cache. Query on each read to prune expired paths. Never renew a lease from
+  delivery time. On source overflow, rebuild the affected browse generation;
+  do not silently drop an unbounded backlog. If an adapter cannot supply source
+  order, scoped addresses or remaining TTL, it cannot fulfill this input contract.
+
+The cache does not implement the underlying resolver. A live Linux/macOS
+resolver binding, its dependency and license review, integration and hardware
+validation are separate work. No fallback to undocumented Cast protocols.
+
+## Identity, bounds and capabilities
+
+An instance name is a link-scoped DNS identity, not a device ID. Deduplicate
+ASCII case variants on the same interface and canonicalize duplicate addresses.
+Keep interfaces independent even if their names and addresses coincide; do not
+merge across links by an unverified name or address. An address change replaces
+that interface's previous address set. IPv6 link-local socket hints include the
+OS scope index; all other hints still require explicit interface selection and
+local routing checks. Loss, withdrawal or expiry invalidates a presence token;
+rejoin issues a new process-local token. Reject old source sequences and closed
+generations even after expiry; no unbounded tombstone store is needed.
+
+`Kind` separates receiver, speaker group and unknown. DNS-SD alone provides no
+public classification contract here. Only a supported source with affirmative
+classification evidence may supply `Receiver` or `SpeakerGroup` (e.g. the
+public Android Cast SDK exposes `CAPABILITY_MULTIZONE_GROUP`, subject to terms
+and integration review). Otherwise use `Unknown`. Do not infer identity or
+classification from TXT keys, display names, ports or the absence of a group
+hint. Discovery provides no authenticated peer identity, group membership,
+playability, clock evidence or permission. Treat discovered data as untrusted;
+never connect based solely on an advertised address. A consumer must validate
+reachability/routing, authorization and current capability again before use.
+Unknown membership is not an empty roster. No group/member double-targeting or
+synchronization claim follows from this module.
+
+The fixed ceilings are 16 interfaces, 256 paths, 8 address inputs per path,
+63 UTF-8 bytes per label and 4,500 seconds maximum lease (a local ceiling, not
+an asserted Google TTL). Invalid input does not replace a live path; expiry
+still advances. Excess new paths return a capacity error without evicting a
+live path; valid capacity-rejected input still advances the source watermark.
+Valid withdrawals and replacements work at capacity. Storage grows lazily;
+vectors retain their bounded capacity after expiry, while label allocations
+are released. Lookup, prune and interface removal scan bounded metadata, off
+the render path; an ordinary refresh needs no new allocation. No internal
+threads, timers, network traffic or queues.
+
+## Verification
+
+Tests use reserved documentation addresses and a fake monotonic clock. They
+cover identity, deduplication, replacement, TTL, delayed events, time order,
+withdrawal and rejoin, interface loss, classification, invalid inputs and
+capacity. Run `cargo test --locked --offline -p cassist-engine --test cast_discovery`.
+The ignored `discovery_cost_probe` checks a synthetic full-cache refresh and
+expiry workload, not a physical network or receiver. No test demonstrates
+hardware sync, actual browse latency, supported group discovery or playback.
