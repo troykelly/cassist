@@ -1,0 +1,76 @@
+# ADR 0001 · Continuous local broadcast (accepted)
+
+## One timeline, shared work
+
+The engine owns a monotonic sample timeline per synchronisation domain. Its
+output is a continuous programme, not a playlist of redirects. Changing files,
+seeking, mixing or inserting speech changes samples, not the receiver URL,
+clock origin or session. Bound buffering and preserve timestamps through gaps
+with a defined silence/recovery policy. Distinguish content position from
+presentation time and wall clock. Test discontinuities, wrap and clock jumps.
+
+Represent sources, transforms, mixes and output taps as a directed acyclic graph.
+Output buses are valid inputs. Validate each proposed graph including pending
+edges, reject self-links and indirect cycles, then publish atomically at a render
+boundary. Concurrent edits cannot both succeed against a stale snapshot.
+
+```text
+live → source ─┬─→ encode(profile A) → full-level subscribers
+               └─→ gain(0.5) ─┬─→ monitor + other half-level subscribers
+                              └─→ encode(profile A) → dipped subscribers
+```
+
+Decode, transform and encode once per equivalent bus. Key reuse on ordered
+upstream identities, time domain, format, channel map, parameters and compatible
+state/lifetime; never share across unrelated permissions or playback positions.
+Share immutable buffers and encoded payloads, not independent transport state.
+A fade is a time-varying envelope on one node, not a bus per sample. Reclaim
+unused nodes after readers drain. Test fan-out, concurrent fades, late joins,
+slow sinks, source stalls, device loss, cancellation and repeated reconfiguration.
+Keep media descriptors extensible for audio/video tracks, time bases, A/V sync,
+codec initialization, keyframes, container headers and negotiated transcoding.
+Keep source request headers private and separate from receiver response headers.
+
+## Synchronisation is a release requirement
+
+Target sample accuracy. Estimate each sink's presentation offset and drift against
+the engine clock. Schedule common starts, compensate measured latency plus user
+trim and correct drift continuously. Do not infer audible sync from send time.
+Use [RTP/RTCP](https://www.rfc-editor.org/rfc/rfc3550), UDP multicast and
+[SDP](https://www.rfc-editor.org/rfc/rfc8866) for send and receive. Evaluate
+[RFC 7273](https://www.rfc-editor.org/rfc/rfc7273) clock signalling. Test IPv4
+and IPv6, interface selection, loss, reordering and multicast scope.
+
+Measure physical outputs with a common capture clock and impulses at startup,
+steady state, after rejoin and under load. Publish protocol/device-specific skew
+limits, p50/p95/p99/max error, drift and recovery time before claiming support.
+Separate group-managed timing from independently controlled sinks. Do not double
+address group members. Test channel isolation. Refuse or explicitly suspend a
+stereo pair outside tolerance; never silently degrade. A receiver without a
+measurable timing guarantee is not a verified synchronised endpoint.
+
+## Reliability and cost gate
+
+Compare identical builds/workloads with one, two and many sinks, shared vs distinct
+encodes and active fades on a 64-bit Zero 2 W and a workstation. Record hardware,
+versions, input rate, duration and methodology. Track cycles per output frame,
+wakeups, allocations, peak RSS, queue depths, wire bytes, underruns and deadlines.
+Assert one encode per equivalent profile and bounded memory over a soak. Establish
+budgets from baselines; explain every regression. Backpressure must not let one
+sink block the graph. Prefer measured simplifications over speculative caches.
+
+## Trust boundary
+
+`register=no` and `telemetry=no` independently by default. Local control, LAN
+Android and Home Assistant work without cassist cloud. Explicit registration
+allows an authenticated outbound-only control connection, never inbound internet
+ports. Entitlement gates remote control only. Revocation, cloud loss or payment
+failure must not interrupt local playback. Test offline boot and opt-out traffic.
+
+External provider → engine → receiver is the only media route. Cloudflare may
+serve application code but never audio, video, artwork, segments, previews,
+recordings or stream relays, even encrypted or temporary. No fallback via a
+Worker, tunnel, CDN or storage. Use bounded typed control events and opaque IDs;
+resolve sources locally. Test network destinations and byte flows with synthetic
+media, including failures. Treat local pairing, URL/file access, redirect policy,
+secret redaction and tenant isolation as design requirements before implementation.

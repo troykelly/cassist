@@ -1,0 +1,8 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {"label": "Start Home Assistant", "type": "shell", "command": "supervisor_run", "problemMatcher": []},
+    {"label": "Install cassist", "type": "shell", "command": "ha apps install local_cassist", "problemMatcher": []},
+    {"label": "Rebuild cassist", "type": "shell", "command": "ha apps rebuild --force local_cassist", "problemMatcher": []}
+  ]
+}

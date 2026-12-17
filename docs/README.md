@@ -1,0 +1,52 @@
+# Cast Assist requirements
+
+These are targets, not claims of implementation. See [architecture](architecture.md)
+for non-negotiable behavior and [development](development.md) for tools and sources.
+
+## Audio MVP
+
+- Standalone Rust server/service on 64-bit Linux and macOS, including Raspberry
+  Pi Zero 2 W and Pi 4/5 running 64-bit Linux. Audio first; do not design out video.
+- Synchronised Google Cast and multicast output. Discover, target and manage
+  Google Cast Speaker Groups, including status, membership visibility, group
+  and individual controls where available. Investigate creation and membership
+  changes separately. Record API gaps; never emulate success. Support individual
+  left/right assignment and per-device latency compensation.
+- Use a custom [Cast Web Receiver](https://developers.google.com/cast/docs/web_receiver)
+  on [speakers](https://developers.google.com/cast/docs/audio) and displays.
+  Support true backlight-off blanking where hardware permits; report inability
+  separately from rendering black. Prove LAN playback and group sync on hardware.
+- Accept multicast, files, URLs, Audiobookshelf and Emby. The engine resolves
+  and authenticates sources. Require full Emby integration: track feature parity
+  against the server API for libraries, search, metadata, collections, playback
+  selection, tracks, queues, session reporting, progress, resume and failures.
+  Do not call a basic streaming adapter complete.
+- Free Android LAN operation without registration, internet entitlement or
+  subscription. Full Emby and Audiobookshelf browsing, item selection, enqueue,
+  reorder and removal. For Audiobookshelf test chapter/track offsets, seeks,
+  pause, finish, reconnect, conflicting updates and cross-client resume. Attribute
+  progress to actual playback, not bytes fetched or the fastest receiver.
+- Sleep timers can fade to silence and end a session or crossfade to ambience.
+  Plan the full Google Voice Delight sound set, including
+  [thunder](https://www.gstatic.com/voice_delight/sounds/long/thunder.mp3).
+  Inventory, verify availability and clear rights before use. Never bundle or
+  mirror assets by default. The engine fetches sources, not the receiver or cloud.
+- Independently installable Home Assistant Marketplace integration and optional
+  Supervisor app. Expose devices, entities, actions, chimes and speech. Duck and
+  mix into a live bus or start a new session when idle. Restore prior levels on
+  interruption, cancellation or failure. Never stop a session owned by another user.
+- Document the local API with versioned contracts, examples and an interactive
+  local playground. No account required does not mean anonymous network control.
+
+## Hosted scope
+
+Cloudflare exclusively hosts cassist.app, static Cast code, management, telemetry,
+customer and support interfaces and first-party backend. Use Cloudflare Email
+Service for [sending](https://developers.cloudflare.com/email-service/api/send-emails/workers-api/)
+and [receipt](https://developers.cloudflare.com/email-service/api/route-emails/email-handler/)
+at support@cassist.app and payments@cassist.app. Stripe handles payments:
+USD 4/month or USD 40/year for remote fleet visibility and control of speakers,
+sources, mixes and sessions, later screens. No remote listening or media tunnels.
+
+Phase 2: AirPlay. Phase 3 candidate: Sonos, not committed. Future: surround,
+video, display fleets. Validate licensing and device support before promises.

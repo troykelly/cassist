@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# Keep the test plugin's exact Core dependency separate from stable Core.
+for profile in core tests; do
+  env=".venv-ha-$profile"
+  uv venv --allow-existing --python 3.14.10 "$env"
+  packages=(homeassistant==2026.12.2 ruff)
+  if [[ $profile == tests ]]; then packages=(pytest-homeassistant-custom-component==0.13.375); fi
+  uv pip install --python "$env/bin/python" "${packages[@]}"
+  uv pip check --python "$env/bin/python"
+done
+mkdir -p .ha
+ln -sfnT ../custom_components .ha/custom_components

@@ -7,7 +7,7 @@
 # same-named repos in different orgs share one compose project — and adopt or
 # destroy each other's containers. remoteclip additionally pins the same value
 # via COMPOSE_PROJECT_NAME, so all tools agree.
-name: troykelly-casssist-devcontainer
+name: troykelly-cassist-devcontainer
 
 services:
   app:
@@ -26,9 +26,9 @@ services:
       - path: ../.env
         required: false
     volumes:
-      - ..:/workspaces/casssist:cached
+      - ..:/workspaces/cassist:cached
       # Keep the pnpm content-addressable store off the bind mount.
-      - casssist-pnpm-store:/home/vscode/.local/share/pnpm/store
+      - cassist-pnpm-store:/home/vscode/.local/share/pnpm/store
     command: sleep infinity
     # Mirrors devcontainer.json's `init: true` for a plain `docker compose up`
     # (that property only reaches compose via the devcontainer CLI's override).
@@ -45,7 +45,7 @@ services:
       - devnet
 
 volumes:
-  casssist-pnpm-store:
+  cassist-pnpm-store:
 
 networks:
   devnet:
@@ -56,4 +56,4 @@ networks:
     enable_ipv6: true
     ipam:
       config:
-        - subnet: "fd15:ad6d:cc90:1::/64"
+        - subnet: "fd0e:5396:b44e:1::/64"

@@ -1,0 +1,32 @@
+# Working on cassist
+
+Read the [requirements](docs/README.md), [architecture](docs/architecture.md)
+and the nearest component instructions before editing. More specific instructions
+add local checks; they cannot relax safety, licensing or broadcast invariants.
+This scaffold contains no product: do not add demo implementations to fill gaps.
+
+- Own architecture, interaction and visual design, implementation, tests, docs,
+  independent review, PR, CI repairs, merge and verification within the request.
+  A merge is not a deployment. Require separate deployment authority.
+- Keep one reviewable change per branch. Use isolated worktrees for concurrent
+  writers. Preserve unrelated edits. Record major trade-offs as decisions in docs.
+- Prefer applicable RFCs, platform APIs and measured evidence. Review every change
+  for reliability, CPU cycles, allocations, retained bytes and network overhead.
+  Explain non-applicability. Never trade correctness or sync for a benchmark.
+- All media runs through the engine. Never relay, proxy, cache or upload media
+  through cassist cloud, even on failure. Local operation needs no account.
+  Registration and telemetry are separate opt-ins, both off by default.
+- This is public. Use synthetic fixtures. Fetch private test settings only from
+  the root DSH environment at point of use. Never read workspace dotenv files
+  for tests. Never expose values, endpoints, library data or captured responses
+  in logs, commands, fixtures, commits, PRs, screenshots, issues or CI.
+- Respect the [licence map](LICENSE). No proprietary imports into open components.
+  Check upstream terms before adding codecs, SDKs, media or generated files.
+- Run `bin/check` and the relevant [platform checks](docs/development.md).
+  Add regression tests with behavior. For UI, review the design before coding,
+  then inspect actual renders, accessibility, errors and constrained layouts.
+- Obtain independent review of the exact candidate (prefer a different vendor).
+  Resolve findings, repeat affected checks and review changed code. Include real
+  evidence and untested limits in the PR. Never bypass hooks, checks or rules,
+  self-approve, force-push or invent results. Confirm CI and the merged SHA on
+  origin/main. Record remaining gaps; do not claim unsupported capabilities.
