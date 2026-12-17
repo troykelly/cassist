@@ -131,6 +131,7 @@ pub enum AccessError {
     Unauthenticated,
     Forbidden,
     NotFound,
+    Unavailable,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InvalidScope;
@@ -469,6 +470,7 @@ impl LanAuthority {
 
     /// Only a verified transport handler may call this. Reserve all capacity
     /// and prepare entropy, deadlines and receipt before consuming the grant.
+    /// Recovery is half-open: [first commit, first commit + 60 seconds).
     pub fn redeem(
         &mut self,
         now: ClockSample,
@@ -603,8 +605,7 @@ impl LanAuthority {
         permission: Permission,
         acl: AccessList,
     ) -> Result<(), AccessError> {
-        self.maintain(now)
-            .map_err(|_| AccessError::Unauthenticated)?;
+        self.maintain(now).map_err(|_| AccessError::Unavailable)?;
         let c = self
             .controllers
             .iter_mut()
@@ -634,8 +635,7 @@ impl LanAuthority {
         bearer: &Secret,
         operation: Operation<'_>,
     ) -> Result<Authorized, AccessError> {
-        self.maintain(now)
-            .map_err(|_| AccessError::Unauthenticated)?;
+        self.maintain(now).map_err(|_| AccessError::Unavailable)?;
         let index = find_digest(self.controllers.iter().map(|c| &c.digest), &bearer.digest())
             .ok_or(AccessError::Unauthenticated)?;
         let c = &self.controllers[index];
