@@ -13,6 +13,8 @@ DNS_NAME = rf'{DNS_LABEL}(?:\.{DNS_LABEL})*'
 
 def valid_pairing_origin(origin):
     """Check canonical host semantics after PairingGrantEnvelope schema validation."""
+    if '%' in origin:  # Neither raw nor URI-encoded IPv6 zone identifiers are allowed.
+        return False
     try:
         parsed = urlsplit(origin)
         host = parsed.hostname
@@ -29,11 +31,17 @@ def valid_pairing_origin(origin):
         if not re.fullmatch(DNS_NAME, host) or re.fullmatch(r'(?:[0-9]+|0x[0-9a-f]*)', last):
             return False
         try:
-            idna.encode(host, strict=True, uts46=False)
+            # IDNA validation applies to each punycode A-label, not ordinary LDH labels
+            # such as the legal interior DNS label in 0.example.
+            for label in host.split('.'):
+                if label.startswith('xn--'):
+                    idna.encode(label, strict=True, uts46=False)
         except idna.IDNAError:
             return False
         canonical_host = host
     else:
+        if addr.version == 6 and addr.ipv4_mapped is not None:
+            return False
         canonical_host = f'[{addr.compressed}]' if addr.version == 6 else str(addr)
     canonical_port = f':{port}' if port else ''
     return origin == f'https://{canonical_host}{canonical_port}'
@@ -68,9 +76,13 @@ def valid_observation(snapshot, revision, now_playing, *, tracking_interrupted):
         return True
     interval = evidence['programme']
     return (snapshot['contentGeneration'] == evidence['contentGeneration'] and
-            int(interval['fromFrameInclusive']) < int(interval['throughFrameExclusive']) and
+            valid_frame_interval(interval) and
             (evidence['state'] == 'stale' or
              (not tracking_interrupted and evidence['observationAgeMs'] <= 2000)))
+
+
+def valid_frame_interval(interval):
+    return int(interval['fromFrameInclusive']) < int(interval['throughFrameExclusive'])
 
 
 def valid_page(after, page):

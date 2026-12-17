@@ -18,7 +18,7 @@ class Semantics(unittest.TestCase):
     def test_trusted_pairing_envelope(self):
         envelope = {'version': 1, 'origin': 'https://engine.invalid:8443',
                     'spkiSha256': 'Z' * 42 + 'U', 'grant': CASES['pair']['request']['body']['grant']}
-        valid = ['https://engine.invalid:8443', 'https://node', 'https://192.0.2.9:1',
+        valid = ['https://engine.invalid:8443', 'https://node', 'https://0.example', 'https://192.0.2.9:1',
                  'https://[2001:db8::1]:65535', 'https://[::1]', 'https://engine.invalid']
         for origin in valid:
             with self.subTest(origin=origin):
@@ -35,9 +35,12 @@ class Semantics(unittest.TestCase):
                 self.assertFalse(valid_pairing_origin(origin))
         for origin in ['https://[2001:0db8::1]', 'https://[2001:db8:0:0:0:0:0:1]',
                        'https://[:::1]', 'https://0x7f000001', 'https://engine.123',
-                       'https://xn--a.invalid', 'http://engine.invalid']:
+                       'https://xn--a.invalid', 'http://engine.invalid', 'https://[fe80::1%eth0]',
+                       'https://[fe80::1%25eth0]', 'https://[::ffff:c000:209]', 'https://[::ffff:192.0.2.9]']:
             with self.subTest(origin=origin):
                 self.assertFalse(valid_pairing_origin(origin))
+                with self.assertRaises(ValidationError):
+                    check_named('PairingGrantEnvelope', {**envelope, 'origin': origin})
         with self.assertRaises(ValidationError):
             check_named('PairingGrantEnvelope', {**envelope, 'spkiSha256': 'Z' * 42 + 'F'})
 
@@ -106,7 +109,8 @@ class Semantics(unittest.TestCase):
         for malformed in [{'activeEntryId': 'missing'}, {'queue': snapshot['queue'] * 2}]:
             with self.subTest(mutation=malformed):
                 candidate = {**snapshot, **malformed}
-                check_named('Session', candidate)
+                with self.assertRaises(ValidationError):
+                    check_named('Session', candidate)
                 self.assertFalse(valid_snapshot(candidate))
 
     def test_evidence_requires_contiguity_freshness_and_generation(self):
@@ -125,7 +129,8 @@ class Semantics(unittest.TestCase):
         check_named('Status', observed)
         self.assertTrue(valid_observation(snapshot, revision, observed, tracking_interrupted=False))
         evidence['programme']['fromFrameInclusive'] = evidence['programme']['throughFrameExclusive']
-        check_named('Status', observed)
+        with self.assertRaises(ValidationError):
+            check_named('Status', observed)
         self.assertFalse(valid_observation(snapshot, revision, observed, tracking_interrupted=False))
 
     def test_change_page_boundaries(self):
@@ -137,12 +142,13 @@ class Semantics(unittest.TestCase):
                                                         for i in range(32)],
                                               'nextCursor': 'c31', 'hasMore': True}))
         with self.assertRaises(ValidationError):
-            check_named('Changes', {**empty, 'hasMore': True})
+            check_named('Changes', {**empty, 'hasMore': True}, after='cursor_2')
         for after, page in [('cursor_2', changes),
                             ('cursor_1', {**changes, 'nextCursor': 'wrong'}),
                             ('cursor_1', {**changes, 'events': changes['events'] * 2})]:
             with self.subTest(after=after, page=page):
-                check_named('Changes', page)
+                with self.assertRaises(ValidationError):
+                    check_named('Changes', page, after=after)
                 self.assertFalse(valid_page(after, page))
 
 

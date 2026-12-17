@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 import importlib
+from copy import deepcopy
 import json
 import re
 import unittest
 
 import httpx
+from jsonschema import ValidationError
 
 from cassist_local_client import AuthenticatedClient, Client
 from cassist_local_client.models.create_session import CreateSession
@@ -12,7 +14,8 @@ from cassist_local_client.models.enqueue import Enqueue
 from cassist_local_client.models.graph_edit import GraphEdit
 from cassist_local_client.models.pairing_request import PairingRequest
 from cassist_local_client.models.stop import Stop
-from test_contract import EXCHANGES, SPEC
+from cassist_local_client.types import UNSET
+from test_contract import EXCHANGES, SPEC, check_response, resolve
 
 ORIGIN = 'https://engine.invalid'
 TOKEN = EXCHANGES[0]['response']['body']['accessToken']
@@ -38,9 +41,33 @@ class GeneratedClient(unittest.TestCase):
             with self.subTest(exchange=case['name']):
                 self.round_trip(case)
 
-    def round_trip(self, case):
+    def test_decodable_bad_responses_are_rejected(self):
+        cases = {case['name']: case for case in EXCHANGES}
+        for name, mutation in [
+            ('snapshot', lambda body: body.update(id='bad/id')),
+            ('snapshot', lambda body: body.update(activeEntryId='missing')),
+            ('changes', lambda body: body.update(nextCursor='bad/cursor')),
+            ('changes', lambda body: body.update(nextCursor='other_cursor')),
+            ('observed presentation', lambda body: body['presentation']['programme'].update(
+                throughFrameExclusive='0')),
+        ]:
+            with self.subTest(exchange=name, mutation=mutation):
+                case = deepcopy(cases[name])
+                mutation(case['response']['body'])
+                self.round_trip(case, invalid=True)
+
+    def check_wire_value(self, case, value, invalid):
+        if invalid:
+            with self.assertRaises(ValidationError):
+                check_response(case, value)
+        else:
+            check_response(case, value)
+
+    def round_trip(self, case, *, invalid=False):
         request, expected = case['request'], case['response']
-        operation = SPEC['paths'][case['path']][case['method']]['operationId']
+        operation_spec = SPEC['paths'][case['path']][case['method']]
+        operation = operation_spec['operationId']
+        description = resolve(operation_spec['responses'][str(expected['status'])])
         pairing = operation == 'exchangePairingGrant'
         path_params = request.get('path', {})
         query_params = request.get('query', {})
@@ -80,15 +107,25 @@ class GeneratedClient(unittest.TestCase):
         self.assertEqual(response.status_code, expected['status'])
         for name, value in expected['headers'].items():
             self.assertEqual(response.headers[name], str(value))
+        normalized = {'status': response.status_code, 'headers': {}}
+        for name, definition in description['headers'].items():
+            value = response.headers[name]
+            schema = resolve(resolve(definition)['schema'])
+            normalized['headers'][name] = int(value) if schema.get('type') == 'integer' else value
         if 'body' in expected:
-            self.assertEqual(response.headers['Content-Type'], expected['mediaType'])
+            normalized['mediaType'] = response.headers['Content-Type']
+            self.check_wire_value(case, {**normalized, 'body': json.loads(response.content)}, invalid)
+            self.check_wire_value(case, {**normalized, 'body': response.parsed.to_dict()}, invalid)
             self.assertEqual(response.parsed.to_dict(), expected['body'])
+            if operation == 'getSession' and response.status_code == 200:
+                self.assertIs(response.parsed.control_allowed, expected['body'].get('controlAllowed', UNSET))
             if case['name'] == 'forward compatible capabilities':
                 features = response.parsed.features
                 self.assertEqual(features.queue_editing, 'available')
                 self.assertEqual(features.graph_editing, 'future_state')
                 self.assertEqual(features.additional_properties['roomCalibration'], 'available')
         else:
+            self.check_wire_value(case, normalized, invalid)
             self.assertIsNone(response.parsed)
             self.assertFalse(response.content)
 

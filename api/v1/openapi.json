@@ -3,7 +3,7 @@
   "info": {
     "title": "cassist local control API",
     "version": "1.0.0",
-    "description": "Contract only; no service is included. See README.md for local TLS, permissions, state, and retry semantics."
+    "description": "Contract only; no service is included. Conformance requires both schema validation and semantic validation of every value, including raw HTTP and generated-client decoded values. Reject invalid IDs and data before use. Enforce resource identity against the requested path (and creation Location against receipt), unique queue IDs and active-entry membership, an increasing programme frame interval using exact integer comparison, evidence generation matching now-playing selection and current evidence matching the control snapshot/revision, and unique ordered cursor events exclusive of the request cursor with correct nextCursor. Validate the complete accepted graph for node identity, input arity and absence of cycles. Validate canonical origin and pin trust independently of transport discovery before using a grant. Generated data models alone do not guarantee these checks. See README.md for reference validators, TLS trust, authorization, ordering and retry semantics."
   },
   "servers": [
     {
@@ -572,6 +572,7 @@
         "properties": {"id": {"$ref": "#/components/schemas/Id"}, "sourceId": {"$ref": "#/components/schemas/Id"}}
       },
       "Session": {
+        "description": "Validate that queue entry IDs are unique, any active entry belongs to the queue, and id matches the requested session. The optional authorization hint is not a write precondition or permission grant.",
         "type": "object",
         "additionalProperties": true,
         "required": ["id", "targetSetId", "commandedState", "activeEntryId", "contentGeneration", "queue", "cursor"],
@@ -579,6 +580,10 @@
           "id": {"$ref": "#/components/schemas/Id"},
           "targetSetId": {"$ref": "#/components/schemas/Id"},
           "commandedState": {"type": "string", "enum": ["playing", "paused", "stopped"]},
+          "controlAllowed": {
+            "type": "boolean",
+            "description": "Current controller is eligible to control this session as its authorized owner; absence means false. Read-only shared sessions must never return true. The server re-authorizes every write. This hint does not imply capability or command validity."
+          },
           "activeEntryId": {"oneOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]},
           "contentGeneration": {"oneOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]},
           "queue": {"type": "array", "items": {"$ref": "#/components/schemas/QueueEntry"}, "maxItems": 128},
@@ -690,6 +695,7 @@
         ]
       },
       "Status": {
+        "description": "Commanded state is accepted intent only; paused does not prove actual paused presentation. Validate session ID, generation and interval, and match control revision and selection to the current snapshot before treating evidence as current.",
         "type": "object",
         "additionalProperties": true,
         "required": [
@@ -733,6 +739,7 @@
         }
       },
       "Changes": {
+        "description": "Validate with the request after cursor: no returned event may match it; event cursors and revisions are unique and engine-ordered. nextCursor is the last event cursor or echoes after for an empty page.",
         "type": "object",
         "additionalProperties": true,
         "required": ["events", "nextCursor", "hasMore"],
@@ -1023,6 +1030,7 @@
         }
       },
       "PairingGrantEnvelope": {
+        "description": "Trusted out-of-band tuple. Beyond schema, require a canonical lower-case DNS host in ASCII LDH/valid IDNA A-label form, canonical dotted-decimal IPv4, or canonical bracketed RFC 5952 IPv6 hex without zones or IPv4 mapping. Reject alternate numeric host interpretation by disallowing numeric/hex final DNS labels; interior numeric labels such as 0.example are legal. Allow port 1–65535 with no leading zero and omit default 443. Authenticate the complete tuple via the trusted handoff and enforce TLS origin and leaf SPKI checks before transmitting the grant. Never learn pins from discovery or the remote peer.",
         "type": "object",
         "properties": {
           "version": {"type": "integer", "enum": [1]},

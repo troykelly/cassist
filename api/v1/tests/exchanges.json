@@ -1364,5 +1364,97 @@
         "title": "Engine instance changed"
       }
     }
+  },
+  {
+    "name": "owned session control hint",
+    "method": "get",
+    "path": "/v1/sessions/{sessionId}",
+    "request": {
+      "path": {
+        "sessionId": "session_fixture"
+      }
+    },
+    "response": {
+      "status": 200,
+      "headers": {
+        "Cache-Control": "no-store",
+        "ETag": "\"rev_owned\""
+      },
+      "mediaType": "application/json",
+      "body": {
+        "id": "session_fixture",
+        "targetSetId": "target_fixture",
+        "commandedState": "playing",
+        "activeEntryId": "entry_fixture",
+        "contentGeneration": "gen_fixture",
+        "queue": [
+          {
+            "id": "entry_fixture",
+            "sourceId": "source_fixture"
+          }
+        ],
+        "cursor": "cursor_owned",
+        "controlAllowed": true
+      }
+    }
+  },
+  {
+    "name": "shared session read-only hint",
+    "method": "get",
+    "path": "/v1/sessions/{sessionId}",
+    "request": {
+      "path": {
+        "sessionId": "session_fixture"
+      }
+    },
+    "response": {
+      "status": 200,
+      "headers": {
+        "Cache-Control": "no-store",
+        "ETag": "\"rev_shared\""
+      },
+      "mediaType": "application/json",
+      "body": {
+        "id": "session_fixture",
+        "targetSetId": "target_fixture",
+        "commandedState": "playing",
+        "activeEntryId": "entry_fixture",
+        "contentGeneration": "gen_fixture",
+        "queue": [
+          {
+            "id": "entry_fixture",
+            "sourceId": "source_fixture"
+          }
+        ],
+        "cursor": "cursor_shared",
+        "controlAllowed": false
+      }
+    }
+  },
+  {
+    "name": "shared session write forbidden",
+    "method": "delete",
+    "path": "/v1/sessions/{sessionId}",
+    "request": {
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000001",
+        "If-Match": "\"rev_shared\""
+      },
+      "path": {
+        "sessionId": "session_fixture"
+      }
+    },
+    "response": {
+      "status": 403,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/problem+json",
+      "body": {
+        "type": "/problems/forbidden",
+        "status": 403,
+        "title": "Forbidden"
+      }
+    }
   }
 ]
