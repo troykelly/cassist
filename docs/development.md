@@ -39,15 +39,19 @@ credentials out of the repository, logs, PRs and CI output.
 
 ```sh
 docker build -t cassist-dev .devcontainer
-docker run --rm -i cassist-dev bash -s < bin/check-toolchain
+docker run --rm -i --network none --tmpfs /home/vscode/.local/share/pnpm/store \
+  cassist-dev bash -s -- --image < bin/check-toolchain
 ```
 
-This tests the base Dockerfile without mounting the checkout or credentials.
-The Dev Containers features add Node, GitHub CLI and Docker; post-create adds
-uv/uvx, pnpm, Claude Code and Wrangler. Run `bin/check-toolchain --devcontainer`
-after a rebuild. If the lifecycle hook was skipped, run
-`bash .devcontainer/post-create.sh --tools-only` and retry the probe. This mode
-skips account, Git and shell configuration. The [tool versions](../.devcontainer/tool-versions.sh)
+This tests the image offline without a checkout, credentials or lifecycle hooks.
+The image includes uv/uvx, pnpm, Claude Code, Wrangler and a Node 26 fallback.
+Its tool store is separate from the project pnpm volume. The empty mount above
+checks that replacing the volume cannot hide the tools. Dev Containers features
+add the managed Node installation, GitHub CLI and Docker. The agent verifies
+the rebuilt container with `bin/check-toolchain --devcontainer`. Post-create
+checks the baseline and configures the user environment, but no hook or manual
+bootstrap is required for the tools. Image builds use `--tools-only` to skip
+account, Git and shell configuration. The [tool versions](../.devcontainer/tool-versions.sh)
 are install pins and minimums: keep newer working versions on PATH. Provisioning
 fails if required tools cannot be installed or verified.
 

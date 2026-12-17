@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 case ${1:-} in
+  --image)
+    # Stream this probe into a bare container, without a checkout or hooks.
+    # shellcheck source=.devcontainer/tool-versions.sh
+    source /opt/cassist/tool-versions.sh
+    ;;
   --devcontainer)
     # Full user environment; the base-image and macOS probes have no checkout.
     # shellcheck source=.devcontainer/tool-versions.sh
     source "$(dirname "$0")/../.devcontainer/tool-versions.sh"
     ;;
   '') ;;
-  *) echo "Usage: $0 [--devcontainer]" >&2; exit 2 ;;
+  *) echo "Usage: $0 [--image|--devcontainer]" >&2; exit 2 ;;
 esac
 d=$(mktemp -d)
 trap 'rm -rf -- "$d"' EXIT
@@ -36,12 +41,14 @@ if [[ $(uname) == Linux ]]; then
   adb version
   ffmpeg -version >/dev/null
 fi
-if [[ ${1:-} == --devcontainer ]]; then
+if [[ -n ${1:-} ]]; then
   export WRANGLER_SEND_METRICS=false
   check_user_tools
   [[ $(node --version) == v26.* ]]
-  gh --version >/dev/null
-  docker compose version
   codex --version
   command -v codex-code-mode-host
+fi
+if [[ ${1:-} == --devcontainer ]]; then
+  gh --version >/dev/null
+  docker compose version
 fi
