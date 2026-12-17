@@ -1,0 +1,678 @@
+//! Local, process-owned pairing and controller authority for the v1 API.
+//!
+//! This is not a network or TLS endpoint. Only the trusted engine control-plane
+//! owner may construct clock samples, mint/revoke grants, construct resource
+//! scopes, or share a session. Serialize these operations, authorization and
+//! corresponding resource reads/commits under the same control-plane lock.
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use hmac::{Hmac, Mac};
+use sha2::{Digest, Sha256};
+use std::{
+    fmt,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
+use zeroize::{Zeroize, Zeroizing};
+
+#[cfg(test)]
+mod tests;
+
+pub const MAX_GRANTS: usize = 64;
+pub const MAX_RECEIPTS: usize = 64;
+pub const MAX_CONTROLLERS: usize = 256;
+const MAX_CONSUMED: usize = 256;
+const MAX_ACL_IDS: usize = 64;
+const MAX_ID_LEN: usize = 64;
+const GRANT_SECS: u64 = 300;
+const RECOVERY_SECS: u64 = 60;
+const CREDENTIAL_SECS: u64 = 30 * 24 * 60 * 60;
+const MAX_WIRE_INTEGER: u64 = (1 << 53) - 1;
+type Hash = [u8; 32];
+
+/// Canonical unpadded base64url secret, deliberately neither Copy nor Clone.
+pub struct Secret([u8; 43]);
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl Secret {
+    fn from_raw(raw: &Hash) -> Self {
+        let mut encoded = [0; 43];
+        URL_SAFE_NO_PAD
+            .encode_slice(raw, &mut encoded)
+            .expect("fixed encoding length");
+        Self(encoded)
+    }
+
+    /// Parse without accepting padding, alternate spellings or truncation.
+    pub fn parse(wire: &str) -> Result<Self, InvalidSecret> {
+        let bytes: [u8; 43] = wire.as_bytes().try_into().map_err(|_| InvalidSecret)?;
+        let mut raw = Zeroizing::new([0; 32]);
+        if URL_SAFE_NO_PAD
+            .decode_slice(bytes, raw.as_mut())
+            .map_err(|_| InvalidSecret)?
+            != raw.len()
+        {
+            return Err(InvalidSecret);
+        }
+        Ok(Self(bytes))
+    }
+
+    /// For the trusted handoff or appropriately protected transport only.
+    pub fn expose(&self) -> &str {
+        std::str::from_utf8(&self.0).expect("validated encoding")
+    }
+
+    fn digest(&self) -> Hash {
+        Sha256::digest(self.0.as_slice()).into()
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret([REDACTED])")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidSecret;
+
+fn random<const N: usize>() -> Result<Zeroizing<[u8; N]>, PairingError> {
+    let mut raw = Zeroizing::new([0; N]);
+    getrandom::fill(raw.as_mut()).map_err(|_| PairingError::Unavailable)?;
+    Ok(raw)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ControllerId([u8; 16]);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct GrantId([u8; 16]);
+
+impl ControllerId {
+    pub fn wire(self) -> String {
+        URL_SAFE_NO_PAD.encode(self.0)
+    }
+}
+impl GrantId {
+    /// Administration identifier, not a redeemable secret.
+    pub fn wire(self) -> String {
+        URL_SAFE_NO_PAD.encode(self.0)
+    }
+}
+impl fmt::Debug for ControllerId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ControllerId([REDACTED])")
+    }
+}
+impl fmt::Debug for GrantId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GrantId([REDACTED])")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Permission {
+    Read,
+    Control,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairingError {
+    InvalidGrant,
+    Capacity,
+    Unavailable,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessError {
+    Unauthenticated,
+    Forbidden,
+    NotFound,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidScope;
+
+/// Clock values sourced by the engine, never from request metadata. Monotonic
+/// values fence grant and recovery durations; Unix values define wire expiry.
+#[derive(Clone, Copy)]
+pub struct ClockSample {
+    pub monotonic: Instant,
+    pub unix_seconds: u64,
+}
+impl ClockSample {
+    pub fn now() -> Result<Self, PairingError> {
+        let monotonic = Instant::now();
+        let unix_seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| PairingError::Unavailable)?
+            .as_secs();
+        Ok(Self {
+            monotonic,
+            unix_seconds,
+        })
+    }
+}
+
+fn ids(input: &[&str], max: usize) -> Result<Vec<Box<str>>, InvalidScope> {
+    if input.len() > max {
+        return Err(InvalidScope);
+    }
+    let mut result: Vec<Box<str>> = Vec::with_capacity(input.len());
+    for id in input {
+        if id.is_empty()
+            || id.len() > MAX_ID_LEN
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+            || result.iter().any(|existing| existing.as_ref() == *id)
+        {
+            return Err(InvalidScope);
+        }
+        result.push(Box::from(*id));
+    }
+    Ok(result)
+}
+
+fn includes(allowed: &[Box<str>], id: &str) -> bool {
+    allowed.iter().any(|candidate| candidate.as_ref() == id)
+}
+
+/// An immutable, explicit ACL; empty means no resources, never unrestricted.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AccessList {
+    targets: Vec<Box<str>>,
+    sources: Vec<Box<str>>,
+    graphs: Vec<Box<str>>,
+    graph_edits: Vec<Box<str>>,
+}
+impl AccessList {
+    pub fn new(
+        targets: &[&str],
+        sources: &[&str],
+        graphs: &[&str],
+        graph_edits: &[&str],
+    ) -> Result<Self, InvalidScope> {
+        let result = Self {
+            targets: ids(targets, MAX_ACL_IDS)?,
+            sources: ids(sources, MAX_ACL_IDS)?,
+            graphs: ids(graphs, 16)?,
+            graph_edits: ids(graph_edits, 16)?,
+        };
+        if !result
+            .graph_edits
+            .iter()
+            .all(|graph| includes(&result.graphs, graph))
+        {
+            return Err(InvalidScope);
+        }
+        Ok(result)
+    }
+    fn visible(&self, scope: Scope<'_>) -> bool {
+        scope.targets.iter().all(|id| includes(&self.targets, id))
+            && scope.sources.iter().all(|id| includes(&self.sources, id))
+            && scope.graphs.iter().all(|id| includes(&self.graphs, id))
+    }
+    fn editable(&self, graph: &str, scope: Scope<'_>) -> bool {
+        includes(&self.graph_edits, graph)
+            && scope
+                .graphs
+                .iter()
+                .all(|id| includes(&self.graph_edits, id))
+    }
+}
+
+/// Engine-derived complete references for the resource, operation, effective
+/// dependencies and original receipt (if replaying); never a request's own ACL.
+#[derive(Clone, Copy)]
+pub struct Scope<'a> {
+    pub targets: &'a [&'a str],
+    pub sources: &'a [&'a str],
+    pub graphs: &'a [&'a str],
+}
+
+/// Engine-owned session metadata. Ownership is immutable; explicit shares read only.
+pub struct SessionAuthority {
+    owner: ControllerId,
+    readers: Vec<ControllerId>,
+}
+impl SessionAuthority {
+    pub fn new(owner: ControllerId) -> Self {
+        Self {
+            owner,
+            readers: Vec::new(),
+        }
+    }
+    pub fn share_read(&mut self, reader: ControllerId) -> Result<(), InvalidScope> {
+        if reader == self.owner || self.readers.contains(&reader) {
+            return Ok(());
+        }
+        if self.readers.len() == MAX_CONTROLLERS {
+            return Err(InvalidScope);
+        }
+        self.readers.push(reader);
+        Ok(())
+    }
+    pub fn unshare(&mut self, reader: ControllerId) {
+        self.readers.retain(|id| *id != reader);
+    }
+    fn visible(&self, id: ControllerId) -> bool {
+        id == self.owner || self.readers.contains(&id)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Operation<'a> {
+    ReadEngine,
+    ReadResources(Scope<'a>),
+    CreateSession(Scope<'a>),
+    ReadSession {
+        authority: &'a SessionAuthority,
+        scope: Scope<'a>,
+    },
+    WriteSession {
+        authority: &'a SessionAuthority,
+        scope: Scope<'a>,
+    },
+    ReadGraph {
+        graph: &'a str,
+        scope: Scope<'a>,
+    },
+    /// Full authority must be proven over all affected graph dependencies before
+    /// invoking this check. Unknown effects or other live session ownership fail
+    /// at the enclosing engine operation, not merely with an empty scope.
+    WriteGraph {
+        graph: &'a str,
+        full_effect: Scope<'a>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Authorized {
+    pub controller_id: ControllerId,
+    pub permission: Permission,
+}
+
+#[derive(Debug)]
+pub struct IssuedGrant {
+    pub id: GrantId,
+    pub secret: Secret,
+}
+#[derive(Debug)]
+pub struct PairingReceipt {
+    pub controller_id: ControllerId,
+    pub access_token: Secret,
+    pub expires_at_unix_seconds: u64,
+    pub permission: Permission,
+}
+
+struct Pending {
+    id: GrantId,
+    digest: Hash,
+    deadline: Instant,
+    permission: Permission,
+    acl: AccessList,
+}
+struct Consumed {
+    digest: Hash,
+    deadline: Instant,
+}
+struct Controller {
+    id: ControllerId,
+    grant: GrantId,
+    digest: Hash,
+    deadline: Instant,
+    expires_at_unix_seconds: u64,
+    permission: Permission,
+    acl: AccessList,
+    binding_revision: u64,
+}
+struct Recovery {
+    grant_digest: Hash,
+    nonce_digest: Hash,
+    controller: ControllerId,
+    deadline: Instant,
+    binding_revision: u64,
+    key: Option<Box<Zeroizing<Hash>>>,
+}
+
+/// Independent local state: no registration, entitlement, filesystem or network.
+/// Drop/restart discards all credentials and receipts; IDs are random per issue.
+pub struct LanAuthority {
+    last: ClockSample,
+    pending: Vec<Pending>,
+    consumed: Vec<Consumed>,
+    receipts: Vec<Recovery>,
+    controllers: Vec<Controller>,
+}
+
+fn deadline(now: ClockSample, seconds: u64) -> Result<Instant, PairingError> {
+    now.monotonic
+        .checked_add(Duration::from_secs(seconds))
+        .ok_or(PairingError::Unavailable)
+}
+
+fn token(key: &Hash, grant: &Secret, nonce: &Secret, id: ControllerId) -> Secret {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("valid HMAC key length");
+    // Fixed lengths make these tuple fields unambiguous; label separates domains.
+    mac.update(b"cassist/local-pairing/v1/token\0");
+    mac.update(&grant.0);
+    mac.update(&nonce.0);
+    mac.update(&id.0);
+    let mut raw = Zeroizing::new(Hash::default());
+    raw.copy_from_slice(&mac.finalize().into_bytes());
+    Secret::from_raw(&raw)
+}
+
+// Fixed-size digest comparisons; scan all populated slots, not just the prefix
+// ending at the first match. Only public state size affects this scan's length.
+fn find_digest<'a>(values: impl Iterator<Item = &'a Hash>, digest: &Hash) -> Option<usize> {
+    let mut found = Choice::from(0);
+    // All tables are bounded well below u32::MAX.
+    let mut index = 0u32;
+    for (i, candidate) in values.enumerate() {
+        let equal = candidate.ct_eq(digest);
+        index = u32::conditional_select(&index, &(i as u32), equal);
+        found |= equal;
+    }
+    bool::from(found).then_some(index as usize)
+}
+
+impl LanAuthority {
+    pub fn start(now: ClockSample) -> Result<Self, PairingError> {
+        if now.unix_seconds == 0 || now.unix_seconds > MAX_WIRE_INTEGER - CREDENTIAL_SECS {
+            return Err(PairingError::Unavailable);
+        }
+        Ok(Self {
+            last: now,
+            pending: Vec::with_capacity(MAX_GRANTS),
+            consumed: Vec::with_capacity(MAX_CONSUMED),
+            receipts: Vec::with_capacity(MAX_RECEIPTS),
+            controllers: Vec::with_capacity(MAX_CONTROLLERS),
+        })
+    }
+
+    /// Expire records even when the control plane is otherwise idle. The engine
+    /// should drive this from its control-plane timer (not the render path).
+    pub fn maintain(&mut self, now: ClockSample) -> Result<(), PairingError> {
+        if now.monotonic < self.last.monotonic
+            || now.unix_seconds == 0
+            || now.unix_seconds > MAX_WIRE_INTEGER
+        {
+            return Err(PairingError::Unavailable);
+        }
+        self.last = ClockSample {
+            monotonic: now.monotonic,
+            unix_seconds: now.unix_seconds.max(self.last.unix_seconds),
+        };
+        let now = self.last;
+        self.pending.retain(|grant| now.monotonic < grant.deadline);
+        self.consumed.retain(|grant| now.monotonic < grant.deadline);
+        self.receipts
+            .retain(|receipt| now.monotonic < receipt.deadline);
+        self.controllers.retain(|controller| {
+            let live = now.monotonic < controller.deadline
+                && now.unix_seconds < controller.expires_at_unix_seconds;
+            if !live {
+                for receipt in &mut self.receipts {
+                    if receipt.controller == controller.id {
+                        receipt.key = None;
+                    }
+                }
+            }
+            live
+        });
+        Ok(())
+    }
+
+    /// Trusted administration only. The returned secret is for out-of-band
+    /// delivery together with a separately authenticated origin and TLS pin.
+    pub fn issue(
+        &mut self,
+        now: ClockSample,
+        permission: Permission,
+        acl: AccessList,
+    ) -> Result<IssuedGrant, PairingError> {
+        self.maintain(now)?;
+        if self.pending.len() == MAX_GRANTS {
+            return Err(PairingError::Capacity);
+        }
+        let entropy = random()?;
+        let secret = Secret::from_raw(&entropy);
+        let digest = secret.digest();
+        let id = GrantId(*random()?);
+        if find_digest(
+            self.pending
+                .iter()
+                .map(|g| &g.digest)
+                .chain(self.consumed.iter().map(|g| &g.digest))
+                .chain(self.receipts.iter().map(|g| &g.grant_digest)),
+            &digest,
+        )
+        .is_some()
+            || self.pending.iter().any(|g| g.id == id)
+            || self.controllers.iter().any(|g| g.grant == id)
+        {
+            return Err(PairingError::Unavailable);
+        }
+        self.pending.push(Pending {
+            id,
+            digest,
+            deadline: deadline(self.last, GRANT_SECS)?,
+            permission,
+            acl,
+        });
+        Ok(IssuedGrant { id, secret })
+    }
+
+    /// Only a verified transport handler may call this. Reserve all capacity
+    /// and prepare entropy, deadlines and receipt before consuming the grant.
+    pub fn redeem(
+        &mut self,
+        now: ClockSample,
+        grant: &Secret,
+        nonce: &Secret,
+    ) -> Result<PairingReceipt, PairingError> {
+        self.maintain(now)?;
+        let wall_clock_regressed = now.unix_seconds < self.last.unix_seconds;
+        let now = self.last;
+        let digest = grant.digest();
+        if let Some(index) = find_digest(self.receipts.iter().map(|r| &r.grant_digest), &digest) {
+            let receipt = &self.receipts[index];
+            if !bool::from(receipt.nonce_digest.ct_eq(&nonce.digest())) {
+                return Err(PairingError::InvalidGrant);
+            }
+            let key = receipt.key.as_ref().ok_or(PairingError::InvalidGrant)?;
+            let controller = self
+                .controllers
+                .iter()
+                .find(|c| {
+                    c.id == receipt.controller && c.binding_revision == receipt.binding_revision
+                })
+                .ok_or(PairingError::InvalidGrant)?;
+            let access_token = token(key, grant, nonce, controller.id);
+            if !bool::from(controller.digest.ct_eq(&access_token.digest())) {
+                return Err(PairingError::InvalidGrant);
+            }
+            return Ok(PairingReceipt {
+                controller_id: controller.id,
+                access_token,
+                expires_at_unix_seconds: controller.expires_at_unix_seconds,
+                permission: controller.permission,
+            });
+        }
+        let index = find_digest(self.pending.iter().map(|g| &g.digest), &digest)
+            .ok_or(PairingError::InvalidGrant)?;
+        if wall_clock_regressed {
+            return Err(PairingError::Unavailable);
+        }
+        if self.receipts.len() == MAX_RECEIPTS
+            || self.controllers.len() == MAX_CONTROLLERS
+            || self.consumed.len() == MAX_CONSUMED
+        {
+            return Err(PairingError::Capacity);
+        }
+        let id = ControllerId(*random()?);
+        if self.controllers.iter().any(|c| c.id == id)
+            || self.receipts.iter().any(|r| r.controller == id)
+        {
+            return Err(PairingError::Unavailable);
+        }
+        let mut key = Box::new(Zeroizing::new(Hash::default()));
+        getrandom::fill(key.as_mut().as_mut()).map_err(|_| PairingError::Unavailable)?;
+        let access_token = token(&key, grant, nonce, id);
+        let verification = access_token.digest();
+        if find_digest(self.controllers.iter().map(|c| &c.digest), &verification).is_some() {
+            return Err(PairingError::Unavailable);
+        }
+        let expires_at_unix_seconds = now
+            .unix_seconds
+            .checked_add(CREDENTIAL_SECS)
+            .filter(|expiry| *expiry <= MAX_WIRE_INTEGER)
+            .ok_or(PairingError::Unavailable)?;
+        let credential_deadline = deadline(now, CREDENTIAL_SECS)?;
+        let receipt_deadline = deadline(now, RECOVERY_SECS)?;
+        let pending = self.pending.swap_remove(index);
+        self.consumed.push(Consumed {
+            digest,
+            deadline: pending.deadline,
+        });
+        self.controllers.push(Controller {
+            id,
+            grant: pending.id,
+            digest: verification,
+            deadline: credential_deadline,
+            expires_at_unix_seconds,
+            permission: pending.permission,
+            acl: pending.acl,
+            binding_revision: 0,
+        });
+        self.receipts.push(Recovery {
+            grant_digest: digest,
+            nonce_digest: nonce.digest(),
+            controller: id,
+            deadline: receipt_deadline,
+            binding_revision: 0,
+            key: Some(key),
+        });
+        Ok(PairingReceipt {
+            controller_id: id,
+            access_token,
+            expires_at_unix_seconds,
+            permission: pending.permission,
+        })
+    }
+
+    /// Trusted admin revocation also reaches a controller created by a lost
+    /// response, even after its receipt and consumed marker have expired.
+    pub fn revoke_grant(&mut self, now: ClockSample, id: GrantId) -> bool {
+        let before = self.pending.len();
+        self.pending.retain(|grant| grant.id != id);
+        let pending = before != self.pending.len();
+        let controller = self
+            .controllers
+            .iter()
+            .find(|c| c.grant == id)
+            .map(|c| c.id);
+        let revoked = controller.is_some_and(|controller| self.revoke_controller(now, controller));
+        pending || revoked
+    }
+
+    pub fn revoke_controller(&mut self, now: ClockSample, id: ControllerId) -> bool {
+        for receipt in &mut self.receipts {
+            if receipt.controller == id {
+                receipt.key = None;
+            }
+        }
+        let before = self.controllers.len();
+        self.controllers.retain(|controller| controller.id != id);
+        let revoked = before != self.controllers.len();
+        // Clock faults must not prevent revocation of an existing credential.
+        let _ = self.maintain(now);
+        revoked
+    }
+
+    /// Changes are sticky for recovery: even restoring the original ACL must
+    /// never re-enable an invalidated receipt. Current bearers see current ACLs.
+    pub fn replace_binding(
+        &mut self,
+        now: ClockSample,
+        id: ControllerId,
+        permission: Permission,
+        acl: AccessList,
+    ) -> Result<(), AccessError> {
+        self.maintain(now)
+            .map_err(|_| AccessError::Unauthenticated)?;
+        let c = self
+            .controllers
+            .iter_mut()
+            .find(|c| c.id == id)
+            .ok_or(AccessError::NotFound)?;
+        if c.permission != permission || c.acl != acl {
+            c.binding_revision = c
+                .binding_revision
+                .checked_add(1)
+                .ok_or(AccessError::Forbidden)?;
+            c.permission = permission;
+            c.acl = acl;
+            for receipt in &mut self.receipts {
+                if receipt.controller == id {
+                    receipt.key = None;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Always check current bearer, complete visibility, ownership, permission
+    /// and graph authority before a read, write or disclosure of a replay result.
+    pub fn authorize(
+        &mut self,
+        now: ClockSample,
+        bearer: &Secret,
+        operation: Operation<'_>,
+    ) -> Result<Authorized, AccessError> {
+        self.maintain(now)
+            .map_err(|_| AccessError::Unauthenticated)?;
+        let index = find_digest(self.controllers.iter().map(|c| &c.digest), &bearer.digest())
+            .ok_or(AccessError::Unauthenticated)?;
+        let c = &self.controllers[index];
+        let (visible, write_allowed, write) = match operation {
+            Operation::ReadEngine => (true, false, false),
+            Operation::ReadResources(scope) => (c.acl.visible(scope), false, false),
+            Operation::CreateSession(scope) => (c.acl.visible(scope), true, true),
+            Operation::ReadSession { authority, scope } => (
+                authority.visible(c.id) && c.acl.visible(scope),
+                false,
+                false,
+            ),
+            Operation::WriteSession { authority, scope } => (
+                authority.visible(c.id) && c.acl.visible(scope),
+                authority.owner == c.id,
+                true,
+            ),
+            Operation::ReadGraph { graph, scope } => (
+                includes(&c.acl.graphs, graph) && c.acl.visible(scope),
+                false,
+                false,
+            ),
+            Operation::WriteGraph { graph, full_effect } => (
+                includes(&c.acl.graphs, graph) && c.acl.visible(full_effect),
+                c.acl.editable(graph, full_effect),
+                true,
+            ),
+        };
+        if !visible {
+            return Err(AccessError::NotFound);
+        }
+        if write && (!write_allowed || c.permission != Permission::Control) {
+            return Err(AccessError::Forbidden);
+        }
+        Ok(Authorized {
+            controller_id: c.id,
+            permission: c.permission,
+        })
+    }
+}
