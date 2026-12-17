@@ -31,7 +31,7 @@ REQUIRED = {
     'resume': {'resume-seek': 'resume-roundtrip resume-conflict', 'watched-state': 'mark-watched'},
     'failures': {'failure-policy': 'failure-mapping partial-failure redaction'},
 }
-# Minimum reviewed method/path pairs. Empty tuples are explicitly engine-only.
+# Exact reviewed method/path pairs. Empty tuples are explicitly engine-only.
 ITEMS = 'GET /Users/{UserId}/Items'
 DETAILS = 'GET /Users/{UserId}/Items/{Id}'
 PLAYBACK_GET = 'GET /Items/{Id}/PlaybackInfo'
@@ -78,9 +78,16 @@ REQUIRED_ROUTES = {
 NO_AUTH_DECLARATION = {PUBLIC_INFO, VIEWS, *ARTWORK, *MEDIA, *SUBTITLES}
 REQUEST_MODELS = {LOGIN: 'AuthenticateUserByName', PLAYBACK_POST: 'MediaInfo.PlaybackInfoRequest',
                   START: 'PlaybackStartInfo', PROGRESS: 'PlaybackProgressInfo', STOP: 'PlaybackStopInfo'}
-RESULT_MODELS = {LOGIN: 'Authentication.AuthenticationResult', PUBLIC_INFO: 'PublicSystemInfo',
-                 VIEWS: 'QueryResult_BaseItemDto', PLAYBACK_GET: 'MediaInfo.PlaybackInfoResponse',
-                 PLAYBACK_POST: 'MediaInfo.PlaybackInfoResponse'}
+RESULT_MODELS = {
+    LOGIN: 'Authentication.AuthenticationResult', PUBLIC_INFO: 'PublicSystemInfo', VIEWS: 'QueryResult_BaseItemDto',
+    PLAYBACK_GET: 'MediaInfo.PlaybackInfoResponse', PLAYBACK_POST: 'MediaInfo.PlaybackInfoResponse',
+    ITEMS: 'QueryResult_BaseItemDto', 'GET /Users/{UserId}/Items/Resume': 'QueryResult_BaseItemDto',
+    'GET /Playlists/{Id}/Items': 'QueryResult_BaseItemDto', 'GET /Search/Hints': 'Search.SearchHintResult',
+    DETAILS: 'BaseItemDto', 'GET /Users/{UserId}/Items/Latest': ['BaseItemDto'],
+    'POST /Collections': 'Collections.CollectionCreationResult', 'POST /Playlists': 'Playlists.PlaylistCreationResult',
+    'POST /Users/{UserId}/PlayedItems/{Id}': 'UserItemDataDto',
+    'DELETE /Users/{UserId}/PlayedItems/{Id}': 'UserItemDataDto',
+}
 PARAMETERS = {LOGIN: {'X-Emby-Authorization': 'header'}, PLAYBACK_GET: {'Id': 'path', 'UserId': 'query'},
               MOVE: {'Id': 'path', 'ItemId': 'path', 'NewIndex': 'path'},
               'DELETE /Playlists/{Id}/Items': {'EntryIds': 'query'}}
@@ -99,6 +106,24 @@ MODEL_FIELDS = {
     'UserItemDataDto': ('PlaybackPositionTicks', ''),
 }
 
+TICK_FIELDS = {'PlaybackStartInfo': 'PositionTicks', 'PlaybackProgressInfo': 'PositionTicks',
+               'PlaybackStopInfo': 'PositionTicks', 'MediaInfo.PlaybackInfoRequest': 'StartTimeTicks',
+               'UserItemDataDto': 'PlaybackPositionTicks'}
+WIRE_FIELDS = {
+    'AuthenticateUserByName': {name: 'string' for name in ('Username', 'Password', 'Pw')},
+    'Authentication.AuthenticationResult': {'AccessToken': 'string', 'ServerId': 'string',
+                                            'User': 'ref:UserDto', 'SessionInfo': 'ref:Session.SessionInfo'},
+    'MediaInfo.PlaybackInfoRequest': {'DeviceProfile': 'ref:Dlna.DeviceProfile', 'MediaSourceId': 'string',
+                                      'AudioStreamIndex': 'integer:int32', 'SubtitleStreamIndex': 'integer:int32',
+                                      'EnableDirectPlay': 'boolean', 'EnableDirectStream': 'boolean',
+                                      'EnableTranscoding': 'boolean'},
+    'MediaInfo.PlaybackInfoResponse': {'MediaSources': 'array:MediaSourceInfo', 'ErrorCode': 'string',
+                                       'PlaySessionId': 'string'},
+    'MediaSourceInfo': {'RequiredHttpHeaders': 'object', 'TranscodingUrl': 'string', 'SupportsDirectPlay': 'boolean',
+                        'SupportsDirectStream': 'boolean', 'SupportsTranscoding': 'boolean'},
+    'PlaybackStopInfo': {'Failed': 'boolean', 'NextMediaType': 'string'},
+}
+
 
 def require(condition, message):
     if not condition:
@@ -111,6 +136,17 @@ def keys(obj, expected, name):
 
 def text(value):
     return isinstance(value, str) and bool(value.strip())
+
+
+PLACEHOLDER = re.compile(r'\b(?:todo|tbd|tbc|fixme|xxx|placeholder|lorem ipsum)\b|\bn\s*/\s*a\b', re.I)
+
+
+def contract_text(value):
+    # Triage obvious scaffold text; human review still judges relevance and truth.
+    if not text(value) or PLACEHOLDER.search(value):
+        return False
+    words = re.findall(r'[^\W\d_]+', value.casefold())
+    return len(set(words)) >= 5
 
 
 def version(value):
@@ -164,6 +200,8 @@ def validate(matrix):
     require('openapi' not in sources, 'openapi is reserved for the pinned reference')
     rows = matrix['capabilities']
     require(isinstance(rows, list), 'capabilities must be a list')
+    domains = {ident: domain for domain, required_rows in REQUIRED.items() for ident in required_rows}
+    require(domains.keys() == REQUIRED_ROUTES.keys(), 'internal route and capability floors disagree')
     found = {}
     for row in rows:
         keys(row, 'id domain operations permission request result failure sources status obligations evidence', 'row')
@@ -171,25 +209,24 @@ def validate(matrix):
         require(text(ident) and bool(re.fullmatch(r'[a-z][a-z0-9-]+', ident)) and ident not in found,
                 'invalid or duplicate capability ID')
         found[ident] = row
-        require(text(row['domain']) and row['domain'] in REQUIRED, f'{ident}: unknown domain')
+        require(ident in domains, f'{ident}: unexpected capability')
         operations = row['operations']
         require(unique_strings(operations), f'{ident}: invalid or duplicate operations')
         require(all(re.fullmatch(r'(GET|POST|DELETE|HEAD|PUT|PATCH) /[A-Za-z0-9_./{}-]+', op)
                     for op in operations), f'{ident}: invalid operation syntax')
-        floor = REQUIRED_ROUTES.get(ident)
-        if floor is not None:
-            require(set(floor) <= set(operations), f'{ident}: missing critical operations')
-            require(bool(operations) == bool(floor), f'{ident}: unexpected operations for engine-only capability')
+        floor = set(REQUIRED_ROUTES[ident])
+        require(floor <= set(operations), f'{ident}: missing critical operations')
+        require(set(operations) <= floor, f'{ident}: unexpected operations')
         refs = row['sources']
         require(unique_strings(refs) and refs and set(refs) <= {*sources, 'openapi'}, f'{ident}: invalid citations')
         require(bool(operations) == ('openapi' in refs) and set(refs) - {'openapi'}, f'{ident}: missing reference citation')
         for field in ('permission', 'request', 'result', 'failure'):
-            require(text(row[field]), f'{ident}: missing {field}')
+            require(contract_text(row[field]), f'{ident}: missing or placeholder {field}')
         require(row['status'] == 'not_implemented' and row['evidence'] == [], f'{ident}: unsupported status or evidence')
         obligations = row['obligations']
         require(isinstance(obligations, dict) and obligations and all(
-            re.fullmatch(r'[a-z][a-z0-9-]+', key) and text(expected) for key, expected in obligations.items()
-        ), f'{ident}: missing or invalid obligations')
+            re.fullmatch(r'[a-z][a-z0-9-]+', key) and contract_text(expected) for key, expected in obligations.items()
+        ), f'{ident}: missing or invalid obligations (including placeholder text)')
     for domain, required_rows in REQUIRED.items():
         for ident, obligations in required_rows.items():
             require(ident in found and found[ident]['domain'] == domain, f'{domain}: missing capability {ident}')
@@ -211,6 +248,15 @@ def json_schema(container, name):
     return member(media_type, 'schema', name)
 
 
+def model_shape(schema, model, context):
+    if isinstance(model, list):
+        require(schema.get('type') == 'array', f'{context}: expected an array')
+        schema = member(schema, 'items', context)
+        model = model[0]
+    require(schema.get('$ref') == f'#/components/schemas/{model}' and 'type' not in schema,
+            f'{context}: expected a reference to {model}')
+
+
 def check_operation(paths, name):
     method, path = name.split(' ', 1)
     routes = obj(paths.get(path, {}), f'OpenAPI path {path}')
@@ -219,6 +265,11 @@ def check_operation(paths, name):
     op = obj(routes[method], f'OpenAPI operation {name}')
     responses = member(op, 'responses', name)
     public_declaration = name in NO_AUTH_DECLARATION
+    auth = 'No authentication required' if public_declaration or name == LOGIN else 'Requires authentication as user'
+    description = op.get('description')
+    require(op.get('x-RequiredAuthentication') == auth and text(description)
+            and description.strip().rsplit('\n---\n', 1)[-1] == auth,
+            f'{name}: pinned auth description or extension changed')
     statuses = {'200', '400', '404', '5XX'} | (set() if public_declaration else {'401', '403'})
     require(statuses <= responses.keys(), f'{name}: missing pinned response statuses')
     for status in sorted(statuses):
@@ -232,8 +283,11 @@ def check_operation(paths, name):
     for expected, part in ((REQUEST_MODELS.get(name), 'request'), (RESULT_MODELS.get(name), 'response')):
         if expected:
             data = member(op, 'requestBody', name) if part == 'request' else responses['200']
-            require(json_schema(data, f'{name} {part}').get('$ref') == f'#/components/schemas/{expected}',
-                    f'{name}: pinned {part} model changed')
+            if part == 'response':
+                require(text(data.get('description')) and 'empty response' not in data['description'].casefold(),
+                        f'{name}: missing or empty modeled 200 description')
+            context = f'{name}: pinned {part} model changed'
+            model_shape(json_schema(data, context), expected, context)
     required_params = PARAMETERS.get(name, {})
     if required_params:
         params = op.get('parameters')
@@ -261,18 +315,33 @@ def check_components(components):
                 f'{name}: pinned payload fields changed')
         for field in present.split():
             member(fields, field, name)
-    for name, field in (('PlaybackStartInfo', 'PositionTicks'), ('PlaybackProgressInfo', 'PositionTicks'),
-                        ('PlaybackStopInfo', 'PositionTicks'), ('MediaInfo.PlaybackInfoRequest', 'StartTimeTicks'),
-                        ('UserItemDataDto', 'PlaybackPositionTicks')):
+    for name, field in TICK_FIELDS.items():
         ticks = schemas[name]['properties'][field]
         require((ticks.get('type'), ticks.get('format')) == ('integer', 'int64'), f'{name}.{field}: expected int64')
     for name in ('PlaybackStartInfo', 'PlaybackProgressInfo'):
         methods = schemas[name]['properties']['PlayMethod'].get('enum')
         require(unique_strings(methods) and set(methods) == {'DirectPlay', 'DirectStream', 'Transcode'},
                 f'{name}: pinned play methods changed')
-    for name in ('Username', 'Password', 'Pw'):
-        require(schemas['AuthenticateUserByName']['properties'][name].get('type') == 'string',
-                f'AuthenticateUserByName.{name}: expected string')
+    for name, fields in WIRE_FIELDS.items():
+        for field, shape in fields.items():
+            schema = schemas[name]['properties'][field]
+            kind, _, detail = shape.partition(':')
+            context = f'{name}.{field}'
+            if kind in ('ref', 'array'):
+                model_shape(schema, detail if kind == 'ref' else [detail], context)
+                referred = member(schemas, detail, 'OpenAPI schemas')
+                require(referred.get('type') == 'object' and isinstance(referred.get('properties'), dict)
+                        and referred['properties'], f'{context}: expected a defined object model')
+            else:
+                require(schema.get('type') == kind and (not detail or schema.get('format') == detail),
+                        f'{context}: expected {shape}')
+    codes = schemas['MediaInfo.PlaybackInfoResponse']['properties']['ErrorCode'].get('enum')
+    require(unique_strings(codes) and set(codes) == {'NotAllowed', 'NoCompatibleStream', 'RateLimitExceeded'},
+            'MediaInfo.PlaybackInfoResponse.ErrorCode: pinned enum changed')
+    for model in sorted({v[0] if isinstance(v, list) else v for v in RESULT_MODELS.values()}):
+        schema = member(schemas, model, 'OpenAPI schemas')
+        require(schema.get('type') == 'object' and isinstance(schema.get('properties'), dict) and schema['properties'],
+                f'{model}: modeled 200 must resolve to a defined object model')
 
 
 def compare_reference(matrix, raw):

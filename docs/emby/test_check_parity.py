@@ -1,12 +1,13 @@
 """Exercise the matrix guard with local copies and synthetic schemas, not Emby."""
 
+from copy import deepcopy
 import hashlib
 import json
 import unittest
 from unittest.mock import patch
 
-from check_parity import (LOGIN, MATRIX, PLAYBACK_GET, STOP, check_components, check_operation,
-                          compare_reference, parse, validate)
+from check_parity import (LOGIN, MATRIX, MODEL_FIELDS, PLAYBACK_GET, RESULT_MODELS, STOP, TICK_FIELDS,
+                          WIRE_FIELDS, check_components, check_operation, compare_reference, parse, validate)
 
 
 class ParityCheckTests(unittest.TestCase):
@@ -71,7 +72,7 @@ class ParityCheckTests(unittest.TestCase):
                         row['operations'] = original
         self.rows['engine-queue']['operations'] = [PLAYBACK_GET]
         self.rows['engine-queue']['sources'].append('openapi')
-        with self.assertRaisesRegex(ValueError, 'engine-only capability'):
+        with self.assertRaisesRegex(ValueError, 'unexpected operations'):
             validate(self.matrix)
 
     def test_required_conformance_obligations(self):
@@ -117,7 +118,7 @@ class ParityCheckTests(unittest.TestCase):
         path = LOGIN.split()[1]
         responses = dict.fromkeys(('200', '400', '401', '403', '404', '5XX'), {})
         responses['200'] = media('Authentication.AuthenticationResult')
-        login = {'responses': responses, 'requestBody': media('AuthenticateUserByName'),
+        login = {**auth('No authentication required'), 'responses': responses, 'requestBody': media('AuthenticateUserByName'),
                  'parameters': [{'name': 'X-Emby-Authorization', 'in': 'header', 'required': True}]}
         check_operation({path: {'post': login}}, LOGIN)
         login['parameters'][0]['name'] = 'Authorization'
@@ -135,7 +136,7 @@ class ParityCheckTests(unittest.TestCase):
                              ({path: {'post': {'responses': None}}}, 'responses: expected an object')]:
             with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
                 check_operation(paths, STOP)
-        op = {'responses': dict.fromkeys(('200', '400', '401', '403', '404', '5XX'), {}),
+        op = {**auth('Requires authentication as user'), 'responses': dict.fromkeys(('200', '400', '401', '403', '404', '5XX'), {}),
               'security': [{'apikeyauth': []}, {'embyauth': []}], 'requestBody': media('PlaybackStopInfo')}
         paths = {path: {'post': op}}
         check_operation(paths, STOP)
@@ -162,8 +163,108 @@ class ParityCheckTests(unittest.TestCase):
             check_components(components)
 
 
+    def test_rejects_alias_capability_and_extra_documented_routes(self):
+        copy = deepcopy(self.rows['user-auth'])
+        copy['id'] = 'user-auth-copy'
+        self.matrix['capabilities'].append(copy)
+        with self.assertRaisesRegex(ValueError, 'unexpected capability'):
+            validate(self.matrix)
+        self.matrix['capabilities'].pop()
+        for ident, route in [('user-auth', 'GET /Users/Public'), ('media-fetch', 'HEAD /Audio/{Id}/stream')]:
+            with self.subTest(route=route):
+                routes = self.rows[ident]['operations']
+                routes.append(route)
+                with self.assertRaisesRegex(ValueError, 'unexpected operations'):
+                    validate(self.matrix)
+                routes.pop()
+
+    def test_rejects_placeholder_contract_and_obligation_prose(self):
+        row = self.rows['session-stop']
+        original = row['request']
+        for placeholder in ('TBD: fill in after patch review', 'placeholder', '-', 'contract contract contract'):
+            with self.subTest(placeholder=placeholder):
+                row['request'] = placeholder
+                with self.assertRaisesRegex(ValueError, 'missing or placeholder request'):
+                    validate(self.matrix)
+        row['request'] = original
+        row['obligations']['stop-wire-contract'] = 'TODO describe behavior before tests land'
+        with self.assertRaisesRegex(ValueError, 'placeholder text'):
+            validate(self.matrix)
+
+    def test_rejects_pinned_auth_text_mismatch_and_missing_modeled_200(self):
+        path = LOGIN.split()[1]
+        expected = 'No authentication required'
+        responses = dict.fromkeys(('200', '400', '401', '403', '404', '5XX'), {})
+        responses['200'] = media('Authentication.AuthenticationResult')
+        login = {**auth(expected), 'responses': responses, 'requestBody': media('AuthenticateUserByName'),
+                 'parameters': [{'name': 'X-Emby-Authorization', 'in': 'header', 'required': True}]}
+        check_operation({path: {'post': login}}, LOGIN)
+        for field in ('description', 'x-RequiredAuthentication'):
+            with self.subTest(field=field):
+                login[field] = 'Requires authentication as user'
+                with self.assertRaisesRegex(ValueError, 'auth description or extension changed'):
+                    check_operation({path: {'post': login}}, LOGIN)
+                login[field] = expected
+        for description in ('', 'Operation successful. Empty response.'):
+            with self.subTest(description=description):
+                responses['200']['description'] = description
+                with self.assertRaisesRegex(ValueError, 'missing or empty modeled 200'):
+                    check_operation({path: {'post': login}}, LOGIN)
+
+    def test_rejects_critical_wire_types_and_empty_models(self):
+        components = synthetic_components()
+        check_components(components)
+        for model, field, wrong in [
+            ('MediaInfo.PlaybackInfoResponse', 'ErrorCode', {'type': 'integer'}),
+            ('Authentication.AuthenticationResult', 'AccessToken', {'type': 'integer'}),
+            ('MediaInfo.PlaybackInfoRequest', 'DeviceProfile', {'type': 'string'}),
+            ('MediaInfo.PlaybackInfoRequest', 'DeviceProfile', {'$ref': '#/components/schemas/MediaSourceInfo'}),
+        ]:
+            with self.subTest(model=model, field=field):
+                example = deepcopy(components)
+                example['schemas'][model]['properties'][field] = wrong
+                with self.assertRaisesRegex(ValueError, rf'{model}\.{field}'):
+                    check_components(example)
+        components['schemas']['BaseItemDto']['properties'] = {}
+        with self.assertRaisesRegex(ValueError, 'BaseItemDto: modeled 200'):
+            check_components(components)
+
+    def test_servers_metadata_does_not_control_comparison(self):
+        spec = {'openapi': '3.0.0', 'info': {'version': '0.0.0.0'}, 'paths': {},
+                'components': synthetic_components(), 'servers': [{'url': 'https://unused.invalid/emby'}]}
+        self.compare(spec)
+
+
+def auth(value):
+    return {'description': value, 'x-RequiredAuthentication': value}
+
+
+def synthetic_components():
+    schemas = {name: {'type': 'object', 'properties': {field: {} for field in present.split()}}
+               for name, (present, _) in MODEL_FIELDS.items()}
+    for model in {*[v[0] if isinstance(v, list) else v for v in RESULT_MODELS.values()],
+                  'UserDto', 'Session.SessionInfo', 'Dlna.DeviceProfile'}:
+        schemas.setdefault(model, {'type': 'object', 'properties': {'Synthetic': {'type': 'string'}}})
+    for name, fields in WIRE_FIELDS.items():
+        for field, shape in fields.items():
+            kind, _, detail = shape.partition(':')
+            ref = {'$ref': f'#/components/schemas/{detail}'}
+            schemas[name]['properties'][field] = (ref if kind == 'ref' else {'type': 'array', 'items': ref}
+                                                   if kind == 'array' else {'type': kind, 'format': detail})
+    for name, field in TICK_FIELDS.items():
+        schemas[name]['properties'][field] = {'type': 'integer', 'format': 'int64'}
+    for name in ('PlaybackStartInfo', 'PlaybackProgressInfo'):
+        schemas[name]['properties']['PlayMethod'] = {'enum': ['DirectPlay', 'DirectStream', 'Transcode']}
+    schemas['MediaInfo.PlaybackInfoResponse']['properties']['ErrorCode']['enum'] = [
+        'NotAllowed', 'NoCompatibleStream', 'RateLimitExceeded']
+    return {'securitySchemes': {'apikeyauth': {'type': 'apiKey', 'in': 'query', 'name': 'api_key'},
+                                'embyauth': {'type': 'http', 'scheme': 'bearer', 'bearerFormat': 'Emby Token="value"'}},
+            'schemas': schemas}
+
+
 def media(model):
-    return {'content': {'application/json': {'schema': {'$ref': f'#/components/schemas/{model}'}}}}
+    return {'description': 'Synthetic modeled result',
+            'content': {'application/json': {'schema': {'$ref': f'#/components/schemas/{model}'}}}}
 
 
 if __name__ == '__main__':
