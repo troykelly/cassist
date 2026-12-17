@@ -45,7 +45,9 @@ discovered=$(cargo test --locked --offline --workspace -- --list)
 for test_name in actual_presentation_is_intersection_not_render_or_fastest_sink \
   graph::tests::output_as_input_and_complete_boundary_visibility \
   decoded_pcm_seeks_and_switches_without_resetting_programme_time \
-  compatible_fanout_reuses_pcm_and_separates_map_format_parameter_and_state; do
+  compatible_fanout_reuses_pcm_and_separates_map_format_parameter_and_state \
+  session_fades_before_duck_and_drains_at_exact_deadline \
+  fully_muted_duck_does_not_confirm_primary_inside_a_block; do
   [[ $'\n'"$discovered"$'\n' == *$'\n'"$test_name: test"$'\n'* ]] || {
     printf 'Missing required engine test in Cargo discovery: %s\n' "$test_name" >&2
     exit 1
