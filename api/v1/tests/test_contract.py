@@ -109,6 +109,21 @@ class Contract(unittest.TestCase):
             with self.subTest(value=value):
                 check_named('Command', value)
 
+    def test_problem_bodies_have_no_untrusted_details_or_titles(self):
+        errors = [e for e in EXCHANGES if e['response']['status'] >= 400]
+        for e in errors:
+            operation = SPEC['paths'][e['path']][e['method']]
+            response = resolve(operation['responses'][str(e['response']['status'])])
+            schema = response['content']['application/problem+json']['schema']
+            body = e['response']['body']
+            variants = [{'detail': 'synthetic secret'}, {'grant': 'synthetic secret'},
+                        {'instance': 'https://engine.invalid/private'}, {'title': 'synthetic secret'}]
+            if body['type'] == '/problems/graph_cycle':
+                variants.append({'title': 'Invalid graph'})
+            for bad in variants:
+                with self.subTest(exchange=e['name'], field=next(iter(bad))), self.assertRaises(ValidationError):
+                    check(schema, {**body, **bad})
+
     def test_negative_payloads_and_parameters(self):
         event = {'cursor': 'c', 'revision': '"r"'}
         stale = next(e['response']['body']['presentation'] for e in EXCHANGES

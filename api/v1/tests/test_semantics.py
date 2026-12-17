@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Executable checks on the protocol examples, not an engine or API server."""
 from copy import deepcopy
-from graphlib import CycleError, TopologicalSorter
 import unittest
-from urllib.parse import urlsplit
 
 from jsonschema import ValidationError
 from test_contract import EXCHANGES, check_named
+from semantic_rules import graph_result, valid_observation, valid_page, valid_pairing_origin, valid_snapshot
 
 CASES = {case['name']: case for case in EXCHANGES}
 
@@ -15,89 +14,32 @@ def body(name):
     return deepcopy(CASES[name]['response']['body'])
 
 
-def valid_envelope(envelope):
-    check_named('PairingGrantEnvelope', envelope)
-    try:
-        origin = urlsplit(envelope['origin'])
-        return bool(origin.hostname) and (origin.port is None or origin.port > 0)
-    except ValueError:
-        return False
-
-
-def distinct(values):
-    return len(set(values)) == len(values)
-
-
-def valid_selection(snapshot):
-    entry, generation = snapshot['activeEntryId'], snapshot['contentGeneration']
-    return (entry is None and generation is None) if snapshot['commandedState'] == 'stopped' else (
-        entry is not None and generation is not None)
-
-
-def valid_snapshot(snapshot):
-    entries = [item['id'] for item in snapshot['queue']]
-    return (valid_selection(snapshot) and distinct(entries) and
-            (snapshot['activeEntryId'] is None or snapshot['activeEntryId'] in entries))
-
-
-def valid_observation(snapshot, revision, now_playing, *, tracking_interrupted):
-    if not valid_selection(now_playing):
-        return False
-    if (snapshot['id'], revision) != (now_playing['sessionId'], now_playing['controlRevision']):
-        return False
-    for field in ['activeEntryId', 'contentGeneration', 'commandedState']:
-        if snapshot[field] != now_playing[field]:
-            return False
-    evidence = now_playing['presentation']
-    if evidence['state'] == 'unknown':
-        return True
-    interval = evidence['programme']
-    return (snapshot['contentGeneration'] == evidence['contentGeneration'] and
-            int(interval['fromFrameInclusive']) < int(interval['throughFrameExclusive']) and
-            (evidence['state'] == 'stale' or
-             (not tracking_interrupted and evidence['observationAgeMs'] <= 2000)))
-
-
-def valid_page(after, page):
-    cursors = [change['cursor'] for change in page['events']]
-    revisions = [change['revision'] for change in page['events']]
-    return (distinct(cursors) and distinct(revisions) and after not in cursors and
-            page['nextCursor'] == (cursors[-1] if cursors else after) and
-            (not page['hasMore'] or len(cursors) == 32))
-
-
-def graph_result(accepted, revision, edit, if_match):
-    """Return only the expected diagnostic; never mutate the accepted graph."""
-    if if_match != revision:
-        return '/problems/stale_revision'
-    nodes = {node['id']: node['kind'] for node in accepted['nodes']}
-    inputs = {row['to']: row['fromIds'] for row in edit['inputs']}
-    if len(inputs) != len(edit['inputs']) or set(inputs) != set(nodes):
-        return '/problems/invalid_graph'
-    arity = {'source': (0, 0), 'transform': (1, 1), 'mix': (1, 8), 'output': (1, 1)}
-    for node, upstream in inputs.items():
-        low, high = arity[nodes[node]]
-        if not low <= len(upstream) <= high or not distinct(upstream) or not set(upstream) <= set(nodes):
-            return '/problems/invalid_graph'
-    try:
-        tuple(TopologicalSorter(inputs).static_order())
-    except CycleError:
-        return '/problems/graph_cycle'
-    return None
-
-
 class Semantics(unittest.TestCase):
     def test_trusted_pairing_envelope(self):
         envelope = {'version': 1, 'origin': 'https://engine.invalid:8443',
                     'spkiSha256': 'Z' * 42 + 'U', 'grant': CASES['pair']['request']['body']['grant']}
-        self.assertTrue(valid_envelope(envelope))
-        self.assertFalse(valid_envelope({**envelope, 'origin': 'https://engine.invalid:65536'}))
-        for origin in ['http://engine.invalid', 'https://u@engine.invalid', 'https://engine.invalid/',
-                       'https://engine.invalid?key=1', 'https://engine.invalid#x']:
-            with self.subTest(origin=origin), self.assertRaises(ValidationError):
-                valid_envelope({**envelope, 'origin': origin})
+        valid = ['https://engine.invalid:8443', 'https://node', 'https://192.0.2.9:1',
+                 'https://[2001:db8::1]:65535', 'https://[::1]', 'https://engine.invalid']
+        for origin in valid:
+            with self.subTest(origin=origin):
+                check_named('PairingGrantEnvelope', {**envelope, 'origin': origin})
+                self.assertTrue(valid_pairing_origin(origin))
+        for authority in ['engine.invalid:0', 'engine.invalid:65536', 'engine.invalid:443',
+                          'engine.invalid:0444', 'engine.invalid.', '.', '-bad', 'a..b', 'bad-.host',
+                          '192.00.2.9', '256.0.0.1', 'u@engine.invalid', 'engine.invalid/',
+                          'engine.invalid?key=1', 'engine.invalid#x']:
+            origin = f'https://{authority}'
+            with self.subTest(origin=origin):
+                with self.assertRaises(ValidationError):
+                    check_named('PairingGrantEnvelope', {**envelope, 'origin': origin})
+                self.assertFalse(valid_pairing_origin(origin))
+        for origin in ['https://[2001:0db8::1]', 'https://[2001:db8:0:0:0:0:0:1]',
+                       'https://[:::1]', 'https://0x7f000001', 'https://engine.123',
+                       'https://xn--a.invalid', 'http://engine.invalid']:
+            with self.subTest(origin=origin):
+                self.assertFalse(valid_pairing_origin(origin))
         with self.assertRaises(ValidationError):
-            valid_envelope({**envelope, 'spkiSha256': 'Z' * 42 + 'F'})
+            check_named('PairingGrantEnvelope', {**envelope, 'spkiSha256': 'Z' * 42 + 'F'})
 
     def test_pairing_receipt_is_bound_and_revocation_wins(self):
         pair, replay, mismatch, revoked = (CASES[n] for n in
@@ -154,8 +96,14 @@ class Semantics(unittest.TestCase):
         self.assertTrue(valid_snapshot(snapshot))
         self.assertTrue(valid_snapshot({**snapshot, 'commandedState': 'stopped',
                                         'activeEntryId': None, 'contentGeneration': None}))
-        for malformed in [{'commandedState': 'stopped'}, {'activeEntryId': 'missing'},
-                          {'contentGeneration': None}, {'queue': snapshot['queue'] * 2}]:
+        for bad in [{'commandedState': 'stopped'}, {'contentGeneration': None}]:
+            with self.assertRaises(ValidationError):
+                check_named('Session', {**snapshot, **bad})
+        status = body('observed presentation')
+        with self.assertRaises(ValidationError):
+            check_named('Status', {**status, 'commandedState': 'stopped',
+                                   'activeEntryId': None, 'contentGeneration': None})
+        for malformed in [{'activeEntryId': 'missing'}, {'queue': snapshot['queue'] * 2}]:
             with self.subTest(mutation=malformed):
                 candidate = {**snapshot, **malformed}
                 check_named('Session', candidate)
@@ -188,7 +136,9 @@ class Semantics(unittest.TestCase):
         self.assertTrue(valid_page('start', {'events': [{'cursor': f'c{i}', 'revision': f'"r{i}"'}
                                                         for i in range(32)],
                                               'nextCursor': 'c31', 'hasMore': True}))
-        for after, page in [('cursor_2', changes), ('cursor_2', {**empty, 'hasMore': True}),
+        with self.assertRaises(ValidationError):
+            check_named('Changes', {**empty, 'hasMore': True})
+        for after, page in [('cursor_2', changes),
                             ('cursor_1', {**changes, 'nextCursor': 'wrong'}),
                             ('cursor_1', {**changes, 'events': changes['events'] * 2})]:
             with self.subTest(after=after, page=page):

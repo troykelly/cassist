@@ -583,6 +583,14 @@
           "contentGeneration": {"oneOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]},
           "queue": {"type": "array", "items": {"$ref": "#/components/schemas/QueueEntry"}, "maxItems": 128},
           "cursor": {"$ref": "#/components/schemas/Cursor"}
+        },
+        "if": {"properties": {"commandedState": {"const": "stopped"}}},
+        "then": {"properties": {"activeEntryId": {"type": "null"}, "contentGeneration": {"type": "null"}}},
+        "else": {
+          "properties": {
+            "activeEntryId": {"$ref": "#/components/schemas/Id"},
+            "contentGeneration": {"$ref": "#/components/schemas/Id"}
+          }
         }
       },
       "Enqueue": {
@@ -664,7 +672,15 @@
         "type": "object",
         "additionalProperties": true,
         "required": ["state"],
-        "properties": {"state": {"type": "string", "enum": ["unknown"]}}
+        "properties": {"state": {"type": "string", "enum": ["unknown"]}},
+        "not": {
+          "anyOf": [
+            {"required": ["programme"]},
+            {"required": ["contentGeneration"]},
+            {"required": ["observationAgeMs"]},
+            {"required": ["sourceCheckpoint"]}
+          ]
+        }
       },
       "PresentationEvidence": {
         "oneOf": [
@@ -691,6 +707,20 @@
           "activeEntryId": {"oneOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]},
           "commandedState": {"type": "string", "enum": ["playing", "paused", "stopped"]},
           "contentGeneration": {"oneOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]}
+        },
+        "if": {"properties": {"commandedState": {"const": "stopped"}}},
+        "then": {
+          "properties": {
+            "activeEntryId": {"type": "null"},
+            "contentGeneration": {"type": "null"},
+            "presentation": {"properties": {"state": {"const": "unknown"}}}
+          }
+        },
+        "else": {
+          "properties": {
+            "activeEntryId": {"$ref": "#/components/schemas/Id"},
+            "contentGeneration": {"$ref": "#/components/schemas/Id"}
+          }
         }
       },
       "Change": {
@@ -710,7 +740,9 @@
           "events": {"type": "array", "items": {"$ref": "#/components/schemas/Change"}, "maxItems": 32},
           "nextCursor": {"$ref": "#/components/schemas/Cursor"},
           "hasMore": {"type": "boolean"}
-        }
+        },
+        "if": {"properties": {"hasMore": {"const": true}}},
+        "then": {"properties": {"events": {"minItems": 32}}}
       },
       "FrameNumber": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})(?![\\s\\S])", "maxLength": 20},
       "SourceCheckpoint": {
@@ -724,47 +756,47 @@
       },
       "Problem400": {
         "type": "object",
-        "additionalProperties": true,
+        "additionalProperties": false,
         "required": ["type", "title", "status"],
         "properties": {
           "type": {"type": "string", "enum": ["/problems/invalid_request"]},
-          "title": {"type": "string", "minLength": 1, "maxLength": 120},
+          "title": {"type": "string", "enum": ["Invalid request"]},
           "status": {"type": "integer", "enum": [400]}
         }
       },
       "Problem401": {
         "type": "object",
-        "additionalProperties": true,
+        "additionalProperties": false,
         "required": ["type", "title", "status"],
         "properties": {
           "type": {"type": "string", "enum": ["/problems/unauthenticated"]},
-          "title": {"type": "string", "minLength": 1, "maxLength": 120},
+          "title": {"type": "string", "enum": ["Unauthenticated"]},
           "status": {"type": "integer", "enum": [401]}
         }
       },
       "Problem403": {
         "type": "object",
-        "additionalProperties": true,
+        "additionalProperties": false,
         "required": ["type", "title", "status"],
         "properties": {
           "type": {"type": "string", "enum": ["/problems/forbidden"]},
-          "title": {"type": "string", "minLength": 1, "maxLength": 120},
+          "title": {"type": "string", "enum": ["Forbidden"]},
           "status": {"type": "integer", "enum": [403]}
         }
       },
       "Problem404": {
         "type": "object",
-        "additionalProperties": true,
+        "additionalProperties": false,
         "required": ["type", "title", "status"],
         "properties": {
           "type": {"type": "string", "enum": ["/problems/not_found"]},
-          "title": {"type": "string", "minLength": 1, "maxLength": 120},
+          "title": {"type": "string", "enum": ["Not found"]},
           "status": {"type": "integer", "enum": [404]}
         }
       },
       "Problem409": {
         "type": "object",
-        "additionalProperties": true,
+        "additionalProperties": false,
         "required": ["type", "title", "status"],
         "properties": {
           "type": {
@@ -781,87 +813,178 @@
               "/problems/unsupported_command"
             ]
           },
-          "title": {"type": "string", "minLength": 1, "maxLength": 120},
+          "title": {
+            "type": "string",
+            "enum": [
+              "Idempotency key conflict",
+              "Invalid state",
+              "Capability unsupported",
+              "Session limit",
+              "Queue limit",
+              "Engine instance changed",
+              "Graph cycle",
+              "Invalid graph",
+              "Unsupported command"
+            ]
+          },
           "status": {"type": "integer", "enum": [409]}
+        },
+        "not": {
+          "anyOf": [
+            {
+              "properties": {
+                "type": {"const": "/problems/idempotency_conflict"},
+                "title": {"not": {"const": "Idempotency key conflict"}}
+              }
+            },
+            {
+              "properties": {
+                "type": {"const": "/problems/invalid_state"},
+                "title": {"not": {"const": "Invalid state"}}
+              }
+            },
+            {
+              "properties": {
+                "type": {"const": "/problems/capability_unsupported"},
+                "title": {"not": {"const": "Capability unsupported"}}
+              }
+            },
+            {
+              "properties": {
+                "type": {"const": "/problems/session_limit"},
+                "title": {"not": {"const": "Session limit"}}
+              }
+            },
+            {
+              "properties": {"type": {"const": "/problems/queue_limit"}, "title": {"not": {"const": "Queue limit"}}}
+            },
+            {
+              "properties": {
+                "type": {"const": "/problems/engine_instance_changed"},
+                "title": {"not": {"const": "Engine instance changed"}}
+              }
+            },
+            {
+              "properties": {"type": {"const": "/problems/graph_cycle"}, "title": {"not": {"const": "Graph cycle"}}}
+            },
+            {
+              "properties": {
+                "type": {"const": "/problems/invalid_graph"},
+                "title": {"not": {"const": "Invalid graph"}}
+              }
+            },
+            {
+              "properties": {
+                "type": {"const": "/problems/unsupported_command"},
+                "title": {"not": {"const": "Unsupported command"}}
+              }
+            }
+          ]
         }
       },
       "Problem410": {
         "type": "object",
-        "additionalProperties": true,
+        "additionalProperties": false,
         "required": ["type", "title", "status"],
         "properties": {
           "type": {"type": "string", "enum": ["/problems/cursor_expired"]},
-          "title": {"type": "string", "minLength": 1, "maxLength": 120},
+          "title": {"type": "string", "enum": ["Cursor expired"]},
           "status": {"type": "integer", "enum": [410]}
         }
       },
       "Problem412": {
         "type": "object",
-        "additionalProperties": true,
+        "additionalProperties": false,
         "required": ["type", "title", "status"],
         "properties": {
           "type": {"type": "string", "enum": ["/problems/stale_revision"]},
-          "title": {"type": "string", "minLength": 1, "maxLength": 120},
+          "title": {"type": "string", "enum": ["Stale revision"]},
           "status": {"type": "integer", "enum": [412]}
         }
       },
       "Problem413": {
         "type": "object",
-        "additionalProperties": true,
+        "additionalProperties": false,
         "required": ["type", "title", "status"],
         "properties": {
           "type": {"type": "string", "enum": ["/problems/body_too_large"]},
-          "title": {"type": "string", "minLength": 1, "maxLength": 120},
+          "title": {"type": "string", "enum": ["Body too large"]},
           "status": {"type": "integer", "enum": [413]}
         }
       },
       "Problem415": {
         "type": "object",
-        "additionalProperties": true,
+        "additionalProperties": false,
         "required": ["type", "title", "status"],
         "properties": {
           "type": {"type": "string", "enum": ["/problems/unsupported_media_type"]},
-          "title": {"type": "string", "minLength": 1, "maxLength": 120},
+          "title": {"type": "string", "enum": ["Unsupported media type"]},
           "status": {"type": "integer", "enum": [415]}
         }
       },
       "Problem428": {
         "type": "object",
-        "additionalProperties": true,
+        "additionalProperties": false,
         "required": ["type", "title", "status"],
         "properties": {
           "type": {"type": "string", "enum": ["/problems/precondition_required"]},
-          "title": {"type": "string", "minLength": 1, "maxLength": 120},
+          "title": {"type": "string", "enum": ["Precondition required"]},
           "status": {"type": "integer", "enum": [428]}
         }
       },
       "Problem429": {
         "type": "object",
-        "additionalProperties": true,
+        "additionalProperties": false,
         "required": ["type", "title", "status"],
         "properties": {
           "type": {"type": "string", "enum": ["/problems/rate_limited", "/problems/replay_capacity"]},
-          "title": {"type": "string", "minLength": 1, "maxLength": 120},
+          "title": {"type": "string", "enum": ["Rate limited", "Replay capacity"]},
           "status": {"type": "integer", "enum": [429]}
+        },
+        "not": {
+          "anyOf": [
+            {
+              "properties": {"type": {"const": "/problems/rate_limited"}, "title": {"not": {"const": "Rate limited"}}}
+            },
+            {
+              "properties": {
+                "type": {"const": "/problems/replay_capacity"},
+                "title": {"not": {"const": "Replay capacity"}}
+              }
+            }
+          ]
         }
       },
       "Problem503": {
         "type": "object",
-        "additionalProperties": true,
+        "additionalProperties": false,
         "required": ["type", "title", "status"],
         "properties": {
           "type": {"type": "string", "enum": ["/problems/unavailable", "/problems/write_in_flight"]},
-          "title": {"type": "string", "minLength": 1, "maxLength": 120},
+          "title": {"type": "string", "enum": ["Unavailable", "Write in flight"]},
           "status": {"type": "integer", "enum": [503]}
+        },
+        "not": {
+          "anyOf": [
+            {
+              "properties": {"type": {"const": "/problems/unavailable"}, "title": {"not": {"const": "Unavailable"}}}
+            },
+            {
+              "properties": {
+                "type": {"const": "/problems/write_in_flight"},
+                "title": {"not": {"const": "Write in flight"}}
+              }
+            }
+          ]
         }
       },
       "InvalidGrantProblem": {
         "type": "object",
-        "additionalProperties": true,
+        "additionalProperties": false,
         "required": ["type", "title", "status"],
         "properties": {
           "type": {"type": "string", "enum": ["/problems/invalid_pairing_grant"]},
-          "title": {"type": "string", "minLength": 1, "maxLength": 120},
+          "title": {"type": "string", "enum": ["Invalid pairing grant"]},
           "status": {"type": "integer", "enum": [403]}
         }
       },
@@ -906,8 +1029,8 @@
           "origin": {
             "type": "string",
             "format": "uri",
-            "pattern": "^https://(?:[a-z0-9.-]+|\\[[0-9a-f:]+\\])(?::[0-9]{1,5})?(?![\\s\\S])",
-            "maxLength": 256
+            "pattern": "^https://(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9][0-9]?|0)(?:\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9][0-9]?|0)){3}|\\[[0-9a-f:]+\\]|(?![0-9.]+(?::|(?![\\s\\S])))[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*)(?::(?!(?:443)(?![\\s\\S]))(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?![\\s\\S])",
+            "maxLength": 267
           },
           "spkiSha256": {"$ref": "#/components/schemas/Secret"},
           "grant": {"$ref": "#/components/schemas/Secret"}
