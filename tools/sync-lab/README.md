@@ -1,0 +1,147 @@
+# Common-clock output sync lab
+
+This repository-only, offline lab tool measures recorded impulse arrivals for
+[#20](https://github.com/troykelly/cassist/issues/20). It does not start playback,
+access a device, qualify a stereo route, or certify a protocol. It uses Python
+3.10+ standard library only; no dependencies, network calls or install step.
+
+```sh
+python3 -B tools/sync-lab/analyze.py /local/capture.wav /local/run.json
+python3 -B -m unittest discover -s tools/sync-lab -v
+```
+
+The CLI writes JSON to stdout, exits 2 for malformed input, and exits 0 for a
+completed analysis even if no measurements were usable. Keep recordings and
+private run metadata outside the checkout. Publish only sanitized results and
+synthetic fixtures; captures are never uploaded by this tool.
+
+## Physical capture protocol (not yet executed)
+
+1. Use a single simultaneous-clock multichannel ADC/interface: one input for a
+   wired source reference, and one per actual output (line-level tap where
+   supported, otherwise a close microphone at a measured distance/orientation).
+   Keep the ADC running through all scenarios. Record one interleaved signed
+   16-bit PCM WAV at a known native rate (e.g. 48 kHz). No aggregated independent
+   devices, resampling, time alignment, AGC, processing or edited/concatenated
+   takes. Do not connect powered speaker outputs directly to line inputs.
+2. Before and after each run, split the same pulse to every capture input to
+   measure channel bias, repeatability and timebase stability. Preserve raw
+   measurements; abort if the calibration uncertainty is material relative to
+   tolerance. For microphones, account for unequal distance (roughly 0.29 ms
+   per 10 cm in air at room temperature), capture-chain latency and bleed. Play
+   each sink in isolation, including L-only then R-only for stereo candidates;
+   verify channel identity, isolation/leakage and an above-noise impulse in the
+   intended channel without triggering its neighbors. The analyzer does not
+   estimate isolation, remove calibration offsets, or distinguish leakage and
+   reflections from genuine arrivals. Report bias and uncertainty separately;
+   choose equally calibrated channels/geometry or withhold a qualification.
+3. Use a local synthetic click train of isolated, low-duty-cycle pulses through
+   the real engine/transport path. Record one wired reference pulse per click
+   from the same source, through a timing path verified not to change with sink
+   buffering. Record the absolute capture frame of the expected reference for
+   each click from the trigger schedule in the recorder timeline (not from the
+   detected sink audio); include scheduled clicks even when they are missing.
+   Use enough lead-in/tail and separation that the slowest plausible arrival
+   plus reference jitter fits in disjoint windows. Check polarity/levels, ADC
+   headroom, noise, ringing and window coverage on a separate baseline; fix the
+   quality settings and a protocol/device-specific tolerance before test runs,
+   not after seeing results. Do not use packet send times, playback logs or
+   receiver-reported timestamps as physical output observations.
+4. Repeat cold startup, steady-state soaks, under defined CPU/network loads, and
+   device loss/rejoin with each relevant firmware/device pair: group-managed Cast
+   (measure members separately without double-targeting), independently managed
+   sinks, multicast, and simultaneous mixed Cast/multicast. Include required Cast
+   speaker groups and displays when available. Label each marker by phase; mark
+   intervention frames on the ADC timeline using a recorded trigger, not an
+   unrelated wall clock. Keep marker cadence through recovery. Report cadence,
+   event alignment uncertainty, test duration, repeats, versions, load and
+   topology, ADC/rate and calibration, criteria, counts and limitations. Treat
+   logger/ADC discontinuities with preserved frame numbering as explicit gaps;
+   if lost frames were silently removed, discard the run or split at the break
+   into independent captures. The tool cannot detect undeclared timebase faults.
+5. Publish per pair/device/protocol limits, p50/p95/p99/max, drift segments,
+   recovery and rejected counts alongside methodology and equipment. Compare
+   against limits with measurement uncertainty; do not pass a pair based only on
+   its good samples. Inspect traces when a marker is rejected. A missing or
+   unmeasurable sink remains unverified, and a route outside tolerance is not
+   qualified. Production stereo refusal/suspension and actual playback treatment
+   remain follow-up work. Speaker groups/displays, target multicast and mixed
+   hardware, common-clock capture equipment and access, isolation, and actual
+   protocol/device limits are all as yet unverified here.
+
+## Manifest
+
+Example values are illustrative, **not** device limits. Frames are zero-based
+sample frames in the WAV; channel numbers are one-based. All keys shown are
+required; use empty lists for no events/gaps. Use unique channel and pair mappings.
+
+```json
+{
+  "reference": 1,
+  "outputs": {"cast": 2, "multicast": 3},
+  "reference_radius": 240,
+  "delay": [0, 96000],
+  "threshold": 2000,
+  "max_pulse_span": 24,
+  "markers": [
+    {"frame": 24000, "phase": "startup"},
+    {"frame": 168000, "phase": "steady"},
+    {"frame": 312000, "phase": "load"},
+    {"frame": 456000, "phase": "rejoin"},
+    {"frame": 600000, "phase": "rejoin"}
+  ],
+  "events": [{"frame": 420000, "label": "rejoin trigger"}],
+  "capture_gaps": [],
+  "pairs": [{"a": "cast", "b": "multicast", "target_frames": 0, "tolerance_frames": 48}],
+  "recovery_streak": 2
+}
+```
+
+Reference search is scheduled frame ± radius. Output search is the *observed*
+reference frame plus the inclusive delay bounds. Conservative windows (including
+reference jitter) must be disjoint, contained in the WAV, and free of intervention
+frames. Supply chronological markers/events; capture gaps are chronological,
+nonoverlapping `[first, end)` ranges. Report time is from the capture clock.
+
+## Measurement and rejection
+
+- Arrival = first absolute signed-PCM threshold crossing in exactly one contiguous
+  above-threshold run. Require a non-clipped window and an onset/run strictly
+  inside it, at most `max_pulse_span` frames wide. Reject a window overlapping a
+  declared gap, full-scale clipping, no crossing, a boundary crossing, multiple
+  runs, or a wide run. Bad references invalidate every output for that marker;
+  an output failure affects only pairs involving it. There is no noise-adaptive
+  detection, waveform matching, calibration correction or sub-sample inference;
+  threshold crossing depends on SNR and waveform. Qualify the stimulus and capture
+  path before using this detector, particularly for acoustic measurements.
+- Per output: arrival minus reference. Per pair: signed skew = B − A; signed
+  error = skew − target. Phase percentiles use absolute frame magnitudes of
+  *measured* pairs, including out-of-tolerance pairs, converted to ms. Percentile
+  rank is `ceil(p * N / 100)` (one-based), with no interpolation. Empty phases
+  with scheduled markers but no usable pairs report null percentiles. Check
+  sample counts, unmeasurable counts and tails before interpreting the estimates.
+- Drift is ordinary least squares of signed pair skew against measured reference
+  frame, expressed as relative ppm (positive when B falls behind A). Fits use
+  runs of at least two consecutive measurable markers; phase changes, capture
+  gaps, events or unmeasurable markers cut runs. Declare known interventions;
+  otherwise a latency step can look like drift. This is not an absolute sink
+  oscillator measurement or a drift correction algorithm.
+- Recovery is the first subsequent streak of `recovery_streak` consecutive
+  measurable, within-tolerance markers before the next event. Invalid/missed or
+  out-of-tolerance markers and capture gaps reset the streak. Return time from
+  the event trigger to the later output arrival at the first marker of that
+  streak, plus confirmation time at its last marker. Mark `not_observed` if a
+  streak never completes. Resolution is limited by probe cadence and event
+  alignment; this is the first observed recovery, not exact transition time.
+  An event during a gap yields an interval with missing evidence, not proof of
+  what happened before the first measurable marker.
+
+The analyzer seeks only relevant windows, processes PCM in bounded 4096-frame
+blocks, and keeps just per-window detection state plus per-marker and per-pair
+observations for exact percentiles, trends and diagnostics. Sample work is linear
+in selected channel samples scanned; decoding reads each window's interleaved
+channels. Memory for raw PCM is independent of duration; report and summary
+memory scale with the declared markers and pairs, and exact percentiles use
+sorting. No runtime or network overhead is added to cassist. Regression tests
+construct WAVs in memory, covering known signed offsets, misses, false candidates,
+clipping, discontinuities, drift and recovery. They provide no hardware evidence.
