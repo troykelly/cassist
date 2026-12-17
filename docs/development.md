@@ -30,7 +30,7 @@ The validation workflow needs none. Never inject credentials into PR builds.
 version reservation tests, release authority and inventory tests, synthetic
 sync-lab tests, the offline Emby matrix checker and its tests,
 OpenAPI/generated-client contract tests, and the engine timeline, graph,
-file-source and PCM reuse suites. Engine
+file-source, PCM reuse and integrated session suites. Engine
 formatting, Clippy (warnings denied), debug tests and release tests use the
 workspace; Cargo lint, test and build commands use the committed lockfile offline.
 The root check verifies Cargo discovers each listed engine suite, so an

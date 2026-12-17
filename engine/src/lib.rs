@@ -13,6 +13,7 @@ pub mod graph;
 pub mod lan;
 pub mod processing;
 pub mod rtp;
+pub mod session;
 pub mod sleep_timer;
 pub mod telemetry;
 
@@ -97,7 +98,13 @@ struct Mapping {
 struct Block {
     start: u64,
     end: u64,
-    mapping: Option<Mapping>,
+    primary: Option<Primary>,
+}
+
+struct Primary {
+    mapping: Mapping,
+    window: Range<u64>,
+    muted: Range<u64>,
 }
 
 struct ActiveCohort {
@@ -213,6 +220,7 @@ impl Programme {
     fn stop_tracking(&mut self, tracking: Tracking) {
         self.active = None;
         self.blocks.clear();
+        self.receiver_through.clear();
         self.tracking = tracking;
     }
 
@@ -237,56 +245,89 @@ impl Programme {
         input: Option<Input<'_>>,
         output: &mut [f32],
     ) -> Result<Range<u64>, Error> {
+        let range = self.block_range(output.len())?;
+        let primary = self
+            .prepare_input(input.as_ref(), output.len(), range.end - range.start)?
+            .map(|mapping| Primary {
+                mapping,
+                window: range.clone(),
+                muted: range.end..range.end,
+            });
+        Self::copy_input(input, output, output.len());
+        self.record_block(range.clone(), primary);
+        self.head = range.end;
+        Ok(range)
+    }
+
+    fn block_range(&self, samples: usize) -> Result<Range<u64>, Error> {
         let channels = self.config.channels.get();
-        let frames = output.len() / channels;
-        if output.is_empty()
+        let frames = samples / channels;
+        if samples == 0
             || frames > self.config.max_block_frames.get()
-            || frames * channels != output.len()
+            || frames * channels != samples
         {
             return Err(Error::InvalidBlock);
         }
         // Engine targets are 64-bit; slice lengths fit in u64 on those targets.
-        let frames = frames as u64;
         let start = self.head;
-        let end = start.checked_add(frames).ok_or(Error::FrameOverflow)?;
-        let mapping = if let Some(input) = input {
-            if input.samples.len() != output.len() {
-                return Err(Error::InvalidBlock);
-            }
-            let selection = self
-                .selection
-                .as_mut()
-                .filter(|selection| selection.epoch == input.epoch)
-                .ok_or(Error::StaleContent)?;
-            if selection.next_frame != input.start_frame {
-                return Err(Error::UnexpectedContentFrame);
-            }
-            selection.next_frame = input
-                .start_frame
-                .checked_add(frames)
-                .ok_or(Error::FrameOverflow)?;
-            output.copy_from_slice(input.samples);
-            Some(Mapping {
-                epoch: input.epoch,
-                source_start: input.start_frame,
-            })
+        let end = start
+            .checked_add(frames as u64)
+            .ok_or(Error::FrameOverflow)?;
+        Ok(start..end)
+    }
+
+    // Check the entire offered block before any stage mutates its state.
+    // Only the prefix that will consume primary PCM affects its source cursor.
+    fn prepare_input(
+        &mut self,
+        input: Option<&Input<'_>>,
+        offered_samples: usize,
+        consumed_frames: u64,
+    ) -> Result<Option<Mapping>, Error> {
+        let Some(input) = input else { return Ok(None) };
+        if input.samples.len() != offered_samples {
+            return Err(Error::InvalidBlock);
+        }
+        let selection = self
+            .selection
+            .as_mut()
+            .filter(|selection| selection.epoch == input.epoch)
+            .ok_or(Error::StaleContent)?;
+        if selection.next_frame != input.start_frame {
+            return Err(Error::UnexpectedContentFrame);
+        }
+        selection.next_frame = input
+            .start_frame
+            .checked_add(consumed_frames)
+            .ok_or(Error::FrameOverflow)?;
+        Ok(Some(Mapping {
+            epoch: input.epoch,
+            source_start: input.start_frame,
+        }))
+    }
+
+    fn copy_input(input: Option<Input<'_>>, output: &mut [f32], consumed_samples: usize) {
+        let (content, silence) = output.split_at_mut(consumed_samples);
+        if let Some(input) = input {
+            content.copy_from_slice(&input.samples[..consumed_samples]);
         } else {
-            output.fill(0.0);
-            None
-        };
-        self.head = end;
+            content.fill(0.0);
+        }
+        silence.fill(0.0);
+    }
+
+    fn record_block(&mut self, range: Range<u64>, primary: Option<Primary>) {
         if self.active.is_some() {
             if self.blocks.len() == self.config.history_blocks.get() {
                 self.stop_tracking(Tracking::HistoryLost);
             } else {
                 self.blocks.push_back(Block {
-                    start,
-                    end,
-                    mapping,
+                    start: range.start,
+                    end: range.end,
+                    primary,
                 });
             }
         }
-        Ok(start..end)
     }
 
     /// Record an observed contiguous interval of actual presentation, already
@@ -347,18 +388,27 @@ impl Programme {
             }
             let left = previous.max(block.start);
             let right = through.min(block.end);
-            if let (Some(selection), Some(mapping)) = (&mut self.selection, block.mapping) {
+            if let (Some(selection), Some(primary)) = (&mut self.selection, &block.primary) {
+                let mapping = primary.mapping;
                 if selection.epoch == mapping.epoch {
-                    let earlier = selection
-                        .checkpoint
-                        .map_or(0, |checkpoint| checkpoint.confirmed_frames);
-                    // Mappings fit in the source coordinate by construction.
-                    // Credited intervals cannot overlap in the u64 programme clock.
-                    selection.checkpoint = Some(Checkpoint {
-                        epoch: mapping.epoch,
-                        next_source_frame: mapping.source_start + (right - block.start),
-                        confirmed_frames: earlier + (right - left),
-                    });
+                    let left = left.max(primary.window.start);
+                    let right = right.min(primary.window.end);
+                    let before = right.min(primary.muted.start);
+                    let after = left.max(primary.muted.end);
+                    let count = before.saturating_sub(left) + right.saturating_sub(after);
+                    if count != 0 {
+                        let earlier = selection
+                            .checkpoint
+                            .map_or(0, |checkpoint| checkpoint.confirmed_frames);
+                        let last = if right > after { right } else { before };
+                        // Mappings fit in the source coordinate by construction.
+                        // Credited intervals cannot overlap in the u64 programme clock.
+                        selection.checkpoint = Some(Checkpoint {
+                            epoch: mapping.epoch,
+                            next_source_frame: mapping.source_start + (last - block.start),
+                            confirmed_frames: earlier + count,
+                        });
+                    }
                 }
             }
             if block.end > through {
