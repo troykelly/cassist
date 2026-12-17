@@ -263,6 +263,75 @@ fn validates_profile_and_budget_bounds_and_does_not_wrap_the_timeline() {
 }
 
 #[test]
+fn overlapping_fades_pack_the_final_mix_for_both_readers_without_playback_credit() {
+    use cassist_engine::{
+        announcement::{Limits, Mixer},
+        Config as ProgrammeConfig, Input, Programme,
+    };
+
+    let mut programme = Programme::new(
+        ProgrammeConfig {
+            sample_rate: 48_000.try_into().unwrap(),
+            channels: 2.try_into().unwrap(),
+            max_block_frames: 4.try_into().unwrap(),
+            history_blocks: 2.try_into().unwrap(),
+            max_receivers: 1.try_into().unwrap(),
+        },
+        100,
+    )
+    .unwrap();
+    let cohort = programme.arm(1.try_into().unwrap()).unwrap();
+    let epoch = programme.select(50).unwrap();
+    let mut mixer = Mixer::new(Limits {
+        channels: 2.try_into().unwrap(),
+        max_block_frames: 4.try_into().unwrap(),
+        max_announcements: 2.try_into().unwrap(),
+        max_clip_frames: 4.try_into().unwrap(),
+        attack_frames: 2.try_into().unwrap(),
+        release_frames: 4.try_into().unwrap(),
+    })
+    .unwrap();
+    let live = mixer.begin_live(programme.head()).unwrap();
+    let mut f = setup(programme.head(), 2, 2);
+    let fast = f.join(SCOPE, stereo()).unwrap();
+    let slow = f.join(SCOPE, stereo()).unwrap();
+    let first = mixer.announce(live, 0.5, &[0.125; 4]).unwrap();
+    mixer.announce(live, 0.0, &[0.25; 4]).unwrap();
+    let mut pcm = [0.0; 4];
+    let range = programme
+        .render(
+            Some(Input {
+                epoch,
+                start_frame: 50,
+                samples: &[0.5; 4],
+            }),
+            &mut pcm,
+        )
+        .unwrap();
+    mixer.mix(live, range.clone(), &mut pcm).unwrap();
+    // The two attack frames duck the base to 0.5 and then 0.0;
+    // both overlays contribute 0.375 independently of that envelope.
+    assert_eq!(pcm, [0.625, 0.625, 0.375, 0.375]);
+    assert_eq!(
+        f.publish(f.producer(), range.start, &pcm).unwrap().encodes,
+        1
+    );
+    for sub in [fast, slow] {
+        let payload = block(&mut f, sub);
+        assert_eq!(payload.frames, range);
+        assert_eq!(payload.bytes, [0x50, 0, 0x50, 0, 0x30, 0, 0x30, 0]);
+    }
+    assert!(programme.checkpoint().is_none());
+    assert!(programme.presented_through().is_none());
+    assert_eq!(
+        mixer.cancel(live, first),
+        Err(cassist_engine::announcement::Error::StaleAnnouncement)
+    );
+    programme.presented(cohort, 0, range).unwrap();
+    assert_eq!(programme.checkpoint().unwrap().confirmed_frames, 2);
+}
+
+#[test]
 fn bounded_soak_with_staggered_readers_variable_blocks_and_reconfiguration() {
     let mut f = setup(0, 3, MAX_SUBSCRIBERS);
     let reserved = f.payload_capacity_bytes();

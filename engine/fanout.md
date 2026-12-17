@@ -69,8 +69,9 @@ There is no dependency, imported media, or proprietary codec. Code uses the
 [engine licence](../LICENSE).
 
 Run `cargo test --locked --offline --test fanout` for wire vectors, isolation,
-read and drop behavior, and a 50,000-block synthetic wrap and reconfiguration
-soak. For the unpaced release-profile cost comparison use:
+read and drop behavior, integration with two overlapping announcement fades
+and independent presentation evidence, and a 50,000-block synthetic wrap and
+reconfiguration soak. For the unpaced release-profile cost comparison use:
 
 ```sh
 cargo test --locked --offline --release --test fanout_cost -- --ignored --exact measure_fanout_cost --nocapture --test-threads=1
@@ -86,6 +87,23 @@ The ring reserves 245,760 payload bytes in every mode, and depth reaches one
 block with no drops. Shared mode packs 38.4 MB per trial regardless of readers;
 16 distinct profiles pack 614.4 MB. Sixteen readers consume views covering
 614.4 MB either way. No bytes cross a network.
+
+Observed median ns/block on the native ARM64 LinuxKit development VM (Linux
+7.0.14, Rust 1.100.0):
+
+| Readers / active profiles | Workstation VM | Same VM, lab CPU 0 and 512 MiB virtual address limit |
+| --- | ---: | ---: |
+| 1 / 1 | 590 | 609 |
+| 2 / 1 | 608 | 589 |
+| 16 / 1 | 716 | 719 |
+| 2 / 2 | 1,201 | 1,187 |
+| 16 / 16 | 9,433 | 9,452 |
+
+The constrained cost probe process used about 10.9 MiB peak RSS and had 11
+voluntary and 79 involuntary context switches across all modes. Those are
+whole-process results, not per-mode CPU or wakeup counters. Allocation-free
+publish and read follow from the fixed arrays; allocator instrumentation and
+cycle counters were not available in this run.
 
 This is not a real-time deadline, paced wakeup/underrun, concurrent transport,
 physical loopback, or Zero 2 W qualification. Upstream fade processing remains
