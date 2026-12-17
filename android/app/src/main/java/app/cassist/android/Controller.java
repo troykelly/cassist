@@ -7,6 +7,9 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.LinkedHashMap;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -23,9 +26,14 @@ final class Controller {
     private final CredentialStore store;
     private final ConnectivityManager connectivity;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    // One process-wide serial lane also prevents rotated Activities racing Keystore operations.
+    private static final ExecutorService worker = Executors.newSingleThreadExecutor();
     private LanApi.Credential credential;
     private LanApi api;
+    private volatile LanApi running;
+    // Worker-only; keep one ledger across Activity recreation in this process.
+    private static final Map<String, Long> attemptedGrants = new LinkedHashMap<>();
+    private volatile int retryGeneration;
     private LanApi.Session current;
     private LanApi.Observation evidence;
     private String selected, instance, title, note;
@@ -85,19 +93,29 @@ final class Controller {
 
     void pair(Trust.Envelope details, String hint) {
         if (closed || ui.lanDenied()) return;
-        int attempt = ++epoch; currentEpoch = epoch;
+        advance(); int attempt = epoch;
         ui.stopSearch(); ui.pairWaiting();
         worker.execute(() -> {
             String problem = "Pairing could not be completed. If the grant may have been sent, ask your engine operator to revoke the uncertain pairing before issuing new details.";
             try {
-                LanApi pairing = new LanApi(localNetwork(), details.origin, details.pin, null);
-                JSONObject body = LanApi.redemption(details);
+                LanApi pairing = track(attempt, new LanApi(localNetwork(), details.origin, details.pin, null));
                 long start = SystemClock.elapsedRealtime();
+                String fingerprint = Trust.encoded(MessageDigest.getInstance("SHA-256").digest(details.grant.getBytes(StandardCharsets.US_ASCII)));
+                synchronized (attemptedGrants) {
+                    attemptedGrants.entrySet().removeIf(row -> row.getValue() <= start);
+                    if (attemptedGrants.containsKey(fingerprint) || attemptedGrants.size() >= 64)
+                        throw new IOException("Fresh grant required");
+                    attemptedGrants.put(fingerprint, start + 360000);
+                }
+                JSONObject body = LanApi.redemption(details);
                 LanApi.Credential result = null;
                 for (int i = 0; i < 2; i++) {
                     try { result = pairing.pair(body); break; }
                     catch (SSLHandshakeException | SSLPeerUnverifiedException ex) {
-                        if (i == 0) { deliver(attempt, () -> ui.pairError(hint, "", details, true)); return; }
+                        if (i == 0 && isCurrent(attempt)) {
+                            synchronized (attemptedGrants) { attemptedGrants.remove(fingerprint); } // No HTTP sent.
+                            deliver(attempt, () -> ui.pairError(hint, "", details, true)); return;
+                        }
                         throw ex;
                     } catch (IOException ex) {
                         long wait = 350;
@@ -110,13 +128,16 @@ final class Controller {
                             if (f.status != 429 && f.status != 503) throw ex;
                             wait = Math.max(wait, Math.min(60, f.retrySeconds) * 1000);
                         }
-                        if (i != 0 || SystemClock.elapsedRealtime() - start + wait + 6000 >= 60000) throw ex;
+                        if (i != 0 || !isCurrent(attempt) || SystemClock.elapsedRealtime() - start + wait + 6000 >= 60000) throw ex;
                         Thread.sleep(wait);
                         if (closed || !isCurrent(attempt)) throw ex;
                     }
                 }
                 if (result == null) throw new IOException("No receipt");
+                if (!isCurrent(attempt)) throw new IOException("Pairing interrupted");
                 store.save(result);
+                // The worker is serial: a pending Forget cannot race another save.
+                if (!isCurrent(attempt)) { store.clear(); throw new IOException("Pairing interrupted"); }
                 LanApi.Credential stored = result;
                 deliver(attempt, () -> { credential = stored; selected = null; note = null; refresh(); });
             } catch (Exception ex) { deliver(attempt, () -> ui.pairError(hint, problem, details, false)); }
@@ -124,19 +145,33 @@ final class Controller {
     }
 
     private volatile int currentEpoch;
-    private boolean isCurrent(int attempt) { return currentEpoch == attempt; }
+    private boolean isCurrent(int attempt) { return !closed && currentEpoch == attempt; }
+
+    private LanApi track(int attempt, LanApi client) throws IOException {
+        running = client;
+        if (!isCurrent(attempt)) { client.cancel(); throw new IOException("Request cancelled"); }
+        return client;
+    }
+
+    private void advance() {
+        currentEpoch = ++epoch;
+        LanApi client = running;
+        running = null;
+        if (client != null) client.cancel();
+    }
 
     void refresh() {
-        if (credential == null || ui.lanDenied() || closed || SystemClock.elapsedRealtime() < retryNotBefore) return;
-        int attempt = ++epoch; currentEpoch = epoch;
+        if (credential == null || ui.lanDenied() || closed || (blocked && api == null) || SystemClock.elapsedRealtime() < retryNotBefore) return;
+        advance(); int attempt = epoch;
         main.removeCallbacks(tick); main.removeCallbacks(freshness);
         busy = true; offline = current != null; blocked = false; evidence = null; render();
         LanApi.Credential saved = credential;
         String desired = selected;
         worker.execute(() -> {
+            if (!isCurrent(attempt)) return;
             try {
                 if (saved.expires() <= System.currentTimeMillis() / 1000) throw new LanApi.Failure(401, 0);
-                LanApi fresh = new LanApi(localNetwork(), saved.origin(), saved.pin(), saved.token());
+                LanApi fresh = track(attempt, new LanApi(localNetwork(), saved.origin(), saved.pin(), saved.token()));
                 List<String> ids = fresh.sessions();
                 String choice = ids.contains(desired == null ? "" : desired) ? desired : ids.size() == 1 ? ids.get(0) : null;
                 LanApi.Session snapshot = choice == null ? null : fresh.session(choice);
@@ -170,14 +205,23 @@ final class Controller {
         LanApi client = api;
         LanApi.Session before = current;
         worker.execute(() -> {
+            if (!isCurrent(attempt)) return;
             try {
                 LanApi.Session snapshot;
                 if (afterWrite) snapshot = client.session(before.id());
                 else {
-                    boolean invalid;
-                    try { invalid = client.invalidated(before); }
-                    catch (LanApi.Failure f) { if (f.status != 410) throw f; invalid = true; }
-                    snapshot = invalid ? client.session(before.id()) : before;
+                    LanApi.Session next;
+                    try {
+                        next = client.invalidated(before) ? client.session(before.id()) : before;
+                        retryGeneration = 0;
+                    } catch (LanApi.Failure f) {
+                        if (f.status != 410) throw f;
+                        next = client.session(before.id());
+                        if (next.cursor().equals(before.cursor()) && ++retryGeneration >= 2)
+                            throw new IOException("Engine repeatedly expired the same cursor");
+                        if (!next.cursor().equals(before.cursor())) retryGeneration = 0;
+                    }
+                    snapshot = next;
                 }
                 Map<String, String> labels = snapshot.queue().equals(before.queue()) ? null : labels(client, snapshot);
                 LanApi.Observation observation = snapshot.active() == null ? null : client.observe(snapshot);
@@ -205,7 +249,8 @@ final class Controller {
     }
 
     private void publish(LanApi.Session snapshot, LanApi.Observation observation) {
-        current = snapshot; evidence = observation; busy = false; offline = false; backoff = 1000;
+        current = snapshot; evidence = observation; busy = false; offline = false;
+        if (retryGeneration == 0) backoff = 1000;
         title = null;
         List<String> list = new ArrayList<>();
         if (snapshot != null) {
@@ -225,6 +270,7 @@ final class Controller {
     private void command() {
         if (busy || offline || blocked || (evidence != null && evidence.mismatch()) || api == null || current == null || !api.canControl(current)) return;
         // Fence any in-flight poll using an epoch. The click acts on the snapshot the user saw.
+        // Keep the client alive: the worker serializes a previously queued read before this write.
         int attempt = ++epoch; currentEpoch = epoch;
         LanApi client = api; LanApi.Session snapshot = current;
         boolean pause = snapshot.state().equals("playing"); String action = pause ? "Pause" : "Play";
@@ -232,6 +278,7 @@ final class Controller {
         evidence = null; busy = true; commandPending = true; note = action + " requested. Playback is not confirmed."; render();
         worker.execute(() -> {
             try {
+                track(attempt, client);
                 LanApi.Receipt receipt = client.send(snapshot);
                 deliver(attempt, () -> {
                     acceptedRevision = receipt.revision();
@@ -261,7 +308,11 @@ final class Controller {
             // Honor minimum server delay, even for an explicit Refresh tap.
             retry = Math.min(86400, f.retrySeconds) * 1000;
             retryNotBefore = SystemClock.elapsedRealtime() + retry;
-            if (f.status == 401) note = "The saved pairing is no longer accepted. Forget it and use new operator-issued details.";
+            if (f.status == 401) {
+                advance(); api = null; current = null;
+                main.removeCallbacks(tick); main.removeCallbacks(freshness);
+                note = "The saved pairing is no longer accepted. Forget it and use new operator-issued details.";
+            }
         }
         if (ex instanceof SSLHandshakeException || ex instanceof SSLPeerUnverifiedException)
             note = "Can’t verify this engine. Check the operator’s trusted details. No credentials were sent on the failed connection.";
@@ -306,13 +357,13 @@ final class Controller {
     }
 
     void stop() {
-        epoch++; currentEpoch = epoch; main.removeCallbacksAndMessages(null); evidence = null;
+        advance(); retryGeneration = 0; main.removeCallbacksAndMessages(null); evidence = null;
         if (commandPending) note = "The playback action wasn’t confirmed. It was not resent.";
         commandPending = false; acceptedRevision = null;
         busy = false; offline = true;
     }
 
-    void destroy() { closed = true; stop(); worker.shutdownNow(); }
+    void destroy() { closed = true; stop(); }
     private void schedule(long delay) { main.removeCallbacks(tick); main.postDelayed(tick, delay); }
     private void deliver(int attempt, Runnable update) { main.post(() -> { if (attempt == epoch && ui.active() && !closed) update.run(); }); }
 }

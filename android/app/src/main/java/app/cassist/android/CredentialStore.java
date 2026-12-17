@@ -33,7 +33,10 @@ final class CredentialStore {
         byte[] bytes = Base64.getDecoder().decode(stored);
         if (bytes.length < 28) throw new IOException("Invalid stored credential");
         SecretKey key = (SecretKey) keyStore().getKey(ALIAS, null);
-        if (key == null) throw new IOException("Credential key unavailable");
+        if (key == null) {
+            preferences.edit().remove(FIELD).apply();
+            return null;
+        }
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, bytes, 0, 12));
         byte[] plaintext = cipher.doFinal(bytes, 12, bytes.length - 12);
@@ -71,8 +74,9 @@ final class CredentialStore {
     }
 
     void clear() throws GeneralSecurityException, IOException {
-        keyStore().deleteEntry(ALIAS);
-        if (!preferences.edit().remove(FIELD).commit()) throw new IOException("Credential removal failed");
+        // If the preference commit fails, deleting the key still makes the old
+        // encrypted value irrecoverable. Treat that as a successful forget.
+        if (!preferences.edit().remove(FIELD).commit()) keyStore().deleteEntry(ALIAS);
     }
 
     private KeyStore keyStore() throws GeneralSecurityException, IOException {

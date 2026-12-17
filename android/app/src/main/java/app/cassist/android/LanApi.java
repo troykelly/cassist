@@ -23,6 +23,9 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLContext;
+import javax.net.SocketFactory;
+import okhttp3.Call;
+import okhttp3.Dns;
 import okhttp3.CipherSuite;
 import okio.BufferedSink;
 import okhttp3.ConnectionPool;
@@ -64,17 +67,23 @@ final class LanApi {
     private final String pin;
     private final String token;
     private final OkHttpClient base;
+    private Call activeCall;
+    private boolean cancelled;
     private boolean control;
     private String engineInstance;
     private String feature = "unsupported";
     private static final SecureRandom RANDOM = new SecureRandom();
 
     LanApi(Network network, Trust.Origin origin, String pin, String token) {
-        Objects.requireNonNull(network);
+        this(network.getSocketFactory(), host -> Trust.localOnly(network.getAllByName(host)), origin, pin, token);
+    }
+
+    // Package-private seam for synthetic live TLS tests; production always binds a LAN Network.
+    LanApi(SocketFactory sockets, Dns dns, Trust.Origin origin, String pin, String token) {
         this.origin = origin; this.pin = pin; this.token = token;
         this.base = new OkHttpClient.Builder().proxy(Proxy.NO_PROXY).followRedirects(false)
                 .followSslRedirects(false).retryOnConnectionFailure(false)
-                .socketFactory(network.getSocketFactory()).dns(host -> Trust.localOnly(network.getAllByName(host)))
+                .socketFactory(sockets).dns(dns)
                 .protocols(Collections.singletonList(Protocol.HTTP_1_1))
                 .connectionSpecs(Collections.singletonList(new ConnectionSpec.Builder(true)
                         .tlsVersions(TlsVersion.TLS_1_3, TlsVersion.TLS_1_2)
@@ -85,7 +94,6 @@ final class LanApi {
                                 CipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
                                 CipherSuite.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384)
                         .supportsTlsExtensions(true).build()))
-                .connectionPool(new ConnectionPool(0, 1, TimeUnit.SECONDS))
                 .callTimeout(6, TimeUnit.SECONDS).connectTimeout(3, TimeUnit.SECONDS).build();
     }
 
@@ -96,7 +104,8 @@ final class LanApi {
         Trust.PinnedLeaf trust = new Trust.PinnedLeaf(pin);
         SSLContext tls = SSLContext.getInstance("TLS");
         tls.init(null, new Trust.PinnedLeaf[]{trust}, RANDOM);
-        OkHttpClient client = base.newBuilder().sslSocketFactory(tls.getSocketFactory(), trust).build();
+        ConnectionPool pool = new ConnectionPool(0, 1, TimeUnit.SECONDS);
+        OkHttpClient client = base.newBuilder().connectionPool(pool).sslSocketFactory(tls.getSocketFactory(), trust).build();
         Request.Builder builder = new Request.Builder().url(origin.text + path)
                 .header("Accept", "application/json, application/problem+json")
                 .header("Accept-Encoding", "identity").header("Connection", "close");
@@ -112,7 +121,12 @@ final class LanApi {
                 @Override public void writeTo(BufferedSink sink) throws IOException { payload.writeTo(sink); }
             });
         }
-        try (Response response = client.newCall(builder.build()).execute()) {
+        Call call = client.newCall(builder.build());
+        synchronized (this) {
+            if (cancelled) throw new IOException("Request cancelled");
+            activeCall = call;
+        }
+        try (Response response = call.execute()) {
             if (response.code() != expected) {
                 long delay = 0;
                 String header = response.header("Retry-After", "");
@@ -128,7 +142,15 @@ final class LanApi {
                 throw new Failure(response.code(), delay, type);
             }
             return new Reply(json(response), response.header("ETag"));
+        } finally {
+            synchronized (this) { if (activeCall == call) activeCall = null; }
+            pool.evictAll();
         }
+    }
+
+    synchronized void cancel() {
+        cancelled = true;
+        if (activeCall != null) activeCall.cancel();
     }
 
     private static JSONObject json(Response response) throws IOException, JSONException {

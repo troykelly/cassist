@@ -92,7 +92,8 @@ public final class MainActivity extends Activity {
     boolean active() { return started && !isFinishing(); }
 
     boolean lanDenied() {
-        return Build.VERSION.SDK_INT >= 37 && checkSelfPermission(LOCAL_PERMISSION) != PackageManager.PERMISSION_GRANTED;
+        return Build.VERSION.SDK_INT >= 37 && getApplicationInfo().targetSdkVersion >= 37
+                && checkSelfPermission(LOCAL_PERMISSION) != PackageManager.PERMISSION_GRANTED;
     }
 
     @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] grants) {

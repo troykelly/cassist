@@ -26,8 +26,14 @@ checksums. No SDK, proprietary Cast library, media or signing material is bundle
   same nonce and redemption, once, within the v1 recovery window.
 - Persist one engine credential encrypted with Android Keystore AES-GCM; disable
   Android backup and screenshots. The grant and nonce are not persisted. Forget
-  clears the local credential only. A process interruption during redemption
-  may require trusted engine administration to revoke an uncertain controller.
+  clears the local credential only. If deleting the credential preference fails,
+  invalidate its encryption key instead. Keystore may use hardware where available;
+  mandatory StrongBox would exclude supported devices. Per-use user authentication
+  would interrupt foreground polling and is not the app's local authority boundary.
+  If redemption is interrupted, a bounded in-process digest ledger refuses the old
+  grant through its lifetime. After process loss, require trusted administration to
+  revoke the uncertain grant/controller and issue a fresh envelope; the engine's
+  one-use rule must still deny a previously consumed grant.
 - Refresh an atomic session snapshot on change invalidation, cursor expiry, or
   reconnect. A visible list is not a global snapshot. Multiple visible sessions
   require explicit selection. Queue is read-only; bounded authenticated catalogue
@@ -69,3 +75,11 @@ approved CalVer. No Play or GitHub release action is included in this slice.
 Engine-side v1 HTTPS, local administration/grant revocation, NSD publication,
 per-session control hints and verified device integration must exist before a
 real end-to-end shipment. No runtime endpoint is made up for these dependencies.
+
+The [Android LAN permission guide](https://developer.android.com/privacy-and-security/local-network-permission)
+requires `ACCESS_LOCAL_NETWORK` declaration/request only when targeting API 37+.
+This candidate targets API 36, so it uses legacy `INTERNET` local access; it handles
+NSD denial without requiring location or Wi-Fi scanning privileges. A future
+37 target bump must add the manifest permission and test runtime denial and recovery.
+Synthetic loopback TLS tests exercise the OkHttp connection layer only, without
+relaxing the production Android Network and private-address restrictions.
