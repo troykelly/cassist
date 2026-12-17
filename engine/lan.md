@@ -32,3 +32,14 @@ The locked public libraries supply RFC 4648 base64url (`base64`), OS entropy (`g
 | `wasip2`, `wit-bindgen` (WASI only) | Apache-2.0 with LLVM exception or Apache-2.0 or MIT |
 
 A lockfile entry is not proof of inclusion in a binary. Release automation must enumerate the actual target dependency closure and bundle the selected upstream license and copyright notices; under BSD-3-Clause include the conditions and disclaimer with both source and binary redistributions. If electing Apache-2.0, include its license and applicable upstream notices. For target-specific packages, verify inclusion and obtain corresponding upstream license text and notices before enabling a new target. This slice does not ship binaries or a third-party notice bundle. Pins are not a claim of an external security audit.
+
+## Constrained ARM64 probe
+
+The ARM lab ran `check --lib --ignored lan::tests::control_plane_cost_probe --repeat 3` on committed snapshot `8db086f2b43e626cc1136808d955c130001e03fa1912cb4dd4e8da2576718f09`. Native AArch64 LinuxKit `7.0.14-linuxkit`, Rust 1.100.0 release profile, worker affinity CPU `[3]`, 512 MiB soft/hard `RLIMIT_AS`. Each run alternated five pairs of 50,000 authorized resource reads and 10,000 exact pairing recoveries in sparse and saturated authorities (1 vs 256 controllers, 1 vs 64 receipts). Setup and expiry/teardown assertions were outside the timed loops. Three runs passed:
+
+| Operation | Sparse | Saturated |
+| --- | ---: | ---: |
+| Authorize | 199.5 ns/op | 5,551.1 ns/op |
+| Recover original pairing receipt | 1,473.8 ns/op | 3,164.6 ns/op |
+
+Values are medians of run medians. Worker peak RSS ranged 10,972–11,064 KiB (includes brief pre-exec phase). This measures control-state saturation, not a before/after render regression. The probe uses a minimal ACL and no HTTP, TLS, contention, physical Pi or wire; RSS is a whole-process observation, not a measured allocation or retained-byte count for the authority.
