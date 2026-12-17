@@ -24,6 +24,37 @@ Trusted automation uses one `release.android.AndroidLedger(state_path)` for **bo
 2. Once the manifest is complete, call `ledger.reserve(version, expected_code=code, commit=full_git_oid, manifest_sha256=digest)` with the lowercase SHA-256 hex digest of those bytes. Use the returned `version_name` and `version_code` only after it returns successfully. The caller supplies and verifies the manifest, digest, commit and authorization; the ledger binds values, not artifacts or provider state.
 3. On an ambiguous write or duplicate request, repeat `reserve` with the original version, code, commit and digest. The exact tuple returns the original mapping, including after newer reservations and at code exhaustion. Mismatched tuples fail closed. If a concurrent reservation changed the proposed code **before** this identity was bound, discard the unbound manifest and any code-dependent builds and reconcile under the release coordinator; never rewrite a bound manifest. Delivery must still validate remote state and reject stale rollout events; this API can return historical bindings for audit/retry and does not authorize rolling them out.
 
+For example, these are synthetic **identity fields only**, not complete or publishable release manifests. The proposed codes are 1 for the preview and 2 for stable on a newly initialized ledger; the stable and preview are separate identities even with the same reviewed commit.
+
+```json
+[
+  {
+    "version": "2026.01.09.1-preview.1",
+    "channel": "preview",
+    "commit": "1111111111111111111111111111111111111111",
+    "platforms": {
+      "oci_tag": "2026.01.09.1-preview.1",
+      "semver": "2026.109.1-preview.1",
+      "pep440": "2026.1.9.1rc1",
+      "android_version_name": "2026.01.09.1-preview.1",
+      "android_version_code": 1
+    }
+  },
+  {
+    "version": "2026.01.09.1",
+    "channel": "stable",
+    "commit": "1111111111111111111111111111111111111111",
+    "platforms": {
+      "oci_tag": "2026.01.09.1",
+      "semver": "2026.109.1",
+      "pep440": "2026.1.9.1",
+      "android_version_name": "2026.01.09.1",
+      "android_version_code": 2
+    }
+  }
+]
+```
+
 New reservations increase in CalVer order across both tracks. A new day starts at candidate 1; on the same day the next candidate number is contiguous. Preview numbers are contiguous within a candidate starting at 1. Stable can follow its preview or be the first reservation of a candidate. Once stable is reserved, no new preview of that candidate can be reserved (so there can be none added after stable publication); any new reservation also makes lower unreserved identities stale. An invalid or failed transaction consumes no code. Fresh allocation starts at 1 by default and cannot exceed the [Google Play maximum of 2,100,000,000](https://developer.android.com/studio/publish/versioning).
 
 SQLite acquires a writer lock before checking identity/order and commits the record with full sync before returning. Multiple processes may use the **same** database on a filesystem that provides SQLite's local locking and durability guarantees. Store the database and journal on the same durable volume, back up consistently (e.g. SQLite backup API), and protect it from deletion or mutation. The release coordinator must fail closed if it cannot prove this is current authoritative state; a fresh runner-local copy, stale restore, or copying only a database file mid-write is not supported. Cross-host coordination, provider reconciliation, and publication are outside this slice and must be added before enabling delivery.

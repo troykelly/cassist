@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+from itertools import product
+import re
 import unittest
 
 from release.versions import Version, platform_versions
@@ -49,3 +51,28 @@ class VersionTests(unittest.TestCase):
             '2026.10.9.10rc1', '2026.10.9.10', '2026.10.10.1rc1',
             '2026.12.31.10', '2027.1.1.1rc1', '2027.1.1.1',
         ])
+
+    def test_mapping_order_injectivity_and_limits_on_boundary_grid(self):
+        dates = ((1, 1, 1), (2000, 2, 29), (2026, 1, 9), (2026, 1, 10),
+                 (2026, 11, 30), (2026, 12, 1), (2027, 1, 1), (9999, 12, 31))
+        counters = (1, 2, 10, 2**64 - 1)
+        versions = sorted(Version(*day, n, p) for day, n, p in product(dates, counters, (*counters, None)))
+        self.assertEqual([Version.parse(str(v)) for v in versions], versions)
+        mappings = [platform_versions(v) for v in versions]
+        for field in ('oci_tag', 'android_version_name', 'semver', 'pep440'):
+            self.assertEqual(len({getattr(m, field) for m in mappings}), len(versions))
+        for m in mappings:
+            self.assertRegex(m.oci_tag, r'\A[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}\Z')
+
+        # Decode the constrained layouts independently of the implementation.
+        semver_order = []
+        pep440_order = []
+        for m in mappings:
+            major, minor, patch, preview = map(int, re.fullmatch(
+                r'(\d+)\.(\d+)\.(\d+)(?:-preview\.(\d+))?', m.semver).groups(default='0'))
+            semver_order.append((major, minor, patch, preview == 0, preview))
+            y, month, day, n, rc = map(int, re.fullmatch(
+                r'(\d+)\.(\d+)\.(\d+)\.(\d+)(?:rc(\d+))?', m.pep440).groups(default='0'))
+            pep440_order.append((y, month, day, n, rc == 0, rc))
+        for order in (semver_order, pep440_order):
+            self.assertTrue(all(a < b for a, b in zip(order, order[1:])))
