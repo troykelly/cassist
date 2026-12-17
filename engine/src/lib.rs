@@ -10,7 +10,9 @@ pub mod announcement;
 pub mod fanout;
 pub mod file_source;
 pub mod graph;
+pub mod lan;
 pub mod processing;
+pub mod rtp;
 pub mod sleep_timer;
 
 use std::{
