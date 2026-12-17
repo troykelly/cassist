@@ -1,0 +1,258 @@
+use std::num::{NonZeroU32, NonZeroUsize};
+
+use cassist_engine::{
+    abs_progress::{Decision, Error, Layout, Position, Progress, Remote, Span},
+    Config, ContentEpoch, Input, Programme,
+};
+
+const RATE: NonZeroU32 = NonZeroU32::new(10).unwrap();
+const TRACKS: [Span; 2] = [Span::new(0, 10), Span::new(10, 30)];
+const CHAPTERS: [Span; 2] = [Span::new(2, 12), Span::new(14, 29)];
+
+fn programme() -> Programme {
+    Programme::new(
+        Config {
+            sample_rate: RATE,
+            channels: NonZeroUsize::MIN,
+            max_block_frames: NonZeroUsize::new(30).unwrap(),
+            history_blocks: NonZeroUsize::new(4).unwrap(),
+            max_receivers: NonZeroUsize::new(2).unwrap(),
+        },
+        1000,
+    )
+    .unwrap()
+}
+
+fn layout() -> Layout<'static> {
+    Layout::new(RATE, &TRACKS, &CHAPTERS).unwrap()
+}
+
+fn remote(seconds: f64, stamp: u64, finished: bool) -> Option<Remote> {
+    Some(Remote {
+        current_seconds: seconds,
+        last_update_ms: stamp,
+        finished,
+    })
+}
+
+fn render(
+    programme: &mut Programme,
+    epoch: ContentEpoch,
+    from: u64,
+    count: usize,
+) -> std::ops::Range<u64> {
+    programme
+        .render(
+            Some(Input {
+                epoch,
+                start_frame: from,
+                samples: &[1.0; 30][..count],
+            }),
+            &mut [0.0; 30][..count],
+        )
+        .unwrap()
+}
+
+#[test]
+fn track_and_chapter_resolve_to_the_same_item_coordinate() {
+    let map = layout();
+    assert_eq!(
+        map.frame(Position::Track {
+            index: 1,
+            offset: 1
+        }),
+        Ok(11)
+    );
+    assert_eq!(
+        map.frame(Position::Chapter {
+            index: 0,
+            offset: 9
+        }),
+        Ok(11)
+    );
+    assert_eq!(map.track(10), Some((1, 0)));
+    assert_eq!(map.chapter(10), Some((0, 8)));
+    assert_eq!(map.chapter(12), None);
+    assert_eq!(map.track(30), None);
+    assert_eq!(
+        map.frame(Position::Track {
+            index: 0,
+            offset: 10
+        }),
+        Err(Error::Position)
+    );
+    assert_eq!(Span::from_seconds(RATE, 0.04, 1.06), Ok(Span::new(0, 11)));
+    assert_eq!(
+        Span::from_seconds(RATE, f64::NAN, 1.0),
+        Err(Error::Position)
+    );
+    assert_eq!(Span::from_seconds(RATE, -0.01, 1.0), Err(Error::Position));
+    assert!(Layout::new(RATE, &[Span::new(0, 10), Span::new(11, 30)], &[]).is_err());
+    assert!(Layout::new(RATE, &TRACKS, &[Span::new(1, 12), Span::new(11, 20)]).is_err());
+}
+
+#[test]
+fn only_common_content_presentation_advances_and_pause_flushes() {
+    let mut p = programme();
+    let mut r = Progress::new(layout(), None).unwrap();
+    let group = p.arm(NonZeroUsize::new(2).unwrap()).unwrap();
+    let epoch = r.resume(&mut p).unwrap();
+    let content = render(&mut p, epoch, 0, 7);
+    let silence = p.render(None, &mut [0.0; 4]).unwrap();
+    p.presented(group, 0, content.start..silence.end).unwrap();
+    assert_eq!(r.observe(&p), Ok(false));
+    assert_eq!(r.prepare(None), Ok(Decision::Idle));
+    p.presented(group, 1, content.start..content.start + 3)
+        .unwrap();
+    r.pause(&p).unwrap();
+    p.presented(group, 1, content.start + 3..silence.end)
+        .unwrap();
+    assert_eq!(r.observe(&p), Ok(false));
+    let Decision::Write(write) = r.prepare(None).unwrap() else {
+        panic!("expected pause write")
+    };
+    assert_eq!(write.current_seconds, 0.3);
+    assert_eq!(write.duration_seconds, 3.0);
+    assert_eq!(write.fraction, 0.1);
+    assert!(!write.finished);
+    assert_eq!(r.prepare(None), Err(Error::InFlight));
+    r.verify(remote(0.3, 20, false)).unwrap();
+    assert_eq!(r.prepare(remote(0.3, 20, false)), Ok(Decision::Idle));
+}
+
+#[test]
+fn seek_waits_for_new_evidence_and_reconnect_reseeks_last_confirmed() {
+    let mut p = programme();
+    let base = remote(1.6, 5, false);
+    let mut r = Progress::new(layout(), base).unwrap();
+    let group = p.arm(NonZeroUsize::MIN).unwrap();
+    let epoch = r.resume(&mut p).unwrap();
+    let previous = render(&mut p, epoch, 16, 4);
+    let epoch = r
+        .seek(
+            &mut p,
+            Position::Chapter {
+                index: 0,
+                offset: 1,
+            },
+        )
+        .unwrap();
+    p.presented(group, 0, previous).unwrap();
+    assert_eq!(r.observe(&p), Ok(false));
+    assert_eq!(r.prepare(base), Ok(Decision::Idle));
+    let after_seek = render(&mut p, epoch, 3, 6);
+    p.presented(group, 0, after_seek.start..after_seek.start + 2)
+        .unwrap();
+    p.suspend(group).unwrap();
+    let epoch = r.resume(&mut p).unwrap();
+    let renewed = p.arm(NonZeroUsize::MIN).unwrap();
+    assert_eq!(
+        p.presented(group, 0, after_seek),
+        Err(cassist_engine::Error::StaleCohort)
+    );
+    let replay = render(&mut p, epoch, 5, 1);
+    p.presented(renewed, 0, replay).unwrap();
+    assert_eq!(r.observe(&p), Ok(true));
+    let Decision::Write(write) = r.prepare(base).unwrap() else {
+        panic!("expected backwards progress")
+    };
+    assert_eq!(write.current_seconds, 0.6);
+}
+
+#[test]
+fn finish_requires_evidence_through_the_end() {
+    let mut p = programme();
+    let mut r = Progress::new(layout(), None).unwrap();
+    let group = p.arm(NonZeroUsize::MIN).unwrap();
+    assert!(r.seek(&mut p, Position::Item(30)).is_err());
+    let epoch = r.seek(&mut p, Position::Item(28)).unwrap();
+    let ending = render(&mut p, epoch, 28, 2);
+    assert_eq!(r.prepare(None), Ok(Decision::Idle));
+    p.presented(group, 0, ending.start..ending.start + 1)
+        .unwrap();
+    r.observe(&p).unwrap();
+    let Decision::Write(partial) = r.prepare(None).unwrap() else {
+        panic!("expected partial write")
+    };
+    assert!(!partial.finished);
+    let base = remote(2.9, 10, false);
+    p.presented(group, 0, ending).unwrap();
+    r.observe(&p).unwrap();
+    r.verify(base).unwrap();
+    let Decision::Write(final_write) = r.prepare(base).unwrap() else {
+        panic!("expected finish")
+    };
+    assert_eq!(final_write.current_seconds, 3.0);
+    assert!(final_write.finished);
+    r.verify(remote(3.0, 10, true)).unwrap();
+    assert_eq!(r.resume(&mut p), Err(Error::Finished));
+}
+
+#[test]
+fn concurrent_backward_seek_or_deletion_blocks_stale_replay() {
+    let mut p = programme();
+    for changed in [
+        remote(0.2, 1, false),
+        remote(0.2, 2, false),
+        remote(1.0, 2, false),
+        None,
+    ] {
+        let base = remote(1.0, 1, false);
+        let mut r = Progress::new(layout(), base).unwrap();
+        let group = p.arm(NonZeroUsize::MIN).unwrap();
+        let epoch = r.resume(&mut p).unwrap();
+        let content = render(&mut p, epoch, 10, 5);
+        p.presented(group, 0, content).unwrap();
+        r.observe(&p).unwrap();
+        assert_eq!(r.prepare(changed), Ok(Decision::Conflict(changed)));
+        assert_eq!(r.prepare(base), Err(Error::Conflict));
+        assert_eq!(r.resume(&mut p), Err(Error::Conflict));
+
+        let mut adopted = Progress::new(layout(), changed).unwrap();
+        let epoch = adopted.resume(&mut p).unwrap();
+        let _ = render(&mut p, epoch, adopted.checkpoint().frame, 1);
+    }
+}
+
+#[test]
+fn rearm_without_reseek_cannot_jump_over_unconfirmed_content() {
+    let mut p = programme();
+    let mut r = Progress::new(layout(), None).unwrap();
+    let group = p.arm(NonZeroUsize::MIN).unwrap();
+    let epoch = r.resume(&mut p).unwrap();
+    let first = render(&mut p, epoch, 0, 10);
+    p.presented(group, 0, first.start..first.start + 5).unwrap();
+    assert_eq!(r.observe(&p), Ok(true));
+    p.suspend(group).unwrap();
+    let group = p.arm(NonZeroUsize::MIN).unwrap();
+    let later = render(&mut p, epoch, 10, 20);
+    p.presented(group, 0, later).unwrap();
+    assert_eq!(r.observe(&p), Err(Error::EvidenceGap));
+    assert_eq!(
+        r.checkpoint(),
+        cassist_engine::abs_progress::Cursor {
+            frame: 5,
+            finished: false
+        }
+    );
+    let epoch = r.resume(&mut p).unwrap();
+    let retry = render(&mut p, epoch, 5, 2);
+    p.presented(group, 0, retry).unwrap();
+    assert_eq!(r.observe(&p), Ok(true));
+    assert_eq!(r.checkpoint().frame, 7);
+}
+
+#[test]
+fn uncertain_write_is_read_back_not_replayed() {
+    let mut p = programme();
+    let base = remote(1.0, 10, false);
+    let mut r = Progress::new(layout(), base).unwrap();
+    let group = p.arm(NonZeroUsize::MIN).unwrap();
+    let epoch = r.resume(&mut p).unwrap();
+    let content = render(&mut p, epoch, 10, 5);
+    p.presented(group, 0, content).unwrap();
+    r.observe(&p).unwrap();
+    assert!(matches!(r.prepare(base), Ok(Decision::Write(_))));
+    assert_eq!(r.verify(base), Err(Error::Conflict));
+    assert_eq!(r.prepare(base), Err(Error::Conflict));
+}
