@@ -63,16 +63,23 @@ requires authorised publication; this slice adds no deployable target.
 
 ## Cost and limits
 
-On a 24-logical-CPU ARM64 development host, three optimized Rust 1.100 runs
-of 10 million record-and-flush pairs measured 0.70–0.72 ns per pair with consent
-off and 5.87–5.94 ns with consent on (in-process sink, compiler black boxes).
+The [cost probe](../../engine/tests/telemetry_cost.rs) measures a no-call
+baseline and record-and-flush pairs with a synthetic in-process sink. Three
+Rust 1.100 release runs under the ARM64 lab (LinuxKit 7.0.14, CPU 0, 512 MiB
+address-space cap, 10 million iterations per mode) measured 0.55–0.62 ns per
+baseline iteration, 0.84–0.88 ns with consent off, and 6.00–6.16 ns with consent
+on. Each run made zero offers with consent off. Peak process RSS was
+11,140–11,208 KiB for the whole three-mode process, not a per-mode delta. This
+slice adds no render-path calls; the no-call mode models the absence of a
+telemetry call rather than a distinct baseline binary.
+
 The policy occupies 4 bytes on that target and allocates no heap memory. Each
-nonempty offer carries 3 body bytes before transport overhead. The Node 26.15
-validator took 6.79–7.28 ns for a valid body and 4.23–4.80 ns for an oversized
-body in equivalent tight loops with preallocated inputs. It returns a fresh
-pair of scalar values only on success. These are microbenchmarks, not cycle,
-constrained-Pi, warm Worker, allocation-profile or on-wire measurements. The
-baseline has no telemetry work, and this slice adds no render-path calls.
+nonempty offer carries 3 body bytes before transport overhead. In three tight
+loops with preallocated inputs on the same host, Node 26.15 validation took
+6.79–7.28 ns for a valid body and 4.23–4.80 ns for an oversized body. The
+validator returns a fresh pair of scalar values only on success. These are
+microbenchmarks, not cycle, physical Pi, warm Worker, allocation-profile or
+on-wire measurements.
 
 ## Local tests
 
