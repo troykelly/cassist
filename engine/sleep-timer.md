@@ -9,6 +9,9 @@ without pausing this clock. A clock that does not render does not advance here.
 
 ## Envelope and ownership
 
+The [owning session](session.md) applies this envelope and fences its teardown
+against both stale commands and unconfirmed presentation.
+
 - A deadline `D` is the first fully transitioned frame. A fade of `F > 0`
   frames starts at `D - F`. At frame `f` during the fade, primary gain is
   `(D - f) / F`; ambience gain, if available, is its complement. This is a
