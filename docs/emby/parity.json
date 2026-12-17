@@ -38,7 +38,8 @@
       "status": "not_implemented",
       "obligations": {
         "base-prefix": "Connect through a synthetic reverse-proxy prefix.",
-        "changed-server": "Change the returned Id behind the same origin; do not send the old token."
+        "changed-server": "Change the returned Id behind the same origin; do not send the old token.",
+        "advertised-addresses": "Ignore LocalAddress and WanAddress; never use addresses embedded in the public reference or discover a credential destination from a response."
       },
       "evidence": []
     },
@@ -50,7 +51,7 @@
         "POST /Sessions/Logout"
       ],
       "permission": "Login with client/device authorization metadata but no existing token; logout as the associated user.",
-      "request": "Login JSON uses Username and Pw; pin header spelling for the target (pinned schema: X-Emby-Authorization; guide: Authorization with Emby scheme). Send X-Emby-Token on subsequent authorized requests; never use admin API-key substitution.",
+      "request": "Send Username and Pw in login JSON per the guide. The pinned DTO also lists Password but does not establish that it is interchangeable; do not send both or retry alternate fields. The pin declares X-Emby-Authorization; the guide shows Authorization with the Emby scheme and uses X-Emby-Token on later requests. The pin also describes an HTTP bearer security scheme with an Emby header value; verify the actual names, placement and scheme on the target before use. Do not fall back to admin or query API keys.",
       "result": "Bind AccessToken, User.Id and server identity to an engine-local credential scope. Explicit logout attempts revocation and drops the local token even if unconfirmed.",
       "failure": "On revoked/expired token stop authenticated requests for that binding; distinguish denial from network failure and never replay passwords automatically.",
       "sources": [
@@ -61,7 +62,8 @@
       "obligations": {
         "login-token": "Verify device identity, login body and subsequent token header; redaction includes password and token.",
         "expiry": "An active 401 invalidates the binding without background password replay.",
-        "logout": "Confirm successful revocation; if the reply is lost clear locally and mark revocation unconfirmed."
+        "logout": "Confirm successful revocation; if the reply is lost clear locally and mark revocation unconfirmed.",
+        "auth-wire-disagreement": "Verify the target login JSON and accepted client identity and user-token headers. Distinguish Authorization, X-Emby-Authorization and X-Emby-Token from the pinned bearer declaration; do not duplicate secrets or retry speculative forms."
       },
       "evidence": []
     },
@@ -218,10 +220,11 @@
       "id": "playback-negotiation",
       "domain": "playback",
       "operations": [
+        "GET /Items/{Id}/PlaybackInfo",
         "POST /Items/{Id}/PlaybackInfo"
       ],
       "permission": "Engine-held token for the current Emby user; respect that user’s server policy.",
-      "request": "Send the engine’s DeviceProfile, UserId, acceptance flags for DirectPlay/DirectStream/Transcoding, bitrate/channel limits, optional MediaSourceId, selected stream indexes and StartTimeTicks as applicable.",
+      "request": "GET with Id and UserId retrieves playback information; it is not a substitute for POST profile negotiation. POST carries the engine’s DeviceProfile, UserId, acceptance flags for DirectPlay/DirectStream/Transcoding, bitrate/channel limits, optional MediaSourceId, selected stream indexes and StartTimeTicks as applicable.",
       "result": "Check ErrorCode even on success status. Use MediaSources, Id, support flags and PlaySessionId; choose direct bytes, remux or transcode only when the chosen source/tracks and engine profile agree.",
       "failure": "No sources, unusable tracks, prohibited transcoding or incompatible profile produces a typed unavailable reason, not a successful start.",
       "sources": [
@@ -231,7 +234,8 @@
       "status": "not_implemented",
       "obligations": {
         "play-methods": "Use equal desired output with fixtures forcing DirectPlay, DirectStream and Transcode respectively; assert actual selection and reported method.",
-        "no-playable-source": "Handle a nonempty but unusable source set plus an HTTP success containing ErrorCode."
+        "no-playable-source": "Handle a nonempty but unusable source set plus an HTTP success containing ErrorCode.",
+        "get-vs-post": "Verify user-scoped GET and profile-constrained POST separately; prove that actual selection uses negotiation, not GET discovery alone."
       },
       "evidence": []
     },
@@ -248,10 +252,11 @@
         "GET /Audio/{Id}/hls1/{PlaylistId}/{SegmentId}.{SegmentContainer}",
         "GET /Videos/{Id}/master.m3u8",
         "GET /Videos/{Id}/main.m3u8",
-        "GET /Videos/{Id}/hls1/{PlaylistId}/{SegmentId}.{SegmentContainer}"
+        "GET /Videos/{Id}/hls1/{PlaylistId}/{SegmentId}.{SegmentContainer}",
+        "GET /Videos/{Id}/hls/{PlaylistId}/{SegmentId}.{SegmentContainer}"
       ],
       "permission": "Fetch in the engine under the active playback grant; authenticate only the approved origin. The pinned schema omits auth on some byte routes; do not assume they are public.",
-      "request": "Use static/direct retrieval only when valid; use the negotiated TranscodingUrl for transcoded delivery, including manifest/segment checks on each hop. Route inventory is not a URL-construction recipe.",
+      "request": "Use static/direct retrieval only when valid and TranscodingUrl for negotiated transcodes. The newer reference lists DirectStreamUrl and AddApiKeyToDirectStreamUrl; neither is in the pinned MediaSourceInfo. Follow neither an upstream URL nor its key hint without target-specific validation. Treat RequiredHttpHeaders and token-bearing paths as secrets; never append a static/admin key or pass Emby credentials outside the configured origin and approved path scope. Route inventory is not a URL-construction recipe.",
       "result": "Decode locally; confirm the actual container/track and validate byte-range or negotiated seek semantics before reporting presented content.",
       "failure": "Handle unavailable ranges, truncated transfers, wrong content and stalled or stale segments without converting downloaded bytes into played time.",
       "sources": [
@@ -262,7 +267,8 @@
       "status": "not_implemented",
       "obligations": {
         "range-and-hls": "Cover 206, ignored/unsatisfiable range, HLS variant/segment failure and partial body.",
-        "stream-boundary": "Resolve manifest-relative URLs within the configured prefix; reject or separately authorize every redirect/destination and never forward Emby credentials off-origin."
+        "stream-boundary": "Resolve manifest-relative URLs within the configured prefix; reject or separately authorize every redirect/destination and never forward Emby credentials off-origin.",
+        "direct-url-auth": "Verify negotiated direct/remux URL and auth on target, including absent DirectStreamUrl and the AddApiKeyToDirectStreamUrl hint. Reject unapproved destinations and unrecognized credential requirements; do not guess or copy sensitive headers/query values off scope or into diagnostics."
       },
       "evidence": []
     },
@@ -299,7 +305,7 @@
       ],
       "permission": "Engine-held token for the current Emby user; respect that user’s server policy.",
       "request": "Bind audio/subtitle Index and delivery details to the selected MediaSourceId, using defaults only when appropriate and honoring subtitle-off; re-negotiate if switching changes delivery.",
-      "result": "Separate available from actually playable tracks; preserve language/default/forced metadata and verify external, embedded or HLS delivery where applicable.",
+      "result": "Separate available from actually playable tracks; preserve language/default/forced metadata and verify external, embedded or HLS delivery where applicable. Audio-only output does not present subtitles; return typed unsupported for subtitle selection there, not a successful change. Video subtitle compatibility remains a distinct gap.",
       "failure": "Stale index, unsupported/burn-in-only subtitle or lost external track must not silently change selection or break unrelated playback.",
       "sources": [
         "openapi",
@@ -309,7 +315,8 @@
       "status": "not_implemented",
       "obligations": {
         "track-switch": "Use non-contiguous per-source indexes, alternate audio, subtitle off and a track change requiring renegotiation.",
-        "subtitle-delivery": "Check negotiated external/embedded/HLS or typed unsupported result, with the media origin policy."
+        "subtitle-delivery": "Check negotiated external/embedded/HLS or typed unsupported result, with the media origin policy.",
+        "audio-subtitle-unsupported": "Request a subtitle with audio-only output; report unsupported, leave effective selection unchanged, and keep audio playback independent."
       },
       "evidence": []
     },
@@ -352,7 +359,8 @@
       "status": "not_implemented",
       "obligations": {
         "playlist-duplicates": "Check paging, duplicate entries, first/last move, removal of exactly one occurrence and unauthorized writes.",
-        "playlist-ambiguous": "Compare fresh order after a lost reply before any retry."
+        "playlist-ambiguous": "Compare fresh order after a lost reply before any retry.",
+        "playlist-move-identity": "Determine whether the target move path ItemId accepts playlist occurrence ID or library item ID, and determine index origin/bounds with duplicated media. Keep move unsupported until verified; never guess from the path name."
       },
       "evidence": []
     },
@@ -394,7 +402,8 @@
       "status": "not_implemented",
       "obligations": {
         "progress-clock": "Exercise delayed receivers, pause, starvation, recovery, forward and backward seek; compare emitted ticks to actual presentation.",
-        "report-failure": "Inject timeout/401/403/5xx across two generations; do not replay stale progress or falsely mark resume synced."
+        "report-failure": "Inject timeout/401/403/5xx across two generations; do not replay stale progress or falsely mark resume synced.",
+        "seek-event-contract": "Confirm how the target accepts and persists forward/backward seek check-ins. The guide has EventName but no explicit Seek value, and the pinned progress DTO has no EventName; do not guess its presence or value. Verify presented ticks and pause state regardless."
       },
       "evidence": []
     },
@@ -405,7 +414,7 @@
         "POST /Sessions/Playing/Stopped"
       ],
       "permission": "Engine-held token for the current Emby user; respect that user’s server policy.",
-      "request": "Use the stop DTO with owned playback IDs and final presented PositionTicks; check target semantics for Failed. Do not copy start-only fields blindly.",
+      "request": "Use the stop DTO with owned ItemId, MediaSourceId, PlaySessionId and final presented PositionTicks. The pinned stop DTO has Failed and NextMediaType, not PlayMethod or IsPaused; the guide calls the body identical to start. Validate the target stop field set and failure semantics without reusing the start payload.",
       "result": "Freeze position and stop periodic reporting on completion, replacement, cancellation after start or error. Treat explicit user watched-state edits separately.",
       "failure": "Do not claim watched or server persistence after failed/unconfirmed stop; do not block local stop on server response or replay a stop across generations.",
       "sources": [
@@ -415,7 +424,8 @@
       "status": "not_implemented",
       "obligations": {
         "stop-edge-cases": "Compare natural end, user stop, render failure, failed start and rapid replacement.",
-        "stop-failure": "Lose or reject the stop response; cancel periodic reporting, preserve local stop and show sync unconfirmed."
+        "stop-failure": "Lose or reject the stop response; cancel periodic reporting, preserve local stop and show sync unconfirmed.",
+        "stop-wire-contract": "Verify target stop fields independently of start/progress, including Failed on abnormal stop and whether NextMediaType is applicable; do not depend on sending start-only PlayMethod, IsPaused or track indexes."
       },
       "evidence": []
     },
