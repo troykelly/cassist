@@ -5,6 +5,7 @@ Use an independently authenticated TLS transport. This adapter does not establis
 TLS trust, implement retries, or decide whether a server reports truthful evidence.
 """
 import json
+import re
 
 import httpx
 from jsonschema import ValidationError
@@ -48,7 +49,7 @@ def _wire_value(case, status, headers, content):
         field = entries[0]
         schema = resolve(resolve(header)['schema'])
         if schema.get('type') == 'integer':
-            if not (field.isascii() and field.isdecimal() and len(field) <= 5):
+            if not re.fullmatch(r'[1-9][0-9]{0,4}', field):
                 raise ValidationError('Invalid integer response header')
             field = int(field)
         value['headers'][name] = field
@@ -63,12 +64,13 @@ def _wire_value(case, status, headers, content):
 class CheckedTransport(httpx.BaseTransport):
     """Validate a single operation's raw response before generated code decodes it."""
 
-    def __init__(self, case, origin, inner):
+    def __init__(self, case, origin, inner, *, token):
         if not valid_pairing_origin(origin):
             raise ValidationError('Invalid trusted HTTPS origin')
         self.case = case
         self.origin = httpx.URL(origin)
         self.inner = inner
+        self.authorization = [] if token is None else [f'Bearer {token}']
 
     def handle_request(self, request):
         path = self.case['path'].format(**self.case['request'].get('path', {}))
@@ -79,10 +81,19 @@ class CheckedTransport(httpx.BaseTransport):
                 or request.url.path != path or sorted(request.url.params.multi_items()) != sorted(query.items())):
             raise ValidationError('Request does not match checked operation or trusted origin')
         operation = SPEC['paths'][self.case['path']][self.case['method']]
+        if request.headers.get_list('Authorization') != self.authorization:
+            raise ValidationError('Authorization does not match checked request')
+        expected_headers = {name.lower(): value for name, value in self.case['request'].get('headers', {}).items()}
+        operation_headers = set()
         for parameter in map(resolve, operation.get('parameters', [])):
             key, location = parameter['name'], parameter['in']
             if location == 'header':
+                lower_key = key.lower()
+                operation_headers.add(lower_key)
                 values = request.headers.get_list(key)
+                bound = [expected_headers[lower_key]] if lower_key in expected_headers else []
+                if values != bound:
+                    raise ValidationError(f'{key} does not match checked request')
             else:
                 fields = self.case['request'].get(location, {})
                 values = [fields[key]] if key in fields else []
@@ -90,6 +101,10 @@ class CheckedTransport(httpx.BaseTransport):
                 raise ValidationError('Missing or multiple request parameter values')
             if values:
                 check(parameter['schema'], values[0])
+        write_headers = {'if-match', 'engine-instance', 'idempotency-key'}
+        if (set(expected_headers) - operation_headers or
+                any(request.headers.get_list(name) for name in write_headers - operation_headers)):
+            raise ValidationError('Unexpected contract request header')
         if 'requestBody' in operation:
             limit = 24576 if operation['operationId'] == 'replaceGraphInputs' else 4096
             if request.headers.get('Content-Type') != 'application/json' or len(request.content) > limit:
@@ -128,7 +143,7 @@ class CheckedTransport(httpx.BaseTransport):
 
 def checked_call(case, generated_detailed, client_type, *, origin, verified_transport, token=None, **kwargs):
     """Use checked transport and return only a validated generated result."""
-    transport = CheckedTransport(case, origin, verified_transport)
+    transport = CheckedTransport(case, origin, verified_transport, token=token)
     options = {'base_url': origin, 'follow_redirects': False, 'raise_on_unexpected_status': True,
                'headers': {'Accept-Encoding': 'identity'},
                'httpx_args': {'transport': transport, 'trust_env': False}}

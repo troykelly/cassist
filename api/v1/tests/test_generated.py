@@ -83,7 +83,31 @@ class GeneratedClient(unittest.TestCase):
         self.assertEqual((connection, grant), ('verified', envelope['grant']))
         self.assertEqual(calls, [(ORIGIN, envelope['spkiSha256'])])
 
-    def round_trip(self, case):
+    def test_adapter_rejects_header_changes_before_transport(self):
+        cases = {case['name']: case for case in EXCHANGES}
+        for header, case, overrides, rewrite in [
+            ('If-Match', 'graph accepted', {'if_match': '"other_rev"'}, None),
+            ('Engine-Instance', 'graph accepted', {'engine_instance': 'other_engine'}, None),
+            ('Idempotency-Key', 'graph accepted', {'idempotency_key': '00000000-0000-4000-8000-000000000099'}, None),
+            ('If-Match', 'graph accepted', {}, ('If-Match', 'duplicate')),
+            ('Idempotency-Key', 'graph accepted', {}, ('Idempotency-Key', 'omit')),
+            ('Authorization', 'graph accepted', {}, ('Authorization', 'duplicate')),
+            ('Authorization', 'graph accepted', {}, ('Authorization', 'omit')),
+            ('Authorization', 'graph accepted', {}, ('Authorization', 'replace')),
+            ('Authorization', 'pair', {}, ('Authorization', 'add')),
+            ('Unexpected', 'snapshot', {}, ('If-Match', 'add')),
+        ]:
+            with self.subTest(header=header, overrides=overrides, rewrite=rewrite):
+                with self.assertRaisesRegex(ValidationError, header):
+                    self.round_trip(cases[case], overrides=overrides, rewrite=rewrite, forbid_transport=True)
+
+    def test_adapter_rejects_noncanonical_retry_after(self):
+        case = deepcopy(next(case for case in EXCHANGES if case['name'] == 'still in flight'))
+        case['response']['headers']['Retry-After'] = '01'
+        with self.assertRaisesRegex(ValidationError, 'integer response header'):
+            self.round_trip(case)
+
+    def round_trip(self, case, *, overrides=None, rewrite=None, forbid_transport=False):
         request, expected = case['request'], case['response']
         operation_spec = SPEC['paths'][case['path']][case['method']]
         operation = operation_spec['operationId']
@@ -93,6 +117,8 @@ class GeneratedClient(unittest.TestCase):
         request_headers = request.get('headers', {})
 
         def transport(wire):
+            if forbid_transport:
+                self.fail('Invalid request reached transport')
             self.assertEqual(wire.method, case['method'].upper())
             self.assertEqual(wire.url.path, case['path'].format(**path_params))
             self.assertEqual(wire.url.scheme + '://' + wire.url.host, ORIGIN)
@@ -118,7 +144,33 @@ class GeneratedClient(unittest.TestCase):
             model = BODY_MODELS[request['body']['kind'] if operation == 'applySessionCommand' else operation]
             kwargs['body'] = model.from_dict(request['body'])
         module = importlib.import_module(f'cassist_local_client.api.default.{snake(operation)}')
-        response = checked_call(case, module.sync_detailed, Client if pairing else AuthenticatedClient,
+        client_type = Client if pairing else AuthenticatedClient
+        if rewrite:
+            # A generated-client subclass edits the actual constructed request, not the fixture.
+            header, action = rewrite
+            parent_type = client_type
+
+            class RewrittenClient(parent_type):
+                def get_httpx_client(self):
+                    client = super().get_httpx_client()
+
+                    def mutate(request):
+                        if action == 'omit':
+                            del request.headers[header]
+                        elif action == 'duplicate':
+                            request.headers = httpx.Headers([*request.headers.multi_items(),
+                                                             (header, request.headers[header])])
+                        elif header == 'Authorization':
+                            request.headers[header] = 'Bearer ' + 'P' * 42 + 'Q'
+                        else:
+                            request.headers[header] = '"other_rev"'
+
+                    client.event_hooks['request'] = [mutate]
+                    return client
+
+            client_type = RewrittenClient
+        kwargs.update(overrides or {})
+        response = checked_call(case, module.sync_detailed, client_type,
                                 origin=ORIGIN, verified_transport=httpx.MockTransport(transport),
                                 token=None if pairing else TOKEN, **kwargs)
         self.assertEqual(response.status_code, expected['status'])

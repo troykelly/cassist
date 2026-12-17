@@ -382,7 +382,7 @@
         "schema": {"type": "string", "enum": ["Bearer realm=\"cassist-local\""]}
       },
       "RetryAfter": {
-        "description": "Minimum delay before retry, in seconds.",
+        "description": "Minimum delay before retry, in seconds. On the wire use one canonical ASCII decimal integer from 1 through 86400, without sign, leading zeros or date syntax.",
         "required": true,
         "schema": {"type": "integer", "minimum": 1, "maximum": 86400}
       }
