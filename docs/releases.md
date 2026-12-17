@@ -1,0 +1,100 @@
+# ADR 0002 · One release for every target (accepted)
+
+This policy applies to every deployment and publication, including previews.
+It specifies requirements, not capabilities of the scaffold.
+
+## Authority and distribution
+
+Merges to `main` build, test and validate the complete candidate. They do not
+deploy or publish. Only an authorised GitHub Release publication for a protected,
+immutable tag at a reviewed, green `main` commit starts delivery. Validate the
+actor, commit, checks, tag and channel before granting release credentials. Run
+trusted automation from protected `main`, never from an untrusted tag or PR.
+
+| GitHub event | Environment | Google Play |
+| --- | --- | --- |
+| Published prerelease | Preview | Open testing |
+| Published stable release | Production | Immediate 100% rollout, never staged |
+
+Use distinct tags for preview and stable. Never promote by editing a published
+release. Isolate preview infrastructure, data, credentials and distribution
+channels from production. Do not move stable aliases for previews. Automate all
+steps after publication. A pending store review is not a successful rollout.
+Monitor it and continue automatically.
+
+## No operator tasks
+
+The agent owns all work, including account bootstrap, credentials, provider
+configuration, verification and recovery. Never hand the operator a checklist,
+command, form or console task. Prefer declarative automation and supported APIs.
+For unavoidable UI-only changes, request explicit authorisation for the action.
+Ask the operator to open a shared browser and authenticate only when necessary.
+Then take back control, perform the authorised work and verify the result.
+Record non-secret state for safe retries. Never use a console step as a routine
+release dependency. Resolve prerequisites before publication.
+
+If a provider requires a non-delegable personal or legal act, stop and report
+the blocker. Never impersonate the operator, bypass controls or claim success.
+
+## Identity and completeness
+
+Use one UTC CalVer per release: `YYYY.MM.DD.N` for stable and
+`YYYY.MM.DD.N-preview.P` for previews. `N` starts at 1 each UTC day; `P` starts
+at 1 for each candidate. For example, `2026.12.17.1-preview.1` precedes
+`2026.12.17.1`. Compare numeric fields, not strings. Close a candidate after
+stable publication. Serialize reservations across both channels. Reject stale,
+reused or conflicting identities; retries retain their original reservation.
+
+Bind the version to one commit and immutable release manifest. Record the channel,
+all targets, artifact digests, infrastructure plan, migration checksums and
+platform mappings. Use the canonical version everywhere the format permits.
+For constrained formats, test deterministic, collision-free mappings that preserve
+order. For Android use the CalVer as `versionName` and reserve a strictly increasing
+`versionCode` across both tracks. Persist the mapping, check platform limits and
+reuse it on retries. Never derive it from a workflow run or retry count.
+
+Maintain a version-controlled inventory. Fail preflight if any target lacks a
+delivery path, verification or recovery plan. Reconcile the entire inventory
+on every release, even when a component did not change. This includes:
+
+- Infrastructure as code: accounts' managed resources, DNS, routes, bindings,
+  storage, queues, schedules, support services, databases, schemas and migrations.
+- Sites, web apps, APIs, Workers and static Cast receiver code. Never route media
+  through the cloud. Respect the [architecture](architecture.md) trust boundary.
+- Signed Android bundles and Play distribution, native binaries and archives,
+  multi-architecture container images and manifests, Home Assistant app repository
+  metadata, integration ZIPs, update feeds and release assets.
+- Checksums, signatures, software bills of materials and provenance for artifacts.
+  Verify licences and distribution rights before release.
+
+## Atomicity, retries and recovery
+
+GitHub publication is the trigger, not proof of delivery. Independent providers
+cannot commit simultaneously or recall installed clients. Require atomic changes
+within each target and a single atomic release-complete decision across targets.
+Design for mixed versions until every consumer can safely upgrade.
+
+1. Lock delivery against overlapping releases. Build once, sign, stage and verify
+   all artifacts before rollout. Check permissions, drift, quotas, compatibility,
+   backups and recovery readiness. Use short-lived, least-privilege credentials.
+2. Reconcile infrastructure declaratively. Apply reversible changes first. Use
+   transactional migrations where supported, otherwise shadow copies and atomic
+   cutover. Expand schemas before rollout; defer destructive contraction to a
+   later release after compatibility and restore checks. Preserve user writes.
+3. Activate versioned deployments with atomic switches and health checks. Delay
+   irreversible publication until reversible prerequisites pass. Verify actual
+   provider state, digests, channels and end-to-end health before advancing the
+   channel's current-release pointer and declaring success.
+4. Persist an audit trail and durable checkpoints per release and target. On
+   retries or ambiguous responses, inspect remote state first. Skip matching
+   results, resume incomplete steps and stop on mismatches. Never duplicate
+   resources, migrations or uploads, or replace published bytes.
+5. On failure, stop dependent steps, alert and automatically restore reversible
+   targets where safe. Report partial exposure explicitly. If rollback would
+   lose data or break installed clients, retain compatibility and recover forward.
+   Changed artifacts require a new authorised CalVer. Never mark partial delivery
+   successful or silently skip a provider.
+
+Test duplicate events, concurrent releases, interrupted migrations, failed health
+checks, provider delays, partial publication, retries, rollback and restore before
+enabling delivery. Add these checks with each target, not after its first release.

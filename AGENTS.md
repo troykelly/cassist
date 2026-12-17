@@ -7,7 +7,16 @@ This scaffold contains no product: do not add demo implementations to fill gaps.
 
 - Own architecture, interaction and visual design, implementation, tests, docs,
   independent review, PR, CI repairs, merge and verification within the request.
-  A merge is not a deployment. Require separate deployment authority.
+  A merge is not a deployment. Only authorised GitHub release publication
+  triggers deployment. Never publish without explicit authority.
+- Follow the [release policy](docs/releases.md) for every deployable or
+  publishable asset. Ship one unified CalVer through fully automated, atomic,
+  idempotent releases. Add each target's automation, verification and recovery
+  with the target. No manual releases or independent component versions.
+- Never assign setup, configuration, release or recovery tasks to the operator.
+  Automate them. For unavoidable UI-only work, obtain explicit authorisation
+  and do it yourself. Ask the operator only for decisions, authorisation or
+  shared-browser access and authentication. Take control back after sign-in.
 - Keep one reviewable change per branch. Use isolated worktrees for concurrent
   writers. Preserve unrelated edits. Record major trade-offs as decisions in docs.
 - Prefer applicable RFCs, platform APIs and measured evidence. Review every change
