@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod file_source;
+
 use std::{
     collections::VecDeque,
     num::{NonZeroU32, NonZeroUsize},
