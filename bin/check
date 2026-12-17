@@ -10,7 +10,9 @@ for path in .env .env.local .devcontainer/.env .dev.vars android/local.propertie
 done
 docker compose --env-file /dev/null -f .devcontainer/docker-compose.yml config --no-env-resolution -q
 python3 - <<'PY'
-import json, pathlib, re, subprocess
+import json, pathlib, re, subprocess, sys
+if sys.version_info < (3, 13):
+    raise SystemExit('bin/check needs Python 3.13+ (empty unittest discovery must fail)')
 P = pathlib.Path
 paths = subprocess.check_output(['git','ls-files','-z']).decode().strip('\0').split('\0')
 for path in map(P, paths):
@@ -25,3 +27,29 @@ for path in map(P, paths):
 for name in ['engine','android','receiver','api','custom_components/cassist','home-assistant/apps/cassist','cloud']:
     if not (P(name)/'AGENTS.md').is_file(): raise SystemExit(f'Missing instructions: {name}')
 PY
+
+python3 -B -m unittest -v release.test_android release.test_versions
+python3 -B -m unittest -v release.authority.test_policy
+python3 -B -m unittest -v release.inventory.test_preflight
+python3 -B -m unittest discover -s tools/sync-lab -v
+python3 -B docs/emby/check_parity.py
+python3 -B docs/emby/test_check_parity.py
+bash -n api/v1/tests/check
+api/v1/tests/check
+
+cargo fmt --all -- --check
+cargo clippy --locked --offline --workspace --all-targets -- -D warnings
+# Rust may still compile after a merge drops a module declaration. Check what
+# Cargo actually discovers, not just whether a test source file exists.
+discovered=$(cargo test --locked --offline --workspace -- --list)
+for test_name in actual_presentation_is_intersection_not_render_or_fastest_sink \
+  graph::tests::output_as_input_and_complete_boundary_visibility \
+  decoded_pcm_seeks_and_switches_without_resetting_programme_time \
+  compatible_fanout_reuses_pcm_and_separates_map_format_parameter_and_state; do
+  [[ $'\n'"$discovered"$'\n' == *$'\n'"$test_name: test"$'\n'* ]] || {
+    printf 'Missing required engine test in Cargo discovery: %s\n' "$test_name" >&2
+    exit 1
+  }
+done
+cargo test --locked --offline --workspace
+cargo test --locked --offline --workspace --release

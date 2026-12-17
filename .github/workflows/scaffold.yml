@@ -5,20 +5,67 @@ on:
     branches: [main]
 permissions:
   contents: read
+env:
+  RUSTUP_TOOLCHAIN: '1.100.0'
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    env:
+      UV_PYTHON_DOWNLOADS: never
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - run: bin/check
-      - run: shellcheck -x bin/* .devcontainer/android-sdk .devcontainer/post-*.sh .devcontainer/test-tools.sh
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.13.5'
+      - name: Install checksum-pinned uv
+        shell: bash
+        run: |
+          source .devcontainer/tool-versions.sh
+          # ubuntu-24.04 is x86-64; fail rather than installing a different asset.
+          test "$(uname -m)" = x86_64
+          uv_dir="$RUNNER_TEMP/uv"
+          mkdir -p "$uv_dir"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-x86_64-unknown-linux-gnu.tar.gz" \
+            -o "$uv_dir/uv.tar.gz"
+          printf '%s  %s\n' "$UV_SHA256_X64" "$uv_dir/uv.tar.gz" | sha256sum -c -
+          tar -xzf "$uv_dir/uv.tar.gz" -C "$uv_dir" --strip-components=1
+          test "$("$uv_dir/uv" --version | cut -d ' ' -f 2)" = "$UV_VERSION"
+          printf '%s\n' "$uv_dir" >> "$GITHUB_PATH"
+      - name: Install pinned Rust toolchain and Linux targets
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal \
+            --component rustfmt,clippy --target aarch64-unknown-linux-gnu,x86_64-unknown-linux-gnu
+      - name: Fetch locked Cargo dependencies for Linux
+        run: cargo fetch --locked --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu
+      - name: Check repository and run synthetic tests
+        run: bin/check
+      - name: ShellCheck
+        run: |
+          shellcheck -x bin/* .devcontainer/android-sdk .devcontainer/post-*.sh .devcontainer/test-tools.sh api/v1/tests/check
+      - name: Build both Linux engine targets
+        run: |
+          cargo build --locked --offline --workspace --release --target aarch64-unknown-linux-gnu
+          cargo build --locked --offline --workspace --release --target x86_64-unknown-linux-gnu
   macos:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      - run: bin/check-toolchain
+      - name: Install pinned Rust toolchain and Darwin targets
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal \
+            --target aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Fetch locked Cargo dependencies for macOS
+        run: cargo fetch --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - name: Link executable probes for both Darwin targets
+        run: bin/check-toolchain
+      - name: Run native macOS engine tests
+        run: cargo test --locked --offline --workspace --release
+      - name: Build both Darwin engine targets
+        run: |
+          cargo build --locked --offline --workspace --release --target aarch64-apple-darwin
+          cargo build --locked --offline --workspace --release --target x86_64-apple-darwin
