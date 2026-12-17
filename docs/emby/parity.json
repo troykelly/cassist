@@ -1,0 +1,498 @@
+{
+  "schema_version": 1,
+  "scope": "cassist issue #23: local user-facing Emby library, queue, playback and progress workflows",
+  "reference": {
+    "url": "https://swagger.emby.media/openapi.json",
+    "version": "4.1.1.0",
+    "sha256": "475716b917e1397a09c7be3c154fe84c7ada6770bde4603678b6275145d1988a"
+  },
+  "conformance_target": {
+    "version": "4.10.3.0",
+    "release": "https://github.com/MediaBrowser/Emby.Releases/releases/tag/4.10.3.0",
+    "tested_versions": []
+  },
+  "sources": {
+    "reference": "https://dev.emby.media/reference/RestAPI.html",
+    "auth": "https://dev.emby.media/doc/restapi/User-Authentication.html",
+    "views": "https://dev.emby.media/reference/RestAPI/UserViewsService/getUsersByUseridViews.html",
+    "playback-info": "https://dev.emby.media/reference/RestAPI/MediaInfoService/postItemsByIdPlaybackinfo.html",
+    "check-ins": "https://dev.emby.media/doc/restapi/Playback-Check-ins.html",
+    "terms": "https://emby.media/terms.html",
+    "software-license": "https://emby.media/license.html"
+  },
+  "capabilities": [
+    {
+      "id": "server-identity",
+      "domain": "authentication",
+      "operations": [
+        "GET /System/Info/Public"
+      ],
+      "permission": "Public, only at the explicitly configured server origin/base path.",
+      "request": "No user token. Preserve the configured reverse-proxy prefix.",
+      "result": "Read Id and Version before binding a credential; ignore advertised network addresses as connection instructions.",
+      "failure": "Unreachable or changed server identity must not reuse a stored token.",
+      "sources": [
+        "openapi",
+        "auth"
+      ],
+      "status": "not_implemented",
+      "obligations": {
+        "base-prefix": "Connect through a synthetic reverse-proxy prefix.",
+        "changed-server": "Change the returned Id behind the same origin; do not send the old token.",
+        "advertised-addresses": "Ignore LocalAddress and WanAddress; never use addresses embedded in the public reference or discover a credential destination from a response."
+      },
+      "evidence": []
+    },
+    {
+      "id": "user-auth",
+      "domain": "authentication",
+      "operations": [
+        "POST /Users/AuthenticateByName",
+        "POST /Sessions/Logout"
+      ],
+      "permission": "Login with client/device authorization metadata but no existing token; logout as the associated user.",
+      "request": "Send Username and Pw in login JSON per the guide. The pinned DTO also lists Password but does not establish that it is interchangeable; do not send both or retry alternate fields. The pin declares X-Emby-Authorization; the guide shows Authorization with the Emby scheme and uses X-Emby-Token on later requests. The pin also describes an HTTP bearer security scheme with an Emby header value; verify the actual names, placement and scheme on the target before use. Do not fall back to admin or query API keys.",
+      "result": "Bind AccessToken, User.Id and server identity to an engine-local credential scope. Explicit logout attempts revocation and drops the local token even if unconfirmed.",
+      "failure": "On revoked/expired token stop authenticated requests for that binding; distinguish denial from network failure and never replay passwords automatically.",
+      "sources": [
+        "openapi",
+        "auth"
+      ],
+      "status": "not_implemented",
+      "obligations": {
+        "login-token": "Verify device identity, login body and subsequent token header; redaction includes password and token.",
+        "expiry": "An active 401 invalidates the binding without background password replay.",
+        "logout": "Confirm successful revocation; if the reply is lost clear locally and mark revocation unconfirmed.",
+        "auth-wire-disagreement": "Verify the target login JSON and accepted client identity and user-token headers. Distinguish Authorization, X-Emby-Authorization and X-Emby-Token from the pinned bearer declaration; do not duplicate secrets or retry speculative forms."
+      },
+      "evidence": []
+    },
+    {
+      "id": "library-views",
+      "domain": "libraries",
+      "operations": [
+        "GET /Users/{UserId}/Views"
+      ],
+      "permission": "Engine-held token for the current Emby user; respect that user’s server policy.",
+      "request": "Pass UserId and explicitly disable external content for local-library browse. Pinned schema omits auth here; developer reference requires a user.",
+      "result": "Items and TotalRecordCount describe visible roots; retain opaque IDs and collection types.",
+      "failure": "Empty visible roots is valid, not authentication failure; never fall back to an unscoped query.",
+      "sources": [
+        "openapi",
+        "views"
+      ],
+      "status": "not_implemented",
+      "obligations": {
+        "visible-roots": "Restricted user sees only allowed roots; empty views remain distinguishable from denial."
+      },
+      "evidence": []
+    },
+    {
+      "id": "library-items",
+      "domain": "libraries",
+      "operations": [
+        "GET /Users/{UserId}/Items",
+        "GET /Users/{UserId}/Items/Latest"
+      ],
+      "permission": "Engine-held token for the current Emby user; respect that user’s server policy.",
+      "request": "Use ParentId, Recursive, IncludeItemTypes, SortBy, StartIndex, Limit and projected Fields for Items. Latest uses ParentId and Limit and is not offset pagination.",
+      "result": "Items returns an Items/TotalRecordCount envelope; Latest returns an item array. Preserve user scope and distinguish folders from playable leaves.",
+      "failure": "Bound page size and iteration; an empty page or changing inventory must not loop or silently become a complete snapshot.",
+      "sources": [
+        "openapi",
+        "reference"
+      ],
+      "status": "not_implemented",
+      "obligations": {
+        "paging": "Check empty, short, final and repeated pages; stable ordering over a static catalog.",
+        "changing-catalog": "Insert/delete an item between pages; bound requests, de-duplicate by source identity and avoid claiming a snapshot.",
+        "latest": "Check Latest array and a denied parent."
+      },
+      "evidence": []
+    },
+    {
+      "id": "search-hints",
+      "domain": "search",
+      "operations": [
+        "GET /Search/Hints"
+      ],
+      "permission": "Engine-held token for the current Emby user; respect that user’s server policy.",
+      "request": "Encode SearchTerm, UserId, StartIndex, Limit and applicable media/type switches.",
+      "result": "SearchHints and TotalRecordCount; lookup selected item by ID rather than playing a hint.",
+      "failure": "No matches differs from failed search; stale hint is handled by the item lookup.",
+      "sources": [
+        "openapi",
+        "reference"
+      ],
+      "status": "not_implemented",
+      "obligations": {
+        "search-page": "Exercise Unicode/reserved characters, filtering, paging, no results and stale hint selection."
+      },
+      "evidence": []
+    },
+    {
+      "id": "item-details",
+      "domain": "metadata",
+      "operations": [
+        "GET /Users/{UserId}/Items/{Id}"
+      ],
+      "permission": "Engine-held token for the current Emby user; respect that user’s server policy.",
+      "request": "Read the selected item with the same UserId used for discovery; request only needed metadata in listings.",
+      "result": "Extract typed identity, hierarchy, runtime, chapters and user state when applicable. Unknown or absent optional metadata does not make an item playable.",
+      "failure": "Handle hidden/deleted items without leaking existence; absent optional fields degrade independently of item identity.",
+      "sources": [
+        "openapi",
+        "reference"
+      ],
+      "status": "not_implemented",
+      "obligations": {
+        "sparse-dto": "Parse sparse metadata and added fields, preserve integral ticks and reject invalid identity.",
+        "stale-selection": "An item deleted after browse becomes unavailable without affecting other rows."
+      },
+      "evidence": []
+    },
+    {
+      "id": "item-artwork",
+      "domain": "metadata",
+      "operations": [
+        "GET /Items/{Id}/Images/{Type}",
+        "GET /Items/{Id}/Images/{Type}/{Index}"
+      ],
+      "permission": "Fetch in the engine under the active playback grant; authenticate only the approved origin. The pinned schema omits auth on some byte routes; do not assume they are public.",
+      "request": "Resolve type/index and optional Tag and size bounds at the selected Emby base URL.",
+      "result": "Typed, bounded artwork delivery is LAN-only; missing artwork does not block metadata or playback.",
+      "failure": "Never let a foreign redirect carry auth or use cassist cloud as media/artwork fallback.",
+      "sources": [
+        "openapi",
+        "reference"
+      ],
+      "status": "not_implemented",
+      "obligations": {
+        "missing-art": "Handle absent, corrupt and oversized artwork independently.",
+        "art-boundary": "Verify size and origin policy and zero cloud egress for artwork."
+      },
+      "evidence": []
+    },
+    {
+      "id": "collection-browse",
+      "domain": "collections",
+      "operations": [
+        "GET /Users/{UserId}/Items"
+      ],
+      "permission": "Engine-held token for the current Emby user; respect that user’s server policy.",
+      "request": "Query BoxSet items; browse members with the collection ID as ParentId using normal item pagination.",
+      "result": "Collection and member IDs stay distinct and visibility remains user-scoped.",
+      "failure": "Missing collection or inaccessible members cannot be treated as a complete collection.",
+      "sources": [
+        "openapi",
+        "reference"
+      ],
+      "status": "not_implemented",
+      "obligations": {
+        "boxset-members": "Check empty, multiply paged, mixed visible/hidden and removed members."
+      },
+      "evidence": []
+    },
+    {
+      "id": "collection-edit",
+      "domain": "collections",
+      "operations": [
+        "POST /Collections",
+        "POST /Collections/{Id}/Items",
+        "DELETE /Collections/{Id}/Items"
+      ],
+      "permission": "Current user with server permission to create or edit the collection; exact rights vary and must be verified.",
+      "request": "Create using Name and optional ParentId/Ids; add or remove by collection Id and member Ids.",
+      "result": "Create returns the collection Id; reconcile membership after an edit, not just HTTP success.",
+      "failure": "Do not elevate on denial. After a lost write response or partial rejection, re-read before declaring success or considering retry.",
+      "sources": [
+        "openapi",
+        "reference"
+      ],
+      "status": "not_implemented",
+      "obligations": {
+        "collection-mutation": "Test create/add/remove and deny unauthorized user.",
+        "collection-ambiguous": "Lose the response to a membership change; reconcile without blind replay."
+      },
+      "evidence": []
+    },
+    {
+      "id": "playback-negotiation",
+      "domain": "playback",
+      "operations": [
+        "GET /Items/{Id}/PlaybackInfo",
+        "POST /Items/{Id}/PlaybackInfo"
+      ],
+      "permission": "Engine-held token for the current Emby user; respect that user’s server policy.",
+      "request": "GET with Id and UserId retrieves playback information; it is not a substitute for POST profile negotiation. POST carries the engine’s DeviceProfile, UserId, acceptance flags for DirectPlay/DirectStream/Transcoding, bitrate/channel limits, optional MediaSourceId, selected stream indexes and StartTimeTicks as applicable.",
+      "result": "Check ErrorCode even on success status. Use MediaSources, Id, support flags and PlaySessionId; choose direct bytes, remux or transcode only when the chosen source/tracks and engine profile agree.",
+      "failure": "No sources, unusable tracks, prohibited transcoding or incompatible profile produces a typed unavailable reason, not a successful start.",
+      "sources": [
+        "openapi",
+        "playback-info"
+      ],
+      "status": "not_implemented",
+      "obligations": {
+        "play-methods": "Use equal desired output with fixtures forcing DirectPlay, DirectStream and Transcode respectively; assert actual selection and reported method.",
+        "no-playable-source": "Handle a nonempty but unusable source set plus an HTTP success containing ErrorCode.",
+        "get-vs-post": "Verify user-scoped GET and profile-constrained POST separately; prove that actual selection uses negotiation, not GET discovery alone."
+      },
+      "evidence": []
+    },
+    {
+      "id": "media-fetch",
+      "domain": "playback",
+      "operations": [
+        "GET /Audio/{Id}/stream",
+        "GET /Audio/{Id}/stream.{Container}",
+        "GET /Videos/{Id}/stream",
+        "GET /Videos/{Id}/stream.{Container}",
+        "GET /Audio/{Id}/master.m3u8",
+        "GET /Audio/{Id}/main.m3u8",
+        "GET /Audio/{Id}/hls1/{PlaylistId}/{SegmentId}.{SegmentContainer}",
+        "GET /Videos/{Id}/master.m3u8",
+        "GET /Videos/{Id}/main.m3u8",
+        "GET /Videos/{Id}/hls1/{PlaylistId}/{SegmentId}.{SegmentContainer}",
+        "GET /Videos/{Id}/hls/{PlaylistId}/{SegmentId}.{SegmentContainer}"
+      ],
+      "permission": "Fetch in the engine under the active playback grant; authenticate only the approved origin. The pinned schema omits auth on some byte routes; do not assume they are public.",
+      "request": "Use static/direct retrieval only when valid and TranscodingUrl for negotiated transcodes. The newer reference lists DirectStreamUrl and AddApiKeyToDirectStreamUrl; neither is in the pinned MediaSourceInfo. Follow neither an upstream URL nor its key hint without target-specific validation. Treat RequiredHttpHeaders and token-bearing paths as secrets; never append a static/admin key or pass Emby credentials outside the configured origin and approved path scope. Route inventory is not a URL-construction recipe.",
+      "result": "Decode locally; confirm the actual container/track and validate byte-range or negotiated seek semantics before reporting presented content.",
+      "failure": "Handle unavailable ranges, truncated transfers, wrong content and stalled or stale segments without converting downloaded bytes into played time.",
+      "sources": [
+        "openapi",
+        "playback-info",
+        "reference"
+      ],
+      "status": "not_implemented",
+      "obligations": {
+        "range-and-hls": "Cover 206, ignored/unsatisfiable range, HLS variant/segment failure and partial body.",
+        "stream-boundary": "Resolve manifest-relative URLs within the configured prefix; reject or separately authorize every redirect/destination and never forward Emby credentials off-origin.",
+        "direct-url-auth": "Verify negotiated direct/remux URL and auth on target, including absent DirectStreamUrl and the AddApiKeyToDirectStreamUrl hint. Reject unapproved destinations and unrecognized credential requirements; do not guess or copy sensitive headers/query values off scope or into diagnostics."
+      },
+      "evidence": []
+    },
+    {
+      "id": "playback-cleanup",
+      "domain": "playback",
+      "operations": [
+        "POST /Sessions/Playing/Ping",
+        "DELETE /Videos/ActiveEncodings"
+      ],
+      "permission": "Engine-held token for the current Emby user; respect that user’s server policy.",
+      "request": "Validate the target’s need for PlaySessionId keepalive and cleanup; ActiveEncodings takes DeviceId and PlaySessionId.",
+      "result": "Scope cleanup to the stopped or superseded owned transcode; Ping never measures or reports played progress.",
+      "failure": "A failed cleanup is surfaced separately from stopping local output and must not terminate other sessions.",
+      "sources": [
+        "openapi",
+        "reference"
+      ],
+      "status": "not_implemented",
+      "obligations": {
+        "cleanup-ownership": "Cancel one among simultaneous transcodes; clean only the owned one and bound cleanup failures.",
+        "keepalive": "A keepalive failure does not record progression."
+      },
+      "evidence": []
+    },
+    {
+      "id": "track-selection",
+      "domain": "tracks",
+      "operations": [
+        "POST /Items/{Id}/PlaybackInfo",
+        "GET /Videos/{Id}/{MediaSourceId}/Subtitles/{Index}/Stream.{Format}",
+        "GET /Videos/{Id}/{MediaSourceId}/Subtitles/{Index}/{StartPositionTicks}/Stream.{Format}",
+        "GET /Videos/{Id}/subtitles.m3u8"
+      ],
+      "permission": "Engine-held token for the current Emby user; respect that user’s server policy.",
+      "request": "Bind audio/subtitle Index and delivery details to the selected MediaSourceId, using defaults only when appropriate and honoring subtitle-off; re-negotiate if switching changes delivery.",
+      "result": "Separate available from actually playable tracks; preserve language/default/forced metadata and verify external, embedded or HLS delivery where applicable. Audio-only output does not present subtitles; return typed unsupported for subtitle selection there, not a successful change. Video subtitle compatibility remains a distinct gap.",
+      "failure": "Stale index, unsupported/burn-in-only subtitle or lost external track must not silently change selection or break unrelated playback.",
+      "sources": [
+        "openapi",
+        "playback-info",
+        "reference"
+      ],
+      "status": "not_implemented",
+      "obligations": {
+        "track-switch": "Use non-contiguous per-source indexes, alternate audio, subtitle off and a track change requiring renegotiation.",
+        "subtitle-delivery": "Check negotiated external/embedded/HLS or typed unsupported result, with the media origin policy.",
+        "audio-subtitle-unsupported": "Request a subtitle with audio-only output; report unsupported, leave effective selection unchanged, and keep audio playback independent."
+      },
+      "evidence": []
+    },
+    {
+      "id": "engine-queue",
+      "domain": "queues",
+      "operations": [],
+      "permission": "Engine authorizes LAN control; resolve each entry as the active Emby user when played.",
+      "request": "Operate on opaque queue-entry IDs for enqueue, reorder, remove and advance; retain source server/user/item identity in engine only.",
+      "result": "Local transient queue is authoritative; preserve duplicate entries, stable current entry and continuous output during edits. Do not persist to Emby playlists implicitly.",
+      "failure": "Stale edits fail without corrupting queue order; stale/unplayable entries are reported under an explicit skip or stop policy.",
+      "sources": [
+        "reference"
+      ],
+      "status": "not_implemented",
+      "obligations": {
+        "queue-mutations": "Reorder and remove one of two duplicate items while playing; reject a stale edit.",
+        "queue-advance": "Advance across a stale or denied entry without emitting false start/progress."
+      },
+      "evidence": []
+    },
+    {
+      "id": "server-playlist",
+      "domain": "queues",
+      "operations": [
+        "POST /Playlists",
+        "GET /Playlists/{Id}/Items",
+        "POST /Playlists/{Id}/Items",
+        "DELETE /Playlists/{Id}/Items",
+        "POST /Playlists/{Id}/Items/{ItemId}/Move/{NewIndex}"
+      ],
+      "permission": "Current user; honor server playlist visibility and edit permissions.",
+      "request": "List with UserId, StartIndex and Limit. Create with Name/Ids; append with media Ids; remove with EntryIds. The move route calls its slot ItemId; verify entry-vs-media ID and index semantics on target.",
+      "result": "Return/reconcile the ordered entries and their occurrence identities; persistent playlist edits are explicit and separate from session queue edits.",
+      "failure": "Do not infer write permission from read access or replay ambiguous non-idempotent writes.",
+      "sources": [
+        "openapi",
+        "reference"
+      ],
+      "status": "not_implemented",
+      "obligations": {
+        "playlist-duplicates": "Check paging, duplicate entries, first/last move, removal of exactly one occurrence and unauthorized writes.",
+        "playlist-ambiguous": "Compare fresh order after a lost reply before any retry.",
+        "playlist-move-identity": "Determine whether the target move path ItemId accepts playlist occurrence ID or library item ID, and determine index origin/bounds with duplicated media. Keep move unsupported until verified; never guess from the path name."
+      },
+      "evidence": []
+    },
+    {
+      "id": "session-start",
+      "domain": "sessions",
+      "operations": [
+        "POST /Sessions/Playing"
+      ],
+      "permission": "Engine-held token for the current Emby user; respect that user’s server policy.",
+      "request": "Send ItemId, MediaSourceId, PlaySessionId, actual PlayMethod, track indexes and first presented PositionTicks as applicable.",
+      "result": "Start at first eligible playout, not negotiation, decode, enqueue or prebuffer. Track local generation separately from Emby SessionId and PlaySessionId.",
+      "failure": "A failed or ambiguous start records degraded reporting; do not blindly assume server acknowledgment or let a superseded generation issue a new start.",
+      "sources": [
+        "openapi",
+        "check-ins"
+      ],
+      "status": "not_implemented",
+      "obligations": {
+        "first-playout": "No start during prebuffer or cancelled startup; exactly one local start intent with actual method when presentation begins.",
+        "start-failure": "Drop or reject start; bound recovery and expose reporting state without inventing progress."
+      },
+      "evidence": []
+    },
+    {
+      "id": "session-progress",
+      "domain": "progress",
+      "operations": [
+        "POST /Sessions/Playing/Progress"
+      ],
+      "permission": "Engine-held token for the current Emby user; respect that user’s server policy.",
+      "request": "Report matching playback IDs, PositionTicks, pause and applicable stream/method state. Check-ins guide describes EventName and progress every 10 s plus user actions; pinned DTO omits EventName.",
+      "result": "Use measured content position on the engine’s synchronized presentation timeline; send immediate state updates after effective pause/resume, seek or track changes. Never use bytes, wall time alone, or fastest receiver.",
+      "failure": "Coalesce unsent periodic progress without reordering control boundaries; on rejection/outage keep local state truthful, discard stale-generation updates and bound retry/backlog.",
+      "sources": [
+        "openapi",
+        "check-ins"
+      ],
+      "status": "not_implemented",
+      "obligations": {
+        "progress-clock": "Exercise delayed receivers, pause, starvation, recovery, forward and backward seek; compare emitted ticks to actual presentation.",
+        "report-failure": "Inject timeout/401/403/5xx across two generations; do not replay stale progress or falsely mark resume synced.",
+        "seek-event-contract": "Confirm how the target accepts and persists forward/backward seek check-ins. The guide has EventName but no explicit Seek value, and the pinned progress DTO has no EventName; do not guess its presence or value. Verify presented ticks and pause state regardless."
+      },
+      "evidence": []
+    },
+    {
+      "id": "session-stop",
+      "domain": "sessions",
+      "operations": [
+        "POST /Sessions/Playing/Stopped"
+      ],
+      "permission": "Engine-held token for the current Emby user; respect that user’s server policy.",
+      "request": "Use the stop DTO with owned ItemId, MediaSourceId, PlaySessionId and final presented PositionTicks. The pinned stop DTO has Failed and NextMediaType, not PlayMethod or IsPaused; the guide calls the body identical to start. Validate the target stop field set and failure semantics without reusing the start payload.",
+      "result": "Freeze position and stop periodic reporting on completion, replacement, cancellation after start or error. Treat explicit user watched-state edits separately.",
+      "failure": "Do not claim watched or server persistence after failed/unconfirmed stop; do not block local stop on server response or replay a stop across generations.",
+      "sources": [
+        "openapi",
+        "check-ins"
+      ],
+      "status": "not_implemented",
+      "obligations": {
+        "stop-edge-cases": "Compare natural end, user stop, render failure, failed start and rapid replacement.",
+        "stop-failure": "Lose or reject the stop response; cancel periodic reporting, preserve local stop and show sync unconfirmed.",
+        "stop-wire-contract": "Verify target stop fields independently of start/progress, including Failed on abnormal stop and whether NextMediaType is applicable; do not depend on sending start-only PlayMethod, IsPaused or track indexes."
+      },
+      "evidence": []
+    },
+    {
+      "id": "resume-seek",
+      "domain": "resume",
+      "operations": [
+        "GET /Users/{UserId}/Items/Resume",
+        "GET /Users/{UserId}/Items/{Id}",
+        "POST /Items/{Id}/PlaybackInfo"
+      ],
+      "permission": "Engine-held token for the current Emby user; respect that user’s server policy.",
+      "request": "Page resume with StartIndex/Limit; read current UserData.PlaybackPositionTicks, not a search hint or cached resume item. Negotiate requested StartTimeTicks where indicated.",
+      "result": "Use nonnegative signed 64-bit 100-ns ticks with checked conversion. Resolve resume vs start-over explicitly; clamp/validate against known duration and confirm the effective seek position.",
+      "failure": "Handle absent or invalid positions, server completion policy and cross-client updates without overwriting newer state with an old local retry.",
+      "sources": [
+        "openapi",
+        "playback-info",
+        "check-ins",
+        "reference"
+      ],
+      "status": "not_implemented",
+      "obligations": {
+        "resume-roundtrip": "Start, seek, pause, stop then reopen as the same user; report positions only after actual output.",
+        "resume-conflict": "Cover expired markers, start-over, another client update, unavailable seek and overflow."
+      },
+      "evidence": []
+    },
+    {
+      "id": "watched-state",
+      "domain": "resume",
+      "operations": [
+        "POST /Users/{UserId}/PlayedItems/{Id}",
+        "DELETE /Users/{UserId}/PlayedItems/{Id}"
+      ],
+      "permission": "Engine-held token for the current Emby user; respect that user’s server policy.",
+      "request": "Separate explicit mark played/unplayed intent from session check-ins and transcode or reporting failures.",
+      "result": "Refresh user state after mutation; never promise exact completion thresholds independent of server configuration.",
+      "failure": "A denied or ambiguous write does not change displayed confirmed state without reconciliation.",
+      "sources": [
+        "openapi",
+        "check-ins"
+      ],
+      "status": "not_implemented",
+      "obligations": {
+        "mark-watched": "Compare explicit mark/unmark, natural completion and failed playback as two isolated users."
+      },
+      "evidence": []
+    },
+    {
+      "id": "failure-policy",
+      "domain": "failures",
+      "operations": [],
+      "permission": "Use the narrowest applicable server/user/session boundary; no cross-user retry or fallback.",
+      "request": "Classify transport, HTTP, malformed success payload and in-band semantic failure before updating local state.",
+      "result": "Surface reauthorization, forbidden, item unavailable, incompatible, upstream fault and reporting unconfirmed separately. Keep successful browse/metadata/playout where safe without hiding partial failure.",
+      "failure": "When server reads fail, do not cache a denial as an empty list; when writes may have landed, reconcile rather than blind replay. Enforce timeout/backoff budgets and sanitized diagnostics.",
+      "sources": [
+        "reference"
+      ],
+      "status": "not_implemented",
+      "obligations": {
+        "failure-mapping": "Exercise 400, 401, 403, 404, 429 if returned, 5xx, malformed/oversized success, timeout, and semantic failure.",
+        "partial-failure": "Successful detail with failed art or active playout with failed check-in remains distinguishable from full success and total failure.",
+        "redaction": "No user/media identifiers, credentials, URLs, paths, or response bodies enter logs, controller credentials or cloud traffic."
+      },
+      "evidence": []
+    }
+  ]
+}
