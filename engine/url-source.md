@@ -1,0 +1,98 @@
+# HTTP(S) source ingest · issue #16
+
+The engine source grant is **not** a URL-fetch RPC. A trusted engine-side grantor
+must authenticate and authorize the session, approve its initial URL and the
+complete origins permitted for redirect, and supply one trusted IP per exact
+origin (scheme, canonical host and effective port). Never derive pins from
+client-supplied DNS or turn unverified provider metadata into permission; pins
+are a decision of trust, not discovery. The constructor is not session pairing
+or identity authentication, and the grantor must enforce ownership, lifetime,
+destination policy (including any environment-specific local or reserved ranges),
+and a global cap on grants and consumers. Private network and loopback origins
+are legitimate for approved local sources; no general network access is granted.
+No runtime DNS is performed, no alternative addresses and no environment proxies
+are consulted. IP literals must match their pin. Wildcards, link-local, broadcast,
+multicast and unspecified pins are rejected; scoped addresses are not supported.
+A pin must be reapproved when infrastructure changes. This is deliberately not
+a DNS refresh, library integration or cloud fallback.
+
+## HTTP and confidentiality
+
+- Use [WHATWG URL](https://url.spec.whatwg.org/) parsing and joining, plus explicit
+  input checks. Only absolute HTTP(S) initial URLs and valid HTTP(S) references
+  are accepted, without userinfo, raw whitespace, backslashes or fragments. Limit
+  each URL to 4 KiB and each grant to eight distinct origin rules. Authorization
+  for redirects covers the complete origin, not path prefixes. A grant provides
+  only its initial URL, with no external per-call request parameters.
+- HTTP/1.1 GET over a fresh direct connection, no proxy, cookies jar, referrer,
+  connection reuse, implicit retry, decompression or forwarding. HTTPS verifies
+  the original URL host (not the pin) and certificate chain with explicit
+  trusted engine-side DER anchors (up to 256, max 16 KiB each); no insecure mode,
+  environment roots, TLS resumption, client certificates or TLS downgrade. Trust
+  anchor installation/rotation and certificate policy for actual providers remain
+  integration work. Rustls with ring provides classical TLS 1.2/1.3; do not
+  infer support for post-quantum exchange. HTTP is cleartext, only appropriate
+  for explicitly trusted uncredentialed sources. No confidential URL/query values
+  should be placed on HTTP by the grantor.
+- The only private request fields are validated Authorization and Cookie, each
+  bounded to 2 KiB and permitted only for an HTTPS initial origin. Forward them
+  on same-origin redirects, but discard for the entire remaining chain at the
+  first origin change, including a return to the original origin. Every hop is
+  independently checked against the exact grant, before opening its socket; no
+  HTTPS-to-HTTP transition even across approved origins. Follow at most five
+  redirects (301, 302, 303, 307, 308), requiring exactly one valid Location. Never
+  consume redirect bodies. No response mutation of the grant.
+- Use the established Hyper [HTTP/1 codec](https://www.rfc-editor.org/rfc/rfc9112).
+  Accept 200 only, no content coding and explicit fixed-length or plain chunked
+  framing. Hyper normalizes Transfer-Encoding over Content-Length per RFC 9112;
+  no second parser, connection reuse or forwarded response makes that precedence
+  ambiguous. Close-delimited input is rejected because abrupt EOF could be
+  mistaken for completion. Invalid framing and premature EOF fail closed. The
+  byte ceiling applies to decoded HTTP body data, not framing overhead; don't
+  equate fetched bytes with codec completion or presentation evidence. No range,
+  seek, manifest/segment, ICY or media codec support in this transport slice.
+- Response headers, redirects, provider URLs, transport errors and private
+  fields are not exposed to the consumer or the receiver. Use category-only
+  errors. Do not enable HTTP/TLS dependency wire tracing, raw request/response
+  logging or dumps containing source settings in a production integration. No
+  network request, body, or header goes through cassist cloud.
+
+## Ingest, cancellation and cost
+
+`HttpSource::open` and `SourceRead::read` run only on an I/O and timer-enabled Tokio
+runtime outside render. They own and poll the connection directly: no detached
+worker task, channel of media, background DNS or asynchronous queue. One live
+stream per grant; concurrent opens fail `Busy`. The grantor configures an open
+deadline spanning all hops, per-read deadline, and body byte cap. Both deadlines
+must be positive and no larger than 30 seconds. Each read uses caller-owned
+memory, max 16 KiB; no successful read exceeds the remaining allowed body. HTTP
+buffer maximum is 32 KiB with up to 64 response fields; the decoder may retain a
+bounded pending frame. TLS buffers, TLS config/trust anchors, runtime scheduling
+state, OS socket buffers and allocator overhead are additional. Dropping the
+stream closes the connection; EOF or failed read releases socket and permit.
+Revocation wakes polled open/read immediately and closes them on failure; idle
+streams must be dropped by integration. A canceled read future does not publish
+partial data; the owner should drop the stream when abandoning a read. Read
+completion linearizes against revocation; downstream work/queued samples still
+require retirement by the owner. No retry/backoff scheme or absolute idle-stream
+lifetime is provided. Do not install an unbounded number of grants in a service.
+
+Pass only completed decoded PCM with its original content epoch to the existing
+render boundary once a decoder integration exists. On gaps maintain programme
+silence and timeline. This code does not modify the render path nor conflate EOF,
+seek, errors or bytes received with confirmed content progress. Live/hardware
+buffer sizing, jitter, A/V, device output, physical drift and synchronisation
+remain unqualified.
+
+## Dependency decision and verification limits
+
+Select low-level Hyper + Tokio rather than a general-purpose redirect/proxy/
+cookie client to retain direct destination binding, response isolation and task
+ownership. Use `url` rather than handwritten URL canonicalization, and
+`tokio-rustls` with ring rather than custom TLS or native OpenSSL dependencies.
+No optional compression, system proxy, logging, client pool or HTTP/2 features.
+The lock metadata was reviewed: HTTP and Tokio MIT, rust-url and rcgen tests
+MIT/Apache-2.0, rustls Apache-2.0/ISC/MIT, ring Apache-2.0 AND ISC, downstream
+MIT/Apache/ISC/BSD/Unicode-3.0 terms. Preserve upstream notices in future release
+artifacts; no external codec, SDK, media, or release target introduced. Synthetic
+tests use generated short-lived certificates and local loopback only.

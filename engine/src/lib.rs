@@ -11,6 +11,7 @@ pub mod file_source;
 pub mod graph;
 pub mod processing;
 pub mod sleep_timer;
+pub mod url_source;
 
 use std::{
     collections::VecDeque,

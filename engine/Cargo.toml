@@ -5,6 +5,17 @@ edition = "2021"
 license = "Apache-2.0"
 publish = false
 
+[dependencies]
+hyper = { version = "1.13.1", features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+tokio = { version = "1.54.2", features = ["macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+url = "2.5.9"
+
+[dev-dependencies]
+rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
+tokio = { version = "1.54.2", features = ["io-util"] }
+
 [[bench]]
 name = "timeline"
 harness = false
