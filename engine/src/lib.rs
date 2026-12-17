@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod abs_progress;
+pub mod announcement;
 pub mod file_source;
 pub mod graph;
 pub mod processing;
