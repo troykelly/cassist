@@ -1,7 +1,7 @@
 use std::num::{NonZeroU32, NonZeroUsize};
 
 use cassist_engine::{
-    abs_progress::{Decision, Error, Layout, Position, Progress, Remote, Span},
+    abs_progress::{Decision, Error, Layout, Position, Progress, Remote, Span, Verification},
     Config, ContentEpoch, Input, Programme,
 };
 
@@ -30,6 +30,12 @@ fn layout() -> Layout<'static> {
 fn remote(seconds: f64, stamp: u64, finished: bool) -> Option<Remote> {
     Some(Remote {
         current_seconds: seconds,
+        duration_seconds: 3.0,
+        fraction: if finished {
+            1.0
+        } else {
+            (seconds * 10.0).round() / 30.0
+        },
         last_update_ms: stamp,
         finished,
     })
@@ -73,6 +79,9 @@ fn track_and_chapter_resolve_to_the_same_item_coordinate() {
     assert_eq!(map.track(10), Some((1, 0)));
     assert_eq!(map.chapter(10), Some((0, 8)));
     assert_eq!(map.chapter(12), None);
+    let adjacent = [Span::new(0, 10), Span::new(10, 30)];
+    let adjacent_map = Layout::new(RATE, &TRACKS, &adjacent).unwrap();
+    assert_eq!(adjacent_map.chapter(10), Some((1, 0)));
     assert_eq!(map.track(30), None);
     assert_eq!(
         map.frame(Position::Track {
@@ -255,4 +264,62 @@ fn uncertain_write_is_read_back_not_replayed() {
     assert!(matches!(r.prepare(base), Ok(Decision::Write(_))));
     assert_eq!(r.verify(base), Err(Error::Conflict));
     assert_eq!(r.prepare(base), Err(Error::Conflict));
+}
+
+#[test]
+fn equal_position_does_not_hide_a_remote_metrics_change() {
+    let base = remote(1.0, 10, false);
+    let mut changed_duration = base.unwrap();
+    changed_duration.duration_seconds = 3.1;
+    let mut changed_fraction = base.unwrap();
+    changed_fraction.fraction = 0.2;
+    for changed in [changed_duration, changed_fraction] {
+        let mut r = Progress::new(layout(), base).unwrap();
+        assert_eq!(
+            r.prepare(Some(changed)),
+            Ok(Decision::Conflict(Some(changed)))
+        );
+        assert_eq!(r.prepare(base), Err(Error::Conflict));
+    }
+
+    let mut same_position = remote(1.5, 11, false).unwrap();
+    same_position.duration_seconds = 3.1;
+    let mut other_progress = remote(1.5, 12, false).unwrap();
+    other_progress.fraction = 0.49;
+    let mut subframe_position = remote(1.5, 13, false).unwrap();
+    subframe_position.current_seconds = 1.51; // still rounds to frame 15
+    for competing in [same_position, other_progress, subframe_position] {
+        let mut p = programme();
+        let mut r = Progress::new(layout(), base).unwrap();
+        let group = p.arm(NonZeroUsize::MIN).unwrap();
+        let epoch = r.resume(&mut p).unwrap();
+        let content = render(&mut p, epoch, 10, 5);
+        p.presented(group, 0, content).unwrap();
+        r.observe(&p).unwrap();
+        assert!(matches!(r.prepare(base), Ok(Decision::Write(_))));
+        assert_eq!(r.verify(Some(competing)), Err(Error::Conflict));
+        assert_eq!(r.prepare(base), Err(Error::Conflict));
+    }
+}
+
+#[test]
+fn identical_remote_write_is_convergence_not_writer_identification() {
+    let base = remote(1.0, 10, false);
+    let mut p = programme();
+    let mut r = Progress::new(layout(), base).unwrap();
+    let group = p.arm(NonZeroUsize::MIN).unwrap();
+    let epoch = r.resume(&mut p).unwrap();
+    let content = render(&mut p, epoch, 10, 5);
+    p.presented(group, 0, content).unwrap();
+    r.observe(&p).unwrap();
+    assert!(matches!(r.prepare(base), Ok(Decision::Write(_))));
+    // This state might have been written by another client; no request identity
+    // is available. It satisfies the intent, but does not prove we wrote it.
+    let equivalent = remote(1.5, 15, false);
+    assert_eq!(r.verify(equivalent), Ok(Verification::Converged));
+    assert_eq!(r.prepare(equivalent), Ok(Decision::Idle));
+    assert_eq!(
+        r.prepare(remote(1.5, 16, false)),
+        Ok(Decision::Conflict(remote(1.5, 16, false)))
+    );
 }

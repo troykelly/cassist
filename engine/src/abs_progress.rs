@@ -136,6 +136,9 @@ impl<'a> Layout<'a> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Remote {
     pub current_seconds: f64,
+    pub duration_seconds: f64,
+    /// The returned `progress` field, not recomputed from currentTime/duration.
+    pub fraction: f64,
     pub last_update_ms: u64,
     pub finished: bool,
 }
@@ -148,7 +151,8 @@ pub struct Cursor {
 
 /// Absolute item progress, not listening statistics. For the ordinary ABS
 /// progress PATCH, serialize `finished` as `isFinished: true` only when true;
-/// omit it otherwise. Set `markAsFinishedTimeRemaining: 0` to disable early finish.
+/// omit it otherwise. Set `markAsFinishedTimeRemaining: 0` to disable early finish
+/// on existing-row updates (new-row creation uses the supplied finish flag).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Write {
     pub current_seconds: f64,
@@ -164,6 +168,13 @@ pub enum Decision {
     /// Remote wins. Drop this reconciler and explicitly reselect from a fresh
     /// snapshot before publishing more progress for this scope.
     Conflict(Option<Remote>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verification {
+    /// The requested projection is present remotely. ABS does not expose proof
+    /// of which client wrote it, or a conditional-write guarantee.
+    Converged,
 }
 
 pub struct Progress<'a> {
@@ -197,6 +208,12 @@ impl<'a> Progress<'a> {
                 finished: false,
             });
         };
+        if !remote.duration_seconds.is_finite()
+            || remote.duration_seconds < 0.0
+            || !(0.0..=1.0).contains(&remote.fraction)
+        {
+            return Err(Error::Position);
+        }
         let frame = seconds_to_frames(layout.rate, remote.current_seconds)?;
         if frame > layout.end {
             return Err(Error::Position);
@@ -284,7 +301,7 @@ impl<'a> Progress<'a> {
         Ok(epoch)
     }
 
-    /// Compare a fresh authenticated read with the exact acknowledged baseline.
+    /// Compare a fresh authenticated read with the exact last observed baseline.
     /// Send at most one allowed PATCH, promptly and without automatic retries.
     /// `prepare` reserves the write until `verify`, even on transport failure.
     pub fn prepare(&mut self, fresh: Option<Remote>) -> Result<Decision, Error> {
@@ -300,34 +317,41 @@ impl<'a> Progress<'a> {
             return Ok(Decision::Idle);
         }
         self.write = Some(self.cursor);
+        Ok(Decision::Write(self.payload(self.cursor)))
+    }
+
+    fn payload(&self, cursor: Cursor) -> Write {
         let rate = f64::from(self.layout.rate.get());
-        Ok(Decision::Write(Write {
-            current_seconds: self.cursor.frame as f64 / rate,
+        Write {
+            current_seconds: cursor.frame as f64 / rate,
             duration_seconds: self.layout.end as f64 / rate,
-            fraction: self.cursor.frame as f64 / self.layout.end as f64,
-            finished: self.cursor.finished,
-        }))
+            fraction: cursor.frame as f64 / self.layout.end as f64,
+            finished: cursor.finished,
+        }
     }
 
     /// Call only with a fresh authenticated read back after the attempt ended;
-    /// never use an HTTP status, cached snapshot or an invalid read as an ACK.
+    /// never use an HTTP status, cached snapshot or an invalid read as convergence.
     /// A missing/mismatching row latches conflict rather than replaying stale data.
-    pub fn verify(&mut self, fresh: Option<Remote>) -> Result<(), Error> {
+    pub fn verify(&mut self, fresh: Option<Remote>) -> Result<Verification, Error> {
         self.check_conflict()?;
         let sent = self.write.ok_or(Error::NoWrite)?;
-        let observed = Self::remote_cursor(self.layout, fresh)?;
+        let expected = self.payload(sent);
         self.write = None;
-        if fresh.is_none()
-            || observed != sent
-            || fresh
-                .zip(self.base)
-                .is_some_and(|(new, old)| new.last_update_ms < old.last_update_ms)
-        {
+        if !fresh.is_some_and(|observed| {
+            observed.current_seconds == expected.current_seconds
+                && observed.duration_seconds == expected.duration_seconds
+                && observed.fraction == expected.fraction
+                && observed.finished == expected.finished
+                && self
+                    .base
+                    .is_none_or(|old| observed.last_update_ms >= old.last_update_ms)
+        }) {
             self.conflicted = true;
             return Err(Error::Conflict);
         }
         self.base = fresh;
         self.persisted = sent;
-        Ok(())
+        Ok(Verification::Converged)
     }
 }
