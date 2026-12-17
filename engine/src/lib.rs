@@ -13,6 +13,7 @@ pub mod lan;
 pub mod processing;
 pub mod rtp;
 pub mod sleep_timer;
+pub mod telemetry;
 
 use std::{
     collections::VecDeque,
