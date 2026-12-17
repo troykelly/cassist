@@ -1,0 +1,36 @@
+plugins {
+    id 'com.android.application' version '8.13.2'
+}
+
+android {
+    namespace 'app.cassist.android'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'app.cassist.android'
+        minSdk 29
+        targetSdk 36
+        // Debug artifacts are not release candidates.
+        versionName 'development'
+        versionCode 1
+        testInstrumentationRunner 'android.test.InstrumentationTestRunner'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    androidResources { generateLocaleConfig = false }
+}
+
+tasks.configureEach {
+    if (name.startsWith('assembleRelease') || name.startsWith('bundleRelease')
+            || name.startsWith('packageRelease') || name == 'signReleaseBundle') {
+        doFirst { throw new GradleException('Release blocked: unified CalVer, signing and Play delivery are not integrated') }
+    }
+}
+
+dependencies {
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
+    testImplementation 'com.squareup.okhttp3:okhttp-tls:4.12.0'
+}
