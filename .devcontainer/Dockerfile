@@ -13,9 +13,8 @@ USER vscode
 # ===========================================================================
 # remoteclip standardized baseline tooling — IDENTICAL across every template.
 # Appended verbatim after each language's Dockerfile.head. Installs the system-
-# level, root-owned tools shared by all stacks; the per-user tools (pnpm,
-# uv, claude, wrangler) are installed by
-# post-create.sh once the node feature has put Node 26 on PATH.
+# level, root-owned tools shared by all stacks. The final layer installs
+# user tools before any Dev Containers features or lifecycle commands.
 # ===========================================================================
 USER root
 ARG DEBIAN_FRONTEND=noninteractive
@@ -126,7 +125,7 @@ ENV PUPPETEER_SKIP_DOWNLOAD=true \
     PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium \
     PLAYWRIGHT_BROWSERS_PATH=/home/vscode/.cache/ms-playwright
 
-# pnpm globals (wrangler, playwright, ...) and ~/.local/bin (claude, uv) on PATH
+# pnpm globals (wrangler) and ~/.local/bin (claude, uv) on PATH
 # for EVERY process, not just interactive shells: remoteclip and agent tool
 # calls use plain `docker exec` / non-interactive shells, which neither read
 # ~/.zshrc nor get devcontainer.json's remoteEnv.
@@ -173,3 +172,17 @@ USER vscode
 RUN rustup component add rustfmt clippy rust-src && rustup target add \
     aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin
 RUN cassist-android tools
+
+# The Node feature takes precedence at runtime. A standalone fallback lets
+# us build and test this image without features or lifecycle commands.
+COPY --from=node:26-trixie-slim /usr/local/bin/node /opt/cassist/bin/node
+ENV PATH=${PATH}:/opt/cassist/bin:/opt/cassist/home/.local/bin:/opt/cassist/home/.local/share/pnpm/bin
+COPY post-create.sh tool-versions.sh /opt/cassist/
+# A private install home keeps pnpm's store links outside the project
+# volume. Append defaults so managed installations still take precedence.
+USER root
+RUN install -d -o vscode -g vscode /opt/cassist/home
+USER vscode
+RUN HOME=/opt/cassist/home bash /opt/cassist/post-create.sh --tools-only
+RUN --network=none --mount=type=tmpfs,target=/home/vscode/.local/share/pnpm/store \
+    WRANGLER_SEND_METRICS=false bash -ec '. /opt/cassist/tool-versions.sh; check_user_tools'

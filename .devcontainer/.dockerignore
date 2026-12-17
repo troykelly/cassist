@@ -1,2 +1,4 @@
 *
 !android-sdk
+!post-create.sh
+!tool-versions.sh
