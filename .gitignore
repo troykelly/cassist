@@ -27,6 +27,7 @@ rustc-ice-*.txt
 .env.*
 .dev.vars*
 .worktrees/
+/graphify-out/
 .wrangler/
 .venv*/
 .ha/
