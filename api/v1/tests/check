@@ -4,9 +4,8 @@ set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 scratch=$(mktemp -d)
 trap 'test -n "$scratch" && rm -r -- "$scratch"' EXIT
-uvx --from openapi-python-client==0.26.2 openapi-python-client generate \
+export UV_PROJECT_ENVIRONMENT="$scratch/.venv"
+uv run --project "$here" --locked --python 3.13.5 openapi-python-client generate \
     --path "$here/../openapi.json" --meta none --output-path "$scratch/cassist_local_client"
-PYTHONPATH="$scratch" uv run --no-project \
-    --with openapi-spec-validator==0.7.2 --with jsonschema==4.25.1 \
-    --with attrs==25.3.0 --with httpx==0.28.1 \
+PYTHONPATH="$scratch" uv run --project "$here" --locked --python 3.13.5 \
     python -B -m unittest discover -s "$here" -v

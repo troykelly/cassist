@@ -179,25 +179,6 @@
         }
       }
     },
-    "/v1/sessions/{sessionId}/status": {
-      "get": {
-        "operationId": "getSessionStatus",
-        "summary": "Read presentation evidence",
-        "parameters": [{"$ref": "#/components/parameters/SessionId"}],
-        "responses": {
-          "200": {
-            "description": "Evidence at an observed control revision.",
-            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Status"}}}
-          },
-          "400": {"$ref": "#/components/responses/Problem400"},
-          "401": {"$ref": "#/components/responses/Problem401"},
-          "404": {"$ref": "#/components/responses/Problem404"},
-          "429": {"$ref": "#/components/responses/Problem429"},
-          "503": {"$ref": "#/components/responses/Problem503"}
-        }
-      }
-    },
     "/v1/sessions/{sessionId}/changes": {
       "get": {
         "operationId": "getSessionChanges",
@@ -213,6 +194,114 @@
           "401": {"$ref": "#/components/responses/Problem401"},
           "404": {"$ref": "#/components/responses/Problem404"},
           "410": {"$ref": "#/components/responses/Problem410"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
+    },
+    "/v1/devices": {
+      "get": {
+        "operationId": "listDevices",
+        "summary": "Discover visible devices, sinks and target sets",
+        "responses": {
+          "200": {
+            "description": "Successful response.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Devices"}}}
+          },
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
+    },
+    "/v1/sources": {
+      "get": {
+        "operationId": "listSources",
+        "summary": "List a page of visible engine source references",
+        "parameters": [{"$ref": "#/components/parameters/SourceCursor"}],
+        "responses": {
+          "200": {
+            "description": "Successful response.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Sources"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "410": {"$ref": "#/components/responses/Problem410"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
+    },
+    "/v1/graphs/{graphId}": {
+      "get": {
+        "operationId": "getGraph",
+        "summary": "Read the accepted graph snapshot",
+        "parameters": [{"$ref": "#/components/parameters/GraphId"}],
+        "responses": {
+          "200": {
+            "description": "Successful response.",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/CacheControl"},
+              "ETag": {"$ref": "#/components/headers/ETag"}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Graph"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "404": {"$ref": "#/components/responses/Problem404"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      },
+      "put": {
+        "operationId": "replaceGraphInputs",
+        "summary": "Replace the complete ordered input table",
+        "parameters": [
+          {"$ref": "#/components/parameters/GraphId"},
+          {"$ref": "#/components/parameters/IfMatch"},
+          {"$ref": "#/components/parameters/Idempotency"},
+          {"$ref": "#/components/parameters/EngineInstance"}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GraphEdit"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GraphReceipt"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "403": {"$ref": "#/components/responses/Problem403"},
+          "404": {"$ref": "#/components/responses/Problem404"},
+          "409": {"$ref": "#/components/responses/Problem409"},
+          "412": {"$ref": "#/components/responses/Problem412"},
+          "413": {"$ref": "#/components/responses/Problem413"},
+          "415": {"$ref": "#/components/responses/Problem415"},
+          "428": {"$ref": "#/components/responses/Problem428"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
+    },
+    "/v1/sessions/{sessionId}/now-playing": {
+      "get": {
+        "operationId": "getNowPlaying",
+        "summary": "Read selected content and presentation evidence",
+        "parameters": [{"$ref": "#/components/parameters/SessionId"}],
+        "responses": {
+          "200": {
+            "description": "Evidence at an observed control revision.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Status"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "404": {"$ref": "#/components/responses/Problem404"},
           "429": {"$ref": "#/components/responses/Problem429"},
           "503": {"$ref": "#/components/responses/Problem503"}
         }
@@ -262,7 +351,14 @@
         "required": true,
         "description": "Engine instance from capabilities, to prevent creation retries across restarts.",
         "schema": {"$ref": "#/components/schemas/Id"}
-      }
+      },
+      "SourceCursor": {
+        "name": "after",
+        "in": "query",
+        "required": false,
+        "schema": {"$ref": "#/components/schemas/Cursor"}
+      },
+      "GraphId": {"name": "graphId", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/Id"}}
     },
     "headers": {
       "CacheControl": {
@@ -271,7 +367,7 @@
         "schema": {"type": "string", "enum": ["no-store"]}
       },
       "ETag": {
-        "description": "Strong validator of the session control representation.",
+        "description": "Strong validator of this accepted resource representation.",
         "required": true,
         "schema": {"$ref": "#/components/schemas/RevisionTag"}
       },
@@ -381,39 +477,58 @@
       "PairingRequest": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["grant"],
-        "properties": {"grant": {"$ref": "#/components/schemas/Secret"}}
+        "required": ["grant", "retryNonce"],
+        "properties": {
+          "grant": {"$ref": "#/components/schemas/Secret"},
+          "retryNonce": {"$ref": "#/components/schemas/Secret"}
+        }
       },
       "PairingResponse": {
         "type": "object",
-        "additionalProperties": false,
-        "required": ["controllerId", "accessToken", "tokenType", "expiresInSeconds", "permission"],
+        "additionalProperties": true,
+        "required": ["controllerId", "accessToken", "tokenType", "expiresAtUnixSeconds", "permission"],
         "properties": {
           "controllerId": {"$ref": "#/components/schemas/Id"},
           "accessToken": {"$ref": "#/components/schemas/Secret"},
           "tokenType": {"type": "string", "enum": ["Bearer"]},
-          "expiresInSeconds": {"type": "integer", "minimum": 1, "maximum": 2592000},
-          "permission": {"$ref": "#/components/schemas/Permission"}
+          "permission": {"$ref": "#/components/schemas/Permission"},
+          "expiresAtUnixSeconds": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
         }
       },
-      "FeatureState": {"type": "string", "enum": ["unsupported", "unavailable", "available"]},
+      "FeatureState": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64,
+        "pattern": "^[a-z][a-z0-9_]{0,63}(?![\\s\\S])",
+        "description": "Known: unsupported, unavailable, available. Treat other values as unsupported."
+      },
       "Capabilities": {
         "type": "object",
-        "additionalProperties": false,
-        "required": ["engineInstance", "permission", "features", "targetSetIds", "maxSessions", "maxQueueEntries"],
+        "additionalProperties": true,
+        "required": [
+          "engineInstance",
+          "permission",
+          "features",
+          "targetSetIds",
+          "maxSessions",
+          "maxQueueEntries",
+          "graphIds"
+        ],
         "properties": {
           "engineInstance": {"$ref": "#/components/schemas/Id"},
           "permission": {"$ref": "#/components/schemas/Permission"},
           "features": {
             "type": "object",
-            "additionalProperties": false,
-            "required": ["sessionControl", "queueEditing", "seek", "presentationEvidence"],
+            "additionalProperties": {"$ref": "#/components/schemas/FeatureState"},
+            "required": ["sessionControl", "queueEditing", "seek", "presentationEvidence", "graphEditing"],
             "properties": {
               "sessionControl": {"$ref": "#/components/schemas/FeatureState"},
               "queueEditing": {"$ref": "#/components/schemas/FeatureState"},
               "seek": {"$ref": "#/components/schemas/FeatureState"},
-              "presentationEvidence": {"$ref": "#/components/schemas/FeatureState"}
-            }
+              "presentationEvidence": {"$ref": "#/components/schemas/FeatureState"},
+              "graphEditing": {"$ref": "#/components/schemas/FeatureState"}
+            },
+            "maxProperties": 32
           },
           "targetSetIds": {
             "type": "array",
@@ -422,12 +537,18 @@
             "uniqueItems": true
           },
           "maxSessions": {"type": "integer", "minimum": 1, "maximum": 32},
-          "maxQueueEntries": {"type": "integer", "minimum": 1, "maximum": 128}
+          "maxQueueEntries": {"type": "integer", "minimum": 1, "maximum": 128},
+          "graphIds": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Id"},
+            "maxItems": 16,
+            "uniqueItems": true
+          }
         }
       },
       "SessionList": {
         "type": "object",
-        "additionalProperties": false,
+        "additionalProperties": true,
         "required": ["sessionIds"],
         "properties": {
           "sessionIds": {
@@ -446,13 +567,13 @@
       },
       "QueueEntry": {
         "type": "object",
-        "additionalProperties": false,
+        "additionalProperties": true,
         "required": ["id", "sourceId"],
         "properties": {"id": {"$ref": "#/components/schemas/Id"}, "sourceId": {"$ref": "#/components/schemas/Id"}}
       },
       "Session": {
         "type": "object",
-        "additionalProperties": false,
+        "additionalProperties": true,
         "required": ["id", "targetSetId", "commandedState", "activeEntryId", "contentGeneration", "queue", "cursor"],
         "properties": {
           "id": {"$ref": "#/components/schemas/Id"},
@@ -530,7 +651,7 @@
       },
       "ProgrammeBoundary": {
         "type": "object",
-        "additionalProperties": false,
+        "additionalProperties": true,
         "required": ["timelineId", "sampleRateHz", "throughFrameExclusive", "fromFrameInclusive"],
         "properties": {
           "timelineId": {"$ref": "#/components/schemas/Id"},
@@ -541,7 +662,7 @@
       },
       "PresentationUnknown": {
         "type": "object",
-        "additionalProperties": false,
+        "additionalProperties": true,
         "required": ["state"],
         "properties": {"state": {"type": "string", "enum": ["unknown"]}}
       },
@@ -554,17 +675,27 @@
       },
       "Status": {
         "type": "object",
-        "additionalProperties": false,
-        "required": ["sessionId", "controlRevision", "presentation"],
+        "additionalProperties": true,
+        "required": [
+          "sessionId",
+          "controlRevision",
+          "presentation",
+          "activeEntryId",
+          "commandedState",
+          "contentGeneration"
+        ],
         "properties": {
           "sessionId": {"$ref": "#/components/schemas/Id"},
           "controlRevision": {"$ref": "#/components/schemas/RevisionTag"},
-          "presentation": {"$ref": "#/components/schemas/PresentationEvidence"}
+          "presentation": {"$ref": "#/components/schemas/PresentationEvidence"},
+          "activeEntryId": {"oneOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]},
+          "commandedState": {"type": "string", "enum": ["playing", "paused", "stopped"]},
+          "contentGeneration": {"oneOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]}
         }
       },
       "Change": {
         "type": "object",
-        "additionalProperties": false,
+        "additionalProperties": true,
         "required": ["cursor", "revision"],
         "properties": {
           "cursor": {"$ref": "#/components/schemas/Cursor"},
@@ -573,7 +704,7 @@
       },
       "Changes": {
         "type": "object",
-        "additionalProperties": false,
+        "additionalProperties": true,
         "required": ["events", "nextCursor", "hasMore"],
         "properties": {
           "events": {"type": "array", "items": {"$ref": "#/components/schemas/Change"}, "maxItems": 32},
@@ -584,7 +715,7 @@
       "FrameNumber": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})(?![\\s\\S])", "maxLength": 20},
       "SourceCheckpoint": {
         "type": "object",
-        "additionalProperties": false,
+        "additionalProperties": true,
         "required": ["nextSourceFrame", "sampleRateHz"],
         "properties": {
           "nextSourceFrame": {"$ref": "#/components/schemas/FrameNumber"},
@@ -593,7 +724,7 @@
       },
       "Problem400": {
         "type": "object",
-        "additionalProperties": false,
+        "additionalProperties": true,
         "required": ["type", "title", "status"],
         "properties": {
           "type": {"type": "string", "enum": ["/problems/invalid_request"]},
@@ -603,7 +734,7 @@
       },
       "Problem401": {
         "type": "object",
-        "additionalProperties": false,
+        "additionalProperties": true,
         "required": ["type", "title", "status"],
         "properties": {
           "type": {"type": "string", "enum": ["/problems/unauthenticated"]},
@@ -613,7 +744,7 @@
       },
       "Problem403": {
         "type": "object",
-        "additionalProperties": false,
+        "additionalProperties": true,
         "required": ["type", "title", "status"],
         "properties": {
           "type": {"type": "string", "enum": ["/problems/forbidden"]},
@@ -623,7 +754,7 @@
       },
       "Problem404": {
         "type": "object",
-        "additionalProperties": false,
+        "additionalProperties": true,
         "required": ["type", "title", "status"],
         "properties": {
           "type": {"type": "string", "enum": ["/problems/not_found"]},
@@ -633,7 +764,7 @@
       },
       "Problem409": {
         "type": "object",
-        "additionalProperties": false,
+        "additionalProperties": true,
         "required": ["type", "title", "status"],
         "properties": {
           "type": {
@@ -644,7 +775,10 @@
               "/problems/capability_unsupported",
               "/problems/session_limit",
               "/problems/queue_limit",
-              "/problems/engine_instance_changed"
+              "/problems/engine_instance_changed",
+              "/problems/graph_cycle",
+              "/problems/invalid_graph",
+              "/problems/unsupported_command"
             ]
           },
           "title": {"type": "string", "minLength": 1, "maxLength": 120},
@@ -653,7 +787,7 @@
       },
       "Problem410": {
         "type": "object",
-        "additionalProperties": false,
+        "additionalProperties": true,
         "required": ["type", "title", "status"],
         "properties": {
           "type": {"type": "string", "enum": ["/problems/cursor_expired"]},
@@ -663,7 +797,7 @@
       },
       "Problem412": {
         "type": "object",
-        "additionalProperties": false,
+        "additionalProperties": true,
         "required": ["type", "title", "status"],
         "properties": {
           "type": {"type": "string", "enum": ["/problems/stale_revision"]},
@@ -673,7 +807,7 @@
       },
       "Problem413": {
         "type": "object",
-        "additionalProperties": false,
+        "additionalProperties": true,
         "required": ["type", "title", "status"],
         "properties": {
           "type": {"type": "string", "enum": ["/problems/body_too_large"]},
@@ -683,7 +817,7 @@
       },
       "Problem415": {
         "type": "object",
-        "additionalProperties": false,
+        "additionalProperties": true,
         "required": ["type", "title", "status"],
         "properties": {
           "type": {"type": "string", "enum": ["/problems/unsupported_media_type"]},
@@ -693,7 +827,7 @@
       },
       "Problem428": {
         "type": "object",
-        "additionalProperties": false,
+        "additionalProperties": true,
         "required": ["type", "title", "status"],
         "properties": {
           "type": {"type": "string", "enum": ["/problems/precondition_required"]},
@@ -703,27 +837,27 @@
       },
       "Problem429": {
         "type": "object",
-        "additionalProperties": false,
+        "additionalProperties": true,
         "required": ["type", "title", "status"],
         "properties": {
-          "type": {"type": "string", "enum": ["/problems/rate_limited"]},
+          "type": {"type": "string", "enum": ["/problems/rate_limited", "/problems/replay_capacity"]},
           "title": {"type": "string", "minLength": 1, "maxLength": 120},
           "status": {"type": "integer", "enum": [429]}
         }
       },
       "Problem503": {
         "type": "object",
-        "additionalProperties": false,
+        "additionalProperties": true,
         "required": ["type", "title", "status"],
         "properties": {
-          "type": {"type": "string", "enum": ["/problems/unavailable"]},
+          "type": {"type": "string", "enum": ["/problems/unavailable", "/problems/write_in_flight"]},
           "title": {"type": "string", "minLength": 1, "maxLength": 120},
           "status": {"type": "integer", "enum": [503]}
         }
       },
       "InvalidGrantProblem": {
         "type": "object",
-        "additionalProperties": false,
+        "additionalProperties": true,
         "required": ["type", "title", "status"],
         "properties": {
           "type": {"type": "string", "enum": ["/problems/invalid_pairing_grant"]},
@@ -733,7 +867,7 @@
       },
       "WriteReceipt": {
         "type": "object",
-        "additionalProperties": false,
+        "additionalProperties": true,
         "required": ["sessionId", "revision", "cursor"],
         "properties": {
           "sessionId": {"$ref": "#/components/schemas/Id"},
@@ -743,7 +877,7 @@
       },
       "PresentationObserved": {
         "type": "object",
-        "additionalProperties": false,
+        "additionalProperties": true,
         "required": ["state", "contentGeneration", "programme", "observationAgeMs", "sourceCheckpoint"],
         "properties": {
           "state": {"type": "string", "enum": ["observed"]},
@@ -755,7 +889,7 @@
       },
       "PresentationStale": {
         "type": "object",
-        "additionalProperties": false,
+        "additionalProperties": true,
         "required": ["state", "contentGeneration", "programme", "observationAgeMs", "sourceCheckpoint"],
         "properties": {
           "state": {"type": "string", "enum": ["stale"]},
@@ -764,6 +898,184 @@
           "observationAgeMs": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
           "sourceCheckpoint": {"oneOf": [{"$ref": "#/components/schemas/SourceCheckpoint"}, {"type": "null"}]}
         }
+      },
+      "PairingGrantEnvelope": {
+        "type": "object",
+        "properties": {
+          "version": {"type": "integer", "enum": [1]},
+          "origin": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^https://(?:[a-z0-9.-]+|\\[[0-9a-f:]+\\])(?::[0-9]{1,5})?(?![\\s\\S])",
+            "maxLength": 256
+          },
+          "spkiSha256": {"$ref": "#/components/schemas/Secret"},
+          "grant": {"$ref": "#/components/schemas/Secret"}
+        },
+        "required": ["version", "origin", "spkiSha256", "grant"],
+        "additionalProperties": false
+      },
+      "Device": {
+        "type": "object",
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"},
+          "label": {"type": "string", "minLength": 1, "maxLength": 120}
+        },
+        "required": ["id", "label"],
+        "additionalProperties": true
+      },
+      "Sink": {
+        "type": "object",
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"},
+          "deviceId": {"$ref": "#/components/schemas/Id"},
+          "availability": {"type": "string", "enum": ["online", "offline", "unknown"]}
+        },
+        "required": ["id", "deviceId", "availability"],
+        "additionalProperties": true
+      },
+      "TargetSet": {
+        "type": "object",
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"},
+          "sinkIds": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Id"},
+            "maxItems": 32,
+            "uniqueItems": true
+          }
+        },
+        "required": ["id", "sinkIds"],
+        "additionalProperties": true
+      },
+      "Devices": {
+        "type": "object",
+        "properties": {
+          "devices": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Device"},
+            "maxItems": 64,
+            "uniqueItems": true
+          },
+          "sinks": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Sink"},
+            "maxItems": 64,
+            "uniqueItems": true
+          },
+          "targetSets": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/TargetSet"},
+            "maxItems": 32,
+            "uniqueItems": true
+          }
+        },
+        "required": ["devices", "sinks", "targetSets"],
+        "additionalProperties": true
+      },
+      "Source": {
+        "type": "object",
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"},
+          "title": {"type": "string", "minLength": 1, "maxLength": 160},
+          "kind": {"type": "string", "enum": ["file", "url", "multicast", "provider"]},
+          "seek": {"$ref": "#/components/schemas/FeatureState"}
+        },
+        "required": ["id", "title", "kind", "seek"],
+        "additionalProperties": true
+      },
+      "Sources": {
+        "type": "object",
+        "properties": {
+          "sources": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Source"},
+            "maxItems": 64,
+            "uniqueItems": true
+          },
+          "nextCursor": {"oneOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}
+        },
+        "required": ["sources", "nextCursor"],
+        "additionalProperties": true
+      },
+      "GraphInput": {
+        "type": "object",
+        "properties": {
+          "to": {"$ref": "#/components/schemas/Id"},
+          "fromIds": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Id"},
+            "maxItems": 8,
+            "uniqueItems": true
+          }
+        },
+        "required": ["to", "fromIds"],
+        "additionalProperties": false
+      },
+      "GraphNode": {
+        "type": "object",
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"},
+          "kind": {"type": "string", "enum": ["source", "transform", "mix", "output"]}
+        },
+        "required": ["id", "kind"],
+        "additionalProperties": true
+      },
+      "GraphEdit": {
+        "type": "object",
+        "properties": {
+          "inputs": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/GraphInput"},
+            "maxItems": 32,
+            "uniqueItems": true
+          }
+        },
+        "required": ["inputs"],
+        "additionalProperties": false
+      },
+      "Graph": {
+        "type": "object",
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"},
+          "nodes": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/GraphNode"},
+            "maxItems": 32,
+            "uniqueItems": true
+          },
+          "inputs": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/GraphInputView"},
+            "maxItems": 32,
+            "uniqueItems": true
+          }
+        },
+        "required": ["id", "nodes", "inputs"],
+        "additionalProperties": true
+      },
+      "GraphReceipt": {
+        "type": "object",
+        "properties": {
+          "graphId": {"$ref": "#/components/schemas/Id"},
+          "acceptedRevision": {"$ref": "#/components/schemas/RevisionTag"}
+        },
+        "required": ["graphId", "acceptedRevision"],
+        "additionalProperties": true
+      },
+      "GraphInputView": {
+        "type": "object",
+        "properties": {
+          "to": {"$ref": "#/components/schemas/Id"},
+          "fromIds": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Id"},
+            "maxItems": 8,
+            "uniqueItems": true
+          }
+        },
+        "required": ["to", "fromIds"],
+        "additionalProperties": true
       }
     }
   }

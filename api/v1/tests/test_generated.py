@@ -9,6 +9,7 @@ import httpx
 from cassist_local_client import AuthenticatedClient, Client
 from cassist_local_client.models.create_session import CreateSession
 from cassist_local_client.models.enqueue import Enqueue
+from cassist_local_client.models.graph_edit import GraphEdit
 from cassist_local_client.models.pairing_request import PairingRequest
 from cassist_local_client.models.stop import Stop
 from test_contract import EXCHANGES, SPEC
@@ -18,6 +19,7 @@ TOKEN = EXCHANGES[0]['response']['body']['accessToken']
 BODY_MODELS = {
     'exchangePairingGrant': PairingRequest,
     'createSession': CreateSession,
+    'replaceGraphInputs': GraphEdit,
     'enqueue': Enqueue,
     'stop': Stop,
 }
@@ -30,8 +32,8 @@ def snake(name):
 class GeneratedClient(unittest.TestCase):
     def test_wire_round_trips(self):
         for case in EXCHANGES:
-            if case['response']['status'] == 428:
-                # Generated code makes If-Match mandatory; missing-header shape is tested separately.
+            if case['response']['status'] == 428 or case['name'] == 'unsupported command':
+                # Generated code cannot make these invalid requests; the schema suite checks them.
                 continue
             with self.subTest(exchange=case['name']):
                 self.round_trip(case)
@@ -81,6 +83,11 @@ class GeneratedClient(unittest.TestCase):
         if 'body' in expected:
             self.assertEqual(response.headers['Content-Type'], expected['mediaType'])
             self.assertEqual(response.parsed.to_dict(), expected['body'])
+            if case['name'] == 'forward compatible capabilities':
+                features = response.parsed.features
+                self.assertEqual(features.queue_editing, 'available')
+                self.assertEqual(features.graph_editing, 'future_state')
+                self.assertEqual(features.additional_properties['roomCalibration'], 'available')
         else:
             self.assertIsNone(response.parsed)
             self.assertFalse(response.content)

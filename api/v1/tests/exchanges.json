@@ -5,7 +5,8 @@
     "path": "/v1/pairing",
     "request": {
       "body": {
-        "grant": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        "grant": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "retryNonce": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCE"
       }
     },
     "response": {
@@ -18,8 +19,8 @@
         "controllerId": "controller_fixture",
         "accessToken": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA",
         "tokenType": "Bearer",
-        "expiresInSeconds": 3600,
-        "permission": "control"
+        "permission": "control",
+        "expiresAtUnixSeconds": 1797494400
       }
     }
   },
@@ -29,7 +30,8 @@
     "path": "/v1/pairing",
     "request": {
       "body": {
-        "grant": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        "grant": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "retryNonce": "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDQ"
       }
     },
     "response": {
@@ -63,13 +65,17 @@
           "sessionControl": "available",
           "queueEditing": "available",
           "seek": "unavailable",
-          "presentationEvidence": "unsupported"
+          "presentationEvidence": "unsupported",
+          "graphEditing": "available"
         },
         "targetSetIds": [
           "target_fixture"
         ],
         "maxSessions": 32,
-        "maxQueueEntries": 128
+        "maxQueueEntries": 128,
+        "graphIds": [
+          "graph_fixture"
+        ]
       }
     }
   },
@@ -313,7 +319,7 @@
   {
     "name": "unknown presentation",
     "method": "get",
-    "path": "/v1/sessions/{sessionId}/status",
+    "path": "/v1/sessions/{sessionId}/now-playing",
     "request": {
       "path": {
         "sessionId": "session_fixture"
@@ -330,14 +336,17 @@
         "controlRevision": "\"rev_1\"",
         "presentation": {
           "state": "unknown"
-        }
+        },
+        "commandedState": "playing",
+        "activeEntryId": "entry_fixture",
+        "contentGeneration": "gen_fixture"
       }
     }
   },
   {
     "name": "observed presentation",
     "method": "get",
-    "path": "/v1/sessions/{sessionId}/status",
+    "path": "/v1/sessions/{sessionId}/now-playing",
     "request": {
       "path": {
         "sessionId": "session_fixture"
@@ -366,14 +375,17 @@
             "nextSourceFrame": "2304",
             "sampleRateHz": 48000
           }
-        }
+        },
+        "commandedState": "playing",
+        "activeEntryId": "entry_fixture",
+        "contentGeneration": "gen_fixture"
       }
     }
   },
   {
     "name": "stale presentation",
     "method": "get",
-    "path": "/v1/sessions/{sessionId}/status",
+    "path": "/v1/sessions/{sessionId}/now-playing",
     "request": {
       "path": {
         "sessionId": "session_fixture"
@@ -402,7 +414,10 @@
             "nextSourceFrame": "2304",
             "sampleRateHz": 48000
           }
-        }
+        },
+        "commandedState": "playing",
+        "activeEntryId": "entry_fixture",
+        "contentGeneration": "gen_fixture"
       }
     }
   },
@@ -509,6 +524,844 @@
         "type": "/problems/rate_limited",
         "title": "Rate limited",
         "status": 429
+      }
+    }
+  },
+  {
+    "name": "visible devices",
+    "method": "get",
+    "path": "/v1/devices",
+    "request": {},
+    "response": {
+      "status": 200,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/json",
+      "body": {
+        "devices": [
+          {
+            "id": "device_fixture",
+            "label": "Synthetic device"
+          }
+        ],
+        "sinks": [
+          {
+            "id": "sink_fixture",
+            "deviceId": "device_fixture",
+            "availability": "unknown"
+          }
+        ],
+        "targetSets": [
+          {
+            "id": "target_fixture",
+            "sinkIds": [
+              "sink_fixture"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "visible sources",
+    "method": "get",
+    "path": "/v1/sources",
+    "request": {},
+    "response": {
+      "status": 200,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/json",
+      "body": {
+        "sources": [
+          {
+            "id": "source_fixture",
+            "title": "Synthetic local source",
+            "kind": "file",
+            "seek": "available"
+          }
+        ],
+        "nextCursor": null
+      }
+    }
+  },
+  {
+    "name": "graph baseline",
+    "method": "get",
+    "path": "/v1/graphs/{graphId}",
+    "request": {
+      "path": {
+        "graphId": "graph_fixture"
+      }
+    },
+    "response": {
+      "status": 200,
+      "headers": {
+        "Cache-Control": "no-store",
+        "ETag": "\"g1\""
+      },
+      "mediaType": "application/json",
+      "body": {
+        "id": "graph_fixture",
+        "nodes": [
+          {
+            "id": "source",
+            "kind": "source"
+          },
+          {
+            "id": "mix",
+            "kind": "mix"
+          },
+          {
+            "id": "output",
+            "kind": "output"
+          }
+        ],
+        "inputs": [
+          {
+            "to": "source",
+            "fromIds": []
+          },
+          {
+            "to": "mix",
+            "fromIds": [
+              "source"
+            ]
+          },
+          {
+            "to": "output",
+            "fromIds": [
+              "mix"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "graph accepted",
+    "method": "put",
+    "path": "/v1/graphs/{graphId}",
+    "request": {
+      "path": {
+        "graphId": "graph_fixture"
+      },
+      "headers": {
+        "If-Match": "\"g1\"",
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000002",
+        "Engine-Instance": "engine_fixture"
+      },
+      "body": {
+        "inputs": [
+          {
+            "to": "source",
+            "fromIds": []
+          },
+          {
+            "to": "mix",
+            "fromIds": [
+              "source"
+            ]
+          },
+          {
+            "to": "output",
+            "fromIds": [
+              "source"
+            ]
+          }
+        ]
+      }
+    },
+    "response": {
+      "status": 200,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/json",
+      "body": {
+        "graphId": "graph_fixture",
+        "acceptedRevision": "\"g2\""
+      }
+    }
+  },
+  {
+    "name": "graph stale",
+    "method": "put",
+    "path": "/v1/graphs/{graphId}",
+    "request": {
+      "path": {
+        "graphId": "graph_fixture"
+      },
+      "headers": {
+        "If-Match": "\"g1\"",
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000003",
+        "Engine-Instance": "engine_fixture"
+      },
+      "body": {
+        "inputs": [
+          {
+            "to": "source",
+            "fromIds": []
+          },
+          {
+            "to": "mix",
+            "fromIds": [
+              "source"
+            ]
+          },
+          {
+            "to": "output",
+            "fromIds": [
+              "mix"
+            ]
+          }
+        ]
+      }
+    },
+    "response": {
+      "status": 412,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/problem+json",
+      "body": {
+        "type": "/problems/stale_revision",
+        "status": 412,
+        "title": "Stale revision"
+      }
+    }
+  },
+  {
+    "name": "graph cycle",
+    "method": "put",
+    "path": "/v1/graphs/{graphId}",
+    "request": {
+      "path": {
+        "graphId": "graph_fixture"
+      },
+      "headers": {
+        "If-Match": "\"g2\"",
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000004",
+        "Engine-Instance": "engine_fixture"
+      },
+      "body": {
+        "inputs": [
+          {
+            "to": "source",
+            "fromIds": []
+          },
+          {
+            "to": "mix",
+            "fromIds": [
+              "output"
+            ]
+          },
+          {
+            "to": "output",
+            "fromIds": [
+              "mix"
+            ]
+          }
+        ]
+      }
+    },
+    "response": {
+      "status": 409,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/problem+json",
+      "body": {
+        "type": "/problems/graph_cycle",
+        "status": 409,
+        "title": "Graph cycle"
+      }
+    }
+  },
+  {
+    "name": "still in flight",
+    "method": "put",
+    "path": "/v1/graphs/{graphId}",
+    "request": {
+      "path": {
+        "graphId": "graph_fixture"
+      },
+      "headers": {
+        "If-Match": "\"g1\"",
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000002",
+        "Engine-Instance": "engine_fixture"
+      },
+      "body": {
+        "inputs": [
+          {
+            "to": "source",
+            "fromIds": []
+          },
+          {
+            "to": "mix",
+            "fromIds": [
+              "source"
+            ]
+          },
+          {
+            "to": "output",
+            "fromIds": [
+              "source"
+            ]
+          }
+        ]
+      }
+    },
+    "response": {
+      "status": 503,
+      "headers": {
+        "Cache-Control": "no-store",
+        "Retry-After": 1
+      },
+      "mediaType": "application/problem+json",
+      "body": {
+        "type": "/problems/write_in_flight",
+        "status": 503,
+        "title": "Write in flight"
+      }
+    }
+  },
+  {
+    "name": "replay quota",
+    "method": "put",
+    "path": "/v1/graphs/{graphId}",
+    "request": {
+      "path": {
+        "graphId": "graph_fixture"
+      },
+      "headers": {
+        "If-Match": "\"g1\"",
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000002",
+        "Engine-Instance": "engine_fixture"
+      },
+      "body": {
+        "inputs": [
+          {
+            "to": "source",
+            "fromIds": []
+          },
+          {
+            "to": "mix",
+            "fromIds": [
+              "source"
+            ]
+          },
+          {
+            "to": "output",
+            "fromIds": [
+              "source"
+            ]
+          }
+        ]
+      }
+    },
+    "response": {
+      "status": 429,
+      "headers": {
+        "Cache-Control": "no-store",
+        "Retry-After": 15
+      },
+      "mediaType": "application/problem+json",
+      "body": {
+        "type": "/problems/replay_capacity",
+        "status": 429,
+        "title": "Replay capacity"
+      }
+    }
+  },
+  {
+    "name": "pair receipt replay",
+    "method": "post",
+    "path": "/v1/pairing",
+    "request": {
+      "body": {
+        "grant": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "retryNonce": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCE"
+      }
+    },
+    "response": {
+      "status": 201,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/json",
+      "body": {
+        "controllerId": "controller_fixture",
+        "accessToken": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA",
+        "tokenType": "Bearer",
+        "permission": "control",
+        "expiresAtUnixSeconds": 1797494400
+      }
+    }
+  },
+  {
+    "name": "graph receipt replay",
+    "method": "put",
+    "path": "/v1/graphs/{graphId}",
+    "request": {
+      "path": {
+        "graphId": "graph_fixture"
+      },
+      "headers": {
+        "If-Match": "\"g1\"",
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000002",
+        "Engine-Instance": "engine_fixture"
+      },
+      "body": {
+        "inputs": [
+          {
+            "to": "source",
+            "fromIds": []
+          },
+          {
+            "to": "mix",
+            "fromIds": [
+              "source"
+            ]
+          },
+          {
+            "to": "output",
+            "fromIds": [
+              "source"
+            ]
+          }
+        ]
+      }
+    },
+    "response": {
+      "status": 200,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/json",
+      "body": {
+        "graphId": "graph_fixture",
+        "acceptedRevision": "\"g2\""
+      }
+    }
+  },
+  {
+    "name": "unsupported command",
+    "method": "post",
+    "path": "/v1/sessions/{sessionId}",
+    "request": {
+      "path": {
+        "sessionId": "session_fixture"
+      },
+      "headers": {
+        "If-Match": "\"g1\"",
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000002"
+      },
+      "body": {
+        "kind": "future_command"
+      }
+    },
+    "response": {
+      "status": 409,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/problem+json",
+      "body": {
+        "type": "/problems/unsupported_command",
+        "status": 409,
+        "title": "Unsupported command"
+      }
+    }
+  },
+  {
+    "name": "forward compatible capabilities",
+    "method": "get",
+    "path": "/v1/capabilities",
+    "request": {},
+    "response": {
+      "status": 200,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/json",
+      "body": {
+        "engineInstance": "engine_fixture",
+        "permission": "control",
+        "features": {
+          "sessionControl": "available",
+          "queueEditing": "available",
+          "seek": "unavailable",
+          "presentationEvidence": "unsupported",
+          "graphEditing": "future_state",
+          "roomCalibration": "available"
+        },
+        "targetSetIds": [
+          "target_fixture"
+        ],
+        "maxSessions": 32,
+        "maxQueueEntries": 128,
+        "graphIds": [
+          "graph_fixture"
+        ],
+        "futureHint": "metadata"
+      }
+    }
+  },
+  {
+    "name": "forward compatible evidence",
+    "method": "get",
+    "path": "/v1/sessions/{sessionId}/now-playing",
+    "request": {
+      "path": {
+        "sessionId": "session_fixture"
+      }
+    },
+    "response": {
+      "status": 200,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/json",
+      "body": {
+        "sessionId": "session_fixture",
+        "controlRevision": "\"rev_1\"",
+        "presentation": {
+          "state": "observed",
+          "contentGeneration": "gen_fixture",
+          "programme": {
+            "timelineId": "timeline_fixture",
+            "sampleRateHz": 48000,
+            "throughFrameExclusive": "9007199254740993",
+            "fromFrameInclusive": "9007199254700000"
+          },
+          "observationAgeMs": 120,
+          "sourceCheckpoint": {
+            "nextSourceFrame": "2304",
+            "sampleRateHz": 48000
+          },
+          "futureHint": true
+        },
+        "commandedState": "playing",
+        "activeEntryId": "entry_fixture",
+        "contentGeneration": "gen_fixture"
+      }
+    }
+  },
+  {
+    "name": "graph self cycle",
+    "method": "put",
+    "path": "/v1/graphs/{graphId}",
+    "request": {
+      "path": {
+        "graphId": "graph_fixture"
+      },
+      "headers": {
+        "If-Match": "\"g2\"",
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000004",
+        "Engine-Instance": "engine_fixture"
+      },
+      "body": {
+        "inputs": [
+          {
+            "to": "source",
+            "fromIds": []
+          },
+          {
+            "to": "mix",
+            "fromIds": [
+              "mix"
+            ]
+          },
+          {
+            "to": "output",
+            "fromIds": [
+              "source"
+            ]
+          }
+        ]
+      }
+    },
+    "response": {
+      "status": 409,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/problem+json",
+      "body": {
+        "type": "/problems/graph_cycle",
+        "status": 409,
+        "title": "Graph cycle"
+      }
+    }
+  },
+  {
+    "name": "graph incomplete",
+    "method": "put",
+    "path": "/v1/graphs/{graphId}",
+    "request": {
+      "path": {
+        "graphId": "graph_fixture"
+      },
+      "headers": {
+        "If-Match": "\"g2\"",
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000004",
+        "Engine-Instance": "engine_fixture"
+      },
+      "body": {
+        "inputs": [
+          {
+            "to": "source",
+            "fromIds": []
+          },
+          {
+            "to": "mix",
+            "fromIds": [
+              "source"
+            ]
+          }
+        ]
+      }
+    },
+    "response": {
+      "status": 409,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/problem+json",
+      "body": {
+        "type": "/problems/invalid_graph",
+        "status": 409,
+        "title": "Invalid graph"
+      }
+    }
+  },
+  {
+    "name": "revoked pairing receipt",
+    "method": "post",
+    "path": "/v1/pairing",
+    "request": {
+      "body": {
+        "grant": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "retryNonce": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCE"
+      }
+    },
+    "response": {
+      "status": 403,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/problem+json",
+      "body": {
+        "type": "/problems/invalid_pairing_grant",
+        "title": "Invalid pairing grant",
+        "status": 403
+      }
+    }
+  },
+  {
+    "name": "create replay revoked",
+    "method": "post",
+    "path": "/v1/sessions",
+    "request": {
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000001",
+        "Engine-Instance": "engine_fixture"
+      },
+      "body": {
+        "targetSetId": "target_fixture"
+      }
+    },
+    "response": {
+      "status": 401,
+      "headers": {
+        "Cache-Control": "no-store",
+        "WWW-Authenticate": "Bearer realm=\"cassist-local\""
+      },
+      "mediaType": "application/problem+json",
+      "body": {
+        "type": "/problems/unauthenticated",
+        "status": 401,
+        "title": "Unauthenticated"
+      }
+    }
+  },
+  {
+    "name": "enqueue replay source access removed",
+    "method": "post",
+    "path": "/v1/sessions/{sessionId}",
+    "request": {
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000001",
+        "If-Match": "\"rev_1\""
+      },
+      "path": {
+        "sessionId": "session_fixture"
+      },
+      "body": {
+        "kind": "enqueue",
+        "sourceId": "source_next",
+        "beforeEntryId": null
+      }
+    },
+    "response": {
+      "status": 404,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/problem+json",
+      "body": {
+        "type": "/problems/not_found",
+        "status": 404,
+        "title": "Not found"
+      }
+    }
+  },
+  {
+    "name": "delete replay permission reduced",
+    "method": "delete",
+    "path": "/v1/sessions/{sessionId}",
+    "request": {
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000001",
+        "If-Match": "\"rev_stopped\""
+      },
+      "path": {
+        "sessionId": "session_fixture"
+      }
+    },
+    "response": {
+      "status": 403,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/problem+json",
+      "body": {
+        "type": "/problems/forbidden",
+        "status": 403,
+        "title": "Forbidden"
+      }
+    }
+  },
+  {
+    "name": "graph replay lost visibility",
+    "method": "put",
+    "path": "/v1/graphs/{graphId}",
+    "request": {
+      "path": {
+        "graphId": "graph_fixture"
+      },
+      "headers": {
+        "If-Match": "\"g1\"",
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000002",
+        "Engine-Instance": "engine_fixture"
+      },
+      "body": {
+        "inputs": [
+          {
+            "to": "source",
+            "fromIds": []
+          },
+          {
+            "to": "mix",
+            "fromIds": [
+              "source"
+            ]
+          },
+          {
+            "to": "output",
+            "fromIds": [
+              "source"
+            ]
+          }
+        ]
+      }
+    },
+    "response": {
+      "status": 404,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/problem+json",
+      "body": {
+        "type": "/problems/not_found",
+        "status": 404,
+        "title": "Not found"
+      }
+    }
+  },
+  {
+    "name": "create old engine instance",
+    "method": "post",
+    "path": "/v1/sessions",
+    "request": {
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000001",
+        "Engine-Instance": "engine_fixture"
+      },
+      "body": {
+        "targetSetId": "target_fixture"
+      }
+    },
+    "response": {
+      "status": 409,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/problem+json",
+      "body": {
+        "type": "/problems/engine_instance_changed",
+        "status": 409,
+        "title": "Engine instance changed"
+      }
+    }
+  },
+  {
+    "name": "graph old engine instance",
+    "method": "put",
+    "path": "/v1/graphs/{graphId}",
+    "request": {
+      "path": {
+        "graphId": "graph_fixture"
+      },
+      "headers": {
+        "If-Match": "\"g1\"",
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000002",
+        "Engine-Instance": "engine_fixture"
+      },
+      "body": {
+        "inputs": [
+          {
+            "to": "source",
+            "fromIds": []
+          },
+          {
+            "to": "mix",
+            "fromIds": [
+              "source"
+            ]
+          },
+          {
+            "to": "output",
+            "fromIds": [
+              "source"
+            ]
+          }
+        ]
+      }
+    },
+    "response": {
+      "status": 409,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/problem+json",
+      "body": {
+        "type": "/problems/engine_instance_changed",
+        "status": 409,
+        "title": "Engine instance changed"
       }
     }
   }

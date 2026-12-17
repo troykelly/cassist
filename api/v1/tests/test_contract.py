@@ -78,7 +78,12 @@ class Contract(unittest.TestCase):
                                  for key in request.get(label, {})}
                 self.assertLessEqual(actual_params, expected_params)
                 if 'requestBody' in operation:
-                    check(operation['requestBody']['content']['application/json']['schema'], request['body'])
+                    schema = operation['requestBody']['content']['application/json']['schema']
+                    if response.get('body', {}).get('type') == '/problems/unsupported_command':
+                        with self.assertRaises(ValidationError):
+                            check(schema, request['body'])
+                    else:
+                        check(schema, request['body'])
                 else:
                     self.assertNotIn('body', request)
                 description = resolve(operation['responses'][str(response['status'])])
@@ -123,7 +128,6 @@ class Contract(unittest.TestCase):
             ('RevisionTag', 'W/"rev"'), ('RevisionTag', '*'), ('RevisionTag', '"a", "b"'),
             ('IdempotencyKey', '00000000-0000-5000-8000-000000000001'),
             ('Changes', {'events': [event] * 33, 'nextCursor': 'c', 'hasMore': True}),
-            ('PresentationEvidence', {'state': 'unknown', 'observationAgeMs': 0}),
             ('PresentationEvidence', {'state': 'observed', 'contentGeneration': 'epoch'}),
             ('FrameNumber', 9007199254740993), ('FrameNumber', '01'),
             ('Problem412', {'type': '/problems/stale_revision', 'status': 409, 'title': 'Conflict'}),
