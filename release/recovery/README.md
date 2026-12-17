@@ -63,8 +63,13 @@ checks or publication. The checked-in inventory still fails admission.
    restoration for restore. It advances the checkpoint without any write.
    `ABSENT` means it is *proven safe* to issue the operation: inspect scoped
    provider state and exclude an unsafe in-flight or late write, or rely on
-   a provider-enforced idempotency or compare-and-set guarantee for that key.
-   A 404, timed-out mutation or eventually consistent read alone is not proof.
+  a provider-enforced idempotency or compare-and-set guarantee for that key.
+  A 404, timed-out mutation or eventually consistent read alone is not proof.
+  Once rollout has stopped, `ABSENT` does not resolve an operation. An exact
+  `MATCH` (or observed `UNHEALTHY` activation) records what happened;
+  `QUIESCENT` instead requires authoritative proof of no effect, intact prior
+  state and no outstanding or late write. An issued activation remains
+  uncertain until one of those affirmative observations resolves it.
    `PENDING` persists a future UTC Unix retry deadline and suppresses inspection
    until it arrives; do not keep the lease while waiting. `CONFLICT` stops
    dependent work; a later `ABSENT` cannot clear the conflict into permission
@@ -93,7 +98,10 @@ checks or publication. The checked-in inventory still fails admission.
    verification evidence. The trusted caller must report known completion-check
    failures through `fail()`; a rejected or unavailable evidence index does not
    itself prove exposure or restore safety. SQLite commits the decision, that
-   channel's current pointer, and the audit record in one transaction. A retry
+   channel's current pointer, and the audit record in one transaction. The
+   write transaction rechecks binding, intent, health and durable generation;
+   even a state change that was subsequently reversed invalidates the earlier
+   verification. Reconciliation likewise rejects a changed generation. A retry
    of an already completed release never rewrites a pointer. A current pointer
    records the last fully verified release, not a guarantee that no later
    partial deployment is exposed. Provider operations cannot commit atomically
@@ -126,7 +134,8 @@ uses no network and is not on an engine/device/media path. Tests exercise local
 SQLite on this host, not power-loss behavior on production media, cross-host
 fencing, provider costs, or real rollback/restore.
 
-A local CPython 3.13.5 Linux run of the 10 recovery cases (including setup,
-subprocesses and filesystem sync) took 2.62 s wall time, 0.42 s CPU time and
-27.4 MiB peak test-runner RSS. This is a regression-suite cost, not a release
-latency target or a production storage benchmark.
+A local CPython 3.13.5 Linux run of the 14 recovery cases (including setup,
+subprocesses and filesystem sync) took 5.04 s wall time and 0.71 s CPU time.
+This is a regression-suite cost, not a release latency target or a production
+storage benchmark. Generation tracking adds integer updates in the same SQLite
+transactions; it does not add commits or per-mutation retained history.

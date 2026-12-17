@@ -194,6 +194,45 @@ except Busy:
         self.assertEqual((status.decision, status.exposed), ('restored', ()))
         self.assertIsNone(self.store.current('stable'))
 
+    def test_issued_activation_requires_positive_resolution_after_failure(self):
+        candidate = self.candidate()
+        version = candidate[0].version
+        with self.store.delivery() as turn:
+            self.admit(turn, candidate)
+            while (op := turn.next_operation(version)).phase == 'stage':
+                self.observe(turn, op, state.Result.MATCH)
+            self.assertFalse(op.target.irreversible)
+            self.assertIsNotNone(self.observe(turn, op, state.Result.ABSENT))
+            turn.fail(version, HEX)
+        with self.reopen().delivery() as turn:
+            self.assertIsNone(self.observe(turn, op, state.Result.ABSENT))
+            self.assertEqual(self.store.status(version).uncertain_exposure, op.target.name)
+            self.assertEqual(turn.next_operation(version), op)
+            with self.assertRaisesRegex(state.Refused, 'incomplete'):
+                turn.finish_rollback(version)
+            with self.assertRaisesRegex(state.Refused, 'unresolved'):
+                self.admit(turn, self.candidate(n=2, code=2))
+            self.observe(turn, op, state.Result.QUIESCENT)
+            self.assertIsNone(self.store.status(version).uncertain_exposure)
+            turn.finish_rollback(version)
+
+    def test_issued_activation_late_match_requires_restore(self):
+        candidate = self.candidate()
+        version = candidate[0].version
+        with self.store.delivery() as turn:
+            self.admit(turn, candidate)
+            while (op := turn.next_operation(version)).phase == 'stage':
+                self.observe(turn, op, state.Result.MATCH)
+            self.observe(turn, op, state.Result.ABSENT)
+            turn.fail(version, HEX)
+            self.observe(turn, op, state.Result.ABSENT)
+            self.observe(turn, op, state.Result.MATCH)
+            self.assertIn(op.target.name, self.store.status(version).exposed)
+            restore = turn.next_operation(version)
+            self.assertEqual((restore.target, restore.phase), (op.target, 'restore'))
+            self.observe(turn, restore, state.Result.MATCH)
+            turn.finish_rollback(version)
+
     def test_partial_irreversible_blocks_rollback_and_can_recover_forward(self):
         candidate = self.candidate()
         version = candidate[0].version
@@ -265,6 +304,48 @@ except Busy:
             turn.complete(version, lambda _: encoded(evidence), self.record)
         self.assertEqual(self.reopen().status(version).decision, 'complete')
         self.assertEqual(self.reopen().current('stable').version, str(version))
+
+    def test_completion_rejects_concurrent_health_change_and_aba_generation(self):
+        candidate = self.candidate()
+        version = candidate[0].version
+        with self.store.delivery() as turn:
+            self.admit(turn, candidate)
+            while op := turn.next_operation(version):
+                self.observe(turn, op, state.Result.MATCH)
+
+            def observe(_, *, aba=False):
+                # Simulates a writer changing coordinator state while remote
+                # verification runs (outside a SQLite write transaction).
+                with closing(sqlite3.connect(self.path / 'decision.sqlite3')) as db, db:
+                    db.execute("UPDATE targets SET state = 'unhealthy' WHERE name = 'cloud-backend'")
+                    if aba:
+                        db.execute("UPDATE targets SET state = 'active' WHERE name = 'cloud-backend'")
+                return encoded(candidate[3])
+
+            with self.assertRaisesRegex(state.Refused, 'changed during completion'):
+                turn.complete(version, lambda b: observe(b, aba=True), self.record)
+            with self.assertRaisesRegex(state.Refused, 'changed during completion'):
+                turn.complete(version, observe, self.record)
+            self.assertIsNone(self.store.current('stable'))
+            self.assertEqual(self.store.status(version).decision, 'running')
+            with self.assertRaisesRegex(state.Refused, 'healthy full rollout'):
+                turn.complete(version, observe, self.record)
+
+    def test_inspection_rejects_changed_intent(self):
+        candidate = self.candidate()
+        version = candidate[0].version
+        with self.store.delivery() as turn:
+            self.admit(turn, candidate)
+            op = turn.next_operation(version)
+
+            def observe(operation):
+                with closing(sqlite3.connect(self.path / 'decision.sqlite3')) as db, db:
+                    db.execute('UPDATE pending SET conflict = 1')
+                return state.Observation(operation, state.Result.ABSENT, HEX)
+
+            with self.assertRaisesRegex(state.Refused, 'changed during remote inspection'):
+                turn.reconcile(op, observe)
+            self.assertTrue(self.store.status(version).conflict)
 
     def test_reservation_preceding_admission_can_be_replayed(self):
         candidate = self.candidate()

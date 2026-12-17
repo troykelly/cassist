@@ -20,7 +20,7 @@ from release.inventory import preflight as gate
 from release.versions import Version
 
 _APPLICATION_ID = 0x43535244  # CSRD: cassist release decision
-_SCHEMA = 1
+_SCHEMA = 2
 _TERMINAL = ('complete', 'restored', 'superseded')
 
 
@@ -34,6 +34,7 @@ class Busy(Refused):
 
 class Result(Enum):
     ABSENT = 'absent'  # confirmed safe to issue (not merely a missing HTTP result)
+    QUIESCENT = 'quiescent'  # effect absent, prior state intact, no outstanding or late write possible
     PENDING = 'pending'  # includes ambiguous and eventually consistent reads
     MATCH = 'match'  # exact desired state; activation includes healthy service
     UNHEALTHY = 'unhealthy'  # known exposed matching activation, failed health
@@ -165,7 +166,7 @@ class Store:
             # Execute separately: executescript would implicitly commit the transaction.
             for ddl in _DDL:
                 db.execute(ddl)
-            db.execute('INSERT INTO configuration VALUES (?, ?)', self._config)
+            db.execute('INSERT INTO configuration (repository, authority) VALUES (?, ?)', self._config)
             db.execute(f'PRAGMA application_id = {_APPLICATION_ID}')
             db.execute(f'PRAGMA user_version = {_SCHEMA}')
 
@@ -364,6 +365,7 @@ class _Delivery:
             retry_at = pending[2]
             if retry_at is not None and time.time() < retry_at:
                 return None
+            generation = _generation(db)
         observation = self._read(inspect, operation)
         _check(isinstance(observation, Observation) and observation.operation == operation
                and isinstance(observation.result, Result), 'observation does not bind the current operation')
@@ -374,6 +376,9 @@ class _Delivery:
         target, phase, _, dispatched, conflicted = pending
         _check(result is not Result.UNHEALTHY or phase == 'activate', 'unexpected unhealthy observation')
         with self._store._transaction() as db:
+            self._store._validate(db)
+            _require_no_admission(db)
+            _check(_generation(db) == generation, 'decision changed during remote inspection')
             _audit(db, seq, result.value, target, phase, digest, delay)
             db.execute('UPDATE pending SET retry_at = ? WHERE release = ?', (delay, seq))
             if result is Result.PENDING:
@@ -394,18 +399,22 @@ class _Delivery:
                 db.execute('UPDATE targets SET state = ? WHERE release = ? AND name = ?', (state, seq, target))
                 db.execute('DELETE FROM pending WHERE release = ?', (seq,))
                 return None
-            if decision == 'forward' or (decision == 'rollback' and phase != 'restore'):
-                # A known exposed unhealthy target cannot become safe by disappearing.
-                if conflicted or phase == 'activate' and _target(
-                    db, seq, "state = 'unhealthy' AND name = ?", params=(target,)
-                ):
-                    db.execute('UPDATE pending SET conflict = 1 WHERE release = ?', (seq,))
-                else:
-                    db.execute('DELETE FROM pending WHERE release = ?', (seq,))
-                return None
-            if conflicted or (phase == 'activate' and _target(
+            stopped = decision == 'forward' or (decision == 'rollback' and phase != 'restore')
+            known_exposure = phase == 'activate' and _target(
                 db, seq, "state = 'unhealthy' AND name = ?", params=(target,)
-            )):
+            )
+            if result is Result.QUIESCENT:
+                # An affirmative no-effect proof is stronger than ABSENT, which
+                # can rely only on provider idempotency while work is in flight.
+                _check(stopped and not known_exposure and not conflicted,
+                       'quiescence cannot resolve this operation')
+                db.execute('DELETE FROM pending WHERE release = ?', (seq,))
+                return None
+            if stopped:
+                # Never forget even a possibly issued operation on ABSENT. Only
+                # positive MATCH/UNHEALTHY or QUIESCENT proof resolves the intent.
+                return None
+            if conflicted or known_exposure:
                 # Do not overwrite unknown or previously observable provider state.
                 db.execute('UPDATE pending SET conflict = 1 WHERE release = ?', (seq,))
                 return None
@@ -461,6 +470,7 @@ class _Delivery:
                 return binding  # historical duplicate; never rewrites the pointer
             _check(decision == 'running' and not _pending(db, seq) and
                    not _target(db, seq, "state != 'active'"), 'release does not have a healthy full rollout')
+            generation = _generation(db)
             inventory, manifest = db.execute('SELECT inventory, manifest FROM releases WHERE seq = ?', (seq,)).fetchone()
         evidence = _document(self._read(observe, binding))
         # Candidate paths were checked against the authorized tree at admission. The
@@ -468,6 +478,11 @@ class _Delivery:
         gate.validate(inventory, manifest, evidence, binding.manifest_sha256, binding.commit,
                       'completion', lambda _: True, lambda *args: self._read(has_record, *args))
         with self._store._transaction() as db:
+            self._store._validate(db)
+            _require_no_admission(db)
+            _check(_generation(db) == generation and _release(db, version)[:3] == (seq, binding, 'running')
+                   and not _pending(db, seq) and not _target(db, seq, "state != 'active'"),
+                   'release changed during completion verification')
             db.execute("UPDATE releases SET decision = 'complete' WHERE seq = ?", (seq,))
             db.execute('INSERT INTO pointers VALUES (?, ?) ON CONFLICT(channel) DO UPDATE SET release=excluded.release',
                        (binding.channel, seq))
@@ -478,7 +493,7 @@ class _Delivery:
 _BINDING = ('repository, release_id, publisher, version, channel, commit_oid, inventory_sha256, '
             'manifest_sha256, plan_sha256, android_code')
 _DDL = (
-    'CREATE TABLE configuration (repository INTEGER NOT NULL, authority TEXT PRIMARY KEY)',
+    'CREATE TABLE configuration (repository INTEGER NOT NULL, authority TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 0)',
     'CREATE TABLE admission (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), version TEXT NOT NULL, ticket TEXT NOT NULL)',
     '''CREATE TABLE releases (
         seq INTEGER PRIMARY KEY, repository INTEGER NOT NULL, release_id INTEGER NOT NULL UNIQUE,
@@ -506,6 +521,11 @@ _DDL = (
         event TEXT NOT NULL, target TEXT, phase TEXT, evidence_sha256 TEXT, retry_at INTEGER
     )''',
     'CREATE TABLE pointers (channel TEXT PRIMARY KEY, release INTEGER NOT NULL REFERENCES releases)',
+) + tuple(
+    f'CREATE TRIGGER generation_{table}_{event.lower()} AFTER {event} ON {table} '
+    'BEGIN UPDATE configuration SET generation = generation + 1; END'
+    for table in ('admission', 'releases', 'targets', 'pending', 'audit', 'pointers')
+    for event in ('INSERT', 'UPDATE', 'DELETE')
 )
 
 
@@ -515,6 +535,10 @@ def _schema(db):
 
 def _require_no_admission(db):
     _check(not db.execute('SELECT 1 FROM admission').fetchone(), 'reconcile interrupted admission first')
+
+
+def _generation(db):
+    return db.execute('SELECT generation FROM configuration').fetchone()[0]
 
 
 def _values(b):
