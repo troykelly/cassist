@@ -1,0 +1,248 @@
+"""Fail-closed release inventory and structural evidence gate (no provider calls)."""
+
+import argparse
+from datetime import date
+from functools import cache
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+STEPS = ("delivery", "verification", "recovery")
+EVIDENCE_STEPS = ("prerequisites", "rights", "recovery", "delivery", "verification")
+MANIFEST_FIELDS = ("artifacts", "infrastructure_plans", "migration_checksums", "platform_mappings")
+# Minimum contract from docs/releases.md and docs/README.md. Inventory can add
+# targets/items but cannot remove these obligations by editing only its data.
+REQUIRED = {
+    "cloud-infrastructure": ("", "accounts dns routes bindings storage queues schedules support-services databases schemas", "database-migrations", ""),
+    "cloud-landing": ("site", "", "", ""),
+    "cloud-customer": ("web-app", "", "", ""),
+    "cloud-management": ("web-app", "", "", ""),
+    "cloud-support": ("web-app", "", "", ""),
+    "cloud-telemetry": ("worker", "", "", ""),
+    "cloud-backend": ("api workers", "", "", ""),
+    "cloud-email": ("email-worker", "email-routing email-service", "", ""),
+    "stripe": ("", "products prices webhooks", "", ""),
+    "cast-receiver": ("receiver-code", "receiver-registration", "", ""),
+    "android-play": ("signed-aab", "", "", "versionName versionCode track"),
+    "engine-linux-amd64": ("binary archive", "", "", ""),
+    "engine-linux-arm64": ("binary archive", "", "", ""),
+    "engine-macos-amd64": ("binary archive", "", "", ""),
+    "engine-macos-arm64": ("binary archive", "", "", ""),
+    "engine-container": ("linux-amd64-image linux-arm64-image multiarch-manifest", "", "", ""),
+    "home-assistant-app": ("repository-metadata app-metadata linux-amd64-image linux-arm64-image multiarch-manifest", "", "", "app-version"),
+    "home-assistant-integration": ("integration-zip marketplace-metadata", "", "", "integration-version"),
+    "update-feeds": ("channel-feed", "", "", ""),
+    "release-assets": ("release-assets checksums signatures sboms provenance", "", "", ""),
+}
+HEX = re.compile(r"[0-9a-f]{64}")
+COMMIT = re.compile(r"[0-9a-f]{40}")
+IDENTIFIER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]*")
+PATH_SEGMENT = re.compile(r"[a-zA-Z0-9_.-]+")
+VERSION_SHAPE = re.compile(r"([0-9]{4})\.([0-9]{2})\.([0-9]{2})\.[1-9][0-9]*(?:(-preview)\.[1-9][0-9]*)?")
+ENVIRONMENTS = {"preview": "preview", "stable": "production"}
+
+
+class Invalid(ValueError):
+    """An incomplete or malformed release contract."""
+
+
+def require(condition, context):
+    if not condition:
+        raise Invalid(context)
+
+
+def decode(blob, label):
+    def pairs(items):
+        obj = {}
+        for key, value in items:
+            require(key not in obj, f"{label}: duplicate JSON key")
+            obj[key] = value
+        return obj
+
+    def constant(_):
+        raise Invalid(f"{label}: invalid JSON constant")
+
+    try:
+        return json.loads(blob.decode("utf-8"), object_pairs_hook=pairs, parse_constant=constant)
+    except (UnicodeError, json.JSONDecodeError, ValueError, RecursionError) as err:
+        if isinstance(err, Invalid):
+            raise
+        raise Invalid(f"{label}: malformed JSON") from err
+
+
+def match(pattern, value):
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def sha(blob):
+    return hashlib.sha256(blob).hexdigest()
+
+
+def object_keys(obj, expected, label, *, extra=False):
+    require(isinstance(obj, dict), f"{label}: expected object")
+    missing = set(expected) - obj.keys()
+    require(not missing, f"{label}: missing {', '.join(sorted(missing))}")
+    require(extra or set(obj) == set(expected), f"{label}: unexpected keys")
+
+
+def schema(obj, fields, label):
+    object_keys(obj, fields + ("schema",), label)
+    require(type(obj["schema"]) is int and obj["schema"] == 1, f"{label}: expected schema 1")
+
+
+def validate_channel(version, channel, environment):
+    # This is structural validation only; #8 owns reservations, ordering and mappings.
+    require(isinstance(channel, str) and channel in ENVIRONMENTS, "manifest channel invalid")
+    require(environment == ENVIRONMENTS[channel], "manifest channel/environment mismatch")
+    parsed = VERSION_SHAPE.fullmatch(version) if isinstance(version, str) else None
+    require(parsed is not None and bool(parsed[4]) == (channel == "preview"), "manifest version/channel mismatch")
+    try:
+        date(*(int(field) for field in parsed.groups()[:3]))
+    except ValueError as err:
+        raise Invalid("manifest version has an invalid date") from err
+
+
+def unique_list(values, predicate, label):
+    require(isinstance(values, list) and all(predicate(v) for v in values), f"{label}: invalid list")
+    require(len(set(values)) == len(values), f"{label}: duplicate items")
+
+
+def relative_path(value):
+    return isinstance(value, str) and all(
+        part not in (".", "..") and match(PATH_SEGMENT, part) for part in value.split("/")
+    )
+
+
+def validate(inventory_bytes, manifest_bytes, evidence_bytes, manifest_pin, expected_commit, phase, exists, has_record):
+    """Validate exact bytes against trusted pins; `exists` checks candidate files.
+
+    `has_record` checks the content address of each referenced evidence record.
+    The records must come from trusted release automation, not a PR or tag.
+    Passing this gate alone must not publish or advance a channel pointer.
+    """
+    require(phase in ("preflight", "completion"), "unknown gate phase")
+    require(match(HEX, manifest_pin) and sha(manifest_bytes) == manifest_pin, "manifest SHA-256 mismatch")
+    require(match(COMMIT, expected_commit), "invalid expected commit")
+    inv = decode(inventory_bytes, "inventory")
+    man = decode(manifest_bytes, "manifest")
+    ev = decode(evidence_bytes, "evidence")
+    schema(inv, ("targets",), "inventory")
+    schema(man, ("version", "channel", "environment", "commit", "inventory_sha256", "targets"), "manifest")
+    schema(ev, ("manifest_sha256", "targets"), "evidence")
+    require(man["inventory_sha256"] == sha(inventory_bytes), "inventory SHA-256 mismatch")
+    require(man["commit"] == expected_commit, "manifest commit mismatch")
+    require(ev["manifest_sha256"] == manifest_pin, "evidence manifest SHA-256 mismatch")
+    validate_channel(man["version"], man["channel"], man["environment"])
+    targets = inv["targets"]
+    object_keys(targets, REQUIRED, "inventory targets", extra=True)
+    object_keys(man["targets"], targets, "manifest targets")
+    object_keys(ev["targets"], targets, "evidence targets")
+    for name, row in sorted(targets.items()):
+        require(match(IDENTIFIER, name), "inventory: invalid target identifier")
+        object_keys(row, ("status", *STEPS, *MANIFEST_FIELDS), name)
+        status = row["status"]
+        known_status = ("ready", "planned", "blocked", "unsupported")
+        require(status in known_status, f"{name}: unknown status")
+        require(status == "ready", f"{name}: status {status} is not ready")
+        for step in STEPS:
+            label = f"{name} {step}"
+            paths = row[step]
+            unique_list(paths, relative_path, label)
+            require(paths, f"{label}: missing path")
+            require(all(exists(path) for path in paths), f"{label}: missing candidate file")
+        m = man["targets"][name]
+        object_keys(m, MANIFEST_FIELDS, f"{name} manifest")
+        for index, field in enumerate(MANIFEST_FIELDS):
+            label = f"{name} {field}"
+            keys = row[field]
+            unique_list(keys, lambda key: match(IDENTIFIER, key), label)
+            require(set(REQUIRED.get(name, ("", "", "", ""))[index].split()) <= set(keys),
+                    f"{label}: missing policy obligation")
+            object_keys(m[field], keys, label)
+            for value in m[field].values():
+                valid = (isinstance(value, str) and bool(value.strip()) if field == "platform_mappings"
+                         else match(HEX, value))
+                require(valid, f"{label}: invalid digest or mapping")
+        records = ev["targets"][name]
+        required = EVIDENCE_STEPS if phase == "completion" else EVIDENCE_STEPS[:3]
+        object_keys(records, required, f"{name} evidence", extra=True)
+        require(set(records) <= set(EVIDENCE_STEPS), f"{name} evidence: unknown step")
+        for step in EVIDENCE_STEPS:
+            if step not in records:
+                continue
+            label = f"{name} evidence {step}"
+            record = records[step]
+            object_keys(record, ("result", "sha256"), label)
+            require(record["result"] == "pass" and match(HEX, record["sha256"]), f"{label}: not passed or invalid digest")
+            require(has_record(record["sha256"], manifest_pin, name, step), f"{label}: missing, corrupt or unbound record")
+
+
+def candidate(commit, root=Path(__file__).resolve().parents[2]):
+    """Load the committed inventory and set of nonempty regular tracked files."""
+    require(match(COMMIT, commit), "invalid expected commit")
+    def git(*args):
+        return subprocess.check_output(["git", "--no-replace-objects", "-C", str(root), *args], stderr=subprocess.PIPE)
+    require(git("cat-file", "-t", commit).strip() == b"commit", "expected commit is not a commit")
+    objects = {}
+    for entry in git("ls-tree", "-r", "-z", commit).split(b"\0"):
+        if entry:
+            info, path = entry.split(b"\t", 1)
+            mode, kind, oid = info.split()
+            if mode in (b"100644", b"100755") and kind == b"blob":
+                objects[path] = oid.decode("ascii")
+
+    @cache
+    def nonempty(oid):
+        return int(git("cat-file", "-s", oid)) > 0
+
+    def exists(path):
+        oid = objects.get(path.encode())
+        return oid is not None and nonempty(oid)
+
+    inventory_path = "release/inventory/targets.json"
+    require(exists(inventory_path), "candidate inventory missing")
+    return git("show", f"{commit}:{inventory_path}"), exists
+
+
+def evidence_records(directory):
+    def has_record(digest, manifest_pin, target, step):
+        try:
+            blob = (directory / digest).read_bytes()
+            if sha(blob) != digest:
+                return False
+            record = decode(blob, "evidence record")
+            schema(record, ("manifest_sha256", "target", "step", "result", "report_sha256"), "evidence record")
+            return (record["manifest_sha256"] == manifest_pin and record["target"] == target and
+                    record["step"] == step and record["result"] == "pass" and match(HEX, record["report_sha256"]))
+        except (OSError, Invalid):
+            return False
+
+    return has_record
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("phase", choices=("preflight", "completion"))
+    parser.add_argument("--commit", required=True, help="trusted candidate commit SHA")
+    parser.add_argument("--manifest", required=True, type=Path)
+    parser.add_argument("--manifest-sha256", required=True, help="independently persisted manifest SHA-256")
+    parser.add_argument("--evidence", required=True, type=Path)
+    parser.add_argument("--records", required=True, type=Path, help="trusted directory of content-addressed evidence")
+    args = parser.parse_args(argv)
+    try:
+        inventory, exists = candidate(args.commit)
+        validate(inventory, args.manifest.read_bytes(), args.evidence.read_bytes(), args.manifest_sha256,
+                 args.commit, args.phase, exists, evidence_records(args.records))
+    except (Invalid, OSError, subprocess.CalledProcessError) as err:
+        print(f"Inventory gate refused: {err}", file=sys.stderr)
+        return 1
+    print(f"Inventory {args.phase} structural checks passed (not provider verification)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
