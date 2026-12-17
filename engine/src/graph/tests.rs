@@ -135,9 +135,9 @@ fn later_pending_edit_preserves_prior_edits_and_input_order() {
 }
 
 #[test]
-fn render_contention_defers_publication_without_waiting() {
+fn topology_busy_preserves_accepted_and_pending_revision_for_retry() {
     let (mut control, mut render) = graph();
-    control.submit(0, &initial()).unwrap();
+    assert_eq!(control.submit(0, &initial()), Ok(1));
     let exchange = Arc::clone(&render.exchange);
     let held = exchange.lock().unwrap();
     assert_eq!(render.begin_block().revision(), 0);
@@ -146,8 +146,57 @@ fn render_contention_defers_publication_without_waiting() {
         Err(GraphError::Busy)
     );
     assert_eq!(control.revision(), 1);
+    assert!(control.latest().kind(id(5)).is_none());
+    assert!(Arc::ptr_eq(held.pending.as_ref().unwrap(), &control.latest));
     drop(held);
     assert_eq!(render.begin_block().revision(), 1);
+    assert!(render.current().kind(id(5)).is_none());
+
+    assert_eq!(
+        control.submit(1, &[Change::Add(id(5), NodeKind::Source)]),
+        Ok(2)
+    );
+    assert_eq!(control.revision(), 2);
+    assert_eq!(render.current().revision(), 1);
+    let active = render.begin_block();
+    assert_eq!(active.revision(), 2);
+    assert_eq!(active.order(), &[id(1), id(5), id(2), id(3), id(4)]);
+}
+
+fn poison_exchange<T: Send + 'static>(exchange: Arc<Mutex<Exchange<T>>>) {
+    assert!(thread::spawn(move || {
+        let _held = exchange.lock().unwrap();
+        panic!("synthetic exchange poison");
+    })
+    .join()
+    .is_err());
+}
+
+#[test]
+fn topology_poison_preserves_accepted_pending_and_active_snapshots() {
+    let (mut control, mut render) = graph();
+    assert_eq!(control.submit(0, &initial()), Ok(1));
+    assert_eq!(render.begin_block().revision(), 1);
+    let active = Arc::clone(&render.current);
+    assert_eq!(
+        control.submit(1, &[Change::Add(id(5), NodeKind::Source)]),
+        Ok(2)
+    );
+    let accepted = Arc::clone(&control.latest);
+    let exchange = Arc::clone(&render.exchange);
+    poison_exchange(Arc::clone(&exchange));
+
+    assert_eq!(
+        control.submit(2, &[Change::Remove(id(5))]),
+        Err(GraphError::Poisoned)
+    );
+    assert_eq!(control.collect_retired(), Err(GraphError::Poisoned));
+    assert_eq!(control.revision(), 2);
+    assert!(Arc::ptr_eq(&control.latest, &accepted));
+    assert_eq!(render.begin_block().revision(), 1);
+    assert!(Arc::ptr_eq(&render.current, &active));
+    let held = exchange.lock().err().unwrap().into_inner();
+    assert!(Arc::ptr_eq(held.pending.as_ref().unwrap(), &accepted));
 }
 
 #[test]
@@ -297,41 +346,91 @@ fn pcm_spec() -> [Spec<'static>; 1] {
 }
 
 #[test]
-fn processing_contention_and_poison_preserve_complete_pairs() {
+fn processing_busy_and_poison_preserve_accepted_and_pending_pairs() {
+    use crate::processing::{Anchor, Operation};
+
     let (mut control, mut render) = processing_graph(Domain(1), 1).unwrap();
-    let changes = [Change::Add(id(1), NodeKind::Source)];
     let exchange = Arc::clone(&render.exchange);
-    control.submit(0, &changes, &pcm_spec()).unwrap();
+    let [source] = pcm_spec();
+    assert_eq!(
+        control.submit(0, &[Change::Add(id(1), NodeKind::Source)], &[source]),
+        Ok(1)
+    );
+    let Operation::Source { format, anchor } = source.operation else {
+        unreachable!()
+    };
+    let added = Spec {
+        node: id(3),
+        operation: Operation::Source {
+            format,
+            anchor: Anchor { epoch: 7, ..anchor },
+        },
+        ..source
+    };
+    let changes = [Change::Add(id(3), NodeKind::Source)];
+    let specs = [source, added];
     let held = exchange.lock().unwrap();
+    let initial_binding = held.pending.as_ref().unwrap().plan.sources()[0].binding;
     let block = render.begin_block();
     assert_eq!(block.snapshot().revision(), 0);
     assert!(block.sources().is_empty());
     assert_eq!(
-        control.submit(1, &[], &pcm_spec()),
+        control.submit(1, &changes, &specs),
         Err(ProcessingSubmitError::Graph(GraphError::Busy))
     );
     assert_eq!(control.revision(), 1);
+    assert!(control.latest().kind(id(3)).is_none());
+    let pending = held.pending.as_ref().unwrap();
+    assert!(Arc::ptr_eq(&pending.snapshot, &control.latest));
+    assert_eq!(pending.plan.sources()[0].binding, initial_binding);
     drop(held);
 
     let block = render.begin_block();
     assert_eq!(block.snapshot().revision(), 1);
-    let active = block.sources()[0].binding;
-    control.submit(1, &[], &pcm_spec()).unwrap();
-    assert!(thread::spawn(move || {
-        let _held = exchange.lock().unwrap();
-        panic!("synthetic exchange poison");
-    })
-    .join()
-    .is_err());
-    let block = render.begin_block();
-    assert_eq!(block.snapshot().revision(), 1);
-    assert_eq!(block.sources()[0].binding, active);
+    assert_eq!(block.sources()[0].binding, initial_binding);
+    assert_eq!(control.submit(1, &changes, &specs), Ok(2));
     assert_eq!(control.revision(), 2);
+    assert_eq!(render.current().revision(), 1);
+    let block = render.begin_block();
+    assert_eq!(block.snapshot().revision(), 2);
+    assert_eq!(block.snapshot().order(), &[id(1), id(3)]);
+    assert_eq!(block.sources().len(), 2);
+    let active = block.sources()[0].binding;
+    assert_ne!(active, initial_binding);
+    assert_eq!(block.sources()[1].node, id(3));
+    assert_eq!(block.sources()[1].anchor.epoch, 7);
+
+    assert_eq!(
+        control.submit(2, &[Change::Remove(id(3))], &[source]),
+        Ok(3)
+    );
+    let pending_binding = exchange
+        .lock()
+        .unwrap()
+        .pending
+        .as_ref()
+        .unwrap()
+        .plan
+        .sources()[0]
+        .binding;
+    poison_exchange(Arc::clone(&exchange));
+    let block = render.begin_block();
+    assert_eq!(block.snapshot().revision(), 2);
+    assert_eq!(block.snapshot().order(), &[id(1), id(3)]);
+    assert_eq!(block.sources()[0].binding, active);
     assert_eq!(control.collect_retired(), Err(GraphError::Poisoned));
     assert_eq!(
-        control.submit(2, &[], &pcm_spec()),
+        control.submit(3, &[Change::Remove(id(1))], &[]),
         Err(ProcessingSubmitError::Graph(GraphError::Poisoned))
     );
+    assert_eq!(control.revision(), 3);
+    assert_eq!(control.latest().order(), &[id(1)]);
+    // Inspect the poisoned slot in this test; production must not recover it.
+    let held = exchange.lock().err().unwrap().into_inner();
+    let pending = held.pending.as_ref().unwrap();
+    assert!(Arc::ptr_eq(&pending.snapshot, &control.latest));
+    assert_eq!(pending.plan.revision(), 3);
+    assert_eq!(pending.plan.sources()[0].binding, pending_binding);
 }
 
 #[test]
