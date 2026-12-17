@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+d=$(mktemp -d)
+trap 'rm -rf -- "$d"' EXIT
+cd "$d"
+printf 'fn main() {}\n' > probe.rs
+for arch in aarch64 x86_64; do
+  rustc --target "$arch-apple-darwin" --emit=obj probe.rs -o "$arch.o"
+  if [[ $(uname) == Darwin ]]; then
+    rustc --target "$arch-apple-darwin" probe.rs -o "$arch-mac"
+    file "$arch-mac"
+  else
+    rustc --target "$arch-unknown-linux-gnu" -C linker="$arch-linux-gnu-gcc" probe.rs -o "$arch-linux"
+    file "$arch-linux" "$arch.o"
+  fi
+done
+if [[ $(uname) == Linux ]]; then
+  "./$(uname -m)-linux"
+  cargo clippy --version
+  rustfmt --version
+  java -version
+  gradle --version
+  version=$(sdkmanager --version)
+  [[ $version =~ ^[0-9]+ ]]
+  echo "Android SDK tools $version"
+  avdmanager list device >/dev/null
+  adb version
+  ffmpeg -version >/dev/null
+fi

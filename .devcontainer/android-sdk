@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+case ${1:-install} in
+  tools)
+    d=$(mktemp -d)
+    trap 'rm -rf -- "$d"' EXIT
+    # Java launcher works on both hosts; the newer Linux CLI downloads an x86 binary.
+    curl --retry 3 -fsSL https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip -o "$d/tools.zip"
+    echo "7ec965280a073311c339e571cd5de778b9975026cfcbe79f2b1cdcb1e15317ee  $d/tools.zip" | sha256sum -c -
+    unzip -q "$d/tools.zip" -d "$d"
+    curl --retry 3 -fsSL https://services.gradle.org/distributions/gradle-9.9.4-bin.zip -o "$d/gradle.zip"
+    echo "b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b  $d/gradle.zip" | sha256sum -c -
+    unzip -q "$d/gradle.zip" -d "$HOME"
+    mkdir -p "$ANDROID_HOME/cmdline-tools"
+    mv -T "$d/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest" ;;
+  install|avd)
+    if [[ $(uname -m) != x86_64 ]]; then
+      echo 'Use the amd64 Android container (see docs/development.md).' >&2; exit 1
+    fi
+    packages=(platform-tools 'platforms;android-36' 'build-tools;36.0.0')
+    image='system-images;android-36;google_apis;x86_64'
+    if [[ ${1:-} == avd ]]; then packages+=(emulator "$image"); fi
+    sdkmanager "${packages[@]}"
+    test -x "$ANDROID_HOME/build-tools/36.0.0/aapt2"
+    test -f "$ANDROID_HOME/platforms/android-36/android.jar"
+    if [[ ${1:-} == avd ]]; then
+      avdmanager create avd -n cassist -k "$image" -d pixel_6
+    fi ;;
+  *) echo 'Usage: cassist-android [tools|install|avd]' >&2; exit 2 ;;
+esac

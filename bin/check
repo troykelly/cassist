@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+for script in bin/* .devcontainer/*.sh .devcontainer/android-sdk; do bash -n "$script"; done
+git diff --check
+git diff --cached --check
+for path in .env .env.local .devcontainer/.env .dev.vars android/local.properties .ha/configuration.yaml; do
+  git check-ignore -q "$path" || { echo "Unprotected local path: $path" >&2; exit 1; }
+done
+docker compose --env-file /dev/null -f .devcontainer/docker-compose.yml config --no-env-resolution -q
+python3 - <<'PY'
+import json, pathlib, re, subprocess
+P = pathlib.Path
+paths = subprocess.check_output(['git','ls-files','-z']).decode().strip('\0').split('\0')
+for path in map(P, paths):
+    if re.match(r'^(\.env($|\.)|\.dev\.vars|.*\.(jks|keystore|pem|key|p12)$)',path.name):
+        raise SystemExit('A private configuration file is tracked')
+    if path.suffix == '.json':
+        json.loads(re.sub(r'(?m)^\s*//.*$', '', path.read_text()))
+    if path.suffix == '.md':
+        for link in re.findall(r'\]\(([^) ]+)\)',path.read_text()):
+            if ':' not in link and not (path.parent/link.split('#')[0]).exists():
+                raise SystemExit(f'Broken link: {path} -> {link}')
+for name in ['engine','android','receiver','api','custom_components/cassist','home-assistant/apps/cassist','cloud']:
+    if not (P(name)/'AGENTS.md').is_file(): raise SystemExit(f'Missing instructions: {name}')
+PY

@@ -1,5 +1,5 @@
 {
-  "name": "casssist (Rust)",
+  "name": "cassist (Rust)",
   "dockerComposeFile": "docker-compose.yml",
   "service": "app",
   // tini as PID 1. Compose devcontainers otherwise run `sleep infinity` as PID 1,
@@ -7,7 +7,7 @@
   // of zombies (aperim/really-ai #1031). Create-time: a rebuild applies it, a
   // restart does not. Mirrored as `init: true` in docker-compose.yml.
   "init": true,
-  "workspaceFolder": "/workspaces/casssist",
+  "workspaceFolder": "/workspaces/cassist",
   "initializeCommand": "printf 'USER_UID=%s\\nUSER_GID=%s\\n' \"$(id -u)\" \"$(id -g)\" > .devcontainer/.env",
   "remoteUser": "vscode",
   "features": {
@@ -28,7 +28,6 @@
   },
   "remoteEnv": {
     "CONTAINER_WORKSPACE_FOLDER": "${containerWorkspaceFolder}",
-    "CARGO_TARGET_DIR": "/workspaces/casssist/target",
     "PUPPETEER_SKIP_DOWNLOAD": "true",
     "PUPPETEER_EXECUTABLE_PATH": "/usr/bin/chromium",
     "PLAYWRIGHT_BROWSERS_PATH": "/home/vscode/.cache/ms-playwright"
@@ -44,7 +43,9 @@
         "usernamehw.errorlens",
         "eamodio.gitlens",
         "ms-azuretools.vscode-docker",
-        "ms-ossdata.vscode-pgsql"
+        "ms-python.python",
+        "charliermarsh.ruff",
+        "timonwong.shellcheck"
       ],
       "settings": {
         "rust-analyzer.check.command": "clippy",

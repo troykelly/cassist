@@ -152,3 +152,24 @@ RUN install -d -o vscode -g vscode -m 0755 \
       /home/vscode/.cache/ms-playwright
 
 USER vscode
+
+# Apple linking requires Xcode on a Mac. Install the opposite Linux linker.
+USER root
+RUN set -eu; case "$(dpkg --print-architecture)" in \
+      arm64) cross='gcc-x86-64-linux-gnu libc6-dev-amd64-cross' ;; \
+      amd64) cross='gcc-aarch64-linux-gnu libc6-dev-arm64-cross' ;; \
+      *) exit 1 ;; esac; \
+    apt-get update && apt-get install -y --no-install-recommends $cross \
+      openjdk-21-jdk-headless adb shellcheck python3-venv ffmpeg file \
+      libpulse0 libnss3 libx11-6 libxcomposite1 libxcursor1 libxi6 libxtst6 libgl1 \
+    && ln -s "$(dirname "$(dirname "$(readlink -f /usr/bin/javac)")")" /opt/jdk \
+    && rm -rf /var/lib/apt/lists/*
+ENV JAVA_HOME=/opt/jdk ANDROID_HOME=/home/vscode/Android/Sdk \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc
+ENV PATH=${ANDROID_HOME}/cmdline-tools/latest/bin:${ANDROID_HOME}/platform-tools:${ANDROID_HOME}/emulator:/home/vscode/gradle-9.9.4/bin:${PATH}
+COPY --chmod=755 android-sdk /usr/local/bin/cassist-android
+USER vscode
+RUN rustup component add rustfmt clippy rust-src && rustup target add \
+    aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin
+RUN cassist-android tools
