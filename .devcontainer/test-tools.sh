@@ -21,3 +21,15 @@ if bash .devcontainer/post-create.sh --tools-only >/dev/null 2>&1; then
   echo 'Failed installation returned success' >&2
   exit 1
 fi
+
+# A stale shadow must not replace the newer incoming pnpm, even if both
+# pass the minimum.
+printf '%s\n' '#!/bin/sh' 'echo 99.1.0' > "$base/wrangler"
+shadow="$base/.local/share/pnpm/bin/pnpm"
+printf '%s\n' '#!/bin/sh' 'echo 98.0.0' > "$shadow"
+chmod +x "$shadow"
+if bash .devcontainer/post-create.sh --tools-only >/dev/null 2>&1; then
+  echo 'Accepted conflicting pnpm paths' >&2
+  exit 1
+fi
+[[ $("$shadow" --version) == 98.0.0 ]]

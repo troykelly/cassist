@@ -51,7 +51,23 @@ fetch_verified() {
 }
 
 export PNPM_HOME="${DEV_HOME}/.local/share/pnpm"
-export PATH="${DEV_HOME}/.local/bin:${PNPM_HOME}/bin:${PNPM_HOME}:${PATH}"
+# Match the shell block below. Never let a stale shadow copy hide a newer
+# incoming tool or overwrite a different installation at the target path.
+tool_path="${PNPM_HOME}/bin:${DEV_HOME}/.local/bin:${PNPM_HOME}:${PATH}"
+for tool in pnpm uv uvx claude wrangler; do
+  case "$tool" in
+    pnpm|wrangler) target="${PNPM_HOME}/bin/$tool" ;;
+    *) target="${DEV_HOME}/.local/bin/$tool" ;;
+  esac
+  incoming=$(type -P "$tool" || true)
+  selected=$(PATH="$tool_path" type -P "$tool" || true)
+  if [[ ( -n $incoming && ! $incoming -ef $selected ) ||
+        ( -x $target && ! $target -ef $selected ) ]]; then
+    log "Conflicting $tool installations; resolve PATH before provisioning" >&2
+    exit 1
+  fi
+done
+export PATH="$tool_path"
 mkdir -p "${DEV_HOME}/.local/bin" "${PNPM_HOME}/bin"
 # Belt-and-suspenders: the pnpm store is a named volume. The image pre-creates it
 # vscode-owned, but an older root-owned volume from a prior build would EACCES the
