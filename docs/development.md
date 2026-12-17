@@ -23,6 +23,18 @@ the developer account with CI. The `cassist-ci` GitHub environment is restricted
 to `main`; only trusted jobs that actually need credentials may select it.
 The scaffold workflow needs none. Never inject credentials into PR builds.
 
+## Google Cast SDK registration
+
+Use the `Google Cast SDK Application Cassist` item in the `Cassist` 1Password
+vault. The receiver application ID is in `id`, not the Android `package name`.
+
+- Receiver: `id`, `name`, `Receiver Application URL`
+- Android sender: `package name`, `intent to join`
+- Website: `website`
+
+Read only the fields you need at the point of use. Keep field values and
+credentials out of the repository, logs, PRs and CI output.
+
 ## Toolchain probe
 
 ```sh
