@@ -4,6 +4,9 @@
 
 ## Engine integration contract
 
+Use the [owning session](session.md) to compose this processor with the programme
+and sleep envelope without accidentally crediting fully ducked primary PCM.
+
 - One serialized render/control owner attaches a mixer to an existing session at the current programme frame. It must use the same PCM format and preserve contiguous programme ranges (including silence and receiver outages). After `Programme::render`, apply any session-owned primary/ambience timer envelope, then pass the resulting programme contribution and range to `Mixer::mix`. Sum unrelated contributions separately. Limit/convert only once in the downstream output pipeline; the mixer deliberately preserves floating-point headroom. The stage does not change render timestamps, source selection, or presentation evidence. Insertion begins at the next frame, not a wall-clock time.
 - The eventual authenticated local adapter must authorize the action, resolve media within the engine, decode/resample to bounded whole-clip PCM, and retain the current bus and announcement ownership mapping. It must not treat the process-local `LiveSession` or `Announcement` handles as credentials or expose them as proof of authorization. Only the correct session attachment and clip identity may remove that clip. An announcement request must not attach, end, or take over somebody else's session. Idle owned-session creation and API policy are follow-ups.
 - The deepest active duck wins. The programme multiplier is a linear frame envelope bounded by its current value and target, with separate attack and release durations; all channels use the same value. The first affected frame uses the first step, the last step hits the target exactly, and a target change restarts from the current value. Clip samples sum without ducking each other. Base levels are never saved or overwritten: a level change during overlap remains effective when the duck releases.

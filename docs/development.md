@@ -32,11 +32,15 @@ sync-lab tests, ARM lab Python unit tests, the offline Emby matrix checker and
 its tests, OpenAPI/generated-client contract tests, and remote control and
 telemetry Node tests. The Node tests use built-ins only and require a passing
 test in each suite. ARM lab benchmarks and hardware checks are not part of CI.
-Engine formatting, Clippy (warnings denied), debug tests and release tests use the
-workspace; Cargo lint, test and build commands use the committed lockfile offline.
-Cargo discovers integration and doc tests through the workspace. The root check
-also verifies that the established timeline, graph, file-source, PCM reuse and
-LAN regression tests are present and not ignored. Run
+
+Engine formatting, Clippy (warnings denied), debug tests and release tests use
+the workspace. Cargo lint, test and build commands use the committed lockfile
+offline. The workspace runs all discovered unit, integration and doc tests,
+including the integrated session and fanout suites. Separately, the root check
+requires five named regression tests to be present and not ignored: timeline
+intersection, graph visibility, file-source PCM seek, PCM reuse and LAN
+restart/revocation. Those five checks do not select or limit the suites Cargo
+runs. Run
 `cargo fetch --locked` before the root check on a cold development machine; CI
 fetches only the targets it will test or build. The Emby checks never fetch the
 upstream reference or contact a service.

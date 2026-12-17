@@ -67,6 +67,7 @@ impl LocalAmbience {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct AmbienceBlock<'a> {
     source: LocalAmbience,
     start_frame: u64,
@@ -312,6 +313,23 @@ impl SleepTimer {
         } else {
             false
         }
+    }
+
+    /// The consumed primary prefix and first gain-eligible frame. Programme
+    /// time and source time intentionally diverge at full ambience. Recovery
+    /// begins at the existing gain, so its first frame may consume silent PCM.
+    pub(crate) fn primary_window(&self, range: &Range<u64>) -> Range<u64> {
+        let end = self
+            .plan
+            .map_or(range.end, |plan| range.end.min(plan.end.max(range.start)));
+        let start = self.recovery.map_or(range.start, |recovery| {
+            if recovery.start == range.start && recovery.from.primary == 0.0 {
+                (range.start + 1).min(end)
+            } else {
+                range.start
+            }
+        });
+        start..end
     }
 
     /// Apply the envelope to exactly the next programme range. Inactive spans
