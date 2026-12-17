@@ -323,3 +323,96 @@ fn identical_remote_write_is_convergence_not_writer_identification() {
         Ok(Decision::Conflict(remote(1.5, 16, false)))
     );
 }
+
+#[test]
+#[ignore = "synthetic timing probe; run optimized and in isolation"]
+fn abs_progress_cost_probe() {
+    use std::{hint::black_box, mem::size_of, time::Instant};
+
+    const BLOCKS: u64 = 1_000_000;
+    const BLOCK_FRAMES: usize = 480;
+    const CHANNELS: usize = 2;
+    const RUNS: usize = 5;
+
+    fn run(sinks: usize, observe: bool) -> f64 {
+        let rate = NonZeroU32::new(48_000).unwrap();
+        let sinks = NonZeroUsize::new(sinks).unwrap();
+        let total_frames = BLOCKS * BLOCK_FRAMES as u64;
+        let tracks = [Span::new(0, total_frames)];
+        let layout = Layout::new(rate, &tracks, &[]).unwrap();
+        let mut p = Programme::new(
+            Config {
+                sample_rate: rate,
+                channels: NonZeroUsize::new(CHANNELS).unwrap(),
+                max_block_frames: NonZeroUsize::new(BLOCK_FRAMES).unwrap(),
+                history_blocks: NonZeroUsize::MIN,
+                max_receivers: sinks,
+            },
+            0,
+        )
+        .unwrap();
+        let mut progress = Progress::new(layout, None).unwrap();
+        let epoch = if observe {
+            progress.resume(&mut p).unwrap()
+        } else {
+            p.select(0).unwrap()
+        };
+        let cohort = p.arm(sinks).unwrap();
+        let input = [0.25; BLOCK_FRAMES * CHANNELS];
+        let mut output = [0.0; BLOCK_FRAMES * CHANNELS];
+        let start = Instant::now();
+        for block in 0..BLOCKS {
+            let frames = p
+                .render(
+                    Some(Input {
+                        epoch,
+                        start_frame: block * BLOCK_FRAMES as u64,
+                        samples: black_box(&input),
+                    }),
+                    black_box(&mut output),
+                )
+                .unwrap();
+            for sink in 0..sinks.get() {
+                p.presented(cohort, sink, frames.clone()).unwrap();
+            }
+            if observe {
+                black_box(progress.observe(black_box(&p)).unwrap());
+            }
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(p.checkpoint().unwrap().confirmed_frames, total_frames);
+        if observe {
+            assert_eq!(progress.checkpoint().frame, total_frames);
+            assert!(progress.checkpoint().finished);
+        }
+        elapsed.as_secs_f64() * 1e9 / BLOCKS as f64
+    }
+
+    println!(
+        "ABS observe: {RUNS} alternating pairs, {BLOCKS} × {BLOCK_FRAMES} frames, \
+         {CHANNELS} channels at nominal 48000 Hz; state={} B, span={} B",
+        size_of::<Progress<'_>>(),
+        size_of::<Span>(),
+    );
+    for sinks in [1, 2, 16] {
+        let (mut before, mut after) = ([0.0; RUNS], [0.0; RUNS]);
+        for i in 0..RUNS {
+            if i % 2 == 0 {
+                before[i] = run(sinks, false);
+                after[i] = run(sinks, true);
+            } else {
+                after[i] = run(sinks, true);
+                before[i] = run(sinks, false);
+            }
+        }
+        before.sort_by(f64::total_cmp);
+        after.sort_by(f64::total_cmp);
+        println!(
+            "{sinks:>2} sinks median ns/block: before={:.2} after={:.2} delta={:+.2}; \
+             sorted samples before={before:.2?} after={after:.2?}",
+            before[RUNS / 2],
+            after[RUNS / 2],
+            after[RUNS / 2] - before[RUNS / 2],
+        );
+    }
+}
