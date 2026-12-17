@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+scratch=$(mktemp -d)
+trap 'test -n "$scratch" && rm -r -- "$scratch"' EXIT
+uvx --from openapi-python-client==0.26.2 openapi-python-client generate \
+    --path "$here/../openapi.json" --meta none --output-path "$scratch/cassist_local_client"
+PYTHONPATH="$scratch" uv run --no-project \
+    --with openapi-spec-validator==0.7.2 --with jsonschema==4.25.1 \
+    --with attrs==25.3.0 --with httpx==0.28.1 \
+    python -B -m unittest discover -s "$here" -v

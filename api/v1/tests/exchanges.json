@@ -1,0 +1,515 @@
+[
+  {
+    "name": "pair",
+    "method": "post",
+    "path": "/v1/pairing",
+    "request": {
+      "body": {
+        "grant": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    },
+    "response": {
+      "status": 201,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/json",
+      "body": {
+        "controllerId": "controller_fixture",
+        "accessToken": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA",
+        "tokenType": "Bearer",
+        "expiresInSeconds": 3600,
+        "permission": "control"
+      }
+    }
+  },
+  {
+    "name": "used grant",
+    "method": "post",
+    "path": "/v1/pairing",
+    "request": {
+      "body": {
+        "grant": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    },
+    "response": {
+      "status": 403,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/problem+json",
+      "body": {
+        "type": "/problems/invalid_pairing_grant",
+        "title": "Invalid pairing grant",
+        "status": 403
+      }
+    }
+  },
+  {
+    "name": "discover capabilities",
+    "method": "get",
+    "path": "/v1/capabilities",
+    "request": {},
+    "response": {
+      "status": 200,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/json",
+      "body": {
+        "engineInstance": "engine_fixture",
+        "permission": "control",
+        "features": {
+          "sessionControl": "available",
+          "queueEditing": "available",
+          "seek": "unavailable",
+          "presentationEvidence": "unsupported"
+        },
+        "targetSetIds": [
+          "target_fixture"
+        ],
+        "maxSessions": 32,
+        "maxQueueEntries": 128
+      }
+    }
+  },
+  {
+    "name": "list visible sessions",
+    "method": "get",
+    "path": "/v1/sessions",
+    "request": {},
+    "response": {
+      "status": 200,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/json",
+      "body": {
+        "sessionIds": [
+          "session_fixture"
+        ]
+      }
+    }
+  },
+  {
+    "name": "create",
+    "method": "post",
+    "path": "/v1/sessions",
+    "request": {
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000001",
+        "Engine-Instance": "engine_fixture"
+      },
+      "body": {
+        "targetSetId": "target_fixture"
+      }
+    },
+    "response": {
+      "status": 201,
+      "headers": {
+        "Cache-Control": "no-store",
+        "Location": "/v1/sessions/session_fixture"
+      },
+      "mediaType": "application/json",
+      "body": {
+        "sessionId": "session_fixture",
+        "revision": "\"rev_0\"",
+        "cursor": "cursor_0"
+      }
+    }
+  },
+  {
+    "name": "snapshot",
+    "method": "get",
+    "path": "/v1/sessions/{sessionId}",
+    "request": {
+      "path": {
+        "sessionId": "session_fixture"
+      }
+    },
+    "response": {
+      "status": 200,
+      "headers": {
+        "Cache-Control": "no-store",
+        "ETag": "\"rev_1\""
+      },
+      "mediaType": "application/json",
+      "body": {
+        "id": "session_fixture",
+        "targetSetId": "target_fixture",
+        "commandedState": "playing",
+        "activeEntryId": "entry_fixture",
+        "contentGeneration": "gen_fixture",
+        "queue": [
+          {
+            "id": "entry_fixture",
+            "sourceId": "source_fixture"
+          }
+        ],
+        "cursor": "cursor_1"
+      }
+    }
+  },
+  {
+    "name": "enqueue",
+    "method": "post",
+    "path": "/v1/sessions/{sessionId}",
+    "request": {
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000001",
+        "If-Match": "\"rev_1\""
+      },
+      "path": {
+        "sessionId": "session_fixture"
+      },
+      "body": {
+        "kind": "enqueue",
+        "sourceId": "source_next",
+        "beforeEntryId": null
+      }
+    },
+    "response": {
+      "status": 200,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/json",
+      "body": {
+        "sessionId": "session_fixture",
+        "revision": "\"rev_2\"",
+        "cursor": "cursor_2"
+      }
+    }
+  },
+  {
+    "name": "competing write",
+    "method": "post",
+    "path": "/v1/sessions/{sessionId}",
+    "request": {
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000001",
+        "If-Match": "\"rev_1\""
+      },
+      "path": {
+        "sessionId": "session_fixture"
+      },
+      "body": {
+        "kind": "stop"
+      }
+    },
+    "response": {
+      "status": 412,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/problem+json",
+      "body": {
+        "type": "/problems/stale_revision",
+        "title": "Stale revision",
+        "status": 412
+      }
+    }
+  },
+  {
+    "name": "missing precondition",
+    "method": "post",
+    "path": "/v1/sessions/{sessionId}",
+    "request": {
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000001"
+      },
+      "path": {
+        "sessionId": "session_fixture"
+      },
+      "body": {
+        "kind": "stop"
+      }
+    },
+    "response": {
+      "status": 428,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/problem+json",
+      "body": {
+        "type": "/problems/precondition_required",
+        "title": "Precondition required",
+        "status": 428
+      }
+    }
+  },
+  {
+    "name": "changed intent under same key",
+    "method": "post",
+    "path": "/v1/sessions/{sessionId}",
+    "request": {
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000001",
+        "If-Match": "\"rev_2\""
+      },
+      "path": {
+        "sessionId": "session_fixture"
+      },
+      "body": {
+        "kind": "stop"
+      }
+    },
+    "response": {
+      "status": 409,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/problem+json",
+      "body": {
+        "type": "/problems/idempotency_conflict",
+        "title": "Idempotency key conflict",
+        "status": 409
+      }
+    }
+  },
+  {
+    "name": "retire",
+    "method": "delete",
+    "path": "/v1/sessions/{sessionId}",
+    "request": {
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000001",
+        "If-Match": "\"rev_stopped\""
+      },
+      "path": {
+        "sessionId": "session_fixture"
+      }
+    },
+    "response": {
+      "status": 204,
+      "headers": {
+        "Cache-Control": "no-store"
+      }
+    }
+  },
+  {
+    "name": "bearer expired",
+    "method": "get",
+    "path": "/v1/sessions/{sessionId}",
+    "request": {
+      "path": {
+        "sessionId": "session_fixture"
+      }
+    },
+    "response": {
+      "status": 401,
+      "headers": {
+        "Cache-Control": "no-store",
+        "WWW-Authenticate": "Bearer realm=\"cassist-local\""
+      },
+      "mediaType": "application/problem+json",
+      "body": {
+        "type": "/problems/unauthenticated",
+        "title": "Unauthenticated",
+        "status": 401
+      }
+    }
+  },
+  {
+    "name": "unknown presentation",
+    "method": "get",
+    "path": "/v1/sessions/{sessionId}/status",
+    "request": {
+      "path": {
+        "sessionId": "session_fixture"
+      }
+    },
+    "response": {
+      "status": 200,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/json",
+      "body": {
+        "sessionId": "session_fixture",
+        "controlRevision": "\"rev_1\"",
+        "presentation": {
+          "state": "unknown"
+        }
+      }
+    }
+  },
+  {
+    "name": "observed presentation",
+    "method": "get",
+    "path": "/v1/sessions/{sessionId}/status",
+    "request": {
+      "path": {
+        "sessionId": "session_fixture"
+      }
+    },
+    "response": {
+      "status": 200,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/json",
+      "body": {
+        "sessionId": "session_fixture",
+        "controlRevision": "\"rev_1\"",
+        "presentation": {
+          "state": "observed",
+          "contentGeneration": "gen_fixture",
+          "programme": {
+            "timelineId": "timeline_fixture",
+            "sampleRateHz": 48000,
+            "throughFrameExclusive": "9007199254740993",
+            "fromFrameInclusive": "9007199254700000"
+          },
+          "observationAgeMs": 120,
+          "sourceCheckpoint": {
+            "nextSourceFrame": "2304",
+            "sampleRateHz": 48000
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "stale presentation",
+    "method": "get",
+    "path": "/v1/sessions/{sessionId}/status",
+    "request": {
+      "path": {
+        "sessionId": "session_fixture"
+      }
+    },
+    "response": {
+      "status": 200,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/json",
+      "body": {
+        "sessionId": "session_fixture",
+        "controlRevision": "\"rev_1\"",
+        "presentation": {
+          "state": "stale",
+          "contentGeneration": "gen_fixture",
+          "programme": {
+            "timelineId": "timeline_fixture",
+            "sampleRateHz": 48000,
+            "throughFrameExclusive": "9007199254740993",
+            "fromFrameInclusive": "9007199254700000"
+          },
+          "observationAgeMs": 2700,
+          "sourceCheckpoint": {
+            "nextSourceFrame": "2304",
+            "sampleRateHz": 48000
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "changes",
+    "method": "get",
+    "path": "/v1/sessions/{sessionId}/changes",
+    "request": {
+      "path": {
+        "sessionId": "session_fixture"
+      },
+      "query": {
+        "after": "cursor_1"
+      }
+    },
+    "response": {
+      "status": 200,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/json",
+      "body": {
+        "events": [
+          {
+            "cursor": "cursor_2",
+            "revision": "\"rev_2\""
+          }
+        ],
+        "nextCursor": "cursor_2",
+        "hasMore": false
+      }
+    }
+  },
+  {
+    "name": "caught up",
+    "method": "get",
+    "path": "/v1/sessions/{sessionId}/changes",
+    "request": {
+      "path": {
+        "sessionId": "session_fixture"
+      },
+      "query": {
+        "after": "cursor_2"
+      }
+    },
+    "response": {
+      "status": 200,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/json",
+      "body": {
+        "events": [],
+        "nextCursor": "cursor_2",
+        "hasMore": false
+      }
+    }
+  },
+  {
+    "name": "replay expired",
+    "method": "get",
+    "path": "/v1/sessions/{sessionId}/changes",
+    "request": {
+      "path": {
+        "sessionId": "session_fixture"
+      },
+      "query": {
+        "after": "cursor_gone"
+      }
+    },
+    "response": {
+      "status": 410,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/problem+json",
+      "body": {
+        "type": "/problems/cursor_expired",
+        "title": "Cursor expired",
+        "status": 410
+      }
+    }
+  },
+  {
+    "name": "rate limited",
+    "method": "get",
+    "path": "/v1/sessions/{sessionId}/changes",
+    "request": {
+      "path": {
+        "sessionId": "session_fixture"
+      },
+      "query": {
+        "after": "cursor_2"
+      }
+    },
+    "response": {
+      "status": 429,
+      "headers": {
+        "Cache-Control": "no-store",
+        "Retry-After": 3
+      },
+      "mediaType": "application/problem+json",
+      "body": {
+        "type": "/problems/rate_limited",
+        "title": "Rate limited",
+        "status": 429
+      }
+    }
+  }
+]
