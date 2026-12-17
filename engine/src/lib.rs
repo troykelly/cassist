@@ -8,6 +8,7 @@
 pub mod abs_progress;
 pub mod announcement;
 pub mod cast_discovery;
+pub mod fanout;
 pub mod file_source;
 pub mod graph;
 pub mod lan;
