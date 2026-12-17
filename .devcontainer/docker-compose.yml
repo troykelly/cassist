@@ -33,15 +33,16 @@ services:
     # Mirrors devcontainer.json's `init: true` for a plain `docker compose up`
     # (that property only reaches compose via the devcontainer CLI's override).
     init: true
-    # Shared Mac and headless Linux hosts: caps, not reservations.
-    cpus: "${CASSIST_DEV_CPUS:-6}"
-    mem_limit: ${CASSIST_DEV_MEMORY:-12g}
+    # Keep the host CPU allocation for concurrent Rust, HA and Android builds.
+    # These limits are ceilings, not reservations. Zero means no extra CPU quota.
+    cpus: "${CASSIST_DEV_CPUS:-0}"
+    mem_limit: ${CASSIST_DEV_MEMORY:-32g}
     # Docker's 64m /dev/shm crashes headless Chromium (Playwright/Puppeteer).
-    shm_size: 1g
+    shm_size: 2g
     # Backstop for spawn leaks `init` cannot reap (a living parent that never
     # wait()s): one container once held ~109k zombies, 96% of the host task
     # table (aperim/really-ai #1264).
-    pids_limit: 4096
+    pids_limit: 20000
     networks:
       - devnet
 
