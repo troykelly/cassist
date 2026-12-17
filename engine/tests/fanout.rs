@@ -1,0 +1,320 @@
+use cassist_engine::{
+    fanout::*,
+    processing::{Domain, Format, Permission},
+};
+
+const SCOPE: Scope = Scope {
+    domain: Domain(3),
+    permission: Permission(9),
+};
+
+fn setup(start: u64, depth: usize, subscribers: usize) -> Fanout {
+    Fanout::new(
+        Config {
+            scope: SCOPE,
+            format: Format {
+                rate: 48_000.try_into().unwrap(),
+                channels: 2,
+            },
+            max_frames: 4,
+            history_blocks: depth,
+            max_subscribers: subscribers,
+        },
+        start,
+        &[stereo(), swapped()],
+    )
+    .unwrap()
+}
+
+fn stereo() -> Profile {
+    Profile::l16(&[0, 1]).unwrap()
+}
+fn swapped() -> Profile {
+    Profile::l16(&[1, 0]).unwrap()
+}
+
+fn block(fanout: &mut Fanout, sub: Subscription) -> Payload<'_> {
+    match fanout.next(sub).unwrap() {
+        Read::Block(block) => block,
+        other => panic!("expected payload, got {other:?}"),
+    }
+}
+
+#[test]
+fn equivalent_subscribers_read_one_l16_payload_and_distinct_maps_encode_separately() {
+    let mut f = setup(1000, 3, 4);
+    let a = f.join(SCOPE, stereo()).unwrap();
+    let b = f.join(SCOPE, stereo()).unwrap();
+    let c = f.join(SCOPE, swapped()).unwrap();
+    let stats = f
+        .publish(
+            f.producer(),
+            1000,
+            &[-1., 1., -0.5, 0.5, f32::NAN, f32::INFINITY],
+        )
+        .unwrap();
+    assert_eq!(stats.encodes, 2);
+    assert_eq!(stats.encoded_bytes, 24);
+    let x = block(&mut f, a);
+    assert_eq!(x.frames, 1000..1003);
+    assert_eq!(
+        x.bytes,
+        [0x80, 0, 0x7f, 0xff, 0xc0, 0, 0x40, 0, 0, 0, 0x7f, 0xff]
+    );
+    let ptr = x.bytes.as_ptr();
+    assert_eq!(block(&mut f, b).bytes.as_ptr(), ptr);
+    assert_eq!(
+        block(&mut f, c).bytes,
+        [0x7f, 0xff, 0x80, 0, 0x40, 0, 0xc0, 0, 0x7f, 0xff, 0, 0]
+    );
+    assert!(matches!(f.next(a), Ok(Read::Empty)));
+}
+
+#[test]
+fn stalled_reader_resyncs_at_live_head_without_interrupting_a_healthy_reader() {
+    let mut f = setup(20, 2, 3);
+    let slow = f.join(SCOPE, stereo()).unwrap();
+    let fast = f.join(SCOPE, stereo()).unwrap();
+    for start in 20..23 {
+        assert_eq!(
+            f.publish(f.producer(), start, &[0., 0.]).unwrap().encodes,
+            1
+        );
+        assert_eq!(block(&mut f, fast).frames, start..start + 1);
+    }
+    assert!(matches!(
+        f.next(slow),
+        Ok(Read::Resync {
+            expected: 20,
+            live: 23
+        })
+    ));
+    let late = f.join(SCOPE, stereo()).unwrap();
+    assert!(matches!(f.next(late), Ok(Read::Empty)));
+    assert_eq!(
+        f.rejoin(
+            Scope {
+                permission: Permission(10),
+                ..SCOPE
+            },
+            slow
+        ),
+        Err(Error::Scope)
+    );
+    let rejoin = f.rejoin(SCOPE, slow).unwrap();
+    assert_eq!(f.next(slow).unwrap_err(), Error::StaleSubscription);
+    assert!(matches!(f.next(rejoin), Ok(Read::Empty)));
+    f.publish(f.producer(), 23, &[0., 0.]).unwrap();
+    for sub in [rejoin, late, fast] {
+        assert_eq!(block(&mut f, sub).frames, 23..24);
+    }
+}
+
+#[test]
+fn domain_grant_and_producer_lifetime_fail_closed() {
+    let mut f = setup(0, 2, 2);
+    let mut other = setup(0, 2, 2);
+    let sub = f.join(SCOPE, stereo()).unwrap();
+    assert_eq!(
+        f.join(
+            Scope {
+                domain: Domain(4),
+                ..SCOPE
+            },
+            stereo()
+        ),
+        Err(Error::Scope)
+    );
+    assert_eq!(
+        f.join(
+            Scope {
+                permission: Permission(10),
+                ..SCOPE
+            },
+            stereo()
+        ),
+        Err(Error::Scope)
+    );
+    assert_eq!(
+        f.join(SCOPE, Profile::l16(&[0]).unwrap()),
+        Err(Error::UnknownProfile)
+    );
+    assert_eq!(other.next(sub).unwrap_err(), Error::StaleSubscription);
+    assert_eq!(
+        f.publish(other.producer(), 0, &[0., 0.]),
+        Err(Error::Producer)
+    );
+    assert_eq!(f.publish(f.producer(), 1, &[0., 0.]), Err(Error::Frame));
+    assert_eq!(f.publish(f.producer(), 0, &[0.]), Err(Error::Block));
+    assert_eq!(f.head(), 0);
+    assert!(matches!(f.next(sub), Ok(Read::Empty)));
+    f.publish(f.producer(), 0, &[0., 0.]).unwrap();
+    f.cancel();
+    assert_eq!(f.next(sub).unwrap_err(), Error::Closed);
+    assert_eq!(f.join(SCOPE, stereo()), Err(Error::Closed));
+    assert_eq!(f.publish(f.producer(), 1, &[0., 0.]), Err(Error::Closed));
+}
+
+#[test]
+fn drain_tracks_a_fixed_cutoff_and_finish_keeps_only_already_queued_blocks() {
+    let mut f = setup(2, 2, 2);
+    let quitting = f.join(SCOPE, stereo()).unwrap();
+    let staying = f.join(SCOPE, stereo()).unwrap();
+    assert_eq!(f.join(SCOPE, stereo()), Err(Error::Capacity));
+    f.publish(f.producer(), 2, &[0., 0.]).unwrap();
+    f.drain(quitting).unwrap();
+    f.publish(f.producer(), 3, &[0., 0.]).unwrap();
+    f.finish();
+    assert_eq!(f.join(SCOPE, stereo()), Err(Error::Closed));
+    assert_eq!(f.publish(f.producer(), 4, &[0., 0.]), Err(Error::Closed));
+    assert_eq!(block(&mut f, quitting).frames, 2..3);
+    assert!(matches!(f.next(quitting), Ok(Read::Drained)));
+    assert_eq!(f.next(quitting).unwrap_err(), Error::StaleSubscription);
+    assert_eq!(block(&mut f, staying).frames, 2..3);
+    assert_eq!(block(&mut f, staying).frames, 3..4);
+    assert!(matches!(f.next(staying), Ok(Read::Drained)));
+    assert_eq!(f.subscribers(), 0);
+}
+
+#[test]
+fn drops_stop_unused_encodes_and_cancel_takes_priority_over_drain() {
+    let mut f = setup(0, 1, 2);
+    let healthy = f.join(SCOPE, stereo()).unwrap();
+    let lost = f.join(SCOPE, swapped()).unwrap();
+    assert_eq!(f.rejoin(SCOPE, healthy), Err(Error::NotStalled));
+    assert_eq!(f.publish(f.producer(), 0, &[0., 0.]).unwrap().encodes, 2);
+    block(&mut f, healthy);
+    let stats = f.publish(f.producer(), 1, &[0., 0.]).unwrap();
+    assert_eq!(stats.encodes, 1);
+    assert_eq!(stats.dropped_subscribers, 1);
+    assert_eq!(f.publish(f.producer(), 2, &[0., 0.]).unwrap().encodes, 0);
+    f.drain(healthy).unwrap();
+    assert!(matches!(
+        f.next(healthy),
+        Ok(Read::Resync {
+            expected: 1,
+            live: 3
+        })
+    ));
+    assert_eq!(f.next(healthy).unwrap_err(), Error::StaleSubscription);
+    f.disconnect(lost).unwrap();
+    let replacement = f.join(SCOPE, swapped()).unwrap();
+    assert_eq!(f.disconnect(lost), Err(Error::StaleSubscription));
+    f.publish(f.producer(), 3, &[0., 0.]).unwrap();
+    f.finish();
+    f.cancel();
+    f.finish();
+    assert_eq!(f.next(replacement).unwrap_err(), Error::Closed);
+}
+
+#[test]
+fn validates_profile_and_budget_bounds_and_does_not_wrap_the_timeline() {
+    assert_eq!(Profile::l16(&[]), Err(Error::Profile));
+    assert_eq!(Profile::l16(&[MAX_SUBSCRIBERS as u8]), Err(Error::Profile));
+    let config = || Config {
+        scope: SCOPE,
+        format: Format {
+            rate: 48_000.try_into().unwrap(),
+            channels: 2,
+        },
+        max_frames: 4,
+        history_blocks: 2,
+        max_subscribers: 1,
+    };
+    assert!(matches!(
+        Fanout::new(config(), 0, &[stereo(), stereo()]),
+        Err(Error::DuplicateProfile)
+    ));
+    assert!(matches!(
+        Fanout::new(config(), 0, &[Profile::l16(&[2]).unwrap()]),
+        Err(Error::Profile)
+    ));
+    let too_much: [_; MAX_PROFILES] = std::array::from_fn(|i| {
+        Profile::l16(&[0, 1, 2, 3, 4, 5, (i / 8) as u8, (i % 8) as u8]).unwrap()
+    });
+    assert!(matches!(
+        Fanout::new(
+            Config {
+                format: Format {
+                    channels: 8,
+                    ..config().format
+                },
+                max_frames: 1024,
+                history_blocks: MAX_HISTORY_BLOCKS,
+                ..config()
+            },
+            0,
+            &too_much
+        ),
+        Err(Error::Capacity)
+    ));
+    let mut f = Fanout::new(config(), u64::MAX - 1, &[stereo()]).unwrap();
+    let sub = f.join(SCOPE, stereo()).unwrap();
+    assert_eq!(
+        f.publish(f.producer(), u64::MAX - 1, &[1.; 4]),
+        Err(Error::Frame)
+    );
+    f.publish(f.producer(), u64::MAX - 1, &[0.; 2]).unwrap();
+    assert_eq!(block(&mut f, sub).frames, u64::MAX - 1..u64::MAX);
+    assert_eq!(
+        f.publish(f.producer(), u64::MAX, &[1.; 2]),
+        Err(Error::Frame)
+    );
+}
+
+#[test]
+fn bounded_soak_with_staggered_readers_variable_blocks_and_reconfiguration() {
+    let mut f = setup(0, 3, MAX_SUBSCRIBERS);
+    let reserved = f.payload_capacity_bytes();
+    assert_eq!(reserved, 2 * 4 * 2 * 2 * 3);
+    let fast = f.join(SCOPE, stereo()).unwrap();
+    let mut slow = f.join(SCOPE, swapped()).unwrap();
+    let mut moderate = f.join(SCOPE, stereo()).unwrap();
+    for i in 0..50_000 {
+        let count = i % 4 + 1;
+        let head = f.head();
+        let end = head + count as u64;
+        let pcm = [0.0, 1.0, 0.25, -0.25, 0.5, -0.5, -1.0, 0.0];
+        let stats = f.publish(f.producer(), head, &pcm[..count * 2]).unwrap();
+        assert!(stats.max_queue_blocks <= 3);
+        assert_eq!(stats.encodes, usize::from(i % 7 < 3) + 1);
+        assert_eq!(stats.dropped_subscribers, usize::from(i % 7 == 3));
+        let fast_block = block(&mut f, fast);
+        assert_eq!(fast_block.frames, head..end);
+        assert_eq!(fast_block.bytes.len(), count * 4);
+        match i % 3 {
+            0 | 1 => (),
+            _ => {
+                let first = block(&mut f, moderate).frames;
+                let second = block(&mut f, moderate).frames;
+                let third = block(&mut f, moderate).frames;
+                assert_eq!(
+                    (first.end, second.end, third.end),
+                    (second.start, third.start, end)
+                );
+            }
+        }
+        if i % 7 == 6 {
+            assert!(matches!(f.next(slow), Ok(Read::Resync { live, .. }) if live == end));
+            slow = f.rejoin(SCOPE, slow).unwrap();
+        }
+        if i % 15 == 14 {
+            f.drain(moderate).unwrap();
+            assert!(matches!(f.next(moderate), Ok(Read::Drained)));
+            moderate = f.join(SCOPE, stereo()).unwrap();
+        }
+        assert_eq!(f.payload_capacity_bytes(), reserved);
+    }
+    f.finish();
+    assert!(matches!(f.next(fast), Ok(Read::Drained)));
+    f.cancel();
+    let mut replacement = setup(f.head(), 3, 2);
+    assert_eq!(
+        replacement.publish(f.producer(), f.head(), &[0., 0.]),
+        Err(Error::Producer)
+    );
+    assert_eq!(
+        replacement.next(slow).unwrap_err(),
+        Error::StaleSubscription
+    );
+}
