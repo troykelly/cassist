@@ -9,12 +9,12 @@ set in separate environments.
 
 ## Inputs and validation
 
-Run the gate from trusted automation on protected `main`, never using a script
-from an untrusted tag. The candidate's inventory and automation path checks use
+Run the gate from the root of the trusted checkout on protected `main`, never
+using a script from an untrusted tag. The candidate's inventory and path checks use
 its Git commit tree, not whatever files happen to exist in the working copy.
 
 ```sh
-python3 release/inventory/preflight.py preflight \
+python3 -m release.inventory.preflight preflight \
   --commit "$candidate_sha" --manifest "$manifest" \
   --manifest-sha256 "$reserved_manifest_sha256" \
   --evidence "$evidence" --records "$evidence_store"
@@ -28,7 +28,8 @@ python3 release/inventory/preflight.py preflight \
   has a policy floor: removing a required target or item from both the inventory
   and the manifest cannot satisfy the gate. Add future targets to the inventory
   and update the policy floor when the policy makes them mandatory.
-- **Manifest:** schema `1`, `version` (CalVer), `channel` (`preview` or `stable`),
+- **Manifest:** schema `1`, `version` (validated by the [canonical CalVer parser](../versions.py)),
+  `channel` (`preview` or `stable`),
   `environment` (respectively `preview` or `production`), `commit` (full Git SHA),
   `inventory_sha256` (exact candidate inventory bytes) and `targets` (exactly
   the inventory targets). Each target maps the keys of all four inventory item
@@ -52,6 +53,9 @@ python3 release/inventory/preflight.py preflight \
   do not embed credentials or private provider settings in any of these inputs.
 
 Missing or malformed input exits nonzero. JSON duplicate keys are rejected.
+The gate requires regular files, rejects symlink leaves, and caps the inventory,
+manifest and evidence index at 1 MiB each and each evidence record at 16 KiB.
+Pass paths under trusted local directories, not writable by a candidate.
 Run `completion` with the same manifest and pin and the completed evidence
 index. A zero exit only confirms structure and record binding; it does not
 authorize an actor, run the declared paths, verify actual providers or artifacts,
@@ -62,7 +66,7 @@ scope. No workflow invokes the gate in this scaffold.
 ## Checks and overhead
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s release/inventory -v
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest release.inventory.test_preflight -v
 ```
 
 The gate is a one-shot Python standard-library tool with local Git reads and

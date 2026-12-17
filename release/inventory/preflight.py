@@ -1,14 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
 """Fail-closed release inventory and structural evidence gate (no provider calls)."""
 
 import argparse
-from datetime import date
 from functools import cache
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
+
+from release.versions import Version
 
 
 STEPS = ("delivery", "verification", "recovery")
@@ -42,8 +46,9 @@ HEX = re.compile(r"[0-9a-f]{64}")
 COMMIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 IDENTIFIER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]*")
 PATH_SEGMENT = re.compile(r"[a-zA-Z0-9_.-]+")
-VERSION_SHAPE = re.compile(r"([0-9]{4})\.([0-9]{2})\.([0-9]{2})\.[1-9][0-9]*(?:(-preview)\.[1-9][0-9]*)?")
 ENVIRONMENTS = {"preview": "preview", "stable": "production"}
+MAX_DOCUMENT_BYTES = 1024 * 1024
+MAX_RECORD_BYTES = 16 * 1024
 
 
 class Invalid(ValueError):
@@ -95,15 +100,14 @@ def schema(obj, fields, label):
 
 
 def validate_channel(version, channel, environment):
-    # This is structural validation only; #8 owns reservations, ordering and mappings.
     require(isinstance(channel, str) and channel in ENVIRONMENTS, "manifest channel invalid")
     require(environment == ENVIRONMENTS[channel], "manifest channel/environment mismatch")
-    parsed = VERSION_SHAPE.fullmatch(version) if isinstance(version, str) else None
-    require(parsed is not None and bool(parsed[4]) == (channel == "preview"), "manifest version/channel mismatch")
+    require(isinstance(version, str), "manifest version invalid")
     try:
-        date(*(int(field) for field in parsed.groups()[:3]))
+        parsed = Version.parse(version)
     except ValueError as err:
-        raise Invalid("manifest version has an invalid date") from err
+        raise Invalid(f"manifest version invalid: {err}") from err
+    require(parsed.channel == channel, "manifest version/channel mismatch")
 
 
 def unique_list(values, predicate, label):
@@ -184,8 +188,10 @@ def validate(inventory_bytes, manifest_bytes, evidence_bytes, manifest_pin, expe
 def candidate(commit, root=Path(__file__).resolve().parents[2]):
     """Load the committed inventory and set of nonempty regular tracked files."""
     require(match(COMMIT, commit), "invalid expected commit")
+
     def git(*args):
         return subprocess.check_output(["git", "--no-replace-objects", "-C", str(root), *args], stderr=subprocess.PIPE)
+
     size = {b"sha1": 40, b"sha256": 64}.get(git("rev-parse", "--show-object-format").strip())
     require(len(commit) == size, "commit must use the repository's full object ID format")
     require(git("cat-file", "-t", commit).strip() == b"commit", "expected commit is not a commit")
@@ -198,22 +204,44 @@ def candidate(commit, root=Path(__file__).resolve().parents[2]):
                 objects[path] = oid.decode("ascii")
 
     @cache
-    def nonempty(oid):
-        return int(git("cat-file", "-s", oid)) > 0
+    def blob_size(oid):
+        return int(git("cat-file", "-s", oid))
 
     def exists(path):
         oid = objects.get(path.encode())
-        return oid is not None and nonempty(oid)
+        return oid is not None and blob_size(oid) > 0
 
     inventory_path = "release/inventory/targets.json"
     require(exists(inventory_path), "candidate inventory missing")
+    require(blob_size(objects[inventory_path.encode()]) <= MAX_DOCUMENT_BYTES, "candidate inventory exceeds size limit")
     return git("show", f"{commit}:{inventory_path}"), exists
+
+
+def read_regular(path, limit, *, dir_fd=None):
+    """Bound the read and refuse symlinks and special files at the opened leaf."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode), "input must be a regular file")
+        require(info.st_size <= limit, "input exceeds size limit")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            blob = stream.read(limit + 1)
+        require(len(blob) <= limit, "input exceeds size limit")
+        return blob
+    finally:
+        os.close(fd)
 
 
 def evidence_records(directory):
     def has_record(digest, manifest_pin, target, step):
+        if not match(HEX, digest):
+            return False
         try:
-            blob = (directory / digest).read_bytes()
+            dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                blob = read_regular(digest, MAX_RECORD_BYTES, dir_fd=dir_fd)
+            finally:
+                os.close(dir_fd)
             if sha(blob) != digest:
                 return False
             record = decode(blob, "evidence record")
@@ -237,7 +265,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         inventory, exists = candidate(args.commit)
-        validate(inventory, args.manifest.read_bytes(), args.evidence.read_bytes(), args.manifest_sha256,
+        validate(inventory, read_regular(args.manifest, MAX_DOCUMENT_BYTES),
+                 read_regular(args.evidence, MAX_DOCUMENT_BYTES), args.manifest_sha256,
                  args.commit, args.phase, exists, evidence_records(args.records))
     except (Invalid, OSError, subprocess.CalledProcessError) as err:
         print(f"Inventory gate refused: {err}", file=sys.stderr)

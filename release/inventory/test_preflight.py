@@ -1,16 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0
 """Synthetic contract tests; no credentials, provider calls or publication."""
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-import preflight as gate
+from release.inventory import preflight as gate
 
 
 ROOT = Path(__file__).resolve().parent
+CHECKOUT = ROOT.parents[1]
 HEX = "a" * 64
 COMMIT = "b" * 64
 
@@ -168,9 +172,18 @@ class GateTests(unittest.TestCase):
         self.fails("version")
 
     def test_malformed_versions(self):
-        for version in ("not-a-version", "2026.02.29.1", "2026.12.17.0"):
+        for version in (None, 20261217, "not-a-version", "2026.02.29.1", "2026.12.17.0"):
             self.manifest["version"] = version
             self.fails("version")
+
+    def test_version_counters_require_uint64_bounds(self):
+        for channel in ("stable", "preview"):
+            self.inventory, self.manifest, self.evidence = fixture(channel)
+            for n, p in ((2**64, 1), (1, 2**64)) if channel == "preview" else ((2**64, None),):
+                self.manifest["version"] = f"2026.12.17.{n}" + (f"-preview.{p}" if p else "")
+                self.fails("version")
+            self.manifest["version"] = f"2026.12.17.{2**64-1}" + (f"-preview.{2**64-1}" if channel == "preview" else "")
+            self.validate()
 
     def test_missing_policy_item_cannot_be_removed_from_both_inputs(self):
         self.inventory["targets"]["release-assets"]["artifacts"].remove("checksums")
@@ -193,6 +206,40 @@ class GateTests(unittest.TestCase):
             self.assertFalse(lookup(path.name, "c" * 64, "cast-receiver", "verification"))
             path.write_bytes(record + b" ")
             self.assertFalse(lookup(*args))
+
+    def test_evidence_fifo_is_refused_without_waiting_for_writer(self):
+        with TemporaryDirectory() as tmp:
+            os.mkfifo(Path(tmp) / HEX)
+            result = subprocess.run([sys.executable, "-c", """
+from pathlib import Path
+import sys
+from release.inventory import preflight as gate
+assert not gate.evidence_records(Path(sys.argv[1]))('a'*64, 'a'*64, 'cast-receiver', 'verification')
+""", tmp], cwd=CHECKOUT, capture_output=True, timeout=3)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_evidence_rejects_links_oversized_files_and_unsafe_names(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "records"
+            directory.mkdir()
+            record = encoded({"schema": 1, "manifest_sha256": HEX, "target": "cast-receiver",
+                              "step": "verification", "result": "pass", "report_sha256": HEX})
+            source = root / digest(record)
+            source.write_bytes(record)
+            path = directory / source.name
+            path.symlink_to(source)
+            lookup = gate.evidence_records(directory)
+            args = (HEX, "cast-receiver", "verification")
+            for name in (source.name, "../" + source.name, str(source)):
+                self.assertFalse(lookup(name, *args))
+            (root / "alias").symlink_to(root, target_is_directory=True)
+            self.assertFalse(gate.evidence_records(root / "alias")(source.name, *args))
+            huge = directory / HEX
+            huge.write_bytes(b"x" * (gate.MAX_RECORD_BYTES + 1))
+            with self.assertRaisesRegex(gate.Invalid, "size limit"):
+                gate.read_regular(huge, gate.MAX_RECORD_BYTES)
+            self.assertFalse(lookup(HEX, *args))
 
     def check_candidate(self, object_format):
         with TemporaryDirectory() as tmp:
