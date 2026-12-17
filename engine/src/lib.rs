@@ -9,6 +9,7 @@ pub mod abs_progress;
 pub mod file_source;
 pub mod graph;
 pub mod processing;
+pub mod sleep_timer;
 
 use std::{
     collections::VecDeque,
