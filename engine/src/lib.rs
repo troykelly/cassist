@@ -5,6 +5,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod file_source;
+pub mod graph;
+pub mod processing;
 pub mod rtp;
 
 use std::{
