@@ -1,0 +1,471 @@
+use cassist_engine::graph::{graph, Change::*, NodeId, NodeKind::*};
+use cassist_engine::processing::*;
+use std::num::NonZeroU32;
+
+const DOMAIN: Domain = Domain(4);
+const SCOPE: Permission = Permission(7);
+const SOURCE: NodeId = NodeId(1);
+
+fn format(channels: u8) -> Format {
+    Format {
+        rate: NonZeroU32::new(48_000).unwrap(),
+        channels,
+    }
+}
+
+fn source(node: NodeId, permission: Permission, content_frame: u64) -> Spec<'static> {
+    Spec {
+        node,
+        permission,
+        operation: Operation::Source {
+            format: format(2),
+            anchor: Anchor {
+                epoch: 12,
+                programme_frame: 100,
+                content_frame,
+            },
+        },
+    }
+}
+
+fn gain(node: NodeId, gain: f32, map: &[u8], reuse: Reuse) -> Spec<'_> {
+    Spec {
+        node,
+        permission: SCOPE,
+        operation: Operation::Gain { gain, map, reuse },
+    }
+}
+
+fn output(node: NodeId, permission: Permission) -> Spec<'static> {
+    Spec {
+        node,
+        permission,
+        operation: Operation::Output,
+    }
+}
+
+fn input<'a>(plan: &Plan, source: usize, start: u64, samples: &'a [f32]) -> Input<'a> {
+    Input {
+        binding: plan.sources()[source].binding,
+        epoch: 12,
+        start_frame: start,
+        samples,
+    }
+}
+
+fn branches(transforms: &[Spec<'_>], max_frames: usize) -> Plan {
+    let (mut control, _) = graph();
+    let mut changes = vec![Add(SOURCE, Source)];
+    let mut specs = vec![source(SOURCE, SCOPE, 500)];
+    for &spec in transforms {
+        let tap = NodeId(spec.node.0 + 1000);
+        changes.extend([
+            Add(spec.node, Transform),
+            Connect(SOURCE, spec.node),
+            Add(tap, Output),
+            Connect(spec.node, tap),
+        ]);
+        specs.extend([spec, output(tap, SCOPE)]);
+    }
+    control.submit(0, &changes).unwrap();
+    Plan::compile(control.latest(), DOMAIN, max_frames, &specs).unwrap()
+}
+
+#[test]
+fn compatible_fanout_reuses_pcm_and_separates_map_format_parameter_and_state() {
+    let continuity = Reuse::Continuity(1);
+    let mut plan = branches(
+        &[
+            gain(NodeId(2), 0.5, &[0, 1], Reuse::Stateless),
+            gain(NodeId(3), 0.5, &[0, 1], Reuse::Stateless),
+            gain(NodeId(4), 0.5, &[1, 0], Reuse::Stateless),
+            gain(NodeId(5), 0.5, &[0], Reuse::Stateless),
+            gain(NodeId(6), 0.25, &[0, 1], Reuse::Stateless),
+            gain(NodeId(7), 0.5, &[0, 1], continuity),
+            gain(NodeId(8), 0.5, &[0, 1], continuity),
+            gain(NodeId(9), 0.5, &[0, 1], Reuse::Continuity(2)),
+            gain(NodeId(10), 0.5, &[0, 1], Reuse::Isolated),
+            gain(NodeId(11), 0.5, &[0, 1], Reuse::Isolated),
+        ],
+        2,
+    );
+    assert_eq!(plan.stats().kernels, 8);
+    assert_eq!(plan.stats().scratch_bytes, (7 * 4 + 2) * 4);
+    let pcm = [0.25, 0.75, -0.5, 1.0];
+    let inputs = [input(&plan, 0, 500, &pcm)];
+    let block = plan.render(DOMAIN, 100, 2, &inputs).unwrap();
+    let get = |id: u64| block.output(SCOPE, NodeId(id + 1000)).unwrap();
+    assert_eq!(get(2), &[0.125, 0.375, -0.25, 0.5]);
+    assert_eq!(get(4), &[0.375, 0.125, 0.5, -0.25]);
+    assert_eq!(get(5), &[0.125, -0.25]);
+    assert_eq!(get(6), &[0.0625, 0.1875, -0.125, 0.25]);
+    assert!(std::ptr::eq(get(2), get(3)));
+    assert!(std::ptr::eq(get(7), get(8)));
+    for (a, b) in [(2, 4), (2, 5), (2, 6), (2, 7), (7, 9), (2, 10), (10, 11)] {
+        assert_ne!(get(a).as_ptr(), get(b).as_ptr());
+    }
+    assert!(block.output(SCOPE, SOURCE).is_none());
+    assert!(block.output(Permission(8), NodeId(1002)).is_none());
+    assert_eq!(block.format(SCOPE, NodeId(1005)), Some(format(1)));
+    let next = [input(&plan, 0, 502, &[0.5, 0.25])];
+    let block = plan.render(DOMAIN, 102, 1, &next).unwrap();
+    assert_eq!(block.output(SCOPE, NodeId(1002)).unwrap(), &[0.25, 0.125]);
+}
+
+#[test]
+fn ordered_inputs_and_distinct_sources_survive_mix_and_tap_aliases() {
+    let (mut control, _) = graph();
+    let mut changes = Vec::new();
+    let mut specs = Vec::new();
+    for (id, frame) in [(1, 500), (2, 501), (3, 502)] {
+        changes.push(Add(NodeId(id), Source));
+        specs.push(source(NodeId(id), SCOPE, frame));
+    }
+    for (id, order) in [(4, [1, 2, 3]), (5, [1, 2, 3]), (6, [1, 3, 2])] {
+        let mix = NodeId(id);
+        let tap = NodeId(id + 6);
+        changes.push(Add(mix, Mix));
+        for i in order {
+            changes.push(Connect(NodeId(i), mix));
+        }
+        changes.extend([Add(tap, Output), Connect(mix, tap)]);
+        specs.extend([
+            Spec {
+                node: mix,
+                permission: SCOPE,
+                operation: Operation::Mix {
+                    reuse: Reuse::Stateless,
+                },
+            },
+            output(tap, SCOPE),
+        ]);
+    }
+    // An output can feed another output without creating new work.
+    changes.extend([Add(NodeId(13), Output), Connect(NodeId(10), NodeId(13))]);
+    specs.push(output(NodeId(13), SCOPE));
+    control.submit(0, &changes).unwrap();
+    let mut plan = Plan::compile(control.latest(), DOMAIN, 1, &specs).unwrap();
+    let inputs = [
+        input(&plan, 0, 500, &[1.0, 0.0]),
+        input(&plan, 1, 501, &[-1.0, 0.0]),
+        input(&plan, 2, 502, &[f32::EPSILON / 4.0, 0.0]),
+    ];
+    assert_eq!(plan.stats().kernels, 2);
+    let block = plan.render(DOMAIN, 100, 1, &inputs).unwrap();
+    let get = |id| block.output(SCOPE, NodeId(id)).unwrap();
+    assert!(std::ptr::eq(get(10), get(11)));
+    assert!(std::ptr::eq(get(10), get(13)));
+    assert_eq!(get(10), &[f32::EPSILON / 4.0, 0.0]);
+    assert_eq!(get(12), &[0.0, 0.0]);
+}
+
+#[test]
+fn permission_domain_node_lifetime_and_position_fail_closed() {
+    let (mut control, _) = graph();
+    let tap = NodeId(2);
+    control
+        .submit(
+            0,
+            &[Add(SOURCE, Source), Add(tap, Output), Connect(SOURCE, tap)],
+        )
+        .unwrap();
+    let specs = [source(SOURCE, SCOPE, 500), output(tap, SCOPE)];
+    let denied = [specs[0], output(tap, Permission(8))];
+    assert!(
+        matches!(Plan::compile(control.latest(), DOMAIN, 1, &denied), Err(CompileError::Permission(tap_id)) if tap_id == tap)
+    );
+    let mut first = Plan::compile(control.latest(), DOMAIN, 1, &specs).unwrap();
+    let pcm = [0.25, -0.5];
+    let good = input(&first, 0, 500, &pcm);
+    assert!(matches!(
+        first.render(Domain(5), 100, 1, &[good]),
+        Err(RenderError::Domain)
+    ));
+    assert!(matches!(
+        first.render(DOMAIN, 101, 1, &[good]),
+        Err(RenderError::SourcePosition(SOURCE))
+    ));
+    let wrong_epoch = Input { epoch: 13, ..good };
+    assert!(matches!(
+        first.render(DOMAIN, 100, 1, &[wrong_epoch]),
+        Err(RenderError::SourcePosition(SOURCE))
+    ));
+    assert!(matches!(
+        first.render(DOMAIN, 100, 2, &[good]),
+        Err(RenderError::Block)
+    ));
+    assert!(matches!(
+        first.render(DOMAIN, u64::MAX, 1, &[good]),
+        Err(RenderError::Block)
+    ));
+    assert!(matches!(
+        first.render(DOMAIN, 100, 1, &[]),
+        Err(RenderError::SourceCount)
+    ));
+    let truncated = Input {
+        samples: &pcm[..1],
+        ..good
+    };
+    assert!(matches!(
+        first.render(DOMAIN, 100, 1, &[truncated]),
+        Err(RenderError::SourceLength(SOURCE))
+    ));
+    let inputs = [good];
+    assert!(std::ptr::eq(
+        first
+            .render(DOMAIN, 100, 1, &inputs)
+            .unwrap()
+            .output(SCOPE, tap)
+            .unwrap(),
+        &pcm[..]
+    ));
+    control
+        .submit(
+            1,
+            &[Remove(SOURCE), Add(SOURCE, Source), Connect(SOURCE, tap)],
+        )
+        .unwrap();
+    let mut replacement = Plan::compile(control.latest(), DOMAIN, 1, &specs).unwrap();
+    assert!(matches!(
+        replacement.render(DOMAIN, 100, 1, &inputs),
+        Err(RenderError::SourceBinding(SOURCE))
+    ));
+    let fresh = [input(&replacement, 0, 500, &pcm)];
+    assert!(replacement.render(DOMAIN, 100, 1, &fresh).is_ok());
+    let mut other = Plan::compile(control.latest(), Domain(5), 1, &specs).unwrap();
+    assert!(matches!(
+        other.render(Domain(5), 100, 1, &fresh),
+        Err(RenderError::SourceBinding(SOURCE))
+    ));
+}
+
+#[test]
+fn descriptors_limits_and_incompatible_edges_are_rejected_off_render() {
+    let (mut control, _) = graph();
+    let transform = NodeId(2);
+    control
+        .submit(
+            0,
+            &[
+                Add(SOURCE, Source),
+                Add(transform, Transform),
+                Connect(SOURCE, transform),
+            ],
+        )
+        .unwrap();
+    let original = source(SOURCE, SCOPE, 500);
+    let valid = gain(transform, 1.0, &[0, 1], Reuse::Stateless);
+    for frames in [0, MAX_BLOCK_FRAMES + 1, usize::MAX] {
+        assert!(matches!(
+            Plan::compile(control.latest(), DOMAIN, frames, &[original, valid]),
+            Err(CompileError::BlockLimit)
+        ));
+    }
+    assert!(
+        matches!(Plan::compile(control.latest(), DOMAIN, 1, &[original]), Err(CompileError::Missing(id)) if id == transform)
+    );
+    assert!(matches!(
+        Plan::compile(control.latest(), DOMAIN, 1, &[original, original]),
+        Err(CompileError::Duplicate(SOURCE))
+    ));
+    assert!(
+        matches!(Plan::compile(control.latest(), DOMAIN, 1, &[original, output(transform, SCOPE)]), Err(CompileError::Kind(transform_id)) if transform_id == transform)
+    );
+    for bad in [
+        gain(transform, 1.0, &[], Reuse::Stateless),
+        gain(transform, 1.0, &[2], Reuse::Stateless),
+        gain(transform, 1.0, &[0; MAX_CHANNELS + 1], Reuse::Stateless),
+        gain(transform, f32::NAN, &[0], Reuse::Stateless),
+    ] {
+        assert!(
+            matches!(Plan::compile(control.latest(), DOMAIN, 1, &[original, bad]), Err(CompileError::Descriptor(id)) if id == transform)
+        );
+    }
+}
+
+#[test]
+fn disjoint_permission_branches_and_incompatible_mix_formats() {
+    let (mut control, _) = graph();
+    let (a, b, tap_a, tap_b, mix) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5));
+    control
+        .submit(
+            0,
+            &[
+                Add(a, Source),
+                Add(b, Source),
+                Add(tap_a, Output),
+                Add(tap_b, Output),
+                Connect(a, tap_a),
+                Connect(b, tap_b),
+            ],
+        )
+        .unwrap();
+    let other = Permission(98);
+    let mut specs = vec![
+        source(a, SCOPE, 500),
+        source(b, other, 500),
+        output(tap_a, SCOPE),
+        output(tap_b, other),
+    ];
+    let mut plan = Plan::compile(control.latest(), DOMAIN, 1, &specs).unwrap();
+    let inputs = [
+        input(&plan, 0, 500, &[0.5, 0.25]),
+        input(&plan, 1, 500, &[0.25, 0.5]),
+    ];
+    assert!(matches!(
+        plan.render(DOMAIN, 100, 1, &[inputs[1], inputs[0]]),
+        Err(RenderError::SourceBinding(SOURCE))
+    ));
+    let block = plan.render(DOMAIN, 100, 1, &inputs).unwrap();
+    assert_eq!(block.output(SCOPE, tap_a), Some(inputs[0].samples));
+    assert_eq!(block.output(other, tap_b), Some(inputs[1].samples));
+    assert!(block.output(SCOPE, tap_b).is_none());
+    assert!(block.format(other, tap_a).is_none());
+
+    control
+        .submit(1, &[Add(mix, Mix), Connect(a, mix), Connect(b, mix)])
+        .unwrap();
+    specs.push(Spec {
+        node: mix,
+        permission: SCOPE,
+        operation: Operation::Mix {
+            reuse: Reuse::Stateless,
+        },
+    });
+    assert!(
+        matches!(Plan::compile(control.latest(), DOMAIN, 1, &specs), Err(CompileError::Permission(id)) if id == mix)
+    );
+    specs[1] = Spec {
+        operation: Operation::Source {
+            format: format(1),
+            anchor: plan.sources()[1].anchor,
+        },
+        ..source(b, SCOPE, 500)
+    };
+    specs[3] = output(tap_b, SCOPE);
+    assert!(
+        matches!(Plan::compile(control.latest(), DOMAIN, 1, &specs), Err(CompileError::Format(id)) if id == mix)
+    );
+}
+
+#[test]
+fn separate_playback_positions_cannot_alias_even_with_matching_operations() {
+    let (mut control, _) = graph();
+    let [a, b, c, d, tap_a, tap_b] = [1, 2, 3, 4, 5, 6].map(NodeId);
+    control
+        .submit(
+            0,
+            &[
+                Add(a, Source),
+                Add(b, Source),
+                Add(c, Transform),
+                Add(d, Transform),
+                Add(tap_a, Output),
+                Add(tap_b, Output),
+                Connect(a, c),
+                Connect(b, d),
+                Connect(c, tap_a),
+                Connect(d, tap_b),
+            ],
+        )
+        .unwrap();
+    let specs = [
+        source(a, SCOPE, 500),
+        source(b, SCOPE, 900),
+        gain(c, 0.5, &[0, 1], Reuse::Stateless),
+        gain(d, 0.5, &[0, 1], Reuse::Stateless),
+        output(tap_a, SCOPE),
+        output(tap_b, SCOPE),
+    ];
+    let mut plan = Plan::compile(control.latest(), DOMAIN, 1, &specs).unwrap();
+    let inputs = [
+        input(&plan, 0, 500, &[0.5, 0.25]),
+        input(&plan, 1, 900, &[0.25, 0.5]),
+    ];
+    assert_eq!(plan.stats().kernels, 2);
+    let block = plan.render(DOMAIN, 100, 1, &inputs).unwrap();
+    assert_eq!(block.output(SCOPE, tap_a).unwrap(), &[0.25, 0.125]);
+    assert_eq!(block.output(SCOPE, tap_b).unwrap(), &[0.125, 0.25]);
+    let stale = [
+        inputs[0],
+        Input {
+            start_frame: 500,
+            ..inputs[1]
+        },
+    ];
+    assert!(
+        matches!(plan.render(DOMAIN, 100, 1, &stale), Err(RenderError::SourcePosition(id)) if id == b)
+    );
+}
+
+#[test]
+fn max_graph_fanout_reserves_bounded_scratch_and_reuses_it_each_block() {
+    const FANS: usize = (cassist_engine::graph::MAX_NODES - 1) / 2;
+    let map = [0, 1, 0, 1, 0, 1, 0, 1];
+    let bytes = MAX_BLOCK_FRAMES * MAX_CHANNELS * size_of::<f32>();
+    for reuse in [Reuse::Stateless, Reuse::Isolated] {
+        let specs: Vec<_> = (2..2 + FANS as u64)
+            .map(|id| gain(NodeId(id), 0.5, &map, reuse))
+            .collect();
+        let mut plan = branches(&specs, MAX_BLOCK_FRAMES);
+        let expected = if reuse == Reuse::Stateless { 1 } else { FANS };
+        assert_eq!(
+            plan.stats(),
+            Stats {
+                kernels: expected,
+                scratch_bytes: expected * bytes
+            }
+        );
+        let pcm = [0.5; MAX_BLOCK_FRAMES * 2];
+        let initial_slot = {
+            let inputs = [input(&plan, 0, 500, &pcm)];
+            let block = plan.render(DOMAIN, 100, MAX_BLOCK_FRAMES, &inputs).unwrap();
+            block.output(SCOPE, NodeId(1002)).unwrap().as_ptr()
+        };
+        for index in 1..=16 {
+            let offset = index * MAX_BLOCK_FRAMES as u64;
+            let inputs = [input(&plan, 0, 500 + offset, &pcm)];
+            let block = plan
+                .render(DOMAIN, 100 + offset, MAX_BLOCK_FRAMES, &inputs)
+                .unwrap();
+            let first = block.output(SCOPE, NodeId(1002)).unwrap();
+            let last = block.output(SCOPE, NodeId(1001 + FANS as u64)).unwrap();
+            assert_eq!(first.as_ptr(), initial_slot);
+            assert_eq!(first.len(), MAX_BLOCK_FRAMES * MAX_CHANNELS);
+            assert_eq!(first, last);
+            assert_eq!(std::ptr::eq(first, last), reuse == Reuse::Stateless);
+        }
+    }
+}
+
+#[test]
+#[ignore = "elapsed-time probe; run optimized and in isolation"]
+fn processing_cost_probe() {
+    use std::{hint::black_box, time::Instant};
+
+    const FRAMES: usize = 256;
+    const BLOCKS: u64 = 10_000;
+    for fans in [1, 2, 32] {
+        for reuse in [Reuse::Isolated, Reuse::Stateless] {
+            let specs: Vec<_> = (2..2 + fans)
+                .map(|id| gain(NodeId(id), 0.5, &[1, 0], reuse))
+                .collect();
+            let mut plan = branches(&specs, FRAMES);
+            let pcm = [0.25; FRAMES * 2];
+            let start = Instant::now();
+            for block in 0..BLOCKS {
+                let offset = block * FRAMES as u64;
+                let inputs = [input(&plan, 0, 500 + offset, black_box(&pcm))];
+                let result = plan.render(DOMAIN, 100 + offset, FRAMES, &inputs).unwrap();
+                for tap in 1002..1002 + fans {
+                    black_box(result.output(SCOPE, NodeId(tap)).unwrap());
+                }
+            }
+            eprintln!(
+                "fans={fans:2} mode={reuse:?} {:?} {:.1} ns/block",
+                plan.stats(),
+                start.elapsed().as_nanos() as f64 / BLOCKS as f64
+            );
+        }
+    }
+}
