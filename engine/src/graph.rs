@@ -1,10 +1,13 @@
 //! Bounded graph topology and block-boundary publication for one render domain.
 //!
 //! One control owner serializes transactions against the latest accepted revision,
-//! including unpublished edits. One render owner borrows an immutable snapshot
-//! for a complete block. Intermediate pending revisions may be coalesced, never
-//! partially published. No graph processing, media or I/O takes place here.
+//! including unpublished edits. One render owner borrows a complete publication
+//! for a block. Intermediate pending revisions may be coalesced, never partially
+//! published. Use [`processing_graph`] to publish topology and PCM work together.
 
+use crate::processing::{
+    Block, CompileError, Domain, Input, Plan, RenderError, SourceInput, Spec, Stats,
+};
 use std::sync::{Arc, Mutex, TryLockError};
 
 pub const MAX_NODES: usize = 128;
@@ -231,17 +234,73 @@ impl Snapshot {
     }
 }
 
-#[derive(Default)]
-struct Exchange {
-    pending: Option<Arc<Snapshot>>,
-    retired: Option<Arc<Snapshot>>,
+struct Exchange<T> {
+    pending: Option<T>,
+    retired: Option<T>,
+}
+
+impl<T> Exchange<T> {
+    fn shared() -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            pending: None,
+            retired: None,
+        }))
+    }
+
+    fn publish(exchange: &Mutex<Self>, candidate: T) -> Result<(), GraphError> {
+        // Keep allocation, validation and destruction outside the lock. On
+        // any lock error the unpublished candidate is dropped by the writer.
+        let (superseded, retired) = {
+            let mut exchange = exchange.try_lock().map_err(lock_error)?;
+            (exchange.pending.replace(candidate), exchange.retired.take())
+        };
+        drop((superseded, retired));
+        Ok(())
+    }
+
+    fn collect(exchange: &Mutex<Self>) -> Result<(), GraphError> {
+        let retired = exchange.try_lock().map_err(lock_error)?.retired.take();
+        drop(retired);
+        Ok(())
+    }
+
+    fn activate(exchange: &Mutex<Self>, current: &mut T) {
+        if let Ok(mut exchange) = exchange.try_lock() {
+            if exchange.retired.is_none() {
+                if let Some(candidate) = exchange.pending.take() {
+                    exchange.retired = Some(std::mem::replace(current, candidate));
+                }
+            }
+        }
+    }
+}
+
+fn prepare(latest: &Snapshot, expected: u64, changes: &[Change]) -> Result<Snapshot, GraphError> {
+    if expected != latest.revision() {
+        return Err(GraphError::Stale {
+            expected,
+            actual: latest.revision(),
+        });
+    }
+    if changes.len() > MAX_CHANGES {
+        return Err(GraphError::ChangeLimit);
+    }
+    let revision = expected
+        .checked_add(1)
+        .ok_or(GraphError::RevisionExhausted)?;
+    let mut candidate = latest.candidate(revision);
+    for &change in changes {
+        candidate.apply(change)?;
+    }
+    candidate.validate()?;
+    Ok(candidate)
 }
 
 /// Single writer; callers that handle concurrent edits must serialize their
 /// calls here. Revision comparison happens after serialization, not before.
 pub struct Control {
     latest: Arc<Snapshot>,
-    exchange: Arc<Mutex<Exchange>>,
+    exchange: Arc<Mutex<Exchange<Arc<Snapshot>>>>,
 }
 
 impl Control {
@@ -257,43 +316,16 @@ impl Control {
     /// Commit one transaction or reject it without changing accepted state.
     /// A transaction can refer to pending nodes, not only rendered nodes.
     pub fn submit(&mut self, expected: u64, changes: &[Change]) -> Result<u64, GraphError> {
-        if expected != self.revision() {
-            return Err(GraphError::Stale {
-                expected,
-                actual: self.revision(),
-            });
-        }
-        if changes.len() > MAX_CHANGES {
-            return Err(GraphError::ChangeLimit);
-        }
-        let revision = expected
-            .checked_add(1)
-            .ok_or(GraphError::RevisionExhausted)?;
-        let mut candidate = self.latest.candidate(revision);
-        for &change in changes {
-            candidate.apply(change)?;
-        }
-        candidate.validate()?;
-        let candidate = Arc::new(candidate);
-        // Keep allocation, validation and destruction outside the exchange lock.
-        let (superseded, retired) = {
-            let mut exchange = self.exchange.try_lock().map_err(lock_error)?;
-            (
-                exchange.pending.replace(Arc::clone(&candidate)),
-                exchange.retired.take(),
-            )
-        };
+        let candidate = Arc::new(prepare(&self.latest, expected, changes)?);
+        Exchange::publish(&self.exchange, Arc::clone(&candidate))?;
         self.latest = candidate;
-        drop((superseded, retired));
-        Ok(revision)
+        Ok(self.revision())
     }
 
     /// Call from the control loop, even when there are no more edits. It takes
     /// retired snapshots only after the render owner has finished their block.
     pub fn collect_retired(&mut self) -> Result<(), GraphError> {
-        let retired = self.exchange.try_lock().map_err(lock_error)?.retired.take();
-        drop(retired);
-        Ok(())
+        Exchange::collect(&self.exchange)
     }
 }
 
@@ -308,7 +340,7 @@ fn lock_error<T>(error: TryLockError<T>) -> GraphError {
 /// boundary call. Drop this owner only after the render thread has quiesced.
 pub struct Render {
     current: Arc<Snapshot>,
-    exchange: Arc<Mutex<Exchange>>,
+    exchange: Arc<Mutex<Exchange<Arc<Snapshot>>>>,
 }
 
 impl Render {
@@ -320,15 +352,7 @@ impl Render {
     /// poisoned, continue the previous complete plan. No allocation, graph
     /// destruction, waiting, reference-count increments or retry loops here.
     pub fn begin_block(&mut self) -> &Snapshot {
-        if let Ok(mut exchange) = self.exchange.try_lock() {
-            let exchange = &mut *exchange;
-            if let (None, Some(_)) = (&exchange.retired, &exchange.pending) {
-                exchange.retired = exchange
-                    .pending
-                    .take()
-                    .map(|candidate| std::mem::replace(&mut self.current, candidate));
-            }
-        }
+        Exchange::activate(&self.exchange, &mut self.current);
         &self.current
     }
 }
@@ -336,7 +360,7 @@ impl Render {
 /// Create one graph domain (revision zero, the empty plan).
 pub fn graph() -> (Control, Render) {
     let current = Arc::new(Snapshot::empty());
-    let exchange = Arc::new(Mutex::new(Exchange::default()));
+    let exchange = Exchange::shared();
     (
         Control {
             latest: Arc::clone(&current),
@@ -344,6 +368,160 @@ pub fn graph() -> (Control, Render) {
         },
         Render { current, exchange },
     )
+}
+
+/// An entire processing transaction failed. Neither error accepts a revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessingSubmitError {
+    Graph(GraphError),
+    Compile(CompileError),
+}
+
+struct Prepared {
+    snapshot: Arc<Snapshot>,
+    plan: Plan,
+}
+
+/// Single writer for a graph with mandatory PCM plans. Serialize writers here
+/// and call [`Self::collect_retired`] periodically even without edits.
+pub struct ProcessingControl {
+    latest: Arc<Snapshot>,
+    exchange: Arc<Mutex<Exchange<Box<Prepared>>>>,
+    domain: Domain,
+    max_frames: usize,
+}
+
+impl ProcessingControl {
+    pub fn latest(&self) -> &Snapshot {
+        &self.latest
+    }
+
+    /// Latest accepted revision, which may be ahead of the visible revision.
+    pub fn revision(&self) -> u64 {
+        self.latest.revision()
+    }
+
+    /// Apply changes and compile the complete descriptor set for the resulting
+    /// topology before accepting either. An empty change list updates only the
+    /// descriptors but still advances the revision and replaces source bindings.
+    /// No detached plan or caller-asserted snapshot identity is accepted.
+    pub fn submit(
+        &mut self,
+        expected: u64,
+        changes: &[Change],
+        specs: &[Spec<'_>],
+    ) -> Result<u64, ProcessingSubmitError> {
+        let snapshot = Arc::new(
+            prepare(&self.latest, expected, changes).map_err(ProcessingSubmitError::Graph)?,
+        );
+        let plan = Plan::compile(&snapshot, self.domain, self.max_frames, specs)
+            .map_err(ProcessingSubmitError::Compile)?;
+        let candidate = Box::new(Prepared {
+            snapshot: Arc::clone(&snapshot),
+            plan,
+        });
+        Exchange::publish(&self.exchange, candidate).map_err(ProcessingSubmitError::Graph)?;
+        self.latest = snapshot;
+        Ok(self.revision())
+    }
+
+    /// Release both the retired topology and processing storage on control.
+    pub fn collect_retired(&mut self) -> Result<(), GraphError> {
+        Exchange::collect(&self.exchange)
+    }
+}
+
+/// Single render owner. Stop render work and drop off the real-time path.
+pub struct ProcessingRender {
+    current: Box<Prepared>,
+    exchange: Arc<Mutex<Exchange<Box<Prepared>>>>,
+    domain: Domain,
+}
+
+impl ProcessingRender {
+    /// Inspect the visible topology without attempting publication.
+    pub fn current(&self) -> &Snapshot {
+        &self.current.snapshot
+    }
+
+    /// Once per output block, attempt one nonblocking activation. On contention,
+    /// poison, or occupied retirement, keep using the previous complete pair.
+    pub fn begin_block(&mut self) -> ProcessingBlock<'_> {
+        Exchange::activate(&self.exchange, &mut self.current);
+        ProcessingBlock {
+            prepared: &mut self.current,
+            domain: self.domain,
+        }
+    }
+}
+
+/// One boundary's matched topology and processing plan. Consumes the handle to
+/// render once. Neither it nor the PCM borrow can survive a later boundary.
+///
+/// ```compile_fail
+/// use cassist_engine::{graph::processing_graph, processing::Domain};
+/// let (_, mut render) = processing_graph(Domain(1), 1).unwrap();
+/// let pcm = render.begin_block().render(0, 1, &[]).unwrap();
+/// render.begin_block(); // Cannot retire scratch while PCM is borrowed.
+/// drop(pcm);
+/// ```
+pub struct ProcessingBlock<'a> {
+    prepared: &'a mut Prepared,
+    domain: Domain,
+}
+
+impl<'a> ProcessingBlock<'a> {
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.prepared.snapshot
+    }
+
+    /// Supply verified input PCM in this order, with these exact tokens.
+    pub fn sources(&self) -> &[SourceInput] {
+        self.prepared.plan.sources()
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.prepared.plan.stats()
+    }
+
+    /// Render at the caller's programme coordinate. No clock is advanced here.
+    pub fn render(
+        self,
+        start_frame: u64,
+        frames: usize,
+        inputs: &'a [Input<'a>],
+    ) -> Result<Block<'a>, RenderError> {
+        self.prepared
+            .plan
+            .render(self.domain, start_frame, frames, inputs)
+    }
+}
+
+/// Create a PCM-processing graph with fixed domain and block capacity. Revision
+/// zero is a matched empty topology and empty plan, with no taps.
+pub fn processing_graph(
+    domain: Domain,
+    max_frames: usize,
+) -> Result<(ProcessingControl, ProcessingRender), CompileError> {
+    let latest = Arc::new(Snapshot::empty());
+    let plan = Plan::compile(&latest, domain, max_frames, &[])?;
+    let exchange = Exchange::shared();
+    Ok((
+        ProcessingControl {
+            latest: Arc::clone(&latest),
+            exchange: Arc::clone(&exchange),
+            domain,
+            max_frames,
+        },
+        ProcessingRender {
+            current: Box::new(Prepared {
+                snapshot: latest,
+                plan,
+            }),
+            exchange,
+            domain,
+        },
+    ))
 }
 
 #[cfg(test)]

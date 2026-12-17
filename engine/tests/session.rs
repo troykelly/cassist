@@ -159,6 +159,88 @@ fn ambience_replaces_primary_and_cancel_resumes_without_clock_reset() {
 }
 
 #[test]
+fn recovery_counts_nonzero_primary_gain_even_when_the_mix_cancels() {
+    let mut l = limits(1, 8);
+    l.recovery_frames = frames(4);
+    let mut s = Session::new(l, 0).unwrap();
+    let owner = s.id();
+    let cohort = s.arm(owner, n(1)).unwrap();
+    let epoch = s.select(owner, 80).unwrap();
+    let local = LocalAmbience::from_approved_input(owner).unwrap();
+    let timer = s.schedule(owner, 2, frames(2), Some(local)).unwrap();
+    let mut out = [0.; 4];
+    let transition = s
+        .render(
+            owner,
+            Some(Input {
+                epoch,
+                start_frame: 80,
+                samples: &[1.; 4],
+            }),
+            [Some(local.block(0, &[-1.; 4])), None],
+            &mut out,
+        )
+        .unwrap();
+    assert_eq!(transition.primary_frames, 2);
+    s.presented(owner, cohort, 0, transition.frames).unwrap();
+    let baseline = s.checkpoint().unwrap();
+    assert_eq!(
+        (baseline.confirmed_frames, baseline.next_source_frame),
+        (2, 82)
+    );
+    s.cancel_timer(owner, timer).unwrap();
+    let recovery = s
+        .render(
+            owner,
+            Some(Input {
+                epoch,
+                start_frame: 82,
+                samples: &[1.; 4],
+            }),
+            [Some(local.block(4, &[-1.; 4])), None],
+            &mut out,
+        )
+        .unwrap();
+    assert_eq!(recovery.frames, 4..8);
+    assert_eq!(recovery.primary_frames, 4);
+    assert_eq!(out, [-1., -0.5, 0., 0.5]);
+    assert_eq!(s.checkpoint(), Some(baseline));
+
+    // At frame 4 primary gain is zero: evidence advances the programme only.
+    s.presented(owner, cohort, 0, 4..5).unwrap();
+    assert_eq!(s.checkpoint(), Some(baseline));
+    s.presented(owner, cohort, 0, 5..6).unwrap();
+    assert_eq!(s.checkpoint().unwrap().confirmed_frames, 3);
+    // At frame 6 the gains are both 0.5. Opposing PCM sums to zero, but
+    // primary was not muted, so this is still an eligible primary frame.
+    s.presented(owner, cohort, 0, 6..7).unwrap();
+    let cancelled_sample = s.checkpoint().unwrap();
+    assert_eq!(
+        (
+            cancelled_sample.confirmed_frames,
+            cancelled_sample.next_source_frame
+        ),
+        (4, 85)
+    );
+    s.presented(owner, cohort, 0, 7..8).unwrap();
+    let confirmed = s.checkpoint().unwrap();
+    assert_eq!(confirmed.confirmed_frames - baseline.confirmed_frames, 3);
+    assert_eq!(confirmed.next_source_frame, 86);
+    s.render(
+        owner,
+        Some(Input {
+            epoch,
+            start_frame: 86,
+            samples: &[1.; 4],
+        }),
+        [None, None],
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(out, [1.; 4]);
+}
+
+#[test]
 fn missing_ambience_after_transition_stops_at_first_missing_frame() {
     let mut s = Session::new(limits(1, 8), 50).unwrap();
     let owner = s.id();

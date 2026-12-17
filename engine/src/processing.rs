@@ -193,7 +193,8 @@ struct Port {
 }
 
 /// One control-compiled plan and its exclusive render scratch. No buffers
-/// escape a block borrow. Snapshot/plan pair publication is the caller's job.
+/// escape a block borrow. For atomic graph/plan publication, use
+/// [`crate::graph::processing_graph`] rather than pairing detached plans by revision.
 pub struct Plan {
     domain: Domain,
     revision: u64,
