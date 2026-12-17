@@ -2,6 +2,8 @@
 
 This engine slice joins the [programme timeline](README.md), [sleep timer](sleep-timer.md) and [announcement deck](announcement.md) for [#9](https://github.com/troykelly/cassist/issues/9), [#25](https://github.com/troykelly/cassist/issues/25) and [#26](https://github.com/troykelly/cassist/issues/26). It is a Rust integration boundary, not a daemon, transport or local HTTP endpoint.
 
+For shared local L16 output, use the [session output binding](session-output.md).
+
 ## Clock and render order
 
 A dispatcher owns one `session::Session` per active sync domain and serializes calls at render boundaries. It chooses one nonzero PCM format and one starting programme frame, and keeps both across selects, seeks, pauses, underruns and receiver outages. On a new session, use a new owner; if the surrounding domain remains live, supply its existing render frontier, not zero. Frames are half-open, mono or interleaved multichannel; sample rate is frames per second. The module never consults wall time. Time-to-frame and wire timestamp mapping, drift estimates and device scheduling remain outside this boundary. The timer receives a programme frame deadline, not a source position or wall timestamp.
