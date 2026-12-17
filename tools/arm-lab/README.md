@@ -35,28 +35,38 @@ frequency cap, or a simulation of Pi memory bandwidth. Virtual address space is
 not RSS or a shared memory budget across workers. Only the owned process group
 is signalled if a test exceeds the timeout or the runner receives a keyboard
 interrupt. `wait4` reports whole-process CPU time, peak RSS (including its brief
-Python pre-exec phase) and scheduler context switches, not precise Rust RSS,
-allocations, CPU cycles or wakeups. No CPU governor, cgroup, scheduler, hardware,
-or routing settings are changed.
+Python pre-exec phase) and scheduler context switches. The Python high-water
+mark (~11 MiB here) sets a measurement floor. Each RSS is a single whole-process
+value, including setup and both modes, not a per-mode RSS comparison or a precise
+Rust memory reading. Context switches are not wakeups; neither allocation counts
+nor cycles are measured. No CPU governor, cgroup, scheduler, hardware, or routing
+settings are changed.
 
 ## What to compare
 
 - **Timeline:** same PCM render and loop with presentation tracking off/on;
   1/2/16 synthetic sinks, 1M blocks × 5 alternating pairs, 480 stereo frames at
-  nominal 48 kHz, 32 history blocks. Observations are synthetic, not audible.
+  nominal 48 kHz, 32 history blocks. Report medians across the five runs per
+  mode. Observations are synthetic, not audible.
 - **Graph:** read the existing snapshot vs check for a pending plan on a block
-  boundary, without pending edits; 5M calls × 3 pairs. Graph reclamation is a
-  separate test, not timed by this comparison.
+  boundary, without pending edits; 5M calls × 3 pairs, baseline first in all
+  three pairs. Report the ranges of loop means. Graph reclamation is a separate
+  test, not timed by this comparison.
 - **PCM reuse:** isolated vs shared equivalent gains with the same tap work;
-  1/2/32 taps, 10k blocks, 256 stereo frames at nominal 48 kHz. This measures
-  PCM kernels and lookup, not decoder/encoder reuse or active fades.
+  1/2/32 taps, 10k blocks, 256 stereo frames at nominal 48 kHz. One run per
+  cell, fixed order (isolated, then shared; increasing taps); report each loop
+  mean, not medians. This measures PCM kernels and lookup, not decoder/encoder
+  reuse or active fades.
 - **File ingest:** render identical PCM from decoded memory vs reading and
   decoding a warm, locally generated PCM16 WAV, 4,096 blocks × 8 passes × 5
-  alternating pairs, 480 stereo frames at 48 kHz. Both modes keep the decoded
-  baseline buffer allocated; fixture generation, validation, initial WAV parse,
+  alternating pairs, 480 stereo frames at 48 kHz. Report medians across five
+  runs per mode. Both modes retain the same decoded baseline buffer (~15 MiB)
+  and live WAV descriptor. Fixture generation, validation, initial WAV parse,
   selection, and teardown are outside the timed loop. Unlink while the granted
-  descriptor is live, verify every decoded sample and exact EOF in a warmup
-  pass, then check that the descriptor count falls by one when dropped. The
+  descriptor is live, verify every decoded sample and exact EOF in an untimed
+  warmup pass, and check only the last rendered output block per pass outside
+  the measured interval. Then check that the descriptor count falls by one
+  when dropped. The
   file reads happen serially *before* render, not on a real-time thread. Cold
   storage, worker scheduling, I/O cancellation, and a real sink are untested.
 
@@ -76,6 +86,18 @@ zero tests. For unit tests, use the full module-qualified test name.
 | Announcements | `--test announcement`; `--test announcement_cost --ignored measure_announcement_cost --repeat 3` |
 | Audiobookshelf progress | `--test abs_progress`; `--test abs_progress --ignored abs_progress_cost_probe` |
 | Sleep timer | `--test sleep_timer`; `--test sleep_timer_cost --ignored stereo_timer_cost --repeat 3` |
+
+The attachment probe always times 5M idle boundaries first, then 100k prepared
+plan swaps, three pairs per process. The RTP cost probe alternates 100k-block
+loops (baseline always first) three times per process; 240 stereo frames at
+48 kHz, PCM copy vs in-memory packetize/insert/pull (no socket). Announcements
+report medians across five runs per mode, rotating which mode goes first; two
+active overlays include admission, playback and release. ABS reports medians
+across five pairs with alternating first mode, 1M blocks of 480 stereo frames
+at 48 kHz, presentation tracking active in both modes. Sleep timer reports
+medians of seven 20k-block runs per mode (480 stereo frames/block), with modes
+in fixed copy/idle/fade/crossfade order. A `--repeat` starts a fresh process each
+time; it does not change a probe's internal ordering.
 
 RTP is a software loopback: IPv4 multicast on the loopback interface at TTL 0,
 covering packet delivery, stall/rejoin and socket teardown in the test. No Cast,

@@ -111,6 +111,26 @@ def run(tmp, executable, cpu, memory, timeout, output=None):
         raise RuntimeError(f'workload failed (status {status})')
 
 
+def test_args(tmp, executable, cpu, memory, timeout, selected=None, ignored=False):
+    # Libtest exits successfully on zero matches. List using the same filters
+    # before running; subtract ignored entries from the default suite listing.
+    selection = (['--exact', selected, '--ignored' if ignored else '--include-ignored']
+                 if selected is not None else [])
+    def list_tests(filters):
+        with tempfile.TemporaryFile(dir=tmp) as result:
+            run(tmp, [executable, '--list', *filters], cpu, memory, timeout, result)
+            result.seek(0)
+            return {line for line in result.read().decode().splitlines() if line.endswith(': test')}
+
+    entries = list_tests(selection)
+    if selected is not None:
+        if f'{selected}: test' not in entries:
+            raise ValueError(f'no matching test for selector: {selected}')
+    elif not entries.difference(list_tests(['--ignored'])):
+        raise ValueError('test target contains no non-ignored tests')
+    return ['--nocapture', '--test-threads=1', *selection]
+
+
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--repo', type=Path, default=Path.cwd(), help='trusted source checkout')
@@ -159,17 +179,7 @@ def main():
 
         def test(kind, target_name, selected=None, ignored=False, repeat=1):
             executable = build(tmp, env, kind, target_name)
-            args = ['--nocapture', '--test-threads=1']
-            if selected:
-                # Check selection explicitly: libtest silently succeeds with zero tests.
-                selection = ['--exact', selected, '--ignored' if ignored else '--include-ignored']
-                with tempfile.TemporaryFile(dir=tmp) as result:
-                    run(tmp, [executable, '--list', *selection], cpu, memory, a.timeout, result)
-                    result.seek(0)
-                    entries = result.read().decode().splitlines()
-                if f'{selected}: test' not in entries:
-                    raise ValueError(f'no matching test for selector: {selected}')
-                args += selection
+            args = test_args(tmp, executable, cpu, memory, a.timeout, selected, ignored)
             for i in range(repeat):
                 measure(f'{target_name} {selected or "suite"} ({i + 1}/{repeat})', executable, *args)
 
