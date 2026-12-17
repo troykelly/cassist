@@ -1,0 +1,1213 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "cassist local control API",
+    "version": "1.0.0",
+    "description": "Contract only; no service is included. Conformance requires both schema validation and semantic validation of every value, including raw HTTP and generated-client decoded values. Reject invalid IDs and data before use. Enforce resource identity against the requested path (and creation Location against receipt), unique queue IDs and active-entry membership, an increasing programme frame interval using exact integer comparison, evidence generation matching now-playing selection and current evidence matching the control snapshot/revision, and unique ordered cursor events exclusive of the request cursor with correct nextCursor. Validate the complete accepted graph for node identity, input arity and absence of cycles. Validate canonical origin and pin trust independently of transport discovery before using a grant. Generated data models alone do not guarantee these checks. See README.md for reference validators, TLS trust, authorization, ordering and retry semantics."
+  },
+  "servers": [
+    {
+      "url": "https://engine.invalid",
+      "description": "Placeholder. Use only the authenticated local engine origin."
+    }
+  ],
+  "security": [{"localBearer": []}],
+  "paths": {
+    "/v1/pairing": {
+      "post": {
+        "operationId": "exchangePairingGrant",
+        "summary": "Exchange a local pairing grant",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PairingRequest"}}}
+        },
+        "responses": {
+          "201": {
+            "description": "Controller credential created.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PairingResponse"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "403": {"$ref": "#/components/responses/InvalidGrant"},
+          "413": {"$ref": "#/components/responses/Problem413"},
+          "415": {"$ref": "#/components/responses/Problem415"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
+    },
+    "/v1/capabilities": {
+      "get": {
+        "operationId": "getCapabilities",
+        "summary": "Read effective local capabilities",
+        "responses": {
+          "200": {
+            "description": "Capabilities for the current credential.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Capabilities"}}}
+          },
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
+    },
+    "/v1/sessions": {
+      "get": {
+        "operationId": "listSessions",
+        "summary": "List visible sessions",
+        "responses": {
+          "200": {
+            "description": "Visible session IDs.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SessionList"}}}
+          },
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      },
+      "post": {
+        "operationId": "createSession",
+        "summary": "Create a stopped session",
+        "parameters": [
+          {"$ref": "#/components/parameters/Idempotency"},
+          {"$ref": "#/components/parameters/EngineInstance"}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateSession"}}}
+        },
+        "responses": {
+          "201": {
+            "description": "Session created.",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/CacheControl"},
+              "Location": {"$ref": "#/components/headers/Location"}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/WriteReceipt"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "403": {"$ref": "#/components/responses/Problem403"},
+          "404": {"$ref": "#/components/responses/Problem404"},
+          "409": {"$ref": "#/components/responses/Problem409"},
+          "413": {"$ref": "#/components/responses/Problem413"},
+          "415": {"$ref": "#/components/responses/Problem415"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
+    },
+    "/v1/sessions/{sessionId}": {
+      "get": {
+        "operationId": "getSession",
+        "summary": "Read a session control snapshot",
+        "parameters": [{"$ref": "#/components/parameters/SessionId"}],
+        "responses": {
+          "200": {
+            "description": "Atomic snapshot with its event cursor.",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/CacheControl"},
+              "ETag": {"$ref": "#/components/headers/ETag"}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Session"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "404": {"$ref": "#/components/responses/Problem404"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      },
+      "post": {
+        "operationId": "applySessionCommand",
+        "summary": "Apply one atomic session command",
+        "parameters": [
+          {"$ref": "#/components/parameters/SessionId"},
+          {"$ref": "#/components/parameters/IfMatch"},
+          {"$ref": "#/components/parameters/Idempotency"}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Command"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Command committed; this does not prove presentation.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/WriteReceipt"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "403": {"$ref": "#/components/responses/Problem403"},
+          "404": {"$ref": "#/components/responses/Problem404"},
+          "409": {"$ref": "#/components/responses/Problem409"},
+          "412": {"$ref": "#/components/responses/Problem412"},
+          "413": {"$ref": "#/components/responses/Problem413"},
+          "415": {"$ref": "#/components/responses/Problem415"},
+          "428": {"$ref": "#/components/responses/Problem428"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      },
+      "delete": {
+        "operationId": "deleteSession",
+        "summary": "Retire a stopped session",
+        "parameters": [
+          {"$ref": "#/components/parameters/SessionId"},
+          {"$ref": "#/components/parameters/IfMatch"},
+          {"$ref": "#/components/parameters/Idempotency"}
+        ],
+        "responses": {
+          "204": {
+            "description": "Session retired.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "403": {"$ref": "#/components/responses/Problem403"},
+          "404": {"$ref": "#/components/responses/Problem404"},
+          "409": {"$ref": "#/components/responses/Problem409"},
+          "412": {"$ref": "#/components/responses/Problem412"},
+          "413": {"$ref": "#/components/responses/Problem413"},
+          "415": {"$ref": "#/components/responses/Problem415"},
+          "428": {"$ref": "#/components/responses/Problem428"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
+    },
+    "/v1/sessions/{sessionId}/changes": {
+      "get": {
+        "operationId": "getSessionChanges",
+        "summary": "Read a bounded page of control changes",
+        "parameters": [{"$ref": "#/components/parameters/SessionId"}, {"$ref": "#/components/parameters/After"}],
+        "responses": {
+          "200": {
+            "description": "Events strictly after the requested cursor.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Changes"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "404": {"$ref": "#/components/responses/Problem404"},
+          "410": {"$ref": "#/components/responses/Problem410"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
+    },
+    "/v1/devices": {
+      "get": {
+        "operationId": "listDevices",
+        "summary": "Discover visible devices, sinks and target sets",
+        "responses": {
+          "200": {
+            "description": "Successful response.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Devices"}}}
+          },
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
+    },
+    "/v1/sources": {
+      "get": {
+        "operationId": "listSources",
+        "summary": "List a page of visible engine source references",
+        "parameters": [{"$ref": "#/components/parameters/SourceCursor"}],
+        "responses": {
+          "200": {
+            "description": "Successful response.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Sources"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "410": {"$ref": "#/components/responses/Problem410"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
+    },
+    "/v1/graphs/{graphId}": {
+      "get": {
+        "operationId": "getGraph",
+        "summary": "Read the accepted graph snapshot",
+        "parameters": [{"$ref": "#/components/parameters/GraphId"}],
+        "responses": {
+          "200": {
+            "description": "Successful response.",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/CacheControl"},
+              "ETag": {"$ref": "#/components/headers/ETag"}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Graph"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "404": {"$ref": "#/components/responses/Problem404"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      },
+      "put": {
+        "operationId": "replaceGraphInputs",
+        "summary": "Replace the complete ordered input table",
+        "parameters": [
+          {"$ref": "#/components/parameters/GraphId"},
+          {"$ref": "#/components/parameters/IfMatch"},
+          {"$ref": "#/components/parameters/Idempotency"},
+          {"$ref": "#/components/parameters/EngineInstance"}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GraphEdit"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GraphReceipt"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "403": {"$ref": "#/components/responses/Problem403"},
+          "404": {"$ref": "#/components/responses/Problem404"},
+          "409": {"$ref": "#/components/responses/Problem409"},
+          "412": {"$ref": "#/components/responses/Problem412"},
+          "413": {"$ref": "#/components/responses/Problem413"},
+          "415": {"$ref": "#/components/responses/Problem415"},
+          "428": {"$ref": "#/components/responses/Problem428"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
+    },
+    "/v1/sessions/{sessionId}/now-playing": {
+      "get": {
+        "operationId": "getNowPlaying",
+        "summary": "Read selected content and presentation evidence",
+        "parameters": [{"$ref": "#/components/parameters/SessionId"}],
+        "responses": {
+          "200": {
+            "description": "Evidence at an observed control revision.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Status"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "404": {"$ref": "#/components/responses/Problem404"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "localBearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "Opaque",
+        "description": "Local credential obtained through pairing over authenticated TLS."
+      }
+    },
+    "parameters": {
+      "SessionId": {
+        "name": "sessionId",
+        "in": "path",
+        "required": true,
+        "schema": {"$ref": "#/components/schemas/Id"}
+      },
+      "IfMatch": {
+        "name": "If-Match",
+        "in": "header",
+        "required": true,
+        "description": "Exactly one strong ETag from this session.",
+        "schema": {"$ref": "#/components/schemas/RevisionTag"}
+      },
+      "Idempotency": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": true,
+        "description": "One random lower-case version 4 UUID per intended write.",
+        "schema": {"$ref": "#/components/schemas/IdempotencyKey"}
+      },
+      "After": {
+        "name": "after",
+        "in": "query",
+        "required": true,
+        "description": "Exclusive cursor from session snapshot or previous change page.",
+        "schema": {"$ref": "#/components/schemas/Cursor"}
+      },
+      "EngineInstance": {
+        "name": "Engine-Instance",
+        "in": "header",
+        "required": true,
+        "description": "Engine instance from capabilities, to prevent creation retries across restarts.",
+        "schema": {"$ref": "#/components/schemas/Id"}
+      },
+      "SourceCursor": {
+        "name": "after",
+        "in": "query",
+        "required": false,
+        "schema": {"$ref": "#/components/schemas/Cursor"}
+      },
+      "GraphId": {"name": "graphId", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/Id"}}
+    },
+    "headers": {
+      "CacheControl": {
+        "description": "Do not store this response.",
+        "required": true,
+        "schema": {"type": "string", "enum": ["no-store"]}
+      },
+      "ETag": {
+        "description": "Strong validator of this accepted resource representation.",
+        "required": true,
+        "schema": {"$ref": "#/components/schemas/RevisionTag"}
+      },
+      "Location": {
+        "description": "Relative path to the newly created session.",
+        "required": true,
+        "schema": {"type": "string", "pattern": "^/v1/sessions/[A-Za-z0-9_-]{1,64}(?![\\s\\S])", "maxLength": 77}
+      },
+      "Authenticate": {
+        "description": "Bearer authentication challenge.",
+        "required": true,
+        "schema": {"type": "string", "enum": ["Bearer realm=\"cassist-local\""]}
+      },
+      "RetryAfter": {
+        "description": "Minimum delay before retry, in seconds. On the wire use one canonical ASCII decimal integer from 1 through 86400, without sign, leading zeros or date syntax.",
+        "required": true,
+        "schema": {"type": "integer", "minimum": 1, "maximum": 86400}
+      }
+    },
+    "responses": {
+      "Problem400": {
+        "description": "Invalid request syntax, value or header.",
+        "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem400"}}}
+      },
+      "Problem401": {
+        "description": "Missing, invalid, expired or revoked bearer credential.",
+        "headers": {
+          "Cache-Control": {"$ref": "#/components/headers/CacheControl"},
+          "WWW-Authenticate": {"$ref": "#/components/headers/Authenticate"}
+        },
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem401"}}}
+      },
+      "Problem403": {
+        "description": "The credential does not permit the operation.",
+        "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem403"}}}
+      },
+      "Problem404": {
+        "description": "The session, target set or source is absent or not visible.",
+        "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem404"}}}
+      },
+      "Problem409": {
+        "description": "Write conflicts with current state, limits, capability support, engine instance or idempotency key.",
+        "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem409"}}}
+      },
+      "Problem410": {
+        "description": "The cursor is no longer replayable for this session.",
+        "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem410"}}}
+      },
+      "Problem412": {
+        "description": "If-Match does not match the current revision.",
+        "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem412"}}}
+      },
+      "Problem413": {
+        "description": "Request body exceeds the byte limit.",
+        "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem413"}}}
+      },
+      "Problem415": {
+        "description": "Request media type or content coding is not supported.",
+        "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem415"}}}
+      },
+      "Problem428": {
+        "description": "If-Match was omitted.",
+        "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem428"}}}
+      },
+      "Problem429": {
+        "description": "Request or retained idempotency records exceed a budget.",
+        "headers": {
+          "Cache-Control": {"$ref": "#/components/headers/CacheControl"},
+          "Retry-After": {"$ref": "#/components/headers/RetryAfter"}
+        },
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem429"}}}
+      },
+      "Problem503": {
+        "description": "The operation is temporarily unavailable.",
+        "headers": {
+          "Cache-Control": {"$ref": "#/components/headers/CacheControl"},
+          "Retry-After": {"$ref": "#/components/headers/RetryAfter"}
+        },
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem503"}}}
+      },
+      "InvalidGrant": {
+        "description": "Pairing grant is invalid, expired or used.",
+        "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/InvalidGrantProblem"}}}
+      }
+    },
+    "schemas": {
+      "Id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])", "maxLength": 64},
+      "Cursor": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}(?![\\s\\S])", "maxLength": 128},
+      "RevisionTag": {"type": "string", "pattern": "^\"[A-Za-z0-9_-]{1,64}\"(?![\\s\\S])", "maxLength": 66},
+      "IdempotencyKey": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])",
+        "maxLength": 36
+      },
+      "Secret": {"type": "string", "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048](?![\\s\\S])", "maxLength": 43},
+      "Permission": {"type": "string", "enum": ["read", "control"]},
+      "PairingRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["grant", "retryNonce"],
+        "properties": {
+          "grant": {"$ref": "#/components/schemas/Secret"},
+          "retryNonce": {"$ref": "#/components/schemas/Secret"}
+        }
+      },
+      "PairingResponse": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["controllerId", "accessToken", "tokenType", "expiresAtUnixSeconds", "permission"],
+        "properties": {
+          "controllerId": {"$ref": "#/components/schemas/Id"},
+          "accessToken": {"$ref": "#/components/schemas/Secret"},
+          "tokenType": {"type": "string", "enum": ["Bearer"]},
+          "permission": {"$ref": "#/components/schemas/Permission"},
+          "expiresAtUnixSeconds": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
+        }
+      },
+      "FeatureState": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64,
+        "pattern": "^[a-z][a-z0-9_]{0,63}(?![\\s\\S])",
+        "description": "Known: unsupported, unavailable, available. Treat other values as unsupported."
+      },
+      "Capabilities": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+          "engineInstance",
+          "permission",
+          "features",
+          "targetSetIds",
+          "maxSessions",
+          "maxQueueEntries",
+          "graphIds"
+        ],
+        "properties": {
+          "engineInstance": {"$ref": "#/components/schemas/Id"},
+          "permission": {"$ref": "#/components/schemas/Permission"},
+          "features": {
+            "type": "object",
+            "additionalProperties": {"$ref": "#/components/schemas/FeatureState"},
+            "required": ["sessionControl", "queueEditing", "seek", "presentationEvidence", "graphEditing"],
+            "properties": {
+              "sessionControl": {"$ref": "#/components/schemas/FeatureState"},
+              "queueEditing": {"$ref": "#/components/schemas/FeatureState"},
+              "seek": {"$ref": "#/components/schemas/FeatureState"},
+              "presentationEvidence": {"$ref": "#/components/schemas/FeatureState"},
+              "graphEditing": {"$ref": "#/components/schemas/FeatureState"}
+            },
+            "maxProperties": 32
+          },
+          "targetSetIds": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Id"},
+            "maxItems": 32,
+            "uniqueItems": true
+          },
+          "maxSessions": {"type": "integer", "minimum": 1, "maximum": 32},
+          "maxQueueEntries": {"type": "integer", "minimum": 1, "maximum": 128},
+          "graphIds": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Id"},
+            "maxItems": 16,
+            "uniqueItems": true
+          }
+        }
+      },
+      "SessionList": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["sessionIds"],
+        "properties": {
+          "sessionIds": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Id"},
+            "maxItems": 32,
+            "uniqueItems": true
+          }
+        }
+      },
+      "CreateSession": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["targetSetId"],
+        "properties": {"targetSetId": {"$ref": "#/components/schemas/Id"}}
+      },
+      "QueueEntry": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["id", "sourceId"],
+        "properties": {"id": {"$ref": "#/components/schemas/Id"}, "sourceId": {"$ref": "#/components/schemas/Id"}}
+      },
+      "Session": {
+        "description": "Validate that queue entry IDs are unique, any active entry belongs to the queue, and id matches the requested session. The optional authorization hint is not a write precondition or permission grant.",
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["id", "targetSetId", "commandedState", "activeEntryId", "contentGeneration", "queue", "cursor"],
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"},
+          "targetSetId": {"$ref": "#/components/schemas/Id"},
+          "commandedState": {"type": "string", "enum": ["playing", "paused", "stopped"]},
+          "controlAllowed": {
+            "type": "boolean",
+            "description": "Current controller is eligible to control this session as its authorized owner; absence means false. Read-only shared sessions must never return true. The server re-authorizes every write. This hint does not imply capability or command validity."
+          },
+          "activeEntryId": {"oneOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]},
+          "contentGeneration": {"oneOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]},
+          "queue": {"type": "array", "items": {"$ref": "#/components/schemas/QueueEntry"}, "maxItems": 128},
+          "cursor": {"$ref": "#/components/schemas/Cursor"}
+        },
+        "if": {"properties": {"commandedState": {"const": "stopped"}}},
+        "then": {"properties": {"activeEntryId": {"type": "null"}, "contentGeneration": {"type": "null"}}},
+        "else": {
+          "properties": {
+            "activeEntryId": {"$ref": "#/components/schemas/Id"},
+            "contentGeneration": {"$ref": "#/components/schemas/Id"}
+          }
+        }
+      },
+      "Enqueue": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "sourceId", "beforeEntryId"],
+        "properties": {
+          "kind": {"type": "string", "enum": ["enqueue"]},
+          "sourceId": {"$ref": "#/components/schemas/Id"},
+          "beforeEntryId": {"oneOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]}
+        }
+      },
+      "Move": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "entryId", "beforeEntryId"],
+        "properties": {
+          "kind": {"type": "string", "enum": ["move"]},
+          "entryId": {"$ref": "#/components/schemas/Id"},
+          "beforeEntryId": {"oneOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]}
+        }
+      },
+      "Remove": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "entryId"],
+        "properties": {"kind": {"type": "string", "enum": ["remove"]}, "entryId": {"$ref": "#/components/schemas/Id"}}
+      },
+      "Play": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "entryId"],
+        "properties": {"kind": {"type": "string", "enum": ["play"]}, "entryId": {"$ref": "#/components/schemas/Id"}}
+      },
+      "Pause": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind"],
+        "properties": {"kind": {"type": "string", "enum": ["pause"]}}
+      },
+      "Stop": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind"],
+        "properties": {"kind": {"type": "string", "enum": ["stop"]}}
+      },
+      "Seek": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "positionMs"],
+        "properties": {
+          "kind": {"type": "string", "enum": ["seek"]},
+          "positionMs": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+        }
+      },
+      "Command": {
+        "oneOf": [
+          {"$ref": "#/components/schemas/Enqueue"},
+          {"$ref": "#/components/schemas/Move"},
+          {"$ref": "#/components/schemas/Remove"},
+          {"$ref": "#/components/schemas/Play"},
+          {"$ref": "#/components/schemas/Pause"},
+          {"$ref": "#/components/schemas/Stop"},
+          {"$ref": "#/components/schemas/Seek"}
+        ]
+      },
+      "ProgrammeBoundary": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["timelineId", "sampleRateHz", "throughFrameExclusive", "fromFrameInclusive"],
+        "properties": {
+          "timelineId": {"$ref": "#/components/schemas/Id"},
+          "sampleRateHz": {"type": "integer", "minimum": 1, "maximum": 768000},
+          "throughFrameExclusive": {"$ref": "#/components/schemas/FrameNumber"},
+          "fromFrameInclusive": {"$ref": "#/components/schemas/FrameNumber"}
+        }
+      },
+      "PresentationUnknown": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["state"],
+        "properties": {"state": {"type": "string", "enum": ["unknown"]}},
+        "not": {
+          "anyOf": [
+            {"required": ["programme"]},
+            {"required": ["contentGeneration"]},
+            {"required": ["observationAgeMs"]},
+            {"required": ["sourceCheckpoint"]}
+          ]
+        }
+      },
+      "PresentationEvidence": {
+        "oneOf": [
+          {"$ref": "#/components/schemas/PresentationUnknown"},
+          {"$ref": "#/components/schemas/PresentationObserved"},
+          {"$ref": "#/components/schemas/PresentationStale"}
+        ]
+      },
+      "Status": {
+        "description": "Commanded state is accepted intent only; paused does not prove actual paused presentation. Validate session ID, generation and interval, and match control revision and selection to the current snapshot before treating evidence as current.",
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+          "sessionId",
+          "controlRevision",
+          "presentation",
+          "activeEntryId",
+          "commandedState",
+          "contentGeneration"
+        ],
+        "properties": {
+          "sessionId": {"$ref": "#/components/schemas/Id"},
+          "controlRevision": {"$ref": "#/components/schemas/RevisionTag"},
+          "presentation": {"$ref": "#/components/schemas/PresentationEvidence"},
+          "activeEntryId": {"oneOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]},
+          "commandedState": {"type": "string", "enum": ["playing", "paused", "stopped"]},
+          "contentGeneration": {"oneOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]}
+        },
+        "if": {"properties": {"commandedState": {"const": "stopped"}}},
+        "then": {
+          "properties": {
+            "activeEntryId": {"type": "null"},
+            "contentGeneration": {"type": "null"},
+            "presentation": {"properties": {"state": {"const": "unknown"}}}
+          }
+        },
+        "else": {
+          "properties": {
+            "activeEntryId": {"$ref": "#/components/schemas/Id"},
+            "contentGeneration": {"$ref": "#/components/schemas/Id"}
+          }
+        }
+      },
+      "Change": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["cursor", "revision"],
+        "properties": {
+          "cursor": {"$ref": "#/components/schemas/Cursor"},
+          "revision": {"$ref": "#/components/schemas/RevisionTag"}
+        }
+      },
+      "Changes": {
+        "description": "Validate with the request after cursor: no returned event may match it; event cursors and revisions are unique and engine-ordered. nextCursor is the last event cursor or echoes after for an empty page.",
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["events", "nextCursor", "hasMore"],
+        "properties": {
+          "events": {"type": "array", "items": {"$ref": "#/components/schemas/Change"}, "maxItems": 32},
+          "nextCursor": {"$ref": "#/components/schemas/Cursor"},
+          "hasMore": {"type": "boolean"}
+        },
+        "if": {"properties": {"hasMore": {"const": true}}},
+        "then": {"properties": {"events": {"minItems": 32}}}
+      },
+      "FrameNumber": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})(?![\\s\\S])", "maxLength": 20},
+      "SourceCheckpoint": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["nextSourceFrame", "sampleRateHz"],
+        "properties": {
+          "nextSourceFrame": {"$ref": "#/components/schemas/FrameNumber"},
+          "sampleRateHz": {"type": "integer", "minimum": 1, "maximum": 768000}
+        }
+      },
+      "Problem400": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "title", "status"],
+        "properties": {
+          "type": {"type": "string", "enum": ["/problems/invalid_request"]},
+          "title": {"type": "string", "enum": ["Invalid request"]},
+          "status": {"type": "integer", "enum": [400]}
+        }
+      },
+      "Problem401": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "title", "status"],
+        "properties": {
+          "type": {"type": "string", "enum": ["/problems/unauthenticated"]},
+          "title": {"type": "string", "enum": ["Unauthenticated"]},
+          "status": {"type": "integer", "enum": [401]}
+        }
+      },
+      "Problem403": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "title", "status"],
+        "properties": {
+          "type": {"type": "string", "enum": ["/problems/forbidden"]},
+          "title": {"type": "string", "enum": ["Forbidden"]},
+          "status": {"type": "integer", "enum": [403]}
+        }
+      },
+      "Problem404": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "title", "status"],
+        "properties": {
+          "type": {"type": "string", "enum": ["/problems/not_found"]},
+          "title": {"type": "string", "enum": ["Not found"]},
+          "status": {"type": "integer", "enum": [404]}
+        }
+      },
+      "Problem409": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "title", "status"],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "/problems/idempotency_conflict",
+              "/problems/invalid_state",
+              "/problems/capability_unsupported",
+              "/problems/session_limit",
+              "/problems/queue_limit",
+              "/problems/engine_instance_changed",
+              "/problems/graph_cycle",
+              "/problems/invalid_graph",
+              "/problems/unsupported_command"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "enum": [
+              "Idempotency key conflict",
+              "Invalid state",
+              "Capability unsupported",
+              "Session limit",
+              "Queue limit",
+              "Engine instance changed",
+              "Graph cycle",
+              "Invalid graph",
+              "Unsupported command"
+            ]
+          },
+          "status": {"type": "integer", "enum": [409]}
+        },
+        "not": {
+          "anyOf": [
+            {
+              "properties": {
+                "type": {"const": "/problems/idempotency_conflict"},
+                "title": {"not": {"const": "Idempotency key conflict"}}
+              }
+            },
+            {
+              "properties": {
+                "type": {"const": "/problems/invalid_state"},
+                "title": {"not": {"const": "Invalid state"}}
+              }
+            },
+            {
+              "properties": {
+                "type": {"const": "/problems/capability_unsupported"},
+                "title": {"not": {"const": "Capability unsupported"}}
+              }
+            },
+            {
+              "properties": {
+                "type": {"const": "/problems/session_limit"},
+                "title": {"not": {"const": "Session limit"}}
+              }
+            },
+            {
+              "properties": {"type": {"const": "/problems/queue_limit"}, "title": {"not": {"const": "Queue limit"}}}
+            },
+            {
+              "properties": {
+                "type": {"const": "/problems/engine_instance_changed"},
+                "title": {"not": {"const": "Engine instance changed"}}
+              }
+            },
+            {
+              "properties": {"type": {"const": "/problems/graph_cycle"}, "title": {"not": {"const": "Graph cycle"}}}
+            },
+            {
+              "properties": {
+                "type": {"const": "/problems/invalid_graph"},
+                "title": {"not": {"const": "Invalid graph"}}
+              }
+            },
+            {
+              "properties": {
+                "type": {"const": "/problems/unsupported_command"},
+                "title": {"not": {"const": "Unsupported command"}}
+              }
+            }
+          ]
+        }
+      },
+      "Problem410": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "title", "status"],
+        "properties": {
+          "type": {"type": "string", "enum": ["/problems/cursor_expired"]},
+          "title": {"type": "string", "enum": ["Cursor expired"]},
+          "status": {"type": "integer", "enum": [410]}
+        }
+      },
+      "Problem412": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "title", "status"],
+        "properties": {
+          "type": {"type": "string", "enum": ["/problems/stale_revision"]},
+          "title": {"type": "string", "enum": ["Stale revision"]},
+          "status": {"type": "integer", "enum": [412]}
+        }
+      },
+      "Problem413": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "title", "status"],
+        "properties": {
+          "type": {"type": "string", "enum": ["/problems/body_too_large"]},
+          "title": {"type": "string", "enum": ["Body too large"]},
+          "status": {"type": "integer", "enum": [413]}
+        }
+      },
+      "Problem415": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "title", "status"],
+        "properties": {
+          "type": {"type": "string", "enum": ["/problems/unsupported_media_type"]},
+          "title": {"type": "string", "enum": ["Unsupported media type"]},
+          "status": {"type": "integer", "enum": [415]}
+        }
+      },
+      "Problem428": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "title", "status"],
+        "properties": {
+          "type": {"type": "string", "enum": ["/problems/precondition_required"]},
+          "title": {"type": "string", "enum": ["Precondition required"]},
+          "status": {"type": "integer", "enum": [428]}
+        }
+      },
+      "Problem429": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "title", "status"],
+        "properties": {
+          "type": {"type": "string", "enum": ["/problems/rate_limited", "/problems/replay_capacity"]},
+          "title": {"type": "string", "enum": ["Rate limited", "Replay capacity"]},
+          "status": {"type": "integer", "enum": [429]}
+        },
+        "not": {
+          "anyOf": [
+            {
+              "properties": {"type": {"const": "/problems/rate_limited"}, "title": {"not": {"const": "Rate limited"}}}
+            },
+            {
+              "properties": {
+                "type": {"const": "/problems/replay_capacity"},
+                "title": {"not": {"const": "Replay capacity"}}
+              }
+            }
+          ]
+        }
+      },
+      "Problem503": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "title", "status"],
+        "properties": {
+          "type": {"type": "string", "enum": ["/problems/unavailable", "/problems/write_in_flight"]},
+          "title": {"type": "string", "enum": ["Unavailable", "Write in flight"]},
+          "status": {"type": "integer", "enum": [503]}
+        },
+        "not": {
+          "anyOf": [
+            {
+              "properties": {"type": {"const": "/problems/unavailable"}, "title": {"not": {"const": "Unavailable"}}}
+            },
+            {
+              "properties": {
+                "type": {"const": "/problems/write_in_flight"},
+                "title": {"not": {"const": "Write in flight"}}
+              }
+            }
+          ]
+        }
+      },
+      "InvalidGrantProblem": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "title", "status"],
+        "properties": {
+          "type": {"type": "string", "enum": ["/problems/invalid_pairing_grant"]},
+          "title": {"type": "string", "enum": ["Invalid pairing grant"]},
+          "status": {"type": "integer", "enum": [403]}
+        }
+      },
+      "WriteReceipt": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["sessionId", "revision", "cursor"],
+        "properties": {
+          "sessionId": {"$ref": "#/components/schemas/Id"},
+          "revision": {"$ref": "#/components/schemas/RevisionTag"},
+          "cursor": {"$ref": "#/components/schemas/Cursor"}
+        }
+      },
+      "PresentationObserved": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["state", "contentGeneration", "programme", "observationAgeMs", "sourceCheckpoint"],
+        "properties": {
+          "state": {"type": "string", "enum": ["observed"]},
+          "contentGeneration": {"$ref": "#/components/schemas/Id"},
+          "programme": {"$ref": "#/components/schemas/ProgrammeBoundary"},
+          "observationAgeMs": {"type": "integer", "minimum": 0, "maximum": 2000},
+          "sourceCheckpoint": {"oneOf": [{"$ref": "#/components/schemas/SourceCheckpoint"}, {"type": "null"}]}
+        }
+      },
+      "PresentationStale": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["state", "contentGeneration", "programme", "observationAgeMs", "sourceCheckpoint"],
+        "properties": {
+          "state": {"type": "string", "enum": ["stale"]},
+          "contentGeneration": {"$ref": "#/components/schemas/Id"},
+          "programme": {"$ref": "#/components/schemas/ProgrammeBoundary"},
+          "observationAgeMs": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+          "sourceCheckpoint": {"oneOf": [{"$ref": "#/components/schemas/SourceCheckpoint"}, {"type": "null"}]}
+        }
+      },
+      "PairingGrantEnvelope": {
+        "description": "Trusted out-of-band tuple. Beyond schema, require a canonical lower-case DNS host in ASCII LDH/valid IDNA A-label form, canonical dotted-decimal IPv4, or canonical bracketed RFC 5952 IPv6 hex without zones or IPv4 mapping. Reject alternate numeric host interpretation by disallowing numeric/hex final DNS labels; interior numeric labels such as 0.example are legal. Allow port 1–65535 with no leading zero and omit default 443. Authenticate the complete tuple via the trusted handoff and enforce TLS origin and leaf SPKI checks before transmitting the grant. Never learn pins from discovery or the remote peer.",
+        "type": "object",
+        "properties": {
+          "version": {"type": "integer", "enum": [1]},
+          "origin": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^https://(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9][0-9]?|0)(?:\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9][0-9]?|0)){3}|\\[[0-9a-f:]+\\]|(?![0-9.]+(?::|(?![\\s\\S])))[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*)(?::(?!(?:443)(?![\\s\\S]))(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?![\\s\\S])",
+            "maxLength": 267
+          },
+          "spkiSha256": {"$ref": "#/components/schemas/Secret"},
+          "grant": {"$ref": "#/components/schemas/Secret"}
+        },
+        "required": ["version", "origin", "spkiSha256", "grant"],
+        "additionalProperties": false
+      },
+      "Device": {
+        "type": "object",
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"},
+          "label": {"type": "string", "minLength": 1, "maxLength": 120}
+        },
+        "required": ["id", "label"],
+        "additionalProperties": true
+      },
+      "Sink": {
+        "type": "object",
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"},
+          "deviceId": {"$ref": "#/components/schemas/Id"},
+          "availability": {"type": "string", "enum": ["online", "offline", "unknown"]}
+        },
+        "required": ["id", "deviceId", "availability"],
+        "additionalProperties": true
+      },
+      "TargetSet": {
+        "type": "object",
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"},
+          "sinkIds": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Id"},
+            "maxItems": 32,
+            "uniqueItems": true
+          }
+        },
+        "required": ["id", "sinkIds"],
+        "additionalProperties": true
+      },
+      "Devices": {
+        "type": "object",
+        "properties": {
+          "devices": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Device"},
+            "maxItems": 64,
+            "uniqueItems": true
+          },
+          "sinks": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Sink"},
+            "maxItems": 64,
+            "uniqueItems": true
+          },
+          "targetSets": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/TargetSet"},
+            "maxItems": 32,
+            "uniqueItems": true
+          }
+        },
+        "required": ["devices", "sinks", "targetSets"],
+        "additionalProperties": true
+      },
+      "Source": {
+        "type": "object",
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"},
+          "title": {"type": "string", "minLength": 1, "maxLength": 160},
+          "kind": {"type": "string", "enum": ["file", "url", "multicast", "provider"]},
+          "seek": {"$ref": "#/components/schemas/FeatureState"}
+        },
+        "required": ["id", "title", "kind", "seek"],
+        "additionalProperties": true
+      },
+      "Sources": {
+        "type": "object",
+        "properties": {
+          "sources": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Source"},
+            "maxItems": 64,
+            "uniqueItems": true
+          },
+          "nextCursor": {"oneOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}
+        },
+        "required": ["sources", "nextCursor"],
+        "additionalProperties": true
+      },
+      "GraphInput": {
+        "type": "object",
+        "properties": {
+          "to": {"$ref": "#/components/schemas/Id"},
+          "fromIds": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Id"},
+            "maxItems": 8,
+            "uniqueItems": true
+          }
+        },
+        "required": ["to", "fromIds"],
+        "additionalProperties": false
+      },
+      "GraphNode": {
+        "type": "object",
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"},
+          "kind": {"type": "string", "enum": ["source", "transform", "mix", "output"]}
+        },
+        "required": ["id", "kind"],
+        "additionalProperties": true
+      },
+      "GraphEdit": {
+        "type": "object",
+        "properties": {
+          "inputs": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/GraphInput"},
+            "maxItems": 32,
+            "uniqueItems": true
+          }
+        },
+        "required": ["inputs"],
+        "additionalProperties": false
+      },
+      "Graph": {
+        "type": "object",
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"},
+          "nodes": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/GraphNode"},
+            "maxItems": 32,
+            "uniqueItems": true
+          },
+          "inputs": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/GraphInputView"},
+            "maxItems": 32,
+            "uniqueItems": true
+          }
+        },
+        "required": ["id", "nodes", "inputs"],
+        "additionalProperties": true
+      },
+      "GraphReceipt": {
+        "type": "object",
+        "properties": {
+          "graphId": {"$ref": "#/components/schemas/Id"},
+          "acceptedRevision": {"$ref": "#/components/schemas/RevisionTag"}
+        },
+        "required": ["graphId", "acceptedRevision"],
+        "additionalProperties": true
+      },
+      "GraphInputView": {
+        "type": "object",
+        "properties": {
+          "to": {"$ref": "#/components/schemas/Id"},
+          "fromIds": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Id"},
+            "maxItems": 8,
+            "uniqueItems": true
+          }
+        },
+        "required": ["to", "fromIds"],
+        "additionalProperties": true
+      }
+    }
+  }
+}
