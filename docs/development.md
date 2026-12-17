@@ -35,8 +35,8 @@ test in each suite. ARM lab benchmarks and hardware checks are not part of CI.
 Engine formatting, Clippy (warnings denied), debug tests and release tests use the
 workspace; Cargo lint, test and build commands use the committed lockfile offline.
 Cargo discovers integration and doc tests through the workspace. The root check
-also verifies discovery of the graph and LAN unit test modules, which Cargo
-cannot find if the module declarations are missing. Run
+also verifies that the established timeline, graph, file-source, PCM reuse and
+LAN regression tests are present and not ignored. Run
 `cargo fetch --locked` before the root check on a cold development machine; CI
 fetches only the targets it will test or build. The Emby checks never fetch the
 upstream reference or contact a service.
@@ -62,6 +62,11 @@ cargo clippy --locked --offline --workspace --all-targets -- -D warnings
 cargo test --locked --offline --workspace
 cargo test --locked --offline --workspace --release
 ```
+
+The focused `node --test` command runs the two test files directly. Node can
+report an empty file as a passing file-level test. The root check uses the
+structured Node test runner's summary for each file to require actual passing
+tests. Use the root check for the full CI gate.
 
 The release tests use local fixtures, not live GitHub evidence or release
 preflight. Sync-lab tests use synthetic measurements, not physical devices.

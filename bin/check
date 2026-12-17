@@ -63,14 +63,20 @@ JS
 
 cargo fmt --all -- --check
 cargo clippy --locked --offline --workspace --all-targets -- -D warnings
-# Cargo auto-discovers integration targets, but it cannot discover orphaned
-# inline test modules. Check the module prefixes, independent of test names.
-discovered=$(cargo test --locked --offline -p cassist-engine --lib -- --list)
-for module in graph lan; do
-  [[ $'\n'"$discovered" == *$'\n'"$module::tests::"* ]] || {
-    printf 'Missing engine unit test module in Cargo discovery: %s\n' "$module" >&2
+# Keep the established behavior witnesses registered and runnable. Cargo can
+# succeed with a missing module/target, or with only ignored timing probes.
+discovered=$(cargo test --locked --offline --workspace -- --list)
+ignored=$(cargo test --locked --offline --workspace -- --list --ignored)
+for test_name in actual_presentation_is_intersection_not_render_or_fastest_sink \
+  graph::tests::output_as_input_and_complete_boundary_visibility \
+  decoded_pcm_seeks_and_switches_without_resetting_programme_time \
+  compatible_fanout_reuses_pcm_and_separates_map_format_parameter_and_state \
+  lan::tests::restarts_and_revocation_fail_closed_and_do_not_control_playback; do
+  line=$'\n'"$test_name: test"$'\n'
+  if [[ $'\n'"$discovered"$'\n' != *"$line"* || $'\n'"$ignored"$'\n' == *"$line"* ]]; then
+    printf 'Missing or ignored required engine test in Cargo discovery: %s\n' "$test_name" >&2
     exit 1
-  }
+  fi
 done
 cargo test --locked --offline --workspace
 cargo test --locked --offline --workspace --release
