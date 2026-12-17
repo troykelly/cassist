@@ -96,3 +96,37 @@ MIT/Apache-2.0, rustls Apache-2.0/ISC/MIT, ring Apache-2.0 AND ISC, downstream
 MIT/Apache/ISC/BSD/Unicode-3.0 terms. Preserve upstream notices in future release
 artifacts; no external codec, SDK, media, or release target introduced. Synthetic
 tests use generated short-lived certificates and local loopback only.
+
+### Measured on constrained Linux ARM64
+
+The ARM lab ran the release-profile `url_source` suite and five repetitions per
+`url_source_cost` variant (Rust 1.100.0, LinuxKit 7.0.14 ARM64, affinity CPU 0,
+512 MiB process virtual-address limit). Each trial transferred 64 distinct 2 MiB
+objects on one connection at a time, using a same-process synthetic TCP server.
+The direct baseline skips validation, framing, deadline and cancellation machinery;
+it reads an exact fixture head and is not a usable HTTP client.
+
+| Median, 128 MiB total | Direct fixture | Bounded HTTP |
+| --- | ---: | ---: |
+| Wall time | 18.911 ms | 23.222 ms |
+| Process user + system CPU | 20.994 ms | 25.166 ms |
+| Process peak RSS | 11,140 KiB | 11,140 KiB |
+| Application request bytes | 3,776 | 5,888 |
+| Application response head bytes | 2,816 | 2,816 |
+
+Bounded HTTP added 33 application bytes/request in that fixture (origin port and
+`Accept-Encoding: identity`). RSS includes the test runner/server; two bounded
+trials peaked at 11,240 KiB. Peak RSS is not an allocation count; fixed per-stream
+state includes the boxed transport/driver, Hyper buffers and retained frame. TLS
+and redirects add a fresh connection/handshake per hop and were not throughput
+benchmarked. The ARM64 release `timeline` test executable was 1,178,952 bytes
+before and 1,188,960 bytes after (GNU `size` summed text/data/bss: 800,866 and
+800,850 bytes); it does not use ingest. The `url_source_cost` executable with a
+linked ingest path and test server was 2,992,520 bytes (2,083,548 by `size`). These
+are not shipped binary sizes or Pi Zero 2 W measurements.
+
+`bin/check`, all 11 URL loopback regressions under the ARM lab, and offline
+release test executable links for ARM64 and x86-64 Linux passed. The two Darwin
+cross-checks from Linux stopped in the ring C build without Apple SDK headers.
+The existing macOS CI lane must verify native tests and both target builds;
+there is no asserted local macOS link or runtime result.
