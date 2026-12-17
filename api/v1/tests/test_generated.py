@@ -15,7 +15,9 @@ from cassist_local_client.models.graph_edit import GraphEdit
 from cassist_local_client.models.pairing_request import PairingRequest
 from cassist_local_client.models.stop import Stop
 from cassist_local_client.types import UNSET
-from test_contract import EXCHANGES, SPEC, check_response, resolve
+from client_adapter import checked_call, with_trusted_pairing
+from contract_validation import SemanticValidationError
+from test_contract import EXCHANGES, SPEC
 
 ORIGIN = 'https://engine.invalid'
 TOKEN = EXCHANGES[0]['response']['body']['accessToken']
@@ -41,33 +43,50 @@ class GeneratedClient(unittest.TestCase):
             with self.subTest(exchange=case['name']):
                 self.round_trip(case)
 
-    def test_decodable_bad_responses_are_rejected(self):
+    def test_adapter_rejects_schema_and_semantic_response_errors(self):
         cases = {case['name']: case for case in EXCHANGES}
-        for name, mutation in [
-            ('snapshot', lambda body: body.update(id='bad/id')),
-            ('snapshot', lambda body: body.update(activeEntryId='missing')),
-            ('changes', lambda body: body.update(nextCursor='bad/cursor')),
-            ('changes', lambda body: body.update(nextCursor='other_cursor')),
-            ('observed presentation', lambda body: body['presentation']['programme'].update(
+        for kind, name, mutation in [
+            ('schema', 'snapshot', lambda body: body.update(id='bad/id')),
+            ('semantic', 'snapshot', lambda body: body.update(activeEntryId='missing')),
+            ('semantic', 'snapshot', lambda body: body['queue'].append(body['queue'][0].copy())),
+            ('schema', 'changes', lambda body: body.update(nextCursor='bad/cursor')),
+            ('semantic', 'changes', lambda body: body.update(nextCursor='other_cursor')),
+            ('semantic', 'changes', lambda body: body['events'][0].update(cursor='cursor_1')),
+            ('semantic', 'observed presentation', lambda body: body['presentation'].update(contentGeneration='old')),
+            ('semantic', 'observed presentation', lambda body: body['presentation']['programme'].update(
                 throughFrameExclusive='0')),
+            ('semantic', 'graph baseline', lambda body: body['inputs'][1].update(fromIds=['output'])),
+            ('semantic', 'visible devices', lambda body: body['devices'].append(
+                {**body['devices'][0], 'label': 'Another synthetic label'})),
+            ('semantic', 'visible sources', lambda body: body['sources'].append(
+                {**body['sources'][0], 'title': 'Another synthetic reference'})),
         ]:
-            with self.subTest(exchange=name, mutation=mutation):
+            with self.subTest(kind=kind, exchange=name, mutation=mutation):
                 case = deepcopy(cases[name])
                 mutation(case['response']['body'])
-                self.round_trip(case, invalid=True)
+                with self.assertRaises(ValidationError) as caught:
+                    self.round_trip(case)
+                self.assertEqual(isinstance(caught.exception, SemanticValidationError), kind == 'semantic')
 
-    def check_wire_value(self, case, value, invalid):
-        if invalid:
-            with self.assertRaises(ValidationError):
-                check_response(case, value)
-        else:
-            check_response(case, value)
+    def test_pairing_adapter_does_not_connect_until_validated(self):
+        envelope = {'version': 1, 'origin': ORIGIN, 'spkiSha256': 'Z' * 42 + 'U',
+                    'grant': EXCHANGES[0]['request']['body']['grant']}
+        calls = []
+        for kind, origin in [('schema', 'http://engine.invalid'),
+                             ('schema', 'https://[fe80::1%25eth0]'),
+                             ('semantic', 'https://[::ffff:c000:209]')]:
+            with self.subTest(kind=kind, origin=origin), self.assertRaises(ValidationError) as caught:
+                with_trusted_pairing({**envelope, 'origin': origin}, lambda *args: calls.append(args))
+            self.assertEqual(isinstance(caught.exception, SemanticValidationError), kind == 'semantic')
+        self.assertEqual(calls, [])
+        connection, grant = with_trusted_pairing(envelope, lambda *args: calls.append(args) or 'verified')
+        self.assertEqual((connection, grant), ('verified', envelope['grant']))
+        self.assertEqual(calls, [(ORIGIN, envelope['spkiSha256'])])
 
-    def round_trip(self, case, *, invalid=False):
+    def round_trip(self, case):
         request, expected = case['request'], case['response']
         operation_spec = SPEC['paths'][case['path']][case['method']]
         operation = operation_spec['operationId']
-        description = resolve(operation_spec['responses'][str(expected['status'])])
         pairing = operation == 'exchangePairingGrant'
         path_params = request.get('path', {})
         query_params = request.get('query', {})
@@ -98,24 +117,14 @@ class GeneratedClient(unittest.TestCase):
         if 'body' in request:
             model = BODY_MODELS[request['body']['kind'] if operation == 'applySessionCommand' else operation]
             kwargs['body'] = model.from_dict(request['body'])
-        options = dict(base_url=ORIGIN, raise_on_unexpected_status=True,
-                       httpx_args={'transport': httpx.MockTransport(transport), 'trust_env': False})
-        client = Client(**options) if pairing else AuthenticatedClient(token=TOKEN, **options)
         module = importlib.import_module(f'cassist_local_client.api.default.{snake(operation)}')
-        with client:
-            response = module.sync_detailed(client=client, **kwargs)
+        response = checked_call(case, module.sync_detailed, Client if pairing else AuthenticatedClient,
+                                origin=ORIGIN, verified_transport=httpx.MockTransport(transport),
+                                token=None if pairing else TOKEN, **kwargs)
         self.assertEqual(response.status_code, expected['status'])
         for name, value in expected['headers'].items():
             self.assertEqual(response.headers[name], str(value))
-        normalized = {'status': response.status_code, 'headers': {}}
-        for name, definition in description['headers'].items():
-            value = response.headers[name]
-            schema = resolve(resolve(definition)['schema'])
-            normalized['headers'][name] = int(value) if schema.get('type') == 'integer' else value
         if 'body' in expected:
-            normalized['mediaType'] = response.headers['Content-Type']
-            self.check_wire_value(case, {**normalized, 'body': json.loads(response.content)}, invalid)
-            self.check_wire_value(case, {**normalized, 'body': response.parsed.to_dict()}, invalid)
             self.assertEqual(response.parsed.to_dict(), expected['body'])
             if operation == 'getSession' and response.status_code == 200:
                 self.assertIs(response.parsed.control_allowed, expected['body'].get('controlAllowed', UNSET))
@@ -125,7 +134,6 @@ class GeneratedClient(unittest.TestCase):
                 self.assertEqual(features.graph_editing, 'future_state')
                 self.assertEqual(features.additional_properties['roomCalibration'], 'available')
         else:
-            self.check_wire_value(case, normalized, invalid)
             self.assertIsNone(response.parsed)
             self.assertFalse(response.content)
 
