@@ -135,9 +135,9 @@ fn later_pending_edit_preserves_prior_edits_and_input_order() {
 }
 
 #[test]
-fn render_contention_defers_publication_without_waiting() {
+fn topology_busy_preserves_accepted_and_pending_revision_for_retry() {
     let (mut control, mut render) = graph();
-    control.submit(0, &initial()).unwrap();
+    assert_eq!(control.submit(0, &initial()), Ok(1));
     let exchange = Arc::clone(&render.exchange);
     let held = exchange.lock().unwrap();
     assert_eq!(render.begin_block().revision(), 0);
@@ -146,8 +146,57 @@ fn render_contention_defers_publication_without_waiting() {
         Err(GraphError::Busy)
     );
     assert_eq!(control.revision(), 1);
+    assert!(control.latest().kind(id(5)).is_none());
+    assert!(Arc::ptr_eq(held.pending.as_ref().unwrap(), &control.latest));
     drop(held);
     assert_eq!(render.begin_block().revision(), 1);
+    assert!(render.current().kind(id(5)).is_none());
+
+    assert_eq!(
+        control.submit(1, &[Change::Add(id(5), NodeKind::Source)]),
+        Ok(2)
+    );
+    assert_eq!(control.revision(), 2);
+    assert_eq!(render.current().revision(), 1);
+    let active = render.begin_block();
+    assert_eq!(active.revision(), 2);
+    assert_eq!(active.order(), &[id(1), id(5), id(2), id(3), id(4)]);
+}
+
+fn poison_exchange<T: Send + 'static>(exchange: Arc<Mutex<Exchange<T>>>) {
+    assert!(thread::spawn(move || {
+        let _held = exchange.lock().unwrap();
+        panic!("synthetic exchange poison");
+    })
+    .join()
+    .is_err());
+}
+
+#[test]
+fn topology_poison_preserves_accepted_pending_and_active_snapshots() {
+    let (mut control, mut render) = graph();
+    assert_eq!(control.submit(0, &initial()), Ok(1));
+    assert_eq!(render.begin_block().revision(), 1);
+    let active = Arc::clone(&render.current);
+    assert_eq!(
+        control.submit(1, &[Change::Add(id(5), NodeKind::Source)]),
+        Ok(2)
+    );
+    let accepted = Arc::clone(&control.latest);
+    let exchange = Arc::clone(&render.exchange);
+    poison_exchange(Arc::clone(&exchange));
+
+    assert_eq!(
+        control.submit(2, &[Change::Remove(id(5))]),
+        Err(GraphError::Poisoned)
+    );
+    assert_eq!(control.collect_retired(), Err(GraphError::Poisoned));
+    assert_eq!(control.revision(), 2);
+    assert!(Arc::ptr_eq(&control.latest, &accepted));
+    assert_eq!(render.begin_block().revision(), 1);
+    assert!(Arc::ptr_eq(&render.current, &active));
+    let held = exchange.lock().err().unwrap().into_inner();
+    assert!(Arc::ptr_eq(held.pending.as_ref().unwrap(), &accepted));
 }
 
 #[test]
@@ -276,6 +325,142 @@ fn repeated_topology_changes_coalesce_and_release_old_plans() {
     }
 }
 
+fn pcm_spec() -> [Spec<'static>; 1] {
+    use crate::processing::{Anchor, Format, Operation, Permission};
+
+    [Spec {
+        node: id(1),
+        permission: Permission(2),
+        operation: Operation::Source {
+            format: Format {
+                rate: 48_000.try_into().unwrap(),
+                channels: 1,
+            },
+            anchor: Anchor {
+                epoch: 0,
+                programme_frame: 0,
+                content_frame: 0,
+            },
+        },
+    }]
+}
+
+#[test]
+fn processing_busy_and_poison_preserve_accepted_and_pending_pairs() {
+    use crate::processing::{Anchor, Operation};
+
+    let (mut control, mut render) = processing_graph(Domain(1), 1).unwrap();
+    let exchange = Arc::clone(&render.exchange);
+    let [source] = pcm_spec();
+    assert_eq!(
+        control.submit(0, &[Change::Add(id(1), NodeKind::Source)], &[source]),
+        Ok(1)
+    );
+    let Operation::Source { format, anchor } = source.operation else {
+        unreachable!()
+    };
+    let added = Spec {
+        node: id(3),
+        operation: Operation::Source {
+            format,
+            anchor: Anchor { epoch: 7, ..anchor },
+        },
+        ..source
+    };
+    let changes = [Change::Add(id(3), NodeKind::Source)];
+    let specs = [source, added];
+    let held = exchange.lock().unwrap();
+    let initial_binding = held.pending.as_ref().unwrap().plan.sources()[0].binding;
+    let block = render.begin_block();
+    assert_eq!(block.snapshot().revision(), 0);
+    assert!(block.sources().is_empty());
+    assert_eq!(
+        control.submit(1, &changes, &specs),
+        Err(ProcessingSubmitError::Graph(GraphError::Busy))
+    );
+    assert_eq!(control.revision(), 1);
+    assert!(control.latest().kind(id(3)).is_none());
+    let pending = held.pending.as_ref().unwrap();
+    assert!(Arc::ptr_eq(&pending.snapshot, &control.latest));
+    assert_eq!(pending.plan.sources()[0].binding, initial_binding);
+    drop(held);
+
+    let block = render.begin_block();
+    assert_eq!(block.snapshot().revision(), 1);
+    assert_eq!(block.sources()[0].binding, initial_binding);
+    assert_eq!(control.submit(1, &changes, &specs), Ok(2));
+    assert_eq!(control.revision(), 2);
+    assert_eq!(render.current().revision(), 1);
+    let block = render.begin_block();
+    assert_eq!(block.snapshot().revision(), 2);
+    assert_eq!(block.snapshot().order(), &[id(1), id(3)]);
+    assert_eq!(block.sources().len(), 2);
+    let active = block.sources()[0].binding;
+    assert_ne!(active, initial_binding);
+    assert_eq!(block.sources()[1].node, id(3));
+    assert_eq!(block.sources()[1].anchor.epoch, 7);
+
+    assert_eq!(
+        control.submit(2, &[Change::Remove(id(3))], &[source]),
+        Ok(3)
+    );
+    let pending_binding = exchange
+        .lock()
+        .unwrap()
+        .pending
+        .as_ref()
+        .unwrap()
+        .plan
+        .sources()[0]
+        .binding;
+    poison_exchange(Arc::clone(&exchange));
+    let block = render.begin_block();
+    assert_eq!(block.snapshot().revision(), 2);
+    assert_eq!(block.snapshot().order(), &[id(1), id(3)]);
+    assert_eq!(block.sources()[0].binding, active);
+    assert_eq!(control.collect_retired(), Err(GraphError::Poisoned));
+    assert_eq!(
+        control.submit(3, &[Change::Remove(id(1))], &[]),
+        Err(ProcessingSubmitError::Graph(GraphError::Poisoned))
+    );
+    assert_eq!(control.revision(), 3);
+    assert_eq!(control.latest().order(), &[id(1)]);
+    // Inspect the poisoned slot in this test; production must not recover it.
+    let held = exchange.lock().err().unwrap().into_inner();
+    let pending = held.pending.as_ref().unwrap();
+    assert!(Arc::ptr_eq(&pending.snapshot, &control.latest));
+    assert_eq!(pending.plan.revision(), 3);
+    assert_eq!(pending.plan.sources()[0].binding, pending_binding);
+}
+
+#[test]
+fn processing_bundles_coalesce_and_retire_off_render() {
+    let (mut control, mut render) = processing_graph(Domain(1), 1).unwrap();
+    control
+        .submit(0, &[Change::Add(id(1), NodeKind::Source)], &pcm_spec())
+        .unwrap();
+    render.begin_block();
+    for _ in 0..1_000 {
+        let old_snapshot = Arc::downgrade(&render.current.snapshot);
+        let old_binding = render.current.plan.sources()[0].binding;
+        let revision = control.revision();
+        control.submit(revision, &[], &pcm_spec()).unwrap();
+        let skipped = Arc::downgrade(&control.latest);
+        control.submit(revision + 1, &[], &pcm_spec()).unwrap();
+        assert!(skipped.upgrade().is_none());
+        let block = render.begin_block();
+        assert_eq!(block.snapshot().revision(), revision + 2);
+        assert_ne!(block.sources()[0].binding, old_binding);
+        let exchange = render.exchange.lock().unwrap();
+        let retired = exchange.retired.as_ref().unwrap();
+        assert!(old_snapshot.ptr_eq(&Arc::downgrade(&retired.snapshot)));
+        assert_eq!(retired.plan.sources()[0].binding, old_binding);
+        drop(exchange);
+        control.collect_retired().unwrap();
+        assert!(old_snapshot.upgrade().is_none());
+    }
+}
+
 #[test]
 #[ignore = "timing probe; run optimized and without other tests"]
 fn boundary_cost_probe() {
@@ -297,5 +482,37 @@ fn boundary_cost_probe() {
         }
         let check = start.elapsed().as_secs_f64() * 1e9 / f64::from(N);
         println!("per block ns: baseline={baseline:.2} unchanged={check:.2}");
+    }
+}
+
+#[test]
+#[ignore = "timing probe; run optimized and without other tests"]
+fn processing_boundary_cost_probe() {
+    use std::{hint::black_box, time::Instant};
+
+    const N: u32 = 5_000_000;
+    const SWAPS: u32 = 100_000;
+    let (mut control, mut render) = processing_graph(Domain(1), 1).unwrap();
+    control
+        .submit(0, &[Change::Add(id(1), NodeKind::Source)], &pcm_spec())
+        .unwrap();
+    render.begin_block();
+    control.collect_retired().unwrap();
+    for _ in 0..3 {
+        let start = Instant::now();
+        for _ in 0..N {
+            black_box(black_box(&mut render).begin_block());
+        }
+        let steady = start.elapsed().as_secs_f64() * 1e9 / f64::from(N);
+        let start = Instant::now();
+        for _ in 0..SWAPS {
+            control
+                .submit(control.revision(), &[], &pcm_spec())
+                .unwrap();
+            black_box(black_box(&mut render).begin_block());
+            control.collect_retired().unwrap();
+        }
+        let swap = start.elapsed().as_secs_f64() * 1e9 / f64::from(SWAPS);
+        println!("ns per idle boundary={steady:.2}, compile/publish/activate/collect={swap:.2}");
     }
 }
