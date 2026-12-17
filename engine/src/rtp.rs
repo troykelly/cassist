@@ -3,6 +3,7 @@
 //! recovery, authentication or physical presentation evidence in this module.
 
 use crate::Programme;
+use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     io,
     net::{Ipv4Addr, SocketAddr, UdpSocket},
@@ -25,6 +26,9 @@ pub enum Error {
     ForeignSource,
     Duplicate,
     OutsideWindow,
+    /// A valid forward packet exceeded the window. The caller may explicitly
+    /// rejoin to recover if this persists while playout advances.
+    ResyncRequired,
     Timestamp,
 }
 
@@ -220,6 +224,8 @@ struct Cursor {
     sequence: u16,
     timestamp: u32,
     slot: usize,
+    /// Furthest buffered offset before the first anchored pull. None after it.
+    preroll: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,22 +288,38 @@ impl Receiver {
             sequence: packet.sequence,
             timestamp: packet.timestamp,
             slot: 0,
+            preroll: Some(0),
         });
         if cursor.ssrc != packet.ssrc {
             return Err(Error::ForeignSource);
         }
-        let offset = usize::from(packet.sequence.wrapping_sub(cursor.sequence));
-        if offset >= self.slots.len() {
+        let delta = packet.sequence.wrapping_sub(cursor.sequence) as i16;
+        let offset = usize::from(delta.unsigned_abs());
+        let width = self.slots.len();
+        if delta < 0 && !cursor.preroll.is_some_and(|last| last + offset < width) {
             return Err(Error::OutsideWindow);
         }
         if packet.timestamp
             != cursor
                 .timestamp
-                .wrapping_add((offset * self.format.frames) as u32)
+                .wrapping_add_signed(i32::from(delta) * self.format.frames as i32)
         {
             return Err(Error::Timestamp);
         }
-        let slot = (cursor.slot + offset) % self.slots.len();
+        if offset >= width {
+            return Err(Error::ResyncRequired);
+        }
+        let slot = if delta < 0 {
+            let slot = (cursor.slot + width - offset) % width;
+            cursor.sequence = packet.sequence;
+            cursor.timestamp = packet.timestamp;
+            cursor.slot = slot;
+            cursor.preroll = cursor.preroll.map(|last| last + offset);
+            slot
+        } else {
+            cursor.preroll = cursor.preroll.map(|last| last.max(offset));
+            (cursor.slot + offset) % width
+        };
         let slot = &mut self.slots[slot];
         if slot.present {
             return Err(Error::Duplicate);
@@ -316,6 +338,7 @@ impl Receiver {
         if let Some(cursor) = &mut self.cursor {
             let next_slot = (cursor.slot + 1) % self.slots.len();
             let slot = &mut self.slots[cursor.slot];
+            cursor.preroll = None;
             cursor.slot = next_slot;
             cursor.sequence = cursor.sequence.wrapping_add(1);
             cursor.timestamp = cursor.timestamp.wrapping_add(self.format.frames as u32);
@@ -356,7 +379,7 @@ impl Group {
             }
             (SocketAddr::V6(addr), Interface::V6(iface)) => {
                 addr.ip().is_multicast()
-                    && matches!(addr.ip().octets()[1] & 0x0f, 1 | 2 | 3 | 4 | 5 | 8)
+                    && matches!(addr.ip().octets()[1] & 0x0f, 1 | 2)
                     && iface != 0
                     && addr.scope_id() == iface
             }
@@ -371,20 +394,16 @@ impl Group {
         })
     }
 
-    /// Take ownership of a dedicated, unconnected socket bound to a source
-    /// address on the selected interface. The caller MUST set
-    /// egress multicast interface before calling this (IP_MULTICAST_IF or
-    /// IPV6_MULTICAST_IF); the standard library cannot set/check those options.
-    /// For IPv6 the caller MUST also bound IPV6_MULTICAST_HOPS to at most one.
-    /// Do not call with a default-route socket when these controls are missing.
-    /// Loopback delivery is controlled by the caller's socket options.
-    pub fn sender_from_configured_socket(
+    /// Open a dedicated sender bound to `source`. The kernel assigns a port if
+    /// zero. Select the egress interface and limit TTL/hops before any send.
+    /// `hops = 0` limits delivery to this host; `1` permits the local link.
+    pub fn sender(
         self,
-        socket: UdpSocket,
-        ipv4_ttl: u8,
+        source: SocketAddr,
+        hops: u8,
+        loopback: bool,
     ) -> io::Result<MulticastSender> {
-        let local = socket.local_addr()?;
-        let valid = match (local, self.interface) {
+        let valid = match (source, self.interface) {
             (SocketAddr::V4(local), Interface::V4(iface)) => *local.ip() == iface,
             (SocketAddr::V6(local), Interface::V6(iface)) => {
                 !local.ip().is_unspecified()
@@ -394,23 +413,39 @@ impl Group {
             }
             _ => false,
         };
-        if !valid || ipv4_ttl > 1 {
-            return Err(invalid("invalid multicast source binding or TTL"));
+        if !valid || hops > 1 {
+            return Err(invalid("invalid multicast source binding or hop limit"));
         }
-        if self.destination.is_ipv4() {
-            socket.set_multicast_ttl_v4(u32::from(ipv4_ttl))?;
+        let socket = Socket::new(
+            Domain::for_address(source),
+            Type::DGRAM,
+            Some(Protocol::UDP),
+        )?;
+        match self.interface {
+            Interface::V4(iface) => {
+                socket.set_multicast_if_v4(&iface)?;
+                socket.set_multicast_ttl_v4(u32::from(hops))?;
+                socket.set_multicast_loop_v4(loopback)?;
+            }
+            Interface::V6(iface) => {
+                socket.set_only_v6(true)?;
+                socket.set_multicast_if_v6(iface)?;
+                socket.set_multicast_hops_v6(u32::from(hops))?;
+                socket.set_multicast_loop_v6(loopback)?;
+            }
         }
+        socket.bind(&source.into())?;
         socket.set_nonblocking(true)?;
         Ok(MulticastSender {
-            socket,
+            socket: socket.into(),
             destination: self.destination,
         })
     }
 
     /// Bind the dedicated group port and join membership on the given interface.
     /// The caller supplies the exact expected sender address and UDP source port.
-    /// This is a filter, not an authentication mechanism. Use a unique destination
-    /// port per flow; wildcard socket binds do not prove the destination group.
+    /// This is a filter, not an authentication mechanism. Bind to the group,
+    /// never to a wildcard (including on platforms where group bind fails).
     pub fn join(self, peer: SocketAddr) -> io::Result<MulticastReceiver> {
         if peer.is_ipv4() != self.destination.is_ipv4()
             || peer.ip().is_multicast()
@@ -422,8 +457,21 @@ impl Group {
         {
             return Err(invalid("invalid expected multicast peer"));
         }
-        let wildcard = if peer.is_ipv4() { "0.0.0.0" } else { "::" };
-        let socket = UdpSocket::bind((wildcard, self.destination.port()))?;
+        let socket = Socket::new(
+            Domain::for_address(self.destination),
+            Type::DGRAM,
+            Some(Protocol::UDP),
+        )?;
+        if self.destination.is_ipv6() {
+            socket.set_only_v6(true)?;
+        }
+        #[cfg(target_os = "linux")]
+        if self.destination.is_ipv4() {
+            socket.set_multicast_all_v4(false)?;
+        } else {
+            socket.set_multicast_all_v6(false)?;
+        }
+        socket.bind(&self.destination.into())?;
         socket.set_nonblocking(true)?;
         match (self.destination, self.interface) {
             (SocketAddr::V4(addr), Interface::V4(iface)) => {
@@ -435,7 +483,8 @@ impl Group {
             _ => return Err(invalid("invalid multicast family")),
         }
         Ok(MulticastReceiver {
-            socket,
+            socket: socket.into(),
+            group: self,
             peer,
             bytes: [0; MAX_DATAGRAM + 1],
         })
@@ -452,6 +501,10 @@ pub struct MulticastSender {
 }
 
 impl MulticastSender {
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
     /// One non-blocking send. Do not retry indefinitely on the media deadline.
     pub fn send(&self, bytes: &[u8]) -> io::Result<()> {
         if !(HEADER..=MAX_DATAGRAM).contains(&bytes.len()) {
@@ -466,6 +519,7 @@ impl MulticastSender {
 
 pub struct MulticastReceiver {
     socket: UdpSocket,
+    group: Group,
     peer: SocketAddr,
     bytes: [u8; MAX_DATAGRAM + 1],
 }
@@ -478,9 +532,18 @@ pub enum Receive {
 }
 
 impl MulticastReceiver {
+    /// Close the old socket (discarding queued datagrams), clear the jitter
+    /// buffer, and join on a fresh socket. If join fails, the old ingress is
+    /// still closed so callers can continue to render silence.
+    pub fn rejoin(self, receiver: &mut Receiver) -> io::Result<Self> {
+        let (group, peer) = (self.group, self.peer);
+        drop(self);
+        receiver.rejoin();
+        group.join(peer)
+    }
+
     /// Poll one datagram, including rejected traffic, so callers can bound work
-    /// under flood. Drop the socket to leave the group. Create a new socket and
-    /// call `Receiver::rejoin` to discard the old ingress and jitter queues.
+    /// under flood. Drop the socket to leave the group.
     pub fn receive(&mut self, receiver: &mut Receiver) -> io::Result<Receive> {
         let (len, peer) = match self.socket.recv_from(&mut self.bytes) {
             Ok(result) => result,

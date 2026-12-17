@@ -19,36 +19,41 @@ silence suppression, variable packet duration, resample or format negotiation.
   send consumes its position. The application must pace delivery, keep I/O off
   the renderer, and bound any handoff queue.
 - Verify the programme format before ingest. The receiver accepts a single
-  SSRC (prefer a configured identity) and anchors on the first valid packet.
-  It accepts out-of-order packets within the forward playout window and rejects
-  old, duplicate, foreign and inconsistent packets. Callers may preload before
-  the first playout deadline; earlier packets than the first anchor are not
-  recovered. The modulo arithmetic treats adjacent sequence and timestamp
-  wraps as normal progression, not a new clock origin.
+  SSRC (prefer a configured identity). During preroll it moves its tentative
+  anchor back for an earlier packet only if the entire buffered span still
+  fits the window. The first anchored pull fixes the start. Thereafter the
+  receiver accepts reordered packets within its forward window and rejects old,
+  duplicate, foreign and inconsistent packets. Sequence and timestamp wraps do
+  not create a new clock origin.
 - Pull one interval per local deadline, even after a stall. Feed received PCM to
   `Programme::render` at the next source coordinate; render loss as `None` so
-  the local programme continues without credit for missing content. An explicit
-  rejoin flushes the receive socket and reorder state and lets the next packet
-  anchor a new ingress mapping. A stray jump does not re-anchor. This module
+  the local programme continues without credit for missing content. A forward
+  packet with the expected timestamp beyond the window returns `ResyncRequired`
+  without changing playout. If the condition persists, call
+  `MulticastReceiver::rejoin`: it closes the old socket, drops unread datagrams,
+  clears the reorder state, and binds a new ingress socket. Continue the local
+  render schedule through this operation. The next packet can anchor a new
+  ingress mapping; a stray packet never re-anchors on its own. This module
   supplies no timer, drift estimate, restart detector or presentation evidence.
 
 ## Network boundary
 
-IPv4 uses administratively scoped 239/8 and TTL 0 or 1. IPv6 uses a non-global
-scope with an explicit interface index; constrain the hop limit to at most one.
-The sender adapter takes a dedicated, bound UDP socket. The application must set
-and verify `IP_MULTICAST_IF` or `IPV6_MULTICAST_IF` and, for IPv6,
-`IPV6_MULTICAST_HOPS` before passing the socket. The Rust standard library
-cannot set or verify these options; do not start a send if that preparation did
-not succeed. The adapter validates address family and source binding, sets the
-IPv4 TTL and sets nonblocking mode. A platform socket factory is follow-up work.
+IPv4 uses administratively scoped 239/8 and TTL 0 or 1. IPv6 uses interface- or
+link-local scope and hop limit 0 or 1, with an explicit interface index. The
+sender creates a dedicated UDP socket and sets the egress interface, hop limit,
+loopback policy, source bind and nonblocking mode before it can send. Do not
+substitute an automatically routed sender when preparation fails. The socket
+adapter uses `socket2`; its locked dependencies are MIT OR Apache-2.0. The
+engine retains `forbid(unsafe_code)`.
 
-The receiver binds a dedicated port, joins one explicit interface and accepts
-only the configured peer address and source port. A wildcard bind does not
-authenticate the source or prove the destination multicast group; do not reuse
-the port across flows. This is for a trusted local network, not arbitrary remote
-ingress. Source authentication/filtering at the network boundary, multiple
-memberships per port and group-destination verification are not provided here.
+The receiver binds the exact multicast group address and port, joins one
+explicit interface and accepts only the configured peer address and source port.
+It never falls back to a wildcard bind. Linux also disables delivery for other
+sockets' memberships (`IP_MULTICAST_ALL`/`IPV6_MULTICAST_ALL`). On Darwin the
+adapter uses group-specific bind and explicit join without those Linux-only
+options. Darwin delivery and rejection of unicast are not runtime verified.
+This is for a trusted local network, not arbitrary remote ingress. The peer
+filter is not authentication; multiple memberships per socket are unsupported.
 UDP and media never use cassist cloud.
 
 RTCP sender/receiver reports, CNAME/SSRC collision handling, negotiated SDP
@@ -77,12 +82,13 @@ traceable clock without measuring and proving it.
 - The manual release-profile test `measure_packetization_and_playout` ran three
   alternating pairs of 100,000 unpaced 240-frame stereo packets on the ARM64
   Linux development VM with Rust 1.100.0. The median was 22.7 ns/block for one
-  PCM copy and 77.1 ns/block for packetization, parse/insert and decode/pull.
+  PCM copy and 74.5 ns/block for packetization, parse/insert and decode/pull.
   This is a CPU microbenchmark, not network, fan-out, jitter or real-time evidence.
 - The Linux integration test sends real IPv4 multicast with TTL 0 and joins on
-  loopback. It observes initial silence, PCM, a stall and membership rejoin.
-  The oversized-datagram check uses unicast only. IPv6 group/scope logic is
-  tested without traffic; a separate node-local multicast probe returned
+  loopback. It observes initial silence, PCM, a stall and rejoin with a queued
+  packet. It rejects oversized multicast and excludes valid unicast RTP from
+  the exact same peer. IPv6 scope checks pass without traffic. A separate probe
+  could bind and join the interface-local IPv6 group, but transmit returned
   `ENETUNREACH` on this host. IPv6 data delivery, multiple interfaces, real
   LAN interoperability, Darwin native links/runtime, Pi Zero 2 W cost/soak
   and physical clock/drift/skew evidence remain unverified.
