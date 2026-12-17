@@ -1,0 +1,287 @@
+{
+  "schema": 1,
+  "targets": {
+    "cloud-infrastructure": {
+      "status": "planned",
+      "delivery": [],
+      "verification": [],
+      "recovery": [],
+      "artifacts": [],
+      "infrastructure_plans": [
+        "accounts",
+        "dns",
+        "routes",
+        "bindings",
+        "storage",
+        "queues",
+        "schedules",
+        "support-services",
+        "databases",
+        "schemas"
+      ],
+      "migration_checksums": [
+        "database-migrations"
+      ],
+      "platform_mappings": []
+    },
+    "cloud-landing": {
+      "status": "planned",
+      "delivery": [],
+      "verification": [],
+      "recovery": [],
+      "artifacts": [
+        "site"
+      ],
+      "infrastructure_plans": [],
+      "migration_checksums": [],
+      "platform_mappings": []
+    },
+    "cloud-customer": {
+      "status": "planned",
+      "delivery": [],
+      "verification": [],
+      "recovery": [],
+      "artifacts": [
+        "web-app"
+      ],
+      "infrastructure_plans": [],
+      "migration_checksums": [],
+      "platform_mappings": []
+    },
+    "cloud-management": {
+      "status": "planned",
+      "delivery": [],
+      "verification": [],
+      "recovery": [],
+      "artifacts": [
+        "web-app"
+      ],
+      "infrastructure_plans": [],
+      "migration_checksums": [],
+      "platform_mappings": []
+    },
+    "cloud-support": {
+      "status": "planned",
+      "delivery": [],
+      "verification": [],
+      "recovery": [],
+      "artifacts": [
+        "web-app"
+      ],
+      "infrastructure_plans": [],
+      "migration_checksums": [],
+      "platform_mappings": []
+    },
+    "cloud-telemetry": {
+      "status": "planned",
+      "delivery": [],
+      "verification": [],
+      "recovery": [],
+      "artifacts": [
+        "worker"
+      ],
+      "infrastructure_plans": [],
+      "migration_checksums": [],
+      "platform_mappings": []
+    },
+    "cloud-backend": {
+      "status": "planned",
+      "delivery": [],
+      "verification": [],
+      "recovery": [],
+      "artifacts": [
+        "api",
+        "workers"
+      ],
+      "infrastructure_plans": [],
+      "migration_checksums": [],
+      "platform_mappings": []
+    },
+    "cloud-email": {
+      "status": "planned",
+      "delivery": [],
+      "verification": [],
+      "recovery": [],
+      "artifacts": [
+        "email-worker"
+      ],
+      "infrastructure_plans": [
+        "email-routing",
+        "email-service"
+      ],
+      "migration_checksums": [],
+      "platform_mappings": []
+    },
+    "stripe": {
+      "status": "planned",
+      "delivery": [],
+      "verification": [],
+      "recovery": [],
+      "artifacts": [],
+      "infrastructure_plans": [
+        "products",
+        "prices",
+        "webhooks"
+      ],
+      "migration_checksums": [],
+      "platform_mappings": []
+    },
+    "cast-receiver": {
+      "status": "planned",
+      "delivery": [],
+      "verification": [],
+      "recovery": [],
+      "artifacts": [
+        "receiver-code"
+      ],
+      "infrastructure_plans": [
+        "receiver-registration"
+      ],
+      "migration_checksums": [],
+      "platform_mappings": []
+    },
+    "android-play": {
+      "status": "planned",
+      "delivery": [],
+      "verification": [],
+      "recovery": [],
+      "artifacts": [
+        "signed-aab"
+      ],
+      "infrastructure_plans": [],
+      "migration_checksums": [],
+      "platform_mappings": [
+        "versionName",
+        "versionCode",
+        "track"
+      ]
+    },
+    "engine-linux-amd64": {
+      "status": "planned",
+      "delivery": [],
+      "verification": [],
+      "recovery": [],
+      "artifacts": [
+        "binary",
+        "archive"
+      ],
+      "infrastructure_plans": [],
+      "migration_checksums": [],
+      "platform_mappings": []
+    },
+    "engine-linux-arm64": {
+      "status": "planned",
+      "delivery": [],
+      "verification": [],
+      "recovery": [],
+      "artifacts": [
+        "binary",
+        "archive"
+      ],
+      "infrastructure_plans": [],
+      "migration_checksums": [],
+      "platform_mappings": []
+    },
+    "engine-macos-amd64": {
+      "status": "planned",
+      "delivery": [],
+      "verification": [],
+      "recovery": [],
+      "artifacts": [
+        "binary",
+        "archive"
+      ],
+      "infrastructure_plans": [],
+      "migration_checksums": [],
+      "platform_mappings": []
+    },
+    "engine-macos-arm64": {
+      "status": "planned",
+      "delivery": [],
+      "verification": [],
+      "recovery": [],
+      "artifacts": [
+        "binary",
+        "archive"
+      ],
+      "infrastructure_plans": [],
+      "migration_checksums": [],
+      "platform_mappings": []
+    },
+    "engine-container": {
+      "status": "planned",
+      "delivery": [],
+      "verification": [],
+      "recovery": [],
+      "artifacts": [
+        "linux-amd64-image",
+        "linux-arm64-image",
+        "multiarch-manifest"
+      ],
+      "infrastructure_plans": [],
+      "migration_checksums": [],
+      "platform_mappings": []
+    },
+    "home-assistant-app": {
+      "status": "planned",
+      "delivery": [],
+      "verification": [],
+      "recovery": [],
+      "artifacts": [
+        "repository-metadata",
+        "app-metadata",
+        "linux-amd64-image",
+        "linux-arm64-image",
+        "multiarch-manifest"
+      ],
+      "infrastructure_plans": [],
+      "migration_checksums": [],
+      "platform_mappings": [
+        "app-version"
+      ]
+    },
+    "home-assistant-integration": {
+      "status": "planned",
+      "delivery": [],
+      "verification": [],
+      "recovery": [],
+      "artifacts": [
+        "integration-zip",
+        "marketplace-metadata"
+      ],
+      "infrastructure_plans": [],
+      "migration_checksums": [],
+      "platform_mappings": [
+        "integration-version"
+      ]
+    },
+    "update-feeds": {
+      "status": "planned",
+      "delivery": [],
+      "verification": [],
+      "recovery": [],
+      "artifacts": [
+        "channel-feed"
+      ],
+      "infrastructure_plans": [],
+      "migration_checksums": [],
+      "platform_mappings": []
+    },
+    "release-assets": {
+      "status": "planned",
+      "delivery": [],
+      "verification": [],
+      "recovery": [],
+      "artifacts": [
+        "release-assets",
+        "checksums",
+        "signatures",
+        "sboms",
+        "provenance"
+      ],
+      "infrastructure_plans": [],
+      "migration_checksums": [],
+      "platform_mappings": []
+    }
+  }
+}
