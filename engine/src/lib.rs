@@ -9,6 +9,7 @@ pub mod abs_progress;
 pub mod announcement;
 pub mod file_source;
 pub mod graph;
+pub mod lan;
 pub mod processing;
 pub mod rtp;
 pub mod sleep_timer;

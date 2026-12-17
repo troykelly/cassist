@@ -1,0 +1,45 @@
+# Local pairing and controller authority
+
+`cassist_engine::lan` is the in-process trust and authorization core for [Local HTTP control v1](../api/v1/README.md). It is not a listener or an administration UI. It has no application network, storage, account, telemetry, or entitlement dependency and does not allocate or call into playback. Revoking a controller removes authority without mutating a session or stopping its output.
+
+## Handoff, receipt, and expiry
+
+Run exactly one `LanAuthority` for the process's local engine identity and bind it to exactly one configured origin/key; replacing the engine identity, origin, or key must invalidate the authority. Only trusted local administration may issue a grant, see its administration identifier, alter controller ACLs, share a session, or revoke a grant/controller. The trusted handoff must independently authenticate the grant, origin and TLS SPKI fingerprint as one envelope. Discovery provides none of that trust. Only the TLS-verified local pairing route may hand the two canonical secrets to `redeem`; there is no public mint/revoke path and no plaintext or anonymous fallback.
+
+The OS CSPRNG produces a 256-bit grant and a separate 256-bit per-receipt derivation key. On the first redemption, the engine reserves capacity and prepares all fallible inputs before consuming the grant and creating one controller. HMAC-SHA-256 binds a versioned domain to the fixed-length tuple (grant, retry nonce, controller ID). The authority retains digests, not plaintext grants, nonces or bearer tokens. The same grant and nonce recover the same credential within the half-open window `[0, 60 s)` measured from first commit, even if the original grant's five-minute lifetime has expired. Recovery can succeed at 59.999 seconds but not at 60 seconds. Revocation, controller expiry or any permission/ACL replacement invalidates recovery; restoring an old ACL never re-enables it. The administration grant ID can revoke a controller with a lost response even after the receipt has expired. A process restart discards all state, including bearer credentials, and fails closed without allowing a second redemption of an old grant.
+
+The engine supplies system and monotonic clocks, not client timestamps. The Unix expiry uses whole seconds and is at most 30 days ahead at first commit; a monotonic deadline independently bounds use. A rollback below the Unix high-water mark blocks new credentials until the clock catches up and cannot restore old ones. Sample clocks after acquiring the lock. Invalid clock samples fail closed as `Unavailable` (HTTP `503` with `Retry-After` for a network operation), not `401`. Drive `maintain` periodically off the render path so an idle authority also retires expired recovery keys; each key lives in a separate zeroizing allocation so vector compaction does not copy it. Serialization and logging must still treat request and response buffers as secrets; best-effort zeroing is not a guarantee against crash dumps or compiler/library intermediates.
+
+## Scope and integration
+
+The handler must derive target, source and graph references from authoritative engine state, not from the caller's asserted ACL. Require complete visibility before disclosing a resource; an invisible resource returns `404` whereas a visible resource without write permission returns `403`. Translate absent, malformed (for Bearer), unknown, expired and revoked credentials to `401` without echoing credentials. Sessions are readable by the owner or an explicit read-only share; a writer must currently be the owner and have `control`. Graph writes require explicit edit grants over the target and effective graph dependencies, and must separately prove the edit cannot affect someone else's live output. Unknown effect is not an empty scope and must fail closed. The same control-plane lock covers ACL/revocation, complete resource read or commit, and replay receipt disclosure. `Authorized` is a result, not a reusable capability. In particular, a write replay must supply both the submitted and the original operation's resource references and recheck them before exposing success or a diagnostic.
+
+Still required before exposing this API: authenticated local administration/handoff; configured LAN binding, verified TLS/origin/SPKI policy and strict HTTP parsing/limits; session/output/graph handler integration (including ACL derivation, atomic commit, and normal write idempotency); protected client credential storage; and an explicit persistent-state, rotation and restart design if credentials are to survive a restart. Until then, in-memory restart intentionally invalidates every grant, receipt and controller. Validate against real clients (TLS, reconnect, no opt-out traffic) before claiming v1 conformance.
+
+## Bounds and dependencies
+
+The engine has separate bounds of 64 pending grants, 64 unexpired recovery records, 256 consumed markers and 256 active controllers. Capacity failures never consume a grant, evict a usable receipt, or extend any deadline. Revoked recovery entries remain reserved until their original expiry but their key is erased immediately. Each paired controller has one ACL moved from its grant, not duplicated in a receipt: up to 64 target IDs, 64 source IDs, 16 graph IDs and 16 editable graph IDs of up to 64 bytes each. At peak 320 ACLs, that's at most 3.125 MiB of identifier bytes plus approximately 800 KiB of 64-bit string descriptors, excluding allocator overhead and the bounded record tables. Session shares are independently bounded by controller capacity. Digest lookup hashes the one incoming credential and scans at most 256 fixed-size bearer digests; no allocation per auth read. Recovery adds HMAC, two digests and bounded lookups. There is no per-frame work and no wire traffic in this module. These are design bounds, not physical Pi performance evidence.
+
+The locked public libraries supply RFC 4648 base64url (`base64`), OS entropy (`getrandom`), RFC 2104 HMAC and SHA-256 (`hmac`, `sha2`), fixed-length comparisons (`subtle`) and best-effort zeroing (`zeroize`). Reviewed upstream crate terms:
+
+| Locked dependency | Published terms |
+| --- | --- |
+| `base64`, `getrandom`, `hmac`, `sha2`, `zeroize`, `block-buffer`, `cfg-if`, `cpufeatures`, `crypto-common`, `digest`, `libc`, `typenum` | MIT or Apache-2.0 |
+| `subtle` 2.6.1 | BSD-3-Clause |
+| `generic-array` 0.14.7 | MIT only |
+| `version_check` 0.9.5 (build-time only) | `MIT/Apache-2.0` in manifest; both license files supplied |
+| `r-efi` 5.3.0 (UEFI only) | MIT or Apache-2.0 or LGPL-2.1-or-later, also recorded in its packaged README |
+| `wasip2`, `wit-bindgen` (WASI only) | Apache-2.0 with LLVM exception or Apache-2.0 or MIT |
+
+A lockfile entry is not proof of inclusion in a binary. Release automation must enumerate the actual target dependency closure and bundle the selected upstream license and copyright notices; under BSD-3-Clause include the conditions and disclaimer with both source and binary redistributions. If electing Apache-2.0, include its license and applicable upstream notices. For target-specific packages, verify inclusion and obtain corresponding upstream license text and notices before enabling a new target. This slice does not ship binaries or a third-party notice bundle. Pins are not a claim of an external security audit.
+
+## Constrained ARM64 probe
+
+The ARM lab ran `check --lib --ignored lan::tests::control_plane_cost_probe --repeat 3` on committed snapshot `8db086f2b43e626cc1136808d955c130001e03fa1912cb4dd4e8da2576718f09`. Native AArch64 LinuxKit `7.0.14-linuxkit`, Rust 1.100.0 release profile, worker affinity CPU `[3]`, 512 MiB soft/hard `RLIMIT_AS`. Each run alternated five pairs of 50,000 authorized resource reads and 10,000 exact pairing recoveries in sparse and saturated authorities (1 vs 256 controllers, 1 vs 64 receipts). Setup and expiry/teardown assertions were outside the timed loops. Three runs passed:
+
+| Operation | Sparse | Saturated |
+| --- | ---: | ---: |
+| Authorize | 199.5 ns/op | 5,551.1 ns/op |
+| Recover original pairing receipt | 1,473.8 ns/op | 3,164.6 ns/op |
+
+Values are medians of run medians. Worker peak RSS ranged 10,972–11,064 KiB (includes brief pre-exec phase). This measures control-state saturation, not a before/after render regression. The probe uses a minimal ACL and no HTTP, TLS, contention, physical Pi or wire; RSS is a whole-process observation, not a measured allocation or retained-byte count for the authority.
