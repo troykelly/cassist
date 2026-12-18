@@ -4,6 +4,7 @@
 Every comparison is a separate account counterfactual, not an additive saving.
 """
 from decimal import Decimal
+from browse import browse_scenarios
 from model import estimate, RATES, first_penny
 
 
@@ -23,7 +24,8 @@ def comparisons():
                "worker_cpu_ms": 500, "do_active_ms": 10_000}
     yield compare("Idle registered engines", [dict(connect, do_active_ms=100*86_400_000)]
                   + day_series(do_active_ms=100*86_400_000)[1:], [connect] + no_usage[1:])
-    # 100 customers, 20 commands daily: 1 HTTP + 1 DO request + one reply.
+    # Legacy HTTP counterfactual (not current WSS design): 100 customers,
+    # 20 commands daily: 1 HTTP + 1 DO request + one inbound result.
     # Two fresh authority reads per leg, one durable admission, no periodic work.
     commands = 2_000
     remote = dict(worker_requests=commands, worker_cpu_ms=commands*5,
@@ -49,7 +51,8 @@ def comparisons():
     # 1 burst day: 80k genuine requests; 40k unnecessary polling requests.
     yield compare("Free: concentrated burst", [{"worker_requests": 120_000}] + no_usage[1:],
                   [{"worker_requests": 80_000}] + no_usage[1:], "free")
-    # 20k viewers x 20 thumbnail loads/d; 10% cold fills; keep checks unchanged.
+    # Legacy HTTP counterfactual: 20k viewers x 20 thumbnail loads/d;
+    # 10% cold fills; keep checks unchanged.
     # Conditional single GET vs HEAD+GET on all lookups. Private object storage.
     art = dict(worker_requests=400_000, worker_cpu_ms=2_000_000,
                r2_a=40_000, r2_b=400_000, r2_standard_peak_bytes=1_000_000_000,
@@ -82,6 +85,13 @@ if __name__ == "__main__":
     for name, before, after in comparisons():
         delta = None if before.total is None or after.total is None else before.total - after.total
         print(f"{name}: {usd(before.total)} -> {usd(after.total)}; saving {usd(delta)}")
+    print("\nLanded operation shape; partial counterfactual projections (not bills):")
+    for case in browse_scenarios():
+        if case.comparison is None:
+            print(f"{case.name}: {usd(case.before.total)}")
+        else:
+            print(f"{case.name}: {usd(case.before.total)}; {case.comparison_label}: "
+                  f"{usd(case.comparison.total)}")
     print("\nFirst >=$0.01 above exhausted inclusion (integer modeled units):")
     for name in RATES:
         unit = (" byte-days" if name.endswith("peak_bytes") else
