@@ -1,0 +1,479 @@
+//! Serialized continuous owner with one loaned 48-frame decode slot.
+use super::{
+    first_block::{render_direct, ArmedFence, FRAMES},
+    Basis, FirstBlockError, Graph, HandoffFence, Lease, Ready,
+};
+use crate::{
+    broadcast_clock::{
+        ptp::window::{self, Budget},
+        BroadcastClock,
+    },
+    file_source::{self, WaveSelection},
+    graph::{NodeId, ProcessingControl, ProcessingRender},
+    rtp::{
+        session::{self as rtp_session, SessionRtp},
+        Datagram, PackedPoll,
+    },
+    session::output::SessionOutput,
+    Input,
+};
+use std::{
+    cell::RefCell,
+    io,
+    num::NonZeroU64,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+
+const SAMPLES: usize = FRAMES * 2;
+// 48 frames at 48 kHz, rounded up at the maximum clock rate accepted by
+// BroadcastClock (nominal * 1.001). Overlapping windows cannot permit bursts.
+const MIN_GAP_NS: u64 = 999_001;
+
+/// Configured off the hot path by an authorized route owner. A spacing floor
+/// is an admission policy, not a claim about physical wire spacing.
+pub struct StreamStart<'a> {
+    pub fence: &'a HandoffFence,
+    pub budget: Budget,
+    pub min_gap_ns: NonZeroU64,
+    pub ssrc: u32,
+    pub sequence: u16,
+}
+
+#[derive(Debug)]
+pub enum StreamError {
+    Commit(FirstBlockError),
+    Timing(window::Error),
+    InvalidCadence,
+    MissedCadence,
+    DecodeLate,
+    Decode(file_source::Error),
+    ForeignCompletion,
+    Closed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum StreamPoll {
+    /// Wake earlier on capture update, cancellation or decoder completion.
+    WaitUntil(u64),
+    /// No currently safe time; wait for replacement capture/loss notification.
+    /// The integration must also drive `poll` at observation expiry.
+    NeedsRefresh,
+    Sent,
+    Finished {
+        discarded_tail_frames: usize,
+    },
+}
+
+struct Run<'a> {
+    _lease: Lease<'a>,
+    fence: &'a HandoffFence,
+    cancelled: AtomicBool,
+}
+
+/// Consume on a bounded worker, never on the render or LAN control path.
+/// Dropping work instead of returning it causes the owner to fail on deadline.
+#[must_use]
+pub struct DecodeJob<'a> {
+    run: Arc<Run<'a>>,
+    selection: WaveSelection<'a>,
+    frame: u64,
+    scratch: [f32; SAMPLES],
+}
+
+/// Exact completion of the loaned buffer; not a public PCM constructor.
+#[must_use]
+pub struct Decoded<'a> {
+    run: Arc<Run<'a>>,
+    frame: u64,
+    frames: Result<usize, file_source::Error>,
+    scratch: [f32; SAMPLES],
+}
+
+impl<'a> DecodeJob<'a> {
+    pub fn decode(mut self) -> Decoded<'a> {
+        let frames = if self.run.fence.revoked() {
+            Err(file_source::Error::Cancelled)
+        } else {
+            self.selection
+                .read_cancellable(self.frame, &mut self.scratch, &self.run.cancelled)
+                .and_then(|input| {
+                    if self.run.fence.revoked() {
+                        Err(file_source::Error::Cancelled)
+                    } else {
+                        Ok(input.map_or(0, |v| v.samples.len() / 2))
+                    }
+                })
+        };
+        Decoded {
+            run: self.run,
+            frame: self.frame,
+            frames,
+            scratch: self.scratch,
+        }
+    }
+}
+
+enum Slot {
+    Free([f32; SAMPLES]),
+    Loaned(u64),
+    Ready {
+        frame: u64,
+        frames: usize,
+        scratch: [f32; SAMPLES],
+    },
+}
+
+/// One fixed stream generation. The sink is bound once, accepts only one
+/// complete datagram synchronously and must be nonblocking. It must not retain
+/// or defer sends. No socket activation, hardware proof or LAN interface.
+#[must_use]
+pub struct Stream<'a, 'o, 'p, Sink> {
+    state: Option<Active<'a, 'o, 'p, Sink>>,
+}
+
+struct Active<'a, 'o, 'p, Sink> {
+    adapter: SessionRtp,
+    output: &'o mut SessionOutput,
+    _control: &'o ProcessingControl,
+    render: &'o mut ProcessingRender,
+    basis: Basis,
+    fence: ArmedFence<'a>,
+    sink: Sink,
+    budget: Budget,
+    min_gap_ns: NonZeroU64,
+    selection: WaveSelection<'a>,
+    first: Option<Input<'p>>,
+    epoch: crate::ContentEpoch,
+    programme: u64,
+    content: u64,
+    last_admitted: Option<u64>,
+    slot: Slot,
+    // Keep the target through sink teardown as well as adapter abandonment.
+    run: Arc<Run<'a>>,
+}
+
+impl<'a, 'p> Ready<'a, 'p> {
+    /// Commit off the render path under trusted engine authority. The original
+    /// preparation deadline ends at this commit; active revocation uses fence.
+    /// Preflight and bind one real roster before rotating the content epoch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_stream<'o, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
+        self,
+        output: &'o mut SessionOutput,
+        control: &'o ProcessingControl,
+        render: &'o mut ProcessingRender,
+        nodes: (NodeId, NodeId),
+        clock: &mut BroadcastClock,
+        now_ns: u64,
+        config: StreamStart<'a>,
+        sink: Sink,
+    ) -> Result<Stream<'a, 'o, 'p, Sink>, StreamError> {
+        let commit = StreamError::Commit;
+        if config.min_gap_ns.get() < MIN_GAP_NS {
+            return Err(StreamError::InvalidCadence);
+        }
+        self.validate(
+            output,
+            Graph {
+                control,
+                render,
+                source: nodes.0,
+                tap: nodes.1,
+            },
+            clock,
+            now_ns,
+        )
+        .map_err(|err| commit(FirstBlockError::Reservation(err)))?;
+        if self.wave.frames() != FRAMES
+            || control.max_frames() < FRAMES
+            || !output.direct_first_block()
+        {
+            return Err(commit(FirstBlockError::Block));
+        }
+        let route = self.lease.owner;
+        let programme = self.basis.programme_frame;
+        match window::packet_window(
+            clock,
+            route.target.epoch(),
+            now_ns,
+            programme,
+            config.budget,
+        ) {
+            Ok(_) | Err(window::Error::NeedsRefresh) => (),
+            Err(err) => return Err(StreamError::Timing(err)),
+        }
+        let fence = config.fence.arm().map_err(commit)?;
+        let run = Arc::new(Run {
+            _lease: self.lease,
+            fence: config.fence,
+            cancelled: AtomicBool::new(false),
+        });
+        let adapter = SessionRtp::bind(
+            output,
+            output.id(),
+            rtp_session::Binding {
+                endpoint: output
+                    .endpoint(0)
+                    .ok_or_else(|| commit(FirstBlockError::Block))?,
+                scope: route.scope,
+                profile: route.profile,
+                route: route.target,
+                ssrc: config.ssrc,
+                sequence: config.sequence,
+            },
+            clock,
+            now_ns,
+        )
+        .map_err(|err| commit(FirstBlockError::Rtp(err)))?;
+        let (selection, first) = match self.wave.commit(output) {
+            Ok(v) => v,
+            Err(err) => {
+                let mut adapter = adapter;
+                let _ = adapter.abandon(output);
+                return Err(commit(FirstBlockError::Reservation(super::Error::Source(
+                    err,
+                ))));
+            }
+        };
+        let epoch = first.epoch;
+        let content = first.start_frame;
+        Ok(Stream {
+            state: Some(Active {
+                adapter,
+                output,
+                _control: control,
+                render,
+                basis: self.basis,
+                fence,
+                run,
+                sink,
+                budget: config.budget,
+                min_gap_ns: config.min_gap_ns,
+                selection,
+                first: Some(first),
+                epoch,
+                programme,
+                content,
+                last_admitted: None,
+                slot: Slot::Free([0.; SAMPLES]),
+            }),
+        })
+    }
+}
+
+impl<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>> Stream<'a, '_, '_, Sink> {
+    /// Loan one slot for the exact next descriptor block. No allocation or IO.
+    pub fn request_decode(&mut self) -> Result<Option<DecodeJob<'a>>, StreamError> {
+        let state = self.state.as_mut().ok_or(StreamError::Closed)?;
+        if !state.fence.live() {
+            return Err(StreamError::Commit(FirstBlockError::Revoked));
+        }
+        let Slot::Free(_) = state.slot else {
+            return Ok(None);
+        };
+        let frame = state
+            .content
+            .checked_add(if state.first.is_some() {
+                FRAMES as u64
+            } else {
+                0
+            })
+            .ok_or(StreamError::Commit(FirstBlockError::Block))?;
+        let Slot::Free(scratch) = std::mem::replace(&mut state.slot, Slot::Loaned(frame)) else {
+            unreachable!()
+        };
+        Ok(Some(DecodeJob {
+            run: Arc::clone(&state.run),
+            selection: state.selection.bound_clone(),
+            frame,
+            scratch,
+        }))
+    }
+
+    pub fn receive(&mut self, completed: Decoded<'a>) -> Result<(), StreamError> {
+        let state = self.state.as_mut().ok_or(StreamError::Closed)?;
+        if !Arc::ptr_eq(&state.run, &completed.run)
+            || !matches!(state.slot, Slot::Loaned(f) if f == completed.frame)
+        {
+            return Err(StreamError::ForeignCompletion);
+        }
+        match completed.frames {
+            Ok(frames) => {
+                state.slot = Slot::Ready {
+                    frame: completed.frame,
+                    frames,
+                    scratch: completed.scratch,
+                }
+            }
+            Err(err) => {
+                self.state.take();
+                return Err(StreamError::Decode(err));
+            }
+        }
+        Ok(())
+    }
+
+    /// Exactly one decision per call. Never reread, catch up or queue a datagram.
+    /// The caller samples the same trusted CLOCK_MONOTONIC domain used by #125.
+    pub fn poll(
+        &mut self,
+        clock: &mut BroadcastClock,
+        now_ns: impl FnMut() -> u64,
+    ) -> Result<StreamPoll, StreamError> {
+        let mut state = self.state.take().ok_or(StreamError::Closed)?;
+        let result = state.poll(clock, now_ns);
+        if matches!(
+            result,
+            Ok(StreamPoll::WaitUntil(_) | StreamPoll::NeedsRefresh | StreamPoll::Sent)
+        ) {
+            self.state = Some(state);
+        }
+        result
+    }
+
+    /// Stop and abandon the cursor immediately, but keep the target reserved
+    /// until any loaned job/completion actually drops.
+    pub fn stop(&mut self) {
+        self.state.take();
+    }
+}
+
+impl<Sink: FnMut(Datagram<'_>) -> io::Result<()>> Active<'_, '_, '_, Sink> {
+    fn poll(
+        &mut self,
+        clock: &mut BroadcastClock,
+        mut now_ns: impl FnMut() -> u64,
+    ) -> Result<StreamPoll, StreamError> {
+        let commit = StreamError::Commit;
+        if !self.fence.live() {
+            return Err(commit(FirstBlockError::Revoked));
+        }
+        let route = self.run._lease.owner;
+        let epoch = route.target.epoch();
+        let now = now_ns();
+        if self.first.is_none() {
+            if let Slot::Ready { frame, frames, .. } = &self.slot {
+                if *frame != self.content {
+                    return Err(StreamError::ForeignCompletion);
+                }
+                if *frames < FRAMES {
+                    return Ok(StreamPoll::Finished {
+                        discarded_tail_frames: *frames,
+                    });
+                }
+            }
+        }
+        let window = match window::packet_window(clock, epoch, now, self.programme, self.budget) {
+            Ok(window) => window,
+            Err(window::Error::NeedsRefresh) => return Ok(StreamPoll::NeedsRefresh),
+            Err(err) => return Err(StreamError::Timing(err)),
+        };
+        let earliest = self
+            .last_admitted
+            .map(|last| {
+                last.checked_add(self.min_gap_ns.get())
+                    .ok_or(StreamError::MissedCadence)
+            })
+            .transpose()?
+            .unwrap_or(now)
+            .max(window.earliest_ns());
+        if earliest > window.latest_ns() {
+            return Err(StreamError::MissedCadence);
+        }
+        if earliest > now {
+            return Ok(StreamPoll::WaitUntil(earliest));
+        }
+        let first = self.first.take();
+        let consuming_preroll = first.is_some();
+        let input = match first {
+            Some(first) => first,
+            None => match &self.slot {
+                Slot::Ready { frame, scratch, .. } => Input {
+                    epoch: self.epoch,
+                    start_frame: *frame,
+                    samples: scratch,
+                },
+                _ if now < window.latest_ns() => {
+                    return Ok(StreamPoll::WaitUntil(window.latest_ns()))
+                }
+                _ => return Err(StreamError::DecodeLate),
+            },
+        };
+        render_direct(
+            self.render,
+            self.output,
+            self.basis,
+            route.scope,
+            self.programme,
+            input,
+        )
+        .map_err(commit)?;
+        if !consuming_preroll {
+            let Slot::Ready { scratch, .. } =
+                std::mem::replace(&mut self.slot, Slot::Loaned(self.content))
+            else {
+                unreachable!()
+            };
+            self.slot = Slot::Free(scratch);
+        }
+        let sampler = RefCell::new(now_ns);
+        let mut sent = None;
+        let mut failure = None;
+        let r = self.adapter.poll_fenced(
+            self.output,
+            clock,
+            || sampler.borrow_mut()(),
+            |data, clock| {
+                let result = (|| {
+                    let now = sampler.borrow_mut()();
+                    let fresh =
+                        window::packet_window(clock, epoch, now, self.programme, self.budget)
+                            .map_err(StreamError::Timing)?;
+                    if fresh.earliest_ns() != now || now < earliest {
+                        return Err(StreamError::MissedCadence);
+                    }
+                    self.fence
+                        .send(|| (self.sink)(data))
+                        .map_err(commit)?
+                        .map_err(|err| commit(FirstBlockError::Transport(err)))?;
+                    sent = Some(now);
+                    Ok(())
+                })();
+                if let Err(err) = result {
+                    failure = Some(err);
+                    Err(io::ErrorKind::Interrupted.into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        if let Some(err) = failure {
+            return Err(err);
+        }
+        if r.map_err(|err| commit(FirstBlockError::Rtp(err)))? != (PackedPoll::Block { packets: 1 })
+        {
+            return Err(commit(FirstBlockError::Block));
+        }
+        self.last_admitted = sent;
+        self.programme = self
+            .programme
+            .checked_add(FRAMES as u64)
+            .ok_or_else(|| commit(FirstBlockError::Block))?;
+        self.content = self
+            .content
+            .checked_add(FRAMES as u64)
+            .ok_or_else(|| commit(FirstBlockError::Block))?;
+        Ok(StreamPoll::Sent)
+    }
+}
+
+impl<Sink> Drop for Active<'_, '_, '_, Sink> {
+    fn drop(&mut self) {
+        self.fence.revoke();
+        self.run.cancelled.store(true, Ordering::Release);
+        let _ = self.adapter.abandon(self.output);
+    }
+}

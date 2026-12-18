@@ -334,6 +334,29 @@ pub struct WaveSelection<'a> {
 }
 
 impl WaveSelection<'_> {
+    pub(crate) fn bound_clone(&self) -> Self {
+        Self {
+            source: self.source,
+            epoch: self.epoch,
+            max_frames: self.max_frames,
+        }
+    }
+    pub(crate) fn read_cancellable<'a>(
+        &self,
+        frame: u64,
+        dst: &'a mut [f32],
+        cancel: &AtomicBool,
+    ) -> Result<Option<Input<'a>>, Error> {
+        let samples = self
+            .source
+            .decode(frame, self.max_frames, dst, Some(cancel))?;
+        Ok((!samples.is_empty()).then_some(Input {
+            epoch: self.epoch,
+            start_frame: frame,
+            samples,
+        }))
+    }
+
     /// Decode at an exact source frame into caller-owned interleaved PCM. No
     /// shared seek cursor: workers can read independently. `None` signals EOF;
     /// a short final block has exactly the remaining frames. On error or EOF

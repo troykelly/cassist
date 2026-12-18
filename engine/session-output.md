@@ -120,3 +120,32 @@ A replacement needs a new roster and pre-roll; a packet already accepted by
 the kernel cannot be recalled. The deadline is not a media-derived send
 window. Synthetic loopback tests validate mechanics, not hardware PTP locking,
 production socket authorization, paced transmission or receiver playout.
+
+### Bounded continuous handoff
+
+`Ready::start_stream` composes the same fixed graph, descriptor, output and
+RTP claim with the PTP-admitted packet window. It rejects unsupported path
+configuration and binds the nonblocking sink once. Only engine callers may
+integrate it; there is no new LAN command or advertised capability. Each
+`poll` does at most one render and synchronous handoff. A refreshed clock
+observation changes the next advisory wake; sample the same trusted monotonic
+domain again just before the atomic send permit. The admission spacing floor
+also applies when checked windows overlap. `NeedsRefresh` requires a clock
+event or expiry wake, not polling. The command deadline governs start only;
+active authority loss must revoke the fence. The sink's contract forbids
+deferring or retaining any packet.
+
+The sealed pre-roll and one 48-frame stereo loan are the two decoded blocks.
+`request_decode` loans the exact next descriptor frame; the authorized caller
+dispatches it to a bounded ingest worker and returns its sealed completion.
+Only one loan can exist per stream. No thread, timer or dynamic queue is
+created by the owner. The worker is cooperative and cannot interrupt a
+blocking file read. A shared reservation retains the physical slot until
+both local cleanup and outstanding worker/completion teardown finish.
+
+Clock loss, a missed window, missing input, revocation or transport backpressure
+retires the RTP cursor without retry or catch-up. EOF discards a final non-full
+packet without padding. Graph/output borrows remain exclusive, and only
+authenticated presentation evidence may advance a checkpoint. Synthetic clock
+and loopback tests prove mechanics only; the owner does not qualify a PHC/NIC,
+implement a production wake driver, or assert wire or receiver timing.
