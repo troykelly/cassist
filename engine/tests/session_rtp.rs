@@ -308,6 +308,31 @@ fn reset_clock_overrun_and_short_timer_drain_never_pad_or_replay() {
         assert_eq!(out.checkpoint(), None);
     }
 }
+#[test]
+fn foreign_owner_cannot_consume_or_cancel_and_full_drain_is_not_presentation() {
+    let (mut out, content, mut clock, tx) = setup(1, 5004);
+    let mut foreign = setup(1, 5004).0;
+    let mut sink = bind(&mut out, 0, &mut clock, tx);
+    assert!(sink.abandon(&mut foreign).is_err());
+    assert!(sink
+        .poll(&mut foreign, &mut clock, || NOW, |_| panic!())
+        .is_err());
+    assert_eq!(foreign.subscribers(), 1);
+    out.schedule(out.id(), START + 48, u(2), None).unwrap();
+    render(&mut out, content, 48);
+    assert_eq!(
+        sink.poll(&mut out, &mut clock, || NOW, |_| Ok(())).unwrap(),
+        PackedPoll::Block { packets: 1 }
+    );
+    assert_eq!(
+        sink.poll(&mut out, &mut clock, || NOW, |_| panic!())
+            .unwrap(),
+        PackedPoll::Drained { discarded: None }
+    );
+    assert_eq!(out.checkpoint(), None);
+    assert_eq!(out.subscribers(), 0);
+}
+
 fn loopback(packets: usize) {
     let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .unwrap()
@@ -426,5 +451,10 @@ fn measure_session_rtp() {
             size_of::<SessionRtp>()
         );
     }
-    loopback(10_000);
+}
+
+#[test]
+#[ignore = "manual host-only UDP cost probe"]
+fn measure_session_loopback() {
+    loopback(100_000);
 }
