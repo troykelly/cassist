@@ -122,9 +122,10 @@ with subprotocol `cassist.app.v1`. They must independently verify the pinned
 TLS identity before sending their paired Bearer header. The server rejects
 missing or duplicate credentials, compression/extension offers, mixed
 subprotocols, and HTTP body framing. It sends one `hello` and implements only
-`engine.capabilities` with the same response body and access as HTTPS. Library
-reads are not enabled over WSS even when the HTTPS library is configured. There
-are no events, mutations, relay, or automatic
+`engine.capabilities` with the same response body and access as HTTPS, and
+`library.providers`, `library.roots`, and `library.children` when the library
+catalogue is configured. Other registered library reads remain unsupported.
+There are no events, mutations, relay, or automatic
 fallback to HTTP or another origin.
 
 Two sockets globally and one per controller can be upgraded, with one active
@@ -186,9 +187,20 @@ Provider work has two in-flight grants globally, no wait queue, a three-second
 request deadline inside the listener deadline, and the adapter's own transport
 and response-size limits. Each child request fetches roots once and a single
 child listing; Emby verifies expected server identity before each authenticated
-call. There is no implicit provider fan-out. The typed operations can be used by
-a future direct paired WSS browse increment; this implementation exercises them
-through v1 HTTPS only. There is no cloud or HTTP fallback policy for the app here.
+call. There is no implicit provider fan-out. Direct paired WSS uses the same
+typed handlers, not an HTTP request created from the client body. Providers are
+local configured aliases only; their opaque references and cursors bind to the
+controller, current ACL revision, service instance and the individual WSS
+connection. HTTPS references cannot cross into WSS, and reconnect requires
+fresh provider and scope references. Do not replay reads across route changes.
+No cloud or HTTP fallback occurs.
+
+The WSS request budget includes upstream work. The socket task polls a single
+read future while receiving local cancels and revocation notices. Cancellation,
+expiry, socket close and service shutdown drop the future, including its
+bounded provider transport and permits, rather than spawning detached workers.
+Provider I/O never holds a LAN authority lock. The shared two-permit provider
+limit applies across HTTPS and WSS. Recheck the binding before emission.
 
 For large-scope v1 continuation, prefer a verified provider catalogue revision
 or a bounded materialized index with a pinned generation and independently

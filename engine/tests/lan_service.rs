@@ -888,6 +888,8 @@ fn session_fixture() -> Fixture {
 struct Upstream {
     mode: Arc<AtomicUsize>,
     calls: Arc<AtomicUsize>,
+    stalled: Arc<AtomicUsize>,
+    abandoned: Arc<AtomicUsize>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -959,6 +961,10 @@ fn provider_fixture() -> (Upstream, LibraryCatalog) {
     let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
     let mode = Arc::new(AtomicUsize::new(0));
     let calls = Arc::new(AtomicUsize::new(0));
+    let stalled = Arc::new(AtomicUsize::new(0));
+    let stalled_worker = stalled.clone();
+    let abandoned = Arc::new(AtomicUsize::new(0));
+    let abandoned_worker = abandoned.clone();
     let (mode_worker, calls_worker) = (mode.clone(), calls.clone());
     let (stop, mut stopped) = tokio::sync::oneshot::channel();
     let worker = thread::spawn(move || {
@@ -971,7 +977,7 @@ fn provider_fixture() -> (Upstream, LibraryCatalog) {
                         let (socket,_) = accepted.unwrap();
                         let mode = mode_worker.load(Ordering::SeqCst);
                         calls_worker.fetch_add(1,Ordering::SeqCst);
-                        tokio::time::timeout(Duration::from_secs(3), answer_provider(tls.clone(), socket, mode)).await.unwrap();
+                        tokio::time::timeout(Duration::from_secs(3), answer_provider(tls.clone(), socket, mode, &stalled_worker, &abandoned_worker)).await.unwrap();
                     }
                 }
             }
@@ -981,6 +987,8 @@ fn provider_fixture() -> (Upstream, LibraryCatalog) {
         Upstream {
             mode,
             calls,
+            stalled,
+            abandoned,
             stop: Some(stop),
             worker: Some(worker),
         },
@@ -992,6 +1000,8 @@ async fn answer_provider(
     tls: tokio_rustls::TlsAcceptor,
     socket: tokio::net::TcpStream,
     mode: usize,
+    stalled: &AtomicUsize,
+    abandoned: &AtomicUsize,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut socket = tls.accept(socket).await.unwrap();
@@ -1022,6 +1032,14 @@ async fn answer_provider(
         head.contains("x-emby-token: synthetic-emby\r\n"),
         !is_abs && !is_identity
     );
+    if mode == 3 {
+        // Wait for the engine to abandon the in-progress upstream transport.
+        stalled.fetch_add(1, Ordering::SeqCst);
+        let mut byte = [0];
+        assert!(!matches!(socket.read(&mut byte).await, Ok(1)));
+        abandoned.fetch_add(1, Ordering::SeqCst);
+        return;
+    }
     let body = match url.path() {
         "/abs/api/libraries" => {
             json!({"libraries":[{"id":"abs-root","name":"Fiction","mediaType":"book"},{"id":"abs-hidden","name":"Hidden","mediaType":"book"}]})
@@ -1144,7 +1162,7 @@ fn actual_provider_reads_are_scoped_bounded_and_revalidated() {
 }
 
 #[test]
-fn app_wss_preserves_https_provider_capabilities_without_provider_work() {
+fn app_wss_library_reads_are_scoped_without_provider_fallback() {
     use tokio_tungstenite::tungstenite::Message;
     let (upstream, catalog) = provider_fixture();
     let fixture = setup_with_catalogs("127.0.0.1", "127.0.0.1:0", None, Some(catalog));
@@ -1169,11 +1187,203 @@ fn app_wss_preserves_https_provider_capabilities_without_provider_work() {
                 .into(),
         ))
         .unwrap();
+    let providers = app_read(&mut client);
+    assert_eq!(providers["type"], "result");
+    assert_eq!(providers["body"]["providers"].as_array().unwrap().len(), 2);
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+    let provider = &providers["body"]["providers"][0]["id"];
+    let https = browse(&fixture, &pair, "/v1/providers");
+    assert_ne!(provider, &https.body["providers"][0]["id"]);
     assert_eq!(
-        app_read(&mut client),
-        json!({"type":"error","id":2,"code":"capability_unsupported"})
+        browse(
+            &fixture,
+            &pair,
+            &format!("/v1/providers/{}/libraries", provider.as_str().unwrap())
+        )
+        .status,
+        404
+    );
+    assert_eq!(
+        app_call(
+            &mut client,
+            3,
+            "library.roots",
+            json!({"providerId":https.body["providers"][0]["id"]}),
+            5000
+        )["code"],
+        "not_found"
+    );
+    assert_eq!(
+        app_call(
+            &mut client,
+            4,
+            "library.roots",
+            json!({"providerId":provider,"after":null}),
+            5000
+        )["code"],
+        "invalid_request"
     );
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+    let roots = app_call(
+        &mut client,
+        5,
+        "library.roots",
+        json!({"providerId":provider}),
+        5000,
+    );
+    assert_eq!(roots["type"], "result");
+    assert_eq!(roots["body"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+    let root = &roots["body"]["items"][0]["id"];
+    let page = app_call(
+        &mut client,
+        6,
+        "library.children",
+        json!({"itemId":root}),
+        5000,
+    );
+    assert_eq!(page["body"]["items"].as_array().unwrap().len(), 32);
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 3);
+    let cursor = &page["body"]["nextCursor"];
+    let page2 = app_call(
+        &mut client,
+        7,
+        "library.children",
+        json!({"itemId":root,"after":cursor}),
+        5000,
+    );
+    assert_eq!(page2["body"]["items"].as_array().unwrap().len(), 1);
+    assert!(page2["body"]["nextCursor"].is_null());
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 5);
+    upstream.mode.store(1, Ordering::SeqCst);
+    assert_eq!(
+        app_call(
+            &mut client,
+            8,
+            "library.children",
+            json!({"itemId":root,"after":cursor}),
+            5000
+        )["code"],
+        "cursor_expired"
+    );
+    upstream.mode.store(2, Ordering::SeqCst);
+    assert_eq!(
+        app_call(
+            &mut client,
+            9,
+            "library.children",
+            json!({"itemId":root}),
+            5000
+        )["code"],
+        "unavailable"
+    );
+    let calls = upstream.calls.load(Ordering::SeqCst);
+    assert_eq!(
+        app_call(&mut client, 10, "library.search", json!({}), 5000)["code"],
+        "capability_unsupported"
+    );
+    assert_eq!(
+        app_call(&mut client, 11, "library.artwork", json!({}), 5000)["code"],
+        "unsupported_operation"
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), calls);
+    // Idle is passive: no refresh of provider discovery or page state.
+    thread::sleep(Duration::from_millis(1100));
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), calls);
+    client.close(None).unwrap();
+    let _ = client.read();
+    drop(client);
+    let mut fresh = app_connect(&fixture, token);
+    app_read(&mut fresh);
+    assert_eq!(
+        app_call(
+            &mut fresh,
+            1,
+            "library.roots",
+            json!({"providerId":provider}),
+            5000
+        )["code"],
+        "not_found"
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), calls);
+}
+
+fn app_send(client: &mut AppClient, id: u32, op: &str, body: Value, timeout_ms: u32) {
+    use tokio_tungstenite::tungstenite::Message;
+    client
+        .send(Message::Text(
+            json!({"type":"request","id":id,"op":op,"timeoutMs":timeout_ms,"body":body})
+                .to_string()
+                .into(),
+        ))
+        .unwrap();
+}
+fn app_call(client: &mut AppClient, id: u32, op: &str, body: Value, timeout_ms: u32) -> Value {
+    app_send(client, id, op, body, timeout_ms);
+    app_read(client)
+}
+
+#[test]
+fn app_wss_inflight_library_cancel_deadline_and_revoke_release_work() {
+    use tokio_tungstenite::tungstenite::Message;
+    let (upstream, catalog) = provider_fixture();
+    let fixture = setup_with_catalogs("127.0.0.1", "127.0.0.1:0", None, Some(catalog));
+    let pair = session_pair(&fixture, library_acl());
+    let token = &pair["accessToken"];
+    let mut client = app_connect(&fixture, token);
+    app_read(&mut client);
+    let providers = app_call(&mut client, 1, "library.providers", json!({}), 5000);
+    let provider = &providers["body"]["providers"][0]["id"];
+    let roots = json!({"providerId":provider});
+    upstream.mode.store(3, Ordering::SeqCst);
+    let wait_for = |counter: &AtomicUsize, n| {
+        let limit = Instant::now() + Duration::from_secs(2);
+        while counter.load(Ordering::SeqCst) < n {
+            assert!(
+                Instant::now() < limit,
+                "synthetic provider did not receive request"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    app_send(&mut client, 2, "library.roots", roots.clone(), 5000);
+    wait_for(&upstream.stalled, 1);
+    client
+        .send(Message::Text(r#"{"type":"cancel","id":2}"#.into()))
+        .unwrap();
+    assert_eq!(
+        app_read(&mut client),
+        json!({"type":"error","id":2,"code":"cancelled"})
+    );
+    wait_for(&upstream.abandoned, 1);
+    app_send(&mut client, 3, "library.roots", roots.clone(), 100);
+    wait_for(&upstream.stalled, 2);
+    assert_eq!(
+        app_read(&mut client),
+        json!({"type":"error","id":3,"code":"deadline_exceeded"})
+    );
+    wait_for(&upstream.abandoned, 2);
+    app_send(&mut client, 4, "library.roots", roots.clone(), 5000);
+    wait_for(&upstream.stalled, 3);
+    let controller = ControllerId::parse(pair["controllerId"].as_str().unwrap()).unwrap();
+    fixture
+        .service
+        .replace_binding(controller, Permission::Read, acl())
+        .unwrap();
+    assert!(client.read().is_err());
+    wait_for(&upstream.abandoned, 3);
+    drop(client);
+    let mut fresh = app_connect(&fixture, token);
+    app_read(&mut fresh);
+    assert_eq!(
+        app_call(&mut fresh, 1, "library.providers", json!({}), 5000)["body"],
+        json!({"providers":[]})
+    );
+    assert_eq!(
+        app_call(&mut fresh, 2, "library.roots", roots, 5000)["code"],
+        "not_found"
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 3);
 }
 
 fn session_acl(source: bool) -> AccessList {

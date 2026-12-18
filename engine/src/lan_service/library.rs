@@ -216,13 +216,15 @@ pub(super) struct Library {
 struct View {
     controller: ControllerId,
     revision: u64,
+    connection: Option<[u8; 16]>,
 }
 
 impl View {
-    fn new(user: &Authenticated<'_>) -> Result<Self, Problem> {
+    fn new(user: &Authenticated<'_>, connection: Option<[u8; 16]>) -> Result<Self, Problem> {
         Ok(Self {
             controller: user.authorize(Operation::ReadEngine)?.controller_id,
             revision: user.binding_revision(),
+            connection,
         })
     }
 }
@@ -241,6 +243,10 @@ impl Library {
         mac.update(purpose);
         mac.update(&view.revision.to_be_bytes());
         mac.update(view.controller.wire().as_bytes());
+        if let Some(connection) = view.connection {
+            mac.update(b"app-wss-v1");
+            mac.update(&connection);
+        }
         for f in fields {
             mac.update(&(f.len() as u32).to_be_bytes());
             mac.update(f);
@@ -266,7 +272,13 @@ impl Library {
         URL_SAFE_NO_PAD.encode(id)
     }
 
-    fn account(&self, user: &Authenticated<'_>, id: &str, kind: RefKind) -> Result<usize, Problem> {
+    fn account(
+        &self,
+        user: &Authenticated<'_>,
+        view: View,
+        id: &str,
+        kind: RefKind,
+    ) -> Result<usize, Problem> {
         let mut bytes = [0; 18];
         if id.len() != 24
             || URL_SAFE_NO_PAD.decode_slice(id, &mut bytes).ok() != Some(18)
@@ -280,7 +292,6 @@ impl Library {
             .get(index)
             .filter(|a| user.library_account(&a.alias))
             .ok_or(Problem::NotFound)?;
-        let view = View::new(user)?;
         let matches = |raw: &str| {
             bool::from(
                 id.as_bytes()
@@ -570,6 +581,16 @@ pub(super) async fn dispatch(
     bearer: &Secret,
     request: Result<Browse, Problem>,
 ) -> Result<serde_json::Value, Problem> {
+    dispatch_scoped(state, bearer, request, None, None).await
+}
+
+pub(super) async fn dispatch_scoped(
+    state: &State,
+    bearer: &Secret,
+    request: Result<Browse, Problem>,
+    binding: Option<(ControllerId, u64, [u8; 16])>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<serde_json::Value, Problem> {
     let (library, view, account, scope, after, children) = {
         let mut authority = state.authority()?;
         let now = ClockSample::now()?;
@@ -577,7 +598,12 @@ pub(super) async fn dispatch(
             return Err(Problem::Unavailable);
         }
         let user = authority.authenticate(now, bearer)?;
-        let view = View::new(&user)?;
+        let view = View::new(&user, binding.map(|(_, _, connection)| connection))?;
+        if binding.is_some_and(|(controller, revision, _)| {
+            view.controller != controller || view.revision != revision
+        }) {
+            return Err(Problem::Unauthenticated);
+        }
         let request = request?;
         let library = state
             .library
@@ -591,7 +617,7 @@ pub(super) async fn dispatch(
         (
             library,
             view,
-            library.account(&user, &id, kind)?,
+            library.account(&user, view, &id, kind)?,
             id,
             after,
             kind == RefKind::Root,
@@ -603,7 +629,15 @@ pub(super) async fn dispatch(
         .map_err(|_| Problem::RateLimited)?;
     let configured = &library.accounts[account];
     let provider = library.reference(view, account, RefKind::Provider, "", &configured.alias);
+    let check_deadline = || {
+        if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+            Err(Problem::Unavailable)
+        } else {
+            Ok(())
+        }
+    };
     let rows = tokio::time::timeout(PROVIDER_DEADLINE, async {
+        check_deadline()?;
         let roots = configured.roots().await?;
         if children {
             let root = roots
@@ -620,6 +654,7 @@ pub(super) async fn dispatch(
                 .ok_or(Problem::NotFound)?;
             // Recheck after root lookup before the second provider operation.
             recheck(state, bearer, view, configured)?;
+            check_deadline()?;
             Ok::<Vec<Projected>, Problem>(
                 configured
                     .children(&root)
@@ -650,6 +685,7 @@ pub(super) async fn dispatch(
     }
     let user = authority.authenticate(now, bearer)?;
     check_view(&user, view, configured)?;
+    check_deadline()?;
     library.page(
         PageQuery {
             view,
@@ -683,7 +719,7 @@ fn check_view(
     view: View,
     configured: &LibraryAccount,
 ) -> Result<(), Problem> {
-    if View::new(user)? == view && user.library_account(&configured.alias) {
+    if View::new(user, view.connection)? == view && user.library_account(&configured.alias) {
         Ok(())
     } else {
         Err(Problem::NotFound)
