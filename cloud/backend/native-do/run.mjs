@@ -23,7 +23,7 @@ async function validateBinary() {
 }
 await validateBinary();
 const root = fileURLToPath(new URL('../../../',import.meta.url));
-const files = ['cloud/backend/native-do/fixture.mjs', 'cloud/backend/remote-browse-wss/tenant.mjs',
+const files = ['cloud/backend/native-do/fixture.mjs', 'cloud/backend/native-do/artwork.mjs', 'cloud/backend/artwork-index/index.mjs', 'cloud/backend/remote-browse-wss/tenant.mjs',
   'cloud/backend/remote-browse-wss/authority.mjs','cloud/backend/remote-browse-wss/relay.mjs',
   'cloud/backend/remote-browse-wss/app-wire.mjs','api/app-wire/operations.json'];
 const quote = JSON.stringify;
@@ -34,9 +34,11 @@ const config :Workerd.Config = (
       compatibilityDate = ${quote(compatibilityDate)},
       modules = [${files.map(name=>`(name = ${quote(name)}, ${name.endsWith('.json')?'json':'esModule'} = embed ${quote(name)})`).join(',')}],
       globalOutbound = "deny",
-      bindings = [(name = "RELAY", durableObjectNamespace = "NativeRelay"), (name = "SQL", durableObjectNamespace = "NativeSql")],
+       bindings = [(name = "RELAY", durableObjectNamespace = "NativeRelay"), (name = "SQL", durableObjectNamespace = "NativeSql"),
+         (name = "ARTWORK", durableObjectNamespace = "NativeArtwork")],
       durableObjectNamespaces = [(className = "NativeRelay", uniqueKey = "synthetic-relay", enableSql = true),
-        (className = "NativeSql", uniqueKey = "synthetic-sql", enableSql = true)], durableObjectStorage = (localDisk = "scratch")
+         (className = "NativeSql", uniqueKey = "synthetic-sql", enableSql = true),
+         (className = "NativeArtwork", uniqueKey = "synthetic-artwork", enableSql = true)], durableObjectStorage = (localDisk = "scratch")
     )),
     (name = "deny", worker = (compatibilityDate = ${quote(compatibilityDate)}, globalOutbound = "deny",
       modules = [(name = "deny.mjs", esModule = "export default { fetch(){ throw Error('native fixture outbound denied') } };")])),
@@ -101,6 +103,50 @@ try {
   assert.deepEqual([sql.committed,sql.afterReplace,sql.afterCancel],[sql.original,sql.original,sql.original]);
   assert.deepEqual([sql.remaining,sql.cleared],[[{id:1},{id:2}],null]);
   assert.deepEqual(await request('/egress'),{denied:true});
+  const scheduled = await request('/artwork/scheduled');
+  const legacy = await request('/artwork/legacy');
+  const totals = entries => entries.reduce(([s,r,w],[,nr,nw])=>[s+1,r+nr,w+nw],[0,0,0]);
+  const counts = m => Object.fromEntries(Object.entries(m.trace).filter(([name])=>!name.endsWith(':init')).map(([name,entries])=>[name,totals(entries)]));
+  assert.deepEqual(counts(scheduled),{
+    'scheduled:reserve':[4,2,5], 'scheduled:publish':[3,4,2], 'scheduled:warm':[1,2,0],
+    'scheduled:rolledBackClaim':[5,10,2], 'scheduled:rejectedThenable':[1,1,1],
+    'scheduled:verifyRollback':[1,1,0], 'scheduled:verifyThenable':[1,1,0], 'scheduled:verifyQuarantine':[1,1,0],
+    'scheduled:claim':[5,10,2], 'scheduled:retry':[5,9,2], 'scheduled:refund':[4,7,2],
+    'scheduled:reserveUnknown':[4,2,5], 'scheduled:quarantine':[5,10,1],
+    'scheduled:setupShort':[4,2,5], 'scheduled:shortPublish':[3,4,4], 'scheduled:invalidate':[2,5,1],
+  });
+  assert.deepEqual(counts(legacy),{
+    'legacy:reserve':[4,2,4], 'legacy:publish':[3,4,2], 'legacy:warm':[1,2,0],
+    'legacy:page':[2,2,0], 'legacy:retire':[2,2,1], 'legacy:refund':[2,3,2],
+  });
+  assert.equal(scheduled.plans.filter(x=>x.includes('COVERING INDEX art_scheduled_active')).length,2);
+  assert.equal(scheduled.plans.filter(x=>x.includes('COVERING INDEX art_scheduled_retry')).length,1);
+  assert.deepEqual(legacy.alarm,[]);
+  assert.deepEqual(scheduled.alarm.filter(([name])=>name==='scheduled:warm'),[]);
+  assert.deepEqual(scheduled.alarm.filter(([name])=>name==='scheduled:publish'),[['scheduled:publish','get']]);
+  console.log('native artwork [statements,rowsRead,rowsWritten]',JSON.stringify({...counts(scheduled),...counts(legacy)}));
+  const oldWake = await request('/artwork/race-arm',post);
+  let newWake = null;
+  for (let n=0;n<40 && newWake===null;n++) {
+    await sleep(50);
+    newWake=await request('/artwork/race-newer',post);
+  }
+  assert.ok(newWake>oldWake,'concurrent ingress must rearm while native handler awaits');
+  let observed;
+  for (let n=0;n<40;n++) {
+    observed=await request('/artwork/race-state');
+    if (observed.race?.after===newWake) break;
+    await sleep(25);
+  }
+  assert.deepEqual(observed,{race:{entry:null,after:newWake},pending:newWake});
+  await request('/artwork/retry-arm',post);
+  let retry;
+  for (let n=0;n<70;n++) {
+    await sleep(100);
+    retry=await request('/artwork/retry-state');
+    if (retry.retry?.length>=2) break;
+  }
+  assert.deepEqual(retry,{retry:[null,null],pending:null},'native failed delivery is replayed without pending timestamp');
   const expires = Date.now()+120_000;
   const allocated = await request(`/allocate?expires=${expires}`,post);
   assert.deepEqual(allocated.result,[true,'applied','applied','applied']);

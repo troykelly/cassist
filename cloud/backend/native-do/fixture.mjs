@@ -2,6 +2,7 @@
 // Test-only script. Never include this fixture or its credentials in a release.
 import { DurableObject } from 'cloudflare:workers';
 import { createTenantRelay, provisionTenantRelay } from '../remote-browse-wss/tenant.mjs';
+export { NativeArtwork } from './artwork.mjs';
 
 const opaque = value => `synthetic_opaque_${value}`;
 const scope = {environment:opaque('environment'), tenant:opaque('tenant'),
@@ -116,6 +117,12 @@ export class NativeSql extends DurableObject {
 
 export default {fetch(request,env) {
   const path = new URL(request.url).pathname;
+  if (path.startsWith('/artwork/')) {
+    const name=path.slice(9);
+    if (['scheduled','legacy','race-arm','race-newer','race-state','retry-arm','retry-state'].includes(name))
+      return env.ARTWORK.getByName(name.split('-')[0]).fetch(request);
+    return new Response(null,{status:404});
+  }
   if (path === '/sql' || path === '/egress') return env.SQL.getByName('native-sql').fetch(request);
   return env.RELAY.getByName('native-relay').fetch(request);
 }};
