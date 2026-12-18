@@ -114,7 +114,20 @@ jobs:
             done
           done
       - name: Fetch locked Cargo dependencies for Linux
-        run: cargo fetch --locked --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu
+        # The offline rights verifier resolves all four targets on each build host.
+        run: >-
+          cargo fetch --locked --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu
+          --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - name: Verify offline Rust source rights for both Linux targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse HEAD)
+          output=$(mktemp -d "$RUNNER_TEMP/cassist-source-rights.XXXXXX")
+          for target in aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
+            printf 'Checking source evidence for %s\n' "$target"
+            python3 -B -m release.rights.engine --commit "$commit" --target "$target" --output "$output/$target"
+          done
       - name: Check repository and run synthetic tests
         run: bin/check
       - name: Check Java transport against the Rust LAN service
@@ -164,12 +177,28 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.13.5'
       - name: Install pinned Rust toolchain and Darwin targets
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal \
             --target aarch64-apple-darwin,x86_64-apple-darwin
       - name: Fetch locked Cargo dependencies for macOS
-        run: cargo fetch --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+        # The offline rights verifier resolves all four targets on each build host.
+        run: >-
+          cargo fetch --locked --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu
+          --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - name: Verify offline Rust source rights for both Darwin targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse HEAD)
+          output=$(mktemp -d "$RUNNER_TEMP/cassist-source-rights.XXXXXX")
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            printf 'Checking source evidence for %s\n' "$target"
+            python3 -B -m release.rights.engine --commit "$commit" --target "$target" --output "$output/$target"
+          done
       - name: Link executable probes for both Darwin targets
         run: bin/check-toolchain
       - name: Run native macOS engine tests
