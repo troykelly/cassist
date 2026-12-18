@@ -94,8 +94,18 @@ impl SessionRtp {
         &mut self,
         output: &mut SessionOutput,
         clock: &mut BroadcastClock,
-        mut now_ns: impl FnMut() -> u64,
+        now_ns: impl FnMut() -> u64,
         mut emit: impl FnMut(Datagram<'_>) -> io::Result<()>,
+    ) -> Result<PackedPoll, Error> {
+        self.poll_fenced(output, clock, now_ns, |packet, _| emit(packet))
+    }
+
+    pub(crate) fn poll_fenced(
+        &mut self,
+        output: &mut SessionOutput,
+        clock: &mut BroadcastClock,
+        mut now_ns: impl FnMut() -> u64,
+        mut emit: impl FnMut(Datagram<'_>, &mut BroadcastClock) -> io::Result<()>,
     ) -> Result<PackedPoll, Error> {
         if self.closed {
             return Ok(PackedPoll::Closed);
@@ -119,11 +129,11 @@ impl SessionRtp {
         output: &mut SessionOutput,
         clock: &mut BroadcastClock,
         now_ns: &mut impl FnMut() -> u64,
-        emit: &mut impl FnMut(Datagram<'_>) -> io::Result<()>,
+        emit: &mut impl FnMut(Datagram<'_>, &mut BroadcastClock) -> io::Result<()>,
     ) -> Result<PackedPoll, Error> {
         let mut first = self.framing.head - (self.framing.filled / 4) as u64;
         let route = self.route;
-        let mut qualify = |start, last| {
+        let mut qualify = |clock: &mut BroadcastClock, start, last| {
             let now = now_ns();
             route.rtp_start(clock, now, start, 0, 0)?;
             route.rtp_start(clock, now, last, 0, 0)?;
@@ -134,7 +144,7 @@ impl SessionRtp {
             .map_err(Error::Output)?
         {
             Read::Empty => {
-                qualify(first, self.framing.head.saturating_sub(1).max(first)).map_err(
+                qualify(clock, first, self.framing.head.saturating_sub(1).max(first)).map_err(
                     |cause| Error::Clock {
                         cause,
                         discarded: first..self.framing.head,
@@ -157,13 +167,13 @@ impl SessionRtp {
             Read::Block(payload) => payload,
         };
         let end = payload.frames.end;
-        qualify(first, end - 1).map_err(|cause| Error::Clock {
+        qualify(clock, first, end - 1).map_err(|cause| Error::Clock {
             cause,
             discarded: first..end,
         })?;
         let mut lost = None;
         let result = self.framing.block(payload, &mut |datagram| {
-            if let Err(cause) = qualify(first, first + 47) {
+            if let Err(cause) = qualify(clock, first, first + 47) {
                 lost = Some(Error::Clock {
                     cause,
                     discarded: first..end,
@@ -171,7 +181,7 @@ impl SessionRtp {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             first += 48;
-            emit(datagram)
+            emit(datagram, clock)
         });
         match lost {
             Some(error) => Err(error),

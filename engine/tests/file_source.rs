@@ -413,6 +413,10 @@ fn precommit_owner_fences_contention_clock_graph_and_cancel() {
 }
 
 fn session_output() -> SessionOutput {
+    session_output_with_block(2)
+}
+
+fn session_output_with_block(max_block: usize) -> SessionOutput {
     let u = |v| NonZeroU32::new(v).unwrap();
     let n = |v| NonZeroUsize::new(v).unwrap();
     SessionOutput::new(
@@ -420,7 +424,7 @@ fn session_output() -> SessionOutput {
             programme: Config {
                 sample_rate: u(48_000),
                 channels: n(2),
-                max_block_frames: n(2),
+                max_block_frames: n(max_block),
                 history_blocks: n(8),
                 max_receivers: n(1),
             },
@@ -442,6 +446,254 @@ fn session_output() -> SessionOutput {
         &[Profile::l16(&[0, 1]).unwrap()],
     )
     .unwrap()
+}
+
+#[test]
+fn first_block_udp_loopback_and_final_fences() {
+    use cassist_engine::{
+        aes67_sdp::{Origin, Transmit},
+        broadcast_clock::{self as bc, BroadcastClock, Observation},
+        graph::{processing_graph, Change, NodeId, NodeKind},
+        processing::{Anchor, Format, Operation, Spec},
+        rtp::{Aes67Pcm, Encoding, Packet},
+        session::reservation::{
+            Error as ReserveError, FirstBlockError, Graph, HandoffFence, Owner,
+        },
+    };
+    use std::{io, net::UdpSocket, sync::atomic::AtomicBool};
+
+    let now = 100_000_000;
+    let deadline = now + 50_000;
+    let domain = bc::Domain {
+        profile: bc::Profile::Aes67Ptp,
+        number: 3,
+        grandmaster: [2, 0, 0, 255, 254, 0, 0, 1],
+        time_base: 1,
+    };
+    let scope = Scope {
+        domain: Domain(4),
+        permission: Permission(3),
+    };
+    let (source, tap) = (NodeId(1), NodeId(2));
+    let mut samples = [0i16; 98];
+    samples[0..2].copy_from_slice(&[10, -10]);
+    samples[2..4].copy_from_slice(&[-32768, 32767]);
+    samples[96..98].copy_from_slice(&[15, -15]);
+    let wav = Fixture::new(&wave(2, &samples)).open().unwrap();
+
+    for scenario in [
+        "success", "revoked", "late", "clock", "blocked", "drop", "short", "timer", "graph",
+    ] {
+        let mut clock = BroadcastClock::new(bc::Config {
+            sample_rate: 48_000.try_into().unwrap(),
+            max_age_ns: (2 * now).try_into().unwrap(),
+            min_spacing_ns: now.try_into().unwrap(),
+            horizon_frames: 5_000.try_into().unwrap(),
+            max_error_ns: 100_000.try_into().unwrap(),
+            max_rate_error_ppb: 1000,
+        })
+        .unwrap();
+        let epoch = clock.arm(domain, 0).unwrap();
+        for i in 0..2 {
+            clock
+                .observe(
+                    i * now,
+                    Observation {
+                        epoch,
+                        domain,
+                        monotonic_ns: i * now,
+                        frame: i * 4800,
+                        network_ns: 1_000_000_000 + i * now,
+                        error_ns: 0,
+                        locked: true,
+                        traceable: true,
+                    },
+                )
+                .unwrap();
+        }
+        let tx = Transmit::new(
+            Origin {
+                session: 1,
+                revision: 1,
+                address: "192.0.2.1".parse().unwrap(),
+            },
+            "239.1.2.3:5004".parse().unwrap(),
+            Aes67Pcm::new(Encoding::L16, 98, 48_000, 2, 48).unwrap(),
+            17,
+            &mut clock,
+            epoch,
+            now,
+        )
+        .unwrap();
+        let owner = Owner::new(tx, scope, Profile::l16(&[0, 1]).unwrap()).unwrap();
+        let mut output = session_output_with_block(48);
+        if scenario == "timer" {
+            output
+                .schedule(output.id(), 140, 4.try_into().unwrap(), None)
+                .unwrap();
+        }
+        let (mut control, mut render) = processing_graph(scope.domain, 48).unwrap();
+        let nodes = [
+            Change::Add(source, NodeKind::Source),
+            Change::Add(tap, NodeKind::Output),
+            Change::Connect(source, tap),
+        ];
+        let specs = [
+            Spec {
+                node: source,
+                permission: scope.permission,
+                operation: Operation::Source {
+                    format: Format {
+                        rate: 48_000.try_into().unwrap(),
+                        channels: 2,
+                    },
+                    anchor: Anchor {
+                        epoch: 8,
+                        programme_frame: 100,
+                        content_frame: 1,
+                    },
+                },
+            },
+            Spec {
+                node: tap,
+                permission: scope.permission,
+                operation: Operation::Output,
+            },
+        ];
+        control.submit(0, &nodes, &specs).unwrap();
+        render.begin_block();
+        let mut dst = [0.; 96];
+        let cancel = AtomicBool::new(false);
+        let fence = HandoffFence::default();
+        let len = if scenario == "short" { 94 } else { 96 };
+        let ready = owner
+            .reserve(
+                &wav,
+                &output,
+                1,
+                Graph {
+                    control: &control,
+                    render: &render,
+                    source,
+                    tap,
+                },
+                &mut clock,
+                now,
+                deadline,
+                &cancel,
+            )
+            .unwrap()
+            .preroll(&mut dst[..len], || now)
+            .unwrap();
+        if scenario == "graph" {
+            control.submit(1, &[], &specs).unwrap();
+        }
+        let committed = ready.commit_first(
+            &mut output,
+            &control,
+            &mut render,
+            (source, tap),
+            &mut clock,
+            now,
+            &fence,
+            7,
+            65534,
+        );
+        let active = match scenario {
+            "short" | "timer" => {
+                assert!(matches!(committed, Err(FirstBlockError::Block)));
+                continue;
+            }
+            "graph" => {
+                assert!(matches!(
+                    committed,
+                    Err(FirstBlockError::Reservation(ReserveError::Graph))
+                ));
+                continue;
+            }
+            _ => committed.unwrap(),
+        };
+        if scenario == "drop" {
+            drop(active);
+            assert_eq!(output.subscribers(), 0);
+            assert!(output.checkpoint().is_none());
+            continue;
+        }
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dst = rx.local_addr().unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.set_nonblocking(true).unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        if scenario == "clock" {
+            clock.suspend(epoch, now).unwrap();
+        }
+        let mut reads = 0;
+        let mut sends = 0;
+        let result = active.handoff(
+            &mut clock,
+            || {
+                reads += 1;
+                if reads == 3 && scenario == "revoked" {
+                    assert!(fence.revoke());
+                }
+                if reads == 3 && scenario == "late" {
+                    return deadline;
+                }
+                now
+            },
+            |data| {
+                sends += 1;
+                assert!(!fence.revoke(), "one send already held the permit");
+                if scenario == "blocked" {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                let mut packet = [0; 204];
+                packet[..12].copy_from_slice(data.header());
+                packet[12..].copy_from_slice(data.payload());
+                assert_eq!(tx.send_to(&packet, dst)?, packet.len());
+                Ok(())
+            },
+        );
+        let mut bytes = [0; 256];
+        match scenario {
+            "success" => {
+                result.unwrap();
+                let size = rx.recv(&mut bytes).unwrap();
+                let packet = Packet::parse(&bytes[..size]).unwrap();
+                assert_eq!(&bytes[2..4], &65534u16.to_be_bytes());
+                assert_eq!(&bytes[4..8], &48117u32.to_be_bytes());
+                assert_eq!(&bytes[8..12], &7u32.to_be_bytes());
+                assert_eq!(packet.payload.len(), 192);
+                assert_eq!(&packet.payload[..4], &[0x80, 0, 0x7f, 0xff]);
+                assert_eq!(&packet.payload[188..], &[0, 15, 0xff, 0xf1]);
+                assert_eq!(sends, 1);
+            }
+            "revoked" => assert!(matches!(result, Err(FirstBlockError::Revoked))),
+            "late" => assert!(matches!(
+                result,
+                Err(FirstBlockError::Reservation(ReserveError::Expired))
+            )),
+            "clock" => assert!(matches!(result, Err(FirstBlockError::Rtp(_)))),
+            "blocked" => assert!(
+                matches!(result, Err(FirstBlockError::Transport(ref e)) if e.kind() == io::ErrorKind::WouldBlock)
+            ),
+            _ => unreachable!(),
+        }
+        assert!(fence.revoke());
+        assert_eq!(
+            sends,
+            usize::from(matches!(scenario, "success" | "blocked"))
+        );
+        rx.set_nonblocking(true).unwrap();
+        assert_eq!(
+            rx.recv(&mut bytes).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(output.head(), 148);
+        assert_eq!(output.subscribers(), 0);
+        assert!(output.checkpoint().is_none());
+    }
 }
 
 #[test]

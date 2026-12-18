@@ -80,3 +80,27 @@ authority and deadlines. `Ready` validates, but cannot publish, start, or send
 anything. A subsequent owner integration must atomically hand off authority
 and commit, and must fence stale transport immediately before egress. This
 slice supplies neither a production clock backend nor a playback capability.
+
+### One-shot first-block handoff
+
+`Ready::commit_first` is a trusted engine operation, not a LAN command or
+receipt. It requires the same accepted and visible graph, a fresh roster, no
+active timer or announcement processing, and exactly 48 stereo frames. It
+claims that roster's existing RTP cursor before selecting the pre-rolled WAV,
+passes the exact selected input through the direct processing tap and publishes
+one block. The returned token holds the graph, output and original target
+lease until terminal teardown. A failed or abandoned attempt never replays the
+block or rolls the programme coordinate back.
+
+One terminal `handoff` borrows the packet from that cursor. It checks the
+original monotonic upper admission deadline and the first and last frame in
+the original Transmit clock epoch immediately before a one-shot atomic send
+permit. The shared fence, not the worker-cancel flag, revokes active egress.
+If revocation wins, nothing enters the emitter; if the permit wins, at most
+that admitted synchronous nonblocking handoff can finish. No retry, userspace
+queue, socket, presentation evidence or pacing is implemented here. Success,
+failure or drop abandons the original claim before freeing the target lease.
+A replacement needs a new roster and pre-roll; a packet already accepted by
+the kernel cannot be recalled. The deadline is not a media-derived send
+window. Synthetic loopback tests validate mechanics, not hardware PTP locking,
+production socket authorization, paced transmission or receiver playout.
