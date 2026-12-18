@@ -1,13 +1,26 @@
 {
   "crates": {
+    "atomic-waker@1.1.2": {
+      "declared": "Apache-2.0 OR MIT",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT",
+        "LICENSE-THIRD-PARTY"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
+    },
     "base64@0.22.1": {
       "declared": "MIT OR Apache-2.0",
       "notices": [
         "LICENSE-APACHE",
         "LICENSE-MIT"
       ],
-      "selected": "MIT",
-      "selected_text": "LICENSE-MIT",
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
       "sha256": "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
     },
     "block-buffer@0.10.4": {
@@ -16,9 +29,31 @@
         "LICENSE-APACHE",
         "LICENSE-MIT"
       ],
-      "selected": "MIT",
-      "selected_text": "LICENSE-MIT",
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
       "sha256": "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
+    },
+    "bytes@1.12.2": {
+      "declared": "MIT",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE"
+      },
+      "sha256": "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+    },
+    "cc@1.14.0": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
     },
     "cfg-if@1.0.5": {
       "declared": "MIT OR Apache-2.0",
@@ -26,8 +61,9 @@
         "LICENSE-APACHE",
         "LICENSE-MIT"
       ],
-      "selected": "MIT",
-      "selected_text": "LICENSE-MIT",
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
       "sha256": "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
     },
     "cpufeatures@0.2.17": {
@@ -36,8 +72,9 @@
         "LICENSE-APACHE",
         "LICENSE-MIT"
       ],
-      "selected": "MIT",
-      "selected_text": "LICENSE-MIT",
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
       "sha256": "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
     },
     "crypto-common@0.1.7": {
@@ -46,8 +83,9 @@
         "LICENSE-APACHE",
         "LICENSE-MIT"
       ],
-      "selected": "MIT",
-      "selected_text": "LICENSE-MIT",
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
       "sha256": "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
     },
     "digest@0.10.7": {
@@ -56,18 +94,75 @@
         "LICENSE-APACHE",
         "LICENSE-MIT"
       ],
-      "selected": "MIT",
-      "selected_text": "LICENSE-MIT",
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
       "sha256": "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
+    },
+    "displaydoc@0.2.7": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8"
+    },
+    "find-msvc-tools@0.1.18": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
+    },
+    "form_urlencoded@1.2.3": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
+    },
+    "futures-core@0.3.34": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
     },
     "generic-array@0.14.7": {
       "declared": "MIT",
       "notices": [
         "LICENSE"
       ],
-      "selected": "MIT",
-      "selected_text": "LICENSE",
+      "selected_texts": {
+        "MIT": "LICENSE"
+      },
       "sha256": "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
+    },
+    "getrandom@0.2.17": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
     },
     "getrandom@0.3.4": {
       "declared": "MIT OR Apache-2.0",
@@ -75,8 +170,9 @@
         "LICENSE-APACHE",
         "LICENSE-MIT"
       ],
-      "selected": "MIT",
-      "selected_text": "LICENSE-MIT",
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
       "sha256": "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
     },
     "hmac@0.12.1": {
@@ -85,9 +181,165 @@
         "LICENSE-APACHE",
         "LICENSE-MIT"
       ],
-      "selected": "MIT",
-      "selected_text": "LICENSE-MIT",
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
       "sha256": "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
+    },
+    "http-body@1.1.0": {
+      "declared": "MIT",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE"
+      },
+      "sha256": "ca2a8f2913ee65f60facd6a5905613afaa448497a0230cc41ce022d93290bc2c"
+    },
+    "http@1.6.0": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
+    },
+    "httparse@1.10.1": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
+    },
+    "hyper-util@0.1.22": {
+      "declared": "MIT",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE"
+      },
+      "sha256": "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a"
+    },
+    "hyper@1.13.1": {
+      "declared": "MIT",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE"
+      },
+      "sha256": "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
+    },
+    "icu_collections@2.4.0": {
+      "declared": "Unicode-3.0",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "Unicode-3.0": "LICENSE"
+      },
+      "sha256": "fe090a42a0d3140fed8c63263ed1fecc02422cb2f4bfe55cd8de2de1b8e105dd"
+    },
+    "icu_locale_core@2.4.0": {
+      "declared": "Unicode-3.0",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "Unicode-3.0": "LICENSE"
+      },
+      "sha256": "25d29b57c17c6528d0dc4c2141cfa2d08200465acb537a3909c8b9b8a4a984c0"
+    },
+    "icu_normalizer@2.4.0": {
+      "declared": "Unicode-3.0",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "Unicode-3.0": "LICENSE"
+      },
+      "sha256": "404a3b8c486f205c87fe7f23ab6894d84a4ad76d6e4671ae1981ba7def87c599"
+    },
+    "icu_normalizer_data@2.4.0": {
+      "declared": "Unicode-3.0",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "Unicode-3.0": "LICENSE"
+      },
+      "sha256": "20f0088bfb7441f7a37fa0c9e20cb1e9cba1cac6b9ce8cd2a6dc44294f8e8cbc"
+    },
+    "icu_properties@2.4.0": {
+      "declared": "Unicode-3.0",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "Unicode-3.0": "LICENSE"
+      },
+      "sha256": "2ea83d991c56158f7cf898bf86436c1dfe7c07ee82fe88951f2695c9f37a379f"
+    },
+    "icu_properties_data@2.4.0": {
+      "declared": "Unicode-3.0",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "Unicode-3.0": "LICENSE"
+      },
+      "sha256": "b98f29af82d02b163fe50161388350e743bb3107cc8e8c2f7314cb505faddfcf"
+    },
+    "icu_provider@2.4.0": {
+      "declared": "Unicode-3.0",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "Unicode-3.0": "LICENSE"
+      },
+      "sha256": "413099315636c588ee8f011190b329b971a09a8fae9d157e01dcae8379468514"
+    },
+    "idna@1.1.0": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
+    },
+    "idna_adapter@1.2.2": {
+      "declared": "Apache-2.0 OR MIT",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714"
+    },
+    "itoa@1.0.19": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
     },
     "libc@0.2.191": {
       "declared": "MIT OR Apache-2.0",
@@ -95,9 +347,144 @@
         "LICENSE-APACHE",
         "LICENSE-MIT"
       ],
-      "selected": "MIT",
-      "selected_text": "LICENSE-MIT",
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
       "sha256": "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+    },
+    "litemap@0.8.3": {
+      "declared": "Unicode-3.0",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "Unicode-3.0": "LICENSE"
+      },
+      "sha256": "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
+    },
+    "mio@1.2.6": {
+      "declared": "MIT",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE"
+      },
+      "sha256": "2cdc282e00476816b4c0672d24e3cbf09caf9fef4916d8910fd9ffcefaebdc0b"
+    },
+    "once_cell@1.21.4": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+    },
+    "percent-encoding@2.3.2": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
+    },
+    "pin-project-lite@0.2.19": {
+      "declared": "Apache-2.0 OR MIT",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
+    },
+    "potential_utf@0.1.6": {
+      "declared": "Unicode-3.0",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "Unicode-3.0": "LICENSE"
+      },
+      "sha256": "d83eb9bc6d8e5cf568e7a1101d60ee05e81ed50ea106026f3d18deeb046d7661"
+    },
+    "proc-macro2@1.0.107": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
+    },
+    "quote@1.0.47": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
+    },
+    "ring@0.17.14": {
+      "declared": "Apache-2.0 AND ISC",
+      "notices": [
+        "LICENSE",
+        "LICENSE-BoringSSL",
+        "LICENSE-other-bits",
+        "src/polyfill/once_cell/LICENSE-APACHE",
+        "src/polyfill/once_cell/LICENSE-MIT",
+        "third_party/fiat/LICENSE"
+      ],
+      "selected_texts": {
+        "Apache-2.0": "LICENSE-BoringSSL",
+        "ISC": "LICENSE-other-bits"
+      },
+      "sha256": "a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7"
+    },
+    "rustls-pki-types@1.16.0": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb"
+    },
+    "rustls-webpki@0.103.17": {
+      "declared": "ISC",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "ISC": "LICENSE"
+      },
+      "sha256": "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
+    },
+    "rustls@0.23.49": {
+      "declared": "Apache-2.0 OR ISC OR MIT",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-ISC",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
     },
     "sha2@0.10.9": {
       "declared": "MIT OR Apache-2.0",
@@ -105,9 +492,32 @@
         "LICENSE-APACHE",
         "LICENSE-MIT"
       ],
-      "selected": "MIT",
-      "selected_text": "LICENSE-MIT",
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
       "sha256": "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+    },
+    "shlex@2.0.1": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+    },
+    "smallvec@1.16.6": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
     },
     "socket2@0.6.7": {
       "declared": "MIT OR Apache-2.0",
@@ -115,18 +525,103 @@
         "LICENSE-APACHE",
         "LICENSE-MIT"
       ],
-      "selected": "MIT",
-      "selected_text": "LICENSE-MIT",
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
       "sha256": "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
+    },
+    "stable_deref_trait@1.2.1": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
     },
     "subtle@2.6.1": {
       "declared": "BSD-3-Clause",
       "notices": [
         "LICENSE"
       ],
-      "selected": "BSD-3-Clause",
-      "selected_text": "LICENSE",
+      "selected_texts": {
+        "BSD-3-Clause": "LICENSE"
+      },
       "sha256": "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+    },
+    "syn@3.0.10": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
+    },
+    "synstructure@0.14.0": {
+      "declared": "MIT",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE"
+      },
+      "sha256": "901704edd0dfe137f1987838ee4f259e4e063c31371bdb423f7ae38ec6f77f02"
+    },
+    "tinystr@0.8.5": {
+      "declared": "Unicode-3.0",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "Unicode-3.0": "LICENSE"
+      },
+      "sha256": "abc840c238154d58f9e86b2792261edfde565a17696e1cda1a449de27979801a"
+    },
+    "tokio-macros@2.7.2": {
+      "declared": "MIT",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE"
+      },
+      "sha256": "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
+    },
+    "tokio-rustls@0.26.6": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
+    },
+    "tokio@1.54.2": {
+      "declared": "MIT",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE"
+      },
+      "sha256": "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+    },
+    "try-lock@0.2.5": {
+      "declared": "MIT",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE"
+      },
+      "sha256": "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
     },
     "typenum@1.20.1": {
       "declared": "MIT OR Apache-2.0",
@@ -135,9 +630,68 @@
         "LICENSE-APACHE",
         "LICENSE-MIT"
       ],
-      "selected": "MIT",
-      "selected_text": "LICENSE-MIT",
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
       "sha256": "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+    },
+    "unicode-ident@1.0.27": {
+      "declared": "(MIT OR Apache-2.0) AND Unicode-3.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT",
+        "LICENSE-UNICODE"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT",
+        "Unicode-3.0": "LICENSE-UNICODE"
+      },
+      "sha256": "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+    },
+    "untrusted@0.9.0": {
+      "declared": "ISC",
+      "notices": [
+        "LICENSE.txt"
+      ],
+      "selected_texts": {
+        "ISC": "LICENSE.txt"
+      },
+      "sha256": "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+    },
+    "url@2.5.9": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
+    },
+    "utf8_iter@1.1.0": {
+      "declared": "Apache-2.0 OR MIT",
+      "notices": [
+        "COPYRIGHT",
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "af3bd9d3e571c26fcce9d033b87ea5ab061b8d2ffe9b7a5675d810d68f03edf0"
+    },
+    "utf_types@1.0.0": {
+      "declared": "Apache-2.0 OR MIT",
+      "notices": [
+        "COPYRIGHT",
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
     },
     "version_check@0.9.5": {
       "declared": "MIT/Apache-2.0",
@@ -146,9 +700,70 @@
         "LICENSE-APACHE",
         "LICENSE-MIT"
       ],
-      "selected": "MIT",
-      "selected_text": "LICENSE-MIT",
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
       "sha256": "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+    },
+    "want@0.3.2": {
+      "declared": "MIT",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE"
+      },
+      "sha256": "ec4cdd0dd910afe868b7ef477227d8d538b46b3075031afee8a9f2acb0a2ed0b"
+    },
+    "writeable@0.6.4": {
+      "declared": "Unicode-3.0",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "Unicode-3.0": "LICENSE"
+      },
+      "sha256": "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+    },
+    "yoke-derive@0.8.4": {
+      "declared": "Unicode-3.0",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "Unicode-3.0": "LICENSE"
+      },
+      "sha256": "ec8ebde2db3681e8c9980cc27822030e68752690ddfa9473e739aeb4dbde6d71"
+    },
+    "yoke@0.8.4": {
+      "declared": "Unicode-3.0",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "Unicode-3.0": "LICENSE"
+      },
+      "sha256": "417ef3fcf6c300b7dbd25c85531a746931c02ad536f3cf4786ed1e88223340b3"
+    },
+    "zerofrom-derive@0.1.8": {
+      "declared": "Unicode-3.0",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "Unicode-3.0": "LICENSE"
+      },
+      "sha256": "f75b4683f6c7f45248d4d64056a24298c6281e0993356d7d1b4a1a962ef10d4a"
+    },
+    "zerofrom@0.1.8": {
+      "declared": "Unicode-3.0",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "Unicode-3.0": "LICENSE"
+      },
+      "sha256": "0ec05a11813ea801ff6d75110ad09cd0824ddba17dfe17128ea0d5f68e6c5272"
     },
     "zeroize@1.8.2": {
       "declared": "Apache-2.0 OR MIT",
@@ -156,10 +771,41 @@
         "LICENSE-APACHE",
         "LICENSE-MIT"
       ],
-      "selected": "MIT",
-      "selected_text": "LICENSE-MIT",
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
       "sha256": "b97154e67e32c85465826e8bcc1c59429aaaf107c1e4a9e53c8d8ccd5eff88d0"
+    },
+    "zerotrie@0.2.5": {
+      "declared": "Unicode-3.0",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "Unicode-3.0": "LICENSE"
+      },
+      "sha256": "4ea269c3bd32f0a32c321907a2ae912ba6f4649bb0fc764a15627e99a7095a3f"
+    },
+    "zerovec-derive@0.11.7": {
+      "declared": "Unicode-3.0",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "Unicode-3.0": "LICENSE"
+      },
+      "sha256": "c3743ddbf47738d929cd1ae2e199d40d0162979dfe31aef8ae646d2bf00bf97a"
+    },
+    "zerovec@0.11.9": {
+      "declared": "Unicode-3.0",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "Unicode-3.0": "LICENSE"
+      },
+      "sha256": "f58a2799cfe9a1670c7ea8edbd52ef8edb93cb37a7f83bf31ba9e35d9dae6a40"
     }
   },
-  "schema": 1
+  "schema": 2
 }

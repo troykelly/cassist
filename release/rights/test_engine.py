@@ -6,7 +6,8 @@ import tarfile
 import tempfile
 import unittest
 
-from release.rights.engine import (Invalid, active_platform, archive_contents, canonical, corroborate_edges,
+from release.rights.engine import (Invalid, RING, RING_LINKS, RING_NOTICES, RING_SHA256, active_platform,
+                                   archive_contents, canonical, corroborate_edges,
                                    manifest_binding, parse_tree, require_exact_selections, selected_notices,
                                    sha, write_outputs)
 
@@ -101,7 +102,7 @@ class ArchiveTests(unittest.TestCase):
         manifest, notices, files = self.unpack(digest)
         self.assertEqual(manifest["license"], "MIT")
         self.assertEqual(notices, {"LICENSE": self.entries["LICENSE"]})
-        self.assertEqual(files, set(self.entries))
+        self.assertEqual(files, {name: sha(data) for name, data in self.entries.items()})
         (self.extracted / "rogue.rs").touch()
         with self.assertRaisesRegex(Invalid, "membership mismatch"):
             self.unpack(digest)
@@ -127,11 +128,11 @@ class ArchiveTests(unittest.TestCase):
         digest = self.pack()
         manifest, notices, files = self.unpack(digest)
         key = "synthetic@1.0.0"
-        row = {"sha256": digest, "declared": "MIT", "selected": "MIT", "selected_text": "LICENSE", "notices": ["LICENSE"]}
+        row = {"sha256": digest, "declared": "MIT", "selected_texts": {"MIT": "LICENSE"}, "notices": ["LICENSE"]}
         pkg = {"license": "MIT"}
         self.assertIs(selected_notices(key, pkg, digest, manifest, notices, files, {key: row}), row)
-        for policy in ({}, {key: dict(row, selected="Apache-2.0")}, {key: dict(row, notices=[])},
-                       {key: dict(row, sha256="0" * 64)}, {key: dict(row, selected_text="MISSING")}):
+        for policy in ({}, {key: dict(row, selected_texts={"Apache-2.0": "LICENSE"})}, {key: dict(row, notices=[])},
+                       {key: dict(row, sha256="0" * 64)}, {key: dict(row, selected_texts={"MIT": "MISSING"})}):
             with self.subTest(policy=policy), self.assertRaises(Invalid):
                 selected_notices(key, pkg, digest, manifest, notices, files, policy)
         legacy = dict(row, declared="MIT/Apache-2.0", exception="fixture legacy rationale")
@@ -142,8 +143,36 @@ class ArchiveTests(unittest.TestCase):
             with self.assertRaises(Invalid):
                 selected_notices(key, package, digest, package, notices, files,
                                  {key: dict(row, declared=expression)})
-        with self.assertRaisesRegex(Invalid, "separate review"):
-            selected_notices(key, pkg, digest, dict(manifest, links="native"), notices, files, {key: row})
+        with self.assertRaisesRegex(Invalid, "unsupported native link"):
+            selected_notices(key, dict(pkg, links="native"), digest, dict(manifest, links="native"), notices, files, {key: row})
+
+    def test_compound_selection_does_not_drop_required_unicode(self):
+        key = "unicode-ident@1.0.27"
+        declaration = "(MIT OR Apache-2.0) AND Unicode-3.0"
+        notices = {"LICENSE-MIT": b"fixture MIT", "LICENSE-UNICODE": b"fixture Unicode"}
+        row = {"sha256": "0" * 64, "declared": declaration, "notices": sorted(notices),
+               "selected_texts": {"MIT": "LICENSE-MIT", "Unicode-3.0": "LICENSE-UNICODE"}}
+        manifest = {"license": declaration}
+        selected_notices(key, manifest, row["sha256"], manifest, notices, notices, {key: row})
+        for texts in ({"MIT": "LICENSE-MIT"}, {"MIT": "LICENSE-MIT", "Unicode-3.0": "LICENSE-MIT"},
+                      {"MIT": "LICENSE-UNICODE", "Unicode-3.0": "LICENSE-MIT"}):
+            with self.subTest(texts=texts), self.assertRaises(Invalid):
+                selected_notices(key, manifest, row["sha256"], manifest, notices, notices,
+                                 {key: dict(row, selected_texts=texts)})
+
+    def test_exact_native_pin_is_source_only_and_must_preserve_nested_notices(self):
+        manifest = {"license": "Apache-2.0 AND ISC", "links": RING_LINKS}
+        notices = dict.fromkeys(RING_NOTICES, b"fixture license")
+        row = {"sha256": RING_SHA256, "declared": manifest["license"], "notices": sorted(notices),
+               "selected_texts": {"Apache-2.0": "LICENSE-BoringSSL", "ISC": "LICENSE-other-bits"}}
+        selected_notices(RING, manifest, RING_SHA256, manifest, notices, notices, {RING: row})
+        for key, digest, links, paths in (("ring@0.17.15", RING_SHA256, RING_LINKS, notices),
+                                          (RING, "0" * 64, RING_LINKS, notices),
+                                          (RING, RING_SHA256, "wrong", notices),
+                                          (RING, RING_SHA256, RING_LINKS, {"LICENSE": b"fixture"})):
+            with self.subTest(key=key, digest=digest, links=links, paths=paths), self.assertRaisesRegex(Invalid, "unsupported native"):
+                pkg = dict(manifest, links=links)
+                selected_notices(key, pkg, digest, pkg, paths, paths, {key: dict(row, sha256=digest, notices=sorted(paths))})
 
 
 class OutputsTests(unittest.TestCase):

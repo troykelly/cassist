@@ -29,8 +29,23 @@ TREE = re.compile(r"(?P<indent>(?:\|   |    )*)(?P<branch>\|-- |`-- )?(?P<name>[
                   r"v(?P<version>[0-9A-Za-z.+-]+)(?: \([^\n]*\))?\|(?P<features>[A-Za-z0-9_,./+-]*)")
 HEADING = re.compile(r"(?P<indent>(?:\|   |    )*)\[build-dependencies\]")
 CFG_TOKEN = re.compile(r'\s*([A-Za-z_][A-Za-z0-9_]*|"[^"\\]*"|[(),=])')
-NOTICE_MARKERS = ("license", "licence", "copying", "notice", "unlicense", "copyright")
+NOTICE_MARKERS = ("license", "licence", "copying", "notice", "unlicense", "copyright", "patent", "authors", "credits")
 SELECTABLE = {"MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0"}
+COMPOUND_SELECTIONS = {
+    "Apache-2.0 AND ISC": {("Apache-2.0", "ISC")},
+    "(MIT OR Apache-2.0) AND Unicode-3.0": {("MIT", "Unicode-3.0"), ("Apache-2.0", "Unicode-3.0")},
+}
+RING = "ring@0.17.14"
+RING_LINKS = "ring_core_0_17_14_"
+RING_SHA256 = "a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7"
+RING_NOTICES = {"LICENSE", "LICENSE-BoringSSL", "LICENSE-other-bits", "src/polyfill/once_cell/LICENSE-APACHE",
+                "src/polyfill/once_cell/LICENSE-MIT", "third_party/fiat/LICENSE"}
+NATIVE_BLOCKERS = (
+    "Verify target-specific native C and assembly input manifests, bundle attribution and generated/static outputs.",
+    "Resolve the referenced fiat-crypto AUTHORS provenance outside the published crate archive.",
+    "Verify final links, linked runtime/toolchain inputs and redistribution obligations on the intended build hosts.",
+)
+UNICODE_DATA = {"icu_normalizer_data@2.4.0", "icu_properties_data@2.4.0", "unicode-ident@1.0.27"}
 MAX_ARCHIVE = 64 * 1024 * 1024
 MAX_FILES = 50000
 MAX_MEMBER_TOTAL = 256 * 1024 * 1024
@@ -185,7 +200,7 @@ def archive_contents(archive, stem, checksum, extracted, text_paths):
     blob = archive.read_bytes()
     require(sha(blob) == checksum, f"crate checksum mismatch: {stem}")
     require(extracted.is_dir() and not extracted.is_symlink(), f"missing extracted crate: {stem}")
-    files, notices = set(), {}
+    files, notices = {}, {}
     total = 0
     manifest = None
     with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tar:
@@ -208,8 +223,9 @@ def archive_contents(archive, stem, checksum, extracted, text_paths):
             require(all(not (extracted / parent).is_symlink() for parent in PurePosixPath(name).parents),
                     f"unsafe extracted path: {stem}")
             data = tar.extractfile(member).read()
-            require(hash_file(path) == sha(data), f"extracted source mismatch: {stem}/{name}")
-            files.add(name)
+            digest = sha(data)
+            require(hash_file(path) == digest, f"extracted source mismatch: {stem}/{name}")
+            files[name] = digest
             if name == "Cargo.toml":
                 manifest = tomllib.loads(data.decode("utf-8"))["package"]
             if name in text_paths or any(token in PurePosixPath(name).name.lower() for token in NOTICE_MARKERS):
@@ -219,7 +235,7 @@ def archive_contents(archive, stem, checksum, extracted, text_paths):
         require(not path.is_symlink() and (path.is_file() or path.is_dir()), f"unsafe extracted member: {stem}")
         if path.is_file():
             actual.add(path.relative_to(extracted).as_posix())
-    require(actual - {".cargo-ok"} == files, f"extracted source membership mismatch: {stem}")
+    require(actual - {".cargo-ok"} == files.keys(), f"extracted source membership mismatch: {stem}")
     require(manifest is not None, f"crate archive missing manifest: {stem}")
     return manifest, notices, files
 
@@ -227,19 +243,25 @@ def archive_contents(archive, stem, checksum, extracted, text_paths):
 def selected_notices(key, package, checksum, manifest, notices, files, policy):
     require(key in policy, f"unreviewed crate: {key}")
     row = policy[key]
-    fields = {"sha256", "declared", "selected", "selected_text", "notices"}
+    fields = {"sha256", "declared", "selected_texts", "notices"}
     require(isinstance(row, dict) and set(row) - {"exception"} == fields, f"invalid rights selection: {key}")
     declared = manifest.get("license")
     require(row["sha256"] == checksum and row["declared"] == declared == package["license"],
             f"rights declaration or archive pin mismatch: {key}")
-    require(not manifest.get("links") and not package.get("links"), f"native link dependency requires separate review: {key}")
+    links = manifest.get("links")
+    require(links == package.get("links"), f"native link declaration mismatch: {key}")
+    if links is not None or key == RING:
+        require(key == RING and checksum == RING_SHA256 and links == RING_LINKS and
+                declared == "Apache-2.0 AND ISC" and RING_NOTICES <= notices.keys() and
+                row["selected_texts"] == {"Apache-2.0": "LICENSE-BoringSSL", "ISC": "LICENSE-other-bits"},
+                f"unsupported native link dependency: {key}")
     license_file = manifest.get("license-file")
     if license_file:
         require(safe_relative(license_file) and license_file in files and license_file in notices,
                 f"unreviewed license-file: {key}")
     require(package.get("license_file") == license_file, f"license-file mismatch: {key}")
-    # Only simple SPDX alternatives are automatically recognised. Compound
-    # obligations or exceptions require explicit tooling support, not substring matching.
+    # Recognise only simple alternatives and the explicitly supported complete
+    # compound expressions. No substring matches or ad hoc SPDX waivers.
     require(isinstance(declared, str), f"missing SPDX declaration: {key}")
     alternatives = declared.split(" OR ")
     if declared == "MIT/Apache-2.0":
@@ -247,10 +269,20 @@ def selected_notices(key, package, checksum, manifest, notices, files, policy):
         alternatives = ["MIT", "Apache-2.0"]
     else:
         require("exception" not in row, f"unsupported exception: {key}")
-    require(all(a in SELECTABLE for a in alternatives) and row["selected"] in alternatives,
+    valid = COMPOUND_SELECTIONS.get(declared)
+    if valid is None:
+        require(all(a in SELECTABLE for a in alternatives), f"unsupported license expression: {key}")
+        valid = {(alternative,) for alternative in alternatives}
+    texts = row["selected_texts"]
+    require(isinstance(texts, dict) and tuple(sorted(texts)) in valid,
             f"unsupported or unselected license expression: {key}")
+    if key == "unicode-ident@1.0.27":
+        require(texts.get("Unicode-3.0") == "LICENSE-UNICODE" and
+                (texts.get("MIT") == "LICENSE-MIT" or texts.get("Apache-2.0") == "LICENSE-APACHE"),
+                "unicode-ident requires separate Rust and Unicode license texts")
     require(row["notices"] == sorted(notices) and bool(notices), f"missing or changed notice paths: {key}")
-    require(row["selected_text"] in notices and notices[row["selected_text"]].strip(),
+    require(all(isinstance(path, str) and path in notices and notices[path].strip() for path in texts.values()) and
+            len(set(texts.values())) == len(texts),
             f"missing selected license text: {key}")
     return row
 
@@ -268,11 +300,21 @@ def verify_crate(package, locked, policy, cache):
     manifest, notices, files = archive_contents(archive, stem, checksum, extracted, policy[key]["notices"])
     require(identity(manifest) == key, f"archive identity mismatch: {key}")
     row = selected_notices(key, package, checksum, manifest, notices, files, policy)
-    return {"id": key, "source": SOURCE, "archive_sha256": checksum, "license_declared": row["declared"],
-            "license_selected": row["selected"], "selected_text": row["selected_text"],
-            "selection_exception": row.get("exception"),
-            "has_build_script": any("custom-build" in t["kind"] for t in package["targets"]),
-            "notice_sha256": {name: sha(data) for name, data in sorted(notices.items())}}, notices
+    component = {"id": key, "source": SOURCE, "archive_sha256": checksum, "license_declared": row["declared"],
+                 "license_selected": " AND ".join(sorted(row["selected_texts"])), "selected_texts": row["selected_texts"],
+                 "selection_exception": row.get("exception"),
+                 "has_build_script": any("custom-build" in t["kind"] for t in package["targets"]),
+                 "notice_sha256": {name: files[name] for name in notices}}
+    if key == RING:
+        component["native"] = {"links": RING_LINKS, "status": "unverified", "blockers": NATIVE_BLOCKERS,
+                               "candidate_source_sha256": {name: files[name] for name in files
+                                if name == "build.rs" or name.startswith(("crypto/", "include/", "pregenerated/",
+                                                                           "third_party/", "src/polyfill/once_cell/"))}}
+    if key in UNICODE_DATA:
+        data_paths = {name for name in files if name.startswith("data/")} if key != "unicode-ident@1.0.27" else {"src/tables.rs"}
+        require(data_paths and data_paths <= files.keys(), f"missing generated Unicode data: {key}")
+        component["generated_data_sha256"] = {name: files[name] for name in data_paths}
+    return component, notices
 
 
 def require_clean(root, commit):
@@ -343,7 +385,7 @@ def generate(root, commit, target, cargo_home):
     require(len(locked) == len(lock["package"]), "ambiguous lock package identity")
     policy_bytes = committed_input(root, commit, "release/rights/selections.json")
     policy = decode(policy_bytes, "rights policy")
-    require(set(policy) == {"schema", "crates"} and policy["schema"] == 1, "unsupported rights policy")
+    require(set(policy) == {"schema", "crates"} and policy["schema"] == 2, "unsupported rights policy")
     require_exact_selections(policy["crates"], reviewed)
     for key in reviewed:
         require(key in locked and locked[key].get("source") == packages[key]["source"] == SOURCE and
@@ -353,7 +395,9 @@ def generate(root, commit, target, cargo_home):
     own_license = committed_input(root, commit, "LICENSES/Apache-2.0.txt")
     for name in ("Cargo.toml", "engine/Cargo.toml"):
         committed_input(root, commit, name)
-    notice_parts.extend([b"cassist-engine: Apache-2.0\n\n", own_license, b"\n"])
+    notice_parts.extend([b"Cassist Rust library source notices; standalone release rights remain blocked.\n"
+                         b"These are packaged source notices, not an inventory of final linked bytes.\n\n"
+                         b"cassist-engine: Apache-2.0\n\n", own_license, b"\n"])
     for key in sorted({u[0] for u in units}):
         require(key in locked, f"package not in lock: {key}")
         if key == root_key:
@@ -364,13 +408,13 @@ def generate(root, commit, target, cargo_home):
             notice_parts.extend([f"\n--- {key}/{name} (selected: {component['license_selected']}) ---\n".encode(), data, b"\n"])
     def unit(u):
         return {"package": u[0], "role": u[1], "features": list(u[2])}
-    sbom = canonical({"schema": 1, "scope": "rust-library-source-closure", "commit": commit,
+    sbom = canonical({"schema": 2, "scope": "rust-library-source-closure", "commit": commit,
                      "target": target, "release_target": TARGETS[target], "host": host,
                      "cargo_version": cargo.splitlines()[0], "rustc_version": rustc.splitlines()[0],
                      "root_license_sha256": sha(own_license),
                      "cargo_lock_sha256": sha(lock_bytes), "rights_policy_sha256": sha(policy_bytes),
                      "build": ["cargo", "build", *flags, "--workspace", "--release", "--target", target],
-                     "artifact_kind": "library", "root": root_key, "root_license": "Apache-2.0",
+                     "artifact_kind": "library", "release_rights": "blocked", "root": root_key, "root_license": "Apache-2.0",
                      "components": components, "units": [unit(u) for u in units],
                      "edges": [{"from": unit(a), "to": unit(b), "kind": k} for a, b, k in edges],
                      "limits": ["No executable, native/system libraries, toolchain runtime, container or other packaging clearance.",
