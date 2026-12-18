@@ -32,8 +32,10 @@ export const queries = Object.freeze({
       created_at AS createdAt, digest, tag FROM art_descriptor
       WHERE generation = ? AND idx = ? AND state = 1 AND expires_at > ?`,
   exists: `SELECT attempt FROM art_descriptor WHERE generation = ? AND idx = ?`,
-  lookupState: `SELECT attempt, generation, idx AS "index", expires_at AS expiresAt,
-      created_at AS createdAt, digest, tag, state FROM art_descriptor WHERE generation = ? AND idx = ?`,
+  lookupState: `SELECT b.generation AS ownerGeneration, d.idx AS "index", d.attempt, d.generation,
+      d.expires_at AS expiresAt, d.created_at AS createdAt, d.digest, d.tag, d.state
+      FROM art_budget b LEFT JOIN art_descriptor d
+        ON b.generation = ? AND d.generation = ? AND d.idx = ? WHERE b.singleton = 1`,
   exact: `SELECT state, charge, reserved_at, expires_at FROM art_descriptor
       WHERE attempt = ? AND generation = ?`,
   due: `SELECT generation, expires_at AS expiresAt, attempt FROM art_descriptor
@@ -80,16 +82,17 @@ export class ArtworkIndex {
   // and retiring descriptors cannot become a replacement opportunity.
   lookupOutcome(index, generation, now) {
     if (!opaque(index) || !generationIsValid(generation) || !millis(now)) return { kind: 'blocked' };
-    return this.#tx(() => {
-      if (this.usage().generation !== generation) return { kind: 'blocked' };
-      const row = this.#rows(queries.lookupState, generation, index)[0];
-      if (!row) return { kind: 'confirmedAbsent' };
-      const { state, ...record } = row;
-      if (state !== 1 || row.expiresAt <= now || !opaque(row.attempt) || !opaque(row.digest) ||
-          !opaque(row.tag) || !millis(row.createdAt) || row.createdAt > now || !millis(row.expiresAt) ||
-          row.expiresAt - row.createdAt > limits.ttlMs) return { kind: 'blocked' };
-      return { kind: 'hit', record: Object.freeze(record) };
-    });
+    const row = this.#rows(queries.lookupState, generation, generation, index)[0];
+    if (!row) throw new Error('artwork index not initialized');
+    const { ownerGeneration, state, ...record } = row;
+    if (ownerGeneration !== generation) return { kind: 'blocked' };
+    // idx is NOT NULL and identifies a joined row even if other columns are
+    // malformed. Only the synthetic unmatched LEFT JOIN row means absence.
+    if (record.index === null) return { kind: 'confirmedAbsent' };
+    if (state !== 1 || row.expiresAt <= now || !opaque(row.attempt) || !opaque(row.digest) ||
+        !opaque(row.tag) || !millis(row.createdAt) || row.createdAt > now || !millis(row.expiresAt) ||
+        row.expiresAt - row.createdAt > limits.ttlMs) return { kind: 'blocked' };
+    return { kind: 'hit', record: Object.freeze(record) };
   }
 
   // Cleanup only: exact state lookup is not a read grant or proof of absence.

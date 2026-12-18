@@ -18,8 +18,74 @@ The profile enum is a conservative boundary, not a conformance matrix. Required 
 3. The configured error budget must cover measurement error, integer rounding and conservative drift over observation age and mapping horizon. A bounded observation rate is not proof of clock behaviour between observations: the backend must report tracking loss/steps immediately, including when a failure cannot be represented as a correlation, by calling `suspend`. There is no holdover after lock loss or expiration; budget and sample freshness remain configurable within hard limits. Recoverable reordered/duplicate sampling does not refresh freshness. Incompatible identity, failed traceability, phase/rate step, time regression or expiry suspends both directions. Delayed work with an old epoch cannot invalidate or use the new epoch.
 4. Quarantine ingress and discard unsent scheduling work on suspension; handle or cancel already submitted device work as the backend permits. Re-arm explicitly and re-preroll at or after the running programme position. A rearmed binding cannot rewind the core's last accepted programme correlation. New mappings never retroactively validate old packets or change existing programme timestamps. Bursts, fades, silence and seeking still use the engine's continuous timeline. Qualified means eligible to map, **not** verified audible synchronisation or actual playback.
 
+## AES67 follower admission, not hardware lock
+
+[`ptp::Admission`](src/broadcast_clock/ptp.rs) narrows the existing correlation
+API to 48 kHz AES67 PTPv2 follower evidence. This is an **in-process trust
+boundary**, not a collector or authentication mechanism. Never build captures
+from client messages, SDP, peer flags or readouts from independent instants.
+Only a trusted collector and the programme scheduler together can provide:
+
+- A specific interface index, PHC index, collector generation, matching
+  profile, domain, grandmaster and time-base generation. Rotate the collector
+  generation on namespace, link, device, collector or scheduler replacement,
+  even if numeric indices match. Rotate the time base on steps.
+- Hardware timestamping, locked follower state, PTP timescale and both time
+  and frequency traceability at the instant of capture. No holdover. A
+  simultaneous programme frame latch and PHC TAI reading must be bracketed
+  in the same monotonic domain used for all calls. Neither a render head nor
+  an unconverted raw/real-time clock reading is such a latch.
+- Conservative nonzero clock and latch uncertainty bounds. Charge these plus
+  absolute residual master offset and the full bracket duration, with checked
+  arithmetic. Use the earlier edge for freshness and rate comparison. Never
+  subtract observed offset to conceal a step or broaden a budget to force lock.
+
+Use one serialized owner. `arm` issues a new epoch. Only `submit` can feed
+this binding; a raw `observe` for that epoch suspends it. The general-purpose
+clock API remains available for other trusted backends in separate epochs.
+Require two spaced captures and the same fixed-anchor checks as above. On
+loss or collector teardown call `lost` immediately, not on the next sample.
+Dropping the handle alone does not suspend the clock. Continue polling for
+expiry. Fence queued work, withdraw the old route and re-preroll with a new
+epoch and roster. [Session RTP](rtp-packed.md) will reject an unqualified
+handoff, including a packet assembled across the loss. It cannot revoke
+bytes already handed to an independent scheduler.
+
+### Linux negative preflight
+
+[`linux::preflight`](src/broadcast_clock/ptp/linux.rs) is a separate blocking
+control-path diagnostic. It checks only an explicitly selected simple netdev
+name and expected index, one unambiguous `device/ptp` entry matching the
+expected PHC and a corresponding character node. No enumeration of other
+interfaces, device opens, settings, network operations or host identifiers in
+results. It reports **unavailable in every case**, including
+`UnverifiedHardware` on a structural match. Metadata can race hotplug, be
+incomplete or point to the wrong device. It does not prove device identity,
+access, active timestamp modes, scheduling capability, profile or servo lock.
+No live collector is wired in. Future work must validate the actual association
+and capabilities using the [Linux PHC](https://docs.kernel.org/driver-api/ptp.html)
+and [timestamping](https://docs.kernel.org/networking/timestamping.html) APIs.
+
+### Regression evidence
+
+```sh
+cargo test --locked --offline --lib metadata_never_establishes_hardware_support
+cargo test --locked --offline --test ptp_admission --test broadcast_clock --test session_rtp
+python3 tools/arm-lab/lab.py --memory-mib 512 check --test ptp_admission --ignored measure_ptp_admission --repeat 3
+python3 tools/arm-lab/lab.py --memory-mib 512 check --test session_rtp --ignored measure_session_loopback --repeat 3
+```
+
+Native LinuxKit ARM64 VM, CPU 0, 512 MiB address space, Rust 1.100.0 release,
+`5b98c33`: medians across three runs of seven alternating 500,000-sample
+trials, 11 ns/direct observation vs 14 ns/typed submission. Binding 56 bytes,
+capture 112 bytes; no per-sample heap, device I/O or network work. Synthetic
+clock only. Separate unpaced host-only UDP loopback (TTL 0) with synthetic
+admission verified 100,000 packets and 20,400,000 RTP bytes per run; median
+191,191 µs elapsed, 0.193 s process CPU. This measures neither a PHC nor
+synchronisation. No platform, physical timing or interoperability claim.
+
 ## Hardware and evidence boundary
 
 A future Linux backend needs a profile-capable NIC, driver with trustworthy hardware RX/TX timestamping and a PHC, compatible grandmaster/switch/timing topology, reliable cross-timestamps and a matching programme scheduler, plus measured capabilities for scheduled egress. AVB/Milan needs verification of the 802.1AS path and the relevant bridge, traffic-class and reservation capabilities. Verify equivalent timestamps/scheduling per platform before claiming macOS support. No software wall-clock substitute, universal supported domain number, default switch/driver claims or automatic PTP/gPTP interoperability. Capture ingress and egress against an independent clock and verify physical sync, supported limits, adapters and client status under the associated qualification work. No such hardware or physical loopback was used here.
 
-The module uses fixed storage, bounded integer operations, and no network I/O, heap allocation or new dependencies. Deterministic integration tests drive the public API with synthetic observations, and the paired cost test compares four equivalent RX/TX conversions with/without qualification/window checks. These are CPU microbenchmarks, not packet, clock-servo or physical results. Run the individual selectors with the [constrained ARM lab](../tools/arm-lab/README.md): `--test broadcast_clock` and `--test broadcast_clock_cost --ignored measure_broadcast_clock`.
+The correlation path uses fixed storage, bounded integer operations, and no network I/O, heap allocation or new dependencies. Deterministic integration tests drive the public API with synthetic observations, and the paired cost test compares four equivalent RX/TX conversions with/without qualification/window checks. These are CPU microbenchmarks, not packet, clock-servo or physical results. Run the individual selectors with the [constrained ARM lab](../tools/arm-lab/README.md): `--test broadcast_clock` and `--test broadcast_clock_cost --ignored measure_broadcast_clock`.
