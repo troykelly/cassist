@@ -55,6 +55,10 @@ impl Server {
         }
     }
     fn client(&self) -> Client {
+        self.client_with_wait(WAIT)
+    }
+
+    fn client_with_wait(&self, wait: Duration) -> Client {
         Client::authorize(
             &format!("{}/synthetic/emby/", self.origin),
             OriginRule::new(&self.origin, LOOP).unwrap(),
@@ -62,7 +66,7 @@ impl Server {
             Id::new("server-1").unwrap(),
             Id::new("user-1").unwrap(),
             "synthetic-token",
-            WAIT,
+            wait,
         )
         .unwrap()
     }
@@ -933,4 +937,62 @@ async fn emby_search_caps_fanout_and_revalidates_nested_scope() {
     assert!(timeout(Duration::from_millis(20), server.listener.accept())
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn emby_search_shares_one_deadline_across_delayed_hops() {
+    let server = Server::new().await;
+    let budget = Duration::from_millis(1200);
+    let client = server.client_with_wait(budget);
+    let ((), views) = tokio::join!(
+        server.json(VIEWS, &[], page(vec![view()], 1)),
+        client.libraries()
+    );
+    let views = views.unwrap();
+    let scope = &views[0].reference;
+    let request = PageRequest::new(0, 1).unwrap();
+    let (elapsed, result) = tokio::join!(
+        async {
+            let mut identity = server
+                .response_head(
+                    "/synthetic/emby/System/Info/Public",
+                    &[],
+                    false,
+                    "200 OK",
+                    br#"{"Id":"server-1"}"#.len(),
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(750)).await;
+            identity.write_all(br#"{"Id":"server-1"}"#).await.unwrap();
+            drop(identity);
+            // A healthy authenticated hop that never completes its body. Its own
+            // per-hop timer would expire ~750 ms later than the operation deadline.
+            let mut pending = server.response_head(VIEWS, &[], true, "200 OK", 64).await;
+            let started = tokio::time::Instant::now();
+            match timeout(Duration::from_millis(900), pending.read(&mut [0; 1]))
+                .await
+                .expect("outer deadline closes the pending hop")
+            {
+                Ok(0) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                    ) => {}
+                result => panic!("expected TLS connection teardown, got {result:?}"),
+            }
+            started.elapsed()
+        },
+        client.search(scope, "song", request)
+    );
+    assert!(matches!(
+        result,
+        Err(Error::Transport(cassist_engine::url_source::Error::Timeout))
+    ));
+    assert!(elapsed < budget);
+    let ((), again) = tokio::join!(
+        server.json(VIEWS, &[], page(vec![view()], 1)),
+        client.libraries()
+    );
+    assert_eq!(again.unwrap().len(), 1);
 }
