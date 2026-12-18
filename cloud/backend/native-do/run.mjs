@@ -10,6 +10,7 @@ import {fileURLToPath} from 'node:url';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {once} from 'node:events';
 import { checkPrivateIngress } from './edge-client.mjs';
+import { appUpgrade } from './app-client.mjs';
 import {binaryHash, compatibilityDate, runtimeVersion, schemaHash} from './pin.mjs';
 
 const [binary, schema] = process.argv.slice(2);
@@ -31,12 +32,15 @@ const files = ['cloud/backend/native-do/fixture.mjs', 'cloud/backend/native-do/a
   'cloud/backend/native-do/edge.mjs','cloud/backend/remote-browse-wss/app-admission.mjs',
   'cloud/backend/remote-browse-wss/app-wire.mjs','api/app-wire/operations.json'];
 const quote = JSON.stringify;
+const modules = names=>names.map(name=>`(name = ${quote(name)}, ${name.endsWith('.json')?'json':'esModule'} = embed ${quote(name)})`).join(',');
+const appModules = ['cloud/backend/native-do/edge.mjs','cloud/backend/remote-browse-wss/app-admission.mjs',
+  'cloud/backend/remote-browse-wss/upgrade-proof.mjs'];
 const config = `using Workerd = import "schema.capnp";
 const config :Workerd.Config = (
   services = [
     (name = "fixture", worker = (
       compatibilityDate = ${quote(compatibilityDate)},
-      modules = [${files.map(name=>`(name = ${quote(name)}, ${name.endsWith('.json')?'json':'esModule'} = embed ${quote(name)})`).join(',')}],
+       modules = [${modules(files)}],
       globalOutbound = "deny",
        bindings = [(name = "RELAY", durableObjectNamespace = "NativeRelay"), (name = "SQL", durableObjectNamespace = "NativeSql"),
          (name = "ARTWORK", durableObjectNamespace = "NativeArtwork"), (name = "SETTLEMENT", durableObjectNamespace = "NativeSettlement")],
@@ -45,11 +49,17 @@ const config :Workerd.Config = (
          (className = "NativeArtwork", uniqueKey = "synthetic-artwork", enableSql = true),
          (className = "NativeSettlement", uniqueKey = "synthetic-settlement", enableSql = true)], durableObjectStorage = (localDisk = "scratch")
     )),
+    (name = "app-edge", worker = (
+      compatibilityDate = ${quote(compatibilityDate)}, globalOutbound = "deny",
+      modules = [${modules(appModules)}],
+      bindings = [(name = "RELAY", durableObjectNamespace = (serviceName = "fixture", className = "NativeRelay"))]
+    )),
     (name = "deny", worker = (compatibilityDate = ${quote(compatibilityDate)}, globalOutbound = "deny",
       modules = [(name = "deny.mjs", esModule = "export default { fetch(){ throw Error('native fixture outbound denied') } };")])),
     (name = "scratch", disk = (path = ".", writable = true))
   ],
-  sockets = [(name = "http", address = "127.0.0.1:0", http = (), service = "fixture")]
+   sockets = [(name = "http", address = "127.0.0.1:0", http = (), service = "fixture"),
+      (name = "app", address = "127.0.0.1:0", http = (), service = "app-edge")]
 );`;
 
 const scratch = await mkdtemp(join(tmpdir(),'cassist-workerd-'));
@@ -93,10 +103,22 @@ try {
     {cwd:scratch,env,stdio:['ignore','pipe','inherit']});
   exited = once(child,'exit');
   const lines = createInterface({input:child.stdout});
-  const [line] = await Promise.race([once(lines,'line',{signal:AbortSignal.timeout(5000)}),
+  const ports = new Map();
+  const ready = new Promise((resolve,reject)=>{
+    lines.on('line',line=>{
+      try {
+        const {socket,port} = JSON.parse(line);
+        assert.ok(['http','app'].includes(socket) && !ports.has(socket));
+        assert.ok(Number.isInteger(port) && port>0 && port<65536);
+        ports.set(socket,port);
+        if (ports.size===2) resolve();
+      } catch (err) {reject(err);}
+    });
+    AbortSignal.timeout(5000).addEventListener('abort',()=>reject(Error('fixture listen timeout')),{once:true});
+  });
+  await Promise.race([ready,
     exited.then(([code])=>{throw Error(`workerd exited before listen: ${code}`);})]);
-  const {port} = JSON.parse(line);
-  assert.ok(Number.isInteger(port) && port>0 && port<65536);
+  const port=ports.get('http');
   const local = `127.0.0.1:${port}`;
   await checkPrivateIngress(port);
   const request = async(path, opts)=>{
@@ -213,14 +235,46 @@ try {
     return socket;
   };
   const redEngine = await open(0,'engine'), blueEngine = await open(1,'engine');
-  const burns = (await request('/observe')).sql;
+  const beforeIngress = await request('/observe');
+  const burns = beforeIngress.sql;
   assert.equal(burns.length,2);
   assert.ok(burns.every(row=>row[0]==='UPDATE' && row[1]==='registration' && row[3]===1));
-  await open(0,'app',{proof:credential(1,'app'),deny:true});
-  await open(0,'app',{proof:credential(0,'engine'),deny:true});
-  assert.deepEqual((await request('/observe')).sql,[],'wrong scope and leg do not burn a lease');
-  const redApp = await open(0,'app'), blueApp = await open(1,'app');
-  await open(0,'app',{deny:true});
+  const appPort=ports.get('app'), redProof=credential(0,'app');
+  for (const options of [{path:'/not-app/../v1/app'},{path:'/v1/app?'},{extra:['Sec-WebSocket-Extensions','permessage-deflate']},
+    {extra:['Authorization',`Bearer ${redProof}`]},{path:'/allocate'},{path:'/upgrade?slot=0&leg=app'}]) {
+    assert.equal((await appUpgrade(appPort,redProof,options)).status,403);
+  }
+  assert.equal((await appUpgrade(port,redProof)).status,200,'other listener serves visibility probe, not upgrades');
+  const structuralDenial=await request('/observe');
+  assert.deepEqual([structuralDenial.fetches,structuralDenial.appDispatches,structuralDenial.sql],[beforeIngress.fetches+1,0,[]]);
+  await open(0,'app',{deny:true}); // No direct entry for the covered registration.
+  const directDenial=await request('/observe');
+  assert.deepEqual([directDenial.appDispatches,directDenial.sql],[0,[]]);
+  let observedFetches=directDenial.fetches;
+  let expectedDispatches=0;
+  for (const proof of [credential(1,'app'),credential(0,'engine')]) {
+    assert.equal((await appUpgrade(appPort,proof)).status,403);
+    const ownerDenial=await request('/observe');
+    assert.deepEqual([ownerDenial.fetches,ownerDenial.appDispatches,ownerDenial.sql],[observedFetches+2,++expectedDispatches,[]],'wrong scope and leg never burn');
+    observedFetches=ownerDenial.fetches;
+  }
+  const admitted=await appUpgrade(appPort,redProof);
+  assert.equal(admitted.status,101);
+  const redApp=admitted.app;
+  sockets.add(redApp);
+  const hello=await message(redApp);
+  assert.equal(hello.type,'hello');
+  assert.equal(hello.binding,'remote_attested');
+  const admittedOwner=await request('/observe');
+  assert.deepEqual([admittedOwner.fetches,admittedOwner.appDispatches,admittedOwner.sql],[observedFetches+2,3,[['UPDATE','registration',2,1]]]);
+  const blueApp = await open(1,'app');
+  const beforeReplay=await request('/observe'); // Isolate blue registration's separate burn.
+  assert.equal((await appUpgrade(appPort,redProof)).status,403);
+  const replayDenial=await request('/observe');
+  assert.deepEqual([replayDenial.fetches,replayDenial.appDispatches,replayDenial.sql],[beforeReplay.fetches+2,4,[]]);
+  assert.equal((await appUpgrade(appPort,redProof)).status,403);
+  const exhaustedAdmission=await request('/observe');
+  assert.deepEqual([exhaustedAdmission.fetches,exhaustedAdmission.appDispatches,exhaustedAdmission.sql],[replayDenial.fetches+1,4,[]]);
   const roundTrip = async (engine,app,id)=>{
     const dispatch = message(engine);
     app.send(JSON.stringify({type:'request',id,op:'engine.capabilities',timeoutMs:2000,body:{}}));
