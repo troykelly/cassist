@@ -52,6 +52,7 @@ node --test-forbid-only - cloud/backend/remote-control/policy.test.mts \
   cloud/backend/artwork-storage/storage.test.mjs \
   cloud/backend/browse-quota/quota.test.mjs \
   cloud/backend/remote-browse/protocol.test.mjs \
+  cloud/backend/remote-browse-wss/authority.test.mjs \
   cloud/backend/remote-browse-wss/relay.test.mjs cloud/telemetry/policy.test.mjs <<'JS'
 const { resolve } = require('node:path');
 const { run } = require('node:test');

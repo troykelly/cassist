@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: LicenseRef-Aperim-Commercial
+import { BrowseRelay } from './relay.mjs';
+
+const MAX_APPS = 16;
+const STATE_LIMIT = 24576;
+const INIT = `CREATE TABLE IF NOT EXISTS browse_authority (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  environment TEXT NOT NULL, tenant TEXT NOT NULL, registration TEXT NOT NULL, route TEXT NOT NULL,
+  revision INTEGER NOT NULL CHECK (revision > 0), observed_at INTEGER NOT NULL CHECK (observed_at > 0),
+  projection TEXT NOT NULL CHECK (length(projection) <= ${STATE_LIMIT}),
+  consumed TEXT NOT NULL CHECK (length(consumed) <= 2048)) STRICT`;
+const LOAD = `SELECT environment, tenant, registration, route, revision, observed_at AS observedAt, projection, consumed
+  FROM browse_authority WHERE singleton = 1`;
+const keys = ['environment','tenant','registration','route'];
+const opaque = x => typeof x === 'string' && /^[A-Za-z0-9_-]{16,96}(?![\s\S])/.test(x);
+const instance = x => typeof x === 'string' && /^[A-Za-z0-9_-]{1,64}(?![\s\S])/.test(x);
+const natural = x => Number.isSafeInteger(x) && x > 0;
+const shape = (x, fields) => x && typeof x === 'object' && Object.keys(x).length === fields.length && fields.every(k => Object.hasOwn(x,k));
+const appFields = ['authority','lease','device','session','member','role','deviceApproved','sessionLive','paid','optedIn','canRead','expires'];
+const engineFields = ['authority','lease','generation','instance','connection','registered','attested','expires'];
+const appFlags = ['member','deviceApproved','sessionLive','paid','optedIn','canRead'];
+const same = (left, right) => keys.every(k => left?.[k] === right?.[k]);
+function leaseRevision(value) {
+  if (!opaque(value)) return NaN;
+  const match = /^([1-9][0-9]{0,15})_([A-Za-z0-9_-]{16,64})(?![\s\S])/.exec(value);
+  return match ? Number(match[1]) : NaN;
+}
+function canonical(x, fields) { return Object.fromEntries(fields.map(k=>[k,x[k]])); }
+
+function validateProjection(value, revision) {
+  if (!shape(value,['engine','apps']) || !Array.isArray(value.apps) || value.apps.length > MAX_APPS) return null;
+  const {engine,apps} = value;
+  const lease = x => natural(leaseRevision(x)) && leaseRevision(x) <= revision;
+  if (engine === null) return apps.length === 0 ? {engine:null,apps:[]} : null;
+  if (!shape(engine,engineFields) || !['authority','generation','connection'].every(k=>opaque(engine[k])) || !instance(engine.instance) ||
+      !lease(engine.lease) || engine.registered !== true || engine.attested !== true || !natural(engine.expires)) return null;
+  const seen = new Set([engine.lease]);
+  for (const app of apps) {
+    if (!shape(app,appFields) || !['authority','device','session','role'].every(k=>opaque(app[k])) ||
+        !appFlags.every(k=>app[k] === true) || !lease(app.lease) || seen.has(app.lease) || !natural(app.expires)) return null;
+    seen.add(app.lease);
+  }
+  return {engine:canonical(engine,engineFields), apps:apps.map(app=>canonical(app,appFields)).sort((a,b)=>a.lease < b.lease ? -1 : 1)};
+}
+
+// Private same-DO composition. applyVerified is an internal control-plane
+// port, not an event verifier or an RPC handler. Upstream serializes all
+// verified effects into complete snapshots for this one fixed registration.
+// Nobody else may write this table while the owner is live.
+export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgrade, verifyEngineUpgrade, ...deps}) {
+  if (!shape(scope,keys) || !keys.every(k=>opaque(scope[k])) || typeof verifyAppUpgrade !== 'function' ||
+      typeof verifyEngineUpgrade !== 'function' || typeof deps.wallClock !== 'function' || typeof deps.monotonicClock !== 'function')
+    throw new TypeError('invalid private relay authority composition');
+  scope = Object.freeze(canonical(scope,keys));
+  let loaded = false, fault = false, locked = false, last = 0, lastMono = 0, revision = 0, observedAt = 0;
+  let projection = {engine:null,apps:[]}, encoded = JSON.stringify(projection), grants = new Map(), consumed = new Set();
+  const sql = (query,...params) => storage.sql.exec(query,...params).toArray();
+  const leaseSet = value => new Set([value.engine?.lease,...value.apps.map(app=>app.lease)]);
+  function install(value, rev, at, blob, used) {
+    projection = value; revision = rev; observedAt = at; encoded = blob;
+    grants = new Map(projection.apps.map(app=>[app.lease,app]));
+    consumed = used;
+  }
+  function load() {
+    if (fault) return false;
+    if (loaded) return true;
+    try {
+      const row = storage.transactionSync(() => { sql(INIT); return sql(LOAD)[0]; });
+      if (row) {
+        if (!same(scope,row) || !natural(row.revision) || !natural(row.observedAt) ||
+            typeof row.projection !== 'string' || row.projection.length > STATE_LIMIT ||
+            typeof row.consumed !== 'string' || row.consumed.length > 2048) throw Error('invalid persisted owner');
+        const parsed = validateProjection(JSON.parse(row.projection),row.revision);
+        if (!parsed || JSON.stringify(parsed) !== row.projection) throw Error('invalid persisted projection');
+        const used = JSON.parse(row.consumed);
+        const leases = leaseSet(parsed);
+        if (!Array.isArray(used) || used.length > MAX_APPS + 1 || !used.every(x=>opaque(x) && leases.has(x)) ||
+            new Set(used).size !== used.length || JSON.stringify(used) !== row.consumed) throw Error('invalid persisted use');
+        install(parsed,row.revision,row.observedAt,row.projection,new Set(used));
+      }
+      loaded = true;
+      return true;
+    } catch { fault = true; return false; }
+  }
+  function clock() {
+    const now = deps.wallClock();
+    if (!natural(now) || now < Math.max(last,observedAt)) return null;
+    last = now;
+    return now;
+  }
+  function matches(peer, now, upgrading = false) {
+    const engine = projection.engine;
+    if (!engine || engine.expires <= now || !peer || peer.v !== 1 || peer.route !== scope.route ||
+        (peer.leg !== 'engine' && peer.leg !== 'app') || peer.generation !== engine.generation || peer.instance !== engine.instance ||
+        !natural(peer.expires) || peer.expires <= now) return false;
+    const grant = peer.leg === 'engine' ? engine : grants.get(peer.lease);
+    return !!grant && grant.authority === peer.authority && grant.lease === peer.lease &&
+      consumed.has(peer.lease) !== upgrading &&
+      peer.expires <= Math.min(engine.expires,grant.expires);
+  }
+  function recoverAuthority(peer, engine) {
+    try {
+      if (!load()) return false;
+      const now = clock();
+      return now !== null && matches(peer,now) && (peer.leg === 'engine' || (engine?.leg === 'engine' && matches(engine,now)));
+    } catch { return false; }
+  }
+  function withAuthority({stage,peer,engine,op,deadline}, release) {
+    if (locked || !['upgrade','dispatch','result','error'].includes(stage)) return undefined;
+    try {
+      const upgrading = stage === 'upgrade';
+      if (!load()) return undefined;
+      const now = clock();
+      if (now === null || !matches(peer,now,upgrading) ||
+          (peer.leg === 'app' && (engine?.leg !== 'engine' || !matches(engine,now)))) return undefined;
+      if (!upgrading) {
+        const mono = deps.monotonicClock();
+        if (!Number.isFinite(mono) || mono < lastMono) return undefined;
+        lastMono = mono;
+        if (peer.leg !== 'app' || (stage !== 'error' && op !== 'engine.capabilities') ||
+            !Number.isFinite(deadline) || deadline <= mono) return undefined;
+      }
+      locked = true;
+      try {
+        if (upgrading) {
+          // Burn the exact one-connection lease before any upgrade side
+          // effect. A failed upgrade requires a newly verified lease too.
+          const next = new Set(consumed).add(peer.lease);
+          const rows = storage.transactionSync(() => sql(`UPDATE browse_authority SET consumed = ?, observed_at = ?
+            WHERE singleton = 1 AND revision = ? AND consumed = ? RETURNING revision`,
+          JSON.stringify([...next]),now,revision,JSON.stringify([...consumed])));
+          if (rows.length !== 1) throw Error('authority owner changed');
+          consumed = next; observedAt = now;
+        }
+        return release();
+      } catch (error) {
+        if (upgrading) { fault = true; relay.invalidateAuthority(); }
+        throw error;
+      } finally { locked = false; }
+    } catch { return undefined; }
+  }
+  const verifiedFields = ['authority','lease','generation','instance','expires'];
+  const registrations = [...keys,...verifiedFields];
+  const relay = new BrowseRelay(ctx, {...deps,withAuthority,recoverAuthority,verifyUpgrade:async input => {
+    // Trusted routing selects the private verifier, not an HTTP role header.
+    const leg = input?.leg;
+    if (leg !== 'engine' && leg !== 'app') return null;
+    const claims = await (leg === 'engine' ? verifyEngineUpgrade(input.request) : verifyAppUpgrade(input.request));
+    const fields = [...registrations,...(leg === 'app' ? ['device','session'] : ['connection'])];
+    if (!shape(claims,fields) || !same(scope,claims) || !load()) return null;
+    const now = clock();
+    const peer = {v:1,leg,...canonical(claims,verifiedFields),route:scope.route};
+    if (now === null || !matches(peer,now,true)) return null;
+    const grant = leg === 'app' ? grants.get(peer.lease) : projection.engine;
+    if (leg === 'app' ? (grant.device !== claims.device || grant.session !== claims.session) : grant.connection !== claims.connection) return null;
+    return Object.freeze(peer);
+  }});
+
+  function applyVerified(event) {
+    if (locked || !shape(event,[...keys,'revision','engine','apps']) || !same(scope,event) || !natural(event.revision)) return 'denied';
+    try {
+      const next = validateProjection({engine:event.engine,apps:event.apps},event.revision);
+      if (!next || !load()) return 'denied';
+      const now = clock();
+      if (now === null || event.revision < revision) return 'denied';
+      const blob = JSON.stringify(next);
+      if (event.revision === revision) return blob === encoded ? 'duplicate' : 'denied';
+      // Old grants may survive an unrelated event, but never change or return
+      // after removal. New grants belong to the newly committed sequence.
+      const engineChanged = JSON.stringify(projection.engine) !== JSON.stringify(next.engine);
+      if (next.engine && engineChanged && leaseRevision(next.engine.lease) !== event.revision) return 'denied';
+      for (const app of next.apps) if ((engineChanged || JSON.stringify(grants.get(app.lease)) !== JSON.stringify(app)) &&
+          leaseRevision(app.lease) !== event.revision) return 'denied';
+      const leases = leaseSet(next);
+      const used = new Set([...consumed].filter(x=>leases.has(x)));
+      locked = true;
+      try {
+        storage.transactionSync(() => {
+          const rows = revision ? sql(`UPDATE browse_authority SET revision = ?, observed_at = ?, projection = ?, consumed = ?
+            WHERE singleton = 1 AND revision = ? AND consumed = ? RETURNING revision`,
+          event.revision,now,blob,JSON.stringify([...used]),revision,JSON.stringify([...consumed]))
+            : sql(`INSERT INTO browse_authority VALUES (1, ?, ?, ?, ?, ?, ?, ?, '[]') RETURNING revision`,
+              ...keys.map(k=>scope[k]),event.revision,now,blob);
+          if (rows.length !== 1) throw Error('authority owner changed');
+        });
+        install(next,event.revision,now,blob,used);
+        relay.invalidateAuthority();
+        return 'applied';
+      } finally { locked = false; }
+    } catch {
+      fault = true;
+      relay.invalidateAuthority();
+      return 'denied';
+    }
+  }
+  // Separate ports: the factory publishes no fetch route, credential verification
+  // or generic event endpoint. The host is responsible for trusted invocation.
+  return Object.freeze({relay,applyVerified});
+}

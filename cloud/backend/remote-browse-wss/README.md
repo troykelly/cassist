@@ -7,16 +7,68 @@ Unwired proprietary backend for [#30](https://github.com/troykelly/cassist/issue
 The class exposes `fetch`, `webSocketMessage`, `webSocketClose`, and `webSocketError` for an adapter on the [Cloudflare Hibernation API](https://developers.cloudflare.com/durable-objects/best-practices/websockets/). Instantiate it with `DurableObjectState` and trusted adapters. It makes no network call itself; do not wire a public endpoint until these contracts are met:
 
 - `verifyUpgrade(request)` must reject before allocating a pair unless the native app upgrade satisfies the reviewed app protocol and current independent off-network eligibility, or the private engine upgrade satisfies separate mutual authentication and attestation. Resolve the DO route from verified registration, never a URL, header or body asserted by a client. Return a server-owned `v`, `leg`, opaque `authority`, `route`, `generation`, `instance`, and absolute `expires`. `authority` resolves the controlling principal consistently across sockets. Instance and route fields are not authority. Private forward, result and upgrade adapters must bind the fresh leg, authentic identity and instance, issuer/audience, scope, generation, deadline and per-engine-leg ticket; no credentials in attachments, logs or app wire. An upgrade rejection is generic.
-- `withAuthority(input, release)` is the trusted serialized authority owner. Read fresh, consistent registration, tenant/device/role/session, server entitlement, engine identity/connection, opt-in, generation, permission and operation predicates together. Call the synchronous callback at most once and only while the valid release fence is held; resolve once with its value or deny. Dispatch and result calls include the original monotonic deadline. Bound all adapter waits, including upgrades. An eventually consistent replica or `await check(); send()` across an independently revocable authority store is not this interface. Revocation after a release cannot recall bytes; there is no implementation of this authority owner in the core.
+- `withAuthority(input, release)` is the trusted serialized authority owner. Read fresh, consistent registration, tenant/device/role/session, server entitlement, engine identity/connection, opt-in, generation, permission and operation predicates together. Call the synchronous callback at most once and only while the valid release fence is held; resolve once with its value or deny. Dispatch and result calls include the original monotonic deadline. Bound all adapter waits, including upgrades. An eventually consistent replica or `await check(); send()` across an independently revocable authority store is not this interface. Revocation after a release cannot recall bytes. See the private same-owner composition below.
 - The included public codec follows the [app WSS read contract](../../../api/app-wire/README.md). It emits only safe capabilities: verified engine identity and read permission, known operations not implemented here marked unsupported, no target/graph IDs or arbitrary extension values. `encodeEngineRequest` and `decodeEngine` must implement the separately authenticated private protocol and reject malformed frames. Private tickets are monotonic per engine leg and never public request IDs. The fixture's private codecs are not production validators. `webSocketPair` and `upgradeResponse` must use the Workers runtime APIs and the negotiated protocol from the verified upgrade. `wallClock` uses trusted absolute milliseconds, `monotonicClock` a trusted monotonic millisecond clock.
 - The Worker Hibernation handler receives already-delivered messages. The core caps raw UTF-8 bytes before decoding, but cannot prove pre-handler reassembly, framing limits, extension/compression rejection, backpressure or transport-buffer budgets. These, race-free release/revocation, authenticated attestation and real runtime eviction/idle billing measurements are hard integration gates. No Cloudflare configuration, dependency or network test is added.
+
+## Private registration authority
+
+`createAuthorizedBrowseRelay` is a headless same-registration composition for the
+capabilities relay, not a public entry point. A single serialized registration
+owner controls the SQLite singleton, all authority decisions, and local sends.
+Pin the owner to environment, tenant, registration and route from trusted
+routing. The owner admits one authenticated engine connection and at most 16
+one-connection app grants. The trusted host calls `applyVerified` only with a
+complete bounded projection of verified effective state. Negative state is
+represented by omission; a missing engine requires an empty app list. Separate
+injected verifiers consume private app and attested engine inputs; the trusted
+caller selects the verifier, never an HTTP field. App eligibility joins the
+exact device/session and positive device, membership, role, server entitlement,
+opt-in and read decisions. Engine eligibility joins the exact connection,
+registration, generation and attested instance. No credentials, raw billing
+events or library data are persisted. Cloud does not infer LAN absence.
+
+The external reducer must serialize verified tenant effects into ordered,
+complete per-registration snapshots. Sequence gaps are allowed only because
+each snapshot is complete. Old or conflicting snapshots cannot revive grants.
+New grants use fresh nonsecret aliases with the snapshot sequence prefix;
+unchanged grants retain their alias and spent bit. Engine replacement mandates
+new app aliases. Upgrade burns the alias durably before allocating a pair
+(even a failed upgrade may spend it); reconnect requires a new verified lease.
+The alias is not a bearer token. Only trusted runtime-owned attachments may
+recover already-admitted sockets, after current durable grant checks. Pending
+reads are dropped, not replayed. Updates commit before closing affected sockets
+and detaching pending work, all synchronously before local acknowledgement.
+Clock validation rejects invalid/backward samples within the live owner; a
+restart checks last persisted update/admission time, not the time of every hot
+decision. Trusted wall time must not roll back across eviction; restored data
+requires an external authority fence before reuse.
+
+Synthetic runtime + actual SQLite cost: no constructor work; lazy table check
+and one singleton SELECT on a needed first event; one conditional write per
+new snapshot or spent upgrade. Hot dispatch and result check current owner
+authority with zero authority SQL, absolute expiry, and the original monotonic
+deadline. The relay verifies exact socket/ticket correlation in the same
+synchronous callback. No polling, renewals, timers, background work or quota
+changes. Real issuer, private codecs, Cloudflare eviction semantics and quota
+integration remain unqualified here.
+
+**Topology:** The physical per-registration owner retains one engine and isolated
+socket/projection/backlog limits. Tenant-wide quota remains independent. External
+tenant serialization and a coordinated revocation barrier (or fail-closed owners)
+are prerequisites to claiming tenant-wide completion. Receiving one local ack
+or broadcasting asynchronous invalidations is not an instant cross-owner revoke.
+A tenant-local send owner could serialize quota, updates and delivery without
+a cross-object fence, but couples engine capacity and failure. It would require
+an ADR, strict per-engine sharding and measured tenant density before changing
+the physical registration-owner contract.
 
 ## Cost and recovery checks
 
 The server uses `ctx.acceptWebSocket` for both legs, no outbound sockets, durable socket records, timers, alarms, heartbeats, polling, or autonomous reconnect/replay. Idle reinitialization rebuilds bounded socket indexes from role tags and socket attachments only on an event. The constructor performs no lookup. Versioned attachments carry routing hints, expiry and replay fences only (app ID high-water, private engine ticket high-water represented by its next value, and an app pending marker); do not store credentials, codec payloads, cursor, or pending request/result correlation. Idle eviction preserves completed sessions without reconnect. Unexpected eviction with lost in-flight work closes the affected app sockets and never reissues a read. Existing unrelated idle sockets can continue only under fresh authority. Engine disconnect fences all app sockets. App in-flight cap is one, further bounded by registration/controller caps. Cancel, timeout and socket loss detach local correlation without replay. No timer is scheduled for late messages; expiry is checked on meaningful events, so clients enforce their own deadline even when no terminal event is possible. Engine operations must obey bounded forwarded deadlines and cancellation by detachment; no long-lived background work.
 
 ```sh
-node --test --test-forbid-only cloud/backend/remote-browse-wss/relay.test.mjs
+node --test --test-forbid-only cloud/backend/remote-browse-wss/{relay,authority}.test.mjs
 ```
 
 Synthetic counters cover idle no-I/O, simulated evictions and reconnects, per-read authority/dispatch/release, attachment work, no storage, and no duplicate authority or sends for stale replies. Attachment serialization is runtime metadata, not an asserted billed database operation. No dollar savings are claimed without a representative workload and measured pricing inputs.

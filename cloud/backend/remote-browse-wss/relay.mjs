@@ -11,7 +11,8 @@ const opaque = (x) => typeof x === 'string' && /^[A-Za-z0-9_-]{16,96}$/.test(x);
 const u32 = (x) => Number.isInteger(x) && x > 0 && x <= 0xffffffff;
 const attachmentKeys = ['v', 'leg', 'authority', 'route', 'generation', 'instance', 'expires', 'high', 'next', 'pending'];
 const validAttachment = (a) => a && typeof a === 'object' &&
-  Object.keys(a).length === attachmentKeys.length && attachmentKeys.every((k) => Object.hasOwn(a, k)) &&
+  Object.keys(a).length === attachmentKeys.length + Number(Object.hasOwn(a, 'lease')) &&
+  attachmentKeys.every((k) => Object.hasOwn(a, k)) && (!Object.hasOwn(a, 'lease') || opaque(a.lease)) &&
   a.v === 1 && (a.leg === 'app' || a.leg === 'engine') &&
   ['authority', 'route', 'generation'].every((k) => opaque(a[k])) &&
   typeof a.instance === 'string' && /^[A-Za-z0-9_-]{1,64}(?![\s\S])/.test(a.instance) &&
@@ -98,16 +99,35 @@ export class BrowseRelay {
     this.#initialized = true;
     const engines = this.#ctx.getWebSockets('engine');
     const e = engines.length === 1 && this.#attachment(engines[0]);
-    if (e?.leg === 'engine') {
+    if (e?.leg === 'engine' && (!this.#deps.recoverAuthority || this.#deps.recoverAuthority(e) === true)) {
       this.#engine = engines[0];
       this.#sockets.set(this.#engine, { attachment: e, busy: false });
     } else {
       for (const socket of engines) this.#close(socket);
     }
+    let recovered = 0;
+    const leases = new Set();
     for (const socket of this.#ctx.getWebSockets('app')) {
       const a = this.#attachment(socket);
-      if (!this.#engine || !a || a.leg !== 'app' || a.pending || !sameRoute(a, e)) this.#close(socket);
-      else this.#sockets.set(socket, { attachment: a, busy: false });
+      if (!this.#engine || !a || a.leg !== 'app' || a.pending || !sameRoute(a, e) ||
+          recovered >= MAX_CLIENTS || (a.lease && leases.has(a.lease)) ||
+          (this.#deps.recoverAuthority && this.#deps.recoverAuthority(a, e) !== true)) this.#close(socket);
+      else {
+        recovered++;
+        if (a.lease) leases.add(a.lease);
+        this.#sockets.set(socket, { attachment: a, busy: false });
+      }
+    }
+  }
+
+  // Trusted same-owner mutation hook. No wake or I/O when no sockets are
+  // hydrated; on a later event #init rejects stale recovery attachments.
+  invalidateAuthority() {
+    if (!this.#initialized || !this.#deps.recoverAuthority) return;
+    const e = this.#engine && this.#attachment(this.#engine);
+    if (this.#engine && (!e || this.#deps.recoverAuthority(e) !== true)) this.#close(this.#engine);
+    for (const [socket, s] of this.#sockets) {
+      if (s.attachment.leg === 'app' && this.#deps.recoverAuthority(s.attachment, e) !== true) this.#close(socket);
     }
   }
 
@@ -220,7 +240,7 @@ export class BrowseRelay {
     if (!b || !sameRoute(a, b)) { this.#close(socket); return; }
     const deadline = start + m.timeoutMs;
     const op = m.op;
-    const outcome = await this.#withAuthority({ stage: 'dispatch', peer: a, engine: b, op, deadline }, () => {
+    const outcome = await this.#withAuthority({ stage: m.error && d.recoverAuthority ? 'error' : 'dispatch', peer: a, engine: b, op, deadline }, () => {
       const now = d.monotonicClock();
       if (this.#sockets.get(socket) !== s || this.#engine !== engine ||
           a.expires <= d.wallClock() || b.expires <= d.wallClock()) return false;
