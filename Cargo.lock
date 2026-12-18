@@ -90,9 +90,13 @@ dependencies = [
  "base64",
  "getrandom 0.3.4",
  "hmac",
+ "httparse",
  "hyper",
  "hyper-util",
+ "idna",
  "rcgen",
+ "rustls",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "sha2",
@@ -101,6 +105,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "url",
+ "x509-parser",
  "zeroize",
 ]
 

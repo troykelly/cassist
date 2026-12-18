@@ -96,6 +96,20 @@ impl ControllerId {
     pub fn wire(self) -> String {
         URL_SAFE_NO_PAD.encode(self.0)
     }
+
+    /// Parse an engine-issued opaque controller identifier for trusted admin.
+    pub fn parse(value: &str) -> Result<Self, InvalidScope> {
+        let mut id = [0; 16];
+        if value.len() != 22
+            || URL_SAFE_NO_PAD
+                .decode_slice(value, &mut id)
+                .map_err(|_| InvalidScope)?
+                != id.len()
+        {
+            return Err(InvalidScope);
+        }
+        Ok(Self(id))
+    }
 }
 impl GrantId {
     /// Administration identifier, not a redeemable secret.
@@ -570,6 +584,13 @@ impl LanAuthority {
     /// Trusted admin revocation also reaches a controller created by a lost
     /// response, even after its receipt and consumed marker have expired.
     pub fn revoke_grant(&mut self, now: ClockSample, id: GrantId) -> bool {
+        let revoked = self.revoke_grant_immediately(id);
+        let _ = self.maintain(now);
+        revoked
+    }
+
+    // A bad wall clock must not prevent trusted local revocation.
+    pub(crate) fn revoke_grant_immediately(&mut self, id: GrantId) -> bool {
         let before = self.pending.len();
         self.pending.retain(|grant| grant.id != id);
         let pending = before != self.pending.len();
@@ -578,11 +599,18 @@ impl LanAuthority {
             .iter()
             .find(|c| c.grant == id)
             .map(|c| c.id);
-        let revoked = controller.is_some_and(|controller| self.revoke_controller(now, controller));
+        let revoked =
+            controller.is_some_and(|controller| self.revoke_controller_immediately(controller));
         pending || revoked
     }
 
     pub fn revoke_controller(&mut self, now: ClockSample, id: ControllerId) -> bool {
+        let revoked = self.revoke_controller_immediately(id);
+        let _ = self.maintain(now);
+        revoked
+    }
+
+    pub(crate) fn revoke_controller_immediately(&mut self, id: ControllerId) -> bool {
         for receipt in &mut self.receipts {
             if receipt.controller == id {
                 receipt.key = None;
@@ -590,10 +618,7 @@ impl LanAuthority {
         }
         let before = self.controllers.len();
         self.controllers.retain(|controller| controller.id != id);
-        let revoked = before != self.controllers.len();
-        // Clock faults must not prevent revocation of an existing credential.
-        let _ = self.maintain(now);
-        revoked
+        before != self.controllers.len()
     }
 
     /// Changes are sticky for recovery: even restoring the original ACL must

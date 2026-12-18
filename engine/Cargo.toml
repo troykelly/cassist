@@ -9,21 +9,25 @@ publish = false
 base64 = "=0.22.1"
 getrandom = "=0.3.4"
 hmac = "=0.12.1"
+httparse = "=1.10.1"
 hyper = { version = "1.13.1", features = ["client", "http1"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
-serde = { version = "1.0.230", features = ["derive"] }
-serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+idna = "=1.1.0"
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-webpki = { version = "=0.103.17", default-features = false, features = ["std"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
 sha2 = "=0.10.9"
 socket2 = { version = "0.6.7", features = ["all"] }
 subtle = "=2.6.1"
-tokio = { version = "1.54.2", features = ["macros", "net", "rt", "sync", "time"] }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio = { version = "=1.54.2", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 url = "2.5.9"
+x509-parser = "=0.18.1"
 zeroize = "=1.8.2"
 
 [dev-dependencies]
-rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
-tokio = { version = "1.54.2", features = ["io-util"] }
+rcgen = { version = "=0.14.12", default-features = false, features = ["ring"] }
 
 [[bench]]
 name = "timeline"
