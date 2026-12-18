@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+repo=$(cd "$(dirname "$0")/.." && pwd)
+# Optional second checkout keeps concurrent engine producer work isolated. The fixture
+# must already exist in that checkout; this command never writes source in either tree.
+engine=${1:-"$repo/engine"}
+mode=${2:-library}
+case "$mode" in library|commands) ;; *) exit 2 ;; esac
+engine=$(cd "$engine" && pwd)
+test -f "$engine/tests/lan_service/java_library_fixture.rs" || { printf '%s\n' 'Synthetic test fixture missing from selected engine checkout.' >&2; exit 1; }
+build=$(mktemp -d /tmp/cassist-library-engine.XXXXXXXX)
+case "$build" in /tmp/cassist-library-engine.????????) ;; *) exit 1 ;; esac
+[ "$(realpath -- "$build")" = "$build" ]
+trap 'rm -rf -- "${build:?}"' EXIT
+trap 'exit 1' HUP INT TERM
+src="$repo/android/app/src/main/java/app/cassist/android"
+javac --release 17 -encoding UTF-8 -Xlint:all -Werror -d "$build" \
+    "$src/WatchSocket.java" "$src/WatchJson.java" "$src/SessionWatch.java" "$src/LibraryBrowse.java" "$src/QueueCommand.java" \
+    "$repo/android/watch-tests/engine/EngineLibraryTest.java" "$repo/android/watch-tests/engine/EngineCommandsTest.java"
+# Locate the unique compiled integration-test binary, without exposing fixture stdout.
+cargo test --manifest-path "$engine/Cargo.toml" --locked --offline --no-run \
+    --test lan_service --message-format=json > "$build/cargo.json"
+fixture=$(python3 - "$build/cargo.json" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    binaries = [r['executable'] for line in stream if (r := json.loads(line)).get('reason') == 'compiler-artifact'
+                and r.get('executable') and r['target']['name'] == 'lan_service']
+if len(binaries) != 1:
+    raise SystemExit('Expected exactly one synthetic engine test binary')
+print(binaries[0])
+PY
+)
+if [ "$mode" = commands ]; then
+    timeout --kill-after=5s 120s java -cp "$build" app.cassist.android.EngineCommandsTest \
+        "$fixture" --ignored --exact java_commands_fixture::java_commands_fixture --nocapture
+else
+    timeout --kill-after=5s 120s java -cp "$build" app.cassist.android.EngineLibraryTest \
+        "$fixture" --ignored --exact java_library_fixture::java_library_fixture --nocapture
+fi
