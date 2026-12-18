@@ -61,8 +61,11 @@ binary cache, or uploaded fixture artifact.
 
 The fixture exercises real workerd SQL cursors and indexed changes, real alarm
 transaction rollback on replace/cancel, and an actual SQLite-backed relay
-using two native engine/app socket pairs. It checks wrong synthetic scope proof,
-real capabilities forwarding/release, zero SQL when warm, exactly the needed
+using two native engine/app socket pairs. Real opaque lease proofs travel only
+in the Authorization header. The fixture checks cross-scope and cross-role
+denial without a burn, replay denial, one write per engine lease, and native
+recovery after the credential cutoff but before the grant expires. It checks
+capabilities forwarding/release, zero SQL when warm, exactly the needed
 keyed authority reads after natural hibernation, and a native alarm as the
 first wake with one parent entitlement update and no child writes. Both app
 sockets receive close 1008 and both engine sockets stay open. An exact replay
