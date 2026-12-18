@@ -16,3 +16,5 @@ the receiver's stream. This repository is a **scaffold**, not a working player.
 
 Start with the [development guide](docs/development.md) and run `bin/check`.
 Read the [licence map](LICENSE) before reuse. This is a mixed-licence repository.
+
+This is a work in progress - check back soon.
