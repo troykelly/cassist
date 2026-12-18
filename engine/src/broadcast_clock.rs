@@ -303,6 +303,14 @@ impl BroadcastClock {
         self.status
     }
 
+    /// Exact first invalid nanosecond for the admitted observation, not a
+    /// polling period. The selected collector and driver share this domain.
+    pub(crate) fn observation_expiry(&self, epoch: Epoch) -> Option<u64> {
+        self.check_epoch(epoch).ok()?;
+        let at = self.binding.as_ref()?.latest?.monotonic_ns;
+        at.checked_add(self.config.max_age_ns.get())?.checked_add(1)
+    }
+
     fn qualified(&mut self, epoch: Epoch, now_ns: u64) -> Result<&Binding, Error> {
         self.check_epoch(epoch)?;
         self.advance(now_ns)?;
