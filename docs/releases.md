@@ -59,8 +59,9 @@ on every release, even when a component did not change. This includes:
 
 - Infrastructure as code: accounts' managed resources, DNS, routes, bindings,
   storage, queues, schedules, support services, databases, schemas and migrations.
-- Sites, web apps, APIs, Workers and static Cast receiver code. Never route media
-  through the cloud. Respect the [architecture](architecture.md) trust boundary.
+- Sites, web apps, APIs, Workers and static Cast receiver code. Never route
+  playback through the cloud. Verify the [limited asset exceptions](remote-browse.md),
+  including private storage, purge and recovery, against the [architecture](architecture.md).
 - Signed Android bundles and Play distribution, native binaries and archives,
   multi-architecture container images and manifests, Home Assistant app repository
   metadata, integration ZIPs, update feeds and release assets.

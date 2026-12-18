@@ -25,14 +25,14 @@ smuggle images or external loads through HTML, CSS, data URIs or links.
 | Android, touchscreen, TV and other paired LAN controllers | Only the visible library item thumbnail has a v1 handoff. Use placeholders for queue, programme and now playing. No image ID, token, URL or bytes in Android MediaSession, notifications, actions or browser navigation. |
 | Home Assistant | Placeholder only. Integration pairing does not authorise a viewer. No fetch or handoff of image IDs, URLs, credentials or bytes to entity attributes, history, dashboards or notifications. |
 | Cast Web Receiver and secondary displays | Placeholder only. Static hosting grants no media permission. No controller bearer, image ID, image bytes or fetchable URL in Cast metadata or messages. Never relax TLS, origin or browser checks. |
-| Remote controllers, hosted customer, support and fleet views | Use local UI placeholders only. No image or fetch grant through the control channel. A separately paired client back on the LAN must reauthorise locally. |
+| Paid remote app and web browse | Require the [protected backend proxy and cache](remote-browse.md), not LAN v1. No images or grants on the command channel. Use placeholders until qualified. Support and general fleet views have no artwork authority. Reauthorise separately on LAN. |
 
 When a secure path, rights, capability or image is absent, use a bundled
 generic placeholder and accessible text. This is also the failure state for
 expired, denied, malformed, oversized or delayed art. Never retry via the
 provider from a client. A placeholder is not evidence of working delivery.
-No cloud fetch, inspection, transformation, relay, upload or cache, even for
-thumbnails, encrypted bytes or temporary previews. Keep artwork out of logs,
+No cloud provider fetch, no cloud leg for LAN artwork and no cloud asset use
+outside the [explicit exceptions](remote-browse.md). Keep artwork out of logs,
 analytics, crash reports, backups and service-worker caches.
 
 ## What can bind to what
@@ -68,7 +68,8 @@ Require separate reviewed, versioned contracts before these handoffs:
   Require that recipient's authenticated local channel for retrieval and
   revocation; invalidate on disconnect, expiry or lost authority. No delegated
   controller credential. Without a proven local-only path, invalidation and
-  protection against persistence, retain the placeholder. No remote handoff.
+  protection against persistence, retain the placeholder. Never transfer these
+  local references or grants to the separate paid remote browse protocol.
 
 ## Authority and rendition lifecycle
 
@@ -142,8 +143,8 @@ Initial engineering limits, **not measurements**:
   perform image work on the renderer or wait for images in playback I/O. Require
   zero audio deadline misses attributable to art; shed image work first.
 - If coalescing, match the entire authority and revision binding and recheck
-  each recipient. Release work after the last consumer. Never cache results,
-  including concealed failures, across requests or principals.
+  each recipient. Release work after the last consumer. LAN v1 never caches
+  results, including concealed failures, across requests or principals.
 
 Acceptance work:
 
@@ -153,8 +154,9 @@ Acceptance work:
   cancellation, slow reads, overload and permission changes during fetch, decode,
   send and display. Assert no cross-user reuse, external fallback or secret leaks.
 - Exercise real paired clients and receiver restrictions in an authorised lab.
-  Verify offline operation, placeholders, stale-image removal and no cloud or
-  direct client-to-provider traffic, including on failure and remote transitions.
+  Verify LAN offline operation, placeholders, stale-image removal, no LAN cloud
+  fallback and no direct client-to-provider traffic. Test transitions to and
+  from paid remote browse without carrying over images or authority.
 - Compare no-art, fast scrolling, shared covers and hostile inputs during live
   playback on a 64-bit Zero 2 W and workstation. Measure upstream requests,
   bytes, CPU, allocations, peak and retained memory, queue bounds and cancellation
