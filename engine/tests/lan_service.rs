@@ -1031,6 +1031,11 @@ fn configured_listener_and_identity_are_owned() {
 
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap();
+    // Connect while this specific listener still owns the port. Leave the
+    // connection in its accept queue and do not duplicate the listener.
+    let deadline = Duration::from_secs(3);
+    let mut queued = TcpStream::connect_timeout(&address, deadline).unwrap();
+    queued.set_read_timeout(Some(deadline)).unwrap();
     let (_, key) = keypair("another.invalid");
     let Err(error) = LocalService::start(
         socket,
@@ -1044,6 +1049,11 @@ fn configured_listener_and_identity_are_owned() {
     // that address would not establish whether this listener was retained.
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     assert_eq!(error.to_string(), "local certificate and key do not match");
+    match queued.read(&mut [0]) {
+        Ok(0) => (),
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => (),
+        outcome => panic!("failed listener did not release its queued connection: {outcome:?}"),
+    }
 }
 
 #[test]
