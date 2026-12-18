@@ -2,10 +2,10 @@
 //! Session parameters are supplied out of band. There is no RTCP, SDP, clock
 //! recovery, authentication or physical presentation evidence in this module.
 
-use crate::Programme;
-use socket2::{Domain, Protocol, Socket, Type};
+use crate::{fanout, Programme};
+use socket2::{Domain, Protocol, SockAddr, SockRef, Socket, Type};
 use std::{
-    io,
+    io::{self, IoSlice},
     net::{Ipv4Addr, SocketAddr, UdpSocket},
     ops::Range,
 };
@@ -210,6 +210,236 @@ impl Packetizer {
         }
         self.next_frame = frames.end;
         Ok(())
+    }
+}
+
+/// One RTP datagram, split into a per-sink header and a packed payload. A
+/// transport must submit both slices atomically as one datagram.
+pub struct Datagram<'a> {
+    header: &'a [u8; HEADER],
+    payload: &'a [u8],
+}
+
+impl Datagram<'_> {
+    pub fn header(&self) -> &[u8] {
+        self.header
+    }
+
+    pub fn payload(&self) -> &[u8] {
+        self.payload
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PackedPoll {
+    Empty,
+    Block {
+        packets: usize,
+    },
+    Drained {
+        discarded: Option<Range<u64>>,
+    },
+    Resync {
+        expected: u64,
+        live: u64,
+        discarded: Option<Range<u64>>,
+    },
+    Closed,
+}
+
+#[derive(Debug)]
+pub enum PackedError {
+    Fanout(fanout::Error),
+    Payload(Error),
+    Delivery {
+        undelivered: Range<u64>,
+        cause: io::Error,
+    },
+}
+
+/// Transport state for one authorized fanout subscription. Create at the live
+/// frame recorded at admission, and use a fresh RTP start on binding/rejoin.
+/// A sink cannot substitute a different subscription during polling.
+pub struct PackedOutput {
+    producer: fanout::Producer,
+    subscription: Option<fanout::Subscription>,
+    format: L16,
+    profile: fanout::Profile,
+    head: u64,
+    sequence: u16,
+    timestamp: u32,
+    header: [u8; HEADER],
+    partial: [u8; MAX_DATAGRAM - HEADER],
+    filled: usize,
+}
+
+impl PackedOutput {
+    pub fn join(
+        fanout: &mut fanout::Fanout,
+        scope: fanout::Scope,
+        format: L16,
+        profile: fanout::Profile,
+        start: RtpStart,
+    ) -> Result<Self, PackedError> {
+        if format.channels != profile.channel_map().len() {
+            return Err(PackedError::Payload(Error::Format));
+        }
+        let frame = fanout.head();
+        let subscription = fanout.join(scope, profile).map_err(PackedError::Fanout)?;
+        let mut header = [0; HEADER];
+        header[0] = 0x80;
+        header[1] = format.payload_type;
+        header[8..12].copy_from_slice(&start.ssrc.to_be_bytes());
+        Ok(Self {
+            producer: fanout.producer(),
+            subscription: Some(subscription),
+            format,
+            profile,
+            head: frame,
+            sequence: start.sequence,
+            timestamp: start.timestamp,
+            header,
+            partial: [0; MAX_DATAGRAM - HEADER],
+            filled: 0,
+        })
+    }
+
+    /// Consume at most one fanout block. The engine owner serializes access;
+    /// the callback must synchronously accept the packet (e.g. into a bounded
+    /// handoff), must not block, and cannot retain borrowed data. Do not hold
+    /// the render owner behind a network call. Call only when ready for a block.
+    /// A callback failure disconnects this sink and returns its unsent range.
+    /// No status here constitutes evidence of presentation.
+    pub fn poll(
+        &mut self,
+        fanout: &mut fanout::Fanout,
+        mut emit: impl FnMut(Datagram<'_>) -> io::Result<()>,
+    ) -> Result<PackedPoll, PackedError> {
+        let Some(subscription) = self.subscription else {
+            return Ok(PackedPoll::Closed);
+        };
+        if fanout.producer() != self.producer {
+            return Err(PackedError::Fanout(fanout::Error::Producer));
+        }
+        let result = match fanout.next(subscription) {
+            Ok(fanout::Read::Block(payload)) => self.block(payload, &mut emit),
+            Ok(fanout::Read::Empty) => return Ok(PackedPoll::Empty),
+            Ok(fanout::Read::Drained) => {
+                self.subscription = None;
+                return Ok(PackedPoll::Drained {
+                    discarded: self.discard_partial(),
+                });
+            }
+            Ok(fanout::Read::Resync { expected, live }) => {
+                let discarded = self.retire(fanout);
+                return Ok(PackedPoll::Resync {
+                    expected,
+                    live,
+                    discarded,
+                });
+            }
+            Err(error) => Err(PackedError::Fanout(error)),
+        };
+        if result.is_err() {
+            self.retire(fanout);
+        }
+        result
+    }
+
+    /// Revoke/abandon immediately, not a graceful drain. Does not transmit a
+    /// partial interval. Bind a new adapter only after authorizing again.
+    pub fn abandon(
+        &mut self,
+        fanout: &mut fanout::Fanout,
+    ) -> Result<Option<Range<u64>>, fanout::Error> {
+        if fanout.producer() != self.producer {
+            return Err(fanout::Error::Producer);
+        }
+        Ok(self.retire(fanout))
+    }
+
+    /// Stop accepting future blocks at the current published boundary, while
+    /// allowing this subscription's already buffered data to drain.
+    pub fn drain(&mut self, fanout: &mut fanout::Fanout) -> Result<(), fanout::Error> {
+        if fanout.producer() != self.producer {
+            return Err(fanout::Error::Producer);
+        }
+        if let Some(subscription) = self.subscription {
+            fanout.drain(subscription)?;
+        }
+        Ok(())
+    }
+
+    fn retire(&mut self, fanout: &mut fanout::Fanout) -> Option<Range<u64>> {
+        if let Some(subscription) = self.subscription.take() {
+            let _ = fanout.disconnect(subscription);
+        }
+        self.discard_partial()
+    }
+
+    fn discard_partial(&mut self) -> Option<Range<u64>> {
+        let filled = std::mem::take(&mut self.filled);
+        (filled != 0).then(|| self.head - (filled / (self.format.channels * 2)) as u64..self.head)
+    }
+
+    fn block(
+        &mut self,
+        payload: fanout::Payload<'_>,
+        emit: &mut impl FnMut(Datagram<'_>) -> io::Result<()>,
+    ) -> Result<PackedPoll, PackedError> {
+        let stride = self.format.channels * 2;
+        let packet_bytes = self.format.frames * stride;
+        let mut rest = payload.bytes;
+        if payload.profile != self.profile || payload.rate.get() != self.format.rate {
+            return Err(PackedError::Payload(Error::Format));
+        }
+        if payload.frames.start != self.head
+            || rest.is_empty()
+            || !rest.len().is_multiple_of(stride)
+            || payload.frames.end.checked_sub(self.head) != Some((rest.len() / stride) as u64)
+        {
+            return Err(PackedError::Payload(Error::Block));
+        }
+        let mut packet_start = self.head - (self.filled / stride) as u64;
+        let mut packets = 0;
+        while !rest.is_empty() {
+            let bytes = if self.filled == 0 && rest.len() >= packet_bytes {
+                // An aligned packet borrows the original fanout ring bytes.
+                let (whole, tail) = rest.split_at(packet_bytes);
+                rest = tail;
+                whole
+            } else {
+                let copied = (packet_bytes - self.filled).min(rest.len());
+                let (prefix, tail) = rest.split_at(copied);
+                rest = tail;
+                self.partial[self.filled..self.filled + copied].copy_from_slice(prefix);
+                self.filled += copied;
+                if self.filled != packet_bytes {
+                    break;
+                }
+                &self.partial[..packet_bytes]
+            };
+            self.header[2..4].copy_from_slice(&self.sequence.to_be_bytes());
+            self.header[4..8].copy_from_slice(&self.timestamp.to_be_bytes());
+            self.sequence = self.sequence.wrapping_add(1);
+            self.timestamp = self.timestamp.wrapping_add(self.format.frames as u32);
+            // Commit the progress of preceding packets before a possible error.
+            self.head = packet_start + self.format.frames as u64;
+            self.filled = 0;
+            if let Err(cause) = emit(Datagram {
+                header: &self.header,
+                payload: bytes,
+            }) {
+                return Err(PackedError::Delivery {
+                    undelivered: packet_start..payload.frames.end,
+                    cause,
+                });
+            }
+            packet_start = self.head;
+            packets += 1;
+        }
+        self.head = payload.frames.end;
+        Ok(PackedPoll::Block { packets })
     }
 }
 
@@ -438,7 +668,7 @@ impl Group {
         socket.set_nonblocking(true)?;
         Ok(MulticastSender {
             socket: socket.into(),
-            destination: self.destination,
+            destination: self.destination.into(),
         })
     }
 
@@ -497,7 +727,7 @@ fn invalid(message: &'static str) -> io::Error {
 
 pub struct MulticastSender {
     socket: UdpSocket,
-    destination: SocketAddr,
+    destination: SockAddr,
 }
 
 impl MulticastSender {
@@ -510,7 +740,20 @@ impl MulticastSender {
         if !(HEADER..=MAX_DATAGRAM).contains(&bytes.len()) {
             return Err(invalid("invalid RTP datagram size"));
         }
-        if self.socket.send_to(bytes, self.destination)? != bytes.len() {
+        if SockRef::from(&self.socket).send_to(bytes, &self.destination)? != bytes.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        Ok(())
+    }
+
+    /// One nonblocking, vectored UDP send. No payload concatenation or retry.
+    pub fn send_packed(&self, datagram: Datagram<'_>) -> io::Result<()> {
+        let parts = [
+            IoSlice::new(datagram.header),
+            IoSlice::new(datagram.payload),
+        ];
+        let sent = SockRef::from(&self.socket).send_to_vectored(&parts, &self.destination)?;
+        if sent != HEADER + datagram.payload.len() {
             return Err(io::ErrorKind::WriteZero.into());
         }
         Ok(())
