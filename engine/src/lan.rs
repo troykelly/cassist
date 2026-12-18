@@ -5,11 +5,14 @@
 //! scopes, or share a session. Serialize these operations, authorization and
 //! corresponding resource reads/commits under the same control-plane lock.
 
+use crate::session::reservation::HandoffFence;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::RefCell,
     fmt,
+    sync::{Arc, Weak},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
@@ -375,6 +378,39 @@ pub struct LanAuthority {
     consumed: Vec<Consumed>,
     receipts: Vec<Recovery>,
     controllers: Vec<Controller>,
+    outputs: RefCell<OutputIndex>,
+}
+
+#[derive(Default)]
+struct OutputIndex {
+    closed: bool,
+    slots: [Option<Output>; crate::session_control::MAX_SESSIONS],
+    changed: Option<Arc<tokio::sync::Notify>>,
+}
+
+struct Output {
+    fence: Weak<HandoffFence>,
+    pending: Option<(ControllerId, u64, Instant)>,
+}
+
+impl OutputIndex {
+    fn filter(&mut self, mut retire: impl FnMut(Option<(ControllerId, u64, Instant)>) -> bool) {
+        for slot in &mut self.slots {
+            let Some(output) = slot else {
+                continue;
+            };
+            let Some(fence) = output.fence.upgrade() else {
+                *slot = None;
+                continue;
+            };
+            if retire(output.pending) {
+                fence.revoke();
+            }
+            if fence.is_drained() {
+                *slot = None;
+            }
+        }
+    }
 }
 
 fn deadline(now: ClockSample, seconds: u64) -> Result<Instant, PairingError> {
@@ -420,6 +456,7 @@ impl LanAuthority {
             consumed: Vec::with_capacity(MAX_CONSUMED),
             receipts: Vec::with_capacity(MAX_RECEIPTS),
             controllers: Vec::with_capacity(MAX_CONTROLLERS),
+            outputs: RefCell::default(),
         })
     }
 
@@ -430,6 +467,7 @@ impl LanAuthority {
             || now.unix_seconds == 0
             || now.unix_seconds > MAX_WIRE_INTEGER
         {
+            self.close_outputs();
             return Err(PairingError::Unavailable);
         }
         self.last = ClockSample {
@@ -453,7 +491,50 @@ impl LanAuthority {
             }
             live
         });
+        let controllers = &self.controllers;
+        self.outputs.get_mut().filter(|pending| {
+            pending.is_some_and(|(id, view, deadline)| {
+                now.monotonic >= deadline
+                    || !controllers
+                        .iter()
+                        .any(|c| c.id == id && c.binding_revision == view)
+            })
+        });
         Ok(())
+    }
+
+    pub(crate) fn close_outputs(&mut self) {
+        let outputs = self.outputs.get_mut();
+        outputs.closed = true;
+        outputs.filter(|_| true);
+    }
+
+    pub(crate) fn next_output_deadline(&mut self) -> Option<Instant> {
+        let outputs = self.outputs.get_mut();
+        outputs.filter(|_| false);
+        outputs
+            .slots
+            .iter()
+            .flatten()
+            .filter_map(|o| (!o.fence.upgrade()?.revoked()).then_some(o.pending?.2))
+            .min()
+    }
+
+    pub(crate) fn set_output_notify(&mut self, changed: Arc<tokio::sync::Notify>) {
+        self.outputs.get_mut().changed = Some(changed);
+    }
+
+    /// Exact resource-owner fence, not a controller selector. The receipt
+    /// and canonical intent remain intact until the owner observes drain.
+    #[allow(dead_code)] // called by the private engine resource owner, not LAN
+    pub(crate) fn retire_output(&mut self, fence: &Arc<HandoffFence>) -> Option<bool> {
+        self.outputs
+            .get_mut()
+            .slots
+            .iter()
+            .flatten()
+            .find(|o| std::ptr::eq(o.fence.as_ptr(), Arc::as_ptr(fence)))?;
+        Some(fence.revoke())
     }
 
     /// Trusted administration only. The returned secret is for out-of-band
@@ -625,6 +706,9 @@ impl LanAuthority {
     }
 
     pub(crate) fn revoke_controller_immediately(&mut self, id: ControllerId) -> bool {
+        self.outputs
+            .get_mut()
+            .filter(|pending| pending.is_some_and(|(owner, _, _)| owner == id));
         for receipt in &mut self.receipts {
             if receipt.controller == id {
                 receipt.key = None;
@@ -657,6 +741,9 @@ impl LanAuthority {
                 .ok_or(AccessError::Forbidden)?;
             c.permission = permission;
             c.acl = acl;
+            self.outputs
+                .get_mut()
+                .filter(|pending| pending.is_some_and(|(owner, _, _)| owner == id));
             for receipt in &mut self.receipts {
                 if receipt.controller == id {
                     receipt.key = None;
@@ -685,7 +772,7 @@ impl LanAuthority {
         self.maintain(now).map_err(|_| AccessError::Unavailable)?;
         let index = find_digest(self.controllers.iter().map(|c| &c.digest), &bearer.digest())
             .ok_or(AccessError::Unauthenticated)?;
-        Ok(Authenticated(&self.controllers[index]))
+        Ok(Authenticated(&self.controllers[index], &self.outputs))
     }
 
     pub(crate) fn has_binding(&self, id: ControllerId, revision: u64) -> bool {
@@ -696,9 +783,87 @@ impl LanAuthority {
 }
 
 /// Valid only under the same authority lock and clock sample as authentication.
-pub(crate) struct Authenticated<'a>(&'a Controller);
+pub(crate) struct Authenticated<'a>(&'a Controller, &'a RefCell<OutputIndex>);
+
+impl Drop for LanAuthority {
+    fn drop(&mut self) {
+        self.close_outputs();
+    }
+}
 
 impl Authenticated<'_> {
+    /// No stream can publish before this exact precommit reservation has
+    /// transferred to resource ownership. Credential expiry applies only
+    /// to the pending phase, never to committed engine-owned playback.
+    #[allow(dead_code)] // private transaction has no production dispatcher
+    pub(crate) fn register_output(
+        &self,
+        fence: &Arc<HandoffFence>,
+        deadline: Instant,
+    ) -> Result<(), AccessError> {
+        let mut index = self
+            .1
+            .try_borrow_mut()
+            .map_err(|_| AccessError::Unavailable)?;
+        if index.closed {
+            return Err(AccessError::Unavailable);
+        }
+        index.filter(|_| false);
+        if fence.revoked()
+            || index
+                .slots
+                .iter()
+                .flatten()
+                .any(|o| std::ptr::eq(o.fence.as_ptr(), Arc::as_ptr(fence)))
+        {
+            return Err(AccessError::Unavailable);
+        }
+        let slot = index
+            .slots
+            .iter_mut()
+            .find(|s| s.is_none())
+            .ok_or(AccessError::Unavailable)?;
+        *slot = Some(Output {
+            fence: Arc::downgrade(fence),
+            pending: Some((
+                self.0.id,
+                self.0.binding_revision,
+                deadline.min(self.0.deadline),
+            )),
+        });
+        if let Some(wake) = &index.changed {
+            wake.notify_one();
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)] // private transaction has no production dispatcher
+    pub(crate) fn commit_output(
+        &self,
+        fence: &Arc<HandoffFence>,
+        now: Instant,
+    ) -> Result<(), AccessError> {
+        let mut index = self
+            .1
+            .try_borrow_mut()
+            .map_err(|_| AccessError::Unavailable)?;
+        if index.closed || fence.revoked() {
+            return Err(AccessError::Unavailable);
+        }
+        let output = index
+            .slots
+            .iter_mut()
+            .flatten()
+            .find(|o| std::ptr::eq(o.fence.as_ptr(), Arc::as_ptr(fence)))
+            .ok_or(AccessError::Unavailable)?;
+        if !output.pending.is_some_and(|(id, view, deadline)| {
+            self.0.id == id && self.0.binding_revision == view && now < deadline
+        }) {
+            return Err(AccessError::Unavailable);
+        }
+        output.pending = None;
+        Ok(())
+    }
     pub(crate) fn deadline(&self) -> Instant {
         self.0.deadline
     }

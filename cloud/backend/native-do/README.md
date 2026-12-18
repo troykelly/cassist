@@ -82,3 +82,55 @@ maintenance), native socket events and alarm consumption are local evidence,
 not provider invoice measurements. No guarantee of cloud scheduler lag,
 retry delivery, platform restore fencing, real issuer/private engine codec,
 cloud output-gate reliability, aggregate load, deployment or feature support.
+
+### Artwork lifecycle
+
+The local runner exercises the actual `ArtworkIndex` on separate virgin
+scheduled and legacy SQLite owners. Fixture time can advance to logical expiry
+while the corresponding native wake is still in the real-clock future. The
+fixture uses a synthetic exact-deletion receipt, not R2 or production authority.
+It injects a synchronous failure after the index's native rearm and verifies
+rollback of both retirement and the wake; rejecting a thenable **inside** the
+native sync callback also rolls back its preceding SQL write. Pending state is
+read before each scheduled mutating phase, never awaited in the callback;
+native alarm operations are initiated within the synchronous transaction and
+settled, with a native storage sync, before the next phase. Warm lookup uses
+no alarm call. These are fixture restrictions, not a shipping adapter.
+
+Pinned local ARM64 observations for one descriptor (statement count, native
+cursor rows read, native cursor rows written; excludes provision, native alarm
+operations, verification reads and injected failures):
+
+| Phase | Scheduled | Legacy |
+| --- | ---: | ---: |
+| Reserve | 4 / 2 / 5 | 4 / 2 / 4 |
+| Equal-expiry publish | 3 / 4 / 2 | 3 / 4 / 2 |
+| Typed warm lookup | 1 / 2 / 0 | 1 / 2 / 0 |
+| Claim or page + retire | 5 / 10 / 2 | 4 / 4 / 1 |
+| Exact refund | 4 / 7 / 2 | 2 / 3 / 2 |
+| First retry claim | 5 / 9 / 2 | — |
+| Quarantine | 5 / 10 / 1 | — |
+| Shorten publish | 3 / 4 / 4 | — |
+| Invalidate | 2 / 5 / 1 | — |
+
+The clean claim/retire comparison excludes retry and warm: **16 / 23 / 11**
+scheduled versus **13 / 13 / 9** legacy. The measured scheduled phases also
+call four native pending reads, two sets, one delete and three sync waits;
+fixture-only verification reads are additional and excluded. Legacy has no
+durable wake or retry and would require an external wake coordinator; it is
+not an equivalent lifecycle cost alternative.
+These are cursor counts, not statement counts mislabeled as rows and not
+cloud-billable projections. The runner verifies both covering active searches
+and the covering retry head on the current indexes; it does not establish a
+density distribution or compare a modified schema.
+
+A separate real alarm test waits until the handler starts, observes consumed
+`null`, then sets a newer wake via concurrent ingress while the handler is
+held outside the storage phase. The handler sees that wake and its completion
+does not clear it. A separate fixture owner intentionally throws on its first
+alarm invocation without rearming and observes an actual retry with null pending
+at both entries and after success. These interleavings do not qualify the dispatch gap,
+ambiguous commit, automatic retry versus a newer wake, or all masking behavior
+of [native `getAlarm`](https://developers.cloudflare.com/durable-objects/api/alarms/).
+The fixture does not activate native overdue coalescing, install a cache
+binding, or qualify a production owner/restore fence.

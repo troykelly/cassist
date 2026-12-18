@@ -29,7 +29,7 @@ const ARMED: u8 = 4;
 /// One linearizable permit for immediate, nonblocking transport admission.
 /// Use one fresh fence per commit. Revocation never reopens a fence.
 #[derive(Default)]
-pub struct HandoffFence(AtomicU8);
+pub struct HandoffFence(AtomicU8, tokio::sync::Notify);
 
 impl HandoffFence {
     pub(crate) fn revoked(&self) -> bool {
@@ -39,7 +39,34 @@ impl HandoffFence {
     /// Returns true if no admitted sender is still in flight. False means at
     /// most one already admitted send may complete; nothing new may enter.
     pub fn revoke(&self) -> bool {
-        self.0.fetch_or(REVOKED, Ordering::AcqRel) & SENDING == 0
+        let before = self.0.fetch_or(REVOKED, Ordering::AcqRel);
+        if before & (REVOKED | SENDING) == 0 {
+            self.1.notify_one();
+        }
+        before & SENDING == 0
+    }
+
+    /// One owning waiter; cancellation-safe. Await only outside owner locks.
+    #[allow(dead_code)] // private worker is not attached to a live service yet
+    pub(crate) async fn drained(&self) {
+        loop {
+            if self.is_drained() {
+                return;
+            }
+            self.1.notified().await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn send_in_fixture<T>(
+        &self,
+        emit: impl FnOnce() -> T,
+    ) -> Result<T, FirstBlockError> {
+        self.arm()?.send(emit)
+    }
+
+    pub(crate) fn is_drained(&self) -> bool {
+        self.0.load(Ordering::Acquire) & (REVOKED | SENDING) == REVOKED
     }
 
     pub(super) fn arm(&self) -> Result<ArmedFence<'_>, FirstBlockError> {
@@ -85,6 +112,7 @@ impl ArmedFence<'_> {
                     .is_err()
                 {
                     self.0 .0.store(REVOKED, Ordering::Release);
+                    self.0 .1.notify_one();
                 }
             }
         }
@@ -104,6 +132,7 @@ impl Drop for Permit<'_> {
     fn drop(&mut self) {
         // This is one-shot even when transport rejects the packet or unwinds.
         self.0 .0.store(REVOKED, Ordering::Release);
+        self.0 .1.notify_one();
     }
 }
 
