@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::{
     app_call, app_connect, app_read, cap_head, leaf_pin, pair_head, pairing, provision,
-    provisioning, reserve, Arc, Lifetime, Peer, Process, Reservation, NONCE,
+    provisioning, reserve, spawn_fixture, Arc, Lifetime, Peer, Process, Reservation, NONCE,
 };
 use serde_json::{json, Value};
 use std::{
@@ -62,7 +62,7 @@ fn command() -> Command {
 
 fn spawn(fd: OwnedFd) -> Process {
     Process(
-        command().stdin(Stdio::from(fd)).spawn().unwrap(),
+        spawn_fixture(command().stdin(Stdio::from(fd))).unwrap(),
         Lifetime::default(),
     )
 }
