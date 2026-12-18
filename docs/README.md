@@ -60,8 +60,14 @@ sources, mixes and sessions, later screens. No remote listening or media tunnels
 
 Paid app and web users must also be able to browse explicitly enabled libraries
 off-network with thumbnails. Require server-side proxy and caching of authorised
-engine-generated artwork and minimal catalogue display metadata. When Cast video
-support arrives, permit separately bounded video preview assets, not playback.
+engine-generated artwork and minimal catalogue display metadata. When video
+launches, require [Cloudflare MoQ Relay](remote-browse.md#future-paid-android-video-source-previews-only)
+for bounded, authorised remote video-source previews in the paid Android app
+only. No web or Cast preview delivery and no fallback transport.
+
+Future [local Cast video playback](architecture.md#future-local-cast-video)
+must use direct engine-to-receiver MoQ on the LAN, never Cloudflare or any cloud
+media path. Neither video path is in the Audio MVP.
 
 Phase 2: AirPlay. Phase 3 candidate: Sonos, not committed. Future: surround,
 video, display fleets. Validate licensing and device support before promises.

@@ -3,7 +3,10 @@
 **Required, not implemented.** This decision supersedes the blanket cloud
 artwork ban for paid off-network app and web browse. Require a Cloudflare
 backend proxy **and server-side cache**, not just a browser cache. Permit a
-second, distinct class of preview assets only with future Cast video support.
+second, distinct class of remote video-source previews in the paid Android app
+only when video launches, using Cloudflare MoQ Relay for their proxy/cache media
+path. No cloud previews for web or Cast receivers. Neither video path is in the
+Audio MVP; [local Cast video](architecture.md#future-local-cast-video) is separate.
 This is not rights clearance, authorisation to upload private data or a release.
 Track [artwork](https://github.com/troykelly/cassist/issues/85),
 [remote control](https://github.com/troykelly/cassist/issues/30) and
@@ -104,17 +107,157 @@ on quota failure. Keep the stricter [engine job limits](artwork.md#cost-and-acce
 Measure cold and warm latency, upstream bytes saved, validation round trips,
 crypto and storage operations, eviction, purge lag, egress and cost per tenant.
 
-## Future Cast video previews only
+## Future paid Android video-source previews only
 
-Only when Cast video is added, enable a separately versioned and reviewed
-asset type with its own rights, recipient binding, format, duration, dimension,
-byte, retention and frequency limits. Deny until those limits and equivalent
-cache, revocation and abuse tests exist. Permit a fixed engine-produced preview
-per authorised item revision, never selectable offsets, frame extraction,
-range requests, manifests, source segments, audio passthrough or a sequence
-that can reconstruct playback. No original files, full video, audio streams,
-recordings, live programme, arbitrary proxy URLs or generic byte transport in
-either exception, even on failure. Local playback must never depend on this path.
+**Mandatory transport, future only.** Use Cloudflare's Media over QUIC (MoQ)
+Relay service for off-network paid Android preview proxy/cache, not ordinary HTTP video
+delivery, Stream, a generic CDN cache, WebRTC, a tunnel or an alternate relay.
+This narrows the owner exception, not the current static artwork path. Until
+qualified, display a placeholder (or independently authorised still artwork);
+never switch video preview transport. No cloud playback, even on failure. The
+Android app is the only recipient; no web client, Cast receiver, casting or
+forwarding preview payloads to another client or device.
+
+### Provider contract and gaps
+
+Public documentation reviewed 2026-12-18, not an account or device test:
+
+- [Cloudflare MoQ overview](https://developers.cloudflare.com/moq/) describes
+  isolated relays under Media > Realtime, currently beta and free during beta.
+  It recommends [MoQT draft-18](https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-18)
+  for new deployments; client and relay must use matching drafts. Pin a tested
+  protocol/client combination. No stable protocol, SLA, future price or
+  account availability is established by this documentation.
+- The [feature matrix](https://developers.cloudflare.com/moq/feature-matrix/)
+  documents named track publish/subscribe, namespace operations and draft-18
+  `FETCH` forwarding to a publisher that supports it and retains the objects.
+  It does not establish a durable relay-side cache, retention guarantee or
+  customer-controlled per-object purge. Do not equate relay fan-out or an
+  experimental FETCH success with the required warm backend cache.
+- The [management API](https://developers.cloudflare.com/moq/use-the-api/)
+  uses account-scoped MoQ permissions, separate from Realtime or Stream
+  permissions and from relay connection tokens. Relay tokens carry operations
+  in a relay scope, with URL-path secrets, expiry and a current limit of ten
+  tokens per relay including the default pair. No documented relay token
+  claim here enforces our item, track, role or entitlement policy. Token
+  defaults (including one-year expiration) are not our access policy.
+- [Token revocation](https://developers.cloudflare.com/api/realtime/moq/relays/tokens/methods/delete/)
+  propagates within seconds, and established connections are **not closed**.
+  Expiring or deleting a provider token is necessary lifecycle work, not an
+  immediate application revocation mechanism.
+
+### Object and transport boundary
+
+Only when video launches, specify a separate versioned request, engine
+rendition, MoQT object envelope and display contract. Permit at most one fixed,
+silent engine-produced preview per authorised item revision, not a clip chosen
+by the viewer. Require explicit hard ceilings for format, duration, dimensions,
+decoded frames and pixels, encoded bytes, object count, retention, request and
+repeat frequency, concurrent work and aggregate tenant/service bytes. Review the
+limits with rights and performance evidence before enabling; until then deny
+all video preview requests. No selectable offsets, frame extraction, range
+requests on source content, manifests, source segments, audio passthrough,
+continuous publication or sequence that can reconstruct playback. No original
+files, full video, audio streams, recordings, live programme, arbitrary proxy
+URLs or generic byte transport in either asset exception.
+
+Separate control from media. The backend authenticates a bounded preview
+request over TLS, checks current paid entitlement and every trust condition
+above, then binds an opaque preview ID, recipient and authority generation to a
+live engine challenge. The engine alone reads providers, rechecks the scope and
+rights and produces the finite rendition outside the renderer. Only that
+validated, complete object may enter the preview MoQ path. No provider URLs or
+originals in relay publications, no arbitrary client publish, subscribe,
+namespace discovery, track selection or range FETCH exposed by our contract.
+The MoQ client may implement the necessary protocol internally for an exact
+authorised object, never a viewer-controlled playback range. Require a qualified
+paid Android app instance as the explicit recipient, bound to that device and
+live session. Neither the Android device nor its entitlement grants access to
+any Cast receiver or web client.
+
+Cold engine publication and cold/warm recipient delivery must all traverse the
+Cloudflare MoQ Relay data plane.
+Require a controlled Cloudflare-hosted preview cache/publisher able to retain
+complete encrypted objects and serve the exact bounded authorised object over
+MoQ (including compatible FETCH if needed). This is a design requirement, not a
+claim that the service already offers that publisher or storage integration.
+Qualify a publish/subscribe and retained-object lifecycle with no parallel HTTP
+asset delivery or general upstream relay. On a warm hit confirm current rights,
+visibility, revision and engine generation live before each release; demonstrate
+real server-side retention and reuse with no re-upload by the engine. Apply the
+existing private-cache storage, encryption, admission and retention conditions
+above or stricter preview-specific limits. No cache permission by residence,
+cross-recipient reuse, public links, client persistence or fallback cache.
+
+### Live authority and revocation
+
+Use independent account/environment and application recipient isolation;
+do not rely on namespace names or obscurity as ACLs. Design relay scopes around
+the actual bounded authority of their clients, with least-operation tokens,
+minimal token expiry, separate credentials per client and no shared bearer
+shortcut at quota exhaustion. Keep management authority in the trusted backend
+only. Redact URL-path tokens at all controllable log, exception, tracing,
+analytics and client surfaces; establish acceptable provider logging, access
+and retention terms before any use. Never put a token into ordinary media URLs,
+navigation, Cast metadata, persistent storage or a forwarded provider request.
+
+An application must retain control of every object admission and release, not
+hand continuing authority to a relay token. Require authenticated object
+encryption with recipient, revision, rendition and permission-generation
+binding; a separately authorised short-lived decryption/display grant must be
+fenced by live engine and backend checks, independent of relay connectivity.
+Serialize revocation against cache fills, publisher release and grants; cease
+publication and renewal, cancel in-flight transfers where controllable, invalidate references and
+keys, revoke tokens, retire affected sessions/scopes and verify purge. Clear
+client buffers and pixels on invalidation, logout, disconnect or lease expiry.
+Bytes already delivered or irrevocably in flight cannot be recalled; measure
+and bound that residual exposure separately. Independently prove that denial
+blocks every further object or key release, including FETCH and existing
+subscriptions, despite delayed token revocation, retained-object replay and
+simultaneous fills. Prove no continuing authorised display beyond the existing
+invalidation/lease contract. If residual relay
+retention, delivery, key leases or purge cannot satisfy those guarantees, keep
+previews disabled; do not weaken existing rights or revocation policy to fit
+the provider.
+
+### Qualification before availability
+
+All work starts with synthetic, rights-cleared objects and isolated adapters;
+neither this decision nor a successful test authorises private traffic or
+provisioning live infrastructure. Before a separate release decision:
+
+- Establish written rights for generating the particular preview, cloud
+  processing, retention, transformation, proxy, audience and device display.
+  Assess Cloudflare terms, logging, storage locality, retention/deletion and
+  any format/client licensing. Uncertain rights deny rather than substitute.
+- Verify service availability, quotas, a matching MoQT draft, compatible secure
+  QUIC/WebTransport on the chosen Android implementation and server-side retained
+  publisher capability. Qualify the actual Android app, supported OS/device
+  combinations and any embedded runtime it uses against object authentication,
+  decode limits, cancellation, lifecycle, display clearing and blocked UDP/QUIC,
+  protocol mismatch and relay loss. Placeholder only, no other transport.
+  Reject Cast receiver and web access even if their client APIs support MoQ.
+- Exercise cold fill, warm replay, expired revisions, stale sessions, token
+  replay/expiry/deletion with outstanding connections, malicious subscriptions,
+  cross-tenant/account/device attempts, forged object metadata, corrupted
+  ciphertext/keys, cancellation, purge and quota failure. Record packet and
+  byte destinations showing no original or playback flow. Prove local playback
+  remains independent of every cloud failure.
+- Bound aggregate relay/token allocation, management API calls, cache size,
+  publishers/subscribers, connection lifetimes, retransmits and tenant spend;
+  never reuse authority to fit a provider quota. Measure cold/warm latency,
+  bytes uploaded/served/saved, decode/encode CPU and allocations, memory,
+  wakeups, retention and purge lag, management calls and egress. Compare to
+  no-preview baseline on the smallest supported engine under playback load.
+  Price expected and worst-case service use under reviewed non-beta terms;
+  free beta is not a cost budget. Throttle or deny before overspend.
+- Require release inventory and reproducible verification of relay scopes,
+  permissions, publisher/cache, secret rotation, preview disable switch and
+  deletion receipts. Recovery must fence old generations before retrying,
+  reconcile provider state without resurrecting objects or tokens, resume
+  under fresh authorisation only, and tolerate incomplete purge or relay
+  outage by remaining disabled. Do not restore previews or credentials from
+  backups. No deployment or activation in this architecture decision.
 
 ## Verification before availability
 
@@ -125,7 +268,8 @@ expired bindings, revoked devices, stale billing, library and image ACL changes,
 provider deletion, compromised cache entries, concurrent purge/fill, restore,
 quota exhaustion and interrupted responses. Verify no bytes after denial,
 no cache resurrection, safe placeholders and local continuity during outages.
-Test paid app and web clients off-network, account switching, LAN transitions,
-rejection of playback and preview requests, and no render deadline regressions.
+For still artwork, test paid app and web clients off-network, account switching,
+LAN transitions, rejection of playback and preview requests, and no render
+deadline regressions. The future Android-only preview has separate gates above.
 Require [release inventory, verification and recovery](releases.md) for all
 new services, keys, lifecycle jobs and storage before publication.
