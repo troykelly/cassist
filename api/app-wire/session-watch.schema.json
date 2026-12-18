@@ -1,0 +1,196 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.cassist.invalid/api/app-wire/session-watch.schema.json",
+  "title": "Cassist optional session watch extension",
+  "$defs": {
+    "body": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "scope": {
+              "const": "list"
+            }
+          },
+          "required": [
+            "scope"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "scope": {
+              "const": "detail"
+            },
+            "sessionId": {
+              "$ref": "../v1/openapi.json#/components/schemas/Id"
+            }
+          },
+          "required": [
+            "scope",
+            "sessionId"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "snapshot": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "scope": {
+              "const": "list"
+            },
+            "sessions": {
+              "$ref": "../v1/openapi.json#/components/schemas/SessionList"
+            }
+          },
+          "required": [
+            "scope",
+            "sessions"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "scope": {
+              "const": "detail"
+            },
+            "revision": {
+              "$ref": "../v1/openapi.json#/components/schemas/RevisionTag"
+            },
+            "session": {
+              "$ref": "../v1/openapi.json#/components/schemas/Session"
+            },
+            "status": {
+              "$ref": "../v1/openapi.json#/components/schemas/Status"
+            }
+          },
+          "required": [
+            "scope",
+            "revision",
+            "session",
+            "status"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "initial": {
+      "type": "object",
+      "properties": {
+        "watchId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{21}[AQgw](?![\\s\\S])"
+        },
+        "sequence": {
+          "const": 0
+        },
+        "snapshot": {
+          "$ref": "#/$defs/snapshot"
+        }
+      },
+      "required": [
+        "watchId",
+        "sequence",
+        "snapshot"
+      ],
+      "additionalProperties": false
+    },
+    "watchEvent": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "watchEvent"
+        },
+        "watchId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{21}[AQgw](?![\\s\\S])"
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "snapshot": {
+          "$ref": "#/$defs/snapshot"
+        }
+      },
+      "required": [
+        "type",
+        "watchId",
+        "sequence",
+        "snapshot"
+      ],
+      "additionalProperties": false
+    },
+    "watchAck": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "watchAck"
+        },
+        "watchId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{21}[AQgw](?![\\s\\S])"
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      },
+      "required": [
+        "type",
+        "watchId",
+        "sequence"
+      ],
+      "additionalProperties": false
+    },
+    "watchClose": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "watchClose"
+        },
+        "watchId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{21}[AQgw](?![\\s\\S])"
+        }
+      },
+      "required": [
+        "type",
+        "watchId"
+      ],
+      "additionalProperties": false
+    },
+    "watchEnd": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "watchEnd"
+        },
+        "watchId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{21}[AQgw](?![\\s\\S])"
+        },
+        "code": {
+          "enum": [
+            "resync_required",
+            "not_found",
+            "unavailable"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "watchId",
+        "code"
+      ],
+      "additionalProperties": false
+    }
+  }
+}
