@@ -95,7 +95,7 @@ async function readExact(result, active, wait) {
  */
 export class ArtworkStorage {
   #index; #objects; #namespace; #keyGeneration; #custody; #wallMs; #active = 0; #deleting = false;
-  constructor({ index, objects, namespace, keyGeneration, custody, wallMs = 5000 }) {
+  constructor({ index, objects, namespace, keyGeneration, custody, wallMs = 5000 }, installPrivate) {
     if (!hex(namespace) || !hex(keyGeneration) || !index || !objects || !custody ||
         typeof custody.key !== 'function' || typeof custody.nextIv !== 'function' ||
         typeof objects.putOnce !== 'function' || typeof objects.getExact !== 'function' || typeof objects.deleteExact !== 'function' ||
@@ -104,6 +104,13 @@ export class ArtworkStorage {
     this.#index = index; this.#objects = objects; this.#namespace = namespace;
     this.#keyGeneration = keyGeneration; this.#custody = custody;
     this.#wallMs = wallMs;
+    // The composition constructs this instance and keeps these capabilities
+    // private. No caller-asserted verified flag on the standalone methods.
+    installPrivate?.(Object.freeze({
+      stage: (options, finish) => this.#stage(options, finish),
+      read: options => this.#read(options, true),
+      current: (binding, record, now) => this.#current(binding, record, now),
+    }));
   }
   #path(handle) { return `art/1/${this.#namespace}/${handle.generation}/${handle.attempt}`; }
   #aad(handle, descriptor) {
@@ -135,16 +142,19 @@ export class ArtworkStorage {
    * preparation, and verified by the supplied verifier. This adapter does not
    * create that preparation or decide a gate phase. A publish result is not
    * a release permit. A cold caller cannot reach client send via this method. */
-  async stage({ binding, descriptor, bytes, fence, verify, signal }) {
+  stage(options) { return this.#stage(options); }
+
+  async #stage({ binding, descriptor, bytes, fence, verify, signal }, finish) {
     let handle = null, putStarted = false, quiesced = false, noWrite = false, published = false;
     // Copies bind all mutable inputs before crossing an await.
     binding = binding && Object.freeze({...binding});
-    if (!recordValid(descriptor) || !bounded(bytes, 1, MAX_PLAINTEXT) || descriptor.index !== binding?.index || typeof verify !== 'function') return unavailable();
-    descriptor = Object.freeze(descriptorFields(descriptor));
+    if (!recordValid(descriptor) || !bounded(bytes, 1, MAX_PLAINTEXT) || descriptor.index !== binding?.index ||
+        (!finish && typeof verify !== 'function')) return unavailable();
+    if (!finish) descriptor = Object.freeze(descriptorFields(descriptor));
     // Also bound work before the durable fill reservation, including hashing.
     if (this.#active >= limits.fills) return unavailable();
     this.#active++;
-    const plain = new Uint8Array(bytes);
+    const plain = finish ? bytes : new Uint8Array(bytes);
     const operation = waiter(signal, this.#wallMs);
     let last = 0;
     const live = act => this.#under(binding, fence, sample => {
@@ -153,8 +163,9 @@ export class ArtworkStorage {
       return act(sample);
     });
     try {
-      if (!live(() => true) || await operation.wait(verify(descriptor, binding)) !== true || !live(() => true)) return unavailable();
-      if (await operation.wait(digest(plain)) !== descriptor.digest) return unavailable();
+      if (!live(() => true)) return unavailable();
+      if (!finish && (await operation.wait(verify(descriptor, binding)) !== true || !live(() => true) ||
+          await operation.wait(digest(plain)) !== descriptor.digest)) return unavailable();
       handle = live(({now, validUntil}) => {
         if (descriptor.createdAt > now || descriptor.expiresAt > Math.min(now + limits.ttlMs, validUntil)) return null;
         return this.#index.reserve({index: binding.index, generation: binding.generation, now: descriptor.createdAt,
@@ -177,7 +188,10 @@ export class ArtworkStorage {
       noWrite = result?.kind === 'provablyNoWrite';
       quiesced = noWrite || result?.kind === 'committed';
       if (!quiesced || noWrite) return unavailable();
-      published = live(({now}) => this.#index.publish(handle, descriptor, envelope.length, now)) === true;
+      published = live(({now}) => {
+        if (!this.#index.publish(handle, descriptor, envelope.length, now)) return false;
+        return !finish || finish(descriptor, Object.freeze({...descriptor, attempt:handle.attempt, generation:handle.generation})) === true;
+      }) === true;
       return published ? { kind: 'published' } : unavailable();
     } catch { return unavailable(); }
     finally {
@@ -200,10 +214,17 @@ export class ArtworkStorage {
    * runs under fresh authority and must hand bytes into the reviewed gate,
    * not send externally. It must be synchronous, not retain mutable state
    * as an authorization permit. No fallback/refill after error or absence. */
-  async read({binding, record, fence, verify, consume, signal}) {
+  #current(binding, record, now) {
+    const lookup = this.#index.lookupOutcome(binding.index, binding.generation, now);
+    return lookup.kind === 'hit' && sameRecord(record, lookup.record);
+  }
+
+  read(options) { return this.#read(options, false); }
+
+  async #read({binding, record, fence, verify, consume, signal}, composed) {
     binding = binding && Object.freeze({...binding});
     if (!exact(record) || !recordValid(record) || record.index !== binding?.index || record.generation !== binding?.generation ||
-        typeof verify !== 'function' || typeof consume !== 'function') return unavailable();
+        (!composed && typeof verify !== 'function') || typeof consume !== 'function') return unavailable();
     record = Object.freeze({...descriptorFields(record), attempt:record.attempt, generation:record.generation});
     if (this.#active >= limits.fills) return unavailable();
     this.#active++;
@@ -214,12 +235,10 @@ export class ArtworkStorage {
       last = sample.now;
       return act(sample);
     });
-    const stillCurrent = now => {
-      const lookup = this.#index.lookupOutcome(binding.index, binding.generation, now);
-      return lookup.kind === 'hit' && sameRecord(record, lookup.record);
-    };
+    const stillCurrent = now => this.#current(binding, record, now);
     try {
-      if (!live(({now}) => stillCurrent(now)) || await operation.wait(verify(descriptorFields(record), binding)) !== true || !live(() => true)) return unavailable();
+      if (composed ? !live(() => true) : (!live(({now}) => stillCurrent(now)) ||
+          await operation.wait(verify(descriptorFields(record), binding)) !== true || !live(() => true))) return unavailable();
       const key = await operation.wait(this.#custody.key(this.#namespace, this.#keyGeneration));
       if (!keyValid(key)) return unavailable();
       const pending = live(({now}) => stillCurrent(now) ? this.#objects.getExact(this.#path(record), {signal:operation.signal}) : undefined);
@@ -234,8 +253,11 @@ export class ArtworkStorage {
       const bytes = await readExact(result, () => live(() => true) === true, operation.wait);
       if (!bytes || bytes[0] !== version || !live(() => true)) return unavailable();
       const plain = new Uint8Array(await operation.wait(crypto.subtle.decrypt({name:'AES-GCM', iv:bytes.subarray(1,13), additionalData:this.#aad(record, record), tagLength:128}, key, bytes.subarray(13))));
-      if (!bounded(plain, 1, MAX_PLAINTEXT) || !live(() => true) || await operation.wait(digest(plain)) !== record.digest) return unavailable();
-      const accepted = live(({now}) => stillCurrent(now) && consume(plain, descriptorFields(record)) === true);
+      if (!bounded(plain, 1, MAX_PLAINTEXT) || !live(() => true) ||
+          (!composed && await operation.wait(digest(plain)) !== record.digest)) return unavailable();
+      // Composed handoff parks plaintext in the private gate only. It will
+      // check the body digest and exact current record before external send.
+      const accepted = live(({now}) => (composed || stillCurrent(now)) && consume(plain, descriptorFields(record)) === true);
       return accepted === true ? {kind:'consumed'} : unavailable();
     } catch { return unavailable(); }
     finally { operation.close(); this.#active--; }
