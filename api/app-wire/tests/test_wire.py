@@ -42,7 +42,7 @@ class FractionToken(float):
     pass
 
 
-def parse(raw, *, server=False):
+def parse(raw, *, server=False, extension=None):
     if len(raw) > (68 if server else 8) * 1024:
         raise ValueError('size')
     source = raw.decode('utf-8')
@@ -51,11 +51,16 @@ def parse(raw, *, server=False):
     decoder = json.JSONDecoder(object_pairs_hook=unique, parse_float=FractionToken, parse_constant=bad)
     value = decoder.decode(source.lstrip(' \t\r\n'))
     inspect(value)
-    Draft202012Validator(DOC).validate(value)
     permitted = ('hello', 'result', 'error') if server else ('request', 'cancel')
-    if value['type'] not in permitted:
+    kind = value.get('type') if isinstance(value, dict) else None
+    if extension is not None and kind in (('watchEvent', 'watchEnd') if server else ('watchAck', 'watchClose')):
+        extension(kind, value)
+    else:
+        Draft202012Validator(DOC).validate(value)
+    if kind not in permitted and not (extension is not None and kind in (
+            ('watchEvent', 'watchEnd') if server else ('watchAck', 'watchClose'))):
         raise ValueError('direction')
-    for name in ('id', 'version', 'timeoutMs', 'maxInFlight', 'retryAfterMs'):
+    for name in ('id', 'version', 'timeoutMs', 'maxInFlight', 'retryAfterMs', 'sequence'):
         if name in value and type(value[name]) is not int:
             raise ValueError('integer token')
     if 'body' in value:
