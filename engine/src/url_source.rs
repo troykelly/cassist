@@ -570,24 +570,25 @@ pub(crate) async fn provider_json(
     .map_err(|_| Error::Timeout)?
 }
 
-/// A single fixed-route artwork hop. Consume only an explicitly framed PNG
+/// A single fixed-route artwork hop. Consume only an explicitly framed image
 /// success, never error bodies, redirect locations or provider headers.
-pub(crate) async fn provider_png(
+pub(crate) async fn provider_artwork(
     url: &Url,
     rule: &OriginRule,
     tls: &HttpsTrust,
     private: &PrivateHeaders,
     deadline: Instant,
     limit: u64,
-) -> Result<(StatusCode, Vec<u8>), Error> {
+) -> Result<(StatusCode, ArtworkFormat, Vec<u8>), Error> {
     if url.scheme() != "https" {
         return Err(Error::InvalidPolicy);
     }
     let address = rule.destination(url).ok_or(Error::Denied)?;
     let mut request = request_with_body(url, private, hyper::Method::GET, None)?;
-    request
-        .headers_mut()
-        .insert(hyper::header::ACCEPT, HeaderValue::from_static("image/png"));
+    request.headers_mut().insert(
+        hyper::header::ACCEPT,
+        HeaderValue::from_static("image/png, image/jpeg"),
+    );
     request.headers_mut().insert(
         hyper::header::CACHE_CONTROL,
         HeaderValue::from_static("no-cache, no-store"),
@@ -596,12 +597,18 @@ pub(crate) async fn provider_png(
         let (response, driver) = send(url, address, Some(tls), request).await?;
         let status = response.status();
         let mut bytes = Vec::new();
+        let mut format = ArtworkFormat::Png;
         if status == StatusCode::OK {
             let mut types = response
                 .headers()
                 .get_all(hyper::header::CONTENT_TYPE)
                 .iter();
-            if types.next().is_none_or(|v| v.as_bytes() != b"image/png") || types.next().is_some() {
+            format = match types.next().map(HeaderValue::as_bytes) {
+                Some(b"image/png") => ArtworkFormat::Png,
+                Some(b"image/jpeg") => ArtworkFormat::Jpeg,
+                _ => return Err(Error::Response),
+            };
+            if types.next().is_some() {
                 return Err(Error::Response);
             }
             let mut transfer = Transfer::framed(response, driver, limit)?;
@@ -616,10 +623,16 @@ pub(crate) async fn provider_png(
                 bytes.extend_from_slice(&std::mem::take(&mut transfer.pending));
             }
         }
-        Ok((status, bytes))
+        Ok((status, format, bytes))
     })
     .await
     .map_err(|_| Error::Timeout)?
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ArtworkFormat {
+    Png,
+    Jpeg,
 }
 
 trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}

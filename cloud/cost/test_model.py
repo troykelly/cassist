@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: LicenseRef-Aperim-Commercial
+import unittest
+from fractions import Fraction as F
+
+from model import estimate, first_penny
+from scenarios import comparisons
+
+
+class PricingTests(unittest.TestCase):
+    def test_account_pooling_and_separate_products(self):
+        day = {"worker_requests": 5_000_001, "d1_rows_written": 49_000_000,
+               "do_rows_written": 49_000_000, "r2_a": 500_001,
+               "observability_ingested_bytes": 30_000_000_000}
+        result = estimate("paid", [day], [day])
+        self.assertEqual(result.lines, {"subscription": F(5),
+                                        "worker_requests": F("0.0000006"),
+                                        "d1_rows_written": F(48), "do_rows_written": F(48),
+                                        "r2_a": F("4.50"),
+                                        "observability_ingested_bytes": F("2.50")})
+
+    def test_free_daily_limits_do_not_roll_over(self):
+        result = estimate("free", [{}, {"worker_requests": 90_000}],
+                          [{}, {"worker_requests": 10_001}])
+        self.assertEqual(result.exceeded, [(2, "worker_requests", F(1))])
+        self.assertIsNone(result.total)
+        self.assertEqual(estimate("free", [{"worker_requests": 90_000}] * 30).total, 0)
+
+    def test_do_wall_clock_and_message_ratio(self):
+        inside = {"do_http_rpc_alarms": 999_999, "do_ws_incoming": 20,
+                  "do_active_ms": 3_125_000_000}
+        self.assertEqual(estimate("paid", [inside]).total, 5)
+        outside = dict(inside, do_ws_incoming=21, do_active_ms=3_125_000_001)
+        self.assertEqual(estimate("paid", [outside]).total, F("17.65"))
+
+    def test_r2_storage_uses_daily_peaks_and_rounded_overage(self):
+        daily = [{"r2_standard_peak_bytes": 10_000_000_001}] * 30
+        self.assertEqual(estimate("paid", daily).lines["r2_standard_peak_bytes"], F("0.015"))
+        self.assertEqual(estimate("paid", daily, r2_rate="new").lines["r2_standard_peak_bytes"], F("0.0185"))
+        self.assertEqual(estimate("free", daily, r2_rate="new").total, F("0.0185"))
+        self.assertEqual(estimate("paid", daily[:29] + [{}]).total, 5)
+
+    def test_r2_ia_has_no_allowance_but_buckets_are_shared(self):
+        day = {"r2_ia_a": 1, "r2_ia_b": 1, "r2_ia_retrieved_bytes": 1,
+               "r2_ia_billed_peak_bytes": 30, "r2_buckets": 100_001}
+        self.assertEqual(estimate("free", [day]).total, F("10.02"))
+
+    def test_observability_example_and_carry_in(self):
+        daily = [{"observability_ingested_bytes": 2_500_000_000,
+                  "observability_peak_bytes": 17_500_000_000}] * 30
+        self.assertEqual(estimate("paid", daily).total, 12)
+        self.assertEqual(estimate("free", [{"observability_ingested_bytes": 500_000_001}]).exceeded,
+                         [(1, "observability_ingested_bytes", F(1))])
+        self.assertEqual(estimate("paid", [{"observability_ingested_bytes": 5_000_000_000_001}]).exceeded,
+                         [(1, "observability_ingested_bytes", F(1))])
+
+    def test_official_compute_examples_and_no_free_meter_double_charge(self):
+        self.assertEqual(estimate("paid", [{"worker_requests": 15_000_000,
+                                          "worker_cpu_ms": 105_000_000}]).total, 8)
+        self.assertEqual(estimate("paid", [{"do_http_rpc_alarms": 150_000,
+                                          "do_ws_incoming": 72_000_000,
+                                          "do_active_ms": 86_400_000_000}]).total, F("142.95"))
+        day = {"static_requests": 1_000_000_000, "email_inbound": 10_000_000,
+               "email_verified_outbound": 10_000_000, "do_ws_outgoing": 99_999,
+               "protocol_pings": 99_999}
+        self.assertEqual(estimate("free", [day]).total, 0)
+        self.assertEqual(estimate("paid", [day]).total, 5)
+
+    def test_after_allowance_delta_can_be_zero_or_jump(self):
+        def r2(ops):
+            return estimate("paid", [{"r2_a": ops}]).total
+        self.assertEqual(r2(999_999) - r2(999_998), 0)
+        self.assertEqual(r2(1_000_001) - r2(1_000_000), F("4.50"))
+        self.assertEqual(r2(1_000_002) - r2(1_000_001), 0)
+
+    def test_first_cent_uses_exact_prices_and_rounding(self):
+        for meter, count in {"worker_requests": 33_334, "worker_cpu_ms": 500_000,
+                             "do_requests": 1, "do_duration_gb_s": 1, "r2_b": 1,
+                             "d1_rows_read": 10_000_000, "d1_peak_bytes": 400_000_000,
+                             "observability_peak_bytes": 3_000_000_000,
+                             "observability_ingested_bytes": 40_000_000,
+                             "email_outbound": 29}.items():
+            with self.subTest(meter=meter):
+                self.assertEqual(first_penny(meter), count)
+
+    def test_bad_inputs_fail_closed(self):
+        for day in [{"worker_requests": -1}, {"worker_requests": True},
+                    {"worker_requests": 1.5}, {"typo": 3}, {"do_requests": 1}]:
+            with self.subTest(day=day), self.assertRaises(ValueError):
+                estimate("paid", [day])
+        with self.assertRaises(ValueError):
+            estimate("free", [{}], [{}, {}])
+        with self.assertRaises(ValueError):
+            estimate("other", [{}])
+
+    def test_scenario_witnesses(self):
+        cases = {name: (before.total, after.total) for name, before, after in comparisons()}
+        self.assertEqual(cases["LAN only"], (0, 0))
+        self.assertEqual(cases["Paid remote (small)"], (5, 5))
+        self.assertEqual(cases["Local reprobe while stably remote"], (F("5.45"), 5))
+        self.assertGreater(cases["Idle registered engines"][0] - cases["Idle registered engines"][1], 0)
+        self.assertGreaterEqual(cases["Artwork: one GET"][0] - cases["Artwork: one GET"][1], F("0.36"))
+        self.assertGreaterEqual(cases["Queries: targeted index"][0] - cases["Queries: targeted index"][1], F("0.01"))
+        self.assertIsNone(cases["Free: concentrated burst"][0])
+        self.assertEqual(cases["Free: concentrated burst"][1], 0)

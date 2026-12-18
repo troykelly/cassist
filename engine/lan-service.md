@@ -114,6 +114,53 @@ local exposure qualification, discovery, client protected storage, complete
 playback-backed session lifecycle, graph authorization and replay, client reconnect/resnapshot,
 and real-client/physical-Pi acceptance. No product-wide v1 conformance claim.
 
+## Opt-in provider reads (internal increment)
+
+`start_with_catalogs` can take a process-local `LibraryCatalog` of at most 16
+explicit Emby/Audiobookshelf account mappings. Each holds a privately provisioned
+adapter and 1–64 upstream root IDs. `AccessList::with_library_accounts` grants
+specific local aliases to a controller; omission denies all. Nothing on the wire
+configures providers or expands grants. Read-only controllers can browse their
+own grants. Session sharing gives no provider access. Account credentials and
+origins stay in the adapters. They are never taken from LAN requests.
+
+The listener serves provider discovery, current allowlisted roots and **direct
+children of library roots only**. Each child request rechecks current root
+membership, then uses typed provider checks for the direct listing. The LAN
+authority is checked before any provider call, between root and child reads, and
+before committing a response. Authority and render locks are not held over
+provider I/O. No library snapshot or item cache is retained. Secrets and parent
+bindings protect scoped references and cursors; replacing a controller binding
+invalidates its existing view. Cursors expire within five minutes on a monotonic
+clock and the full ordered display projection must match on every continuation.
+
+A scope must fit in one validated upstream response (at most 100 child rows).
+The service pages that bounded response 32 rows at a time; larger or
+unverifiable scopes fail as `503 unavailable`, never empty/truncated success.
+The capability exposes provider discovery for explicitly granted accounts;
+the browse hint is `unavailable` because complete navigation is not shipped.
+Descendant navigation, selection, search, details, playback integration, artwork
+and progress are not enabled. Display fields are allowlisted; unsafe or absent
+titles render as `Untitled`, and every `artworkId` is null.
+
+Provider work has two in-flight grants globally, no wait queue, a three-second
+request deadline inside the listener deadline, and the adapter's own transport
+and response-size limits. Each child request fetches roots once and a single
+child listing; Emby verifies expected server identity before each authenticated
+call. There is no implicit provider fan-out. The typed operations can be used by
+the planned direct paired WSS transport; this increment exercises them through
+v1 HTTPS only. There is no cloud or HTTP fallback policy for the app here.
+
+For large-scope v1 continuation, prefer a verified provider catalogue revision
+or a bounded materialized index with a pinned generation and independently
+validated current membership/permissions. Do not infer a revision from a count,
+an offset, or a repeated adjacent row. If an offset-only provider cannot prove
+v1 consistency, negotiate a separate non-snapshot WSS browse mode: bind cursors
+to the authenticated view, root/parent, stable sort and bounded window; detect
+observed boundary changes and duplicate/reordered rows, expire on mismatch, and
+declare that undetectable concurrent changes may skip rows. Expose no total or
+completeness claim; distinguish verified end from capacity and stale state.
+
 ## Third-party review
 
 Locked runtime libraries include rustls 0.23.49 (Apache-2.0, MIT or ISC),

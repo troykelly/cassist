@@ -1250,6 +1250,18 @@
         "MIT": "LICENSE-MIT"
       },
       "sha256": "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+    },
+    "zune-core@0.5.5": {
+      "declared": "MIT OR Apache-2.0 OR Zlib",
+      "notices": ["LICENSE-APACHE", "LICENSE-MIT", "LICENSE-ZLIB"],
+      "selected_texts": {"MIT": "LICENSE-MIT"},
+      "sha256": "3514e5fd6f1c692bc739bae3db0800e91556c305919b06c4d757f69be1da4453"
+    },
+    "zune-jpeg@0.5.17": {
+      "declared": "MIT OR Apache-2.0 OR Zlib",
+      "notices": ["LICENSE-APACHE", "LICENSE-MIT", "LICENSE-ZLIB"],
+      "selected_texts": {"MIT": "LICENSE-MIT"},
+      "sha256": "6eb1cee40a2340f6da285a47e41ff72a40a3a62b23ded56a1612683014489165"
     }
   },
   "schema": 2

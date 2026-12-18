@@ -202,6 +202,7 @@ pub struct AccessList {
     sources: Vec<Box<str>>,
     graphs: Vec<Box<str>>,
     graph_edits: Vec<Box<str>>,
+    library_accounts: Vec<Box<str>>,
 }
 impl AccessList {
     pub fn new(
@@ -215,6 +216,7 @@ impl AccessList {
             sources: ids(sources, MAX_ACL_IDS)?,
             graphs: ids(graphs, 16)?,
             graph_edits: ids(graph_edits, 16)?,
+            library_accounts: Vec::new(),
         };
         if !result
             .graph_edits
@@ -224,6 +226,13 @@ impl AccessList {
             return Err(InvalidScope);
         }
         Ok(result)
+    }
+
+    /// Authorize only these locally provisioned provider account aliases.
+    /// Not provider identifiers, URLs, or a session-sharing permission.
+    pub fn with_library_accounts(mut self, accounts: &[&str]) -> Result<Self, InvalidScope> {
+        self.library_accounts = ids(accounts, 16)?;
+        Ok(self)
     }
     fn visible(&self, scope: Scope<'_>) -> bool {
         scope.targets.iter().all(|id| includes(&self.targets, id))
@@ -679,6 +688,9 @@ impl LanAuthority {
 pub(crate) struct Authenticated<'a>(&'a Controller);
 
 impl Authenticated<'_> {
+    pub(crate) fn library_account(&self, alias: &str) -> bool {
+        includes(&self.0.acl.library_accounts, alias)
+    }
     pub(crate) fn binding_revision(&self) -> u64 {
         self.0.binding_revision
     }
