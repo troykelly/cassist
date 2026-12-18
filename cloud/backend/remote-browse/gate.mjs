@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-Aperim-Commercial
 
-import { confirms, id, indexFor, parseRequest } from './protocol.mjs';
+import { confirms, id, indexFor, MAX_BODY, parsePage, parseRequest } from './protocol.mjs';
 
 // Supplied only by a trusted authority transaction, never from request JSON.
 // A generation changes on any change to the corresponding effective access.
@@ -11,6 +11,28 @@ const required = ['authenticated', 'deviceApproved', 'registered', 'connected',
   'paid', 'member', 'canBrowse', 'enabled', 'visible', 'cleared', 'withinQuota'];
 const time = value => Number.isSafeInteger(value) && value > 0;
 const hash = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+
+function descriptorInput(record, scope) {
+  return new TextEncoder().encode(JSON.stringify(['descriptor/1', scope,
+    record.index, record.digest, record.createdAt, record.expiresAt]));
+}
+
+async function verifyRecord(record, key, scope) {
+  if (!hash(record.tag)) return false;
+  const tag = Uint8Array.from(record.tag.match(/../g), pair => parseInt(pair, 16));
+  return crypto.subtle.verify('HMAC', key, tag, descriptorInput(record, scope));
+}
+
+function copyBody(body) {
+  if (!(body instanceof Uint8Array) || !(body.buffer instanceof ArrayBuffer) ||
+      !body.byteLength || body.byteLength > MAX_BODY) return null;
+  return new Uint8Array(body);
+}
+
+async function digestOf(body) {
+  const bytes = await crypto.subtle.digest('SHA-256', body);
+  return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
+}
 
 function binding(state, request, now) {
   if (!time(now) || !state || !time(state.validUntil) || now >= state.validUntil ||
@@ -44,23 +66,43 @@ export async function openLookup(bytes, state, key, now) {
 
   // Values from an authenticated cache descriptor, or exactly null on miss.
   // No fallback to miss on a mismatched object, invalid tag or stale metadata.
-  function start(record, live, at) {
+  async function start(record, live, at, descriptorKey) {
     if (closed) return null;
     closed = true;
     if (at < last || !same(live, at)) return null;
     last = at;
     const hit = record !== null;
+    if (!descriptorKey || descriptorKey === key || descriptorKey.algorithm?.name !== 'HMAC' ||
+        descriptorKey.algorithm.hash.name !== 'SHA-256' || descriptorKey.algorithm.length < 256 ||
+        descriptorKey.extractable) return null;
     let digest = null;
-    let deadline = Math.min(at + 5_000, validUntil, live.validUntil);
+    const retention = Math.min(at + 900_000, validUntil, live.validUntil);
+    let deadline = Math.min(at + 5_000, retention);
     if (hit) {
-      if (!record || record.index !== index || !hash(record.digest) ||
+      if (!record) return null;
+      record = { index: record.index, digest: record.digest, createdAt: record.createdAt,
+        expiresAt: record.expiresAt, tag: record.tag };
+      if (record.index !== index || !hash(record.digest) ||
           !time(record.createdAt) || record.createdAt > at || !time(record.expiresAt) ||
           record.expiresAt <= at || record.expiresAt - record.createdAt > 900_000) return null;
+      try {
+        if (!await verifyRecord(record, descriptorKey, scope)) return null;
+      } catch {
+        return null;
+      }
       deadline = Math.min(deadline, record.expiresAt);
       digest = record.digest;
     }
     const phases = hit ? ['decrypt', 'release'] : ['fill', 'publish', 'release'];
     let pending = null;
+    let retained = null;
+    let busy = false;
+    let failed = false;
+    function abort() {
+      failed = true;
+      pending = retained = null;
+      return false;
+    }
     function current(snapshot, when) {
       if (when < last || when >= deadline || !same(snapshot, when)) return false;
       last = when;
@@ -68,9 +110,8 @@ export async function openLookup(bytes, state, key, now) {
       return true;
     }
     function challenge(snapshot, when) {
-      if (pending || !phases.length || !current(snapshot, when)) {
-        pending = null;
-        phases.length = 0;
+      if (busy || failed || pending || !phases.length || !current(snapshot, when)) {
+        abort();
         return null;
       }
       const nonce = 'nonce_' + crypto.randomUUID().replaceAll('-', '');
@@ -78,20 +119,47 @@ export async function openLookup(bytes, state, key, now) {
         phase: phases.shift(), digest, expiresAt: deadline, scope, request });
       return pending;
     }
-    // Call at the serialized decision point. No transferable permission is
-    // returned. The caller must also verify the actual authenticated channel.
-    function accept(reply, channel, snapshot, when, checkedDigest) {
+    // The synchronous callbacks run within the trusted adapter's revocation
+    // fence. A true result records a completed decision, never a later permit.
+    async function accept(reply, channel, read, body, decide) {
       const expected = pending;
       pending = null;
-      if (expected && channel === scope.connection && current(snapshot, when)) {
+      if (busy || failed || !expected || channel !== scope.connection) return abort();
+      busy = true;
+      try {
         const proof = confirms(reply, expected);
-        if (proof && proof.digest === checkedDigest) {
-          digest = proof.digest;
-          return true;
+        if (!proof) return abort();
+        const phase = expected.phase;
+        const incoming = phase === 'fill' || (hit && phase === 'release');
+        if (!incoming && body !== undefined) return abort();
+        const owned = incoming ? copyBody(body) : retained;
+        if (phase !== 'decrypt') {
+          if (!owned || (request.op !== 'thumbnail' && !parsePage(owned, request))) return abort();
+          if (await digestOf(owned) !== proof.digest) return abort();
         }
+        let descriptor = null;
+        if (phase === 'publish') {
+          const data = { index, digest, createdAt: at, expiresAt: retention };
+          const mac = await crypto.subtle.sign('HMAC', descriptorKey, descriptorInput(data, scope));
+          descriptor = Object.freeze({ ...data, tag: Array.from(new Uint8Array(mac), b => b.toString(16).padStart(2, '0')).join('') });
+        }
+        if (incoming && (body.byteLength !== owned.byteLength ||
+            owned.some((byte, n) => byte !== body[n]))) return abort();
+        digest = proof.digest;
+        if (phase === 'fill') retained = owned;
+        // Publish cannot mutate the cold body held for the release check.
+        const handoff = phase === 'publish' ? new Uint8Array(owned) : phase === 'release' ? owned : null;
+        if (phase === 'release') retained = null;
+        const { snapshot, when } = read();
+        if (failed || !current(snapshot, when)) return abort();
+        if (descriptor && descriptor.expiresAt > snapshot.validUntil) return abort();
+        if (decide(phase, handoff, snapshot, descriptor) !== true || failed) return abort();
+        return true;
+      } catch {
+        return abort();
+      } finally {
+        busy = false;
       }
-      phases.length = 0;
-      return false;
     }
     return Object.freeze({ challenge, accept });
   }

@@ -28,8 +28,13 @@ const live = {
 };
 const indexKey = await crypto.subtle.generateKey({ name: 'HMAC', hash: 'SHA-256', length: 256 }, false, ['sign']);
 const lookup = (state = live, request = thumbnail) => openLookup(wire(request), state, indexKey, now);
-const digest = 'd'.repeat(64);
-const record = index => ({ index, digest, createdAt: now, expiresAt: now + 900_000 });
+const descriptorKey = await crypto.subtle.generateKey({ name: 'HMAC', hash: 'SHA-256', length: 256 }, false, ['sign', 'verify']);
+// Digest fixture only, not a PNG validator or delivery test.
+const body = Uint8Array.of(1, 2, 3, 4);
+const sha = async bytes => Buffer.from(await crypto.subtle.digest('SHA-256', bytes)).toString('hex');
+const digest = await sha(body);
+const read = (snapshot = live, when = now) => () => ({ snapshot, when });
+const decide = () => true;
 const reply = ({ v, nonce, connection, index, phase, expiresAt }, change = {}) =>
   wire({ v, nonce, connection, index, phase, digest, expiresAt, allowed: true, ...change });
 
@@ -87,11 +92,28 @@ test('HMAC index separates scopes, operations, search terms and revisions', asyn
   assert.notEqual(a.index, index);
 });
 
+async function cold() {
+  return (await lookup()).start(null, live, now, descriptorKey);
+}
+
+async function publish() {
+  const gate = await cold();
+  let record;
+  assert.ok(await gate.accept(reply(gate.challenge(live, now)), live.connection, read(), body, decide));
+  assert.ok(await gate.accept(reply(gate.challenge(live, now)), live.connection, read(), undefined,
+    (_phase, _bytes, _state, descriptor) => { record = descriptor; return true; }));
+  return record;
+}
+
+async function warm() {
+  return (await lookup()).start(await publish(), live, now, descriptorKey);
+}
+
 test('cold publish and hit decryption both require ordered, fresh single-use confirmations', async () => {
   for (const hit of [true, false]) {
     const lookupState = await lookup();
-    const gate = lookupState.start(hit ? record(lookupState.index) : null, live, now);
-    assert.equal(lookupState.start(null, live, now), null);
+    const gate = await lookupState.start(hit ? await publish() : null, live, now, descriptorKey);
+    assert.equal(await lookupState.start(null, live, now, descriptorKey), null);
     const nonces = new Set();
     for (const phase of hit ? ['decrypt', 'release'] : ['fill', 'publish', 'release']) {
       const c = gate.challenge(live, now);
@@ -100,7 +122,21 @@ test('cold publish and hit decryption both require ordered, fresh single-use con
       assert.ok(!nonces.has(c.nonce));
       nonces.add(c.nonce);
       assert.ok(Object.isFrozen(c.scope) && Object.isFrozen(c.request));
-      assert.equal(gate.accept(reply(c), live.connection, live, now, digest), true);
+      const input = phase === 'fill' || (hit && phase === 'release') ? body : undefined;
+      let calls = 0;
+      assert.equal(await gate.accept(reply(c), live.connection, read(), input, (step, bytes, state, descriptor) => {
+        calls++;
+        assert.equal(step, phase);
+        assert.equal(state, live);
+        assert.notEqual(bytes, body);
+        assert.deepEqual(bytes, phase === 'publish' || phase === 'release' ? body : null);
+        if (phase === 'publish') {
+          assert.equal(descriptor.digest, digest);
+          bytes.fill(0); // must not mutate the retained cold release copy
+        }
+        return true;
+      }), true);
+      assert.equal(calls, 1);
     }
     assert.equal(gate.challenge(live, now), null);
   }
@@ -116,50 +152,95 @@ test('deny missing authority, revoked flags, mismatched resources and regranted 
     assert.equal(await lookup({ ...live, ...change }), null);
   }
   for (const k of [...flags, ...generations]) {
-    const gate = (await lookup()).start(null, live, now);
+    const gate = await cold();
     const c = gate.challenge(live, now);
     const stale = { ...live, [k]: flags.includes(k) ? false : ref(k, 2) };
-    assert.equal(gate.accept(reply(c), live.connection, stale, now, digest), false);
+    assert.equal(await gate.accept(reply(c), live.connection, read(stale), body, decide), false);
     assert.equal(gate.challenge(live, now), null);
   }
 });
 
 test('reject stale, corrupt and foreign descriptors without converting to misses', async () => {
   for (const change of [{ createdAt: now + 1 }, { expiresAt: now }, { expiresAt: now + 900_001 },
-    { digest: 'invalid' }, { index: '0'.repeat(64) }]) {
+    { digest: 'invalid' }, { digest: '0'.repeat(64) }, { tag: 'f'.repeat(64) }, { tag: undefined },
+    { expiresAt: now + 20 }, { index: '0'.repeat(64) }]) {
     const l = await lookup();
-    assert.equal(l.start({ ...record(l.index), ...change }, live, now), null);
-    assert.equal(l.start(null, live, now), null);
+    assert.equal(await l.start({ ...await publish(), ...change }, live, now, descriptorKey), null);
+    assert.equal(await l.start(null, live, now, descriptorKey), null);
   }
+  assert.equal(await (await lookup()).start(null, live, now, indexKey), null);
+  assert.equal(await (await lookup()).start(await publish(), live, now), null);
 });
 
 test('reject reply substitution, wrong channel, timeout, clock rollback and replay', async () => {
-  for (const [change, channel = live.connection, at = now, checked = digest] of [
+  for (const [change, channel = live.connection, at = now, checked] of [
     [{ nonce: ref('nonce') }], [{ phase: 'fill' }], [{ allowed: false }], [{ extra: 1 }],
     [{ index: 'x' }], [{ connection: 'x' }], [{ expiresAt: now }], [{ v: 2 }],
     [{ digest: '0'.repeat(64) }], [{}, 'wrong'], [{}, undefined, now + 5000],
     [{}, undefined, now - 1], [{}, undefined, now, '0'.repeat(64)],
   ]) {
-    const l = await lookup();
-    const gate = l.start(record(l.index), live, now);
+    const gate = await warm();
     const c = gate.challenge(live, now);
-    assert.equal(gate.accept(reply(c, change), channel, live, at, checked), false);
-    assert.equal(gate.accept(reply(c), live.connection, live, now, digest), false);
+    assert.equal(await gate.accept(reply(c, change), channel, read(live, at), checked, decide), false);
+    assert.equal(await gate.accept(reply(c), live.connection, read(), undefined, decide), false);
   }
-  const gate = (await lookup()).start(null, live, now);
+  const gate = await cold();
   const first = reply(gate.challenge(live, now));
-  assert.ok(gate.accept(first, live.connection, live, now, digest));
+  assert.ok(await gate.accept(first, live.connection, read(), body, decide));
   gate.challenge(live, now);
-  assert.equal(gate.accept(first, live.connection, live, now, digest), false);
+  assert.equal(await gate.accept(first, live.connection, read(), undefined, decide), false);
 });
 
 test('release fails closed after valid warm proof on disconnect, expiry or generation change', async () => {
   for (const [state, when] of [[null, now], [{ ...live, rights: ref('rights', 9) }, now],
-    [{ ...live, paid: false }, now], [live, now + 10]]) {
-    const l = await lookup();
-    const gate = l.start({ ...record(l.index), expiresAt: now + 10 }, live, now);
-    assert.ok(gate.accept(reply(gate.challenge(live, now)), live.connection, live, now, digest));
+    [{ ...live, paid: false }, now], [live, now + 5000]]) {
+    const gate = await warm();
+    assert.ok(await gate.accept(reply(gate.challenge(live, now)), live.connection, read(), undefined, decide));
     const c = gate.challenge(live, now);
-    assert.equal(gate.accept(reply(c), live.connection, state, when, digest), false);
+    assert.equal(await gate.accept(reply(c), live.connection, read(state, when), body, decide), false);
+  }
+});
+
+test('neither fill nor decrypted release can substitute a digest for bounded body bytes', async () => {
+  const detached = new Uint8Array(body);
+  detached.buffer.transfer();
+  for (const hit of [false, true]) {
+    for (const input of [undefined, digest, detached, new Uint8Array(), new Uint8Array(65537),
+      new Uint8Array(new SharedArrayBuffer(4)), Uint8Array.of(1, 2, 3, 5)]) {
+      const gate = hit ? await warm() : await cold();
+      if (hit) assert.ok(await gate.accept(reply(gate.challenge(live, now)), live.connection, read(), undefined, decide));
+      let calls = 0;
+      assert.equal(await gate.accept(reply(gate.challenge(live, now)), live.connection, read(), input,
+        () => { calls++; return true; }), false);
+      assert.equal(calls, 0);
+      assert.equal(gate.challenge(live, now), null);
+    }
+  }
+});
+
+test('reject body mutation or revocation across hashing, consume exceptions and concurrent challenges', async () => {
+  for (const race of ['mutate', 'revoke', 'throw', 'overlap']) {
+    const gate = await cold();
+    const bytes = new Uint8Array(body);
+    let snapshot = live;
+    let calls = 0;
+    const result = gate.accept(reply(gate.challenge(live, now)), live.connection,
+      () => ({ snapshot, when: now }), bytes, () => { calls++; throw new Error('synthetic'); });
+    if (race === 'mutate') bytes.fill(0);
+    if (race === 'revoke') snapshot = { ...live, validUntil: now };
+    if (race === 'overlap') assert.equal(gate.challenge(live, now), null);
+    assert.equal(await result, false);
+    assert.equal(calls, race === 'throw' ? 1 : 0);
+    assert.equal(gate.challenge(live, now), null);
+  }
+});
+
+test('catalogue fill requires a valid page even when an invalid body has a matching hash', async () => {
+  const state = { ...live, operation: 'detail', art: null };
+  for (const payload of [body, wire(page), wire({ ...page, next: ref('cursor') })]) {
+    const gate = await (await lookup(state, detail)).start(null, state, now, descriptorKey);
+    const proof = reply(gate.challenge(state, now), { digest: await sha(payload) });
+    assert.equal(await gate.accept(proof, state.connection, read(state), payload, decide),
+      parsePage(payload, detail) !== null);
   }
 });

@@ -70,9 +70,14 @@ key (HMAC-SHA-256, ≥256 bits). The index is lowercase hex HMAC of canonical
 queries without storing them. The index alone grants no access.
 
 1. After authenticating and reserving quota, look up only an authenticated
-   private descriptor `{index,digest,createdAt,expiresAt}` or pass exactly
-   `null` on confirmed absence to `start`. Bind timestamps (Unix ms), digest
-   and full index to authenticated storage metadata; never trust bucket fields.
+   private descriptor `{index,digest,createdAt,expiresAt,tag}` or pass exactly
+   `null` on confirmed absence to `await start(record,live,at,descriptorKey)`.
+   Provision an independent non-extractable tenant HMAC-SHA-256 key of ≥256
+   bits for descriptors, never reused or derived from the index key. The gate
+   signs canonical `["descriptor/1",scope,index,digest,createdAt,expiresAt]`
+   on publish and verifies its lowercase hex tag with Web Crypto before a
+   decrypt challenge. Never trust bucket fields or use this MAC instead of
+   authenticated encryption. Use Unix ms for both times.
    Absolute TTL ≤900,000 ms and no later than rights expiry. A mismatched,
    expired or unauthenticated record is not a miss: fence and evict separately.
 2. Over a dedicated mutually authenticated engine-initiated connection send
@@ -88,16 +93,23 @@ queries without storing them. The index alone grants no access.
    SHA-256 hex over the exact response body. A cold `fill` alone carries one
    additional bounded body frame in the same transaction. Correlate by nonce;
    never multiplex unbound data. Denial or failure cancels the exchange.
-4. `accept` compares a fresh snapshot, trusted channel, reply and independently
-   checked digest. On **miss** use `fill` (validate the entire engine body and
-   hash it), `publish` (commit the encrypted object), `release` (hand off the
-   checked response). On **hit** use `decrypt` (match the authenticated stored
-   digest before decryption), then `release` (verify decrypted bytes, recompute
-   digest and revalidate). No upload or image decode by the engine on hits.
-   No omitted steps, replay or parallel challenges. Discard a failed gate.
-5. Each boolean is a decision for that immediate step only. Sample trusted
-   time and state after contention. Serialize `accept` and the corresponding
-   action with revocation; never save a positive result for later dispatch.
+4. `await accept(reply,channel,read,body,decide)` consumes the challenge. On
+   **miss**, provide the body at `fill` only. The gate copies ≤65,536 bytes,
+   validates catalogue shape, hashes the copy and matches the engine digest.
+   It retains that copy, rehashes before `publish` and `release`, and passes
+   separate owned bytes to each handoff. On **hit**, `decrypt` requires the
+   engine to confirm the authenticated descriptor digest; supply decrypted
+   bytes at `release` only. The gate copies and hashes those exact bytes and
+   compares with both descriptor and engine. No digest argument, omitted steps,
+   replay or parallel challenges. **Thumbnail checks bind bytes only**, not
+   valid PNGs. Require the missing PNG checks on the same owned bytes at
+   admission and release before connecting this gate to actual storage or I/O.
+5. After async checks, `read()` returns fresh `{snapshot,when}` synchronously.
+   Under the same revocation fence `decide(phase,bytes,snapshot,descriptor)`
+   must synchronously perform the single immediate transition and return true.
+   Bytes are null except at publish and release; the signed descriptor is
+   supplied only at publish. Throwing, returning a promise or denial consumes
+   the attempt. Never treat the result as a permit for later dispatch.
    Fence async completions by generation, cancel on disconnect and abort partial
    sends. Regrant must not resurrect a descriptor, writer or display lease.
 
@@ -112,8 +124,9 @@ adapters. The Web Crypto and standard JS modules use no Node runtime APIs.
 
 Run `node --test --test-forbid-only cloud/backend/remote-browse/protocol.test.mjs`
 from the root. Synthetic tests exercise parsers and decisions, not production
-access control or storage. One gate retains one request, scope, digest and at
-most one pending challenge. Parsing and hashing are bounded by the wire caps;
+access control or storage. One gate retains one request, scope, digest, one
+pending challenge and at most one 64 KiB body plus a temporary publish copy.
+Parsing and hashing are bounded by the wire caps;
 no render work, persistent cache or live network cost is measured here. Apply
 [storage, cost and release checks](../../../docs/remote-browse.md#storage-and-cost-gates)
 including real Worker compatibility tests before any availability claim.
