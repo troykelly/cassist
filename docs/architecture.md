@@ -90,3 +90,13 @@ Worker, tunnel, CDN or storage. Use bounded typed control events and opaque IDs;
 resolve sources locally. Test network destinations and byte flows with synthetic
 media, including failures. Treat local pairing, URL/file access, redirect policy,
 secret redaction and tenant isolation as design requirements before implementation.
+
+## Artwork is media
+
+The [artwork proxy](artwork.md) terminates provider access inside the engine.
+It resolves opaque references, checks rights and current authority, and delivers
+bounded renditions directly to authenticated local clients. It is not a URL
+forwarder. Separate image workers and budgets from playback: slow or missing
+artwork changes the placeholder, never the programme. If the client cannot
+securely receive an authorised image, omit it rather than relaxing transport,
+exposing credentials or using a cloud cache.

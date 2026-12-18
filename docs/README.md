@@ -27,6 +27,11 @@ and [releases](releases.md) for versioning, deployment and publication rules.
   against the server API for libraries, search, metadata, collections, playback
   selection, tracks, queues, session reporting, progress, resume and failures.
   Do not call a basic streaming adapter complete.
+- Require an [engine-only artwork proxy](artwork.md) for every provider image
+  on every client, from library thumbnails and covers to queue and now-playing
+  art. Deliver only authorised, normalised renditions over secure local paths.
+  Show a local placeholder elsewhere, including remote-only control. Never send
+  clients to a provider or route artwork through cassist cloud.
 - Free Android LAN operation without registration, internet entitlement or
   subscription. Full Emby and Audiobookshelf browsing, item selection, enqueue,
   reorder and removal. For Audiobookshelf test chapter/track offsets, seeks,
