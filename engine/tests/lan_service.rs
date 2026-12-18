@@ -302,6 +302,22 @@ fn app_connect_extensions(
     commands: bool,
     command_echo: bool,
 ) -> AppClient {
+    app_connect_headers(
+        f,
+        token,
+        (offer, echo),
+        (commands, command_echo),
+        ("", false),
+    )
+}
+
+fn app_connect_headers(
+    f: &Fixture,
+    token: &Value,
+    (offer, echo): (bool, bool),
+    (commands, command_echo): (bool, bool),
+    (detail, detail_echo): (&str, bool),
+) -> AppClient {
     use tokio_tungstenite::tungstenite::{protocol::Role, WebSocket};
     let mut tls = f.peer("127.0.0.1", &leaf_pin(&f.leaf)).unwrap();
     let mut head = app_head(token).replace("@host", &f.address.to_string());
@@ -311,6 +327,7 @@ fn app_connect_extensions(
     if commands {
         head.insert_str(head.len() - 2, "Cassist-Session-Commands: 1\r\n");
     }
+    head.insert_str(head.len() - 2, detail);
     tls.write_all(head.as_bytes()).unwrap();
     tls.flush().unwrap();
     let mut reply = Vec::new();
@@ -328,6 +345,10 @@ fn app_connect_extensions(
     assert_eq!(
         reply.contains("Cassist-Session-Commands: 1\r\n"),
         command_echo
+    );
+    assert_eq!(
+        reply.contains("Cassist-Library-Audio-Detail: 1\r\n"),
+        detail_echo
     );
     WebSocket::from_raw_socket(tls, Role::Client, None)
 }
@@ -1345,6 +1366,16 @@ async fn answer_provider(
             }
             json!({"Items":[{"Id":"emby-child","Name":"Song","Type":"Audio","ParentId":"emby-root","RunTimeTicks":33330000},{"Id":"emby-folder","Type":"Folder","IsFolder":true,"Name":"https://discard.invalid","ParentId":"emby-root"}],"TotalRecordCount":2})
         }
+        "/emby/emby/Users/user-1/Items/emby-child" | "/emby/Users/user-1/Items/emby-child" => {
+            if mode == 8 {
+                stalled.fetch_add(1, Ordering::SeqCst);
+                let mut byte = [0];
+                assert!(!matches!(socket.read(&mut byte).await, Ok(1)));
+                abandoned.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
+            json!({"Id":if mode==7 {"other-item"} else {"emby-child"},"ServerId":"server-1","Name":"Song","Type":"Audio","MediaType":"Audio","ParentId":if mode==6 {"other-root"} else {"emby-root"},"RunTimeTicks":33330000,"Overview":"Synthetic song detail","Path":"/private/synthetic-only.mp3"})
+        }
         _ => panic!("unexpected synthetic provider route"),
     };
     let body = serde_json::to_vec(&body).unwrap();
@@ -1620,6 +1651,110 @@ fn app_send(client: &mut AppClient, id: u32, op: &str, body: Value, timeout_ms: 
 fn app_call(client: &mut AppClient, id: u32, op: &str, body: Value, timeout_ms: u32) -> Value {
     app_send(client, id, op, body, timeout_ms);
     app_read(client)
+}
+
+#[test]
+fn app_wss_direct_audio_detail_is_negotiated_and_rechecks_parent() {
+    let (upstream, catalog) = provider_fixture();
+    let fixture = setup_with_catalogs("127.0.0.1", "127.0.0.1:0", None, Some(catalog));
+    let offer = "Cassist-Library-Audio-Detail: 1\r\n";
+    let pair = session_pair(&fixture, library_acl());
+    let mut client = app_connect_headers(
+        &fixture,
+        &pair["accessToken"],
+        (false, false),
+        (false, false),
+        (offer, true),
+    );
+    app_read(&mut client);
+    assert_eq!(
+        app_call(&mut client, 1, "engine.capabilities", json!({}), 5000)["body"]["features"]
+            ["libraryAudioDetail"],
+        "available"
+    );
+    let providers = app_call(&mut client, 2, "library.providers", json!({}), 5000);
+    let provider = &providers["body"]["providers"][1]["id"];
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+    let roots = app_call(
+        &mut client,
+        3,
+        "library.roots",
+        json!({"providerId":provider}),
+        5000,
+    );
+    assert_eq!(roots["type"], "result");
+    assert!(roots["body"].get("detailItemIds").is_none());
+    let root = &roots["body"]["items"][0]["id"];
+    let children = app_call(
+        &mut client,
+        4,
+        "library.children",
+        json!({"itemId":root}),
+        5000,
+    );
+    let song = children["body"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["kind"] == "song")
+        .unwrap();
+    assert_eq!(children["body"]["detailItemIds"], json!([song["id"]]));
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 6);
+    let request = json!({"itemId":song["id"]});
+    let other = session_pair(&fixture, library_acl());
+    {
+        let mut other = app_connect_headers(
+            &fixture,
+            &other["accessToken"],
+            (false, false),
+            (false, false),
+            (offer, true),
+        );
+        app_read(&mut other);
+        assert_eq!(
+            app_call(&mut other, 1, "library.detail", request.clone(), 5000)["code"],
+            "not_found"
+        );
+    }
+    assert_eq!(
+        app_call(
+            &mut client,
+            5,
+            "library.detail",
+            json!({"itemId":song["id"],"raw":"other"}),
+            5000
+        )["code"],
+        "invalid_request"
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 6);
+    let detail = app_call(&mut client, 6, "library.detail", request.clone(), 5000);
+    assert_eq!(
+        detail["body"],
+        json!({"kind":"emby","item":song,"description":"Synthetic song detail","resume":{"state":"unavailable"},"chapters":"unsupported","versions":"unsupported","productionYear":null,"seriesTitle":null,"seasonNumber":null,"episodeNumber":null,"artists":[]})
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 9);
+    for (id, mode, expected) in [(7, 6, "not_found"), (8, 7, "unavailable")] {
+        upstream.mode.store(mode, Ordering::SeqCst);
+        assert_eq!(
+            app_call(&mut client, id, "library.detail", request.clone(), 5000)["code"],
+            expected
+        );
+    }
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 15);
+    let duplicate_offer = format!("{offer}{offer}");
+    let mut old = app_connect_headers(
+        &fixture,
+        &other["accessToken"],
+        (false, false),
+        (false, false),
+        (&duplicate_offer, false),
+    );
+    app_read(&mut old);
+    assert_eq!(
+        app_call(&mut old, 1, "library.detail", request, 5000)["code"],
+        "capability_unsupported"
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 15);
 }
 
 #[test]

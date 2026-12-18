@@ -103,7 +103,7 @@ impl LibraryAccount {
         }
     }
 
-    async fn children(&self, root: &Root) -> Result<Vec<Row>, Problem> {
+    async fn children(&self, root: &Root, detail: bool) -> Result<Vec<Row>, Problem> {
         match (&self.adapter, root) {
             (LibraryAdapter::Audiobookshelf { client, .. }, Root::Abs(root)) => {
                 if root.media_type == abs::MediaType::Other {
@@ -136,6 +136,7 @@ impl LibraryAccount {
                         title: item.title,
                         duration: None,
                         children: "unsupported",
+                        detail: None,
                     })
                     .collect())
             }
@@ -157,6 +158,9 @@ impl LibraryAccount {
                     .items
                     .into_iter()
                     .map(|item| Row {
+                        detail: detail
+                            .then(|| emby::DirectAudio::from_child(&root.reference, &item))
+                            .flatten(),
                         raw: item.reference.id().as_str().into(),
                         kind: emby_kind(item.reference.kind()),
                         title: item.name,
@@ -230,6 +234,12 @@ impl View {
 }
 
 impl Library {
+    pub(super) fn detail_available(&self, user: &Authenticated<'_>) -> bool {
+        self.accounts.iter().any(|a| {
+            matches!(a.adapter, LibraryAdapter::Emby { .. }) && user.library_account(&a.alias)
+        })
+    }
+
     pub(super) fn capability(&self, user: &Authenticated<'_>) -> &'static str {
         if self.accounts.iter().any(|a| user.library_account(&a.alias)) {
             "available"
@@ -326,13 +336,22 @@ impl Library {
         &self,
         query: PageQuery<'_>,
         mut rows: Vec<Projected>,
-    ) -> Result<serde_json::Value, Problem> {
+    ) -> Result<LibraryReply, Problem> {
         rows.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         if rows.windows(2).any(|w| w[0].id == w[1].id) {
             return Err(Problem::Unavailable);
         }
         let data = serde_json::to_vec(&rows).map_err(|_| Problem::Unavailable)?;
-        let fingerprint = Sha256::digest(data);
+        let mut fingerprint = Sha256::new();
+        fingerprint.update(data);
+        if query.detail {
+            fingerprint.update(
+                rows.iter()
+                    .map(|row| u8::from(row.detail.is_some()))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let fingerprint = fingerprint.finalize();
         let (start, issued) = if let Some(after) = query.after {
             let mut work = [0; 42];
             if after.len() != 56 || URL_SAFE_NO_PAD.decode_slice(after, &mut work).ok() != Some(42)
@@ -375,7 +394,29 @@ impl Library {
         if query.provider != query.scope {
             body["itemId"] = json!(query.scope);
         }
-        Ok(body)
+        let mut locators = Vec::new();
+        if query.detail {
+            body["detailItemIds"] = json!(page
+                .iter()
+                .filter(|row| row.detail.is_some())
+                .map(|row| &row.id)
+                .collect::<Vec<_>>());
+            for row in rows.drain(start..end) {
+                if let Some(target) = row.detail {
+                    locators.push(Locator {
+                        view: query.view,
+                        account: query.account,
+                        id: row.id,
+                        target,
+                    });
+                }
+            }
+        }
+        Ok(LibraryReply {
+            body,
+            locators,
+            fence: query.detail.then_some(query.account),
+        })
     }
 }
 
@@ -385,6 +426,115 @@ struct PageQuery<'a> {
     scope: &'a str,
     after: Option<&'a str>,
     now: u64,
+    detail: bool,
+    account: usize,
+}
+
+pub(super) struct LibraryReply {
+    pub(super) body: serde_json::Value,
+    pub(super) locators: Vec<Locator>,
+    pub(super) fence: Option<usize>,
+}
+
+#[derive(Clone)]
+pub(super) struct Locator {
+    view: View,
+    account: usize,
+    pub(super) id: String,
+    target: emby::DirectAudio,
+}
+
+pub(super) fn check_account(
+    state: &State,
+    user: &Authenticated<'_>,
+    index: usize,
+) -> Result<(), Problem> {
+    state
+        .library
+        .as_ref()
+        .and_then(|library| library.accounts.get(index))
+        .filter(|account| user.library_account(&account.alias))
+        .ok_or(Problem::NotFound)
+        .map(|_| ())
+}
+
+pub(super) async fn detail(
+    state: &State,
+    bearer: &Secret,
+    binding: (ControllerId, u64, [u8; 16]),
+    locator: Locator,
+    deadline: tokio::time::Instant,
+) -> Result<LibraryReply, Problem> {
+    let library = state.library.as_ref().ok_or(Problem::NotFound)?;
+    let view = View {
+        controller: binding.0,
+        revision: binding.1,
+        connection: Some(binding.2),
+    };
+    if locator.view != view {
+        return Err(Problem::NotFound);
+    }
+    let configured = library
+        .accounts
+        .get(locator.account)
+        .ok_or(Problem::NotFound)?;
+    recheck(state, bearer, view, configured)?;
+    let LibraryAdapter::Emby { client, roots } = &configured.adapter else {
+        return Err(Problem::NotFound);
+    };
+    if !roots.contains(locator.target.root_id()) {
+        return Err(Problem::NotFound);
+    }
+    let _permit = library
+        .active
+        .try_acquire()
+        .map_err(|_| Problem::RateLimited)?;
+    let deadline = deadline.min(tokio::time::Instant::now() + PROVIDER_DEADLINE);
+    let result =
+        tokio::time::timeout_at(deadline, client.direct_audio_detail(&locator.target)).await;
+    recheck(state, bearer, view, configured)?;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(Problem::Unavailable);
+    }
+    let detail = result
+        .map_err(|_| Problem::Unavailable)?
+        .map_err(|err| match err {
+            emby::Error::Scope => Problem::NotFound,
+            _ => emby_error(err),
+        })?;
+    let provider = library.reference(
+        view,
+        locator.account,
+        RefKind::Provider,
+        "",
+        &configured.alias,
+    );
+    let raw = locator.target.item_id().as_str();
+    let description = detail.overview.filter(|value| {
+        display(value)
+            && !value.contains(raw)
+            && !value.contains(locator.target.root_id().as_str())
+            && !value.contains(configured.alias.as_ref())
+    });
+    let item = Row {
+        raw: raw.into(),
+        title: detail
+            .title
+            .filter(|value| !value.contains(locator.target.root_id().as_str())),
+        kind: "song",
+        duration: detail
+            .runtime_ticks
+            .map(|n| n / 10_000)
+            .filter(|&n| n <= 9_007_199_254_740_991),
+        children: "unsupported",
+        detail: None,
+    }
+    .project(locator.id, &provider, &configured.alias);
+    Ok(LibraryReply {
+        body: json!({"kind":"emby","item":item,"description":description,"resume":{"state":"unavailable"},"chapters":"unsupported","versions":"unsupported","productionYear":null,"seriesTitle":null,"seasonNumber":null,"episodeNumber":null,"artists":[]}),
+        locators: Vec::new(),
+        fence: Some(locator.account),
+    })
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RefKind {
@@ -489,6 +639,7 @@ impl Root {
             kind: "library",
             duration: None,
             children,
+            detail: None,
         }
     }
 }
@@ -498,6 +649,7 @@ struct Row {
     kind: &'static str,
     duration: Option<u64>,
     children: &'static str,
+    detail: Option<emby::DirectAudio>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -511,6 +663,8 @@ struct Projected {
     artwork_id: Option<()>,
     children: &'static str,
     selection: &'static str,
+    #[serde(skip)]
+    detail: Option<emby::DirectAudio>,
 }
 impl Row {
     fn project(self, id: String, provider_id: &str, alias: &str) -> Projected {
@@ -528,6 +682,7 @@ impl Row {
             artwork_id: None,
             children: self.children,
             selection: "unsupported",
+            detail: self.detail,
         }
     }
 }
@@ -584,7 +739,9 @@ pub(super) async fn dispatch(
     bearer: &Secret,
     request: Result<Browse, Problem>,
 ) -> Result<serde_json::Value, Problem> {
-    dispatch_scoped(state, bearer, request, None, None).await
+    Ok(dispatch_scoped(state, bearer, request, None, None, false)
+        .await?
+        .body)
 }
 
 pub(super) async fn dispatch_scoped(
@@ -593,7 +750,8 @@ pub(super) async fn dispatch_scoped(
     request: Result<Browse, Problem>,
     binding: Option<(ControllerId, u64, [u8; 16])>,
     deadline: Option<tokio::time::Instant>,
-) -> Result<serde_json::Value, Problem> {
+    detail: bool,
+) -> Result<LibraryReply, Problem> {
     let (library, view, account, scope, after, children) = {
         let mut authority = state.authority()?;
         let now = ClockSample::now()?;
@@ -613,7 +771,13 @@ pub(super) async fn dispatch_scoped(
             .as_ref()
             .ok_or(Problem::CapabilityUnsupported)?;
         let (id, after, kind) = match request {
-            Browse::Providers => return Ok(library.providers(&user, view)),
+            Browse::Providers => {
+                return Ok(LibraryReply {
+                    body: library.providers(&user, view),
+                    locators: Vec::new(),
+                    fence: None,
+                })
+            }
             Browse::Roots(id, after) => (id, after, RefKind::Provider),
             Browse::Children(id, after) => (id, after, RefKind::Root),
         };
@@ -660,7 +824,7 @@ pub(super) async fn dispatch_scoped(
             check_deadline()?;
             Ok::<Vec<Projected>, Problem>(
                 configured
-                    .children(&root)
+                    .children(&root, detail)
                     .await?
                     .into_iter()
                     .map(|row| {
@@ -699,6 +863,8 @@ pub(super) async fn dispatch_scoped(
                 .monotonic
                 .saturating_duration_since(library.epoch)
                 .as_secs(),
+            detail: detail && children,
+            account,
         },
         rows??,
     )

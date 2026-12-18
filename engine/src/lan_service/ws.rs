@@ -1,7 +1,7 @@
 //! Native app WebSocket over the already authenticated LAN TLS listener.
 use super::{
     http::{self, Problem},
-    library::Browse,
+    library::{self, Browse, LibraryReply, Locator},
     sessions::watch::{self, ReleaseFence, Subscription, WatchScope},
     ws_library, State,
 };
@@ -50,9 +50,9 @@ const SEND_TIME: Duration = Duration::from_secs(2);
 const MAX_SOCKETS: usize = 2;
 const ACK_TIME: Duration = Duration::from_secs(10);
 
-pub(super) struct Handshake([u8; 24], pub(super) bool, pub(super) bool);
+pub(super) struct Handshake([u8; 24], pub(super) bool, pub(super) bool, pub(super) bool);
 impl Handshake {
-    const HEADERS: [&'static str; 7] = [
+    const HEADERS: [&'static str; 8] = [
         "Connection",
         "Upgrade",
         "Sec-WebSocket-Key",
@@ -60,6 +60,7 @@ impl Handshake {
         "Sec-WebSocket-Protocol",
         "Cassist-Session-Watch",
         "Cassist-Session-Commands",
+        "Cassist-Library-Audio-Detail",
     ];
     pub(super) fn is_upgrade_header(name: &str) -> bool {
         Self::HEADERS
@@ -67,13 +68,18 @@ impl Handshake {
             .any(|key| name.eq_ignore_ascii_case(key))
     }
     pub(super) fn parse(headers: &[httparse::Header<'_>]) -> Result<Self, Problem> {
-        let mut values = [None; 7];
+        let mut values = [None; 8];
+        let mut duplicate_detail = false;
         for field in headers {
             if let Some(index) = Self::HEADERS
                 .iter()
                 .position(|name| field.name.eq_ignore_ascii_case(name))
             {
                 if values[index].replace(field.value).is_some() {
+                    if index == 7 {
+                        duplicate_detail = true;
+                        continue;
+                    }
                     return Err(Problem::Invalid);
                 }
             } else if field
@@ -84,7 +90,7 @@ impl Handshake {
                 return Err(Problem::Invalid);
             }
         }
-        let [Some(connection), Some(upgrade), Some(key), Some(b"13"), Some(protocol), watch, commands] =
+        let [Some(connection), Some(upgrade), Some(key), Some(b"13"), Some(protocol), watch, commands, detail] =
             values
         else {
             return Err(Problem::Invalid);
@@ -101,13 +107,19 @@ impl Handshake {
         if STANDARD.decode_slice(key, &mut nonce).ok() != Some(16) {
             return Err(Problem::Invalid);
         }
-        Ok(Self(key, watch == Some(b"1"), commands == Some(b"1")))
+        Ok(Self(
+            key,
+            watch == Some(b"1"),
+            commands == Some(b"1"),
+            !duplicate_detail && detail == Some(b"1"),
+        ))
     }
     pub(super) async fn accept(
         self,
         stream: &mut (impl AsyncWrite + Unpin),
         watch: bool,
         commands: bool,
+        detail: bool,
     ) -> io::Result<()> {
         let mut input = [0; 60];
         input[..24].copy_from_slice(&self.0);
@@ -125,7 +137,12 @@ impl Handshake {
         } else {
             ""
         };
-        let reply = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {value}\r\nSec-WebSocket-Protocol: {SUBPROTOCOL}\r\n{watch}{commands}\r\n");
+        let detail = if detail {
+            "Cassist-Library-Audio-Detail: 1\r\n"
+        } else {
+            ""
+        };
+        let reply = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {value}\r\nSec-WebSocket-Protocol: {SUBPROTOCOL}\r\n{watch}{commands}{detail}\r\n");
         stream.write_all(reply.as_bytes()).await?;
         stream.flush().await
     }
@@ -169,6 +186,7 @@ pub(super) struct Admission<'a> {
     connection_id: [u8; 16],
     watch: bool,
     commands: bool,
+    pub(super) detail: bool,
 }
 impl<'a> Admission<'a> {
     pub(super) fn new(
@@ -176,6 +194,7 @@ impl<'a> Admission<'a> {
         bearer: Secret,
         watch: bool,
         commands: bool,
+        detail: bool,
     ) -> Result<Self, Problem> {
         let mut authority = state.authority()?;
         let now = ClockSample::now()?;
@@ -186,6 +205,11 @@ impl<'a> Admission<'a> {
         let controller = user.authorize(Operation::ReadEngine)?.controller_id;
         let revision = user.binding_revision();
         let deadline = user.deadline().into();
+        let detail = detail
+            && state
+                .library
+                .as_ref()
+                .is_some_and(|library| library.detail_available(&user));
         let mut entries = state.app.0.lock().map_err(|_| Problem::Unavailable)?;
         if entries
             .iter()
@@ -217,6 +241,7 @@ impl<'a> Admission<'a> {
             connection_id: nonce,
             watch,
             commands,
+            detail,
         })
     }
     fn check(&self, state: &State) -> Result<(), Problem> {
@@ -500,6 +525,7 @@ fn command_rejection(id: u32, problem: Problem) -> String {
 enum AppOperation {
     Capabilities,
     Library(Browse),
+    Detail(String),
     Watch(WatchScope),
     Command(super::sessions::AppCommand),
 }
@@ -514,6 +540,7 @@ struct Request {
 // and releases the shared no-wait browse permit without a detached worker.
 enum Ready {
     Reply(String),
+    Library(String, Vec<Locator>, usize),
     Watch(WatchScope),
     Command(super::sessions::AppCommand),
 }
@@ -524,11 +551,21 @@ struct Pending<'a> {
     work: ReadWork<'a>,
 }
 
-async fn execute(state: &State, admission: &Admission<'_>, request: Request) -> Option<Ready> {
+async fn execute(
+    state: &State,
+    admission: &Admission<'_>,
+    request: Request,
+    locator: Option<Locator>,
+) -> Option<Ready> {
     if admission.check(state).is_err() {
         return None;
     }
     let id = request.id;
+    let binding = (
+        admission.controller,
+        admission.revision,
+        admission.connection_id,
+    );
     if Instant::now() >= request.deadline {
         return Some(Ready::Reply(error(id, "deadline_exceeded")));
     }
@@ -545,6 +582,9 @@ async fn execute(state: &State, admission: &Admission<'_>, request: Request) -> 
                 if admission.commands {
                     body["features"]["sessionCommands"] = body["features"]["queueEditing"].clone();
                 }
+                if admission.detail {
+                    body["features"]["libraryAudioDetail"] = json!("available");
+                }
                 return Some(Ready::Reply(
                     serde_json::to_string(&Reply::Result { id, body })
                         .expect("bounded capabilities"),
@@ -552,35 +592,30 @@ async fn execute(state: &State, admission: &Admission<'_>, request: Request) -> 
             }
             Err(problem) => problem,
         },
-        Ok(AppOperation::Library(op)) => {
-            match ws_library::dispatch(
-                state,
-                &admission.bearer,
-                (
-                    admission.controller,
-                    admission.revision,
-                    admission.connection_id,
-                ),
-                op,
-                request.deadline,
-            )
-            .await
-            {
-                Ok(body) => {
-                    // The shared projector bounds rows and lengths (e.g. 32
-                    // titles of at most 160 Unicode chars without JSON escapes).
-                    // Bound the entire reply to the body cap without a second buffer.
-                    let reply = serde_json::to_string(&Reply::Result { id, body })
-                        .expect("bounded library response");
-                    return Some(Ready::Reply(if reply.len() <= MAX_RESULT_BODY {
-                        reply
-                    } else {
-                        error(id, "unavailable")
-                    }));
+        Ok(AppOperation::Library(op)) => match ws_library::dispatch(
+            state,
+            &admission.bearer,
+            binding,
+            op,
+            request.deadline,
+            admission.detail,
+        )
+        .await
+        {
+            Ok(reply) => return Some(library_reply(id, reply)),
+            Err(problem) => problem,
+        },
+        Ok(AppOperation::Detail(_)) => match locator {
+            None => Problem::NotFound,
+            Some(locator) => {
+                match library::detail(state, &admission.bearer, binding, locator, request.deadline)
+                    .await
+                {
+                    Ok(reply) => return Some(library_reply(id, reply)),
+                    Err(problem) => problem,
                 }
-                Err(problem) => problem,
             }
-        }
+        },
     };
     let code = match problem {
         Problem::Unauthenticated => return None,
@@ -594,6 +629,20 @@ async fn execute(state: &State, admission: &Admission<'_>, request: Request) -> 
     };
     Some(Ready::Reply(error(id, code)))
 }
+fn library_reply(id: u32, reply: LibraryReply) -> Ready {
+    let text = serde_json::to_string(&Reply::Result {
+        id,
+        body: reply.body,
+    })
+    .expect("bounded library response");
+    if text.len() > MAX_RESULT_BODY {
+        return Ready::Reply(error(id, "unavailable"));
+    }
+    match reply.fence {
+        Some(account) => Ready::Library(text, reply.locators, account),
+        None => Ready::Reply(text),
+    }
+}
 enum Frame {
     Request(Request),
     Cancel(u32),
@@ -606,6 +655,7 @@ fn request(
     last: &mut u32,
     watch: bool,
     commands: bool,
+    detail: bool,
 ) -> Result<Frame, CloseCode> {
     use serde::de::DeserializeSeed;
     if !text.trim_ascii_start().starts_with('{') {
@@ -696,7 +746,11 @@ fn request(
                     Err("capability_unsupported")
                 }
             } else {
-                ws_library::parse(op.as_str(), value).map(AppOperation::Library)
+                if op == "library.detail" && detail {
+                    ws_library::parse_detail(value).map(AppOperation::Detail)
+                } else {
+                    ws_library::parse(op.as_str(), value).map(AppOperation::Library)
+                }
             };
             Ok(Frame::Request(Request {
                 id,
@@ -723,6 +777,7 @@ struct Timed<'a, S> {
     write_deadline: Option<Instant>,
     watch_fence: Option<ReleaseFence>,
     command_fence: Option<super::sessions::CommandFence>,
+    library_fence: Option<usize>,
 }
 impl<S: AsyncRead + Unpin> AsyncRead for Timed<'_, S> {
     fn poll_read(
@@ -776,6 +831,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Timed<'_, S> {
             this.write_deadline,
             this.watch_fence.as_ref(),
             this.command_fence.as_ref(),
+            this.library_fence,
         )?;
         Pin::new(&mut this.inner).poll_write(cx, buf)
     }
@@ -787,6 +843,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Timed<'_, S> {
             this.write_deadline,
             this.watch_fence.as_ref(),
             this.command_fence.as_ref(),
+            this.library_fence,
         )?;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
@@ -802,6 +859,7 @@ fn write_authority<'a>(
     deadline: Option<Instant>,
     watch: Option<&ReleaseFence>,
     command: Option<&super::sessions::CommandFence>,
+    library_account: Option<usize>,
 ) -> io::Result<std::sync::MutexGuard<'a, crate::lan::LanAuthority>> {
     let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "app authority ended");
     let mut authority = state.authority().map_err(|_| denied())?;
@@ -815,7 +873,7 @@ fn write_authority<'a>(
     {
         return Err(denied());
     }
-    if let Some(command) = command {
+    if command.is_some() || library_account.is_some() {
         let user = authority
             .authenticate(now, &admission.bearer)
             .map_err(|_| denied())?;
@@ -828,7 +886,12 @@ fn write_authority<'a>(
         {
             return Err(denied());
         }
-        command.check(state, &user).map_err(|_| denied())?;
+        if let Some(command) = command {
+            command.check(state, &user).map_err(|_| denied())?;
+        }
+        if let Some(account) = library_account {
+            library::check_account(state, &user, account).map_err(|_| denied())?;
+        }
     } else {
         authority.maintain(now).map_err(|_| denied())?;
         if !authority.has_binding(admission.controller, admission.revision) {
@@ -869,6 +932,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             write_deadline: None,
             watch_fence: None,
             command_fence: None,
+            library_fence: None,
         },
         Role::Server,
         Some(config),
@@ -896,6 +960,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     }
     let mut last = 0;
     let mut pending: Option<Pending<'_>> = None;
+    let mut locators = ws_library::Locators::default();
     let mut watches: [Option<ActiveWatch>; 2] = [None, None];
     let mut idle = IdleLimit::new(Instant::now());
     let mut per_second = 0;
@@ -929,7 +994,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 let code=match message {
                     Some(Ok(Message::Text(text)))=>{
                         let first=ws.get_mut().finish(); idle.activity(now);
-                        match request(text.as_str(),first,&mut last,admission.watch,admission.commands) {
+                        match request(text.as_str(),first,&mut last,admission.watch,admission.commands,admission.detail) {
                             Err(code)=>code,
                             Ok(Frame::Cancel(id))=>{
                                 if pending.as_ref().is_some_and(|r|r.id==id) {
@@ -942,7 +1007,8 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                                 if pending.is_some() {
                                     if !send(&mut ws,state,&admission,error(new.id,"rate_limited"),now+SEND_TIME).await {break;}
                                 } else {
-                                    pending=Some(Pending{id:new.id, deadline:new.deadline, work:Box::pin(execute(state,&admission,new))});
+                                    let locator = match &new.operation { Ok(AppOperation::Detail(id)) => locators.get(id, now), _ => None };
+                                    pending=Some(Pending{id:new.id, deadline:new.deadline, work:Box::pin(execute(state,&admission,new,locator))});
                                 }
                                 continue;
                             }
@@ -992,6 +1058,16 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 let result=if now>=request.deadline {error(request.id,"deadline_exceeded")} else { match ready {
                     None=>break,
                     Some(Ready::Reply(reply))=>reply,
+                    Some(Ready::Library(reply, staged, account))=>{
+                        // Staged locators are not searchable while the result is
+                        // flushing. A failed release closes the connection.
+                        ws.get_mut().library_fence=Some(account);
+                        if !send(&mut ws,state,&admission,reply,request.deadline.min(Instant::now()+SEND_TIME)).await {break;}
+                        ws.get_mut().library_fence=None;
+                        if admission.authorized(state, |user| library::check_account(state,user,account)).is_err() {break;}
+                        locators.publish(staged, Instant::now());
+                        continue;
+                    },
                     Some(Ready::Command(body))=>{
                         match admission.authorized(state, |user| super::sessions::app_command(
                             state, user, admission.controller, admission.connection_id, request.deadline.into_std(), body)) {

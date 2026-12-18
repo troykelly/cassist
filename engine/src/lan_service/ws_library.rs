@@ -2,11 +2,45 @@
 //! Map registered app bodies directly to typed local library reads, not HTTP.
 use super::{
     http::Problem,
-    library::{self, Browse},
+    library::{self, Browse, LibraryReply, Locator},
     State,
 };
 use crate::lan::{ControllerId, Secret};
 use serde::{Deserialize, Deserializer};
+use std::{collections::VecDeque, time::Duration};
+use tokio::time::Instant;
+
+#[derive(Default)]
+pub(super) struct Locators(VecDeque<(Instant, Locator)>);
+impl Locators {
+    const CAPACITY: usize = 128;
+    const AGE: Duration = Duration::from_secs(300);
+
+    fn expire(&mut self, now: Instant) {
+        while self.0.front().is_some_and(|(expires, _)| *expires <= now) {
+            self.0.pop_front();
+        }
+    }
+    pub(super) fn get(&mut self, id: &str, now: Instant) -> Option<Locator> {
+        self.expire(now);
+        self.0
+            .iter()
+            .find(|(_, v)| v.id == id)
+            .map(|(_, v)| v.clone())
+    }
+    pub(super) fn publish(&mut self, page: Vec<Locator>, now: Instant) {
+        self.expire(now);
+        for item in page {
+            if let Some(index) = self.0.iter().position(|(_, v)| v.id == item.id) {
+                self.0.remove(index);
+            }
+            if self.0.len() == Self::CAPACITY {
+                self.0.pop_front();
+            }
+            self.0.push_back((now + Self::AGE, item));
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,6 +59,18 @@ struct Children {
     item_id: String,
     #[serde(default, deserialize_with = "present_string")]
     after: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Detail {
+    item_id: String,
+}
+
+pub(super) fn parse_detail(body: &str) -> Result<String, &'static str> {
+    let detail: Detail = serde_json::from_str(body).map_err(|_| "invalid_request")?;
+    token(&detail.item_id, 22..=43)
+        .then_some(detail.item_id)
+        .ok_or("invalid_request")
 }
 fn present_string<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     String::deserialize(d).map(Some)
@@ -75,6 +121,15 @@ pub(super) async fn dispatch(
     binding: (ControllerId, u64, [u8; 16]),
     request: Browse,
     deadline: tokio::time::Instant,
-) -> Result<serde_json::Value, Problem> {
-    library::dispatch_scoped(state, bearer, Ok(request), Some(binding), Some(deadline)).await
+    detail: bool,
+) -> Result<LibraryReply, Problem> {
+    library::dispatch_scoped(
+        state,
+        bearer,
+        Ok(request),
+        Some(binding),
+        Some(deadline),
+        detail,
+    )
+    .await
 }

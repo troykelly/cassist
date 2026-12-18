@@ -6,8 +6,8 @@ use serde::{
 };
 
 use super::{
-    AudioTrack, Chapter, Client, Error, Id, Item, ItemKind, ItemRef, MediaType, Resume, Variant,
-    MAX_VIEWS,
+    AudioTrack, Chapter, Client, DirectAudio, Error, Id, Item, ItemKind, ItemRef, MediaType,
+    Resume, Variant, MAX_VIEWS,
 };
 
 #[derive(Deserialize)]
@@ -140,6 +140,7 @@ macro_rules! dto {
     };
 }
 dto!(Entry {});
+dto!(AudioDetail { overview: Option<String>, });
 dto!(Detail {
     overview: Option<String>,
     album: Option<String>,
@@ -255,6 +256,35 @@ impl Detail {
                 .into_iter()
                 .map(MediaSource::project)
                 .collect::<Result<_, _>>()?,
+        })
+    }
+}
+
+impl AudioDetail {
+    pub(super) fn project(
+        self,
+        client: &Client,
+        target: &DirectAudio,
+    ) -> Result<super::AudioDisplay, Error> {
+        if self.id != target.item.id || self.server_id.as_ref() != Some(&client.server) {
+            return Err(Error::Malformed);
+        }
+        if self.parent_id.is_none() {
+            return Err(Error::Unavailable);
+        }
+        if self.kind != Some(ItemKind::Audio)
+            || self.is_folder == Some(true)
+            || !matches!(self.media_type, None | Some(MediaType::Audio))
+            || self.parent_id.as_ref() != Some(&target.root.id)
+        {
+            return Err(Error::Scope);
+        }
+        validate_text(self.name.as_ref(), LABEL)?;
+        validate_text(self.overview.as_ref(), OVERVIEW)?;
+        Ok(super::AudioDisplay {
+            title: self.name,
+            overview: self.overview,
+            runtime_ticks: ticks(self.run_time_ticks),
         })
     }
 }
