@@ -10,6 +10,7 @@ import {inflateSync} from 'node:zlib';
 import {createHash} from 'node:crypto';
 import {gzipSync} from 'node:zlib';
 import {fileURLToPath} from 'node:url';
+import {chromiumLifecycle, connectChromium, stopChromium} from './chrome-ready.mjs';
 
 const sha256 = buffer => createHash('sha256').update(buffer).digest('hex');
 
@@ -33,23 +34,11 @@ server.listen(0, '127.0.0.1');
 await once(server, 'listening');
 const base = `http://127.0.0.1:${server.address().port}`;
 const browser = spawn(process.env.CHROMIUM || 'chromium', ['--headless', '--hide-scrollbars', '--disable-dev-shm-usage', '--disable-background-networking', '--no-first-run', '--no-default-browser-check', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], {stdio: ['ignore', 'ignore', 'pipe']});
-const done = once(browser, 'exit');
+const life = chromiumLifecycle(browser);
 let socket;
+let failure;
 try {
-  const endpoint = await new Promise((ok, fail) => {
-    let buffer = '';
-    const deadline = setTimeout(() => fail(new Error(`No DevTools endpoint: ${buffer}`)), 10000);
-    browser.on('error', e => { clearTimeout(deadline); fail(e); });
-    browser.once('exit', code => { clearTimeout(deadline); fail(new Error(`Chromium exit ${code}: ${buffer}`)); });
-    browser.stderr.on('data', chunk => {
-      buffer = (buffer + chunk).slice(-5000);
-      const url = buffer.match(/DevTools listening on (ws:\/\/[^\r\n]+)\r?\n/)?.[1];
-      if (url) { clearTimeout(deadline); ok(url); }
-    });
-  });
-  const [page] = await (await fetch(`${endpoint.replace(/^ws/, 'http').split('/devtools')[0]}/json/list`)).json();
-  socket = new WebSocket(page.webSocketDebuggerUrl);
-  await new Promise((ok, fail) => {socket.addEventListener('open', ok); socket.addEventListener('error', fail);});
+  socket = await connectChromium(profile, life);
   const commands = new Map();
   const events = new Map();
   const network = [];
@@ -224,13 +213,24 @@ try {
     }
   }
   console.log(JSON.stringify({...evidence,matrix:matrix.length}));
+} catch (error) {
+  failure = error;
+  throw error;
 } finally {
   socket?.close();
-  browser.kill();
-  await done;
   server.closeAllConnections();
   await new Promise(ok => server.close(ok));
-  await rm(profile, {recursive:true,force:true,maxRetries:5,retryDelay:100});
+  try {
+    if (!await stopChromium(browser, life)) {
+      browser.stderr.destroy();
+      browser.unref();
+      throw new Error('Chromium did not exit after TERM and KILL');
+    }
+    await rm(profile, {recursive:true,force:true,maxRetries:5,retryDelay:100});
+  } catch {
+    if (!failure) throw new Error('Chromium cleanup failed');
+    console.error('Chromium cleanup failed after an earlier failure');
+  }
 }
 
 // Check painted pixels, not just CSS boxes: RTL capture previously shifted the
