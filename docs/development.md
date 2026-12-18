@@ -29,7 +29,7 @@ The validation workflow needs none. Never inject credentials into PR builds.
 `bin/check` preserves the scaffold checks and runs the CalVer and Android
 version reservation tests, release authority, recovery and inventory tests, synthetic
 sync-lab tests, ARM lab Python unit tests, the offline Emby matrix checker and
-its tests, OpenAPI/generated-client contract tests, and remote control and
+its tests, OpenAPI/generated-client contract tests, and remote control, remote browse and
 telemetry Node tests. The Node tests use built-ins only and require a passing
 test in each suite. ARM lab benchmarks and hardware checks are not part of CI.
 
@@ -63,14 +63,15 @@ python3 -B -m unittest discover -s tools/arm-lab -v
 python3 -B docs/emby/check_parity.py
 python3 -B docs/emby/test_check_parity.py
 api/v1/tests/check
-node --test --test-forbid-only cloud/backend/remote-control/policy.test.mts cloud/telemetry/policy.test.mjs
+node --test --test-forbid-only cloud/backend/remote-control/policy.test.mts \
+  cloud/backend/remote-browse/protocol.test.mjs cloud/telemetry/policy.test.mjs
 cargo fmt --all -- --check
 cargo clippy --locked --offline --workspace --all-targets -- -D warnings
 cargo test --locked --offline --workspace
 cargo test --locked --offline --workspace --release
 ```
 
-The focused `node --test` command runs the two test files directly. Node can
+The focused `node --test` command runs the test files directly. Node can
 report an empty file as a passing file-level test. The root check uses the
 structured Node test runner's summary for each file to require actual passing
 tests. Use the root check for the full CI gate.

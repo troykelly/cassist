@@ -24,6 +24,9 @@ const MAX_VIEWS: usize = 256;
 const MAX_PAGE: u32 = 100;
 const MAX_OFFSET: u32 = 100_000;
 const MAX_SEARCH_SCALARS: usize = 128;
+/// A scoped search performs one extra verifiable read per returned row.
+pub const MAX_SEARCH_PAGE: u32 = 8;
+const MAX_ANCESTOR_BODY: u64 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -155,6 +158,8 @@ pub struct ItemRef {
     id: Id,
     kind: ItemKind,
     container: bool,
+    /// Original authorized view retained across nested physical references.
+    search_root: Option<Arc<Id>>,
     /// Set only when a typed series listing proves a season's series.
     verified_series: Option<Arc<Id>>,
 }
@@ -253,6 +258,20 @@ pub struct Page {
     pub next_offset: Option<u32>,
     /// Upstream indicated more rows, but further offset navigation is bounded.
     pub navigation_limited: bool,
+}
+
+impl wire::Envelope {
+    fn end_offset(&self, page: PageRequest) -> Result<u32, Error> {
+        let count = u32::try_from(self.items.len()).map_err(|_| Error::Limit)?;
+        if count > page.limit {
+            return Err(Error::Limit);
+        }
+        let end = page.offset + count;
+        if end > self.total_record_count || (count == 0 && end < self.total_record_count) {
+            return Err(Error::CatalogChanged);
+        }
+        Ok(end)
+    }
 }
 
 /// One privately provisioned endpoint and Emby user. The trusted caller must
@@ -396,6 +415,11 @@ impl Client {
             .map(|item| Library {
                 reference: ItemRef {
                     scope: self.scope.clone(),
+                    search_root: matches!(
+                        item.kind,
+                        Some(ItemKind::Folder | ItemKind::CollectionFolder)
+                    )
+                    .then(|| Arc::new(item.id.clone())),
                     id: item.id,
                     kind: item.kind.unwrap_or(ItemKind::Other),
                     container: true,
@@ -423,20 +447,104 @@ impl Client {
         &self,
         parent: &ItemRef,
         term: &str,
-        _page: PageRequest,
+        page: PageRequest,
     ) -> Result<Page, Error> {
         self.check_ref(parent, true)?;
         // Match the v1 library-search contract: Unicode scalar count,
         // non-blank, no C0 or DEL. C1 is not reserved by that contract.
-        if term.trim().is_empty()
+        if page.limit > MAX_SEARCH_PAGE
+            || term.trim().is_empty()
             || term.chars().take(MAX_SEARCH_SCALARS + 1).count() > MAX_SEARCH_SCALARS
             || term.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
         {
             return Err(Error::Input);
         }
-        // ParentId on a recursive query does not prove ancestry in its rows.
-        // No approved membership query or response projection proves scope.
-        Err(Error::Unsupported)
+        let root = parent.search_root.as_deref().ok_or(Error::Unsupported)?;
+        let _permit = self.enter()?;
+        let mut url = self.user_route(&["Items"]);
+        url.query_pairs_mut()
+            .append_pair("ParentId", parent.id.as_str())
+            .append_pair("SearchTerm", term)
+            .append_pair("Recursive", "true")
+            .append_pair("StartIndex", &page.offset.to_string())
+            .append_pair("Limit", &page.limit.to_string())
+            .append_pair("Fields", "ParentId")
+            .append_pair("EnableImages", "false")
+            .append_pair("EnableUserData", "true")
+            .append_pair("GroupItemsIntoCollections", "false")
+            .append_pair("SortBy", "SortName")
+            .append_pair("SortOrder", "Ascending");
+        tokio::time::timeout(self.wait, async {
+            self.check_identity().await?;
+            let mut views_url = self.user_route(&["Views"]);
+            views_url
+                .query_pairs_mut()
+                .append_pair("IncludeExternalContent", "false");
+            let views: wire::Envelope = self.get(&views_url, &self.token, MAX_BODY).await?;
+            if usize::try_from(views.total_record_count).ok() != Some(views.items.len()) {
+                return Err(Error::CatalogChanged);
+            }
+            wire::validate_items(&views.items, &self.server)?;
+            if !views.items.iter().any(|item| {
+                &item.id == root
+                    && matches!(
+                        item.kind,
+                        Some(ItemKind::Folder | ItemKind::CollectionFolder)
+                    )
+            }) {
+                return Err(Error::Scope);
+            }
+            let result: wire::Envelope = self.get(&url, &self.token, MAX_BODY).await?;
+            let end = result.end_offset(page)?;
+            wire::validate_items(&result.items, &self.server)?;
+            if result.items.is_empty() && &parent.id != root {
+                self.ancestors(&parent.id).await?.prove(
+                    &parent.id,
+                    None,
+                    root,
+                    root,
+                    &self.server,
+                )?;
+            }
+            for row in &result.items {
+                if row.id == parent.id || &row.id == root {
+                    return Err(Error::Scope);
+                }
+                self.ancestors(&row.id).await?.prove(
+                    &row.id,
+                    row.parent_id.as_ref(),
+                    &parent.id,
+                    root,
+                    &self.server,
+                )?;
+            }
+            let extra = end < result.total_record_count;
+            Ok(Page {
+                items: result
+                    .items
+                    .into_iter()
+                    .map(|item| {
+                        let mut item = item.project(&self.scope);
+                        if item.reference.kind == ItemKind::Folder {
+                            item.reference.search_root = parent.search_root.clone();
+                        }
+                        item
+                    })
+                    .collect(),
+                reported_total: result.total_record_count,
+                next_offset: (extra && end <= MAX_OFFSET).then_some(end),
+                navigation_limited: extra && end > MAX_OFFSET,
+            })
+        })
+        .await
+        .map_err(|_| Error::Transport(url_source::Error::Timeout))?
+    }
+
+    async fn ancestors(&self, id: &Id) -> Result<wire::Ancestors, Error> {
+        let mut url = self.route(&["Items", id.as_str(), "Ancestors"]);
+        url.query_pairs_mut()
+            .append_pair("UserId", self.user.as_str());
+        self.get(&url, &self.token, MAX_ANCESTOR_BODY).await
     }
 
     /// Discover BoxSet records with a proven direct physical parent.
@@ -468,6 +576,9 @@ impl Client {
             return Err(Error::Malformed);
         }
         let mut detail = detail.project(self)?;
+        if detail.item.reference.kind == item.kind {
+            detail.item.reference.search_root = item.search_root.clone();
+        }
         if let Some(series) = &item.verified_series {
             if detail.item.reference.kind != ItemKind::Season {
                 return Err(Error::Malformed);
@@ -522,18 +633,12 @@ impl Client {
             }
         }
         let _permit = self.enter()?;
+        let result: wire::Envelope = self.read(url).await?;
+        let end = result.end_offset(page)?;
         let wire::Envelope {
             items,
             total_record_count,
-        } = self.read(url).await?;
-        let count = u32::try_from(items.len()).map_err(|_| Error::Limit)?;
-        if count > page.limit {
-            return Err(Error::Limit);
-        }
-        let end = page.offset + count;
-        if end > total_record_count || (count == 0 && end < total_record_count) {
-            return Err(Error::CatalogChanged);
-        }
+        } = result;
         wire::validate_items(&items, &self.server)?;
         let mut unsupported = false;
         for row in &items {
@@ -557,6 +662,11 @@ impl Client {
                 .into_iter()
                 .map(|item| {
                     let mut item = item.project(&self.scope);
+                    if let Listing::Children(parent) = listing {
+                        if item.reference.kind == ItemKind::Folder {
+                            item.reference.search_root = parent.search_root.clone();
+                        }
+                    }
                     item.reference.verified_series = verified_series.clone();
                     item
                 })
@@ -596,21 +706,26 @@ impl Client {
         // Limit the whole operation, not one timeout per hop. Never follow
         // addresses reported by the server, even in this public response.
         tokio::time::timeout(self.wait, async {
-            let info: wire::Identity = self
-                .get(
-                    &self.route(&["System", "Info", "Public"]),
-                    &PrivateHeaders::default(),
-                    MAX_IDENTITY_BODY,
-                )
-                .await?;
-            if info.id != self.server {
-                self.revoked.store(true, Ordering::Relaxed);
-                return Err(Error::IdentityChanged);
-            }
+            self.check_identity().await?;
             self.get(&url, &self.token, MAX_BODY).await
         })
         .await
         .map_err(|_| Error::Transport(url_source::Error::Timeout))?
+    }
+
+    async fn check_identity(&self) -> Result<(), Error> {
+        let info: wire::Identity = self
+            .get(
+                &self.route(&["System", "Info", "Public"]),
+                &PrivateHeaders::default(),
+                MAX_IDENTITY_BODY,
+            )
+            .await?;
+        if info.id != self.server {
+            self.revoked.store(true, Ordering::Relaxed);
+            return Err(Error::IdentityChanged);
+        }
+        Ok(())
     }
 
     async fn get<T: DeserializeOwned>(

@@ -21,7 +21,8 @@ import httpx
 from cassist_local_client import AuthenticatedClient, Client
 from cassist_local_client.api.default import (apply_session_command, create_session, delete_session,
                                               exchange_pairing_grant, get_capabilities, get_now_playing,
-                                              get_session, get_session_changes, list_sessions)
+                                              get_session, get_session_changes, list_sessions,
+                                              list_library_providers, list_provider_libraries, list_library_children)
 from cassist_local_client.models.create_session import CreateSession
 from cassist_local_client.models.enqueue import Enqueue
 from cassist_local_client.models.pairing_request import PairingRequest
@@ -104,6 +105,67 @@ def compiled_fixture():
 
 
 class GeneratedServiceClient(unittest.TestCase):
+    def test_compiled_provider_roots_and_children(self):
+        with subprocess.Popen([compiled_fixture(), 'generated_client_loopback_fixture', '--ignored', '--exact', '--nocapture'],
+                              env={**os.environ, 'CASSIST_SYNTHETIC_CLIENT_TEST': '1', 'CASSIST_SYNTHETIC_LIBRARY': '1'},
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0) as child:
+            try:
+                envelope64, cert64 = read_frame(child, b'FIXTURE ').decode().split(' ')
+                envelope, leaf = json.loads(decode(envelope64)), decode(cert64)
+                origin = envelope['origin']
+                token = None
+
+                def call(endpoint, path, request, *, method='get', **params):
+                    return checked_call({'path': path, 'method': method, 'request': request},
+                                        endpoint.sync_detailed, AuthenticatedClient if token else Client,
+                                        origin=origin, token=token,
+                                        verified_transport=FixtureTransport(origin, envelope['spkiSha256'], leaf),
+                                        **params)
+
+                nonce = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip('=')
+                token = call(exchange_pairing_grant, '/v1/pairing', {}, method='post',
+                             body=PairingRequest(grant=envelope['grant'], retry_nonce=nonce)).parsed.access_token
+                caps = call(get_capabilities, '/v1/capabilities', {}).parsed
+                self.assertEqual(caps.features.to_dict()['providerLibrary'], 'available')
+                providers = call(list_library_providers, '/v1/providers', {}).parsed.providers
+                self.assertEqual({p.kind.value for p in providers}, {'audiobookshelf', 'emby'})
+                for provider in providers:
+                    roots = call(list_provider_libraries, '/v1/providers/{providerId}/libraries',
+                                 {'path': {'providerId': provider.id}}, provider_id=provider.id).parsed
+                    self.assertEqual(len(roots.items), 1)
+                    root = roots.items[0].id
+                    spec = '/v1/library/items/{itemId}/children'
+                    req = {'path': {'itemId': root}}
+                    first = call(list_library_children, spec, req, item_id=root)
+                    self.assertNotIn(b'fixture.invalid', first.content)
+                    self.assertNotIn(b'abs-root', first.content)
+                    self.assertNotIn(b'emby-root', first.content)
+                    data = first.parsed
+                    self.assertTrue(all(row.artwork_id is None for row in data.items))
+                    if provider.kind.value == 'emby':
+                        self.assertEqual({i.kind.value for i in data.items}, {'song', 'folder'})
+                        self.assertIsNone(data.next_cursor)
+                        continue
+                    self.assertEqual(len(data.items), 32)
+                    query = {**req, 'query': {'after': data.next_cursor}}
+                    second = call(list_library_children, spec, query, item_id=root, after=data.next_cursor).parsed
+                    self.assertEqual(len(second.items), 1)
+                    self.assertIsNone(second.next_cursor)
+                    self.assertNotIn(second.items[0].id, {i.id for i in data.items})
+                    child.stdin.write(b'mutate\n')
+                    read_frame(child, b'MUTATED')
+                    stale = call(list_library_children, spec, query, item_id=root, after=data.next_cursor)
+                    self.assertEqual(stale.status_code, 410)
+                child.stdin.write(b'revoke\n')
+                read_frame(child, b'REVOKED')
+                self.assertEqual(call(list_library_providers, '/v1/providers', {}).status_code, 401)
+                child.stdin.write(b'stop\n')
+                self.assertEqual(child.wait(timeout=10), 0)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=10)
+
     def test_compiled_session_create_edit_changes_and_retire(self):
         with subprocess.Popen([compiled_fixture(), 'generated_client_loopback_fixture', '--ignored', '--exact', '--nocapture'],
                               env={**os.environ, 'CASSIST_SYNTHETIC_CLIENT_TEST': '1', 'CASSIST_SYNTHETIC_SESSIONS': '1'},

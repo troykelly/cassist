@@ -28,8 +28,27 @@ Final binary/archive names and link evidence, toolchain/runtime/OS libraries, na
 - The sole supported Cargo `links` entry for inventory purposes is `ring@0.17.14`, pinned to its audited checksum and exact `ring_core_0_17_14_` value. Both **Apache-2.0 AND ISC** must be preserved. Notices also include the BoringSSL/ISC selection sources, nested once_cell and Fiat Crypto license texts; source packages contain further per-file attributions. The report hashes candidate native inputs including C, headers, target-specific pregenerated assembly/objects, and vendored inputs. Presence in a crate does not make a Windows object, test, or other inactive file a shipped dependency. The registry package refers to a Fiat Crypto `AUTHORS` file it does not include, and the crate's VCS info marks its source dirty; do not substitute an unverified upstream tag/branch for the packaged bytes or invent attribution.
 - The ring native status remains **unverified** and overall release rights remain **blocked**. Before binary redistribution, resolve missing vendored attribution and preserve applicable per-file notices; record the active target-specific native sources, compiler/assembler/archiver and sysroot, generated and static archive members and hashes, final links and system/runtime evidence. Verify actual intended hosts and signed package contents. No checksum-only result here grants native rights or attests which objects were linked.
 
+## JPEG source evidence only
+
+The exact `zune-jpeg@0.5.17` and `zune-core@0.5.5` archive pins select the
+packaged MIT text and preserve all three packaged alternatives. No vendored
+dependency source, binary, release package or distribution permission is
+provided. The JPEG SBOM entry and notice report explicitly block redistribution:
+the pinned [decoder source](https://github.com/etemesi254/zune-image/tree/eea06300e1f50ad31f7ca8e3ee99a936d2e6d18c/crates/zune-jpeg/src)
+credits stb-derived code in `bitstream.rs`, `mcu.rs`, and `worker.rs`, but no
+separate stb terms are packaged. The [stb repository](https://github.com/nothings/stb/blob/master/LICENSE)
+currently offers MIT (Sean Barrett) and a public-domain alternative; that does
+not establish the exact revision, applicable terms or attribution for the
+code in this archive. Preserve in-source credits, resolve exact provenance
+with upstream, and independently verify obligations and notices before source
+or binary redistribution. Source checksum evidence does not waive this gate.
+
 ## LAN closure: exact upstream texts and the memchr selection
 
 The `asn1-rs-impl@0.2.0` registry package is a host proc macro. Its manifest declares legacy `MIT/Apache-2.0` but its archive omits both license files. The locked archive identifies upstream [revision `a20e5f7`, path `impl`](https://github.com/rusticata/asn1-rs/tree/a20e5f7319c896737ad0f2557037817b91ad854f/impl). We verified the exact upstream Git tree and raw blobs: its complete `impl` file set (`Cargo.toml`, `src/lib.rs`, `tests/test_oid.rs`) matched the registry archive's original manifest and source/test bytes. This revision's repository root contains `LICENSE-MIT` and `LICENSE-APACHE`, with no `impl`-specific replacement. Both exact upstream texts are tracked under `upstream/asn1-rs-impl-0.2.0`; the SBOM distinguishes these texts from registry archive notices and records their revision and SHA-256 digests. The generator checks the archive checksum, VCS metadata, source correspondence, and both verbatim license files offline from the candidate commit. It selects MIT. This is not a waiver or general fallback for missing notices.
 
 For `memchr@2.8.4`, only its exact pinned `Unlicense OR MIT` declaration with `LICENSE-MIT` selected is recognised; `COPYING` and `UNLICENSE` are still retained. Unlicense is not a generally supported selection. The other legacy slash declarations for `minimal-lexical` and `rusticata-macros` include both texts in their archives. These are source obligations, not release approval.
+
+## Artwork closure: narrowly pinned MIT selections
+
+The [engine artwork increment](../../engine/artwork.md) adds nine active registry packages to the LAN source closure. Only the exact pinned `adler2@2.0.1` declaration `0BSD OR MIT OR Apache-2.0`, and `miniz_oxide@0.8.9` and `miniz_oxide@0.9.1` declarations `MIT OR Zlib OR Apache-2.0`, receive the explicit MIT-only selection rule. All packaged alternative notices remain mandatory. Neither 0BSD nor Zlib becomes a generally selectable licence. The lock-only `zlib-rs` is inactive for these default-feature builds. The policy covers the exact 115-crate source union on the development host; final binary evidence and provider artwork rights remain separate.

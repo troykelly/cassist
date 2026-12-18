@@ -6,6 +6,7 @@
 
 mod http;
 mod identity;
+mod library;
 mod sessions;
 
 use self::{http::Problem, identity::Identity};
@@ -13,6 +14,7 @@ use crate::lan::{
     AccessList, ClockSample, ControllerId, GrantId, LanAuthority, PairingError, Permission,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+pub use library::{LibraryAccount, LibraryAdapter, LibraryCatalog};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Serialize;
 pub use sessions::SessionCatalog;
@@ -60,6 +62,7 @@ struct State {
     instance: String,
     authority: Mutex<LanAuthority>,
     sessions: Option<Mutex<sessions::Sessions>>,
+    library: Option<library::Library>,
 }
 
 impl State {
@@ -97,7 +100,7 @@ impl LocalService {
         leaf: CertificateDer<'static>,
         key: PrivateKeyDer<'static>,
     ) -> io::Result<Self> {
-        Self::start_inner(listener, origin, leaf, key, None)
+        Self::start_with_catalogs(listener, origin, leaf, key, None, None)
     }
 
     /// Opt in with an immutable catalogue resolved by the engine owner. Only
@@ -109,15 +112,19 @@ impl LocalService {
         key: PrivateKeyDer<'static>,
         catalog: SessionCatalog,
     ) -> io::Result<Self> {
-        Self::start_inner(listener, origin, leaf, key, Some(catalog))
+        Self::start_with_catalogs(listener, origin, leaf, key, Some(catalog), None)
     }
 
-    fn start_inner(
+    /// Explicitly enable bounded in-process session and/or library readers.
+    /// Library credentials and origins are already provisioned on the adapters;
+    /// a listener never accepts provider configuration from the wire.
+    pub fn start_with_catalogs(
         listener: TcpListener,
         origin: &str,
         leaf: CertificateDer<'static>,
         key: PrivateKeyDer<'static>,
         catalog: Option<SessionCatalog>,
+        library: Option<LibraryCatalog>,
     ) -> io::Result<Self> {
         let address = listener.local_addr()?;
         // rustls own session key formats may not wipe on Drop. Protect the
@@ -133,6 +140,7 @@ impl LocalService {
             sessions: catalog
                 .map(|catalog| sessions::Sessions::new(catalog, instance).map(Mutex::new))
                 .transpose()?,
+            library: library.map(LibraryCatalog::into_inner),
             authority: Mutex::new(
                 ClockSample::now()
                     .and_then(LanAuthority::start)

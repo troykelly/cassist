@@ -2,6 +2,9 @@
 
 This is a supplemental [OpenAPI 3.1 contract](openapi.json), not a server or a replacement for [local v1](../v1/README.md). The [v1 library resolver](../v1/library.md) still produces an ordinary queueable source without a start offset. V1 `play` of a new selection still starts at zero. Do not implement this operation as v1 `play` followed by `seek`, nor as a new v1 command.
 
+Follow [app WSS routing](../../docs/ws-routing.md) for app transport. The HTTP
+mapping below does not allow REST fallback or relaxing atomicity on reconnect.
+
 ## Negotiate and select
 
 1. On the same trusted, pinned local HTTPS origin and with the same v1 bearer credential, read `GET /v2/capabilities`. A missing route, absent/unknown state, or `unsupported` disables the action. `unavailable` is temporary; refresh after reconnect or `Retry-After`. `available` does not grant permission or guarantee support for this particular media selection. Never infer v2 availability from v1 or fall back to a non-atomic operation. Refresh capability when the engine instance changes.
