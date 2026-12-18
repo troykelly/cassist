@@ -36,6 +36,29 @@ function published(index, req) {
   return handle;
 }
 
+test('joined lookup is one statement with two keyed searches and never hides blocked/malformed or failed storage', () => {
+  const { db, index, calls } = setup();
+  const req = request(42);
+  assert.deepEqual(index.lookupOutcome(req.index, 1, 100), {kind:'confirmedAbsent'});
+  assert.deepEqual(calls, [queries.lookupState]);
+  const plan = db.prepare(`EXPLAIN QUERY PLAN ${queries.lookupState}`).all(1, 1, req.index).map(x=>x.detail);
+  assert.equal(plan.length,2);
+  assert.match(plan[0], /SEARCH b USING INTEGER PRIMARY KEY/);
+  assert.match(plan[1], /SEARCH d USING INDEX .*generation=\? AND idx=\?.*LEFT-JOIN/);
+  assert.deepEqual(index.lookupOutcome(req.index, 2, 100), {kind:'blocked'});
+  const h = index.reserve(req);
+  assert.deepEqual(index.lookupOutcome(req.index, 1, 100), {kind:'blocked'});
+  assert.equal(index.publish(h,descriptor(req),req.maxStoredBytes,100),true);
+  assert.equal(index.lookupOutcome(req.index, 1, 100).kind,'hit');
+  assert.deepEqual(index.lookupOutcome(req.index, 1, req.rightsUntil), {kind:'blocked'});
+  db.prepare("UPDATE art_descriptor SET digest='malformed'").run();
+  assert.deepEqual(index.lookupOutcome(req.index, 1, 100), {kind:'blocked'});
+  db.exec('DELETE FROM art_budget');
+  assert.throws(()=>index.lookupOutcome(req.index, 1, 100),/not initialized/);
+  db.exec('DROP TABLE art_descriptor');
+  assert.throws(()=>index.lookupOutcome(req.index, 1, 100),/no such table/);
+});
+
 test('signed descriptor remains opaque; fenced lookup costs two exact reads, idle costs zero', () => {
   const { db, storage, index, calls } = setup();
   const req = request(1);

@@ -51,6 +51,11 @@ function binding(state, request, now) {
   return Object.freeze(scope);
 }
 
+// Pure admission check for a privately parsed request; not an authority grant.
+export function admissionScope(request, state, now) {
+  return binding(state, request, now);
+}
+
 // A lookup is not permission to decrypt. Re-open on any invalidation. The
 // adapter must supply fresh state under its revocation fence at each step.
 export async function openLookup(input, state, key, now, installPrivate) {
@@ -178,7 +183,7 @@ export async function openLookup(input, state, key, now, installPrivate) {
           return decided === true && !failed;
         };
         if (bridge) {
-          if (bridge.fence(commit) !== true) return abort();
+          if (bridge.fence(commit, phase, phase === 'release' ? owned.byteLength : 0, expected.expiresAt) !== true) return abort();
         } else {
           const { snapshot, when } = read();
           if (!commit(snapshot, when)) return abort();
