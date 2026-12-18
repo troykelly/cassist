@@ -32,7 +32,7 @@ const ARMED: u8 = 4;
 pub struct HandoffFence(AtomicU8);
 
 impl HandoffFence {
-    pub(super) fn revoked(&self) -> bool {
+    pub(crate) fn revoked(&self) -> bool {
         self.0.load(Ordering::Acquire) & REVOKED != 0
     }
 

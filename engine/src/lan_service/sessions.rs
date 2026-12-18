@@ -185,6 +185,7 @@ struct Receipt {
     kind: Committed,
     view: u64,
     socket: Option<[u8; 16]>,
+    graph: Option<Box<str>>,
 }
 
 const _: () = assert!(std::mem::size_of::<Receipt>() + 32 <= 4096);
@@ -193,6 +194,9 @@ const _: () = assert!(std::mem::size_of::<Receipt>() + 32 <= 4096);
 enum Committed {
     Created,
     Edited(u64),
+    /// Private stream acceptance is never a wire receipt.
+    #[allow(dead_code)] // Internal start is composed by the owner fixture only.
+    Started(u64),
     Deleted,
     /// An admitted WSS key is consumed even if CAS or staging rejects it.
     Rejected,
@@ -252,10 +256,28 @@ pub(super) struct Sessions {
 }
 
 pub(super) mod watch;
-// Dormant until a composed physical owner can reserve the entire commit.
+// Private owner only; no inbound dispatcher can start a stream.
 mod intent;
 
 impl Sessions {
+    fn authorize_receipt_refs(
+        &self,
+        user: &Authenticated<'_>,
+        old: &Receipt,
+    ) -> Result<(), Problem> {
+        self.authorize(user, old.refs, None, true)?;
+        if let Some(graph) = old.graph.as_deref() {
+            user.authorize(Operation::ReadGraph {
+                graph,
+                scope: Scope {
+                    targets: &[],
+                    sources: &[],
+                    graphs: &[graph],
+                },
+            })?;
+        }
+        Ok(())
+    }
     pub(super) fn new(catalog: SessionCatalog, instance: [u8; 16]) -> std::io::Result<Self> {
         let mut cursor_key = zeroize::Zeroizing::new([0; 32]);
         getrandom::fill(&mut *cursor_key)
@@ -487,11 +509,19 @@ impl Sessions {
             .iter()
             .map(|e| json!({"id":e.id,"sourceId":self.catalog.sources[e.source]}))
             .collect();
-        json!({"id":s.id,"targetSetId":self.catalog.targets[s.target],"commandedState":"stopped","activeEntryId":null,"contentGeneration":null,"controlAllowed":hint,"queue":entries,"cursor":cursor(&self.cursor_key, &s.id, controller, s.revision)})
+        let (state, entry, generation) = Self::commanded(s);
+        json!({"id":s.id,"targetSetId":self.catalog.targets[s.target],"commandedState":state,"activeEntryId":entry,"contentGeneration":generation,"controlAllowed":hint && s.active.is_none(),"queue":entries,"cursor":cursor(&self.cursor_key, &s.id, controller, s.revision)})
     }
 
     fn status_projection(s: &Session, revision: &str) -> serde_json::Value {
-        json!({"sessionId":s.id,"controlRevision":revision,"commandedState":"stopped","activeEntryId":null,"contentGeneration":null,"presentation":{"state":"unknown"}})
+        let (state, entry, generation) = Self::commanded(s);
+        json!({"sessionId":s.id,"controlRevision":revision,"commandedState":state,"activeEntryId":entry,"contentGeneration":generation,"presentation":{"state":"unknown"}})
+    }
+
+    fn commanded(s: &Session) -> (&'static str, Option<&str>, Option<&str>) {
+        s.active.as_ref().map_or(("stopped", None, None), |a| {
+            ("playing", Some(&a.entry), Some(&a.generation))
+        })
     }
 
     fn write(&mut self, ctx: &Request<'_>, write: Write<'_>) -> Result<WriteResult, Problem> {
@@ -594,7 +624,7 @@ impl Sessions {
         let digest: [u8; 32] = Sha256::digest(encode.map_err(|_| Problem::Unavailable)?).into();
         if let Some(old) = self.receipt(controller, key) {
             self.authorize_existing(user, controller, &old.id, None, true)?;
-            self.authorize(user, old.refs, None, true)?;
+            self.authorize_receipt_refs(user, old)?;
             return if app.is_none() && old.socket.is_none() && old.binding == digest {
                 Ok(WriteResult {
                     id: old.id.clone(),
@@ -630,6 +660,7 @@ impl Sessions {
                 kind: Committed::Rejected,
                 view,
                 socket: Some(socket),
+                graph: None,
             });
         }
         if let Some(index) = index {
@@ -673,6 +704,12 @@ impl Sessions {
                 (s.id.clone(), Committed::Edited(s.revision))
             }
             Write::Delete(_) => {
+                if self.control.sessions[index.ok_or(Problem::NotFound)?]
+                    .active
+                    .is_some()
+                {
+                    return Err(Problem::InvalidState);
+                }
                 let deleted = self
                     .control
                     .sessions
@@ -702,6 +739,7 @@ impl Sessions {
             kind,
             view,
             socket: app.map(|(socket, _, _)| socket),
+            graph: None,
         };
         if app.is_some() {
             *self.receipts.back_mut().expect("reserved key") = receipt;
@@ -789,7 +827,7 @@ impl Committed {
                     body: Vec::new(),
                 })
             }
-            Self::Rejected => return Err(Problem::IdempotencyConflict),
+            Self::Rejected | Self::Started(_) => return Err(Problem::IdempotencyConflict),
         };
         Reply::json(
             status,

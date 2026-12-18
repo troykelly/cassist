@@ -53,7 +53,7 @@ impl Id {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 struct Basis {
     binding: Binding,
     controller: ControllerId,
@@ -77,6 +77,7 @@ pub(super) struct Slot {
 
 /// One caller holds the real authority and Sessions locks in canonical order.
 /// Capture only a current v1 tag; v2 proof/selection semantics are not modeled.
+#[derive(Clone, Copy)]
 pub(super) struct Capture<'a> {
     pub(super) binding: Binding,
     pub(super) session: &'a str,
