@@ -11,6 +11,7 @@ const MAX_GRAPH_BODY: usize = 24 * 1024;
 const MAX_FIELDS: usize = 32;
 const MAX_TARGET: usize = 1024;
 
+#[cfg_attr(test, derive(Debug))]
 pub(super) enum Problem {
     Invalid,
     Unauthenticated,

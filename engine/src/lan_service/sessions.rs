@@ -252,6 +252,8 @@ pub(super) struct Sessions {
 }
 
 pub(super) mod watch;
+// Dormant until a composed physical owner can reserve the entire commit.
+mod intent;
 
 impl Sessions {
     pub(super) fn new(catalog: SessionCatalog, instance: [u8; 16]) -> std::io::Result<Self> {
