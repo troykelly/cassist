@@ -35,8 +35,8 @@ fallback, or arbitrary system workerd installation):
 node cloud/backend/native-do/run.mjs /absolute/verified/workerd /absolute/verified/workerd.capnp
 ```
 
-The latter checks native ELF architecture, exact runtime date and schema hash;
-it cannot prove the origin of a supplied binary. Archive verification in the
+The latter checks exact binary and schema SHA-256 hashes, ELF architecture
+and runtime date. Archive verification in the
 first command is mandatory in hosted CI. Neither tool or artifact is included
 in release payloads or retained for reuse/distribution by this test.
 

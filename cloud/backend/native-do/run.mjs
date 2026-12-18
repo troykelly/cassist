@@ -9,15 +9,19 @@ import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {once} from 'node:events';
-import {compatibilityDate, runtimeVersion, schemaHash} from './pin.mjs';
+import {binaryHash, compatibilityDate, runtimeVersion, schemaHash} from './pin.mjs';
 
 const [binary, schema] = process.argv.slice(2);
 assert.ok(process.platform === 'linux' && ['x64','arm64'].includes(process.arch), 'Linux x64/ARM64 only');
 assert.ok(process.argv.length===4 && isAbsolute(binary) && isAbsolute(schema), 'supply absolute verified binary and schema paths');
 assert.equal(createHash('sha256').update(await readFile(schema)).digest('hex'),schemaHash,'official schema');
-const header = (await readFile(binary)).subarray(0,64);
-assert.deepEqual([...header.subarray(0,6)],[127,69,76,70,2,1],'64-bit little-endian ELF');
-assert.equal(header.readUInt16LE(18),process.arch==='arm64'?183:62,'native architecture');
+async function validateBinary() {
+  const bytes = await readFile(binary);
+  assert.equal(createHash('sha256').update(bytes).digest('hex'),binaryHash(process.arch),'official binary');
+  assert.deepEqual([...bytes.subarray(0,6)],[127,69,76,70,2,1],'64-bit little-endian ELF');
+  assert.equal(bytes.readUInt16LE(18),process.arch==='arm64'?183:62,'native architecture');
+}
+await validateBinary();
 const root = fileURLToPath(new URL('../../../',import.meta.url));
 const files = ['cloud/backend/native-do/fixture.mjs', 'cloud/backend/remote-browse-wss/tenant.mjs',
   'cloud/backend/remote-browse-wss/authority.mjs','cloud/backend/remote-browse-wss/relay.mjs',

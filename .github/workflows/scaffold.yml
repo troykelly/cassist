@@ -131,6 +131,7 @@ jobs:
       - name: Check repository and run synthetic tests
         run: bin/check
       - name: Qualify native Durable Object hibernation and SQLite
+        timeout-minutes: 5
         shell: bash
         run: |
           set -euo pipefail

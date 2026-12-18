@@ -17,8 +17,8 @@ const maximum = 192*1024*1024;
 const temp = await mkdtemp(join(tmpdir(),'cassist-workerd-package-'));
 const minimalEnv = {HOME:temp,TMPDIR:temp,LANG:'C',PATH:'/usr/bin:/bin'};
 
-// npm archives use ustar; reject archive tricks and never extract a path tree.
-// Inspect headers and take only the exact requested regular member (once).
+// Read the literal ustar header fields in the integrity-verified archives.
+// Never extract a tree or interpret extension or link metadata.
 function member(source, wanted) {
   let match, n=0;
   const text = (offset,length)=>source.subarray(offset,offset+length).toString('utf8').split('\0')[0];
@@ -30,8 +30,7 @@ function member(source, wanted) {
     const size = Number.parseInt(sizeText,8), extent = n+512+size;
     assert.ok(Number.isSafeInteger(extent) && extent<=source.length);
     const full = prefix?`${prefix}/${name}`:name;
-    // Metadata headers aren't needed or interpreted. Disallow aliases to the
-    // extracted member and reject nonregular target entries.
+    // Only the exact literal name can select bytes for a fixed output path.
     if (full===wanted) {
       assert.ok(match===undefined && (header[156]===0 || header[156]===48),'duplicate or nonregular archive member');
       match = source.subarray(n+512,extent);
@@ -46,9 +45,9 @@ try {
   for (const spec of archives(process.arch)) {
     const file = join(temp,`${spec.file}.tgz`);
     execFileSync('/usr/bin/curl',['--disable','--fail','--silent','--show-error','--proto','=https','--max-redirs','0','--max-time','90',
-      '--max-filesize',String(maximum),'--output',file,archiveUrl(spec.name)],{env:minimalEnv,timeout:95_000,stdio:'inherit'});
+      '--max-filesize',String(spec.size),'--output',file,archiveUrl(spec.name)],{env:minimalEnv,timeout:95_000,stdio:'inherit'});
     const data = await readFile(file);
-    assert.ok(data.length<=maximum);
+    assert.equal(data.length,spec.size,`archive size ${spec.name}@${version}`);
     assert.equal(createHash('sha512').update(data).digest('base64'),spec.integrity,`integrity ${spec.name}@${version}`);
     const raw = gunzipSync(data,{maxOutputLength:maximum});
     const content=member(raw,spec.member);
@@ -60,5 +59,5 @@ try {
     console.log(`${spec.name}@${version} ${spec.member} SHA256 ${hash}`);
   }
   execFileSync(process.execPath,[fileURLToPath(new URL('run.mjs',import.meta.url)),join(temp,'workerd'),join(temp,'workerd.capnp')],
-    {env:minimalEnv,stdio:'inherit',timeout:90_000});
+    {env:minimalEnv,stdio:'inherit'});
 } finally {await rm(temp,{recursive:true,force:true});}
