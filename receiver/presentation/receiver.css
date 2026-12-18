@@ -112,6 +112,9 @@
 .ca-receiver[lang="ar"] .ca-title { line-height: 1.16; }
 .ca-receiver[lang="ar"] .ca-kicker { line-height: 1.25; }
 .ca-receiver[lang="ar"]:is([data-kind="playing"], [data-kind="connecting"], [data-kind="buffering"]) .ca-guidance { padding-block-start: .15em; }
+@container (max-width: 24rem) {
+  .ca-receiver[lang="ar"][data-kind="connecting"] .ca-title { line-height: 1.28; }
+}
 .ca-receiver[lang="ar"][data-kind="pending"] .ca-title { line-height: 1.28; }
 .ca-receiver[lang="ar"][data-kind="pending"] .ca-guidance { margin-block-start: 1.05rem !important; }
 .ca-receiver:is([data-kind="pending"], [data-kind="unsupported"], [data-kind="unverified"], [data-kind="stayedOn"]) :is(.ca-title, .ca-guidance) { text-wrap: balance; }
