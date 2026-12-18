@@ -19,7 +19,9 @@ use crate::{
     ContentEpoch, Programme,
 };
 
+mod browse;
 mod wire;
+pub use browse::*;
 
 const MAX_PAGE_SIZE: u32 = 100;
 const MAX_BODY_BYTES: u64 = 2 * 1024 * 1024;
