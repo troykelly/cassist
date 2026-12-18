@@ -175,11 +175,11 @@ public final class MainActivity extends Activity {
     private void showDiscovery() {
         if (lanDenied()) { showPermission(); return; }
         if (!nearby.isEmpty()) {
-            screen("01 / LOCAL CONNECTION", "Find your Cast Assist engine", "Choose the engine that sends audio to your speakers.");
+            screen("01 / LOCAL CONNECTION", "Find your Cassist engine", "Choose the engine that sends audio to your speakers.");
             results = new LinearLayout(this); results.setOrientation(LinearLayout.VERTICAL); body.addView(results);
             populateResults();
         } else if (searching) {
-            screen("01 / LOCAL CONNECTION", "Finding engines on your network", "Looking for Cast Assist engines on the same local network.");
+            screen("01 / LOCAL CONNECTION", "Finding engines on your network", "Looking for Cassist engines on the same local network.");
             card("Searching nearby…", "You can enter an address now.", CYAN);
         } else if (discoveryDenied) {
             screen("01 / LOCAL CONNECTION", "Can’t search for nearby engines", "Nearby discovery isn’t allowed, but you can try a direct address.");
@@ -466,7 +466,7 @@ public final class MainActivity extends Activity {
         footer.setPadding(dp(20), 0, dp(20), dp(8)); root.addView(footer);
         LinearLayout header = new LinearLayout(this); header.setGravity(Gravity.CENTER_VERTICAL);
         header.addView(new SignalBadge(true), new LinearLayout.LayoutParams(dp(36), dp(36)));
-        TextView brand = type("Cast Assist", 17, TEXT, true);
+        TextView brand = type("Cassist", 17, TEXT, true);
         LinearLayout.LayoutParams brandParams = new LinearLayout.LayoutParams(0, -2, 1); brandParams.setMargins(dp(10), 0, dp(10), 0);
         header.addView(brand, brandParams); header.addView(label("LAN ONLY", CYAN)); add(column, header, 0);
         content = new LinearLayout(this); content.setOrientation(split ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);

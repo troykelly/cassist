@@ -1,5 +1,6 @@
 package app.cassist.android;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
@@ -15,6 +16,8 @@ public class DiscoveryTest {
             scenario.onActivity(activity -> {
                 activity.discoveryFailure(false);
                 View root = activity.findViewById(android.R.id.content);
+                assertEquals("Cassist", activity.getApplicationInfo().loadLabel(activity.getPackageManager()).toString());
+                assertTrue(has(root, "Cassist"));
                 assertTrue(has(root, "Nearby search unavailable"));
                 assertFalse(has(root, "No engines found nearby"));
                 assertTrue(has(root, "Enter engine address"));

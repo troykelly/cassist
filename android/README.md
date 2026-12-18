@@ -1,4 +1,4 @@
-# Cast Assist for Android · LAN controller
+# Cassist for Android · LAN controller
 
 This debug candidate connects to the local v1 control API. It has no hosted endpoint,
 registration, telemetry, provider credentials, artwork fetches, or media access.
