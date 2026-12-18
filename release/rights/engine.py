@@ -31,6 +31,15 @@ HEADING = re.compile(r"(?P<indent>(?:\|   |    )*)\[build-dependencies\]")
 CFG_TOKEN = re.compile(r'\s*([A-Za-z_][A-Za-z0-9_]*|"[^"\\]*"|[(),=])')
 NOTICE_MARKERS = ("license", "licence", "copying", "notice", "unlicense", "copyright", "patent", "authors", "credits")
 SELECTABLE = {"MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0"}
+# The other alternatives are preserved in notices, not added to SELECTABLE.
+PNG_MIT_PINS = {
+    "adler2@2.0.1": ("320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa",
+                     "0BSD OR MIT OR Apache-2.0", "LICENSE-MIT"),
+    "miniz_oxide@0.8.9": ("1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316",
+                         "MIT OR Zlib OR Apache-2.0", "LICENSE-MIT.md"),
+    "miniz_oxide@0.9.1": ("b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c",
+                         "MIT OR Zlib OR Apache-2.0", "LICENSE-MIT.md"),
+}
 COMPOUND_SELECTIONS = {
     "Apache-2.0 AND ISC": {("Apache-2.0", "ISC")},
     "(MIT OR Apache-2.0) AND Unicode-3.0": {("MIT", "Unicode-3.0"), ("Apache-2.0", "Unicode-3.0")},
@@ -305,7 +314,12 @@ def selected_notices(key, package, checksum, manifest, notices, files, policy):
     else:
         require("exception" not in row, f"unsupported exception: {key}")
     valid = COMPOUND_SELECTIONS.get(declared)
-    if (key, checksum, declared) == MEMCHR_MIT:
+    if key in PNG_MIT_PINS:
+        pin, expression, text = PNG_MIT_PINS[key]
+        require((checksum, declared, row["selected_texts"]) == (pin, expression, {"MIT": text}),
+                f"unsupported PNG dependency license pin: {key}")
+        valid = {("MIT",)}
+    elif (key, checksum, declared) == MEMCHR_MIT:
         require(row["selected_texts"] == {"MIT": "LICENSE-MIT"} and
                 {"COPYING", "LICENSE-MIT", "UNLICENSE"} <= notices.keys(),
                 "memchr requires the exact MIT selection and packaged alternatives")
