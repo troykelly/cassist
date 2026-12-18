@@ -1,5 +1,6 @@
 //! Precommit owner for one configured physical output; no render or egress.
 mod first_block;
+mod stream;
 use super::output::SessionOutput;
 use crate::{
     aes67_sdp::{self, Transmit},
@@ -13,6 +14,7 @@ use crate::{
 };
 pub use first_block::{FirstBlock, FirstBlockError, HandoffFence};
 use std::sync::atomic::{AtomicBool, Ordering};
+pub use stream::{DecodeJob, Decoded, Stream, StreamError, StreamPoll, StreamStart};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {

@@ -21,7 +21,7 @@ use std::{
     sync::atomic::{AtomicU8, Ordering},
 };
 
-const FRAMES: usize = 48;
+pub(super) const FRAMES: usize = 48;
 const SENDING: u8 = 1;
 const REVOKED: u8 = 2;
 const ARMED: u8 = 4;
@@ -32,13 +32,17 @@ const ARMED: u8 = 4;
 pub struct HandoffFence(AtomicU8);
 
 impl HandoffFence {
+    pub(super) fn revoked(&self) -> bool {
+        self.0.load(Ordering::Acquire) & REVOKED != 0
+    }
+
     /// Returns true if no admitted sender is still in flight. False means at
     /// most one already admitted send may complete; nothing new may enter.
     pub fn revoke(&self) -> bool {
         self.0.fetch_or(REVOKED, Ordering::AcqRel) & SENDING == 0
     }
 
-    fn arm(&self) -> Result<ArmedFence<'_>, FirstBlockError> {
+    pub(super) fn arm(&self) -> Result<ArmedFence<'_>, FirstBlockError> {
         self.0
             .compare_exchange(0, ARMED, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| FirstBlockError::Revoked)?;
@@ -46,7 +50,7 @@ impl HandoffFence {
     }
 }
 
-struct ArmedFence<'a>(&'a HandoffFence);
+pub(super) struct ArmedFence<'a>(&'a HandoffFence);
 
 impl ArmedFence<'_> {
     fn admit(&self) -> Result<Permit<'_>, FirstBlockError> {
@@ -55,6 +59,37 @@ impl ArmedFence<'_> {
             .compare_exchange(ARMED, SENDING, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| FirstBlockError::Revoked)?;
         Ok(Permit(self.0))
+    }
+
+    pub(super) fn live(&self) -> bool {
+        self.0 .0.load(Ordering::Acquire) == ARMED
+    }
+
+    pub(super) fn revoke(&self) {
+        self.0.revoke();
+    }
+
+    pub(super) fn send<T>(&self, emit: impl FnOnce() -> T) -> Result<T, FirstBlockError> {
+        self.0
+             .0
+            .compare_exchange(ARMED, SENDING, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| FirstBlockError::Revoked)?;
+        struct Complete<'a>(&'a HandoffFence);
+        impl Drop for Complete<'_> {
+            fn drop(&mut self) {
+                // If revoked while Sending, retain the terminal bit.
+                if self
+                    .0
+                     .0
+                    .compare_exchange(SENDING, ARMED, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    self.0 .0.store(REVOKED, Ordering::Release);
+                }
+            }
+        }
+        let _complete = Complete(self.0);
+        Ok(emit())
     }
 }
 
@@ -137,7 +172,7 @@ impl<'a> Ready<'a, '_> {
             return Err(FirstBlockError::Block);
         }
         let start = self.basis.programme_frame;
-        let end = start
+        start
             .checked_add(FRAMES as u64)
             .ok_or(FirstBlockError::Block)?;
         let owner = output.id();
@@ -173,41 +208,62 @@ impl<'a> Ready<'a, '_> {
             .wave
             .commit(active.output)
             .map_err(|err| FirstBlockError::Reservation(Error::Source(err)))?;
-        let [source] = active._render.current_sources() else {
-            return Err(FirstBlockError::Block);
-        };
-        let input = [processing::Input {
-            binding: source.binding,
-            epoch: source.anchor.epoch,
-            start_frame: first.start_frame,
-            samples: first.samples,
-        }];
-        let block = active._render.begin_block();
-        if block.sources().first().map(|source| source.binding) != Some(self.basis.binding) {
-            return Err(FirstBlockError::Block);
-        }
-        let rendered = block
-            .render(start, FRAMES, &input)
-            .map_err(FirstBlockError::Graph)?;
-        let samples = rendered
-            .output(route.scope.permission, self.basis.tap)
-            .ok_or(FirstBlockError::Block)?;
-        let mut pcm = [0.; 2 * FRAMES];
-        let result = active
-            .output
-            .render(
-                owner,
-                start,
-                Some(Input { samples, ..first }),
-                [None; 2],
-                &mut pcm,
-            )
-            .map_err(FirstBlockError::Output)?;
-        if result.rendered.frames != (start..end) || result.published.dropped_subscribers != 0 {
-            return Err(FirstBlockError::Block);
-        }
+        render_direct(
+            active._render,
+            active.output,
+            self.basis,
+            route.scope,
+            start,
+            first,
+        )?;
         Ok(active)
     }
+}
+
+pub(super) fn render_direct(
+    render: &mut ProcessingRender,
+    output: &mut SessionOutput,
+    basis: super::Basis,
+    scope: crate::fanout::Scope,
+    start: u64,
+    first: Input<'_>,
+) -> Result<(), FirstBlockError> {
+    let end = start
+        .checked_add(FRAMES as u64)
+        .ok_or(FirstBlockError::Block)?;
+    let [source] = render.current_sources() else {
+        return Err(FirstBlockError::Block);
+    };
+    let input = [processing::Input {
+        binding: source.binding,
+        epoch: source.anchor.epoch,
+        start_frame: first.start_frame,
+        samples: first.samples,
+    }];
+    let block = render.begin_block();
+    if block.sources().first().map(|source| source.binding) != Some(basis.binding) {
+        return Err(FirstBlockError::Block);
+    }
+    let rendered = block
+        .render(start, FRAMES, &input)
+        .map_err(FirstBlockError::Graph)?;
+    let samples = rendered
+        .output(scope.permission, basis.tap)
+        .ok_or(FirstBlockError::Block)?;
+    let mut pcm = [0.; 2 * FRAMES];
+    let result = output
+        .render(
+            output.id(),
+            start,
+            Some(Input { samples, ..first }),
+            [None; 2],
+            &mut pcm,
+        )
+        .map_err(FirstBlockError::Output)?;
+    if result.rendered.frames != (start..end) || result.published.dropped_subscribers != 0 {
+        return Err(FirstBlockError::Block);
+    }
+    Ok(())
 }
 
 impl FirstBlock<'_, '_> {
