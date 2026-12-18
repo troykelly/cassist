@@ -6,10 +6,47 @@
 - Each endpoint identifies one slot of the original presentation roster. `next` borrows shared bytes for a bounded, nonblocking adapter; it advances an offered upper bound, **not** actual evidence. Only independently authenticated and mapped actual presentation is accepted through `presented`, and it cannot exceed that endpoint's offered frontier. `Empty`, `Drained`, writes, packet arrival and estimated time never create evidence. Queue cursors may retire before the same endpoint reports the final actual presentation.
 - An overrun fences the whole presentation roster rather than dropping the slow member from the evidence intersection. Healthy queues can continue during the live session; the lost endpoint sees resync and cannot produce a checkpoint. A delivery failure clears that endpoint's cursor. `reset_receivers` replaces all queues at the same live head and rotates the entire evidence generation; discard old adapter state before resetting. To prevent skipping unconfirmed content, explicitly reseek from the saved checkpoint. This slice does not replace the fixed logical roster while a session is live.
 - During timer shutdown, healthy queues may drain even when the evidence history has already been lost. An overrun at close or a delivery failure abandons the drain and revokes queues; timeout or an authorized stop also revokes queues. The dispatcher owns a bounded timeout, discards its own pending adapter copies and verifies ownership before closing external resources. For graceful shutdown, retain the output until queues and presentation are resolved; a terminal evidence state alone is not a queue-drained signal. `stop` is explicit revocation, not graceful drain.
-- RTP is separate. A fixed-duration packetizer must handle a short final L16 prefix explicitly, never pad it and infer presentation. If it discards a final partial packet, report delivery failure for that endpoint; the missing frames cannot confirm a timer deadline. No wire, receiver clocks, provider or real playback is introduced here.
+- RTP is separate. A fixed-duration packetizer must handle a short final L16 prefix explicitly: carry a compatible short block into a subsequent contiguous programme block if available; never pad a terminal prefix and infer presentation. If it discards a final partial packet, report delivery failure for that endpoint; the missing frames cannot confirm a timer deadline. This boundary adds no wire transport or receiver clock.
+
+## Local WAVE selection (#12, #16)
+
+Parse a pre-opened, authorized regular PCM WAVE descriptor on the ingest side.
+The trusted caller must authorize the exact descriptor and existing output
+scope; process-local owner and content identities are not credentials. Prepare
+the position with `LocalWave::prepare_output`. The preparation borrows the
+descriptor, validates the configured rate, channel count and exact frame, and
+records the live output owner and prior content epoch. It does not read PCM,
+reserve a target, or change the current selection. Discard it on cancellation
+or an authorization change.
+
+Recheck live authorization before `PreparedWave::commit` at the render
+boundary. It rejects a different, ended, or reselected output. On success it
+sets the exact frame and returns a decoder selection bound to the new content
+epoch. The programme head, receiver endpoints and other queued programme
+intervals do not change. The caller manages any external transport copies.
+Old decode completions retain their original epoch and cannot publish through
+the new selection. Seek and EOF do not imply any presentation.
+
+Decode into a bounded caller-owned buffer off render with `WaveSelection::read`;
+offer only the actual PCM span and render a distinct silence span on a gap.
+Retain the expected source frame across gaps; advance it only by the source
+frames the render operation consumed. A frame at the exclusive end selects
+EOF. The bridge adds no worker, queue or buffer: an integration must bound
+its ingress slots, discard stale completions, and stop scheduling reads on
+revoke. It cannot interrupt a current blocking descriptor read; wait or retire
+the descriptor off render. This is neither the LAN command dispatcher nor the
+v2 atomic start proof system. No URL/provider resolver, storage inventory,
+service startup or audio device is enabled by the bridge.
 
 ## Bounds and verification
 
 The binder adds one bounded receiver record per configured slot and constant state, and reuses caller-owned PCM. It does not allocate, lock, block or access the network on render, read or evidence paths. Evidence validation adds a token and frontier check per operation; reset is control-path work over the bounded roster. Fan-out stores one fixed payload ring per unique profile; it is shared by all identical readers and reclaimed when the output is dropped. No sink tasks, sockets or timers are created.
 
 Run `cargo test --locked --offline --test session_output`. The ignored `session_output_cost` probe compares equivalent manual Session + Fanout wiring and the binder on 16,384 stereo blocks per trial at nominal 48 kHz, with 1/2/16 synthetic readers and exact synthetic presentation. It rotates which variant runs first. Timing is unpaced CPU-side work, not actual transport/presentation latency or a hardware claim.
+
+Run `cargo test --locked --offline --test file_source` for the descriptor bridge.
+It adds no bytes to `SessionOutput`, and keeps the existing per-read maximum
+of 4,096 frames, also limited by the output's maximum block size. Read scratch
+is at most 16 KiB on the ingest stack plus the caller's decoded PCM (at most
+32 KiB for stereo). Control validation and commit do not allocate, read, or
+copy PCM; the render and output read paths are unchanged.

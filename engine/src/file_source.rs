@@ -3,7 +3,10 @@
 //! Opening/decoding can block: keep `from_authorized_file` and `read` on the
 //! ingest side of the render boundary. The renderer only consumes decoded PCM.
 
-use crate::{ContentEpoch, Input, Programme};
+use crate::{
+    session::{output::SessionOutput, SessionId},
+    ContentEpoch, Input, Programme,
+};
 use std::{fmt, fs::File, io, num::NonZeroU32, os::unix::fs::FileExt};
 
 pub const MAX_READ_FRAMES: usize = 4096;
@@ -25,6 +28,8 @@ pub enum Error {
     InvalidPosition,
     InvalidBlock,
     Programme(crate::Error),
+    Output(crate::session::output::Error),
+    StalePreparation,
 }
 
 impl fmt::Display for Error {
@@ -180,19 +185,74 @@ impl LocalWave {
         programme: &mut Programme,
         frame: u64,
     ) -> Result<WaveSelection<'_>, Error> {
-        if self.sample_rate() != programme.sample_rate()
-            || self.channels() != programme.config.channels.get()
-        {
+        self.validate_selection(&programme.config, frame)?;
+        let epoch = programme.select(frame).map_err(Error::Programme)?;
+        Ok(self.bind(epoch, programme.config.max_block_frames.get()))
+    }
+
+    fn validate_selection(&self, config: &crate::Config, frame: u64) -> Result<(), Error> {
+        if self.sample_rate() != config.sample_rate || self.channels() != config.channels.get() {
             return Err(Error::DomainMismatch);
         }
         if frame > self.frames {
             return Err(Error::InvalidPosition);
         }
-        Ok(WaveSelection {
+        Ok(())
+    }
+
+    fn bind(&self, epoch: ContentEpoch, max_frames: usize) -> WaveSelection<'_> {
+        WaveSelection {
             source: self,
-            epoch: programme.select(frame).map_err(Error::Programme)?,
-            max_frames: MAX_READ_FRAMES.min(programme.config.max_block_frames.get()),
+            epoch,
+            max_frames: MAX_READ_FRAMES.min(max_frames),
+        }
+    }
+
+    /// Validate a source already authorized by the local grantor for this
+    /// output. No I/O or mutation. The returned preparation does not permit
+    /// decode or authorize another owner, output, or content epoch.
+    pub fn prepare_output(
+        &self,
+        output: &SessionOutput,
+        owner: SessionId,
+        frame: u64,
+    ) -> Result<PreparedWave<'_>, Error> {
+        let (config, previous) = output.selection_basis(owner).map_err(Error::Output)?;
+        self.validate_selection(config, frame)?;
+        Ok(PreparedWave {
+            source: self,
+            owner,
+            previous,
+            frame,
+            max_frames: config.max_block_frames.get(),
         })
+    }
+}
+
+/// Exact descriptor and frame prepared for one live output selection. Drop it
+/// to cancel before commit. It borrows the descriptor and holds no PCM.
+#[must_use = "a prepared source changes nothing until committed"]
+pub struct PreparedWave<'a> {
+    source: &'a LocalWave,
+    owner: SessionId,
+    previous: Option<ContentEpoch>,
+    frame: u64,
+    max_frames: usize,
+}
+
+impl<'a> PreparedWave<'a> {
+    /// Commit at a render boundary after the trusted owner rechecks authority.
+    /// A stopped/replaced output or intervening selection cannot be overwritten.
+    /// No reads, allocations or changes to the programme clock or endpoints.
+    pub fn commit(self, output: &mut SessionOutput) -> Result<WaveSelection<'a>, Error> {
+        let (_, current) = output.selection_basis(self.owner).map_err(Error::Output)?;
+        if current != self.previous {
+            return Err(Error::StalePreparation);
+        }
+        let epoch = output
+            .select(self.owner, self.frame)
+            .map_err(Error::Output)?;
+        Ok(self.source.bind(epoch, self.max_frames))
     }
 }
 

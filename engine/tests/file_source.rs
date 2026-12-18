@@ -1,5 +1,11 @@
 use cassist_engine::{
+    fanout::{Profile, Read, Scope},
     file_source::{Error, LocalWave, MAX_READ_FRAMES},
+    processing::{Domain, Permission},
+    session::{
+        output::{Error as OutputError, OutputLimits, SessionOutput},
+        Limits,
+    },
     Config, Error as ProgrammeError, Programme,
 };
 use std::{
@@ -95,6 +101,181 @@ fn engine(channels: usize, max_block: usize) -> Programme {
         100,
     )
     .unwrap()
+}
+
+fn session_output() -> SessionOutput {
+    let u = |v| NonZeroU32::new(v).unwrap();
+    let n = |v| NonZeroUsize::new(v).unwrap();
+    SessionOutput::new(
+        Limits {
+            programme: Config {
+                sample_rate: u(48_000),
+                channels: n(2),
+                max_block_frames: n(2),
+                history_blocks: n(8),
+                max_receivers: n(1),
+            },
+            max_fade_frames: u(4),
+            recovery_frames: u(1),
+            max_announcements: n(1),
+            max_clip_frames: n(4),
+            attack_frames: u(1),
+            release_frames: u(1),
+        },
+        OutputLimits {
+            scope: Scope {
+                domain: Domain(4),
+                permission: Permission(3),
+            },
+            history_blocks: n(4),
+        },
+        100,
+        &[Profile::l16(&[0, 1]).unwrap()],
+    )
+    .unwrap()
+}
+
+#[test]
+fn exact_wave_seek_reaches_session_output_with_continuous_clock() {
+    let wave = Fixture::new(&wave(2, &[1024, -1024, -16384, 8192, 16384, 0]))
+        .open()
+        .unwrap();
+    let mut sink = session_output();
+    let owner = sink.id();
+    let endpoint = sink.endpoint(0).unwrap();
+    let initial = wave
+        .prepare_output(&sink, owner, 0)
+        .unwrap()
+        .commit(&mut sink)
+        .unwrap();
+    let seek = wave.prepare_output(&sink, owner, 2).unwrap();
+    let mut render = [99.; 4];
+    assert_eq!(
+        sink.render(owner, 100, None, [None, None], &mut render)
+            .unwrap()
+            .rendered
+            .frames,
+        100..102
+    );
+    let Read::Block(silence) = sink.next(owner, endpoint).unwrap() else {
+        panic!("expected gap output")
+    };
+    assert_eq!(silence.bytes, &[0; 8]);
+    assert!(sink.checkpoint().is_none());
+    let selected = seek.commit(&mut sink).unwrap();
+    let mut input = [77.; 4];
+    let stale = initial.read(0, &mut input).unwrap().unwrap();
+    assert_eq!(
+        sink.render(owner, 102, Some(stale), [None, None], &mut render),
+        Err(OutputError::Session(
+            cassist_engine::session::Error::Programme(ProgrammeError::StaleContent)
+        ))
+    );
+    assert_eq!(sink.head(), 102);
+    assert_eq!(render, [0.; 4]);
+    let decoded = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                assert_eq!(
+                    selected.read(2, &mut [0.; 6]).err(),
+                    Some(Error::InvalidBlock)
+                );
+                selected.read(2, &mut input).unwrap().unwrap()
+            })
+            .join()
+            .unwrap()
+    });
+    assert_eq!(decoded.samples, &[0.5, 0.]);
+    assert_eq!(
+        sink.render(owner, 102, Some(decoded), [None, None], &mut render[..2])
+            .unwrap()
+            .rendered
+            .frames,
+        102..103
+    );
+    assert!(selected.read(3, &mut input).unwrap().is_none());
+    let Read::Block(block) = sink.next(owner, endpoint).unwrap() else {
+        panic!("expected PCM")
+    };
+    assert_eq!(block.frames, 102..103);
+    assert_eq!(block.bytes, &[0x40, 0, 0, 0]);
+    assert!(
+        sink.checkpoint().is_none(),
+        "render and next are not presentation"
+    );
+    sink.presented(owner, endpoint, 100..103).unwrap();
+    assert_eq!(sink.checkpoint().unwrap().next_source_frame, 3);
+    assert_eq!(sink.checkpoint().unwrap().confirmed_frames, 1);
+    assert_eq!(sink.payload_capacity_bytes(), 4 * 2 * 2 * 2);
+}
+
+#[test]
+fn cancelled_stale_or_unauthorized_wave_preparation_cannot_select() {
+    let stereo = Fixture::new(&wave(2, &[1024, 2048, -1024, -2048]))
+        .open()
+        .unwrap();
+    let mono = Fixture::new(&wave(1, &[0])).open().unwrap();
+    let mut sink = session_output();
+    let mut replacement = session_output();
+    let owner = sink.id();
+    let other = replacement.id();
+    assert_eq!(
+        mono.prepare_output(&sink, owner, 0).err(),
+        Some(Error::DomainMismatch)
+    );
+    assert_eq!(
+        stereo.prepare_output(&sink, owner, 3).err(),
+        Some(Error::InvalidPosition)
+    );
+    assert_eq!(
+        stereo.prepare_output(&sink, other, 0).err(),
+        Some(Error::Output(OutputError::Session(
+            cassist_engine::session::Error::WrongOwner
+        )))
+    );
+    let initial = stereo
+        .prepare_output(&sink, owner, 0)
+        .unwrap()
+        .commit(&mut sink)
+        .unwrap();
+    {
+        let _cancelled = stereo.prepare_output(&sink, owner, 1).unwrap();
+    }
+    let mut scratch = [0.; 2];
+    let mut pcm = [0.; 2];
+    let first = initial.read(0, &mut scratch).unwrap().unwrap();
+    sink.render(owner, 100, Some(first), [None, None], &mut pcm)
+        .unwrap();
+    let pending = stereo.prepare_output(&sink, owner, 0).unwrap();
+    let wrong_output = stereo.prepare_output(&sink, owner, 0).unwrap();
+    assert_eq!(
+        wrong_output.commit(&mut replacement).err(),
+        Some(Error::Output(OutputError::Session(
+            cassist_engine::session::Error::WrongOwner
+        )))
+    );
+    let current = stereo
+        .prepare_output(&sink, owner, 1)
+        .unwrap()
+        .commit(&mut sink)
+        .unwrap();
+    assert_eq!(
+        pending.commit(&mut sink).err(),
+        Some(Error::StalePreparation)
+    );
+    let after_stop = stereo.prepare_output(&sink, owner, 1).unwrap();
+    let second = current.read(1, &mut scratch).unwrap().unwrap();
+    sink.render(owner, 101, Some(second), [None, None], &mut pcm)
+        .unwrap();
+    sink.stop(owner).unwrap();
+    assert_eq!(
+        after_stop.commit(&mut sink).err(),
+        Some(Error::Output(OutputError::Session(
+            cassist_engine::session::Error::Ended
+        )))
+    );
+    assert_eq!(sink.head(), 102);
+    assert_eq!(sink.subscribers(), 0);
 }
 
 #[test]
