@@ -60,7 +60,8 @@ def check(schema, value, *, after=None):
         valid = distinct([source['id'] for source in value['sources']]) and (
             value['nextCursor'] is None or value['nextCursor'] != after)
     elif name == 'LibrarySearchRequest':
-        valid = distinct([scope['providerId'] for scope in value['scopes']])
+        valid = (not any(0xD800 <= ord(char) <= 0xDFFF for char in value['q']) and
+                 distinct([scope['providerId'] for scope in value['scopes']]))
     elif name == 'LibraryProviders':
         valid = distinct([provider['id'] for provider in value['providers']])
     else:
@@ -82,7 +83,7 @@ def _resume_fits(resume, item):
             resume['positionMs'] < item['durationMs'])
 
 
-def _check_library_response(case, body):
+def _check_library_response(case, body, previous_part_page):
     path = case['request'].get('path', {})
     after = case['request'].get('query', {}).get('after')
     if any(body[key] != path[key] for key in ('itemId', 'providerId', 'versionId')
@@ -117,9 +118,25 @@ def _check_library_response(case, body):
         return _library_page(body['versions' if route.endswith('/versions') else 'tracks'], body['nextCursor'], after)
     elif route.endswith(('/chapters', '/tracks')):
         parts = body['parts']
-        return (_library_page(parts, body['nextCursor'], after) and
-                all(part['endMs'] > part['startMs'] for part in parts) and
-                all(right['startMs'] >= left['startMs'] for left, right in zip(parts, parts[1:])))
+        tracks = route.endswith('/tracks')
+        if not (_library_page(parts, body['nextCursor'], after) and
+                all(part['endMs'] > part['startMs'] for part in parts)):
+            return False
+        if after is not None:
+            if (not previous_part_page or previous_part_page['itemId'] != body['itemId'] or
+                    previous_part_page['nextCursor'] != after or not previous_part_page['parts'] or not parts):
+                return False
+            last = previous_part_page['parts'][-1]
+            preceding_ids = {part['id'] for part in previous_part_page['parts']}
+            if any(part['id'] in preceding_ids for part in parts):
+                return False
+        else:
+            last = {'endMs': 0}
+        for current in parts:
+            if current['startMs'] < last['endMs'] or (tracks and current['startMs'] != last['endMs']):
+                return False
+            last = current
+        return not tracks or bool(parts)
     elif route.endswith('/{itemId}'):
         return body['item']['id'] == path['itemId'] and _resume_fits(body['resume'], body['item'])
     return True
@@ -158,7 +175,7 @@ def check_artwork(payload, length):
     raise ValidationError('Missing artwork terminator')
 
 
-def check_response(case, response):
+def check_response(case, response, *, previous_part_page=None):
     """Validate the fixture, raw HTTP JSON, or the decoded model, using the same rules."""
     operation = SPEC['paths'][case['path']][case['method']]
     description = resolve(operation['responses'][str(response['status'])])
@@ -184,7 +201,8 @@ def check_response(case, response):
     check(description['content'][mime]['schema'], body,
           after=case['request'].get('query', {}).get('after'))
     if response['status'] < 300:
-        if case['path'].startswith(('/v1/providers', '/v1/library')) and not _check_library_response(case, body):
+        if (case['path'].startswith(('/v1/providers', '/v1/library')) and
+                not _check_library_response(case, body, previous_part_page)):
             raise SemanticValidationError('Library response does not match request or bounded page rules')
         path = case['request'].get('path', {})
         for parameter, fields in [('sessionId', ('sessionId', 'id')), ('graphId', ('graphId', 'id'))]:

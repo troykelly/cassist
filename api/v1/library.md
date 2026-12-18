@@ -41,9 +41,14 @@ navigation, authority, or start actions.
 
 Timestamps in a library item are whole milliseconds on its content axis, not
 programme time. Unknown duration is `null`; never substitute zero. Marker
-intervals are `[startMs, endMs)`, ordered by nondecreasing start. Do not invent
-endpoints for unknown intervals or fill gaps. Audiobookshelf chapters may cross
-file boundaries. Where an Emby item has multiple layouts, expose item-level
+intervals are `[startMs, endMs)`, nonempty, ordered, and nonoverlapping.
+Audiobookshelf file tracks cover the entire item contiguously from zero to its
+end; chapters can meet or have gaps and may cross file boundaries. Validate
+the entire layout including page boundaries before returning any page. Project
+absolute edges to whole milliseconds once; reject an unrepresentable span or
+layout rather than guessing, filling gaps or clamping. If the item duration is
+known, markers must fit within it and the final file track ends at that duration.
+Where an Emby item has multiple layouts, expose item-level
 markers and confirmed resume only when they map unambiguously to the item's
 coordinate axis. Do not transfer positions across variants. Chapters and file
 tracks are browse data, not alternative sources or start commands.
@@ -82,13 +87,21 @@ from a different view. Return `410 cursor_expired` for a stale or mismatched
 cursor after confirming the root is visible. Do not
 retain per-controller copies of entire libraries. Clients replace invalid pages
 from the beginning and discard replies for superseded queries or views. Up to
-32 rows per ordinary page; a shorter nonterminal page is permitted.
+32 rows per ordinary page; a shorter nonterminal page is permitted. A marker
+continuation must be nonempty. Clients validate the full chain against the
+last checked page of that exact scope, including cursor, item, nonoverlapping
+boundaries (contiguous for file tracks), and distinct IDs. Retain one preceding
+boundary or bounded page context; discard it and restart when the cursor or
+view changes. Check against the item's current duration when known. A file-track
+success never has an empty page; unsupported or unknowable layout is a failure.
 
 Use `POST /v1/library/search` with `{q, scopes:[{providerId, scopeId, after?}]}`
 for search. It is a read operation: `read` suffices, no idempotency receipt or
 instance header, no source or queue allocation. Keep search text in the UTF-8
-JSON body (not URL, history, logs or telemetry). `q` has 1–128 code points, is
-not all whitespace, and has no ASCII control characters. Send it only to the
+JSON body (not URL, history, logs or telemetry). `q` has 1–128 decoded Unicode
+scalar values (not bytes, UTF-16 units or grapheme clusters), is not entirely
+Unicode White_Space characters, and has no ASCII controls or unpaired surrogate
+escapes. Send it only to the
 explicitly requested providers; prefer local filtering where available. Scope
 is a visible searchable library item and confines search to its authorized
 subtree or membership. Do not widen a scope to the provider or enumerate a full
@@ -108,9 +121,16 @@ to the exact decoded `q` as well as its scope bindings (use a keyed digest; neve
 put search text in the cursor or retain it in logs). Resume or retry only the
 relevant scopes using the same query. Distinguish partial failure from zero
 matches. Reject duplicate providers, bad input and oversized bodies before any
-fan-out. Recheck authorization before returning data. Abort entirely on bearer
+fan-out. The search response, each outcome and the common library-item schema
+are closed: no unknown properties, query echo, provider links or hidden
+diagnostics. Check raw HTTP and decoded output before exposing results; bare
+generated client models can accept unknown properties and are untrusted.
+Recheck authorization before returning data. Abort entirely on bearer
 revocation; never return rows no longer visible. Use top-level RFC 9457 errors
-for request-wide authentication, validation, rate or service failures.
+for request-wide authentication, validation, rate or service failures. Library
+read routes (including artwork and search) allow only `409 capability_unsupported`,
+`429 rate_limited` and `503 unavailable` at those statuses. Queue, graph,
+unsupported command and write receipt errors do not apply to library reads.
 
 ## Resolve, then enqueue
 

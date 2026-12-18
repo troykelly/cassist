@@ -68,13 +68,14 @@ def _wire_value(case, status, headers, content):
 class CheckedTransport(httpx.BaseTransport):
     """Validate a single operation's raw response before generated code decodes it."""
 
-    def __init__(self, case, origin, inner, *, token):
+    def __init__(self, case, origin, inner, *, token, previous_part_page=None):
         if not valid_pairing_origin(origin):
             raise ValidationError('Invalid trusted HTTPS origin')
         self.case = case
         self.origin = httpx.URL(origin)
         self.inner = inner
         self.authorization = [] if token is None else [f'Bearer {token}']
+        self.previous_part_page = previous_part_page
 
     def handle_request(self, request):
         path = self.case['path'].format(**self.case['request'].get('path', {}))
@@ -139,7 +140,8 @@ class CheckedTransport(httpx.BaseTransport):
             if len(content) > 65536:
                 raise ValidationError('Response exceeds wire budget')
             check_response(self.case, _wire_value(self.case, with_response.status_code,
-                                                  with_response.headers, content))
+                                                  with_response.headers, content),
+                           previous_part_page=self.previous_part_page)
             return httpx.Response(with_response.status_code, headers=with_response.headers, content=content)
         finally:
             with_response.close()
@@ -148,9 +150,11 @@ class CheckedTransport(httpx.BaseTransport):
         self.inner.close()
 
 
-def checked_call(case, generated_detailed, client_type, *, origin, verified_transport, token=None, **kwargs):
+def checked_call(case, generated_detailed, client_type, *, origin, verified_transport, token=None,
+                 previous_part_page=None, **kwargs):
     """Use checked transport and return only a validated generated result."""
-    transport = CheckedTransport(case, origin, verified_transport, token=token)
+    transport = CheckedTransport(case, origin, verified_transport, token=token,
+                                 previous_part_page=previous_part_page)
     options = {'base_url': origin, 'follow_redirects': False, 'raise_on_unexpected_status': True,
                'headers': {'Accept-Encoding': 'identity'},
                'httpx_args': {'transport': transport, 'trust_env': False}}
@@ -173,7 +177,7 @@ def checked_call(case, generated_detailed, client_type, *, origin, verified_tran
             raise ValidationError('Generated artwork differs from checked bytes')
     elif response.parsed is not None:
         raise ValidationError('Generated model decoded a bodyless response')
-    check_response(case, value)
+    check_response(case, value, previous_part_page=previous_part_page)
     return response
 
 

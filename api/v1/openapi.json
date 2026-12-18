@@ -319,10 +319,10 @@
           },
           "400": {"$ref": "#/components/responses/Problem400"},
           "401": {"$ref": "#/components/responses/Problem401"},
-          "409": {"$ref": "#/components/responses/Problem409"},
+          "409": {"$ref": "#/components/responses/LibraryRead409"},
           "413": {"$ref": "#/components/responses/Problem413"},
-          "429": {"$ref": "#/components/responses/Problem429"},
-          "503": {"$ref": "#/components/responses/Problem503"}
+          "429": {"$ref": "#/components/responses/LibraryRead429"},
+          "503": {"$ref": "#/components/responses/LibraryRead503"}
         }
       }
     },
@@ -340,11 +340,11 @@
           "400": {"$ref": "#/components/responses/Problem400"},
           "401": {"$ref": "#/components/responses/Problem401"},
           "404": {"$ref": "#/components/responses/Problem404"},
-          "409": {"$ref": "#/components/responses/Problem409"},
+          "409": {"$ref": "#/components/responses/LibraryRead409"},
           "410": {"$ref": "#/components/responses/Problem410"},
           "413": {"$ref": "#/components/responses/Problem413"},
-          "429": {"$ref": "#/components/responses/Problem429"},
-          "503": {"$ref": "#/components/responses/Problem503"}
+          "429": {"$ref": "#/components/responses/LibraryRead429"},
+          "503": {"$ref": "#/components/responses/LibraryRead503"}
         }
       }
     },
@@ -365,11 +365,11 @@
           "400": {"$ref": "#/components/responses/Problem400"},
           "401": {"$ref": "#/components/responses/Problem401"},
           "404": {"$ref": "#/components/responses/Problem404"},
-          "409": {"$ref": "#/components/responses/Problem409"},
+          "409": {"$ref": "#/components/responses/LibraryRead409"},
           "410": {"$ref": "#/components/responses/Problem410"},
           "413": {"$ref": "#/components/responses/Problem413"},
-          "429": {"$ref": "#/components/responses/Problem429"},
-          "503": {"$ref": "#/components/responses/Problem503"}
+          "429": {"$ref": "#/components/responses/LibraryRead429"},
+          "503": {"$ref": "#/components/responses/LibraryRead503"}
         }
       }
     },
@@ -387,11 +387,11 @@
           "400": {"$ref": "#/components/responses/Problem400"},
           "401": {"$ref": "#/components/responses/Problem401"},
           "404": {"$ref": "#/components/responses/Problem404"},
-          "409": {"$ref": "#/components/responses/Problem409"},
+          "409": {"$ref": "#/components/responses/LibraryRead409"},
           "410": {"$ref": "#/components/responses/Problem410"},
           "413": {"$ref": "#/components/responses/Problem413"},
-          "429": {"$ref": "#/components/responses/Problem429"},
-          "503": {"$ref": "#/components/responses/Problem503"}
+          "429": {"$ref": "#/components/responses/LibraryRead429"},
+          "503": {"$ref": "#/components/responses/LibraryRead503"}
         }
       }
     },
@@ -409,10 +409,10 @@
           "400": {"$ref": "#/components/responses/Problem400"},
           "401": {"$ref": "#/components/responses/Problem401"},
           "404": {"$ref": "#/components/responses/Problem404"},
-          "409": {"$ref": "#/components/responses/Problem409"},
+          "409": {"$ref": "#/components/responses/LibraryRead409"},
           "413": {"$ref": "#/components/responses/Problem413"},
-          "429": {"$ref": "#/components/responses/Problem429"},
-          "503": {"$ref": "#/components/responses/Problem503"}
+          "429": {"$ref": "#/components/responses/LibraryRead429"},
+          "503": {"$ref": "#/components/responses/LibraryRead503"}
         }
       }
     },
@@ -433,11 +433,11 @@
           "400": {"$ref": "#/components/responses/Problem400"},
           "401": {"$ref": "#/components/responses/Problem401"},
           "404": {"$ref": "#/components/responses/Problem404"},
-          "409": {"$ref": "#/components/responses/Problem409"},
+          "409": {"$ref": "#/components/responses/LibraryRead409"},
           "410": {"$ref": "#/components/responses/Problem410"},
           "413": {"$ref": "#/components/responses/Problem413"},
-          "429": {"$ref": "#/components/responses/Problem429"},
-          "503": {"$ref": "#/components/responses/Problem503"}
+          "429": {"$ref": "#/components/responses/LibraryRead429"},
+          "503": {"$ref": "#/components/responses/LibraryRead503"}
         }
       }
     },
@@ -459,11 +459,11 @@
           "400": {"$ref": "#/components/responses/Problem400"},
           "401": {"$ref": "#/components/responses/Problem401"},
           "404": {"$ref": "#/components/responses/Problem404"},
-          "409": {"$ref": "#/components/responses/Problem409"},
+          "409": {"$ref": "#/components/responses/LibraryRead409"},
           "410": {"$ref": "#/components/responses/Problem410"},
           "413": {"$ref": "#/components/responses/Problem413"},
-          "429": {"$ref": "#/components/responses/Problem429"},
-          "503": {"$ref": "#/components/responses/Problem503"}
+          "429": {"$ref": "#/components/responses/LibraryRead429"},
+          "503": {"$ref": "#/components/responses/LibraryRead503"}
         }
       }
     },
@@ -484,11 +484,11 @@
           "400": {"$ref": "#/components/responses/Problem400"},
           "401": {"$ref": "#/components/responses/Problem401"},
           "404": {"$ref": "#/components/responses/Problem404"},
-          "409": {"$ref": "#/components/responses/Problem409"},
+          "409": {"$ref": "#/components/responses/LibraryRead409"},
           "410": {"$ref": "#/components/responses/Problem410"},
           "413": {"$ref": "#/components/responses/Problem413"},
-          "429": {"$ref": "#/components/responses/Problem429"},
-          "503": {"$ref": "#/components/responses/Problem503"}
+          "429": {"$ref": "#/components/responses/LibraryRead429"},
+          "503": {"$ref": "#/components/responses/LibraryRead503"}
         }
       }
     },
@@ -509,11 +509,11 @@
           "400": {"$ref": "#/components/responses/Problem400"},
           "401": {"$ref": "#/components/responses/Problem401"},
           "404": {"$ref": "#/components/responses/Problem404"},
-          "409": {"$ref": "#/components/responses/Problem409"},
+          "409": {"$ref": "#/components/responses/LibraryRead409"},
           "410": {"$ref": "#/components/responses/Problem410"},
           "413": {"$ref": "#/components/responses/Problem413"},
-          "429": {"$ref": "#/components/responses/Problem429"},
-          "503": {"$ref": "#/components/responses/Problem503"}
+          "429": {"$ref": "#/components/responses/LibraryRead429"},
+          "503": {"$ref": "#/components/responses/LibraryRead503"}
         }
       }
     },
@@ -533,11 +533,11 @@
           },
           "400": {"$ref": "#/components/responses/Problem400"},
           "401": {"$ref": "#/components/responses/Problem401"},
-          "409": {"$ref": "#/components/responses/Problem409"},
+          "409": {"$ref": "#/components/responses/LibraryRead409"},
           "413": {"$ref": "#/components/responses/Problem413"},
           "415": {"$ref": "#/components/responses/Problem415"},
-          "429": {"$ref": "#/components/responses/Problem429"},
-          "503": {"$ref": "#/components/responses/Problem503"}
+          "429": {"$ref": "#/components/responses/LibraryRead429"},
+          "503": {"$ref": "#/components/responses/LibraryRead503"}
         }
       }
     },
@@ -590,10 +590,10 @@
           "400": {"$ref": "#/components/responses/Problem400"},
           "401": {"$ref": "#/components/responses/Problem401"},
           "404": {"$ref": "#/components/responses/Problem404"},
-          "409": {"$ref": "#/components/responses/Problem409"},
+          "409": {"$ref": "#/components/responses/LibraryRead409"},
           "413": {"$ref": "#/components/responses/Problem413"},
-          "429": {"$ref": "#/components/responses/Problem429"},
-          "503": {"$ref": "#/components/responses/Problem503"}
+          "429": {"$ref": "#/components/responses/LibraryRead429"},
+          "503": {"$ref": "#/components/responses/LibraryRead503"}
         }
       }
     }
@@ -736,6 +736,21 @@
         "description": "Write conflicts with current state, limits, capability support, engine instance or idempotency key.",
         "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
         "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem409"}}}
+      },
+      "LibraryRead409": {
+        "description": "Capability unsupported.",
+        "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/LibraryRead409Problem"}}}
+      },
+      "LibraryRead429": {
+        "description": "Rate limited.",
+        "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}, "Retry-After": {"$ref": "#/components/headers/RetryAfter"}},
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/LibraryRead429Problem"}}}
+      },
+      "LibraryRead503": {
+        "description": "Unavailable.",
+        "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}, "Retry-After": {"$ref": "#/components/headers/RetryAfter"}},
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/LibraryRead503Problem"}}}
       },
       "ResolveConflict": {
         "description": "Resolution conflict with selection, capability, instance, key or source capacity.",
@@ -1535,6 +1550,36 @@
         "required": ["to", "fromIds"],
         "additionalProperties": true
       },
+      "LibraryRead409Problem": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "title", "status"],
+        "properties": {
+          "type": {"type": "string", "enum": ["/problems/capability_unsupported"]},
+          "title": {"type": "string", "enum": ["Capability unsupported"]},
+          "status": {"type": "integer", "enum": [409]}
+        }
+      },
+      "LibraryRead429Problem": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "title", "status"],
+        "properties": {
+          "type": {"type": "string", "enum": ["/problems/rate_limited"]},
+          "title": {"type": "string", "enum": ["Rate limited"]},
+          "status": {"type": "integer", "enum": [429]}
+        }
+      },
+      "LibraryRead503Problem": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "title", "status"],
+        "properties": {
+          "type": {"type": "string", "enum": ["/problems/unavailable"]},
+          "title": {"type": "string", "enum": ["Unavailable"]},
+          "status": {"type": "integer", "enum": [503]}
+        }
+      },
       "ResolveConflictProblem": {
         "type": "object",
         "additionalProperties": false,
@@ -1623,7 +1668,7 @@
           "selection": {"$ref": "#/components/schemas/FeatureState"}
         },
         "required": ["id", "providerId", "kind", "title", "subtitle", "durationMs", "artworkId", "children", "selection"],
-        "additionalProperties": true
+        "additionalProperties": false
       },
       "ProviderLibraryPage": {
         "type": "object",
@@ -1849,7 +1894,8 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 128,
-            "pattern": "^(?=.*\\S)[^\\u0000-\\u001f\\u007f]+(?![\\s\\S])"
+            "pattern": "^(?=[\\s\\S]*[^\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])[^\\u0000-\\u001f\\u007f]+(?![\\s\\S])",
+            "description": "Count decoded Unicode scalar values, not bytes or UTF-16 units. Reject unpaired surrogates, ASCII controls and Unicode White_Space-only values."
           },
           "scopes": {
             "type": "array",
@@ -1871,7 +1917,7 @@
           "nextCursor": {"oneOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}
         },
         "required": ["providerId", "scopeId", "state", "items", "nextCursor"],
-        "additionalProperties": true
+        "additionalProperties": false
       },
       "LibrarySearchFailed": {
         "type": "object",
@@ -1881,10 +1927,7 @@
           "state": {"type": "string", "enum": ["not_found", "unsupported", "cursor_expired"]}
         },
         "required": ["providerId", "scopeId", "state"],
-        "additionalProperties": true,
-        "not": {
-          "anyOf": [{"required": ["items"]}, {"required": ["nextCursor"]}, {"required": ["retryAfterSeconds"]}]
-        }
+        "additionalProperties": false
       },
       "LibrarySearchRetry": {
         "type": "object",
@@ -1895,8 +1938,7 @@
           "retryAfterSeconds": {"type": "integer", "minimum": 1, "maximum": 86400}
         },
         "required": ["providerId", "scopeId", "state", "retryAfterSeconds"],
-        "additionalProperties": true,
-        "not": {"anyOf": [{"required": ["items"]}, {"required": ["nextCursor"]}]}
+        "additionalProperties": false
       },
       "LibrarySearchResult": {
         "oneOf": [
@@ -1916,7 +1958,7 @@
           }
         },
         "required": ["scopes"],
-        "additionalProperties": true
+        "additionalProperties": false
       },
       "ResolveEmbySelection": {
         "type": "object",
