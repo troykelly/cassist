@@ -24,7 +24,7 @@ async function validateBinary() {
 }
 await validateBinary();
 const root = fileURLToPath(new URL('../../../',import.meta.url));
-const files = ['cloud/backend/native-do/fixture.mjs', 'cloud/backend/native-do/artwork.mjs',
+const files = ['cloud/backend/native-do/fixture.mjs', 'cloud/backend/native-do/artwork.mjs','cloud/backend/native-do/settlement.mjs',
   'cloud/backend/artwork-index/index.mjs', 'cloud/backend/remote-browse-wss/tenant.mjs',
   'cloud/backend/remote-browse-wss/upgrade-proof.mjs','cloud/backend/remote-browse-wss/synthetic-proof.test-helper.mjs',
   'cloud/backend/remote-browse-wss/authority.mjs','cloud/backend/remote-browse-wss/relay.mjs',
@@ -39,10 +39,11 @@ const config :Workerd.Config = (
       modules = [${files.map(name=>`(name = ${quote(name)}, ${name.endsWith('.json')?'json':'esModule'} = embed ${quote(name)})`).join(',')}],
       globalOutbound = "deny",
        bindings = [(name = "RELAY", durableObjectNamespace = "NativeRelay"), (name = "SQL", durableObjectNamespace = "NativeSql"),
-         (name = "ARTWORK", durableObjectNamespace = "NativeArtwork")],
+         (name = "ARTWORK", durableObjectNamespace = "NativeArtwork"), (name = "SETTLEMENT", durableObjectNamespace = "NativeSettlement")],
       durableObjectNamespaces = [(className = "NativeRelay", uniqueKey = "synthetic-relay", enableSql = true),
          (className = "NativeSql", uniqueKey = "synthetic-sql", enableSql = true),
-         (className = "NativeArtwork", uniqueKey = "synthetic-artwork", enableSql = true)], durableObjectStorage = (localDisk = "scratch")
+         (className = "NativeArtwork", uniqueKey = "synthetic-artwork", enableSql = true),
+         (className = "NativeSettlement", uniqueKey = "synthetic-settlement", enableSql = true)], durableObjectStorage = (localDisk = "scratch")
     )),
     (name = "deny", worker = (compatibilityDate = ${quote(compatibilityDate)}, globalOutbound = "deny",
       modules = [(name = "deny.mjs", esModule = "export default { fetch(){ throw Error('native fixture outbound denied') } };")])),
@@ -99,11 +100,29 @@ try {
   const local = `127.0.0.1:${port}`;
   await checkPrivateIngress(port);
   const request = async(path, opts)=>{
-    const response = await fetch(`http://${local}${path}`,{...opts,redirect:'error',signal:AbortSignal.timeout(4000)});
+    const response = await fetch(`http://${local}${path}`,{redirect:'error',signal:AbortSignal.timeout(4000),...opts});
     assert.equal(response.status,200,path);
     return response.json();
   };
   const sql = await request('/sql');
+  const settle = async mode=>request(`/settlement/${mode}`,{...post,signal:AbortSignal.timeout(8000)});
+  const [single1,batch1,single8,batch8,faults,wake]=await Promise.all(['single1','batch1','single8','batch8','faults','wake'].map(settle));
+  assert.deepEqual(single1,batch1,'sparse authoritative traces must match');
+  assert.deepEqual([single8.calls,batch8.calls,faults.calls,wake.calls],[8,8,2,1]);
+  assert.deepEqual(single8.counts.claim,[40,94,16]);
+  assert.deepEqual(single8.counts.refund,[32,63,16]);
+  assert.deepEqual(batch8.counts.claim,[26,59,16]);
+  assert.deepEqual(batch8.counts.refund,[11,21,9]);
+  assert.deepEqual([single8.counts.reserve,single8.counts.publish],[batch8.counts.reserve,batch8.counts.publish]);
+  const full = ({counts,alarm,waits,calls})=>({
+    sql:Object.entries(counts).filter(([k])=>k!=='init').reduce((sum,[,v])=>sum.map((n,i)=>n+v[i]),[0,0,0]),
+    alarm:Object.values(alarm).reduce(([a,b],[s,d])=>[a+s,b+d],[0,0]),
+    syncs:Object.entries(waits).filter(([k])=>k!=='init').reduce((sum,[,n])=>sum+n,0), calls,
+  });
+  assert.deepEqual(full(single1),{sql:[17,27,11],alarm:[2,1],syncs:4,calls:1});
+  assert.deepEqual(full(single8),{sql:[136,237,88],alarm:[23,1],syncs:32,calls:8});
+  assert.deepEqual(full(batch8),{sql:[101,160,81],alarm:[9,1],syncs:18,calls:8});
+  console.log('native authoritative trace [statements,rowsRead,rowsWritten], alarm [set,delete]',JSON.stringify({sparse:full(single1),single8:full(single8),batch8:full(batch8)}));
   assert.deepEqual([sql.row,sql.read,sql.write],[{due:10},1,2]);
   assert.deepEqual([sql.committed,sql.afterReplace,sql.afterCancel],[sql.original,sql.original,sql.original]);
   assert.deepEqual([sql.remaining,sql.cleared],[[{id:1},{id:2}],null]);
@@ -144,14 +163,40 @@ try {
     await sleep(25);
   }
   assert.deepEqual(observed,{race:{entry:null,after:newWake},pending:newWake});
-  await request('/artwork/retry-arm',post);
-  let retry;
-  for (let n=0;n<70;n++) {
-    await sleep(100);
-    retry=await request('/artwork/retry-state');
-    if (retry.retry?.length>=2) break;
+  async function waitFor(path, meets, options) {
+    const end=performance.now()+12_000;
+    while (performance.now()<end) {
+      const observation=await request(path,options);
+      if (meets(observation)) return observation;
+      await sleep(25);
+    }
+    assert.fail(`native alarm fixture did not reach ${path}`);
   }
-  assert.deepEqual(retry,{retry:[null,null],pending:null},'native failed delivery is replayed without pending timestamp');
+  const [retry,combined]=await Promise.all([
+    (async()=>{
+      const old=await request('/artwork/retry-arm',post);
+      let between;
+      const final=await waitFor('/artwork/retry-state',state=>{
+        if (state.retry?.length===1 && state.pending===old) between=state.pending;
+        return state.retry?.length===2 && state.pending===null;
+      });
+      assert.equal(between,old,'failed delivery timestamp is visible outside handler while retry is pending');
+      return final.retry;
+    })(),
+    (async()=>{
+      await request('/artwork/combined-arm',post);
+      const newer=await waitFor('/artwork/combined-rearm',value=>value!==null,post);
+      assert.equal(newer.before,null,'ordinary ingress sees masked null during active handler');
+      assert.equal(newer.after,newer.at);
+      const final=await waitFor('/artwork/combined-state',state=>state.retry?.length>=2 && state.pending===null);
+      return {newer,entries:final.retry};
+    })(),
+  ]);
+  assert.deepEqual(retry,[{entry:null,isRetry:false,retryCount:0},{entry:null,isRetry:true,retryCount:1}]);
+  assert.deepEqual(combined.entries,[
+    {entry:null,isRetry:false,retryCount:0,beforeThrow:combined.newer.at},
+    {entry:null,isRetry:false,retryCount:0},
+  ],'a newly scheduled delivery replaces the failed event retry on this runtime');
   const expires = Date.now()+120_000;
   const allocated = await request(`/allocate?expires=${expires}`,post);
   assert.deepEqual(allocated.result,[true,'applied','applied','applied']);

@@ -102,6 +102,7 @@ export class ArtworkStorage {
         typeof objects.putOnce !== 'function' || typeof objects.getExact !== 'function' || typeof objects.deleteExact !== 'function' ||
         !Number.isInteger(wallMs) || wallMs < 1 || wallMs > 5000)
       throw new TypeError('invalid private storage composition');
+    if (index.authoritativeExpiry) throw new TypeError('authoritative expiry requires a durability-aware coordinator');
     this.#index = index; this.#objects = objects; this.#namespace = namespace;
     this.#keyGeneration = keyGeneration; this.#custody = custody;
     this.#wallMs = wallMs;
