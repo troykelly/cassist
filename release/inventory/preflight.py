@@ -126,6 +126,7 @@ def validate(inventory_bytes, manifest_bytes, evidence_bytes, manifest_pin, expe
 
     `has_record` checks the content address of each referenced evidence record.
     The records must come from trusted release automation, not a PR or tag.
+    Return the validated manifest so a caller can verify its referenced bytes.
     Passing this gate alone must not publish or advance a channel pointer.
     """
     require(phase in ("preflight", "completion"), "unknown gate phase")
@@ -183,6 +184,7 @@ def validate(inventory_bytes, manifest_bytes, evidence_bytes, manifest_pin, expe
             object_keys(record, ("result", "sha256"), label)
             require(record["result"] == "pass" and match(HEX, record["sha256"]), f"{label}: not passed or invalid digest")
             require(has_record(record["sha256"], manifest_pin, name, step), f"{label}: missing, corrupt or unbound record")
+    return man
 
 
 def candidate(commit, root=Path(__file__).resolve().parents[2]):
@@ -232,6 +234,16 @@ def read_regular(path, limit, *, dir_fd=None):
         os.close(fd)
 
 
+def record_report(blob, digest, manifest_pin, target, step):
+    require(sha(blob) == digest, "evidence record digest mismatch")
+    record = decode(blob, "evidence record")
+    schema(record, ("manifest_sha256", "target", "step", "result", "report_sha256"), "evidence record")
+    require(record["manifest_sha256"] == manifest_pin and record["target"] == target and
+            record["step"] == step and record["result"] == "pass" and match(HEX, record["report_sha256"]),
+            "evidence record binding mismatch")
+    return record["report_sha256"]
+
+
 def evidence_records(directory):
     def has_record(digest, manifest_pin, target, step):
         if not match(HEX, digest):
@@ -242,12 +254,7 @@ def evidence_records(directory):
                 blob = read_regular(digest, MAX_RECORD_BYTES, dir_fd=dir_fd)
             finally:
                 os.close(dir_fd)
-            if sha(blob) != digest:
-                return False
-            record = decode(blob, "evidence record")
-            schema(record, ("manifest_sha256", "target", "step", "result", "report_sha256"), "evidence record")
-            return (record["manifest_sha256"] == manifest_pin and record["target"] == target and
-                    record["step"] == step and record["result"] == "pass" and match(HEX, record["report_sha256"]))
+            return bool(record_report(blob, digest, manifest_pin, target, step))
         except (OSError, Invalid):
             return False
 
