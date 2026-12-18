@@ -20,6 +20,7 @@ pub use library::{LibraryAccount, LibraryAdapter, LibraryCatalog};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Serialize;
 pub use sessions::SessionCatalog;
+pub(crate) use sessions::SourceRef;
 use std::{
     collections::VecDeque,
     io,

@@ -62,7 +62,7 @@ struct Basis {
     entry: Id,
     revision: u64,
     target: usize,
-    source: usize,
+    source: SourceScope,
     generations: Generations,
     admitted: Instant,
     deadline: Instant,
@@ -123,6 +123,14 @@ impl Slot {
             .iter()
             .find(|e| e.id == request.entry)
             .ok_or(Problem::InvalidState)?;
+        let source = entry.source.scope();
+        if !sessions
+            .catalog
+            .source_for_scope(source)
+            .is_some_and(|p| p.same(&entry.source))
+        {
+            return Err(Problem::InvalidState);
+        }
         let basis = Basis {
             binding: request.binding,
             controller,
@@ -131,7 +139,7 @@ impl Slot {
             entry: Id::new(&entry.id)?,
             revision: session.revision,
             target: session.target,
-            source: entry.source,
+            source,
             generations: request.generations,
             admitted: request.now,
             deadline,
@@ -260,10 +268,13 @@ impl<'a> Ready<'a> {
             return Err(Problem::StaleRevision);
         }
         if s.target != b.target
-            || !s
-                .queue
-                .iter()
-                .any(|e| b.entry.matches(&e.id) && e.source == b.source)
+            || !s.queue.iter().any(|e| {
+                b.entry.matches(&e.id)
+                    && sessions
+                        .catalog
+                        .source_for_scope(b.source)
+                        .is_some_and(|p| p.same(&e.source))
+            })
             || generations != b.generations
         {
             return Err(Problem::InvalidState);

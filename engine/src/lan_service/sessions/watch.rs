@@ -43,7 +43,7 @@ struct Entry {
     session: Option<String>,
     wake: Weak<Wake>,
     targets: u64,
-    sources: u128,
+    sources: SourceScopes,
 }
 #[derive(Default)]
 pub(super) struct Registry(Vec<Entry>);
@@ -60,7 +60,7 @@ impl Registry {
             session: Some(id.to_owned()),
             wake: Arc::downgrade(&wake),
             targets: 1,
-            sources: 1,
+            sources: SourceScopes(1),
         });
         move || wake.status.load(Ordering::Acquire) == DIRTY
     }
@@ -88,8 +88,7 @@ impl Registry {
                 }
             };
             let permits = |refs: References| {
-                (entry.targets & (1 << refs.target)) != 0
-                    && (entry.sources & refs.sources) == refs.sources
+                (entry.targets & (1 << refs.target)) != 0 && entry.sources.includes(refs.sources)
             };
             let before = was_reader && before.is_some_and(permits);
             let after = is_reader && after.is_some_and(permits);
@@ -198,14 +197,17 @@ pub(in crate::lan_service) fn register(
         .fold(0, |bits, (i, id)| {
             bits | (u64::from(allows(&[id], &[])) << i)
         });
-    let sources = sessions
-        .catalog
-        .sources
-        .iter()
-        .enumerate()
-        .fold(0, |bits, (i, id)| {
-            bits | (u128::from(allows(&[], &[id])) << i)
-        });
+    let sources =
+        sessions
+            .catalog
+            .sources
+            .iter()
+            .fold(SourceScopes::default(), |mut scopes, source| {
+                if allows(&[], &[source.id()]) {
+                    scopes.insert(source.scope());
+                }
+                scopes
+            });
     let entries = &mut sessions.watches.0;
     entries.retain(|entry| entry.wake.strong_count() != 0);
     if entries.len() >= MAX_WATCHES
