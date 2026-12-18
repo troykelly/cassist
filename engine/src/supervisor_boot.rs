@@ -82,6 +82,19 @@ impl Drop for Running {
 }
 
 pub(crate) async fn launch(authorization: Option<AuthorizedLaunch<'_>>) -> io::Result<Running> {
+    launch_inner(
+        authorization,
+        |command| command.spawn(),
+        std::future::ready(()),
+    )
+    .await
+}
+
+pub(crate) async fn launch_inner(
+    authorization: Option<AuthorizedLaunch<'_>>,
+    spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
+    before_ack: impl std::future::Future<Output = ()>,
+) -> io::Result<Running> {
     let AuthorizedLaunch {
         profile,
         mut credential,
@@ -139,13 +152,14 @@ pub(crate) async fn launch(authorization: Option<AuthorizedLaunch<'_>>) -> io::R
     }
     drop(key);
 
-    let child = Command::new(profile.executable)
+    let mut command = Command::new(profile.executable);
+    command
         .env_clear()
         .current_dir("/")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    let child = spawn(&mut command)?;
     let mut running = Running {
         child,
         input: None,
@@ -163,6 +177,7 @@ pub(crate) async fn launch(authorization: Option<AuthorizedLaunch<'_>>) -> io::R
             .write_all(&frame)
             .await?;
         drop(frame);
+        before_ack.await;
         let mut reply = [0; 3];
         running
             .output
