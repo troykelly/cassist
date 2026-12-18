@@ -127,6 +127,8 @@ jobs:
           test -x "$chrome"
           "$chrome" --version
           test -n "$(fc-list :lang=ar family)"
+          fc-match Arial
+          fc-match 'sans-serif:lang=ar'
           printf '%s\n' "CHROMIUM=$chrome" >> "$GITHUB_ENV"
       - name: Run receiver state and full browser matrix
         run: |

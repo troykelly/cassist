@@ -60,7 +60,8 @@
 .ca-fill { display: block; block-size: 100%; background: var(--accent); }
 .ca-times { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .5rem; }
 .ca-times span:last-child { color: var(--muted); }
-.ca-footer { color: var(--footer); border-block-start: 2px solid #344247; padding-block-start: .9rem; font-size: 1.35rem; }
+/* Leave room for font ink that overhangs the text box at either inline edge. */
+.ca-footer { color: var(--footer); border-block-start: 2px solid #344247; padding-block-start: .9rem; padding-inline: .125em; font-size: 1.35rem; }
 .ca-sr { position: absolute; inset-block-start: 0; inset-inline-start: 0; inline-size: 1px; block-size: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 @container (max-width: 59rem) {
   .ca-frame { padding: 7.5vh 5.6%; }
