@@ -1,6 +1,6 @@
 # Emby Server API parity baseline
 
-This is the public contract inventory for [issue #23](https://github.com/troykelly/cassist/issues/23). The [matrix](parity.json) describes the local user workflows the issue requires, not every Emby Server operation. All rows are **not implemented**. There are no synthetic adapter passes or tested server versions. A working stream alone does not close parity.
+This is the public contract inventory for [issue #23](https://github.com/troykelly/cassist/issues/23). The [matrix](parity.json) describes the local user workflows the issue requires, not every Emby Server operation. All rows remain **not implemented** as complete workflows. The [read-only catalogue adapter](catalogue.md) covers a subset with synthetic tests; no Emby server versions have been tested. A working stream alone does not close parity.
 
 ## Reference and scope
 

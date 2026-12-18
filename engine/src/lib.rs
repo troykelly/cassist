@@ -9,6 +9,7 @@ pub mod abs_progress;
 pub mod announcement;
 pub mod audiobookshelf;
 pub mod cast_discovery;
+pub mod emby;
 pub mod fanout;
 pub mod file_source;
 pub mod graph;

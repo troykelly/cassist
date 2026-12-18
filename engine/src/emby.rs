@@ -1,0 +1,525 @@
+//! Engine-local, authenticated Emby catalogue reads. Not a playback or LAN API.
+
+use std::{
+    fmt,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+use hyper::StatusCode;
+use serde::{de::DeserializeOwned, Deserialize};
+use tokio::sync::{Semaphore, SemaphorePermit};
+use url::Url;
+
+use crate::url_source::{self, HttpsTrust, OriginRule, PrivateHeaders};
+
+mod wire;
+
+const MAX_BODY: u64 = 1024 * 1024;
+const MAX_IDENTITY_BODY: u64 = 16 * 1024;
+const MAX_VIEWS: usize = 256;
+const MAX_PAGE: u32 = 100;
+const MAX_OFFSET: u32 = 100_000;
+const MAX_SEARCH_BYTES: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Configuration,
+    Identifier,
+    Scope,
+    Input,
+    Busy,
+    IdentityChanged,
+    Unauthorized,
+    Unavailable,
+    RateLimited,
+    Redirect,
+    Malformed,
+    CatalogChanged,
+    Limit,
+    Response(u16),
+    Transport(url_source::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+impl std::error::Error for Error {}
+
+impl From<url_source::Error> for Error {
+    fn from(error: url_source::Error) -> Self {
+        Self::Transport(error)
+    }
+}
+
+/// Engine-local provider identifier. Not a path or an application ID.
+#[derive(Clone, PartialEq, Eq, Hash, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Id(String);
+
+impl Id {
+    pub fn new(value: &str) -> Result<Self, Error> {
+        Self::validate(value)?;
+        Ok(Self(value.to_owned()))
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+    fn validate(value: &str) -> Result<(), Error> {
+        if value.is_empty() || value.len() > 128 || !value.bytes().all(segment_byte) {
+            return Err(Error::Identifier);
+        }
+        Ok(())
+    }
+}
+impl TryFrom<String> for Id {
+    type Error = Error;
+    fn try_from(value: String) -> Result<Self, Error> {
+        Self::validate(&value)?;
+        Ok(Self(value))
+    }
+}
+
+fn segment_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+}
+
+#[derive(Clone, Copy, Deserialize, Debug, PartialEq, Eq)]
+pub enum ItemKind {
+    Audio,
+    AudioBook,
+    MusicAlbum,
+    MusicArtist,
+    MusicVideo,
+    Movie,
+    Series,
+    Season,
+    Episode,
+    Video,
+    Folder,
+    CollectionFolder,
+    BoxSet,
+    Playlist,
+    #[serde(other)]
+    Other,
+}
+impl ItemKind {
+    fn container(self) -> bool {
+        matches!(
+            self,
+            Self::MusicAlbum
+                | Self::MusicArtist
+                | Self::Series
+                | Self::Season
+                | Self::Folder
+                | Self::CollectionFolder
+                | Self::BoxSet
+                | Self::Playlist
+        )
+    }
+}
+
+/// A selected view or item and the exact in-process binding it came from.
+/// It does not carry a token and may not be serialized to control clients.
+#[derive(Clone)]
+pub struct ItemRef {
+    scope: Arc<()>,
+    id: Id,
+    kind: ItemKind,
+    container: bool,
+}
+impl ItemRef {
+    pub fn id(&self) -> &Id {
+        &self.id
+    }
+    pub fn kind(&self) -> ItemKind {
+        self.kind
+    }
+    pub fn is_container(&self) -> bool {
+        self.container
+    }
+}
+
+pub struct Library {
+    pub reference: ItemRef,
+    pub name: Option<String>,
+    pub collection_type: Option<String>,
+}
+
+pub struct Item {
+    pub reference: ItemRef,
+    pub name: Option<String>,
+    pub parent_id: Option<Id>,
+    pub runtime_ticks: Option<u64>,
+    /// Capabilities and values are independent: a marker is not a seek grant.
+    pub supports_resume: Option<bool>,
+    pub resume: Option<Resume>,
+}
+
+pub struct Resume {
+    pub position_ticks: Option<u64>,
+    pub played: Option<bool>,
+}
+
+pub struct Detail {
+    pub item: Item,
+    pub overview: Option<String>,
+    pub album: Option<String>,
+    pub index_number: Option<i32>,
+    pub chapters: Vec<Chapter>,
+    /// Unscoped item-level stream summaries, not usable as variant track keys.
+    pub audio_tracks: Vec<AudioTrack>,
+    /// Metadata only; not a capability check or negotiated playback plan.
+    pub variants: Vec<Variant>,
+}
+
+pub struct Chapter {
+    pub index: Option<u32>,
+    pub name: Option<String>,
+    pub start_ticks: u64,
+}
+
+pub struct Variant {
+    pub id: Id,
+    pub container: Option<String>,
+    pub runtime_ticks: Option<u64>,
+    pub chapters: Vec<Chapter>,
+    pub audio_tracks: Vec<AudioTrack>,
+    pub default_audio_index: Option<u32>,
+}
+
+pub struct AudioTrack {
+    pub index: u32,
+    pub codec: Option<String>,
+    pub language: Option<String>,
+    pub channels: Option<u32>,
+    pub sample_rate: Option<u32>,
+    pub is_default: Option<bool>,
+}
+
+#[derive(Clone, Copy)]
+pub struct PageRequest {
+    offset: u32,
+    limit: u32,
+}
+impl PageRequest {
+    pub fn new(offset: u32, limit: u32) -> Result<Self, Error> {
+        if !(1..=MAX_PAGE).contains(&limit) || offset > MAX_OFFSET {
+            return Err(Error::Input);
+        }
+        Ok(Self { offset, limit })
+    }
+}
+
+pub struct Page {
+    pub items: Vec<Item>,
+    /// The upstream count at the time of this request, not a snapshot guarantee.
+    pub reported_total: u32,
+    pub next_offset: Option<u32>,
+    /// Upstream indicated more rows, but further offset navigation is bounded.
+    pub navigation_limited: bool,
+}
+
+/// One privately provisioned endpoint and Emby user. The trusted caller must
+/// supply the previously established server/user IDs and a per-user token.
+/// Do not provision from unchecked LAN input. A client has one in-flight read,
+/// with no queue, cache, worker, retries or calls on the render path.
+pub struct Client {
+    base: Url,
+    rule: OriginRule,
+    tls: HttpsTrust,
+    server: Id,
+    user: Id,
+    token: PrivateHeaders,
+    wait: Duration,
+    scope: Arc<()>,
+    active: Semaphore,
+    revoked: AtomicBool,
+}
+
+#[derive(Clone, Copy)]
+enum Listing<'a> {
+    Children(&'a Id),
+    Search(&'a Id, &'a str),
+    Collections(&'a Id),
+    Resume,
+}
+
+impl Client {
+    pub fn authorize(
+        base: &str,
+        rule: OriginRule,
+        tls: HttpsTrust,
+        server: Id,
+        user: Id,
+        token: &str,
+        wait: Duration,
+    ) -> Result<Self, Error> {
+        let raw_path = base
+            .split_once("://")
+            .and_then(|(_, rest)| rest.split_once('/'))
+            .map_or("", |(_, path)| path);
+        if raw_path.len() > 256
+            || !raw_path.trim_end_matches('/').split('/').all(|segment| {
+                segment
+                    .bytes()
+                    .all(|byte| segment_byte(byte) || byte == b'.')
+                    && !matches!(segment, "." | "..")
+            })
+            || raw_path.contains("//")
+            || wait.is_zero()
+            || wait > Duration::from_secs(15)
+        {
+            return Err(Error::Configuration);
+        }
+        let base = url_source::parse_absolute(base).map_err(|_| Error::Configuration)?;
+        if base.scheme() != "https" || base.query().is_some() || rule.destination(&base).is_none() {
+            return Err(Error::Configuration);
+        }
+        let token = PrivateHeaders::emby(token).map_err(|_| Error::Configuration)?;
+        Ok(Self {
+            base,
+            rule,
+            tls,
+            server,
+            user,
+            token,
+            wait,
+            scope: Arc::new(()),
+            active: Semaphore::new(1),
+            revoked: AtomicBool::new(false),
+        })
+    }
+
+    /// Emby's views endpoint has no documented offset/limit. Fetch once,
+    /// reject over-capacity or incomplete results rather than truncate silently.
+    pub async fn libraries(&self) -> Result<Vec<Library>, Error> {
+        let mut url = self.user_route(&["Views"]);
+        url.query_pairs_mut()
+            .append_pair("IncludeExternalContent", "false");
+        let _permit = self.enter()?;
+        let wire::Envelope {
+            items,
+            total_record_count,
+        } = self.read(url).await?;
+        if items.len() > MAX_VIEWS {
+            return Err(Error::Limit);
+        }
+        if usize::try_from(total_record_count).ok() != Some(items.len()) {
+            return Err(Error::CatalogChanged);
+        }
+        wire::validate_items(&items, &self.server)?;
+        Ok(items
+            .into_iter()
+            .map(|item| Library {
+                reference: ItemRef {
+                    scope: self.scope.clone(),
+                    id: item.id,
+                    kind: item.kind.unwrap_or(ItemKind::Other),
+                    container: true,
+                },
+                name: item.name,
+                collection_type: item.collection_type,
+            })
+            .collect())
+    }
+
+    pub async fn children(&self, parent: &ItemRef, page: PageRequest) -> Result<Page, Error> {
+        self.check_ref(parent, true)?;
+        self.list(Listing::Children(&parent.id), page).await
+    }
+
+    pub async fn search(
+        &self,
+        parent: &ItemRef,
+        term: &str,
+        page: PageRequest,
+    ) -> Result<Page, Error> {
+        self.check_ref(parent, true)?;
+        if term.is_empty()
+            || term.trim().is_empty()
+            || term.len() > MAX_SEARCH_BYTES
+            || term.chars().any(char::is_control)
+        {
+            return Err(Error::Input);
+        }
+        self.list(Listing::Search(&parent.id, term), page).await
+    }
+
+    /// Discover BoxSet records below the supplied view. Browse members with
+    /// `children` on a returned BoxSet reference; no placeholder members.
+    pub async fn collections(&self, parent: &ItemRef, page: PageRequest) -> Result<Page, Error> {
+        self.check_ref(parent, true)?;
+        self.list(Listing::Collections(&parent.id), page).await
+    }
+
+    /// Recent provider resume records for this user. Re-read `detail` before
+    /// making any later playback decision.
+    pub async fn resume(&self, page: PageRequest) -> Result<Page, Error> {
+        self.list(Listing::Resume, page).await
+    }
+
+    pub async fn detail(&self, item: &ItemRef) -> Result<Detail, Error> {
+        self.check_ref(item, false)?;
+        // Literal actions share this upstream namespace with item IDs.
+        if ["latest", "resume", "root"]
+            .iter()
+            .any(|a| item.id.as_str().eq_ignore_ascii_case(a))
+        {
+            return Err(Error::Identifier);
+        }
+        let url = self.user_route(&["Items", item.id.as_str()]);
+        let _permit = self.enter()?;
+        let detail: wire::Detail = self.read(url).await?;
+        if detail.id != item.id {
+            return Err(Error::Malformed);
+        }
+        detail.project(self)
+    }
+
+    fn check_ref(&self, item: &ItemRef, container: bool) -> Result<(), Error> {
+        if !Arc::ptr_eq(&self.scope, &item.scope) || (container && !item.container) {
+            return Err(Error::Scope);
+        }
+        Ok(())
+    }
+
+    async fn list(&self, listing: Listing<'_>, page: PageRequest) -> Result<Page, Error> {
+        let resume = matches!(listing, Listing::Resume);
+        let mut url = self.user_route(if resume {
+            &["Items", "Resume"]
+        } else {
+            &["Items"]
+        });
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("StartIndex", &page.offset.to_string())
+                .append_pair("Limit", &page.limit.to_string())
+                .append_pair("Fields", "ParentId")
+                .append_pair("EnableImages", "false")
+                .append_pair("EnableUserData", "true")
+                .append_pair("GroupItemsIntoCollections", "false")
+                .append_pair("SortBy", if resume { "DatePlayed" } else { "SortName" })
+                .append_pair("SortOrder", if resume { "Descending" } else { "Ascending" });
+            match listing {
+                Listing::Children(id) => {
+                    q.append_pair("ParentId", id.as_str())
+                        .append_pair("Recursive", "false");
+                }
+                Listing::Search(id, term) => {
+                    q.append_pair("ParentId", id.as_str())
+                        .append_pair("Recursive", "true")
+                        .append_pair("SearchTerm", term);
+                }
+                Listing::Collections(id) => {
+                    q.append_pair("ParentId", id.as_str())
+                        .append_pair("Recursive", "true")
+                        .append_pair("IncludeItemTypes", "BoxSet");
+                }
+                Listing::Resume => (),
+            }
+        }
+        let _permit = self.enter()?;
+        let wire::Envelope {
+            items,
+            total_record_count,
+        } = self.read(url).await?;
+        let count = u32::try_from(items.len()).map_err(|_| Error::Limit)?;
+        if count > page.limit {
+            return Err(Error::Limit);
+        }
+        let end = page.offset + count;
+        if end > total_record_count || (count == 0 && end < total_record_count) {
+            return Err(Error::CatalogChanged);
+        }
+        wire::validate_items(&items, &self.server)?;
+        if matches!(listing, Listing::Collections(_))
+            && items.iter().any(|row| row.kind != Some(ItemKind::BoxSet))
+        {
+            return Err(Error::Malformed);
+        }
+        let extra = end < total_record_count;
+        Ok(Page {
+            items: items
+                .into_iter()
+                .map(|item| item.project(&self.scope))
+                .collect(),
+            reported_total: total_record_count,
+            next_offset: (extra && end <= MAX_OFFSET).then_some(end),
+            navigation_limited: extra && end > MAX_OFFSET,
+        })
+    }
+
+    fn route(&self, parts: &[&str]) -> Url {
+        let mut url = self.base.clone();
+        url.path_segments_mut()
+            .expect("validated HTTPS base")
+            .pop_if_empty()
+            .extend(parts.iter().copied());
+        url
+    }
+
+    fn user_route(&self, parts: &[&str]) -> Url {
+        let mut url = self.route(&["Users", self.user.as_str()]);
+        url.path_segments_mut()
+            .expect("validated HTTPS base")
+            .extend(parts.iter().copied());
+        url
+    }
+
+    fn enter(&self) -> Result<SemaphorePermit<'_>, Error> {
+        let permit = self.active.try_acquire().map_err(|_| Error::Busy)?;
+        if self.revoked.load(Ordering::Relaxed) {
+            return Err(Error::Unauthorized);
+        }
+        Ok(permit)
+    }
+
+    async fn read<T: DeserializeOwned>(&self, url: Url) -> Result<T, Error> {
+        // Limit the whole operation, not one timeout per hop. Never follow
+        // addresses reported by the server, even in this public response.
+        tokio::time::timeout(self.wait, async {
+            let info: wire::Identity = self
+                .get(
+                    &self.route(&["System", "Info", "Public"]),
+                    &PrivateHeaders::default(),
+                    MAX_IDENTITY_BODY,
+                )
+                .await?;
+            if info.id != self.server {
+                self.revoked.store(true, Ordering::Relaxed);
+                return Err(Error::IdentityChanged);
+            }
+            self.get(&url, &self.token, MAX_BODY).await
+        })
+        .await
+        .map_err(|_| Error::Transport(url_source::Error::Timeout))?
+    }
+
+    async fn get<T: DeserializeOwned>(
+        &self,
+        url: &Url,
+        private: &PrivateHeaders,
+        limit: u64,
+    ) -> Result<T, Error> {
+        let (status, body) =
+            url_source::provider_json(url, &self.rule, &self.tls, private, None, self.wait, limit)
+                .await?;
+        match status {
+            StatusCode::OK => serde_json::from_slice(&body).map_err(|_| Error::Malformed),
+            StatusCode::UNAUTHORIZED => {
+                self.revoked.store(true, Ordering::Relaxed);
+                Err(Error::Unauthorized)
+            }
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => Err(Error::Unavailable),
+            StatusCode::TOO_MANY_REQUESTS => Err(Error::RateLimited),
+            _ if status.is_redirection() => Err(Error::Redirect),
+            _ => Err(Error::Response(status.as_u16())),
+        }
+    }
+}

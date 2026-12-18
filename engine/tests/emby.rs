@@ -1,0 +1,390 @@
+use cassist_engine::{
+    emby::{Client, Error, Id, PageRequest},
+    url_source::{HttpsTrust, OriginRule},
+};
+use serde_json::{json, Value};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    time::timeout,
+};
+use tokio_rustls::{
+    rustls::{self, pki_types::PrivatePkcs8KeyDer},
+    TlsAcceptor,
+};
+
+const LOOP: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+const WAIT: Duration = Duration::from_secs(5);
+
+struct Server {
+    listener: TcpListener,
+    tls: TlsAcceptor,
+    trust: HttpsTrust,
+    origin: String,
+}
+impl Server {
+    async fn new() -> Self {
+        let cert = rcgen::generate_simple_self_signed(vec!["emby.invalid".to_owned()]).unwrap();
+        let der = cert.cert.der();
+        let trust = HttpsTrust::from_der(&[der.as_ref()]).unwrap();
+        let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        #[allow(deprecated)]
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![der.clone()], key.into())
+        .unwrap();
+        let listener = TcpListener::bind((LOOP, 0)).await.unwrap();
+        let origin = format!(
+            "https://emby.invalid:{}",
+            listener.local_addr().unwrap().port()
+        );
+        Self {
+            listener,
+            tls: TlsAcceptor::from(Arc::new(tls)),
+            trust,
+            origin,
+        }
+    }
+    fn client(&self) -> Client {
+        Client::authorize(
+            &format!("{}/synthetic/emby/", self.origin),
+            OriginRule::new(&self.origin, LOOP).unwrap(),
+            self.trust.clone(),
+            Id::new("server-1").unwrap(),
+            Id::new("user-1").unwrap(),
+            "synthetic-token",
+            WAIT,
+        )
+        .unwrap()
+    }
+    async fn response(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        authenticated: bool,
+        status: &str,
+        body: &[u8],
+    ) {
+        let (socket, _) = timeout(WAIT, self.listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut socket = timeout(WAIT, self.tls.accept(socket))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut head = Vec::new();
+        timeout(WAIT, async {
+            while !head.ends_with(b"\r\n\r\n") {
+                assert!(head.len() < 8192);
+                head.push(socket.read_u8().await.unwrap());
+            }
+        })
+        .await
+        .unwrap();
+        let head = String::from_utf8(head).unwrap();
+        let line = head.lines().next().unwrap();
+        let url = url::Url::parse(&format!(
+            "{}{}",
+            self.origin,
+            line.strip_prefix("GET ")
+                .unwrap()
+                .strip_suffix(" HTTP/1.1")
+                .unwrap()
+        ))
+        .unwrap();
+        assert_eq!(url.path(), path);
+        let pairs: Vec<_> = url.query_pairs().collect();
+        for (k, v) in query {
+            assert!(pairs.iter().any(|(key, value)| key == *k && value == *v));
+        }
+        assert_eq!(
+            head.contains("x-emby-token: synthetic-token\r\n"),
+            authenticated
+        );
+        assert!(!head.contains("authorization:"));
+        assert!(!head.contains("cookie:"));
+        assert!(!line.contains("synthetic-token"));
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        socket.write_all(body).await.unwrap();
+    }
+    async fn identity(&self, id: &str) {
+        self.response(
+            "/synthetic/emby/System/Info/Public",
+            &[],
+            false,
+            "200 OK",
+            &serde_json::to_vec(
+                &json!({"Id":id,"Version":"synthetic","LocalAddress":"https://ignored.invalid"}),
+            )
+            .unwrap(),
+        )
+        .await;
+    }
+    async fn json(&self, path: &str, query: &[(&str, &str)], body: Value) {
+        self.identity("server-1").await;
+        self.response(
+            path,
+            query,
+            true,
+            "200 OK",
+            &serde_json::to_vec(&body).unwrap(),
+        )
+        .await;
+    }
+}
+const VIEWS: &str = "/synthetic/emby/Users/user-1/Views";
+const ITEMS: &str = "/synthetic/emby/Users/user-1/Items";
+fn page(items: Vec<Value>, total: u32) -> Value {
+    json!({"Items":items,"TotalRecordCount":total})
+}
+fn view() -> Value {
+    json!({"Id":"lib-1","Name":"Synthetic library","Type":"CollectionFolder","CollectionType":"music","IsFolder":true})
+}
+fn item(id: &str) -> Value {
+    json!({"Id":id,"Type":"Audio","Name":"Example","RunTimeTicks":9007199254740993u64,"UserData":{"PlaybackPositionTicks":123,"Played":false}})
+}
+
+#[tokio::test]
+async fn emby_read_catalogue_keeps_scope_and_exact_ticks() {
+    let server = Server::new().await;
+    let client = server.client();
+    let ((), views) = tokio::join!(
+        server.json(
+            VIEWS,
+            &[("IncludeExternalContent", "false")],
+            page(vec![view()], 1)
+        ),
+        client.libraries()
+    );
+    let libs = views.unwrap();
+    let root = &libs[0].reference;
+    let request = PageRequest::new(0, 1).unwrap();
+    let ((), first) = tokio::join!(
+        server.json(
+            ITEMS,
+            &[
+                ("ParentId", "lib-1"),
+                ("StartIndex", "0"),
+                ("Limit", "1"),
+                ("Recursive", "false")
+            ],
+            page(vec![item("song-1")], 2)
+        ),
+        client.children(root, request)
+    );
+    let first = first.unwrap();
+    assert_eq!(first.next_offset, Some(1));
+    assert_eq!(first.items[0].runtime_ticks, Some(9007199254740993));
+    let ((), search) = tokio::join!(
+        server.json(
+            ITEMS,
+            &[
+                ("ParentId", "lib-1"),
+                ("SearchTerm", "雪 & ?"),
+                ("Recursive", "true")
+            ],
+            page(vec![item("song-1")], 1)
+        ),
+        client.search(root, "雪 & ?", request)
+    );
+    assert_eq!(search.unwrap().items.len(), 1);
+    let metadata = json!({
+        "Id": "song-1", "Type": "Audio", "Path": "/not-returned",
+        "Chapters": [{"Name":"First","StartPositionTicks":1},
+                     {"MarkerType":"IntroStart","StartPositionTicks":2}],
+        "MediaSources": [{"Id":"version-1", "DefaultAudioStreamIndex":0,
+                          "DirectStreamUrl":"https://ignored.invalid",
+                          "MediaStreams":[{"Type":"Audio","Index":0,"Codec":"flac","Path":"/not-returned"},
+                                          {"Type":"Subtitle","Index":1}]}],
+        "UserData": {"PlaybackPositionTicks":17}
+    });
+    let ((), detail) = tokio::join!(
+        server.json("/synthetic/emby/Users/user-1/Items/song-1", &[], metadata),
+        client.detail(&first.items[0].reference)
+    );
+    let detail = detail.unwrap();
+    assert_eq!(detail.chapters[0].start_ticks, 1);
+    assert_eq!(detail.chapters.len(), 1);
+    assert_eq!(detail.variants[0].audio_tracks[0].index, 0);
+    assert_eq!(detail.variants[0].audio_tracks.len(), 1);
+    assert_eq!(detail.variants[0].default_audio_index, Some(0));
+    assert_eq!(detail.item.resume.unwrap().position_ticks, Some(17));
+    assert!(matches!(
+        server.client().detail(root).await,
+        Err(Error::Scope)
+    ));
+    let ((), resume) = tokio::join!(
+        server.json(
+            "/synthetic/emby/Users/user-1/Items/Resume",
+            &[("StartIndex", "0"), ("Limit", "1")],
+            page(vec![item("song-1")], 1)
+        ),
+        client.resume(request)
+    );
+    assert_eq!(resume.unwrap().items.len(), 1);
+}
+
+#[tokio::test]
+async fn emby_auth_failure_is_not_empty_and_stops_token_reuse() {
+    let server = Server::new().await;
+    let client = server.client();
+    let ((), result) = tokio::join!(server.identity("other-server"), client.libraries());
+    assert!(matches!(result, Err(Error::IdentityChanged)));
+    assert!(matches!(client.libraries().await, Err(Error::Unauthorized)));
+    let client = server.client();
+    let ((), result) = tokio::join!(
+        async {
+            server.identity("server-1").await;
+            server
+                .response(VIEWS, &[], true, "401 Unauthorized", b"private response")
+                .await;
+        },
+        client.libraries()
+    );
+    assert!(matches!(result, Err(Error::Unauthorized)));
+    assert!(matches!(client.libraries().await, Err(Error::Unauthorized)));
+    let client = server.client();
+    let ((), result) = tokio::join!(server.json(VIEWS, &[], page(vec![], 0)), client.libraries());
+    assert!(result.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn emby_page_and_identity_errors_are_bounded() {
+    assert!(PageRequest::new(0, 0).is_err());
+    assert!(PageRequest::new(u32::MAX, 1).is_err());
+    assert!(Id::new("../Resume").is_err());
+    let server = Server::new().await;
+    let client = server.client();
+    let ((), views) = tokio::join!(
+        server.json(VIEWS, &[], page(vec![view()], 1)),
+        client.libraries()
+    );
+    let views = views.unwrap();
+    let root = &views[0].reference;
+    let req = PageRequest::new(0, 2).unwrap();
+    let ((), result) = tokio::join!(
+        server.json(ITEMS, &[], page(vec![item("song-1"), item("song-1")], 4)),
+        client.children(root, req)
+    );
+    assert!(matches!(result, Err(Error::Malformed)));
+    let ((), result) = tokio::join!(
+        server.json(ITEMS, &[], page(vec![], 5)),
+        client.children(root, req)
+    );
+    assert!(matches!(result, Err(Error::CatalogChanged)));
+    let ((), result) = tokio::join!(
+        server.json(ITEMS, &[], page(vec![item("song-1")], 4)),
+        client.collections(root, req)
+    );
+    assert!(matches!(result, Err(Error::Malformed)));
+}
+
+#[tokio::test]
+async fn emby_boxset_members_and_unavailable_items_are_distinct() {
+    let server = Server::new().await;
+    let client = server.client();
+    let ((), views) = tokio::join!(
+        server.json(VIEWS, &[], page(vec![view()], 1)),
+        client.libraries()
+    );
+    let views = views.unwrap();
+    let page0 = PageRequest::new(0, 1).unwrap();
+    let ((), sets) = tokio::join!(
+        server.json(
+            ITEMS,
+            &[("ParentId", "lib-1"), ("IncludeItemTypes", "BoxSet")],
+            page(vec![json!({"Type":"BoxSet","Id":"col-1"})], 1)
+        ),
+        client.collections(&views[0].reference, page0)
+    );
+    let sets = sets.unwrap();
+    let set = &sets.items[0].reference;
+    let ((), members) = tokio::join!(
+        server.json(
+            ITEMS,
+            &[("ParentId", "col-1")],
+            page(vec![item("song-1")], 2)
+        ),
+        client.children(set, page0)
+    );
+    let members = members.unwrap();
+    let ((), changed) = tokio::join!(
+        server.json(ITEMS, &[("StartIndex", "1")], page(vec![], 0)),
+        client.children(
+            set,
+            PageRequest::new(members.next_offset.unwrap(), 1).unwrap()
+        )
+    );
+    assert!(matches!(changed, Err(Error::CatalogChanged)));
+    let item = &members.items[0].reference;
+    let route = "/synthetic/emby/Users/user-1/Items/song-1";
+    for status in ["403 Forbidden", "404 Not Found"] {
+        let ((), result) = tokio::join!(
+            async {
+                server.identity("server-1").await;
+                server
+                    .response(route, &[], true, status, b"synthetic reply")
+                    .await;
+            },
+            client.detail(item)
+        );
+        assert!(matches!(result, Err(Error::Unavailable)));
+    }
+    let ((), result) = tokio::join!(
+        server.json(route, &[], json!({"Id":"different-song","Type":"Audio"})),
+        client.detail(item)
+    );
+    assert!(matches!(result, Err(Error::Malformed)));
+}
+
+#[tokio::test]
+async fn emby_rejects_redirects_and_oversized_responses() {
+    let server = Server::new().await;
+    let client = server.client();
+    let decoy = Server::new().await;
+    let ((), result) = tokio::join!(
+        async {
+            server.identity("server-1").await;
+            let location = format!("302 Found\r\nLocation: {}/decoy", decoy.origin);
+            server.response(VIEWS, &[], true, &location, b"").await;
+        },
+        client.libraries()
+    );
+    assert!(matches!(result, Err(Error::Redirect)));
+    assert!(timeout(Duration::from_millis(20), decoy.listener.accept())
+        .await
+        .is_err());
+    let ((), result) = tokio::join!(
+        server.json(
+            VIEWS,
+            &[],
+            json!({"Items": [], "TotalRecordCount": 0, "Padding": "x".repeat(1024 * 1024)})
+        ),
+        client.libraries()
+    );
+    assert!(matches!(
+        result,
+        Err(Error::Transport(
+            cassist_engine::url_source::Error::BodyLimit
+        ))
+    ));
+}
