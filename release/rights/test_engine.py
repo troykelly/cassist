@@ -6,8 +6,9 @@ import tarfile
 import tempfile
 import unittest
 
-from release.rights.engine import (Invalid, archive_contents, canonical, manifest_binding,
-                                   parse_tree, selected_notices, sha, write_outputs)
+from release.rights.engine import (Invalid, active_platform, archive_contents, canonical, corroborate_edges,
+                                   manifest_binding, parse_tree, require_exact_selections, selected_notices,
+                                   sha, write_outputs)
 
 
 class TreeTests(unittest.TestCase):
@@ -33,6 +34,37 @@ class TreeTests(unittest.TestCase):
                      "root v1.0.0| (*)", "root v1.0.0|\n`-- other v1.0.0|"):
             with self.subTest(text=text), self.assertRaises(Invalid):
                 parse_tree(text, {"root@1.0.0": {"targets": []}}, "root@1.0.0")
+
+    def test_platform_predicates_distinguish_host_target_and_proc_macro_entry(self):
+        linux, mac = "aarch64-unknown-linux-gnu", "x86_64-apple-darwin"
+        cfgs = {linux: {'unix', 'target_os="linux"'}, mac: {'unix', 'target_os="macos"'}}
+        packages = {name: {"id": name} for name in ("root", "macro", "helper")}
+        root, macro, helper = ("root", "target", ()), ("macro", "host-build", ()), ("helper", "host-build", ())
+
+        def dep(name, kind, cfg):
+            return {"pkg": name, "dep_kinds": [{"kind": kind, "target": cfg}]}
+
+        mac_cfg = 'cfg(all(unix, any(target_os="macos", target_os="ios"), not(windows),))'
+        nodes = {"root": {"deps": [dep("macro", None, mac_cfg), dep("helper", "build", linux)]},
+                 "macro": {"deps": [dep("helper", None, 'cfg(target_os = "linux")')]}}
+        edges = [(root, macro, "normal"), (root, helper, "build"), (macro, helper, "normal")]
+        corroborate_edges(edges, packages, nodes, mac, linux, cfgs)
+        with self.assertRaisesRegex(Invalid, "no active Cargo metadata edge"):
+            corroborate_edges(edges, packages, nodes, linux, mac, cfgs)
+        nodes["root"]["deps"][1] = dep("helper", "build", mac)
+        with self.assertRaisesRegex(Invalid, "no active Cargo metadata edge"):
+            corroborate_edges(edges, packages, nodes, mac, linux, cfgs)
+        for malformed in ('cfg(any(unix,invalid()))', 'cfg(not(unix,windows))', 'cfg(unix) extra', 'cfg(target_os=macos)'):
+            with self.subTest(malformed=malformed), self.assertRaises(Invalid):
+                active_platform(malformed, mac, cfgs[mac])
+
+    def test_selections_must_equal_supported_target_union(self):
+        union = {"both@1.0.0", "other-target@1.0.0"}
+        require_exact_selections(dict.fromkeys(union), union)
+        with self.assertRaisesRegex(Invalid, "stale: not-in-tree@9.9.9"):
+            require_exact_selections(dict.fromkeys(union | {"not-in-tree@9.9.9"}), union)
+        with self.assertRaisesRegex(Invalid, "missing: other-target@1.0.0"):
+            require_exact_selections({"both@1.0.0": None}, union)
 
 
 class ArchiveTests(unittest.TestCase):

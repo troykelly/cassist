@@ -28,6 +28,7 @@ HEX = re.compile(r"[0-9a-f]{64}")
 TREE = re.compile(r"(?P<indent>(?:\|   |    )*)(?P<branch>\|-- |`-- )?(?P<name>[A-Za-z0-9_-]+) "
                   r"v(?P<version>[0-9A-Za-z.+-]+)(?: \([^\n]*\))?\|(?P<features>[A-Za-z0-9_,./+-]*)")
 HEADING = re.compile(r"(?P<indent>(?:\|   |    )*)\[build-dependencies\]")
+CFG_TOKEN = re.compile(r'\s*([A-Za-z_][A-Za-z0-9_]*|"[^"\\]*"|[(),=])')
 NOTICE_MARKERS = ("license", "licence", "copying", "notice", "unlicense", "copyright")
 SELECTABLE = {"MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0"}
 MAX_ARCHIVE = 64 * 1024 * 1024
@@ -88,6 +89,81 @@ def parse_tree(text, packages, root_key):
         stack.append(unit)
     require(bool(units), "empty Cargo tree")
     return sorted(units), sorted(edges)
+
+
+def active_platform(predicate, triple, cfg):
+    """Evaluate Cargo's target predicates against rustc's cfg for this triple."""
+    if predicate is None:
+        return True
+    require(isinstance(predicate, str), "invalid Cargo target predicate")
+    if not predicate.startswith("cfg("):
+        require(re.fullmatch(r"[A-Za-z0-9_.-]+", predicate) is not None, "invalid target triple predicate")
+        return predicate == triple
+    tokens = []
+    pos = 0
+    while pos < len(predicate):
+        match = CFG_TOKEN.match(predicate, pos)
+        require(match is not None and len(tokens) < 512, "unsupported Cargo cfg syntax")
+        tokens.append(match[1])
+        pos = match.end()
+    it = iter(tokens)
+    token = next(it, None)
+
+    def take(expected=None):
+        nonlocal token
+        value = token
+        require(value is not None and (expected is None or value == expected), "invalid Cargo cfg syntax")
+        token = next(it, None)
+        return value
+
+    def expr(depth=0):
+        require(depth < 32, "Cargo cfg nesting exceeds limit")
+        name = take()
+        require(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is not None, "invalid Cargo cfg identifier")
+        if token == "=":
+            take("=")
+            value = take()
+            require(value.startswith('"'), "invalid Cargo cfg value")
+            return f"{name}={value}" in cfg
+        if token != "(":
+            return name in cfg
+        require(name in ("all", "any", "not"), "unsupported Cargo cfg function")
+        take("(")
+        values = []
+        while token != ")":
+            values.append(expr(depth + 1))
+            if token != ",":
+                break
+            take(",")
+        take(")")
+        if name == "not":
+            require(len(values) == 1, "invalid Cargo cfg not()")
+            return not values[0]
+        return all(values) if name == "all" else any(values)
+
+    take("cfg")
+    take("(")
+    result = expr()
+    take(")")
+    require(token is None, "trailing Cargo cfg tokens")
+    return result
+
+
+def corroborate_edges(edges, packages, nodes, target, host, cfgs):
+    for parent, child, kind in edges:
+        parent_id, child_id = packages[parent[0]]["id"], packages[child[0]]["id"]
+        platform = host if kind == "build" or parent[1] == "host-build" else target
+        require(any(dep["pkg"] == child_id and any(
+            (k["kind"] or "normal") == kind and active_platform(k["target"], platform, cfgs[platform])
+            for k in dep["dep_kinds"]) for dep in nodes[parent_id]["deps"]),
+            f"no active Cargo metadata edge: {parent[0]} -> {child[0]} ({kind}, {platform})")
+
+
+def require_exact_selections(policy, reviewed):
+    require(isinstance(policy, dict), "invalid crate selections")
+    missing, stale = reviewed - set(policy), set(policy) - reviewed
+    require(not (missing or stale), f"crate selections differ from supported target union; "
+            f"missing: {', '.join(sorted(missing)) or '-'}; stale: {', '.join(sorted(stale)) or '-'}")
 
 
 def hash_file(path):
@@ -232,8 +308,12 @@ def generate(root, commit, target, cargo_home):
     # Metadata is a superset when both platforms are requested. Cargo tree's
     # resolver-2 host/target and feature traversal provides the actual closure.
     flags = ["--locked", "--offline"]
+    platforms = sorted(set(TARGETS) | {host})
+    cfgs = {platform: set(run(root, "rustc", "--print", "cfg", "--target", platform).splitlines())
+            for platform in platforms}
     metadata = decode(run(root, "cargo", "metadata", "--format-version", "1", *flags,
-                          "--filter-platform", target, "--filter-platform", host).encode(), "Cargo metadata")
+                          *(arg for platform in platforms for arg in ("--filter-platform", platform))).encode(),
+                      "Cargo metadata")
     require(metadata["version"] == 1, "unexpected Cargo metadata version")
     packages = {identity(p): p for p in metadata["packages"]}
     require(len(packages) == len(metadata["packages"]), "ambiguous package identity")
@@ -246,14 +326,16 @@ def generate(root, commit, target, cargo_home):
     require({tuple(t["kind"]) for t in own["targets"]} <= {("lib",), ("test",), ("bench",)}
             and any(t["kind"] == ["lib"] and t["crate_types"] == ["lib"] for t in own["targets"]),
             "unsupported engine artifact kind")
-    tree = run(root, "cargo", "tree", *flags, "-p", ROOT, "--target", target, "-e", "normal,build",
-               "--charset", "ascii", "--color", "never", "--no-dedupe", "--format", "{p}|{f}")
-    units, edges = parse_tree(tree, packages, root_key)
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-    for parent, child, kind in edges:
-        parent_id, child_id = packages[parent[0]]["id"], packages[child[0]]["id"]
-        require(any(dep["pkg"] == child_id and any((k["kind"] or "normal") == kind for k in dep["dep_kinds"])
-                    for dep in nodes[parent_id]["deps"]), "Cargo tree edge differs from metadata")
+    reviewed = set()
+    for platform in sorted(TARGETS):
+        tree = run(root, "cargo", "tree", *flags, "-p", ROOT, "--target", platform, "-e", "normal,build",
+                   "--charset", "ascii", "--color", "never", "--no-dedupe", "--format", "{p}|{f}")
+        platform_units, platform_edges = parse_tree(tree, packages, root_key)
+        corroborate_edges(platform_edges, packages, nodes, platform, host, cfgs)
+        reviewed.update(u[0] for u in platform_units if u[0] != root_key)
+        if platform == target:
+            units, edges = platform_units, platform_edges
     lock_bytes = committed_input(root, commit, "Cargo.lock")
     lock = tomllib.loads(lock_bytes.decode())
     require(lock["version"] == 4, "unsupported Cargo lock format")
@@ -262,6 +344,11 @@ def generate(root, commit, target, cargo_home):
     policy_bytes = committed_input(root, commit, "release/rights/selections.json")
     policy = decode(policy_bytes, "rights policy")
     require(set(policy) == {"schema", "crates"} and policy["schema"] == 1, "unsupported rights policy")
+    require_exact_selections(policy["crates"], reviewed)
+    for key in reviewed:
+        require(key in locked and locked[key].get("source") == packages[key]["source"] == SOURCE and
+                HEX.fullmatch(locked[key].get("checksum", "")) is not None and
+                policy["crates"][key]["sha256"] == locked[key]["checksum"], f"unlocked or changed union crate: {key}")
     components, notice_parts = [], []
     own_license = committed_input(root, commit, "LICENSES/Apache-2.0.txt")
     for name in ("Cargo.toml", "engine/Cargo.toml"):
