@@ -10,6 +10,22 @@
 
 ## Local WAVE selection (#12, #16)
 
+The private LAN `sessions::intent` code checks a stopped queue selection and
+the current owner ACL before preparation and again before a nonblocking claim.
+It holds one intent per slot. Cancellation wins only before claim; it does not
+free the slot until the worker/token actually retires. The claim is not an
+accepted command and does not change the stopped session or its receipt/watch
+streams. There is no render or transport call in this path.
+
+Production composition still needs a real slot registry, physical owner and
+trusted generation witnesses, authenticated direct binding, deadline from the
+first request byte, and a replay/receipt/watch capacity reservation. It must
+hold authority before acquiring sessions without waiting, and make final
+mutation, receipt and publication infallible after claiming the real owner.
+The initial play request and active transport need distinct cancellation and
+revocation fences. No v1 playback or v2 positional start is exposed by this
+precommit code.
+
 Parse a pre-opened, authorized regular PCM WAVE descriptor on the ingest side.
 The trusted caller must authorize the exact descriptor and existing output
 scope; process-local owner and content identities are not credentials. Prepare
