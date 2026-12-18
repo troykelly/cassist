@@ -169,6 +169,22 @@ impl Server {
         )
         .await;
     }
+    async fn search_rows(&self, query: &[(&str, &str)], body: Value) {
+        self.json(
+            VIEWS,
+            &[("IncludeExternalContent", "false")],
+            page(vec![view()], 1),
+        )
+        .await;
+        self.response(
+            ITEMS,
+            query,
+            true,
+            "200 OK",
+            &serde_json::to_vec(&body).unwrap(),
+        )
+        .await;
+    }
 }
 const VIEWS: &str = "/synthetic/emby/Users/user-1/Views";
 const ITEMS: &str = "/synthetic/emby/Users/user-1/Items";
@@ -213,10 +229,6 @@ async fn emby_read_catalogue_keeps_scope_and_exact_ticks() {
     let first = first.unwrap();
     assert_eq!(first.next_offset, Some(1));
     assert_eq!(first.items[0].runtime_ticks, Some(9007199254740993));
-    assert!(matches!(
-        client.search(root, "雪 & ?", request).await,
-        Err(Error::Unsupported)
-    ));
     let metadata = json!({
         "Id": "song-1", "Type": "Audio", "Path": "/not-returned",
         "Chapters": [{"Name":"First","StartPositionTicks":1},
@@ -618,10 +630,16 @@ async fn emby_search_unicode_matches_local_contract() {
     let request = PageRequest::new(0, 1).unwrap();
     let boundary = "🎵".repeat(128);
     for term in [&boundary[..], "x\u{0085}"] {
-        assert!(matches!(
-            client.search(root, term, request).await,
-            Err(Error::Unsupported)
-        ));
+        let params = [
+            ("SearchTerm", term),
+            ("ParentId", "lib-1"),
+            ("Recursive", "true"),
+        ];
+        let ((), result) = tokio::join!(
+            server.search_rows(&params, page(vec![], 0)),
+            client.search(root, term, request)
+        );
+        assert!(result.unwrap().items.is_empty());
     }
     for term in [
         "🎵".repeat(129),
@@ -634,6 +652,284 @@ async fn emby_search_unicode_matches_local_contract() {
             Err(Error::Input)
         ));
     }
+    assert!(timeout(Duration::from_millis(20), server.listener.accept())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn emby_scoped_search_requires_every_nested_hit_to_have_proof() {
+    let server = Server::new().await;
+    let client = server.client();
+    let ((), views) = tokio::join!(
+        server.json(VIEWS, &[], page(vec![view()], 1)),
+        client.libraries()
+    );
+    let views = views.unwrap();
+    let root = &views[0].reference;
+    let request = PageRequest::new(0, 2).unwrap();
+    let a = json!({"Id":"song-1","Type":"Audio","ParentId":"folder-1"});
+    let b = json!({"Id":"song-2","Type":"Audio","ParentId":"folder-2"});
+    let p1 = "/synthetic/emby/Items/song-1/Ancestors";
+    let p2 = "/synthetic/emby/Items/song-2/Ancestors";
+    let user = &[("UserId", "user-1")];
+    let ((), good) = tokio::join!(
+        async {
+            server
+                .search_rows(
+                    &[
+                        ("SearchTerm", "雪 & ?"),
+                        ("Limit", "2"),
+                        ("ParentId", "lib-1"),
+                    ],
+                    page(vec![a.clone()], 2),
+                )
+                .await;
+            server
+                .response(
+                    p1,
+                    user,
+                    true,
+                    "200 OK",
+                    br#"[{"Id":"folder-1"},{"Id":"lib-1","ServerId":"server-1"}]"#,
+                )
+                .await;
+        },
+        client.search(root, "雪 & ?", request)
+    );
+    assert_eq!(good.unwrap().next_offset, Some(1));
+    for (proof, expected) in [
+        (
+            &br#"[{"Id":"folder-2"},{"Id":"other-library"}]"#[..],
+            Error::Scope,
+        ),
+        (
+            &br#"[{"Id":"different-parent"},{"Id":"lib-1"}]"#[..],
+            Error::Scope,
+        ),
+        (
+            &br#"[{"Id":"folder-2"},{"Id":"lib-1"},{"Id":"folder-2"}]"#[..],
+            Error::Malformed,
+        ),
+        (
+            &br#"[{"Id":"folder-2"},{"Id":"lib-1"},{"Id":"song-2"}]"#[..],
+            Error::Malformed,
+        ),
+        (
+            &br#"[{"Id":"folder-2"},{"Id":"lib-1","ServerId":"other-server"}]"#[..],
+            Error::Malformed,
+        ),
+    ] {
+        let ((), result) = tokio::join!(
+            async {
+                server
+                    .search_rows(&[], page(vec![a.clone(), b.clone()], 2))
+                    .await;
+                server
+                    .response(
+                        p1,
+                        user,
+                        true,
+                        "200 OK",
+                        br#"[{"Id":"folder-1"},{"Id":"lib-1"}]"#,
+                    )
+                    .await;
+                server.response(p2, user, true, "200 OK", proof).await;
+            },
+            client.search(root, "song", request)
+        );
+        assert!(matches!(result,Err(error) if error==expected));
+    }
+    let oversized = PageRequest::new(0, 9).unwrap();
+    assert!(matches!(
+        client.search(root, "song", oversized).await,
+        Err(Error::Input)
+    ));
+    assert!(matches!(
+        server.client().search(root, "song", request).await,
+        Err(Error::Scope)
+    ));
+    let ((), limit) = tokio::join!(
+        server.search_rows(&[], page(vec![a, b], 2)),
+        client.search(root, "song", PageRequest::new(0, 1).unwrap())
+    );
+    assert!(matches!(limit, Err(Error::Limit)));
+    assert!(timeout(Duration::from_millis(20), server.listener.accept())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn emby_scope_proof_rejects_redirect_revocation_and_cancellation() {
+    let server = Server::new().await;
+    let client = server.client();
+    let ((), views) = tokio::join!(
+        server.json(VIEWS, &[], page(vec![view()], 1)),
+        client.libraries()
+    );
+    let views = views.unwrap();
+    let root = &views[0].reference;
+    let request = PageRequest::new(0, 1).unwrap();
+    let p = "/synthetic/emby/Items/song-1/Ancestors";
+    let user = &[("UserId", "user-1")];
+    let mut search = Box::pin(client.search(root, "song", request));
+    let mut proof_socket = tokio::select! {
+        _ = &mut search => panic!("search completed without its proof"),
+        socket = async {
+            server.search_rows(&[],page(vec![item("song-1")],1)).await;
+            let mut socket = server.response_head(p,user,true,"200 OK",64).await;
+            socket.write_all(b"[").await.unwrap();
+            assert!(matches!(client.libraries().await,Err(Error::Busy)));
+            socket
+        } => socket,
+    };
+    drop(search);
+    match timeout(WAIT, proof_socket.read(&mut [0; 1]))
+        .await
+        .expect("cancelled proof closes")
+    {
+        Ok(0) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            ) => {}
+        result => panic!("expected TLS connection teardown, got {result:?}"),
+    }
+    let decoy = Server::new().await;
+    let ((), redirect) = tokio::join!(
+        async {
+            server.search_rows(&[], page(vec![item("song-1")], 1)).await;
+            let location = format!("302 Found\r\nLocation: {}/decoy", decoy.origin);
+            server.response(p, user, true, &location, b"").await;
+        },
+        client.search(root, "song", request)
+    );
+    assert!(matches!(redirect, Err(Error::Redirect)));
+    assert!(timeout(Duration::from_millis(20), decoy.listener.accept())
+        .await
+        .is_err());
+    let ((), revoked) = tokio::join!(
+        async {
+            server.search_rows(&[], page(vec![item("song-1")], 1)).await;
+            server
+                .response(p, user, true, "401 Unauthorized", b"")
+                .await;
+        },
+        client.search(root, "song", request)
+    );
+    assert!(matches!(revoked, Err(Error::Unauthorized)));
+    assert!(matches!(
+        client.search(root, "song", request).await,
+        Err(Error::Unauthorized)
+    ));
+    assert!(timeout(Duration::from_millis(20), server.listener.accept())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn emby_search_caps_fanout_and_revalidates_nested_scope() {
+    let server = Server::new().await;
+    let client = server.client();
+    let ((), views) = tokio::join!(
+        server.json(VIEWS, &[], page(vec![view()], 1)),
+        client.libraries()
+    );
+    let views = views.unwrap();
+    let root = &views[0].reference;
+    let request = PageRequest::new(0, 8).unwrap();
+    let ((), folders) = tokio::join!(
+        server.json(
+            ITEMS,
+            &[],
+            page(
+                vec![json!({"Id":"folder-1","Type":"Folder","ParentId":"lib-1"})],
+                1
+            )
+        ),
+        client.children(root, request)
+    );
+    let folders = folders.unwrap();
+    let folder = &folders.items[0].reference;
+    let mut costs = Vec::new();
+    for count in [0, 8] {
+        let started = std::time::Instant::now();
+        let ((), result) = tokio::join!(
+            async {
+                let rows = (0..count)
+                    .map(|i| json!({"Id":format!("hit-{i}"),"Type":"Audio","ParentId":"folder-1"}))
+                    .collect();
+                server
+                    .search_rows(
+                        &[("Limit", "8"), ("ParentId", "folder-1")],
+                        page(rows, count),
+                    )
+                    .await;
+                if count == 0 {
+                    server
+                        .response(
+                            "/synthetic/emby/Items/folder-1/Ancestors",
+                            &[("UserId", "user-1")],
+                            true,
+                            "200 OK",
+                            br#"[{"Id":"lib-1"}]"#,
+                        )
+                        .await;
+                }
+                for i in 0..count {
+                    server
+                        .response(
+                            &format!("/synthetic/emby/Items/hit-{i}/Ancestors"),
+                            &[("UserId", "user-1")],
+                            true,
+                            "200 OK",
+                            br#"[{"Id":"folder-1"},{"Id":"lib-1"}]"#,
+                        )
+                        .await;
+                }
+            },
+            client.search(folder, "hit", request)
+        );
+        assert_eq!(result.unwrap().items.len(), count as usize);
+        costs.push(started.elapsed());
+        assert!(timeout(Duration::from_millis(20), server.listener.accept())
+            .await
+            .is_err());
+    }
+    eprintln!(
+        "synthetic nested search: empty (4 GETs) {:?}; full (11 GETs) {:?}",
+        costs[0], costs[1]
+    );
+    let ((), moved) = tokio::join!(
+        async {
+            server
+                .search_rows(
+                    &[],
+                    page(
+                        vec![json!({"Id":"hit-0","Type":"Audio","ParentId":"folder-1"})],
+                        1,
+                    ),
+                )
+                .await;
+            server
+                .response(
+                    "/synthetic/emby/Items/hit-0/Ancestors",
+                    &[("UserId", "user-1")],
+                    true,
+                    "200 OK",
+                    br#"[{"Id":"folder-1"},{"Id":"other-library"}]"#,
+                )
+                .await;
+        },
+        client.search(folder, "hit", request)
+    );
+    assert!(matches!(moved, Err(Error::Scope)));
+    let ((), lost_view) = tokio::join!(
+        server.json(VIEWS, &[], page(vec![], 0)),
+        client.search(folder, "hit", request)
+    );
+    assert!(matches!(lost_view, Err(Error::Scope)));
     assert!(timeout(Duration::from_millis(20), server.listener.accept())
         .await
         .is_err());
