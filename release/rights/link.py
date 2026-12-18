@@ -77,6 +77,26 @@ def outputs(receipt, root, base, target):
     return executable, safe_path(out / f"lib{CORE}.a", out, (f"lib{CORE}.a",))
 
 
+def gnu_build_id(data, notes):
+    found = {}
+    for offset, size in notes:
+        end = offset + size
+        require(size <= 65536)
+        while offset < end:
+            require(offset + 12 <= end)
+            name_size, desc_size, kind = struct.unpack_from("<III", data, offset)
+            name = offset + 12
+            desc = name + ((name_size + 3) & ~3)
+            following = desc + ((desc_size + 3) & ~3)
+            require(following <= end)
+            if kind == 3 and data[name:name + name_size] == b"GNU\0":
+                require(0 < desc_size <= 128)
+                found[offset] = data[desc:desc + desc_size]
+            offset = following
+    require(len(found) <= 1)
+    return hashlib.sha256(next(iter(found.values()))).hexdigest() if found else None
+
+
 def native(data, target, *, object_file=False):
     """Check actual native header; count declared dynamic-library entries only."""
     arm = target.startswith("aarch64-")
@@ -92,7 +112,7 @@ def native(data, target, *, object_file=False):
         width, count = struct.unpack_from("<HH", data, 54)
         require(start >= 64 and width == 56 and 0 < count <= 128 and start + width * count <= len(data))
         interp = 0
-        dynamic = []
+        dynamic, notes = [], []
         for i in range(count):
             cmd, _, offset, _, _, size, _, _ = struct.unpack_from("<II6Q", data, start + i * width)
             require(offset + size <= len(data))
@@ -101,6 +121,8 @@ def native(data, target, *, object_file=False):
                 interp += 1
             elif cmd == 2:
                 dynamic.append((offset, size))
+            elif cmd == 4:
+                notes.append((offset, size))
         require(interp == 1 and len(dynamic) == 1)
         offset, size = dynamic[0]
         require(size > 0 and size % 16 == 0 and size <= 65536)
@@ -108,7 +130,7 @@ def native(data, target, *, object_file=False):
         for tag, _ in struct.iter_unpack("<qQ", data[offset:offset + size]):
             if tag == 0:
                 require(needed > 0)
-                return needed
+                return needed, gnu_build_id(data, notes)
             needed += tag == 1
         raise Refused()
     require(len(data) >= 32 and data[:4] == b"\xcf\xfa\xed\xfe")
@@ -118,7 +140,7 @@ def native(data, target, *, object_file=False):
         require(kind == 1)
         return None
     require(kind == 2 and 0 < count <= 512 and 32 + size <= len(data))
-    offset, end, needed = 32, 32 + size, 0
+    offset, end, needed, platforms, uuid = 32, 32 + size, 0, [], None
     for _ in range(count):
         require(offset + 8 <= end)
         cmd, width = struct.unpack_from("<II", data, offset)
@@ -129,9 +151,20 @@ def native(data, target, *, object_file=False):
             require(24 <= name < width and data[offset + name] != 0 and
                     data.find(b"\0", offset + name, offset + width) != -1)
             needed += 1
+        elif cmd == 0x32:  # LC_BUILD_VERSION
+            require(width >= 24)
+            platform, _, _, tools = struct.unpack_from("<4I", data, offset + 8)
+            require(width == 24 + tools * 8)
+            platforms.append(platform)
+        elif cmd in (0x24, 0x25, 0x2F, 0x30):  # legacy LC_VERSION_MIN_* commands
+            require(width == 16)
+            platforms.append(1 if cmd == 0x24 else -1)
+        elif cmd == 0x1B:  # LC_UUID
+            require(width == 24 and uuid is None)
+            uuid = hashlib.sha256(data[offset + 8:offset + 24]).hexdigest()
         offset += width
-    require(offset == end and needed > 0)
-    return needed
+    require(offset == end and needed > 0 and platforms == [1])
+    return needed, uuid
 
 
 def archive(data, target):
@@ -227,7 +260,7 @@ def main():
             exe, ar = outputs(read_bytes(receipt, MAX_RECEIPT), root, base, target)
             stage = "native executable header and dependencies"
             binary = read_bytes(exe, MAX_BINARY)
-            needed = native(binary, target)
+            needed, identifier = native(binary, target)
             stage = "ring archive and object headers"
             archived = read_bytes(ar, MAX_ARCHIVE)
             members, digest = archive(archived, target)
@@ -239,6 +272,7 @@ def main():
                         "scope": "post-link-observation", "release_rights": "blocked",
                         "format": "ELF64" if target.endswith("linux-gnu") else "Mach-O64",
                         "machine": target.split("-")[0], "binary_sha256": hashlib.sha256(binary).hexdigest(),
+                        "build_id_or_uuid_sha256": identifier,
                         "ring_archive_sha256": hashlib.sha256(archived).hexdigest(), "ring_object_count": members,
                         "ring_ordered_object_hashes_sha256": digest, "ring_defined_symbol_count": symbols,
                         "declared_dynamic_library_count": needed}

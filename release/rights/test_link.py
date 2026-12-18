@@ -6,7 +6,7 @@ import struct
 import tempfile
 import unittest
 
-from release.rights.link import CORE, RING, SOURCE, Refused, archive, native, outputs
+from release.rights.link import CORE, RING, SOURCE, Refused, archive, gnu_build_id, native, outputs
 
 GNU = "aarch64-unknown-linux-gnu"
 DARWIN = "x86_64-apple-darwin"
@@ -71,6 +71,17 @@ class ArchiveTests(unittest.TestCase):
 
 
 class NativeTests(unittest.TestCase):
+    def test_build_id_note_presence_overlap_and_closed_errors(self):
+        ident = b"abcde"
+        note = struct.pack("<III", 4, len(ident), 3) + b"GNU\0" + ident + b"\0" * 3
+        expected = hashlib.sha256(ident).hexdigest()
+        self.assertIsNone(gnu_build_id(note, []))
+        self.assertEqual(gnu_build_id(note, [(0, len(note))] * 2), expected)
+        with self.assertRaises(Refused):
+            gnu_build_id(note * 2, [(0, len(note) * 2)])
+        with self.assertRaises(Refused):
+            gnu_build_id(note[:-1], [(0, len(note) - 1)])
+
     def test_elf_dynamic_entries_and_truncation(self):
         hdr = bytearray(elf(kind=3))
         struct.pack_into("<Q", hdr, 32, 64)
@@ -80,18 +91,32 @@ class NativeTests(unittest.TestCase):
         first = struct.pack("<II6Q", 3, 0, 176, 0, 0, len(interp), 0, 0)
         second = struct.pack("<II6Q", 2, 0, 176+len(interp), 0, 0, len(dynamic), 0, 0)
         blob = bytes(hdr) + first + second + interp + dynamic
-        self.assertEqual(native(blob, GNU), 1)
+        self.assertEqual(native(blob, GNU), (1, None))
         for truncated in (blob[:-1], bytes(hdr), blob.replace(interp, b"loaderX")):
             with self.assertRaises(Refused):
                 native(truncated, GNU)
 
     def test_macho_thin_executable_and_bounds(self):
         cmd = struct.pack("<6I", 0xC, 32, 24, 0, 0, 0) + b"lib\0\0\0\0\0"
-        blob = macho(kind=2, commands=cmd, count=1)
-        self.assertEqual(native(blob, DARWIN), 1)
-        for invalid in (blob[:-1], macho(kind=1), macho(kind=2, commands=cmd, count=2),
-                        macho(cpu=0x0100000C, kind=2, commands=cmd, count=1),
-                        b"\xca\xfe\xba\xbe" + blob[4:], macho(kind=2, commands=cmd.replace(b"lib\0\0\0\0\0", b"libxxxxx"), count=1)):
+        macos = struct.pack("<6I", 0x32, 24, 1, 0, 0, 0)
+        blob = macho(kind=2, commands=cmd+macos, count=2)
+        self.assertEqual(native(blob, DARWIN), (1, None))
+        legacy = struct.pack("<4I", 0x24, 16, 0, 0)
+        self.assertEqual(native(macho(kind=2, commands=cmd+legacy, count=2), DARWIN), (1, None))
+        identity = bytes(range(16))
+        uuid = struct.pack("<II", 0x1B, 24) + identity
+        self.assertEqual(native(macho(kind=2, commands=cmd+macos+uuid, count=3), DARWIN),
+                         (1, hashlib.sha256(identity).hexdigest()))
+        for invalid in (blob[:-1], macho(kind=1), macho(kind=2, commands=cmd+macos, count=1),
+                        macho(cpu=0x0100000C, kind=2, commands=cmd+macos, count=2),
+                        b"\xca\xfe\xba\xbe" + blob[4:], macho(kind=2, commands=cmd.replace(b"lib\0\0\0\0\0", b"libxxxxx")+macos, count=2),
+                        macho(kind=2, commands=cmd, count=1),
+                        macho(kind=2, commands=cmd+macos+legacy, count=3),
+                        macho(kind=2, commands=cmd+macos+uuid*2, count=4),
+                        macho(kind=2, commands=cmd+macos+struct.pack("<II", 0x1B, 8), count=3),
+                        macho(kind=2, commands=cmd+struct.pack("<6I", 0x32, 24, 2, 0, 0, 0), count=2),
+                        macho(kind=2, commands=cmd+struct.pack("<6I", 0x32, 24, 1, 0, 0, 3), count=2),
+                        macho(kind=2, commands=cmd+struct.pack("<4I", 0x25, 16, 0, 0), count=2)):
             with self.assertRaises(Refused):
                 native(invalid, DARWIN)
 
