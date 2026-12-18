@@ -464,11 +464,18 @@ fn app_wss_watch_coalesces_and_fences_shared_sessions() {
     f.service
         .set_session_read_share(id, reader_id, false)
         .unwrap();
+    let a = app_read(&mut client);
+    let b = app_read(&mut client);
+    // Independent watches do not impose a cross-watch order.
+    let (end, next) = if a["type"] == "watchEnd" {
+        (a, b)
+    } else {
+        (b, a)
+    };
     assert_eq!(
-        app_read(&mut client),
+        end,
         json!({"type":"watchEnd","watchId":event["watchId"],"code":"not_found"})
     );
-    let next = app_read(&mut client);
     assert_eq!(next["watchId"], list["body"]["watchId"]);
     assert_eq!(next["snapshot"]["sessions"], json!({"sessionIds":[]}));
     ack(&mut client, &detail, 999);
