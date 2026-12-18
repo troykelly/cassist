@@ -90,12 +90,13 @@ impl Envelope {
         };
     }
 
-    fn apply(&mut self, channels: usize, pcm: &mut [f32]) {
+    fn apply(&mut self, channels: usize, pcm: &mut [f32], mut muted: impl FnMut(Range<usize>)) {
         let ramp_frames = ((self.steps - self.elapsed) as usize).min(pcm.len() / channels);
         let (ramp, steady) = pcm.split_at_mut(ramp_frames * channels);
+        let mut zero_ramp: Option<Range<usize>> = None;
         if ramp_frames != 0 {
             let slope = (self.target - self.from) / self.steps as f32;
-            for frame in ramp.chunks_exact_mut(channels) {
+            for (index, frame) in ramp.chunks_exact_mut(channels).enumerate() {
                 self.elapsed += 1;
                 self.current = if self.elapsed == self.steps {
                     self.target
@@ -103,12 +104,23 @@ impl Envelope {
                     (self.from + slope * self.elapsed as f32)
                         .clamp(self.from.min(self.target), self.from.max(self.target))
                 };
-                for sample in frame {
-                    *sample *= self.current;
+                if self.current == 0.0 {
+                    zero_ramp.get_or_insert(index..index).end = index + 1;
+                    frame.fill(0.0);
+                } else {
+                    for sample in frame {
+                        *sample *= self.current;
+                    }
                 }
             }
         }
-        if self.current != 1.0 {
+        if let Some(zero) = zero_ramp {
+            muted(zero);
+        }
+        if self.current == 0.0 && !steady.is_empty() {
+            muted(ramp_frames..ramp_frames + steady.len() / channels);
+            steady.fill(0.0);
+        } else if self.current != 1.0 {
             for sample in steady {
                 *sample *= self.current;
             }
@@ -254,6 +266,17 @@ impl Mixer {
         frames: Range<u64>,
         pcm: &mut [f32],
     ) -> Result<(), Error> {
+        self.mix_with_mute(session, frames, pcm).map(|_| ())
+    }
+
+    /// Within a block, clips can only end: after the initial attack completes,
+    /// the target can only rise. There is at most one contiguous zero span.
+    pub(crate) fn mix_with_mute(
+        &mut self,
+        session: LiveSession,
+        frames: Range<u64>,
+        pcm: &mut [f32],
+    ) -> Result<Option<Range<u64>>, Error> {
         self.check_live(session)?;
         let channels = self.limits.channels.get();
         let frame_count = pcm.len() / channels;
@@ -268,6 +291,8 @@ impl Mixer {
             return Err(Error::UnexpectedFrame);
         }
         let mut remaining = pcm;
+        let mut cursor = frames.start;
+        let mut muted: Option<Range<u64>> = None;
         while !remaining.is_empty() {
             // Each span ends at the next clip boundary or the end of this
             // render block. Retarget only on a change to the deepest duck.
@@ -281,7 +306,13 @@ impl Mixer {
             }
             self.envelope.retarget(target, &self.limits);
             let (block, tail) = remaining.split_at_mut(span);
-            self.envelope.apply(channels, block);
+            self.envelope.apply(channels, block, |span| {
+                let start = cursor + span.start as u64;
+                let end = cursor + span.end as u64;
+                let zero = muted.get_or_insert(start..start);
+                debug_assert_eq!(zero.end, start);
+                zero.end = end;
+            });
             for slot in &mut self.slots {
                 if let Some(clip) = &mut slot.playing {
                     let end = clip.offset + span;
@@ -295,10 +326,11 @@ impl Mixer {
                     }
                 }
             }
+            cursor += (span / channels) as u64;
             remaining = tail;
         }
         self.head = frames.end;
-        Ok(())
+        Ok(muted)
     }
 
     fn check_live(&self, session: LiveSession) -> Result<(), Error> {
