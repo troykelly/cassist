@@ -8,6 +8,11 @@ and [releases](releases.md) for versioning, deployment and publication rules.
 
 - Standalone Rust server/service on 64-bit Linux and macOS, including Raspberry
   Pi Zero 2 W and Pi 4/5 running 64-bit Linux. Audio first; do not design out video.
+- Require both live **input and output** for each of AES67, native RAVENNA,
+  SMPTE ST 2110-30 (PCM), SMPTE ST 2110-31 (transparent AES3), AVB/TSN and
+  Milan. All twelve [direction gates](broadcast-mvp.md) are Audio MVP blockers.
+  Generic multicast, a compatible subset or one working direction cannot pass
+  another gate. These requirements do not imply support or certification.
 - Synchronised Google Cast and multicast output. Discover, target and manage
   Google Cast Speaker Groups, including status, membership visibility, group
   and individual controls where available. Investigate creation and membership
@@ -22,6 +27,10 @@ and [releases](releases.md) for versioning, deployment and publication rules.
   against the server API for libraries, search, metadata, collections, playback
   selection, tracks, queues, session reporting, progress, resume and failures.
   Do not call a basic streaming adapter complete.
+- Require [engine-generated artwork](artwork.md) for every provider image on
+  every client, from library thumbnails and covers to queue and now-playing art.
+  Keep LAN delivery local. Only [paid remote browse](remote-browse.md) uses the
+  protected cloud artwork proxy and cache. Never send clients to a provider.
 - Free Android LAN operation without registration, internet entitlement or
   subscription. Full Emby and Audiobookshelf browsing, item selection, enqueue,
   reorder and removal. For Audiobookshelf test chapter/track offsets, seeks,
@@ -48,6 +57,11 @@ and [receipt](https://developers.cloudflare.com/email-service/api/route-emails/e
 at support@cassist.app and payments@cassist.app. Stripe handles payments:
 USD 4/month or USD 40/year for remote fleet visibility and control of speakers,
 sources, mixes and sessions, later screens. No remote listening or media tunnels.
+
+Paid app and web users must also be able to browse explicitly enabled libraries
+off-network with thumbnails. Require server-side proxy and caching of authorised
+engine-generated artwork and minimal catalogue display metadata. When Cast video
+support arrives, permit separately bounded video preview assets, not playback.
 
 Phase 2: AirPlay. Phase 3 candidate: Sonos, not committed. Future: surround,
 video, display fleets. Validate licensing and device support before promises.

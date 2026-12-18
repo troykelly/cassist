@@ -1,0 +1,803 @@
+use super::{
+    http::{Problem, Reply},
+    State,
+};
+use crate::{
+    lan::{
+        Authenticated, ClockSample, ControllerId, InvalidScope, Operation, Permission, Scope,
+        Secret, SessionAuthority,
+    },
+    session_control::{self as core, Control, Edit, Session, MAX_AGE},
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{collections::VecDeque, time::Instant};
+
+/// Instance-local stable references supplied by trusted engine composition.
+/// These are opaque IDs, not paths or provider URLs. No target is opened and
+/// no source is resolved on the LAN control thread. Replace by restarting.
+pub struct SessionCatalog {
+    targets: Vec<Box<str>>,
+    sources: Vec<Box<str>>,
+}
+
+impl SessionCatalog {
+    pub fn new(targets: &[&str], sources: &[&str]) -> Result<Self, InvalidScope> {
+        fn collect(list: &[&str], max: usize) -> Result<Vec<Box<str>>, InvalidScope> {
+            if list.len() > max {
+                return Err(InvalidScope);
+            }
+            let mut ids = list
+                .iter()
+                .map(|id| {
+                    if core::valid_id(id) {
+                        Ok(Box::from(*id))
+                    } else {
+                        Err(InvalidScope)
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            ids.sort_unstable();
+            if ids.windows(2).any(|w| w[0] == w[1]) {
+                return Err(InvalidScope);
+            }
+            Ok(ids)
+        }
+        Ok(Self {
+            targets: collect(targets, 64)?,
+            sources: collect(sources, 128)?,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum Route {
+    List,
+    Create,
+    Get(String),
+    Status(String),
+    Changes(String, Option<String>),
+    Edit(String),
+    Delete(String),
+}
+
+impl Route {
+    pub(super) fn parse(method: Option<&str>, path: &str) -> Option<Self> {
+        let method = method?;
+        if path == "/v1/sessions" {
+            return match method {
+                "GET" => Some(Self::List),
+                "POST" => Some(Self::Create),
+                _ => None,
+            };
+        }
+        let route = path.strip_prefix("/v1/sessions/")?;
+        let (id, suffix) = route.split_once('/').unwrap_or((route, ""));
+        if !core::valid_id(id) {
+            return None;
+        }
+        let id = id.to_owned();
+        match (method, suffix) {
+            ("GET", "") => Some(Self::Get(id)),
+            ("POST", "") => Some(Self::Edit(id)),
+            ("DELETE", "") => Some(Self::Delete(id)),
+            ("GET", "now-playing") => Some(Self::Status(id)),
+            ("GET", suffix) if suffix == "changes" || suffix.starts_with("changes?") => Some(
+                Self::Changes(id, suffix.strip_prefix("changes?after=").map(str::to_owned)),
+            ),
+            _ => None,
+        }
+    }
+    pub(super) fn has_body(&self) -> bool {
+        matches!(self, Self::Create | Self::Edit(_))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Preconditions {
+    pub(super) key: Option<String>,
+    pub(super) revision: Option<String>,
+    pub(super) instance: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Create {
+    target_set_id: String,
+}
+
+// The wrapper makes an omitted anchor an error without rejecting explicit null.
+#[derive(Serialize, Deserialize)]
+struct Anchor(Option<String>);
+
+#[derive(Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum Command {
+    Enqueue {
+        source_id: String,
+        before_entry_id: Anchor,
+    },
+    Move {
+        entry_id: String,
+        before_entry_id: Anchor,
+    },
+    Remove {
+        entry_id: String,
+    },
+    Play {
+        entry_id: String,
+    },
+    Pause,
+    Stop,
+    Seek {
+        position_ms: u64,
+    },
+}
+
+fn parse_command(body: &[u8]) -> Result<Command, Problem> {
+    match parse(body) {
+        Ok(command) => Ok(command),
+        Err(problem) => {
+            // Only a closed, syntactically valid kind-only envelope may be
+            // interpreted here. Never fall back for errors in known commands.
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Kind {
+                kind: String,
+            }
+            let Ok(Kind { kind }) = parse(body) else {
+                return Err(problem);
+            };
+            if core::valid_id(&kind)
+                && !matches!(
+                    kind.as_str(),
+                    "enqueue" | "move" | "remove" | "play" | "pause" | "stop" | "seek"
+                )
+            {
+                Err(Problem::UnsupportedCommand)
+            } else {
+                Err(problem)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct References {
+    target: usize,
+    sources: u128,
+}
+
+struct Receipt {
+    at: Instant,
+    controller: ControllerId,
+    key: [u8; 16],
+    binding: [u8; 32],
+    id: String,
+    refs: References,
+    kind: Committed,
+    view: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<Receipt>() + 32 <= 4096);
+
+#[derive(Clone, Copy)]
+enum Committed {
+    Created,
+    Edited(u64),
+    Deleted,
+}
+
+pub(super) struct Sessions {
+    catalog: SessionCatalog,
+    cursor_key: zeroize::Zeroizing<[u8; 32]>,
+    control: Control,
+    receipts: VecDeque<Receipt>,
+}
+
+impl Sessions {
+    pub(super) fn new(catalog: SessionCatalog, instance: [u8; 16]) -> std::io::Result<Self> {
+        let mut cursor_key = zeroize::Zeroizing::new([0; 32]);
+        getrandom::fill(&mut *cursor_key)
+            .map_err(|_| std::io::Error::other("local entropy unavailable"))?;
+        Ok(Self {
+            catalog,
+            cursor_key,
+            control: Control::new(instance),
+            receipts: VecDeque::new(),
+        })
+    }
+
+    fn authorize(
+        &self,
+        user: &Authenticated<'_>,
+        refs: References,
+        session: Option<&SessionAuthority>,
+        write: bool,
+    ) -> Result<(), Problem> {
+        let target = [&*self.catalog.targets[refs.target]];
+        let mut sources = [""; 128];
+        let mut n = 0;
+        let mut bits = refs.sources;
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            sources[n] = &self.catalog.sources[i];
+            n += 1;
+            bits &= bits - 1;
+        }
+        let scope = Scope {
+            targets: &target,
+            sources: &sources[..n],
+            graphs: &[],
+        };
+        user.authorize(match (session, write) {
+            (Some(authority), true) => Operation::WriteSession { authority, scope },
+            (Some(authority), false) => Operation::ReadSession { authority, scope },
+            (None, true) => Operation::CreateSession(scope),
+            (None, false) => Operation::ReadResources(scope),
+        })?;
+        Ok(())
+    }
+
+    fn index(&self, id: &str) -> Option<usize> {
+        self.control.sessions.iter().position(|s| s.id == id)
+    }
+
+    pub(super) fn set_read_share(
+        &mut self,
+        id: &str,
+        reader: ControllerId,
+        shared: bool,
+    ) -> Result<(), crate::lan::AccessError> {
+        use crate::lan::AccessError;
+        let index = self.index(id).ok_or(AccessError::NotFound)?;
+        let authority = &mut self.control.sessions[index].authority;
+        if shared {
+            authority
+                .share_read(reader)
+                .map_err(|_| AccessError::Unavailable)?;
+        } else {
+            authority.unshare(reader);
+        }
+        Ok(())
+    }
+    fn refs(session: &Session) -> References {
+        References {
+            target: session.target,
+            sources: session
+                .queue
+                .iter()
+                .fold(0, |bits, e| bits | (1 << e.source)),
+        }
+    }
+    fn receipt(&self, controller: ControllerId, key: [u8; 16]) -> Option<&Receipt> {
+        self.receipts
+            .iter()
+            .find(|r| r.controller == controller && r.key == key)
+    }
+    fn tombstone(&self, id: &str) -> Option<&Receipt> {
+        self.receipts
+            .iter()
+            .find(|r| r.id == id && matches!(r.kind, Committed::Deleted))
+    }
+
+    fn authorize_existing(
+        &self,
+        user: &Authenticated<'_>,
+        controller: ControllerId,
+        id: &str,
+        extra: Option<usize>,
+        replay: bool,
+    ) -> Result<(Option<usize>, References), Problem> {
+        if let Some(i) = self.index(id) {
+            let s = &self.control.sessions[i];
+            let mut refs = Self::refs(s);
+            if let Some(extra) = extra {
+                refs.sources |= 1 << extra;
+            }
+            self.authorize(user, refs, Some(&s.authority), true)?;
+            Ok((Some(i), refs))
+        } else if replay {
+            let tombstone = self
+                .tombstone(id)
+                .filter(|r| r.controller == controller)
+                .ok_or(Problem::NotFound)?;
+            let mut refs = tombstone.refs;
+            if let Some(extra) = extra {
+                refs.sources |= 1 << extra;
+            }
+            self.authorize(user, refs, None, true)?;
+            Ok((None, refs))
+        } else {
+            Err(Problem::NotFound)
+        }
+    }
+
+    fn read(
+        &self,
+        user: &Authenticated<'_>,
+        controller: ControllerId,
+        route: Route,
+        now: Instant,
+    ) -> Result<Reply, Problem> {
+        if matches!(route, Route::List) {
+            let ids: Vec<_> = self
+                .control
+                .sessions
+                .iter()
+                .filter(|s| {
+                    self.authorize(user, Self::refs(s), Some(&s.authority), false)
+                        .is_ok()
+                })
+                .map(|s| &s.id)
+                .collect();
+            return Reply::json("200 OK", String::new(), &json!({"sessionIds":ids}));
+        }
+        let id = match &route {
+            Route::Get(id) | Route::Status(id) | Route::Changes(id, _) => id,
+            _ => unreachable!(),
+        };
+        let s = &self.control.sessions[self.index(id).ok_or(Problem::NotFound)?];
+        let refs = Self::refs(s);
+        self.authorize(user, refs, Some(&s.authority), false)?;
+        let hint = self.authorize(user, refs, Some(&s.authority), true).is_ok();
+        let view = user.binding_revision();
+        let revision = tag(id, controller, s.revision, view, hint);
+        match route {
+            Route::Get(_) => {
+                let entries: Vec<_> = s
+                    .queue
+                    .iter()
+                    .map(|e| json!({"id":e.id,"sourceId":self.catalog.sources[e.source]}))
+                    .collect();
+                Reply::json(
+                    "200 OK",
+                    format!("ETag: {revision}\r\n"),
+                    &json!({"id":s.id,"targetSetId":self.catalog.targets[s.target],"commandedState":"stopped","activeEntryId":null,"contentGeneration":null,"controlAllowed":hint,"queue":entries,"cursor":cursor(&self.cursor_key, &s.id, controller, s.revision)}),
+                )
+            }
+            Route::Status(_) => Reply::json(
+                "200 OK",
+                String::new(),
+                &json!({"sessionId":s.id,"controlRevision":revision,"commandedState":"stopped","activeEntryId":null,"contentGeneration":null,"presentation":{"state":"unknown"}}),
+            ),
+            Route::Changes(_, after) => {
+                let after = after
+                    .filter(|s| {
+                        (1..=128).contains(&s.len())
+                            && s.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    })
+                    .ok_or(Problem::Invalid)?;
+                let r = cursor_revision(&after).ok_or(Problem::CursorExpired)?;
+                use subtle::ConstantTimeEq as _;
+                if !bool::from(
+                    cursor(&self.cursor_key, &s.id, controller, r)
+                        .as_bytes()
+                        .ct_eq(after.as_bytes()),
+                ) {
+                    return Err(Problem::CursorExpired);
+                }
+                let boundary = s
+                    .changes
+                    .iter()
+                    .position(|&(candidate, at)| {
+                        candidate == r
+                            && (r == s.revision || now.saturating_duration_since(at) < MAX_AGE)
+                    })
+                    .ok_or(Problem::CursorExpired)?;
+                let mut next = after;
+                let events: Vec<_> = s
+                    .changes
+                    .iter()
+                    .skip(boundary + 1)
+                    .take(32)
+                    .map(|&(r, _)| {
+                        next = cursor(&self.cursor_key, &s.id, controller, r);
+                        json!({"cursor":next,"revision":tag(&s.id, controller, r, view, hint)})
+                    })
+                    .collect();
+                Reply::json(
+                    "200 OK",
+                    String::new(),
+                    &json!({"events":events,"nextCursor":next,"hasMore":s.changes.len() > boundary + 33}),
+                )
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn write(&mut self, ctx: &Request<'_>, write: Write<'_>) -> Result<Reply, Problem> {
+        let Request {
+            user,
+            controller,
+            now,
+            instance,
+            pre,
+        } = *ctx;
+        while self
+            .receipts
+            .front()
+            .is_some_and(|r| now.saturating_duration_since(r.at) >= MAX_AGE)
+        {
+            self.receipts.pop_front();
+        }
+        let key = pre.key.as_deref().and_then(uuid).ok_or(Problem::Invalid)?;
+        let (id, index, refs, edit, encode) = match write {
+            Write::Create(create) => {
+                if !core::valid_id(&create.target_set_id) {
+                    return Err(Problem::Invalid);
+                }
+                let target = self
+                    .catalog
+                    .targets
+                    .binary_search_by(|id| id.as_ref().cmp(&create.target_set_id))
+                    .map_err(|_| Problem::NotFound)?;
+                let refs = References { target, sources: 0 };
+                self.authorize(user, refs, None, true)?;
+                let supplied = pre
+                    .instance
+                    .as_deref()
+                    .filter(|id| core::valid_id(id))
+                    .ok_or(Problem::Invalid)?;
+                (
+                    None,
+                    None,
+                    refs,
+                    None,
+                    serde_json::to_vec(&("create", supplied, create)),
+                )
+            }
+            Write::Edit(id, command) => {
+                let extra = if let Command::Enqueue { source_id, .. } = command {
+                    if !core::valid_id(source_id) {
+                        return Err(Problem::Invalid);
+                    }
+                    Some(
+                        self.catalog
+                            .sources
+                            .binary_search_by(|id| id.as_ref().cmp(source_id))
+                            .map_err(|_| Problem::NotFound)?,
+                    )
+                } else {
+                    None
+                };
+                let (index, refs) = self.authorize_existing(
+                    user,
+                    controller,
+                    id,
+                    extra,
+                    self.receipt(controller, key).is_some(),
+                )?;
+                let revision = pre.revision.as_deref().ok_or(Problem::Precondition)?;
+                if !valid_revision(revision) {
+                    return Err(Problem::Invalid);
+                }
+                let edit = command.edit(extra)?;
+                (
+                    Some(id),
+                    index,
+                    refs,
+                    edit,
+                    serde_json::to_vec(&("edit", id, revision, command)),
+                )
+            }
+            Write::Delete(id) => {
+                let (index, refs) = self.authorize_existing(
+                    user,
+                    controller,
+                    id,
+                    None,
+                    self.receipt(controller, key).is_some(),
+                )?;
+                let revision = pre.revision.as_deref().ok_or(Problem::Precondition)?;
+                if !valid_revision(revision) {
+                    return Err(Problem::Invalid);
+                }
+                (
+                    Some(id),
+                    index,
+                    refs,
+                    None,
+                    serde_json::to_vec(&("delete", id, revision)),
+                )
+            }
+        };
+        let digest: [u8; 32] = Sha256::digest(encode.map_err(|_| Problem::Unavailable)?).into();
+        if let Some(old) = self.receipt(controller, key) {
+            self.authorize_existing(user, controller, &old.id, None, true)?;
+            self.authorize(user, old.refs, None, true)?;
+            return if old.binding == digest {
+                old.kind
+                    .reply(&self.cursor_key, &old.id, controller, old.view)
+            } else {
+                Err(Problem::IdempotencyConflict)
+            };
+        }
+        if id.is_none() && pre.instance.as_deref() != Some(instance) {
+            return Err(Problem::EngineChanged);
+        }
+        let view = user.binding_revision();
+        if let Some(index) = index {
+            let s = &self.control.sessions[index];
+            if pre.revision.as_deref()
+                != Some(tag(&s.id, controller, s.revision, view, true).as_str())
+            {
+                return Err(Problem::StaleRevision);
+            }
+        }
+        if self.receipts.len() >= 1024
+            || self
+                .receipts
+                .iter()
+                .filter(|r| r.controller == controller)
+                .count()
+                >= 64
+        {
+            return Err(Problem::ReplayCapacity);
+        }
+        // No awaits or recoverable fallible allocations between commit and receipt.
+        let (id, kind) = match write {
+            Write::Create(_) => (
+                self.control
+                    .create(refs.target, SessionAuthority::new(controller), now)?
+                    .id
+                    .clone(),
+                Committed::Created,
+            ),
+            Write::Edit(..) => {
+                let edit = edit.ok_or(Problem::CapabilityUnsupported)?;
+                let s = self
+                    .control
+                    .edit(index.ok_or(Problem::NotFound)?, edit, now)?;
+                (s.id.clone(), Committed::Edited(s.revision))
+            }
+            Write::Delete(_) => (
+                self.control
+                    .sessions
+                    .remove(index.ok_or(Problem::NotFound)?)
+                    .id,
+                Committed::Deleted,
+            ),
+        };
+        let result = kind.reply(&self.cursor_key, &id, controller, view);
+        self.receipts.push_back(Receipt {
+            at: now,
+            controller,
+            key,
+            binding: digest,
+            id,
+            refs,
+            kind,
+            view,
+        });
+        result
+    }
+}
+
+impl Command {
+    fn edit(&self, source: Option<usize>) -> Result<Option<Edit<'_>>, Problem> {
+        fn id(value: &str) -> Result<&str, Problem> {
+            if core::valid_id(value) {
+                Ok(value)
+            } else {
+                Err(Problem::Invalid)
+            }
+        }
+        fn anchor(value: &Anchor) -> Result<Option<&str>, Problem> {
+            value.0.as_deref().map(id).transpose()
+        }
+        Ok(match self {
+            Self::Enqueue {
+                source_id,
+                before_entry_id,
+            } => {
+                id(source_id)?;
+                Some(Edit::Enqueue {
+                    source: source.ok_or(Problem::NotFound)?,
+                    before: anchor(before_entry_id)?,
+                })
+            }
+            Self::Move {
+                entry_id,
+                before_entry_id,
+            } => Some(Edit::Move {
+                entry: id(entry_id)?,
+                before: anchor(before_entry_id)?,
+            }),
+            Self::Remove { entry_id } => Some(Edit::Remove {
+                entry: id(entry_id)?,
+            }),
+            Self::Play { entry_id } => {
+                id(entry_id)?;
+                None
+            }
+            Self::Seek { position_ms } if *position_ms > 9_007_199_254_740_991 => {
+                return Err(Problem::Invalid)
+            }
+            _ => None,
+        })
+    }
+}
+
+enum Write<'a> {
+    Create(&'a Create),
+    Edit(&'a str, &'a Command),
+    Delete(&'a str),
+}
+struct Request<'a> {
+    user: &'a Authenticated<'a>,
+    controller: ControllerId,
+    instance: &'a str,
+    now: Instant,
+    pre: &'a Preconditions,
+}
+
+impl Committed {
+    fn reply(
+        self,
+        key: &[u8; 32],
+        id: &str,
+        controller: ControllerId,
+        view: u64,
+    ) -> Result<Reply, Problem> {
+        let (status, headers, revision) = match self {
+            Self::Created => ("201 Created", format!("Location: /v1/sessions/{id}\r\n"), 0),
+            Self::Edited(rev) => ("200 OK", String::new(), rev),
+            Self::Deleted => {
+                return Ok(Reply {
+                    status: "204 No Content",
+                    headers: String::new(),
+                    body: Vec::new(),
+                })
+            }
+        };
+        Reply::json(
+            status,
+            headers,
+            &json!({"sessionId":id,"cursor":cursor(key, id, controller, revision),"revision":tag(id, controller, revision, view, true)}),
+        )
+    }
+}
+
+fn cursor(key: &[u8; 32], id: &str, controller: ControllerId, rev: u64) -> String {
+    use hmac::Mac as _;
+    let mut mac = hmac::Hmac::<Sha256>::new_from_slice(key).expect("32-byte HMAC key");
+    mac.update(b"cassist/v1/session-cursor\0");
+    mac.update(&rev.to_be_bytes());
+    mac.update(controller.wire().as_bytes());
+    mac.update(id.as_bytes());
+    format!(
+        "{:016x}{}",
+        rev,
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    )
+}
+fn cursor_revision(cursor: &str) -> Option<u64> {
+    if cursor.len() != 59 {
+        return None;
+    }
+    u64::from_str_radix(cursor.get(..16)?, 16).ok()
+}
+fn tag(id: &str, controller: ControllerId, rev: u64, view: u64, hint: bool) -> String {
+    let mut hash = Sha256::new();
+    hash.update([u8::from(hint)]);
+    hash.update(rev.to_be_bytes());
+    hash.update(view.to_be_bytes());
+    hash.update(controller.wire());
+    hash.update(id);
+    format!("\"{}\"", URL_SAFE_NO_PAD.encode(hash.finalize()))
+}
+fn valid_revision(value: &str) -> bool {
+    value
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .is_some_and(core::valid_id)
+}
+fn uuid(value: &str) -> Option<[u8; 16]> {
+    let s = value.as_bytes();
+    if s.len() != 36 || s[14] != b'4' || !matches!(s[19], b'8' | b'9' | b'a' | b'b') {
+        return None;
+    }
+    let mut result = [0; 16];
+    let mut n = 0;
+    for (i, &c) in s.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if c != b'-' {
+                return None;
+            }
+            continue;
+        }
+        let byte = match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            _ => return None,
+        };
+        result[n / 2] = (result[n / 2] << 4) | byte;
+        n += 1;
+    }
+    Some(result)
+}
+
+fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Problem> {
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return Err(Problem::Invalid);
+    }
+    serde_json::from_slice(body).map_err(|_| Problem::Invalid)
+}
+
+pub(super) fn dispatch(
+    state: &State,
+    bearer: &Secret,
+    route: Route,
+    pre: Preconditions,
+    body: &[u8],
+) -> Result<Reply, Problem> {
+    let mut authority = state.authority()?;
+    let now = ClockSample::now()?;
+    if !state.identity.valid_at(now.unix_seconds) {
+        return Err(Problem::Unavailable);
+    }
+    let user = authority.authenticate(now, bearer)?;
+    let auth = user.authorize(Operation::ReadEngine)?;
+    let mut sessions = state
+        .sessions
+        .as_ref()
+        .ok_or(Problem::NotFound)?
+        .lock()
+        .map_err(|_| Problem::Unavailable)?;
+    let ctx = Request {
+        user: &user,
+        controller: auth.controller_id,
+        instance: &state.instance,
+        now: now.monotonic,
+        pre: &pre,
+    };
+    match route {
+        Route::Create => sessions.write(&ctx, Write::Create(&parse(body)?)),
+        Route::Edit(id) => sessions.write(&ctx, Write::Edit(&id, &parse_command(body)?)),
+        Route::Delete(id) => sessions.write(&ctx, Write::Delete(&id)),
+        route => sessions.read(&user, auth.controller_id, route, now.monotonic),
+    }
+}
+
+pub(super) fn capabilities(
+    state: &State,
+    bearer: &Secret,
+) -> Result<(Permission, Vec<Box<str>>), Problem> {
+    let mut authority = state.authority()?;
+    let now = ClockSample::now()?;
+    if !state.identity.valid_at(now.unix_seconds) {
+        return Err(Problem::Unavailable);
+    }
+    let user = authority.authenticate(now, bearer)?;
+    let auth = user.authorize(Operation::ReadEngine)?;
+    let mut targets = Vec::new();
+    if let Some(sessions) = &state.sessions {
+        let sessions = sessions.lock().map_err(|_| Problem::Unavailable)?;
+        for (index, id) in sessions.catalog.targets.iter().enumerate() {
+            if sessions
+                .authorize(
+                    &user,
+                    References {
+                        target: index,
+                        sources: 0,
+                    },
+                    None,
+                    false,
+                )
+                .is_ok()
+            {
+                targets.push(id.clone());
+            }
+        }
+    }
+    Ok((auth.permission, targets))
+}

@@ -2,7 +2,7 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cassist_engine::{
     lan::{AccessList, ControllerId, Permission},
-    lan_service::LocalService,
+    lan_service::{LocalService, SessionCatalog},
 };
 use rustls::{
     client::Resumption,
@@ -66,15 +66,20 @@ fn keypair(san: &str) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
 }
 
 fn setup(host: &str, bind: &str) -> Fixture {
+    setup_with_catalog(host, bind, None)
+}
+
+fn setup_with_catalog(host: &str, bind: &str, catalog: Option<SessionCatalog>) -> Fixture {
     let listener = TcpListener::bind(bind).unwrap();
     let address = listener.local_addr().unwrap();
     let (leaf, key) = keypair(host.trim_matches(['[', ']']));
-    let service = LocalService::start(
-        listener,
-        &format!("https://{host}:{}", address.port()),
-        leaf.clone(),
-        key,
-    )
+    let origin = format!("https://{host}:{}", address.port());
+    let service = match catalog {
+        Some(catalog) => {
+            LocalService::start_with_sessions(listener, &origin, leaf.clone(), key, catalog)
+        }
+        None => LocalService::start(listener, &origin, leaf.clone(), key),
+    }
     .unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(leaf.clone()).unwrap();
@@ -202,7 +207,12 @@ impl Reply {
         Self {
             status,
             headers: headers.into(),
-            body: serde_json::from_str(body).unwrap(),
+            body: if status == 204 {
+                assert!(body.is_empty());
+                Value::Null
+            } else {
+                serde_json::from_str(body).unwrap()
+            },
             plaintext_bytes: response.len(),
             tls_bytes: (0, 0),
         }
@@ -520,10 +530,22 @@ fn generated_client_loopback_fixture() {
         std::env::var("CASSIST_SYNTHETIC_CLIENT_TEST").as_deref(),
         Ok("1")
     );
-    let fixture = setup("127.0.0.1", "127.0.0.1:0");
+    let sessions = std::env::var_os("CASSIST_SYNTHETIC_SESSIONS").is_some();
+    let fixture = if sessions {
+        session_fixture()
+    } else {
+        setup("127.0.0.1", "127.0.0.1:0")
+    };
     let grant = fixture
         .service
-        .issue_grant(Permission::Read, acl())
+        .issue_grant(
+            if sessions {
+                Permission::Control
+            } else {
+                Permission::Read
+            },
+            if sessions { session_acl(true) } else { acl() },
+        )
         .unwrap();
     // Anonymous inherited pipes, not a file, log, command line or network admin.
     // The driver strips the synthetic fixture frame from its output.
@@ -544,4 +566,276 @@ fn generated_client_loopback_fixture() {
     input.read_line(&mut command).unwrap();
     assert_eq!(command.trim(), "stop");
     fixture.service.shutdown().unwrap();
+}
+
+fn session_fixture() -> Fixture {
+    setup_with_catalog(
+        "127.0.0.1",
+        "127.0.0.1:0",
+        Some(
+            SessionCatalog::new(
+                &["syntheticTarget", "hiddenTarget"],
+                &["syntheticSource", "hiddenSource"],
+            )
+            .unwrap(),
+        ),
+    )
+}
+
+fn session_acl(source: bool) -> AccessList {
+    AccessList::new(
+        &["syntheticTarget"],
+        if source { &["syntheticSource"] } else { &[] },
+        &[],
+        &[],
+    )
+    .unwrap()
+}
+
+fn session_pair(fixture: &Fixture, acl: AccessList) -> Value {
+    let grant = fixture
+        .service
+        .issue_grant(Permission::Control, acl)
+        .unwrap();
+    let envelope: Value = serde_json::from_slice(&grant.envelope).unwrap();
+    let body = pairing(&envelope, NONCE);
+    let response = fixture.request(&pair_head(body.len()), &body);
+    assert_eq!(response.status, 201);
+    response.body
+}
+
+fn request_session(
+    fixture: &Fixture,
+    controller: &Value,
+    method: &str,
+    path: &str,
+    headers: &str,
+    payload: &str,
+) -> Reply {
+    let token = controller["accessToken"].as_str().unwrap();
+    let body = if payload.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            payload.len()
+        )
+    };
+    fixture.request(&format!("{method} {path} HTTP/1.1\r\nHost: @host\r\nAuthorization: Bearer {token}\r\n{body}{headers}\r\n"), payload.as_bytes())
+}
+
+fn key(n: u64) -> String {
+    format!("Idempotency-Key: 00000000-0000-4000-8000-{n:012x}\r\n")
+}
+
+#[test]
+#[ignore = "release ARM64 comparison; synthetic TLS only"]
+fn measure_lan_session_control_overhead() {
+    let f = session_fixture();
+    let owner = session_pair(&f, session_acl(true));
+    let caps = f.request(&cap_head(&owner["accessToken"]), &[]);
+    let headers = format!(
+        "{}Engine-Instance: {}\r\n",
+        key(0),
+        caps.body["engineInstance"].as_str().unwrap()
+    );
+    let created = request_session(
+        &f,
+        &owner,
+        "POST",
+        "/v1/sessions",
+        &headers,
+        r#"{"targetSetId":"syntheticTarget"}"#,
+    );
+    assert_eq!(created.status, 201);
+    let path = created
+        .headers
+        .lines()
+        .find_map(|h| h.strip_prefix("Location: "))
+        .unwrap();
+    let mut revision = created.body["revision"].as_str().unwrap().to_owned();
+    for n in 1..=128 {
+        let headers = format!("{}If-Match: {revision}\r\n", key(n));
+        let response = request_session(
+            &f,
+            &owner,
+            "POST",
+            path,
+            &headers,
+            r#"{"kind":"enqueue","sourceId":"syntheticSource","beforeEntryId":null}"#,
+        );
+        if n == 64 {
+            response.problem(429, "replay_capacity", "Replay capacity");
+            break;
+        }
+        assert_eq!(response.status, 200);
+        revision = response.body["revision"].as_str().unwrap().to_owned();
+        // Respect the real rolling admission boundary.
+        if n == 24 || n == 48 {
+            thread::sleep(Duration::from_millis(1010));
+        }
+    }
+    let mut times = Vec::new();
+    let mut wire = (0, 0, 0);
+    for _ in 0..14 {
+        let start = Instant::now();
+        let result = request_session(&f, &owner, "GET", path, "", "");
+        times.push(start.elapsed());
+        assert_eq!(result.body["queue"].as_array().unwrap().len(), 63);
+        wire = (
+            result.plaintext_bytes,
+            result.tls_bytes.0,
+            result.tls_bytes.1,
+        );
+    }
+    times.sort_unstable();
+    eprintln!("snapshot entries=63 min={:?} median_upper={:?} max={:?} http_down={} tls_up={} tls_down={}", times[0], times[7], times[13], wire.0, wire.1, wire.2);
+}
+
+#[test]
+fn authenticated_session_reads_share_replay_and_retirement() {
+    let f = session_fixture();
+    let owner = session_pair(&f, session_acl(true));
+    let reader = session_pair(&f, session_acl(true));
+    let reader_id = ControllerId::parse(reader["controllerId"].as_str().unwrap()).unwrap();
+    let owner_id = ControllerId::parse(owner["controllerId"].as_str().unwrap()).unwrap();
+    let caps = f.request(&cap_head(&owner["accessToken"]), &[]);
+    assert_eq!(caps.body["targetSetIds"], json!(["syntheticTarget"]));
+    assert_eq!(caps.body["features"]["sessionControl"], "unsupported");
+    let create_headers = format!(
+        "{}Engine-Instance: {}\r\n",
+        key(0),
+        caps.body["engineInstance"].as_str().unwrap()
+    );
+    let create = || {
+        request_session(
+            &f,
+            &owner,
+            "POST",
+            "/v1/sessions",
+            &create_headers,
+            r#"{"targetSetId":"syntheticTarget"}"#,
+        )
+    };
+    let created = create();
+    assert_eq!(created.status, 201);
+    let path = created
+        .headers
+        .lines()
+        .find_map(|h| h.strip_prefix("Location: "))
+        .unwrap();
+    let rev = created.body["revision"].as_str().unwrap();
+    let old_cursor = created.body["cursor"].as_str().unwrap();
+    let id = path.rsplit('/').next().unwrap();
+    assert_eq!(created.body, create().body);
+    assert_eq!(
+        request_session(&f, &reader, "GET", "/v1/sessions", "", "").body,
+        json!({"sessionIds":[]})
+    );
+    f.service
+        .set_session_read_share(id, reader_id, true)
+        .unwrap();
+    let shared = request_session(&f, &reader, "GET", path, "", "");
+    assert_eq!(shared.status, 200);
+    assert_eq!(shared.body["controlAllowed"], false);
+    assert_ne!(old_cursor, shared.body["cursor"]);
+    let changes = format!("{path}/changes?after={old_cursor}");
+    request_session(&f, &reader, "GET", &changes, "", "").problem(
+        410,
+        "cursor_expired",
+        "Cursor expired",
+    );
+    let command = |user: &Value, n, revision: &str, body: &str| {
+        request_session(
+            &f,
+            user,
+            "POST",
+            path,
+            &format!("{}If-Match: {revision}\r\n", key(n)),
+            body,
+        )
+    };
+    let add = r#"{"kind":"enqueue","sourceId":"syntheticSource","beforeEntryId":null}"#;
+    command(&reader, 1, rev, add).problem(403, "forbidden", "Forbidden");
+    command(
+        &owner,
+        1,
+        rev,
+        r#"{"kind":"enqueue","sourceId":"syntheticSource"}"#,
+    )
+    .problem(400, "invalid_request", "Invalid request");
+    let commit = command(&owner, 1, rev, add);
+    assert_eq!(commit.status, 200);
+    let revision = commit.body["revision"].as_str().unwrap();
+    assert_eq!(
+        command(
+            &owner,
+            1,
+            rev,
+            r#"{"beforeEntryId": null, "sourceId":"syntheticSource", "kind":"enqueue"}"#
+        )
+        .body,
+        commit.body
+    );
+    command(&owner, 1, rev, r#"{"kind":"stop"}"#).problem(
+        409,
+        "idempotency_conflict",
+        "Idempotency conflict",
+    );
+    command(&owner, 2, rev, add).problem(412, "stale_revision", "Stale revision");
+    command(&owner, 2, revision, r#"{"kind":"stop"}"#).problem(
+        409,
+        "capability_unsupported",
+        "Capability unsupported",
+    );
+    assert_eq!(
+        request_session(&f, &owner, "GET", &changes, "", "").body,
+        json!({"events":[{"cursor":commit.body["cursor"],"revision":commit.body["revision"]}], "nextCursor":commit.body["cursor"], "hasMore":false})
+    );
+    let snapshot = request_session(&f, &owner, "GET", path, "", "");
+    assert!(snapshot
+        .headers
+        .lines()
+        .any(|h| h == format!("ETag: {revision}")));
+    let status = request_session(&f, &owner, "GET", &format!("{path}/now-playing"), "", "");
+    assert_eq!(status.body["presentation"], json!({"state":"unknown"}));
+    assert_eq!(status.body["controlRevision"], revision);
+    let entry = snapshot.body["queue"][0]["id"].as_str().unwrap();
+    let removed = command(
+        &owner,
+        2,
+        revision,
+        &format!(r#"{{"kind":"remove","entryId":"{entry}"}}"#),
+    );
+    assert_eq!(removed.status, 200);
+    let removed_rev = removed.body["revision"].as_str().unwrap();
+    f.service
+        .replace_binding(owner_id, Permission::Control, session_acl(false))
+        .unwrap();
+    command(
+        &owner,
+        2,
+        revision,
+        &format!(r#"{{"kind":"remove","entryId":"{entry}"}}"#),
+    )
+    .problem(404, "not_found", "Not found");
+    assert_eq!(request_session(&f, &owner, "GET", path, "", "").status, 200);
+    request_session(
+        &f,
+        &owner,
+        "DELETE",
+        path,
+        &format!("{}If-Match: {removed_rev}\r\n", key(3)),
+        "",
+    )
+    .problem(412, "stale_revision", "Stale revision");
+    let fresh_status = request_session(&f, &owner, "GET", &format!("{path}/now-playing"), "", "");
+    let fresh_revision = fresh_status.body["controlRevision"].as_str().unwrap();
+    let delete_headers = format!("{}If-Match: {fresh_revision}\r\n", key(3));
+    let delete = || request_session(&f, &owner, "DELETE", path, &delete_headers, "");
+    assert_eq!(delete().status, 204);
+    assert_eq!(delete().status, 204);
+    request_session(&f, &owner, "GET", path, "", "").problem(404, "not_found", "Not found");
+    f.service.revoke_controller(owner_id).unwrap();
+    delete().problem(401, "unauthenticated", "Unauthenticated");
 }

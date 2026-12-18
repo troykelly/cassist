@@ -12,6 +12,9 @@ from jsonschema import ValidationError
 from cassist_local_client import AuthenticatedClient, Client
 from cassist_local_client.models.create_session import CreateSession
 from cassist_local_client.models.enqueue import Enqueue
+from cassist_local_client.models.facet_browse_request import FacetBrowseRequest
+from cassist_local_client.models.facet_media_kind import FacetMediaKind
+from cassist_local_client.models.facet_values_request import FacetValuesRequest
 from cassist_local_client.models.graph_edit import GraphEdit
 from cassist_local_client.models.library_search_request import LibrarySearchRequest
 from cassist_local_client.models.pairing_request import PairingRequest
@@ -30,6 +33,8 @@ BODY_MODELS = {
     'createSession': CreateSession,
     'replaceGraphInputs': GraphEdit,
     'searchLibrary': LibrarySearchRequest,
+    'browseLibraryFacet': FacetBrowseRequest,
+    'listLibraryFacetValues': FacetValuesRequest,
     'enqueue': Enqueue,
     'stop': Stop,
 }
@@ -66,6 +71,10 @@ class GeneratedClient(unittest.TestCase):
             ('semantic', 'visible sources', lambda body: body['sources'].append(
                 {**body['sources'][0], 'title': 'Another synthetic reference'})),
             ('semantic', 'search partial failure', lambda body: body['scopes'].reverse()),
+            ('schema', 'movie browse options', lambda body: body.update(providerUrl='https://provider.invalid')),
+            ('semantic', 'filtered movies', lambda body: body['items'][0].update(kind='episode')),
+            ('semantic', 'partial facet values', lambda body: body.update(nextCursor='fake_next')),
+            ('schema', 'partial facet values', lambda body: body['values'][0].update(rawProviderId='private')),
             ('schema', 'search partial failure', lambda body: body.update(q='synthetic query')),
             ('schema', 'search partial failure', lambda body: body['scopes'][0].update(q='synthetic query')),
             ('schema', 'search partial failure', lambda body: body['scopes'][0]['items'][0].update(
@@ -188,6 +197,8 @@ class GeneratedClient(unittest.TestCase):
             return httpx.Response(expected['status'], headers=headers, json=expected['body'])
 
         kwargs = {snake(k): v for k, v in {**path_params, **query_params}.items()}
+        if operation == 'getFacetBrowseOptions':
+            kwargs['media_kind'] = FacetMediaKind(kwargs['media_kind'])
         for key, value in request_headers.items():
             kwargs[key.lower().replace('-', '_')] = value
         if 'body' in request:

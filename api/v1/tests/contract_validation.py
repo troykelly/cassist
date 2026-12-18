@@ -8,6 +8,7 @@ import zlib
 
 from jsonschema import Draft202012Validator, ValidationError
 
+import facet_rules
 from semantic_rules import (distinct, graph_result, valid_frame_interval, valid_page,
                             valid_pairing_origin, valid_snapshot)
 
@@ -66,6 +67,10 @@ def check(schema, value, *, after=None):
         valid = distinct([provider['id'] for provider in value['providers']])
     elif name == 'LibraryPart':
         valid = value['startMs'] < value['endMs']
+    elif name == 'FacetBrowseRequest':
+        valid = facet_rules.valid_browse_request(value)
+    elif name == 'FacetBrowseOptions':
+        valid = facet_rules.valid_options(value)
     else:
         valid = True
     if not valid:
@@ -210,6 +215,8 @@ def check_response(case, response, *, previous_part_page=None):
     check(description['content'][mime]['schema'], body,
           after=case['request'].get('query', {}).get('after'))
     if response['status'] < 300:
+        if not facet_rules.valid_response(case, body):
+            raise SemanticValidationError('Facet response violates scope, page or coverage rules')
         if (case['path'].startswith(('/v1/providers', '/v1/library')) and
                 not _check_library_response(case, body, previous_part_page)):
             raise SemanticValidationError('Library response does not match request or bounded page rules')
