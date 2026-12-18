@@ -122,10 +122,11 @@ CI runs release engine builds on Linux for `aarch64-unknown-linux-gnu` and
 `rustup target add <triple>`, fetch dependencies with
 `cargo fetch --locked --target <triple>`, and run
 `cargo build --locked --offline --workspace --release --target <triple>`.
-Linux CI installs the ARM64 cross compiler, binutils and sysroot from a signed,
-dated [Ubuntu archive snapshot](https://snapshot.ubuntu.com/). It sets the ARM64
-C compiler and Cargo linker explicitly, then links and verifies C and Rust ELF
-probes for both Linux targets before the engine builds.
+Linux CI extracts an official [Arm GNU Toolchain](https://developer.arm.com/downloads/-/arm-gnu-toolchain-downloads)
+archive into a temporary directory. The pinned SHA-256 covers the ARM64 GCC,
+binutils and sysroot together. CI does not change host packages or PATH. It
+sets the ARM64 C compiler and Cargo linker explicitly, verifies their toolchain
+paths, and links C and Rust ELF probes for both Linux targets before the builds.
 CI also executes release engine tests on the native macOS runner and links
 standalone executable probes for both Darwin targets with `bin/check-toolchain`.
 
