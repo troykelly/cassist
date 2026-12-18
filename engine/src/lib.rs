@@ -17,6 +17,7 @@ pub mod rtp;
 pub mod session;
 pub mod sleep_timer;
 pub mod telemetry;
+pub mod url_source;
 
 use std::{
     collections::VecDeque,
