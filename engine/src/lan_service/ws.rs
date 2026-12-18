@@ -1,0 +1,653 @@
+//! Native app WebSocket over the already authenticated LAN TLS listener.
+use super::{
+    http::{self, Problem},
+    State,
+};
+use crate::lan::{ClockSample, ControllerId, Operation, Secret};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine as _,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use std::{
+    io,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
+    sync::Notify,
+    time::{self, Instant},
+};
+use tokio_tungstenite::{
+    tungstenite::{
+        self,
+        protocol::{frame::coding::CloseCode, CloseFrame, Role, WebSocketConfig},
+        Message,
+    },
+    WebSocketStream,
+};
+
+const _: () = assert!(matches!(log::STATIC_MAX_LEVEL, log::LevelFilter::Off));
+const SUBPROTOCOL: &str = "cassist.app.v1";
+const MAX_INPUT: usize = 8 * 1024;
+const MAX_OUTPUT: usize = 68 * 1024;
+const FRAME_TIME: Duration = Duration::from_secs(5);
+const IDLE: Duration = Duration::from_secs(60);
+const SEND_TIME: Duration = Duration::from_secs(2);
+const MAX_SOCKETS: usize = 2;
+
+pub(super) struct Handshake([u8; 24]);
+impl Handshake {
+    const HEADERS: [&'static str; 5] = [
+        "Connection",
+        "Upgrade",
+        "Sec-WebSocket-Key",
+        "Sec-WebSocket-Version",
+        "Sec-WebSocket-Protocol",
+    ];
+    pub(super) fn is_upgrade_header(name: &str) -> bool {
+        Self::HEADERS
+            .iter()
+            .any(|key| name.eq_ignore_ascii_case(key))
+    }
+    pub(super) fn parse(headers: &[httparse::Header<'_>]) -> Result<Self, Problem> {
+        let mut values = [None; 5];
+        for field in headers {
+            if let Some(index) = Self::HEADERS
+                .iter()
+                .position(|name| field.name.eq_ignore_ascii_case(name))
+            {
+                if values[index].replace(field.value).is_some() {
+                    return Err(Problem::Invalid);
+                }
+            } else if field
+                .name
+                .to_ascii_lowercase()
+                .starts_with("sec-websocket-")
+            {
+                return Err(Problem::Invalid);
+            }
+        }
+        let [Some(connection), Some(upgrade), Some(key), Some(b"13"), Some(protocol)] = values
+        else {
+            return Err(Problem::Invalid);
+        };
+        if !connection.eq_ignore_ascii_case(b"upgrade")
+            || !upgrade.eq_ignore_ascii_case(b"websocket")
+            || protocol != SUBPROTOCOL.as_bytes()
+        {
+            return Err(Problem::Invalid);
+        }
+        let key: [u8; 24] = key.try_into().map_err(|_| Problem::Invalid)?;
+        // A canonical padded nonce is exactly 24 octets with 16 decoded bytes.
+        let mut nonce = [0; 18];
+        if STANDARD.decode_slice(key, &mut nonce).ok() != Some(16) {
+            return Err(Problem::Invalid);
+        }
+        Ok(Self(key))
+    }
+    pub(super) async fn accept(self, stream: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
+        let mut input = [0; 60];
+        input[..24].copy_from_slice(&self.0);
+        input[24..].copy_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        // RFC 6455 mandatory challenge response; TLS authenticates the peer.
+        let hash = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &input);
+        let value = STANDARD.encode(hash.as_ref());
+        let reply = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {value}\r\nSec-WebSocket-Protocol: {SUBPROTOCOL}\r\n\r\n");
+        stream.write_all(reply.as_bytes()).await?;
+        stream.flush().await
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Registry(Mutex<[Option<Entry>; MAX_SOCKETS]>);
+struct Entry {
+    controller: ControllerId,
+    revision: u64,
+    wake: std::sync::Arc<Revocation>,
+}
+#[derive(Default)]
+struct Revocation {
+    invalid: AtomicBool,
+    notify: Notify,
+}
+impl Registry {
+    pub(super) fn invalidate(&self, mut affected: impl FnMut(ControllerId, u64) -> bool) {
+        if let Ok(entries) = self.0.lock() {
+            for entry in entries
+                .iter()
+                .flatten()
+                .filter(|entry| affected(entry.controller, entry.revision))
+            {
+                entry.wake.invalid.store(true, Ordering::Release);
+                entry.wake.notify.notify_one();
+            }
+        }
+    }
+}
+
+pub(super) struct Admission<'a> {
+    registry: &'a Registry,
+    slot: usize,
+    controller: ControllerId,
+    revision: u64,
+    bearer: Secret,
+    deadline: Instant,
+    wake: std::sync::Arc<Revocation>,
+    connection_id: String,
+}
+impl<'a> Admission<'a> {
+    pub(super) fn new(state: &'a State, bearer: Secret) -> Result<Self, Problem> {
+        let mut authority = state.authority()?;
+        let now = ClockSample::now()?;
+        if !state.identity.valid_at(now.unix_seconds) {
+            return Err(Problem::Unavailable);
+        }
+        let user = authority.authenticate(now, &bearer)?;
+        let controller = user.authorize(Operation::ReadEngine)?.controller_id;
+        let revision = user.binding_revision();
+        let deadline = user.deadline().into();
+        let mut entries = state.app.0.lock().map_err(|_| Problem::Unavailable)?;
+        if entries
+            .iter()
+            .flatten()
+            .any(|entry| entry.controller == controller)
+        {
+            return Err(Problem::RateLimited);
+        }
+        let slot = entries
+            .iter()
+            .position(Option::is_none)
+            .ok_or(Problem::RateLimited)?;
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|_| Problem::Unavailable)?;
+        let wake = std::sync::Arc::new(Revocation::default());
+        entries[slot] = Some(Entry {
+            controller,
+            revision,
+            wake: wake.clone(),
+        });
+        Ok(Self {
+            registry: &state.app,
+            slot,
+            controller,
+            revision,
+            bearer,
+            deadline,
+            wake,
+            connection_id: URL_SAFE_NO_PAD.encode(nonce),
+        })
+    }
+    fn check(&self, state: &State) -> Result<(), Problem> {
+        if self.wake.invalid.load(Ordering::Acquire) || Instant::now() >= self.deadline {
+            return Err(Problem::Unauthenticated);
+        }
+        let mut authority = state.authority()?;
+        let now = ClockSample::now()?;
+        if !state.identity.valid_at(now.unix_seconds) {
+            return Err(Problem::Unavailable);
+        }
+        let user = authority.authenticate(now, &self.bearer)?;
+        if user.binding_revision() != self.revision
+            || user.authorize(Operation::ReadEngine)?.controller_id != self.controller
+        {
+            return Err(Problem::Unauthenticated);
+        }
+        Ok(())
+    }
+    async fn invalidated(&self) {
+        if !self.wake.invalid.load(Ordering::Acquire) {
+            tokio::select! { _ = self.wake.notify.notified() => {}, _ = time::sleep_until(self.deadline) => {} }
+        }
+    }
+}
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut entries) = self.registry.0.lock() {
+            entries[self.slot] = None;
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Hello<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    version: u8,
+    engine_instance: &'a str,
+    connection_id: &'a str,
+    binding: &'static str,
+    max_in_flight: u8,
+}
+use serde_json::value::RawValue;
+
+// Validate JSON before interpreting IDs, with bounded depth and aggregate
+// node count. String keys are compared after unescaping, not as raw tokens.
+struct Validate<'a> {
+    depth: u8,
+    nodes: &'a mut usize,
+}
+impl<'de> serde::de::DeserializeSeed<'de> for Validate<'_> {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        *self.nodes += 1;
+        if self.depth > 32 || *self.nodes > 2048 {
+            return Err(serde::de::Error::custom("JSON limit"));
+        }
+        d.deserialize_any(self)
+    }
+}
+impl<'de> serde::de::Visitor<'de> for Validate<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("bounded JSON")
+    }
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq
+            .next_element_seed(Validate {
+                depth: self.depth + 1,
+                nodes: self.nodes,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut keys = std::collections::BTreeSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !keys.insert(key) {
+                return Err(serde::de::Error::custom("duplicate JSON key"));
+            }
+            map.next_value_seed(Validate {
+                depth: self.depth + 1,
+                nodes: self.nodes,
+            })?;
+        }
+        Ok(())
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum Reply<T> {
+    Result {
+        id: u32,
+        body: T,
+    },
+    Error {
+        id: u32,
+        code: &'static str,
+        #[serde(rename = "retryAfterMs", skip_serializing_if = "Option::is_none")]
+        retry: Option<u32>,
+    },
+}
+fn error(id: u32, code: &'static str) -> String {
+    serde_json::to_string(&Reply::<()>::Error {
+        id,
+        code,
+        retry: matches!(code, "rate_limited" | "unavailable").then_some(1000),
+    })
+    .expect("fixed error")
+}
+
+#[derive(Clone, Copy)]
+struct Request {
+    id: u32,
+    deadline: Instant,
+    operation: Result<(), &'static str>,
+}
+fn request(text: &str, first: Instant, last: &mut u32) -> Result<Result<Request, u32>, CloseCode> {
+    use serde::de::DeserializeSeed;
+    if !text.trim_ascii_start().starts_with('{') {
+        return Err(CloseCode::Protocol);
+    }
+    let mut json = serde_json::Deserializer::from_str(text);
+    Validate {
+        depth: 1,
+        nodes: &mut 0,
+    }
+    .deserialize(&mut json)
+    .and_then(|()| json.end())
+    .map_err(|_| CloseCode::Invalid)?;
+    let fields: std::collections::BTreeMap<String, &RawValue> =
+        serde_json::from_str(text).map_err(|_| CloseCode::Protocol)?;
+    let kind: String = serde_json::from_str(fields.get("type").ok_or(CloseCode::Protocol)?.get())
+        .map_err(|_| CloseCode::Protocol)?;
+    let id: u32 = serde_json::from_str(fields.get("id").ok_or(CloseCode::Protocol)?.get())
+        .map_err(|_| CloseCode::Protocol)?;
+    match kind.as_str() {
+        "cancel" if id != 0 && fields.len() == 2 => Ok(Err(id)),
+        "request" => {
+            if id <= *last {
+                return Err(CloseCode::Protocol);
+            }
+            *last = id;
+            let timeout_ms = fields
+                .get("timeoutMs")
+                .and_then(|r| serde_json::from_str::<u16>(r.get()).ok())
+                .unwrap_or(0);
+            let op = fields
+                .get("op")
+                .and_then(|r| serde_json::from_str::<String>(r.get()).ok())
+                .unwrap_or_default();
+            let value = fields.get("body").map_or("", |r| r.get());
+            let operation = if fields.len() != 5
+                || !(1..=5000).contains(&timeout_ms)
+                || value.len() > 4096
+                || !value.starts_with('{')
+                || op.is_empty()
+                || op.len() > 64
+                || !op.as_bytes()[0].is_ascii_lowercase()
+                || !op
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.')
+            {
+                Err("invalid_request")
+            } else if op == "engine.capabilities" {
+                serde_json::from_str::<Empty>(value)
+                    .map(|_| ())
+                    .map_err(|_| "invalid_request")
+            } else if matches!(
+                op.as_str(),
+                "library.providers"
+                    | "library.roots"
+                    | "library.children"
+                    | "library.search"
+                    | "library.detail"
+                    | "library.continue"
+                    | "library.versions"
+                    | "library.versiontracks"
+                    | "library.chapters"
+                    | "library.tracks"
+                    | "library.browseoptions"
+                    | "library.browse"
+                    | "library.facetvalues"
+            ) {
+                Err("capability_unsupported")
+            } else {
+                Err("unsupported_operation")
+            };
+            Ok(Ok(Request {
+                id,
+                deadline: first + Duration::from_millis(u64::from(timeout_ms.clamp(1, 5000))),
+                operation,
+            }))
+        }
+        _ => Err(CloseCode::Protocol),
+    }
+}
+
+// Tungstenite owns frame decoding, fragmentation, masking, UTF-8 and controls.
+// Track when a message starts while keeping read-ahead out of the codec: each
+// successful bounded read below gives it exactly one decrypted byte. The
+// transport itself buffers TLS records; this adds no extra syscall per byte.
+struct Timed<'a, S> {
+    inner: S,
+    started: Option<Instant>,
+    frame_timer: Option<Pin<Box<time::Sleep>>>,
+    byte_budget: usize,
+    control_started: bool,
+    state: &'a State,
+    admission: &'a Admission<'a>,
+    write_deadline: Option<Instant>,
+}
+impl<S: AsyncRead + Unpin> AsyncRead for Timed<'_, S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        use std::future::Future;
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if self
+            .frame_timer
+            .as_mut()
+            .is_some_and(|timer| timer.as_mut().poll(cx).is_ready())
+            || self.byte_budget == 0
+        {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "app framing budget",
+            )));
+        }
+        let mut byte = [0];
+        let mut one = ReadBuf::new(&mut byte);
+        match Pin::new(&mut self.inner).poll_read(cx, &mut one) {
+            Poll::Ready(Ok(())) if !one.filled().is_empty() => {
+                if self.started.is_none() {
+                    let start = Instant::now();
+                    self.started = Some(start);
+                    self.control_started = one.filled()[0] & 0x08 != 0;
+                    self.frame_timer = Some(Box::pin(time::sleep_until(start + FRAME_TIME)));
+                }
+                self.byte_budget -= 1;
+                buf.put_slice(one.filled());
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+impl<S: AsyncWrite + Unpin> AsyncWrite for Timed<'_, S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let _authority = write_authority(this.state, this.admission, this.write_deadline)?;
+        Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let _authority = write_authority(this.state, this.admission, this.write_deadline)?;
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+// Linearize a nonblocking transport poll with trusted authority changes.
+// The control-plane guard is never kept across Pending or across an await.
+fn write_authority<'a>(
+    state: &'a State,
+    admission: &Admission<'_>,
+    deadline: Option<Instant>,
+) -> io::Result<std::sync::MutexGuard<'a, crate::lan::LanAuthority>> {
+    let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "app authority ended");
+    let mut authority = state.authority().map_err(|_| denied())?;
+    let now = ClockSample::now().map_err(|_| denied())?;
+    let at = Instant::from_std(now.monotonic);
+    if admission.wake.invalid.load(Ordering::Acquire)
+        || at >= admission.deadline
+        || deadline.is_some_and(|d| at >= d)
+        || !state.identity.valid_at(now.unix_seconds)
+    {
+        return Err(denied());
+    }
+    authority.maintain(now).map_err(|_| denied())?;
+    if !authority.has_binding(admission.controller, admission.revision) {
+        return Err(denied());
+    }
+    Ok(authority)
+}
+impl<S> Timed<'_, S> {
+    fn finish(&mut self) -> Instant {
+        self.frame_timer = None;
+        self.byte_budget = MAX_INPUT * 2;
+        self.control_started = false;
+        self.started.take().unwrap_or_else(Instant::now)
+    }
+}
+
+pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    state: &State,
+    admission: Admission<'_>,
+) {
+    let config = WebSocketConfig::default()
+        .read_buffer_size(512)
+        .write_buffer_size(0)
+        .max_write_buffer_size(MAX_OUTPUT + 256)
+        .max_message_size(Some(MAX_INPUT))
+        .max_frame_size(Some(MAX_INPUT));
+    let mut ws = WebSocketStream::from_raw_socket(
+        Timed {
+            inner: stream,
+            started: None,
+            frame_timer: None,
+            byte_budget: MAX_INPUT * 2,
+            control_started: false,
+            state,
+            admission: &admission,
+            write_deadline: None,
+        },
+        Role::Server,
+        Some(config),
+    )
+    .await;
+    let hello = serde_json::to_string(&Hello {
+        kind: "hello",
+        version: 1,
+        engine_instance: &state.instance,
+        connection_id: &admission.connection_id,
+        binding: "direct_tls",
+        max_in_flight: 1,
+    })
+    .expect("fixed hello");
+    if !send(
+        &mut ws,
+        state,
+        &admission,
+        hello,
+        Instant::now() + SEND_TIME,
+    )
+    .await
+    {
+        return;
+    }
+    let mut last = 0;
+    let mut pending: Option<Request> = None;
+    let mut idle = Instant::now() + IDLE;
+    let mut per_second = 0;
+    let mut second = Instant::now();
+    loop {
+        tokio::select! {
+            biased;
+            _=admission.invalidated()=>break,
+            _=time::sleep_until(idle)=>break,
+            message=ws.next()=>{
+                let now=Instant::now();
+                if now-second>=Duration::from_secs(1) {second=now;per_second=0;}
+                per_second+=1;
+                if per_second>32 || admission.check(state).is_err() {break;}
+                let code=match message {
+                    Some(Ok(Message::Text(text)))=>{
+                        let first=ws.get_mut().finish(); idle=now+IDLE;
+                        match request(text.as_str(),first,&mut last) {
+                            Err(code)=>code,
+                            Ok(Err(id))=>{
+                                if pending.is_some_and(|r|r.id==id) {
+                                    pending=None;
+                                    if !send(&mut ws,state,&admission,error(id,"cancelled"),now+SEND_TIME).await {break;}
+                                }
+                                continue;
+                            }
+                            Ok(Ok(new))=>{
+                                if pending.is_some() {
+                                    if !send(&mut ws,state,&admission,error(new.id,"rate_limited"),now+SEND_TIME).await {break;}
+                                } else { pending=Some(new); }
+                                continue;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(_) | Message::Pong(_)))=>{
+                        if ws.get_ref().control_started {ws.get_mut().finish();}
+                        let deadline = ws.get_ref().started.map_or(now+SEND_TIME, |first| (first+FRAME_TIME).min(now+SEND_TIME));
+                        if !matches!(time::timeout_at(deadline,ws.flush()).await, Ok(Ok(()))) {break;}
+                        continue;
+                    }
+                    Some(Ok(Message::Close(_)))=>{let _=time::timeout(SEND_TIME,ws.flush()).await; break;}
+                    Some(Ok(_))=>CloseCode::Protocol,
+                    Some(Err(tungstenite::Error::Capacity(_)))=>CloseCode::Size,
+                    Some(Err(tungstenite::Error::Utf8(_)))=>CloseCode::Invalid,
+                    Some(Err(tungstenite::Error::Protocol(_)))=>CloseCode::Protocol,
+                    _=>break,
+                };
+                let _=time::timeout(SEND_TIME,ws.send(Message::Close(Some(CloseFrame{code,reason:"".into()})))).await;
+                break;
+            }
+            _=std::future::ready(()), if pending.is_some()=>{
+                let request=pending.take().expect("pending read");
+                if admission.check(state).is_err() {break;}
+                let now=Instant::now();
+                let result=if now>=request.deadline {error(request.id,"deadline_exceeded")} else if let Err(code)=request.operation {error(request.id,code)} else {
+                    match http::capabilities(state,&admission.bearer) {
+                        Ok(body)=>serde_json::to_string(&Reply::Result{id:request.id,body}).expect("bounded capabilities"),
+                        Err(Problem::Unavailable)=>error(request.id,"unavailable"),
+                        Err(_)=>break,
+                    }
+                };
+                let now=Instant::now();
+                if now>=request.deadline {
+                    if !send(&mut ws,state,&admission,error(request.id,"deadline_exceeded"),now+SEND_TIME).await {break;}
+                } else if !send(&mut ws,state,&admission,result,request.deadline.min(now+SEND_TIME)).await {break;}
+            }
+        }
+    }
+}
+async fn send<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<Timed<'_, S>>,
+    state: &State,
+    admission: &Admission<'_>,
+    message: String,
+    deadline: Instant,
+) -> bool {
+    if message.len() > MAX_OUTPUT || Instant::now() >= deadline || admission.check(state).is_err() {
+        return false;
+    }
+    // Recheck before releasing a payload. Once bytes have entered the transport
+    // they cannot be recalled; revocation aborts any still-pending write.
+    ws.get_mut().write_deadline = Some(deadline);
+    // Never retain a protected reply behind transport backpressure. A ready
+    // write is ordered after the biased receive branch; if it would block,
+    // close instead of letting a queued result race a subsequently read cancel.
+    let mut write = std::pin::pin!(ws.send(Message::Text(message.into())));
+    let sent = std::future::poll_fn(|cx| {
+        use std::future::Future;
+        Poll::Ready(matches!(write.as_mut().poll(cx), Poll::Ready(Ok(()))))
+    })
+    .await;
+    ws.get_mut().write_deadline = None;
+    sent
+}

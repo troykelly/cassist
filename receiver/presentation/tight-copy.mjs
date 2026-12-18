@@ -1,0 +1,41 @@
+// Concise equivalents of the reviewed statuses for a short, enlarged frame.
+// Essential recovery actions remain in the frame; no scroll input is assumed.
+export const tightCopy = {
+  en: {
+    ready: ['Ready to play', '', 'Start playback on your device.'],
+    buffering: ['Buffering audio', '', 'No action needed.'],
+    lost: ['Connection lost', '', 'On the original device, select this display and retry.'],
+    access: ['Player unreachable', '', 'Reconnect on the original device and retry.'],
+    format: ['Unsupported audio', '', 'Choose another item on the original device.'],
+    source: ['Audio unavailable', '', 'Retry or choose another item on the original device.'],
+    failed: ['Playback failed', '', 'Retry on the original device.'],
+    unknown: ['Playback status unavailable', '', 'Check the device you used to start playback.'],
+    unsupported: ['Can’t turn off the backlight', '', 'Here, black leaves it on.'],
+    pending: ['Checking backlight', '', 'Waiting to confirm it turned off.'],
+    unverified: ['Backlight status unknown', '', 'Check the device you used to change it.'],
+    stayedOn: ['Backlight stayed on', '', 'Check the device you used to change it.'],
+  },
+  de: {
+    ready: ['Bereit', '', 'Starte die Wiedergabe auf deinem Gerät.'],
+    connecting: ['Verbindet', '', 'Kein Eingriff nötig.'],
+    buffering: ['Puffert Audio', '', 'Kein Eingriff nötig.'],
+    reconnecting: ['Ton unterbrochen', 'Verbindet erneut.', 'Kein Eingriff nötig.'],
+    lost: ['Verbindung verloren', '', 'Am selben Gerät den Bildschirm neu wählen und starten.'],
+    access: ['Player nicht erreichbar', '', 'Am selben Gerät neu verbinden und erneut versuchen.'],
+    format: ['Audioformat ungeeignet', '', 'Am selben Gerät einen anderen Titel wählen.'],
+    source: ['Audio fehlt', '', 'Am selben Gerät erneut versuchen oder anderen Titel wählen.'],
+    failed: ['Wiedergabe\u00adfehler', '', 'Am selben Gerät noch mal starten.'],
+    unknown: ['Status unbekannt', '', 'Am selben Gerät die Wiedergabe prüfen.'],
+    unsupported: ['Displaylicht bleibt an', '', 'Das gilt auch bei schwarzem Bild.'],
+    pending: ['Displaylicht ausschalten', '', 'Bestätigung steht aus.'],
+    unverified: ['Displaylicht unklar', '', 'Am Gerät prüfen, das die Einstellung änderte.'],
+    stayedOn: ['Licht blieb an', '', 'Am Gerät prüfen, das die Einstellung änderte.'],
+    backOn: ['Bildschirm wieder an', '', 'Wiedergabedetails bleiben verborgen.'],
+  },
+  ar: {
+    connecting: ['جارٍ الاتصال', 'محاولة تلقائية.', 'لا يلزم اتخاذ أي إجراء.'],
+    buffering: ['جارٍ تحميل الصوت', '', 'لا يلزم اتخاذ أي إجراء.'],
+    pending: ['إطفاء الإضاءة الخلفية', '', 'في انتظار التأكيد.'],
+    unverified: ['حالة الإضاءة غير معروفة', '', 'تحقق من الجهاز الذي غيّرت الإعداد منه.'],
+  },
+};

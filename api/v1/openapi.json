@@ -1013,7 +1013,9 @@
               "providerLibrary": {"$ref": "#/components/schemas/FeatureState"},
               "libraryFacets": {"$ref": "#/components/schemas/FeatureState"},
               "libraryLiveBrowse": {"$ref": "#/components/schemas/FeatureState"},
-              "sessionWatch": {"$ref": "#/components/schemas/FeatureState"}
+              "sessionWatch": {"$ref": "#/components/schemas/FeatureState"},
+              "sessionCommands": {"$ref": "#/components/schemas/FeatureState"},
+              "sessionPositionStart": {"$ref": "#/components/schemas/FeatureState"}
             },
             "maxProperties": 32
           },
