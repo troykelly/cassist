@@ -1012,7 +1012,8 @@
               "graphEditing": {"$ref": "#/components/schemas/FeatureState"},
               "providerLibrary": {"$ref": "#/components/schemas/FeatureState"},
               "libraryFacets": {"$ref": "#/components/schemas/FeatureState"},
-              "libraryLiveBrowse": {"$ref": "#/components/schemas/FeatureState"}
+              "libraryLiveBrowse": {"$ref": "#/components/schemas/FeatureState"},
+              "sessionWatch": {"$ref": "#/components/schemas/FeatureState"}
             },
             "maxProperties": 32
           },

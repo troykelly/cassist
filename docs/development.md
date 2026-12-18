@@ -30,7 +30,7 @@ The validation workflow needs none. Never inject credentials into PR builds.
 version reservation tests, release authority, recovery and inventory tests, synthetic
 sync-lab tests, ARM lab Python unit tests, the offline Emby matrix checker and
 its tests, OpenAPI/generated-client contract tests, Android routing policy and
-cloud cost tests, and remote control, remote browse, artwork index and telemetry
+cloud cost tests, and remote control, remote browse, WSS relay, artwork index and telemetry
 Node tests. The Node tests use built-ins only and require a passing test in each
 suite. The artwork index executes actual SQLite statements through `node:sqlite`
 in memory; it needs no database service and does not qualify hosted storage.
@@ -76,7 +76,8 @@ api/v1/tests/check
 android/check-routing
 node --test --test-forbid-only cloud/backend/remote-control/policy.test.mts \
   cloud/backend/artwork-index/index.test.mjs \
-  cloud/backend/remote-browse/protocol.test.mjs cloud/telemetry/policy.test.mjs
+  cloud/backend/remote-browse/protocol.test.mjs \
+  cloud/backend/remote-browse-wss/relay.test.mjs cloud/telemetry/policy.test.mjs
 cargo fmt --all -- --check
 cargo clippy --locked --offline --workspace --all-targets -- -D warnings
 cargo test --locked --offline --workspace
