@@ -73,6 +73,22 @@ fn java_library_fixture() {
                 upstream.mode.store(3, Ordering::SeqCst);
                 println!("LIBRARY_OK");
             }
+            "detail-drift" => {
+                upstream.mode.store(6, Ordering::SeqCst);
+                println!("LIBRARY_OK");
+            }
+            "detail-stall" => {
+                upstream.mode.store(8, Ordering::SeqCst);
+                println!("LIBRARY_OK");
+            }
+            "await-abandoned" => {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while upstream.abandoned.load(Ordering::SeqCst) == 0 {
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(5));
+                }
+                println!("LIBRARY_OK");
+            }
             "normal" => {
                 upstream.mode.store(0, Ordering::SeqCst);
                 println!("LIBRARY_OK");

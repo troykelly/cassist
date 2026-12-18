@@ -9,6 +9,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.BooleanSupplier;
 
 /** A single bounded browse pane on the foreground direct connection. No prefetch or stored refs. */
 final class LibraryBrowse {
@@ -18,19 +19,50 @@ final class LibraryBrowse {
     record Provider(String id, String kind, String label, boolean browse) {}
     record Item(String id, String provider, String kind, String title, String subtitle, Long durationMs, boolean children) {}
     record Page(List<Item> items, boolean more) {}
+    record AudioDetail(Item item, String description, Long productionYear, String seriesTitle,
+                       Long seasonNumber, Long episodeNumber, List<String> artists) {}
     record Request(String op, String body, String provider, String parent, String after) {}
     interface Transport { CompletableFuture<Map<String, Object>> send(Request request); void cancel(); }
     private final Transport transport;
-    private boolean closed, busy;
+    private final BooleanSupplier leaseLive;
+    private boolean closed, busy, audioDetail;
     private long generation;
     private List<Provider> providers = Collections.emptyList();
     private List<Item> rows = Collections.emptyList();
     private String provider, parent, cursor;
     private final HashSet<String> usedCursors = new HashSet<>();
     private final HashSet<String> seenIds = new HashSet<>();
+    private final HashSet<String> detailIds = new HashSet<>();
     private final ArrayList<Item> ancestors = new ArrayList<>();
 
-    LibraryBrowse(Transport transport) { this.transport = transport; }
+    LibraryBrowse(Transport transport) { this(transport, () -> true); }
+    LibraryBrowse(Transport transport, BooleanSupplier leaseLive) { this.transport = transport; this.leaseLive = leaseLive; }
+
+    synchronized void admitAudioDetail(boolean admitted) { if (!closed) audioDetail = admitted; }
+
+    synchronized boolean canOpenDetail(Item selected) {
+        return !closed && leaseLive.getAsBoolean() && !busy && audioDetail && selected != null && detailIds.contains(selected.id())
+                && rows.stream().anyMatch(row -> row == selected);
+    }
+
+    synchronized CompletableFuture<AudioDetail> detail(Item selected) {
+        if (!canOpenDetail(selected)) return refused();
+        busy = true;
+        long own = ++generation;
+        return transport.send(new Request("library.detail", "{\"itemId\":\"" + selected.id() + "\"}",
+                selected.provider(), selected.id(), null)).handle((value, error) -> {
+                    synchronized (this) {
+                        requireCurrent(own);
+                        busy = false;
+                        if (error != null) {
+                            // An expired/invisible locator is not durable eligibility.
+                            detailIds.remove(selected.id());
+                            throw new java.util.concurrent.CompletionException(error);
+                        }
+                        return checked(() -> decodeDetail(selected, value));
+                    }
+                });
+    }
 
     synchronized CompletableFuture<List<Provider>> providers() {
         if (closed || busy) return refused();
@@ -75,12 +107,12 @@ final class LibraryBrowse {
 
     // A pane switch must call reset before using the same connection for new navigation.
     synchronized void reset() { generation++; clear(); transport.cancel(); }
-    synchronized void close() { closed = true; generation++; clear(); }
+    synchronized void close() { closed = true; audioDetail = false; generation++; clear(); }
     private void clear() {
         busy = false; providers = Collections.emptyList(); provider = null; parent = null;
         ancestors.clear(); clearPage();
     }
-    private void clearPage() { rows = Collections.emptyList(); cursor = null; usedCursors.clear(); seenIds.clear(); }
+    private void clearPage() { rows = Collections.emptyList(); detailIds.clear(); cursor = null; usedCursors.clear(); seenIds.clear(); }
 
     private CompletableFuture<Page> newPage(String nextProvider, String nextParent) {
         provider = nextProvider; parent = nextParent; clearPage(); return page(null);
@@ -88,6 +120,7 @@ final class LibraryBrowse {
 
     private CompletableFuture<Page> page(String after) {
         busy = true;
+        detailIds.clear();
         long own = ++generation;
         Request request = new Request(parent == null ? "library.roots" : "library.children",
                 (parent == null ? "{\"providerId\":\"" + provider : "{\"itemId\":\"" + parent) + "\""
@@ -104,7 +137,9 @@ final class LibraryBrowse {
 
     private Page acceptPage(Request request, Map<String, Object> result) throws IOException {
         if (request.parent == null) fields(result, "providerId", "items", "nextCursor");
-        else { fields(result, "itemId", "providerId", "items", "nextCursor");
+        else {
+            if (audioDetail) fields(result, "itemId", "providerId", "items", "nextCursor", "detailItemIds");
+            else fields(result, "itemId", "providerId", "items", "nextCursor");
             if (!request.parent.equals(string(result.get("itemId"), REF))) throw bad(); }
         if (!request.provider.equals(string(result.get("providerId"), REF))) throw bad();
         String next = result.get("nextCursor") == null ? null : string(result.get("nextCursor"), CURSOR);
@@ -112,20 +147,57 @@ final class LibraryBrowse {
         ArrayList<Item> checked = new ArrayList<>();
         HashSet<String> ids = new HashSet<>();
         for (Object raw : list(result.get("items"), 32)) {
-            var item = obj(raw);
-            fields(item, "id", "providerId", "kind", "title", "subtitle", "durationMs", "artworkId", "children", "selection");
-            String id = string(item.get("id"), REF);
-            if (seenIds.contains(id) || !ids.add(id) || !request.provider.equals(string(item.get("providerId"), REF))) throw bad();
-            String kind = string(item.get("kind"), "library|folder|collection|series|season|movie|album|artist|song|video|audiobook|podcast|episode|playlist|other");
-            if (item.get("artworkId") != null) string(item.get("artworkId"), REF);
-            feature(item.get("selection"));
-            checked.add(new Item(id, request.provider, kind, text(item.get("title")), item.get("subtitle") == null ? null : text(item.get("subtitle")),
-                    item.get("durationMs") == null ? null : number(item.get("durationMs"), 0, 9_007_199_254_740_991L), feature(item.get("children"))));
+            Item item = decodeItem(obj(raw), request.provider);
+            if (seenIds.contains(item.id()) || !ids.add(item.id())) throw bad();
+            checked.add(item);
+        }
+        if (audioDetail && request.parent != null) {
+            HashSet<String> eligible = new HashSet<>();
+            for (Item item : checked) if (item.kind().equals("song")) eligible.add(item.id());
+            boolean emby = providers.stream().anyMatch(p -> p.id().equals(request.provider) && p.kind().equals("emby"));
+            for (Object raw : list(result.get("detailItemIds"), 32)) {
+                String id = string(raw, REF);
+                if (!emby || !eligible.contains(id) || !detailIds.add(id)) throw bad();
+            }
         }
         if (request.after != null) usedCursors.add(request.after);
         seenIds.addAll(ids); rows = Collections.unmodifiableList(checked); cursor = next;
         return new Page(rows, cursor != null && usedCursors.size() < 16);
     }
+
+    private static Item decodeItem(Map<String, Object> item, String provider) throws IOException {
+        fields(item, "id", "providerId", "kind", "title", "subtitle", "durationMs", "artworkId", "children", "selection");
+        String id = string(item.get("id"), REF);
+        if (!provider.equals(string(item.get("providerId"), REF))) throw bad();
+        String kind = string(item.get("kind"), "library|folder|collection|series|season|movie|album|artist|song|video|audiobook|podcast|episode|playlist|other");
+        if (item.get("artworkId") != null) string(item.get("artworkId"), REF);
+        feature(item.get("selection"));
+        return new Item(id, provider, kind, text(item.get("title")), nullableText(item.get("subtitle"), 160),
+                nullableNumber(item.get("durationMs"), 0, 9_007_199_254_740_991L), feature(item.get("children")));
+    }
+
+    private static AudioDetail decodeDetail(Item expected, Map<String, Object> result) throws IOException {
+        fields(result, "kind", "item", "description", "resume", "chapters", "versions", "productionYear",
+                "seriesTitle", "seasonNumber", "episodeNumber", "artists");
+        string(result.get("kind"), "emby");
+        var rawItem = obj(result.get("item"));
+        Item item = decodeItem(rawItem, expected.provider());
+        if (!item.id().equals(expected.id()) || !item.kind().equals("song")) throw bad();
+        string(rawItem.get("children"), "unsupported"); string(rawItem.get("selection"), "unsupported");
+        string(result.get("chapters"), "unsupported"); string(result.get("versions"), "unsupported");
+        var resume = obj(result.get("resume")); fields(resume, "state"); string(resume.get("state"), "unavailable");
+        List<String> artists = new ArrayList<>();
+        for (Object raw : list(result.get("artists"), 16)) artists.add(text(raw));
+        return new AudioDetail(item, nullableText(result.get("description"), 2048), nullableNumber(result.get("productionYear"), 1, 9999),
+                nullableText(result.get("seriesTitle"), 160), nullableNumber(result.get("seasonNumber"), 0, 65535),
+                nullableNumber(result.get("episodeNumber"), 0, 65535), Collections.unmodifiableList(artists));
+    }
+
+    private static Long nullableNumber(Object value, long min, long max) throws IOException {
+        return value == null ? null : number(value, min, max);
+    }
+
+    private static String nullableText(Object value, int max) throws IOException { return value == null ? null : text(value, max); }
 
     private static List<Provider> decodeProviders(Map<String, Object> result) throws IOException {
         fields(result, "providers");
@@ -140,11 +212,14 @@ final class LibraryBrowse {
         return Collections.unmodifiableList(out);
     }
     private static boolean feature(Object value) throws IOException { return string(value, FEATURES).equals("available"); }
-    private static String text(Object value) throws IOException {
-        if (!(value instanceof String s) || s.isEmpty() || s.codePointCount(0, s.length()) > 160) throw bad();
+    private static String text(Object value) throws IOException { return text(value, 160); }
+    private static String text(Object value, int max) throws IOException {
+        if (!(value instanceof String s) || s.isEmpty() || s.codePointCount(0, s.length()) > max) throw bad();
         return s.replaceAll("[\\p{Cc}\\p{Cf}]", "�");
     }
-    private void requireCurrent(long own) { if (closed || own != generation) throw new java.util.concurrent.CancellationException(); }
+    private void requireCurrent(long own) {
+        if (closed || !leaseLive.getAsBoolean() || own != generation) throw new java.util.concurrent.CancellationException();
+    }
     private static <T> CompletableFuture<T> refused() {
         var result = new CompletableFuture<T>(); result.completeExceptionally(new IOException("Browse unavailable")); return result;
     }

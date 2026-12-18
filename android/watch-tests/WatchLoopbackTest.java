@@ -31,7 +31,7 @@ public final class WatchLoopbackTest {
 
     public static void main(String[] args) throws Exception {
         var tests = new WatchLoopbackTest(args[0]);
-        tests.roundTrip(); tests.unsupported(); tests.badUpgrade(); tests.badFrame(); tests.badIdentity();
+        tests.roundTrip(); tests.unsupported(); tests.detailNegotiation(); tests.badUpgrade(); tests.badFrame(); tests.badIdentity();
         for (String invalid : List.of("{\"x\":1,\"x\":2}", "{\"x\":\"\\uD800\"}", "{\"x\":01}", "{\"x\":true}{}", "{".repeat(100)))
             reject(() -> WatchJson.parse(invalid));
         reject(() -> SessionWatch.validateDetail(WatchJson.parse(DETAIL.replace("\\\"r\\\"", "\\\"x\\\"").replace("\"cursor\":\"c\"", "\"cursor\":\"!\"")), "id", 0));
@@ -84,10 +84,24 @@ public final class WatchLoopbackTest {
     }
 
     private void badUpgrade() throws Exception {
-        for (String bad : List.of("Sec-WebSocket-Extensions: permessage-deflate\r\n", "Cassist-Session-Watch: 1\r\nCassist-Session-Watch: 1\r\n", "Set-Cookie: n=x\r\n"))
+        for (String bad : List.of("Sec-WebSocket-Extensions: permessage-deflate\r\n", "Cassist-Session-Watch: 1\r\nCassist-Session-Watch: 1\r\n", "Set-Cookie: n=x\r\n",
+                "Cassist-Library-Audio-Detail: 1\r\ncassist-library-audio-detail: 1\r\n", "Cassist-Library-Audio-Detail: 2\r\n", "Cassist-Library-Audio-Detail: 1, 1\r\n"))
             exchange((s, line) -> accept(s, line, bad), (socket, port) -> reject(() -> open(socket, port, "localhost", pin)));
         exchange((s, line) -> {s.getOutputStream().write("HTTP/1.1 302 Found\r\nLocation: https://example.invalid\r\n\r\n".getBytes(StandardCharsets.US_ASCII));},
                 (socket, port) -> reject(() -> open(socket, port, "localhost", pin)));
+    }
+
+    private void detailNegotiation() throws Exception {
+        exchange((s, headers) -> {
+            check("1".equals(headers.get("Cassist-Library-Audio-Detail")));
+            accept(s, headers, "cassist-library-audio-detail: 1\r\n");
+            check(s.getInputStream().read() == -1);
+        }, (socket, port) -> { check(!open(socket, port, "localhost", pin)); check(socket.audioDetailEcho()); });
+        exchange((s, headers) -> {
+            check(!headers.containsKey("Cassist-Library-Audio-Detail"));
+            accept(s, headers, "Cassist-Library-Audio-Detail: 1\r\n");
+        }, (socket, port) -> reject(() -> socket.open(SocketFactory.getDefault(), InetAddress.getByName("127.0.0.1"),
+                "localhost", "localhost:"+port, port, pin, BEARER, false)));
     }
 
     private void badFrame() throws Exception {
