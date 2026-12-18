@@ -3,7 +3,7 @@
 Open the repository root with Dev Containers. Use only a trusted checkout:
 the baseline mounts the Docker socket. Never pass private provider settings to
 build contexts, labs or CI. Use `bin/check` from the root (Git, Python 3.13+,
-Bash, Docker Compose v2.30+ with `--no-env-resolution`, Node 26, uv and Rust
+Bash, Docker Compose v2.30+ with `--no-env-resolution`, Node 26, OpenSSL, uv and Rust
 with rustfmt and Clippy). CI pins Node 26.15.0, Python 3.13.5, Rust 1.100.0 and
 the uv install from the [tool versions](../.devcontainer/tool-versions.sh). Component
 instructions follow the [scoped AGENTS.md convention](https://developers.openai.com/codex/guides/agents-md);
@@ -37,15 +37,17 @@ Engine formatting, Clippy (warnings denied), debug tests and release tests use
 the workspace. Cargo lint, test and build commands use the committed lockfile
 offline. The workspace runs all discovered unit, integration and doc tests,
 including the integrated session and fanout suites. Separately, the root check
-requires five named regression tests to be present and not ignored: timeline
+requires six named regression tests to be present and not ignored: timeline
 intersection, graph visibility, file-source PCM seek, PCM reuse and LAN
-restart/revocation. Those five checks do not select or limit the suites Cargo
+restart/revocation, and TLS pairing/revocation. Those checks do not select or limit the suites Cargo
 runs. Run
 `cargo fetch --locked` before the root check on a cold development machine; CI
 fetches only the targets it will test or build. The Emby checks never fetch the
 upstream reference or contact a service.
-The API runner may download locked public dependencies on a cold cache. It
-does not need a running service, credentials or generated files in the checkout.
+The API runner may download locked public Python dependencies on a cold cache.
+It compiles the local TLS fixture offline with Cargo and starts only a synthetic
+loopback listener. It needs no external service, credentials or generated files
+in the checkout.
 CI also runs ShellCheck. Missing checks are errors; merge prerequisite features
 before enabling their checks on `main`.
 

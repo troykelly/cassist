@@ -1,6 +1,6 @@
 use cassist_engine::{
     abs_progress::Position,
-    audiobookshelf::{Client, Error, Flush, Id, PatchStatus, Target},
+    audiobookshelf::{BookFilter, BookSort, Client, Error, Flush, Id, PatchStatus, Target},
     url_source::{Error as Transport, HttpSource, HttpsTrust, Limits, OriginRule, PrivateHeaders},
     Config, Input, Programme,
 };
@@ -156,6 +156,156 @@ impl Server {
             .await
             .is_err());
     }
+}
+
+fn browse_fixture(genre: &str) -> Value {
+    json!({"results":[{"id":"book-1","libraryId":"lib-1","mediaType":"book","addedAt":55,
+        "media":{"metadata":{"title":"A Synthetic Book","titleIgnorePrefix":"Synthetic Book, A",
+        "authorName":"Example Author","narratorName":"Do not, split", "genres":[genre, genre,""],
+        "publishedYear":"2023","publisher":"Example Press","language":"English"}},"path":"/ignored"}],
+        "total":2,"page":"0","limit":"1","sortBy":"media.metadata.publishedYear","sortDesc":true,
+        "filterBy":"genres.Kys=","mediaType":"book","minified":true,"collapseseries":false})
+}
+
+#[tokio::test]
+async fn native_book_page_is_scoped_and_categories_are_observed() {
+    let (server, client) = setup(WAIT).await;
+    let path = "/synthetic/api/libraries/lib-1/items?limit=1&page=0&minified=1&sort=media.metadata.publishedYear&desc=1&filter=genres.Kys%3D";
+    let worker = tokio::spawn(async move {
+        server.json(path, browse_fixture("++")).await;
+        let mut wrong = browse_fixture("not matched");
+        server.json(path, wrong.clone()).await;
+        wrong = browse_fixture("++");
+        wrong["filterBy"] = Value::Null;
+        server.json(path, wrong).await;
+        let mut wrong = browse_fixture("++");
+        wrong["results"][0]["libraryId"] = json!("lib-2");
+        server.json(path, wrong).await;
+        server
+            .answer("GET", path, "403 Forbidden", b"ignored response data")
+            .await;
+        server.no_request().await;
+    });
+    let library = id("lib-1");
+    let browse = || {
+        client.book_page(
+            &library,
+            0,
+            1,
+            BookSort::PublishedYear,
+            true,
+            Some(BookFilter::Genre("++")),
+        )
+    };
+    let page = browse().await.unwrap();
+    assert_eq!((page.total, page.next_page), (2, Some(1)));
+    let categories = page.observed_categories();
+    assert_eq!(categories.genres.into_iter().collect::<Vec<_>>(), ["++"]);
+    assert_eq!(
+        categories.publication_years.into_iter().collect::<Vec<_>>(),
+        [2023]
+    );
+    assert_eq!(
+        categories
+            .publication_decades
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [2020]
+    );
+    assert_eq!(page.rows[0].added_at_ms, Some(55));
+    for error in [
+        Error::Malformed,
+        Error::Malformed,
+        Error::Malformed,
+        Error::Forbidden,
+    ] {
+        assert_eq!(browse().await.err(), Some(error));
+    }
+    assert_eq!(
+        client
+            .book_page(
+                &library,
+                0,
+                1,
+                BookSort::Title,
+                false,
+                Some(BookFilter::Genre("\n"))
+            )
+            .await
+            .err(),
+        Some(Error::Page)
+    );
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn exact_book_relationships_require_matching_item_and_library() {
+    let (server, client) = setup(WAIT).await;
+    let worker = tokio::spawn(async move {
+        let path = "/synthetic/api/items/book-1?expanded=1";
+        let mut body = json!({"id":"book-1","libraryId":"lib-1","mediaType":"book","media":{
+            "metadata":{"authors":[{"id":"author-1","name":"Example Author"}],"series":[],"narrators":["Narrator, One"]}}});
+        server.json(path, body.clone()).await;
+        body["libraryId"] = json!("lib-2");
+        server.json(path, body).await;
+        server.no_request().await;
+    });
+    let relationships = client
+        .book_relationships(&id("lib-1"), &id("book-1"))
+        .await
+        .unwrap();
+    assert_eq!(relationships.authors[0].id.as_str(), "author-1");
+    assert_eq!(relationships.narrators, ["Narrator, One"]);
+    assert_eq!(
+        client
+            .book_relationships(&id("lib-1"), &id("book-1"))
+            .await
+            .err(),
+        Some(Error::Malformed)
+    );
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "synthetic timing probe; run optimized and in isolation"]
+async fn abs_browse_cost_probe() {
+    const REQUESTS: u32 = 100;
+    const BASE: &str = "/synthetic/api/libraries/lib-1/items?limit=1&page=0&minified=1";
+    const NATIVE: &str = "/synthetic/api/libraries/lib-1/items?limit=1&page=0&minified=1&sort=media.metadata.publishedYear&desc=1&filter=genres.Kys%3D";
+    let (server, client) = setup(WAIT).await;
+    let body = serde_json::to_vec(&browse_fixture("++")).unwrap();
+    let bytes = body.len();
+    let worker = tokio::spawn(async move {
+        for _ in 0..REQUESTS {
+            for path in [BASE, NATIVE] {
+                server.answer("GET", path, "200 OK", &body).await;
+            }
+        }
+    });
+    let id = id("lib-1");
+    let mut base = Duration::ZERO;
+    let mut native = Duration::ZERO;
+    for _ in 0..REQUESTS {
+        let start = std::time::Instant::now();
+        std::hint::black_box(client.items(&id, 0, 1).await.unwrap());
+        base += start.elapsed();
+        let start = std::time::Instant::now();
+        let page = client
+            .book_page(
+                &id,
+                0,
+                1,
+                BookSort::PublishedYear,
+                true,
+                Some(BookFilter::Genre("++")),
+            )
+            .await
+            .unwrap();
+        std::hint::black_box(page.observed_categories());
+        native += start.elapsed();
+    }
+    worker.await.unwrap();
+    eprintln!("{REQUESTS} pairs, same {bytes}-byte JSON, {} extra query bytes; mean base {:?}, native plus observed categories {:?}", NATIVE.len()-BASE.len(), base/REQUESTS, native/REQUESTS);
 }
 
 #[tokio::test]
