@@ -7,6 +7,7 @@ use crate::{
     session::{output::SessionOutput, SessionId},
     ContentEpoch, Input, Programme,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{fmt, fs::File, io, num::NonZeroU32, os::unix::fs::FileExt};
 
 pub const MAX_READ_FRAMES: usize = 4096;
@@ -30,6 +31,8 @@ pub enum Error {
     Programme(crate::Error),
     Output(crate::session::output::Error),
     StalePreparation,
+    Cancelled,
+    NoPreroll,
 }
 
 impl fmt::Display for Error {
@@ -209,8 +212,8 @@ impl LocalWave {
     }
 
     /// Validate a source already authorized by the local grantor for this
-    /// output. No I/O or mutation. The returned preparation does not permit
-    /// decode or authorize another owner, output, or content epoch.
+    /// output. No I/O or mutation. This does not authorize another owner,
+    /// output or content epoch.
     pub fn prepare_output(
         &self,
         output: &SessionOutput,
@@ -241,18 +244,84 @@ pub struct PreparedWave<'a> {
 }
 
 impl<'a> PreparedWave<'a> {
-    /// Commit at a render boundary after the trusted owner rechecks authority.
-    /// A stopped/replaced output or intervening selection cannot be overwritten.
-    /// No reads, allocations or changes to the programme clock or endpoints.
-    pub fn commit(self, output: &mut SessionOutput) -> Result<WaveSelection<'a>, Error> {
+    /// Stage one exact first block off render. No epoch exists yet, and the
+    /// immutable borrow prevents replacement of the samples before commit.
+    /// The caller must start with a fresh cancellation flag and never clear it.
+    pub fn preroll<'b>(
+        self,
+        dst: &'b mut [f32],
+        cancel: &'a AtomicBool,
+    ) -> Result<PrerolledWave<'a, 'b>, Error> {
+        let samples = self
+            .source
+            .decode(self.frame, self.max_frames, dst, Some(cancel))?;
+        if samples.is_empty() {
+            return Err(Error::NoPreroll);
+        }
+        Ok(PrerolledWave {
+            prepared: self,
+            samples,
+            cancel,
+        })
+    }
+
+    pub(crate) fn check_output(&self, output: &SessionOutput) -> Result<(), Error> {
         let (_, current) = output.selection_basis(self.owner).map_err(Error::Output)?;
         if current != self.previous {
             return Err(Error::StalePreparation);
         }
+        Ok(())
+    }
+
+    /// Commit at a render boundary after the trusted owner rechecks authority.
+    /// A stopped/replaced output or intervening selection cannot be overwritten.
+    /// No reads, allocations or changes to the programme clock or endpoints.
+    pub fn commit(self, output: &mut SessionOutput) -> Result<WaveSelection<'a>, Error> {
+        self.check_output(output)?;
         let epoch = output
             .select(self.owner, self.frame)
             .map_err(Error::Output)?;
         Ok(self.source.bind(epoch, self.max_frames))
+    }
+}
+
+/// One decoded prefix, inseparable from the original descriptor, frame and
+/// prepared selection. Only `commit` can issue PCM for the new output epoch.
+#[must_use]
+pub struct PrerolledWave<'a, 'b> {
+    prepared: PreparedWave<'a>,
+    samples: &'b [f32],
+    cancel: &'a AtomicBool,
+}
+
+impl<'a, 'b> PrerolledWave<'a, 'b> {
+    pub fn frames(&self) -> usize {
+        self.samples.len() / self.prepared.source.channels()
+    }
+
+    pub(crate) fn check_output(&self, output: &SessionOutput) -> Result<(), Error> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        self.prepared.check_output(output)
+    }
+
+    /// Use at the render boundary after the caller has serialized its commit
+    /// decision against revocation and cancellation. A concurrent cancellation
+    /// flag is cooperative, not a transaction or egress fence.
+    pub fn commit(
+        self,
+        output: &mut SessionOutput,
+    ) -> Result<(WaveSelection<'a>, Input<'b>), Error> {
+        self.check_output(output)?;
+        let start_frame = self.prepared.frame;
+        let selection = self.prepared.commit(output)?;
+        let input = Input {
+            epoch: selection.epoch,
+            start_frame,
+            samples: self.samples,
+        };
+        Ok((selection, input))
     }
 }
 
@@ -270,35 +339,57 @@ impl WaveSelection<'_> {
     /// a short final block has exactly the remaining frames. On error or EOF
     /// the destination is unchanged. Fill any programme gap with separate silence.
     pub fn read<'a>(&self, frame: u64, dst: &'a mut [f32]) -> Result<Option<Input<'a>>, Error> {
-        let source = self.source;
-        let channels = source.channels();
+        let samples = self.source.decode(frame, self.max_frames, dst, None)?;
+        Ok((!samples.is_empty()).then_some(Input {
+            epoch: self.epoch,
+            start_frame: frame,
+            samples,
+        }))
+    }
+}
+
+impl LocalWave {
+    fn decode<'a>(
+        &self,
+        frame: u64,
+        max_frames: usize,
+        dst: &'a mut [f32],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<&'a [f32], Error> {
+        let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let channels = self.channels();
         let requested = dst.len() / channels;
-        if requested == 0 || requested > self.max_frames || requested * channels != dst.len() {
+        if requested == 0
+            || requested > max_frames.min(MAX_READ_FRAMES)
+            || requested * channels != dst.len()
+        {
             return Err(Error::InvalidBlock);
         }
-        let remaining = source
+        let remaining = self
             .frames
             .checked_sub(frame)
             .ok_or(Error::InvalidPosition)?;
         let frames = remaining.min(requested as u64) as usize;
         if frames == 0 {
-            return Ok(None);
+            return Ok(&[]);
         }
-        let align = source.format.align();
+        let align = self.format.align();
         let mut bytes = [0; MAX_READ_FRAMES * MAX_CHANNELS * SAMPLE_BYTES];
         let pcm = &mut bytes[..frames * align];
         // The parsed data extent bounds frame*align and each read inside RIFF.
-        read_exact_at(&source.file, source.data_offset + frame * align as u64, pcm)?;
+        read_exact_at(&self.file, self.data_offset + frame * align as u64, pcm)?;
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
         let samples = &mut dst[..frames * channels];
         let (pairs, _) = pcm.as_chunks::<SAMPLE_BYTES>();
         for (sample, &pair) in samples.iter_mut().zip(pairs) {
             *sample = f32::from(i16::from_le_bytes(pair)) * (1.0 / 32768.0);
         }
-        Ok(Some(Input {
-            epoch: self.epoch,
-            start_frame: frame,
-            samples,
-        }))
+        Ok(samples)
     }
 }
 

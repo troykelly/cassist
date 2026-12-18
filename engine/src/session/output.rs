@@ -205,6 +205,14 @@ impl SessionOutput {
         ))
     }
 
+    pub(crate) fn reservation_roster(&self, scope: Scope, profile: Profile) -> Option<Cohort> {
+        (!self.revoked
+            && self.scope == scope
+            && matches!(self.receivers.as_slice(), [slot]
+                if slot.profile == profile && !slot.failed && slot.subscription.is_some()))
+        .then_some(self.roster)
+    }
+
     pub fn schedule(
         &mut self,
         owner: SessionId,
