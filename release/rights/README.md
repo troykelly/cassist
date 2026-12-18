@@ -52,6 +52,20 @@ The `asn1-rs-impl@0.2.0` registry package is a host proc macro. Its manifest dec
 
 For `memchr@2.8.4`, only its exact pinned `Unlicense OR MIT` declaration with `LICENSE-MIT` selected is recognised; `COPYING` and `UNLICENSE` are still retained. Unlicense is not a generally supported selection. The other legacy slash declarations for `minimal-lexical` and `rusticata-macros` include both texts in their archives. These are source obligations, not release approval.
 
+## Linux PHC source closure
+
+Only Linux activates `nix@0.32.0` (`time`, defaults off), its host build
+dependency `cfg_aliases@0.2.2` and `libc`'s `extra_traits` feature for this
+edge. Both added archives select their own MIT `LICENSE`. Preserve the original
+`cfg_aliases` `NOTICES.md`: its macro adapts `tectonic_cfg_support`. Its MIT
+excerpt omits the upstream copyright line. The pinned [source excerpt](upstream/tectonic-cfg-support/COPYRIGHT)
+is exactly [lines 1–2](https://github.com/tectonic-typesetting/tectonic/blob/f2439b936470ad27bdf92882064bc4702ee01899/cfg_support/src/lib.rs#L1-L2);
+the [MIT text](upstream/tectonic-cfg-support/LICENSE) is the unmodified
+[root license at that revision](https://github.com/tectonic-typesetting/tectonic/blob/f2439b936470ad27bdf92882064bc4702ee01899/LICENSE).
+Both supplement the archive notices in the output and are separately hashed
+under `upstream_notices` in the source SBOM. No source-equivalence, generic
+exception, runtime device access or redistribution approval follows.
+
 ## Artwork closure: narrowly pinned MIT selections
 
 The [engine artwork increment](../../engine/artwork.md) adds nine active registry packages to the LAN source closure. Only the exact pinned `adler2@2.0.1` declaration `0BSD OR MIT OR Apache-2.0`, and `miniz_oxide@0.8.9` and `miniz_oxide@0.9.1` declarations `MIT OR Zlib OR Apache-2.0`, receive the explicit MIT-only selection rule. All packaged alternative notices remain mandatory. Neither 0BSD nor Zlib becomes a generally selectable licence. The lock-only `zlib-rs` is inactive for these default-feature builds. The policy covers the exact 115-crate source union on the development host; final binary evidence and provider artwork rights remain separate.

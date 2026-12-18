@@ -318,6 +318,27 @@ def asn_upstream_notices(checksum, manifest, notices, files, vcs, read_upstream)
     return result
 
 
+CFG_ALIASES = "cfg_aliases@0.2.2"
+CFG_ARCHIVE = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
+CFG_VCS = "e069ce61e00fee423ac1dbe6a897f228f1774716"
+CFG_PACKAGED = {"LICENSE": "31b94860253d8ec7b4529f51901044d3b459d6292d996504a36b1bae3a36a812",
+                "NOTICES.md": "1e2b7ade3fb228130408b9990cae6a7618eb314c75aa0b164bfe485d9d9756ee"}
+TECTONIC_TEXTS = {"LICENSE": "814a258f76e420b25cb3c07172eb2b3956f34cefbf0a650413b78e65c425f306",
+                  "COPYRIGHT": "9b91ad9c3919a71788ecd6f56a7376b46f34790c2f6d5b7be9f08c73e8854582"}
+
+
+def tectonic_notices(checksum, row, vcs, read_upstream):
+    # The macro adapts Tectonic code; this is not a byte-identical source claim.
+    require(checksum == CFG_ARCHIVE and row["selected_texts"] == {"MIT": "LICENSE"} and
+            vcs == {"git": {"sha1": CFG_VCS}, "path_in_vcs": ""}, "unreviewed cfg_aliases provenance")
+    result = {}
+    for name, digest in TECTONIC_TEXTS.items():
+        data = read_upstream(f"release/rights/upstream/tectonic-cfg-support/{name}")
+        require(sha(data) == digest, f"Tectonic attribution checksum mismatch: {name}")
+        result[f"upstream/tectonic-cfg-support/{name}"] = data
+    return result
+
+
 def selected_notices(key, package, checksum, manifest, notices, files, policy):
     require(key in policy, f"unreviewed crate: {key}")
     row = policy[key]
@@ -422,6 +443,18 @@ def verify_crate(package, locked, policy, cache, read_upstream):
         component["upstream_notices"] = {"repository": ASN_IMPL_REPO, "revision": ASN_IMPL_VCS,
                                          "crate_path": "impl", "matched_source_sha256": ASN_IMPL_SOURCE,
                                          "license_sha256": ASN_IMPL_TEXTS}
+    if package["name"] == "cfg_aliases":
+        vcs = (extracted / ".cargo_vcs_info.json").read_bytes()
+        require(key == CFG_ALIASES and files.get(".cargo_vcs_info.json") == sha(vcs) and
+                component["notice_sha256"] == CFG_PACKAGED, "unexpected cfg_aliases archive evidence")
+        extra = tectonic_notices(checksum, row, decode(vcs, "cfg_aliases VCS"), read_upstream)
+        component["upstream_notices"] = {
+            "repository": "https://github.com/tectonic-typesetting/tectonic",
+            "revision": "f2439b936470ad27bdf92882064bc4702ee01899",
+            "copyright_excerpt": "cfg_support/src/lib.rs:1-2",
+            "source_sha256": "682c8c9480ec08b617d411f9eb2154d93deeed1a034484363b63f7d3713fc0ff",
+            "supplemental_sha256": {name: sha(data) for name, data in extra.items()}}
+        notices.update(extra)
     if key == RING:
         vcs = (extracted / ".cargo_vcs_info.json").read_bytes()
         require(files.get(".cargo_vcs_info.json") == sha(vcs), "ring VCS evidence changed during verification")
