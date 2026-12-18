@@ -10,6 +10,47 @@ use super::{
     MAX_VIEWS,
 };
 
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Ancestor {
+    id: Id,
+    server_id: Option<Id>,
+}
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub(super) struct Ancestors {
+    entries: Bounded<Ancestor, 32>,
+}
+
+impl Ancestors {
+    pub(super) fn prove(
+        &self,
+        id: &Id,
+        parent: Option<&Id>,
+        scope: &Id,
+        root: &Id,
+        server: &Id,
+    ) -> Result<(), Error> {
+        let mut ids = HashSet::with_capacity(self.entries.0.len());
+        for ancestor in &self.entries.0 {
+            if &ancestor.id == id
+                || ancestor.server_id.as_ref().is_some_and(|id| id != server)
+                || !ids.insert(&ancestor.id)
+            {
+                return Err(Error::Malformed);
+            }
+        }
+        if !ids.contains(scope)
+            || !ids.contains(root)
+            || parent.is_some_and(|parent| !ids.contains(parent))
+        {
+            return Err(Error::Scope);
+        }
+        Ok(())
+    }
+}
+
 const MAX_CHAPTERS: usize = 256;
 const MAX_VARIANTS: usize = 16;
 const MAX_TRACKS: usize = 128;
@@ -158,6 +199,7 @@ impl Entry {
                 id: self.id,
                 kind,
                 container: kind.container() || self.is_folder == Some(true),
+                search_root: None,
                 verified_series: None,
             },
             name: self.name,

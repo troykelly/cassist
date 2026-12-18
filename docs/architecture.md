@@ -87,7 +87,10 @@ External provider → engine → receiver is the only playback route. No playbac
 fallback via a Worker, tunnel, CDN or storage, even encrypted or temporary.
 The [owner-approved asset exception](remote-browse.md) supersedes the previous
 blanket prohibition only for protected proxy and caching of engine-derived
-artwork for paid remote browse and bounded previews with future Cast video.
+artwork for paid remote browse and future paid Android video-source previews.
+The latter must use [Cloudflare MoQ Relay](remote-browse.md#future-paid-android-video-source-previews-only)
+when video launches. Never send these previews to a Cast receiver or web client,
+and never use a conventional stream or alternate preview path.
 Keep minimum authorised catalogue display data separate from source files.
 Use bounded typed control events and opaque IDs;
 resolve sources locally. Test network destinations and byte flows with synthetic
@@ -104,3 +107,23 @@ and budgets from playback: slow or missing
 artwork changes the placeholder, never the programme. If the client cannot
 securely receive an authorised image, omit it rather than relaxing transport,
 exposing credentials or bypassing authorisation on a cache hit.
+
+## Future local Cast video
+
+Outside the Audio MVP, local Cast video playback must use MoQ directly from the
+engine to the video-capable Cast receiver on the LAN. No hosted relay,
+Cloudflare, cloud cache, public endpoint or alternate playback transport on
+failure. Static receiver code hosting is not a media path. Keep local playback
+independent of account, entitlement, preview availability and WAN connectivity
+once the receiver app is loaded. Publication of receiver code is a separate
+matter from proving device bootstrap behavior.
+
+Qualify the [Custom Web Receiver](https://developers.google.com/cast/docs/web_receiver)
+on actual models and firmware. Google's [documented player protocols](https://developers.google.com/cast/docs/web_receiver/streaming_protocols)
+do not establish MoQ or secure local WebTransport/QUIC support. Separately
+prove a matching MoQT client and endpoint, local authenticated session and
+certificate/origin handling, decoder and A/V timing, bounded buffering, and
+loss, reconnect and LAN-only media flows under WAN loss. Verify network
+destinations and media byte flows with synthetic data. Do not offer local Cast
+video on unqualified devices or replace the transport. This qualification is
+independent of the Android Cloudflare preview client and relay.
