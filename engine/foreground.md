@@ -21,4 +21,39 @@ The child expects no arguments and reads no configuration from the environment o
 
 ## Evidence and remaining work
 
+### Private Linux launch consumer
+
+The engine library also contains a private, **uninstalled** supervisor launch
+consumer. An independently authenticated and authorized embedding supervisor
+must provide the entire coherent immutable launch profile (approved installed
+absolute executable, local address, origin, leaf and expected SPKI) and a
+connected one-shot protected credential stream. Neither a pathname nor a
+socket or UID authenticates a profile, executable or provider. Deployment must
+protect the normal executable and all directory/loader resolution against
+replacement. The consumer does not implement that trusted deployment policy.
+Without an authorized profile and provider there is no launch or fallback.
+
+The consumer verifies the expected leaf SPKI, reads at most 8 KiB plus one
+overflow sentinel before EOF within one two-second deadline, and closes the
+provider before spawning the existing executable. PKCS#8 bytes are transferred
+only in the existing boot frame (zeroizing read and write buffers), never by
+argv, environment, persistent file or log. The child still independently
+validates the entire TLS identity before binding. The parent requires the
+exact framed acknowledgement under a bounded startup deadline and owns and
+reaps the exact child on failure, cancellation or drop. Orderly shutdown uses
+EOF. The bootstrap takes no new command or capability and performs no grant
+delivery; the child remains read-only.
+
+Credential delivery does not qualify durable key protection. Linux may use a
+separately authorized OS credential manager or private local broker; TPM2 is
+optional and host-key encryption alone is not theft-of-medium protection.
+No provider is selected here and no runtime secret source exists by default.
+Strict non-exportable key policies require a future signing-handle interface,
+because the current child accepts transient raw PKCS#8. macOS daemon Keychain
+integration, boot unlocking, restore and enrollment remain separate. The
+Linux fixture uses an anonymous socketpair with synthetic credentials and
+the real cargo-built executable; it proves the bounded consumer contract,
+pinned TLS across restart and invalidation of old grants and bearers, not
+OS provider authorization, protection, operational bootstrap or activation.
+
 The synthetic parent launches the real cargo-built binary over private pipes on Linux and a socketpair in the native macOS test suite. Linux additionally exercises the macOS adapter in a test-only subprocess; the production Linux binary has no socketpair mode. The fixtures reuse the Rust pinned HTTPS/WSS clients. The boundary does not establish a product installer, cross-device enrollment, physical-device or dual-architecture native runtime qualification, playback or Home Assistant sensor availability. Linux/macOS binaries, Linux archives/images and HA delivery inventory remain **planned** until the exact release, update/recovery and physical-device gates are satisfied. Pairing integration and an ownership/receipt bridge for resolved playback remain separate work.
