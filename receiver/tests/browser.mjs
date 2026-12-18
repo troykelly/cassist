@@ -124,6 +124,41 @@ try {
   const states = ['playing', 'ready', 'paused', 'live', 'no-metadata', 'connecting', 'buffering', 'reconnecting', 'lost', 'access', 'format', 'source', 'failed', 'hidden', 'hidden-paused', 'hidden-live', 'unsupported', 'unverified', 'pending', 'stayedOn', 'unknown', 'black', 'off', 'backOn', 'unblank'];
   const layouts = [['tv',1280,720], ['compact',640,480], ['small',480,320], ['large-type',480,320,true], ['overscan',1152,648]];
   const matrix = [];
+  const guardFailures = [];
+  async function describePaint(samples) {
+    const selector = '.ca-receiver :is(header,footer,h1,span,bdi,p,svg,.ca-measure,.ca-track)';
+    const nearby = await evaluate(`(() => {
+      const samples = ${JSON.stringify(samples)};
+      const distance = (x,y,b) => Math.max(b.left-x,x-b.right,0) + Math.max(b.top-y,y-b.bottom,0);
+      const box = b => [b.left,b.top,b.right,b.bottom];
+      return [...document.querySelectorAll(${JSON.stringify(selector)})].flatMap((el,i) => {
+        if (!el.checkVisibility()) return [];
+        const bounds = el.getBoundingClientRect();
+        const range = document.createRange();
+        const text = [...el.childNodes].filter(node => node.nodeType === Node.TEXT_NODE && node.textContent.trim());
+        const inkCandidates = text.flatMap(node => {
+          range.selectNodeContents(node);
+          return [...range.getClientRects()];
+        });
+        const score = Math.min(...samples.flatMap(({x,y}) => (inkCandidates.length ? inkCandidates : [bounds]).map(b => distance(x,y,b)))) + (text.length ? 0 : 2);
+        if (score > 10) return [];
+        const style = getComputedStyle(el);
+        return [{i,score,tag:el.localName,class:el.getAttribute('class'),bounds:box(bounds),textBoxes:inkCandidates.map(box),font:style.fontFamily,size:style.fontSize,weight:style.fontWeight}];
+      }).sort((a,b) => a.score-b.score).slice(0,6);
+    })()`);
+    await call('DOM.enable');
+    await call('CSS.enable');
+    const {root} = await call('DOM.getDocument');
+    const {nodeIds} = await call('DOM.querySelectorAll', {nodeId:root.nodeId,selector});
+    for (const element of nearby) {
+      try {
+        element.platformFonts = (await call('CSS.getPlatformFontsForNode', {nodeId:nodeIds[element.i]})).fonts;
+      } catch (error) {
+        element.platformFontError = error.message;
+      }
+    }
+    return nearby;
+  }
   const output = render && resolve(render);
   if (output) await mkdir(output, {recursive: true});
   for (const [name,width,height,large] of output ? layouts : [layouts[3]]) for (const locale of ['en','de','ar']) for (const scene of output ? states : ['reconnecting','lost','hidden','black','playing']) {
@@ -147,12 +182,21 @@ try {
     if (output || scene === 'black') {
       const capture = await call('Page.captureScreenshot', {format:'png',fromSurface:true,captureBeyondViewport:false});
       const png = Buffer.from(capture.data,'base64');
-      assertPixels(png, width, height, stats.kind === 'blank', `${name}/${locale}/${scene}`);
+      const key = `${name}/${locale}/${scene}`;
+      const guard = scanPixels(png, width, height, stats.kind === 'blank', key);
+      if (guard) {
+        guardFailures.push(key);
+        let elements;
+        try { elements = await describePaint(guard.samples); }
+        catch (error) { elements = {error:error.message}; }
+        console.error('Receiver pixel guard:', JSON.stringify({scene:key,width,height,...guard,elements}));
+      }
       const file = `${name}-${locale}-${scene}.png`;
       if (output) await writeFile(join(output,file),png);
       matrix.push({file,width,height,viewport:height,coreBottom:stats.coreBottom,rootLeft:stats.rootLeft,rootRight:stats.rootRight,viewportLeft:stats.viewportLeft,scrollX:stats.scrollX,sha256:sha256(png)});
     }
   }
+  assert.equal(guardFailures.length, 0, `Paint outside receiver bounds in ${guardFailures.length} frame(s): ${guardFailures.join(', ')}`);
   assert.deepEqual(errors, []);
   assert(network.every(url => url.startsWith(`${base}/`)));
   assert(requests.every(path => assets.has(path) || path === '/favicon.ico'));
@@ -191,7 +235,7 @@ try {
 
 // Check painted pixels, not just CSS boxes: RTL capture previously shifted the
 // document without an overflow signal from the DOM.
-function assertPixels(png, width, height, blank, scene) {
+function scanPixels(png, width, height, blank, scene) {
   assert.equal(png.readUInt32BE(16), width, `${scene}: PNG width`);
   assert.equal(png.readUInt32BE(20), height, `${scene}: PNG height`);
   assert.equal(png[24], 8, 'expected 8-bit/channel screenshot');
@@ -206,15 +250,11 @@ function assertPixels(png, width, height, blank, scene) {
   const scan = inflateSync(Buffer.concat(chunks));
   const stride = width * 3 + 1;
   assert.equal(scan.length, stride * height);
-  if (blank) {
-    for (let p = 0; p < scan.length; p += stride) {
-      assert(scan.subarray(p+1,p+stride).every(byte => byte === 0), `${scene}: blank frame has nonblack pixels`);
-    }
-    return;
-  }
   const safeX = Math.floor(width * .05);
   const safeY = Math.floor(height * .03);
-  const background = [20,27,31];
+  const background = blank ? [0,0,0] : [20,27,31];
+  const samples = [];
+  let count = 0, minX = width, minY = height, maxX = -1, maxY = -1;
   let previous = new Uint8Array(stride - 1);
   let current = new Uint8Array(stride - 1);
   for (let y = 0; y < height; y++) {
@@ -235,11 +275,19 @@ function assertPixels(png, width, height, blank, scene) {
         predictor = a <= b && a <= c ? left : b <= c ? up : corner;
       }
       current[i] = scan[p+i+1] + predictor;
-      const x = Math.floor(i/3);
-      if ((x < safeX || x >= width-safeX || y < safeY || y >= height-safeY) && current[i] !== background[i%3]) {
-        assert.fail(`${scene}: non-background edge pixel at ${x},${y}`);
-      }
+    }
+    const wholeRow = blank || y < safeY || y >= height-safeY;
+    for (let x = 0; x < width; x++) {
+      if (!wholeRow && x === safeX) x = width-safeX;
+      if (x >= width) break;
+      const i = x * 3;
+      if (current[i] === background[0] && current[i+1] === background[1] && current[i+2] === background[2]) continue;
+      count++;
+      minX = Math.min(minX,x); minY = Math.min(minY,y);
+      maxX = Math.max(maxX,x); maxY = Math.max(maxY,y);
+      if (samples.length < 8) samples.push({x,y,rgb:[current[i],current[i+1],current[i+2]]});
     }
     [previous,current] = [current,previous];
   }
+  if (count) return {guard:blank ? 'exact-black' : 'safe-inset',expectedRgb:background,count,bounds:[minX,minY,maxX,maxY],samples};
 }
