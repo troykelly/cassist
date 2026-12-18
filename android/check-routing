@@ -1,0 +1,12 @@
+#!/usr/bin/env sh
+set -eu
+cd "$(dirname "$0")"
+build=$(mktemp -d /tmp/cassist-routing.XXXXXXXX)
+case "$build" in /tmp/cassist-routing.????????) ;; *) exit 1 ;; esac
+[ "$(realpath -- "$build")" = "$build" ]
+trap 'rm -rf -- "${build:?}"' EXIT
+trap 'exit 1' HUP INT TERM
+javac --release 17 -Xlint:all -Werror -d "$build" \
+    app/src/main/java/app/cassist/android/ConnectionRoutePolicy.java \
+    routing-tests/ConnectionRoutePolicyTest.java
+java -cp "$build" app.cassist.android.ConnectionRoutePolicyTest
