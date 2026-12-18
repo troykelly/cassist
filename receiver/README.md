@@ -62,6 +62,9 @@ node receiver/tests/browser.mjs /absolute/path/to/ignored/evidence
 The last command captures English, German and Arabic across 25 scenarios at five
 layouts, including 200% root text and an overscan-constrained viewport. The
 harness asserts no horizontal or vertical viewport overflow in the test matrix.
+It captures the viewport directly and validates decoded pixels: visible edges
+must match the background for at least 5% of width and 3% of height, and a blank
+frame must be entirely black. This also checks offsets that CSS bounds can miss.
 In constrained layouts, the presentation omits secondary information and uses
 concise equivalent recovery copy without relying on scroll input. Chrome accessibility
 tree inspection is not equivalent to hardware assistive technology or remote validation.

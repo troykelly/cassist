@@ -134,7 +134,8 @@ try {
       return {kind:root.dataset.kind,lang:root.lang,dir:root.dir,width:document.documentElement.scrollWidth,height:document.documentElement.scrollHeight,
         readable:content.every(el=>el.scrollWidth<=el.clientWidth+1 && el.getBoundingClientRect().right<=innerWidth && el.getBoundingClientRect().left>=0),
         coreBottom:Math.ceil(Math.max(0,...content.map(el=>el.getBoundingClientRect().bottom))),
-        header:root.querySelector('header').checkVisibility(), privateText:/Robin Vale|Maren Feld|Noor Vale|quiet water|Geräusch|المدينة/.test(root.innerHTML)};
+        header:root.querySelector('header').checkVisibility(), rootLeft:root.getBoundingClientRect().left, rootRight:root.getBoundingClientRect().right,
+        viewportLeft:visualViewport.offsetLeft, scrollX, privateText:/Robin Vale|Maren Feld|Noor Vale|quiet water|Geräusch|المدينة/.test(root.innerHTML)};
     })()`);
     assert.equal(stats.dir, locale === 'ar' ? 'rtl' : 'ltr');
     assert.equal(stats.width, width, `${name}/${locale}/${scene}: horizontal overflow`);
@@ -144,13 +145,12 @@ try {
     assert(stats.coreBottom <= height, `${name}/${locale}/${scene}: core content below viewport (${stats.coreBottom})`);
     assert.equal(stats.height, height, `${name}/${locale}/${scene}: vertical overflow`);
     if (output || scene === 'black') {
-      const capture = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,
-        clip:{x:0,y:0,width,height:Math.max(height,stats.height),scale:1}});
+      const capture = await call('Page.captureScreenshot', {format:'png',fromSurface:true,captureBeyondViewport:false});
       const png = Buffer.from(capture.data,'base64');
-      if (stats.kind === 'blank') assertBlack(png);
+      assertPixels(png, width, height, stats.kind === 'blank', `${name}/${locale}/${scene}`);
       const file = `${name}-${locale}-${scene}.png`;
       if (output) await writeFile(join(output,file),png);
-      matrix.push({file,width,height:Math.max(height,stats.height),viewport:height,coreBottom:stats.coreBottom,sha256:createHash('sha256').update(png).digest('hex')});
+      matrix.push({file,width,height,viewport:height,coreBottom:stats.coreBottom,rootLeft:stats.rootLeft,rootRight:stats.rootRight,viewportLeft:stats.viewportLeft,scrollX:stats.scrollX,sha256:sha256(png)});
     }
   }
   assert.deepEqual(errors, []);
@@ -165,7 +165,20 @@ try {
     sourceSha256:Object.fromEntries(sources.map(([path,data])=>[path,sha256(data)])),
     browser: (await call('Browser.getVersion')).product, architecture:process.arch, overlap:'No horizontal overflow', overhead, bytes:payload,
     gzipBytes:sources.reduce((sum,[,data])=>sum+gzipSync(data).length,0), externalRequests:0, runtimeErrors:0, matrix};
-  if (output) await writeFile(join(output,'matrix.json'),JSON.stringify(evidence,null,2)+'\n');
+  if (output) {
+    await writeFile(join(output,'matrix.json'),JSON.stringify(evidence,null,2)+'\n');
+    const slices = join(output,'review-slices');
+    await mkdir(slices,{recursive:true});
+    for (const [name] of layouts) for (const locale of ['en','de','ar']) {
+      const frames = matrix.filter(frame => frame.file.startsWith(`${name}-${locale}-`));
+      assert.equal(frames.length,states.length);
+      await writeFile(join(slices,`${name}-${locale}.txt`), [
+        `Candidate: ${evidence.candidate} (clean: ${evidence.clean})`,
+        `Open all ${frames.length} images under ${output}`,
+        ...frames.map(frame => frame.file), '',
+      ].join('\n'));
+    }
+  }
   console.log(JSON.stringify({...evidence,matrix:matrix.length}));
 } finally {
   socket?.close();
@@ -176,9 +189,14 @@ try {
   await rm(profile, {recursive:true,force:true,maxRetries:5,retryDelay:100});
 }
 
-// An all-black RGB PNG filters to zeros on every row, independent of filter.
-function assertBlack(png) {
-  assert.equal(png[25], 2, 'expected an RGB Chromium screenshot');
+// Check painted pixels, not just CSS boxes: RTL capture previously shifted the
+// document without an overflow signal from the DOM.
+function assertPixels(png, width, height, blank, scene) {
+  assert.equal(png.readUInt32BE(16), width, `${scene}: PNG width`);
+  assert.equal(png.readUInt32BE(20), height, `${scene}: PNG height`);
+  assert.equal(png[24], 8, 'expected 8-bit/channel screenshot');
+  assert.equal(png[25], 2, 'expected RGB screenshot');
+  assert.equal(png[28], 0, 'expected noninterlaced screenshot');
   const chunks = [];
   for (let p = 8; p < png.length;) {
     const size = png.readUInt32BE(p);
@@ -186,6 +204,42 @@ function assertBlack(png) {
     p += size+12;
   }
   const scan = inflateSync(Buffer.concat(chunks));
-  const stride = png.readUInt32BE(16) * 3 + 1;
-  for (let y=0; y<scan.length; y+=stride) assert(scan.subarray(y+1,y+stride).every(x=>x===0), `nonblack pixel in row ${y/stride}`);
+  const stride = width * 3 + 1;
+  assert.equal(scan.length, stride * height);
+  if (blank) {
+    for (let p = 0; p < scan.length; p += stride) {
+      assert(scan.subarray(p+1,p+stride).every(byte => byte === 0), `${scene}: blank frame has nonblack pixels`);
+    }
+    return;
+  }
+  const safeX = Math.floor(width * .05);
+  const safeY = Math.floor(height * .03);
+  const background = [20,27,31];
+  let previous = new Uint8Array(stride - 1);
+  let current = new Uint8Array(stride - 1);
+  for (let y = 0; y < height; y++) {
+    const p = y * stride;
+    const filter = scan[p];
+    assert(filter <= 4, 'unexpected PNG filter');
+    for (let i = 0; i < current.length; i++) {
+      const left = i < 3 ? 0 : current[i-3];
+      const up = previous[i];
+      const corner = i < 3 ? 0 : previous[i-3];
+      let predictor = 0;
+      if (filter === 1) predictor = left;
+      if (filter === 2) predictor = up;
+      if (filter === 3) predictor = (left + up) >> 1;
+      if (filter === 4) {
+        const base = left + up - corner;
+        const a = Math.abs(base-left), b = Math.abs(base-up), c = Math.abs(base-corner);
+        predictor = a <= b && a <= c ? left : b <= c ? up : corner;
+      }
+      current[i] = scan[p+i+1] + predictor;
+      const x = Math.floor(i/3);
+      if ((x < safeX || x >= width-safeX || y < safeY || y >= height-safeY) && current[i] !== background[i%3]) {
+        assert.fail(`${scene}: non-background edge pixel at ${x},${y}`);
+      }
+    }
+    [previous,current] = [current,previous];
+  }
 }

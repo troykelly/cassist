@@ -144,7 +144,7 @@ export function mountReceiver(root, {locale = 'en'} = {}) {
       if (automatic.has(kind) && !view.automatic) { instruction = ''; note = t.unknown[3]; }
       if (kind === 'reconnecting' && !view.automatic) label = t.unknown[0];
       if (power.has(kind)) foot = audioState === 'playing' ? t.audioPlaying : audioState === 'paused' ? t.paused : t.hidden;
-      else if (kind === 'unknown') foot = t.hidden;
+      else if (kind === 'unknown') foot = t.unavailable;
       else if (kind !== 'reconnecting') foot = t.noAudio;
     }
     text(badgeText, label);

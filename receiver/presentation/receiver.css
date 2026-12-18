@@ -3,7 +3,7 @@
   color-scheme: dark; background: #141b1f; color: var(--paper);
   font: 1rem/1.16 Arial, 'Noto Sans Arabic', sans-serif;
   min-block-size: 100vh; inline-size: 100%; box-sizing: border-box;
-  container-type: inline-size;
+  container-type: inline-size; position: relative;
 }
 .ca-receiver *, .ca-receiver *::before { box-sizing: border-box; }
 .ca-receiver [hidden] { display: none !important; }
@@ -61,7 +61,7 @@
 .ca-times { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .5rem; }
 .ca-times span:last-child { color: var(--muted); }
 .ca-footer { color: var(--footer); border-block-start: 2px solid #344247; padding-block-start: .9rem; font-size: 1.35rem; }
-.ca-sr { position: absolute; inline-size: 1px; block-size: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.ca-sr { position: absolute; inset-block-start: 0; inset-inline-start: 0; inline-size: 1px; block-size: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 @container (max-width: 59rem) {
   .ca-frame { padding: 7.5vh 5.6%; }
   .ca-art { display: none; }
@@ -109,5 +109,11 @@
   .ca-receiver[data-tight-copy="true"] .ca-tight:not([hidden]) { display: block; }
   .ca-receiver[data-metadata="true"] .ca-status-compact:not([hidden]), .ca-kicker:not([hidden]) { display: block; font-size: 1.1rem; padding-block-end: .25rem; color: var(--accent); font-weight: bold; }
 }
+.ca-receiver[lang="ar"] .ca-title { line-height: 1.16; }
+.ca-receiver[lang="ar"] .ca-kicker { line-height: 1.25; }
+.ca-receiver[lang="ar"]:is([data-kind="playing"], [data-kind="connecting"], [data-kind="buffering"]) .ca-guidance { padding-block-start: .15em; }
+.ca-receiver[lang="ar"][data-kind="pending"] .ca-title { line-height: 1.28; }
+.ca-receiver[lang="ar"][data-kind="pending"] .ca-guidance { margin-block-start: 1.05rem !important; }
+.ca-receiver:is([data-kind="pending"], [data-kind="unsupported"], [data-kind="unverified"], [data-kind="stayedOn"]) :is(.ca-title, .ca-guidance) { text-wrap: balance; }
 @media (max-height: 27rem) and (min-width: 960px) { .ca-art { display: none; } .ca-body { display: block; } }
 @media (forced-colors: active) { .ca-bar { border: 1px solid CanvasText; } .ca-fill { background: CanvasText; } .ca-art { display: none; } .ca-receiver[data-kind="blank"] { forced-color-adjust: none; } }
