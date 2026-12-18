@@ -1,8 +1,9 @@
-//! Bounded RTP data transport (RFC 3550) for fixed-duration L16 PCM (RFC 3551).
+//! Bounded RTP data transport (RFC 3550) for fixed-duration L16/L24 PCM.
 //! Session parameters are supplied out of band. There is no RTCP, SDP, clock
 //! recovery, authentication or physical presentation evidence in this module.
 
-use crate::{fanout, Programme};
+pub use crate::network_pcm::Encoding;
+use crate::{fanout, network_pcm, Programme};
 use socket2::{Domain, Protocol, SockAddr, SockRef, Socket, Type};
 use std::{
     io::{self, IoSlice},
@@ -34,11 +35,49 @@ pub enum Error {
 
 /// A mono or stereo L16 session with fixed packet duration and no DTX.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct L16 {
+pub struct L16(PcmFormat);
+
+/// Validated packet format accepted by the shared packetizer and receiver.
+/// Construct via [`L16`] or [`Aes67Pcm`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PcmFormat {
+    encoding: Encoding,
     payload_type: u8,
     rate: u32,
     channels: usize,
     frames: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Narrow network PCM matrix for AES67 interoperability work, not negotiation
+/// or assurance of profile compliance. Stereo, 48 kHz, 1 ms packet duration.
+pub struct Aes67Pcm(PcmFormat);
+
+impl Aes67Pcm {
+    pub fn new(
+        encoding: Encoding,
+        payload_type: u8,
+        rate: u32,
+        channels: usize,
+        frames: usize,
+    ) -> Result<Self, Error> {
+        if !matches!(payload_type, 96..=127) || rate != 48_000 || channels != 2 || frames != 48 {
+            return Err(Error::Format);
+        }
+        Ok(Self(PcmFormat {
+            encoding,
+            payload_type,
+            rate,
+            channels,
+            frames,
+        }))
+    }
+}
+
+impl From<Aes67Pcm> for PcmFormat {
+    fn from(value: Aes67Pcm) -> Self {
+        value.0
+    }
 }
 
 impl L16 {
@@ -53,19 +92,45 @@ impl L16 {
         {
             return Err(Error::Format);
         }
-        Ok(Self {
+        Ok(Self(PcmFormat {
+            encoding: Encoding::L16,
             payload_type,
             rate,
             channels,
             frames,
-        })
+        }))
     }
 
+    pub fn frames_per_packet(self) -> usize {
+        self.0.frames_per_packet()
+    }
+    pub fn samples_per_packet(self) -> usize {
+        self.0.samples_per_packet()
+    }
+
+    pub fn check_programme(self, programme: &Programme) -> Result<(), Error> {
+        self.0.check_programme(programme)
+    }
+}
+
+impl From<L16> for PcmFormat {
+    fn from(value: L16) -> Self {
+        value.0
+    }
+}
+
+impl PcmFormat {
     pub fn frames_per_packet(self) -> usize {
         self.frames
     }
     pub fn samples_per_packet(self) -> usize {
         self.frames * self.channels
+    }
+    pub fn encoding(self) -> Encoding {
+        self.encoding
+    }
+    pub fn payload_bytes(self) -> usize {
+        self.samples_per_packet() * self.encoding.bytes_per_sample()
     }
 
     /// Check the local programme format. This does not align clocks or resample.
@@ -136,7 +201,7 @@ pub struct RtpStart {
 /// An output tap. Supply consecutive render ranges and their interleaved PCM.
 /// Keeps at most one partial packet across render boundaries.
 pub struct Packetizer {
-    format: L16,
+    format: PcmFormat,
     next_frame: u64,
     sequence: u16,
     timestamp: u32,
@@ -145,7 +210,8 @@ pub struct Packetizer {
 }
 
 impl Packetizer {
-    pub fn new(format: L16, start_frame: u64, start: RtpStart) -> Self {
+    pub fn new(format: impl Into<PcmFormat>, start_frame: u64, start: RtpStart) -> Self {
+        let format = format.into();
         let mut bytes = [0; MAX_DATAGRAM];
         bytes[0] = 0x80;
         bytes[1] = format.payload_type;
@@ -161,10 +227,11 @@ impl Packetizer {
     }
 
     pub fn for_programme(
-        format: L16,
+        format: impl Into<PcmFormat>,
         programme: &Programme,
         start: RtpStart,
     ) -> Result<Self, Error> {
+        let format = format.into();
         format.check_programme(programme)?;
         Ok(Self::new(format, programme.head(), start))
     }
@@ -187,18 +254,19 @@ impl Packetizer {
         {
             return Err(Error::Block);
         }
-        let len = self.format.samples_per_packet() * 2;
+        let len = self.format.payload_bytes();
+        let width = self.format.encoding.bytes_per_sample();
         let mut remaining = pcm;
         while !remaining.is_empty() {
-            let count = remaining.len().min((len - self.filled) / 2);
+            let count = remaining.len().min((len - self.filled) / width);
             let left = HEADER + self.filled;
-            let (pairs, _) = self.bytes[left..left + count * 2].as_chunks_mut::<2>();
-            for (dst, sample) in pairs.iter_mut().zip(&remaining[..count]) {
-                // Rust's float-to-int cast saturates, and maps NaN to zero.
-                *dst = ((*sample * 32768.0).round() as i16).to_be_bytes();
-            }
+            network_pcm::encode(
+                self.format.encoding,
+                &remaining[..count],
+                &mut self.bytes[left..left + count * width],
+            );
             remaining = &remaining[count..];
-            self.filled += count * 2;
+            self.filled += count * width;
             if self.filled == len {
                 self.bytes[2..4].copy_from_slice(&self.sequence.to_be_bytes());
                 self.bytes[4..8].copy_from_slice(&self.timestamp.to_be_bytes());
@@ -263,7 +331,7 @@ pub enum PackedError {
 pub struct PackedOutput {
     producer: fanout::Producer,
     subscription: Option<fanout::Subscription>,
-    format: L16,
+    format: PcmFormat,
     profile: fanout::Profile,
     head: u64,
     sequence: u16,
@@ -277,11 +345,15 @@ impl PackedOutput {
     pub fn join(
         fanout: &mut fanout::Fanout,
         scope: fanout::Scope,
-        format: L16,
+        format: impl Into<PcmFormat>,
         profile: fanout::Profile,
         start: RtpStart,
     ) -> Result<Self, PackedError> {
-        if format.channels != profile.channel_map().len() {
+        let format = format.into();
+        if format.channels != profile.channel_map().len()
+            || format.encoding != profile.encoding()
+            || format.rate != fanout.rate().get()
+        {
             return Err(PackedError::Payload(Error::Format));
         }
         let frame = fanout.head();
@@ -379,7 +451,11 @@ impl PackedOutput {
 
     fn discard_partial(&mut self) -> Option<Range<u64>> {
         let filled = std::mem::take(&mut self.filled);
-        (filled != 0).then(|| self.head - (filled / (self.format.channels * 2)) as u64..self.head)
+        (filled != 0).then(|| {
+            self.head
+                - (filled / (self.format.channels * self.format.encoding.bytes_per_sample())) as u64
+                ..self.head
+        })
     }
 
     fn block(
@@ -387,7 +463,7 @@ impl PackedOutput {
         payload: fanout::Payload<'_>,
         emit: &mut impl FnMut(Datagram<'_>) -> io::Result<()>,
     ) -> Result<PackedPoll, PackedError> {
-        let stride = self.format.channels * 2;
+        let stride = self.format.channels * self.format.encoding.bytes_per_sample();
         let packet_bytes = self.format.frames * stride;
         let mut rest = payload.bytes;
         if payload.profile != self.profile || payload.rate.get() != self.format.rate {
@@ -468,14 +544,19 @@ pub enum Playout {
 /// pull exactly one packet interval on every deadline (including stalls). A
 /// pull never waits. The caller chooses initial delay and supplies the clock.
 pub struct Receiver {
-    format: L16,
+    format: PcmFormat,
     expected_ssrc: Option<u32>,
     cursor: Option<Cursor>,
     slots: Box<[Slot]>,
 }
 
 impl Receiver {
-    pub fn new(format: L16, window: usize, expected_ssrc: Option<u32>) -> Result<Self, Error> {
+    pub fn new(
+        format: impl Into<PcmFormat>,
+        window: usize,
+        expected_ssrc: Option<u32>,
+    ) -> Result<Self, Error> {
+        let format = format.into();
         if !(1..=MAX_WINDOW).contains(&window) {
             return Err(Error::Format);
         }
@@ -506,7 +587,7 @@ impl Receiver {
     pub fn insert(&mut self, bytes: &[u8]) -> Result<(), Error> {
         let packet = Packet::parse(bytes)?;
         if packet.payload_type != self.format.payload_type
-            || packet.payload.len() != self.format.samples_per_packet() * 2
+            || packet.payload.len() != self.format.payload_bytes()
         {
             return Err(Error::Payload);
         }
@@ -573,10 +654,11 @@ impl Receiver {
             cursor.sequence = cursor.sequence.wrapping_add(1);
             cursor.timestamp = cursor.timestamp.wrapping_add(self.format.frames as u32);
             if std::mem::take(&mut slot.present) {
-                let (pairs, _) = slot.bytes[..pcm.len() * 2].as_chunks::<2>();
-                for (dst, bytes) in pcm.iter_mut().zip(pairs) {
-                    *dst = f32::from(i16::from_be_bytes(*bytes)) / 32768.0;
-                }
+                network_pcm::decode(
+                    self.format.encoding,
+                    &slot.bytes[..self.format.payload_bytes()],
+                    pcm,
+                );
                 return Ok(Playout::Audio);
             }
         }

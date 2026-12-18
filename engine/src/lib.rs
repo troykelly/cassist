@@ -13,6 +13,7 @@ pub mod fanout;
 pub mod file_source;
 pub mod graph;
 pub mod lan;
+mod network_pcm;
 pub mod processing;
 pub mod rtp;
 pub mod session;
