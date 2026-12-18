@@ -83,7 +83,7 @@ impl Server {
         }
         let request = String::from_utf8(request).unwrap();
         assert!(request.starts_with("GET /base/api/items/book-1/cover HTTP/1.1\r\n"));
-        assert!(request.contains("accept: image/png\r\n"));
+        assert!(request.contains("accept: image/png, image/jpeg\r\n"));
         assert!(request.contains("authorization: Bearer synthetic\r\n"));
         tls
     }
@@ -189,7 +189,7 @@ async fn upstream_failures_concealed_without_redirect_or_body() {
     let oversize = good_head(MAX_ENCODED + 1);
     for head in [
         "HTTP/1.1 302 Found\r\nLocation: https://elsewhere.invalid/\r\nContent-Length: 50\r\n\r\n", &oversize,
-        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 50\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: image/webp\r\nContent-Length: 50\r\n\r\n",
         "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Type: image/png\r\nContent-Length: 50\r\n\r\n",
         "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Encoding: gzip\r\nContent-Length: 50\r\n\r\n",
         "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n\r\n",
@@ -197,6 +197,31 @@ async fn upstream_failures_concealed_without_redirect_or_body() {
         let (result, _) = tokio::join!(service.prepare(one, id, allow), server.reply(head, &[]));
         assert_eq!(result.err(), Some(Error::NotFound));
     }
+}
+
+#[tokio::test]
+async fn jpeg_transport_never_passes_original_or_mismatched_type() {
+    let server = Server::new().await;
+    let service = Service::new();
+    let one = principal(1);
+    let id = grant(&service, server.account(true), one);
+    let body = include_bytes!("fixtures/color.jpg");
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let (result, _) = tokio::join!(service.prepare(one, id, allow), server.reply(&head, body));
+    result
+        .unwrap()
+        .commit(one, |_, bytes| {
+            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert!(bytes.len() <= MAX_OUTPUT);
+            Ok(())
+        })
+        .unwrap();
+    let head = good_head(body.len());
+    let (result, _) = tokio::join!(service.prepare(one, id, allow), server.reply(&head, body));
+    assert_eq!(result.err(), Some(Error::NotFound));
 }
 
 #[tokio::test]

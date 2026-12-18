@@ -27,6 +27,8 @@ tokio-rustls = { version = "=0.26.6", default-features = false, features = ["rin
 url = "2.5.9"
 x509-parser = "=0.18.1"
 zeroize = "=1.8.2"
+zune-core = { version = "=0.5.5", default-features = false }
+zune-jpeg = { version = "=0.5.17", default-features = false }
 
 [dev-dependencies]
 rcgen = { version = "=0.14.12", default-features = false, features = ["ring"] }

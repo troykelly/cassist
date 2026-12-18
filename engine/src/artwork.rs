@@ -1,11 +1,16 @@
-//! Engine-local, bounded PNG artwork preparation. No renderer or public URL.
+//! Engine-local, bounded artwork preparation. No renderer or public URL.
+
+mod jpeg;
 
 #[cfg(test)]
 mod tests;
 
 use std::{
     io::{self, Cursor, Write},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -247,7 +252,7 @@ impl Service {
             .map_err(|_| Error::Busy)?;
         let deadline = Instant::now() + WAIT;
         let account = &binding.account;
-        let response = url_source::provider_png(
+        let response = url_source::provider_artwork(
             &account.endpoint(&binding.item),
             &account.rule,
             &account.tls,
@@ -261,7 +266,7 @@ impl Service {
             return Err(Error::NotFound);
         }
         authorize(&binding)?;
-        let (status, bytes) = response.map_err(|e| match e {
+        let (status, format, bytes) = response.map_err(|e| match e {
             url_source::Error::BodyLimit | url_source::Error::Response => Error::NotFound,
             _ => Error::Unavailable,
         })?;
@@ -274,13 +279,21 @@ impl Service {
         // The owned permit remains with the bounded worker even if its waiter
         // times out or is cancelled. A detached worker cannot release capacity
         // prematurely or hand bytes to a caller that abandoned the response.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancelled);
         let mut worker = tokio::task::spawn_blocking(move || {
             if Instant::now() >= deadline {
                 return Err(Error::Unavailable);
             }
-            normalize(&bytes).map(|png| (png, permit))
+            let png = match format {
+                url_source::ArtworkFormat::Png => normalize(&bytes),
+                url_source::ArtworkFormat::Jpeg => jpeg::normalize(bytes, move || {
+                    stop.load(Ordering::Relaxed) || Instant::now() >= deadline
+                }),
+            }?;
+            Ok((png, permit))
         });
-        let _abort_pending = AbortOnDrop(worker.abort_handle());
+        let _abort_pending = AbortOnDrop(worker.abort_handle(), cancelled);
         let decoded = timeout_at(deadline, &mut worker)
             .await
             .map_err(|_| Error::Unavailable)?
@@ -302,9 +315,10 @@ impl Service {
     }
 }
 
-struct AbortOnDrop(tokio::task::AbortHandle);
+struct AbortOnDrop(tokio::task::AbortHandle, Arc<AtomicBool>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
+        self.1.store(true, Ordering::Relaxed);
         self.0.abort();
     }
 }
@@ -460,27 +474,48 @@ fn normalize(bytes: &[u8]) -> Result<Vec<u8>, Error> {
         .next_frame(&mut decoded)
         .map_err(|_| Error::NotFound)?;
     reader.finish().map_err(|_| Error::NotFound)?;
-    let channels = match info.color_type {
+    drop(reader);
+    thumbnail(&decoded, info.width, info.height, info.color_type, 1)
+}
+
+fn thumbnail(
+    decoded: &[u8],
+    sw: u32,
+    sh: u32,
+    color: png::ColorType,
+    orientation: u8,
+) -> Result<Vec<u8>, Error> {
+    let channels = match color {
         png::ColorType::Rgb => 3,
         png::ColorType::Rgba => 4,
         _ => return Err(Error::NotFound),
     };
-    let scale = info.width.max(info.height).max(THUMB_AXIS);
-    let width = (info.width * THUMB_AXIS / scale).max(1);
-    let height = (info.height * THUMB_AXIS / scale).max(1);
+    let (ow, oh) = if orientation >= 5 { (sh, sw) } else { (sw, sh) };
+    let scale = ow.max(oh).max(THUMB_AXIS);
+    let width = (ow * THUMB_AXIS / scale).max(1);
+    let height = (oh * THUMB_AXIS / scale).max(1);
     let mut pixels = Vec::with_capacity(width as usize * height as usize * channels);
     for y in 0..height {
         for x in 0..width {
-            let start = ((y * info.height / height) * info.width + x * info.width / width) as usize
-                * channels;
+            let (a, b) = (x * ow / width, y * oh / height);
+            let (sx, sy) = match orientation {
+                1 => (a, b),
+                2 => (sw - 1 - a, b),
+                3 => (sw - 1 - a, sh - 1 - b),
+                4 => (a, sh - 1 - b),
+                5 => (b, a),
+                6 => (b, sh - 1 - a),
+                7 => (sw - 1 - b, sh - 1 - a),
+                8 => (sw - 1 - b, a),
+                _ => return Err(Error::NotFound),
+            };
+            let start = (sy * sw + sx) as usize * channels;
             pixels.extend_from_slice(&decoded[start..start + channels]);
         }
     }
-    drop(decoded);
-    drop(reader);
     let mut output = BoundedOutput(Vec::with_capacity(MAX_OUTPUT));
     let mut encoder = png::Encoder::new(&mut output, width, height);
-    encoder.set_color(info.color_type);
+    encoder.set_color(color);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(png::Compression::Fast);
     let mut writer = encoder.write_header().map_err(|_| Error::NotFound)?;
