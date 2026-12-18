@@ -5,7 +5,7 @@
 use sha2::{Digest, Sha256};
 use std::{
     io,
-    net::SocketAddr,
+    net::{Shutdown, SocketAddr},
     os::fd::OwnedFd,
     path::Path,
     process::{Child, Command, Stdio},
@@ -34,12 +34,22 @@ pub(crate) struct Profile<'a> {
     pub(crate) expected_pin: [u8; 32],
 }
 
-/// A connected, one-shot protected stream already authorized for the exact
+/// An exclusively owned, connected, one-shot protected stream authorized for the exact
 /// profile by the trusted embedding supervisor. This type does not discover
 /// a provider or prove its identity from the stream's shape or peer UID.
 pub(crate) struct AuthorizedLaunch<'a> {
     profile: Profile<'a>,
-    credential: UnixStream,
+    credential: Credential,
+}
+
+/// Retire the connection, not merely this descriptor. A temporary inherited
+/// or duplicated descriptor must not extend either direction of authority.
+struct Credential(UnixStream);
+
+impl Drop for Credential {
+    fn drop(&mut self) {
+        let _ = socket2::SockRef::from(&self.0).shutdown(Shutdown::Both);
+    }
 }
 
 impl<'a> AuthorizedLaunch<'a> {
@@ -49,7 +59,7 @@ impl<'a> AuthorizedLaunch<'a> {
     pub(crate) fn from_trusted_context(profile: Profile<'a>, credential: UnixStream) -> Self {
         Self {
             profile,
-            credential,
+            credential: Credential(credential),
         }
     }
 }
@@ -95,6 +105,15 @@ pub(crate) async fn launch_inner(
     spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
     before_ack: impl std::future::Future<Output = ()>,
 ) -> io::Result<Running> {
+    launch_with_progress(authorization, spawn, before_ack, |_| {}).await
+}
+
+pub(crate) async fn launch_with_progress(
+    authorization: Option<AuthorizedLaunch<'_>>,
+    spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
+    before_ack: impl std::future::Future<Output = ()>,
+    mut read_progress: impl FnMut(usize),
+) -> io::Result<Running> {
     let AuthorizedLaunch {
         profile,
         mut credential,
@@ -119,11 +138,12 @@ pub(crate) async fn launch_inner(
     let len = timeout(DEADLINE, async {
         let mut at = 0;
         while at < key.len() {
-            let n = credential.read(&mut key[at..]).await?;
+            let n = credential.0.read(&mut key[at..]).await?;
             if n == 0 {
                 break;
             }
             at += n;
+            read_progress(at);
         }
         Ok::<_, io::Error>(at)
     })

@@ -27,7 +27,7 @@ The engine library also contains a private, **uninstalled** supervisor launch
 consumer. An independently authenticated and authorized embedding supervisor
 must provide the entire coherent immutable launch profile (approved installed
 absolute executable, local address, origin, leaf and expected SPKI) and a
-connected one-shot protected credential stream. Neither a pathname nor a
+connected, exclusively owned, one-shot protected credential stream. Neither a pathname nor a
 socket or UID authenticates a profile, executable or provider. Deployment must
 protect the normal executable and all directory/loader resolution against
 replacement. The consumer does not implement that trusted deployment policy.
@@ -35,7 +35,9 @@ Without an authorized profile and provider there is no launch or fallback.
 
 The consumer verifies the expected leaf SPKI, reads at most 8 KiB plus one
 overflow sentinel before EOF within one two-second deadline, and closes the
-provider before spawning the existing executable. PKCS#8 bytes are transferred
+provider in both directions before spawning the existing executable. Early
+failure and cancellation also shut down the connection, even if a transient
+descriptor reference survives. PKCS#8 bytes are transferred
 only in the existing boot frame (zeroizing read and write buffers), never by
 argv, environment, persistent file or log. The child still independently
 validates the entire TLS identity before binding. The parent requires the
