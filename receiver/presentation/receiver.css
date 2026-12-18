@@ -40,7 +40,7 @@
 .ca-content { min-inline-size: 0; overflow-wrap: anywhere; }
 .ca-content p, .ca-title { margin: 0; }
 .ca-title { font-size: 4rem; line-height: 1.02; font-weight: 700; }
-.ca-status-compact, .ca-footer-chapter { display: none; }
+.ca-status-compact, .ca-footer-chapter, .ca-tight { display: none; }
 @container (min-width: 60rem) {
   .ca-receiver[data-metadata="true"] .ca-title { text-wrap: balance; }
   .ca-art { translate: 0 -4vh; }
@@ -70,7 +70,7 @@
   .ca-badge { font-size: 1.4rem; }
   .ca-secondary { font-size: 1.6rem; margin-block-start: 1.6rem !important; }
   .ca-chapter, .ca-action, .ca-guidance { font-size: 1.6rem; }
-  .ca-kicker { font-size: 1.5rem; }
+  .ca-kicker { font-size: 1.5rem; padding-block-end: .4rem; }
   .ca-footer { font-size: 1.35rem; }
   .ca-measure { margin-block-start: .6rem; }
 }
@@ -83,27 +83,31 @@
   .ca-receiver[data-kind="reconnecting"] .ca-action { margin-block-start: 1.4rem !important; }
   .ca-footer:not([hidden]) { margin-block-start: .5rem; }
   .ca-receiver[lang="de"] .ca-title:not(:only-child) { hyphens: auto; }
-  .ca-receiver[lang="de"] .ca-action, .ca-receiver[lang="de"] .ca-guidance { font-size: 1.35rem; }
   .ca-footer-chapter:not([hidden]) { display: inline; }
   .ca-receiver[data-position-chapter="true"] .ca-chapter { display: none; }
 }
-/* Root text enlargement reduces the effective room for the ornamental header.
-   Keep recovery copy in normal flow; manual scroll is a last resort, never auto. */
+/* Prefer content to ornament. These rules do not depend on scroll input. */
+@media (max-height: 360px) {
+  .ca-frame { padding-block: 7vh 4vh; }
+  .ca-body { padding-block-start: 1rem; }
+  .ca-receiver:not([data-position-chapter="true"]) .ca-footer { display: none; }
+  .ca-chapter { display: none; }
+  .ca-measure { margin-block-start: .35rem; }
+  .ca-receiver[data-kind="paused"] .ca-measure { display: none; }
+  .ca-receiver:is([data-kind="unsupported"], [data-kind="unverified"])[data-tight-copy="true"] .ca-content > :is(.ca-title, .ca-action, .ca-guidance):not(.ca-tight) { display: none; }
+  .ca-receiver:is([data-kind="unsupported"], [data-kind="unverified"])[data-tight-copy="true"] .ca-tight:not([hidden]) { display: block; }
+  .ca-bar { margin-block: .25rem; }
+}
 @container (max-width: 24rem) {
-  .ca-frame { padding-block: 8vh 4vh; }
-  .ca-header { display: none; }
+  .ca-frame { padding-block: 5vh 3vh; }
+  .ca-header, .ca-footer, .ca-secondary, .ca-chapter, .ca-measure { display: none; }
   .ca-body { padding-block-start: 0; }
-  .ca-title { font-size: 1.8rem; }
-  .ca-receiver[data-metadata="true"] .ca-title { font-size: 1.8rem; }
-  .ca-action, .ca-guidance { font-size: 1.2rem; }
-  .ca-receiver .ca-action:not([hidden]) { border-block-start: 2px solid #344247; padding-block-start: .45rem; margin-block-start: .6rem !important; }
-  .ca-footer { display: none; }
-  .ca-receiver[data-metadata="true"] .ca-status-compact:not([hidden]) { display: block; font-size: 1.1rem; padding-block-end: .25rem; color: var(--accent); font-weight: bold; }
-  .ca-receiver[data-position-chapter="true"] .ca-chapter:not([hidden]) { display: block; }
-  .ca-receiver[data-metadata="true"] .ca-secondary { font-size: 1.05rem; margin-block-start: .45rem !important; }
-  .ca-receiver[data-metadata="true"] .ca-chapter { font-size: .95rem; margin-block-start: .45rem !important; }
-  .ca-receiver[data-metadata="true"] .ca-measure { font-size: .85rem; }
-  .ca-receiver[data-metadata="true"] .ca-kicker { font-size: 1.1rem; padding-block-end: .25rem; }
+  .ca-title, .ca-receiver[data-metadata="true"] .ca-title { font-size: 1.8rem; }
+  .ca-action, .ca-guidance { font-size: 1.2rem; margin-block-start: .38rem !important; }
+  .ca-receiver .ca-action:not([hidden]) { border-block-start: 2px solid #344247; padding-block-start: .35rem; margin-block-start: .45rem !important; }
+  .ca-receiver[data-tight-copy="true"] .ca-content > :is(.ca-title, .ca-action, .ca-guidance):not(.ca-tight) { display: none; }
+  .ca-receiver[data-tight-copy="true"] .ca-tight:not([hidden]) { display: block; }
+  .ca-receiver[data-metadata="true"] .ca-status-compact:not([hidden]), .ca-kicker:not([hidden]) { display: block; font-size: 1.1rem; padding-block-end: .25rem; color: var(--accent); font-weight: bold; }
 }
 @media (max-height: 27rem) and (min-width: 960px) { .ca-art { display: none; } .ca-body { display: block; } }
 @media (forced-colors: active) { .ca-bar { border: 1px solid CanvasText; } .ca-fill { background: CanvasText; } .ca-art { display: none; } .ca-receiver[data-kind="blank"] { forced-color-adjust: none; } }

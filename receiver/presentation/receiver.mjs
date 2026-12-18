@@ -1,5 +1,6 @@
 import {createPresentationState} from './state.mjs';
 import {copy} from './copy.mjs';
+import {tightCopy} from './tight-copy.mjs';
 
 const ns = 'http://www.w3.org/2000/svg';
 const amber = new Set(['paused', 'buffering', 'reconnecting']);
@@ -91,6 +92,9 @@ export function mountReceiver(root, {locale = 'en'} = {}) {
   const chapter = element('p', 'ca-chapter', content);
   const action = element('p', 'ca-action', content);
   const guidance = element('p', 'ca-guidance', content);
+  const tightHeading = element('h1', 'ca-title ca-tight', content);
+  const tightAction = element('p', 'ca-action ca-tight', content);
+  const tightGuidance = element('p', 'ca-guidance ca-tight', content);
   const measure = element('div', 'ca-measure', content);
   const scope = element('p', 'ca-scope', measure);
   const bar = element('div', 'ca-bar', measure);
@@ -154,6 +158,11 @@ export function mountReceiver(root, {locale = 'en'} = {}) {
     text(chapter, chapterLabel);
     text(action, instruction);
     text(guidance, note);
+    const tight = !blank && tightCopy[language][kind];
+    flag('tightCopy', String(!!tight));
+    text(tightHeading, tight ? tight[0] : '');
+    text(tightAction, tight && (!automatic.has(kind) || view.automatic) ? tight[1] : '');
+    text(tightGuidance, tight ? automatic.has(kind) && !view.automatic ? t.unknown[3] : tight[2] : '');
     footer.hidden = !foot;
     text(footChapter, compactChapter ? `${chapterLabel} · ` : '');
     text(footText, foot);

@@ -16,7 +16,7 @@ const sha256 = buffer => createHash('sha256').update(buffer).digest('hex');
 const render = process.argv[2];
 const directory = new URL('../', import.meta.url);
 const assets = new Map();
-for (const file of ['tests/fixture.html', 'tests/fixtures.mjs', 'presentation/receiver.mjs', 'presentation/state.mjs', 'presentation/copy.mjs', 'presentation/receiver.css']) {
+for (const file of ['tests/fixture.html', 'tests/fixtures.mjs', 'presentation/receiver.mjs', 'presentation/state.mjs', 'presentation/copy.mjs', 'presentation/tight-copy.mjs', 'presentation/receiver.css']) {
   assets.set(`/${file}`, await readFile(new URL(file, directory)));
 }
 const profile = await mkdtemp(join(tmpdir(), 'cassist-receiver-'));
@@ -120,7 +120,7 @@ try {
   assert.deepEqual(afterUpdates, {safe:true,removed:true,stale:true,blank:true});
   tree = await ax();
   assert(!tree.some(n => n.role.value === 'heading' || n.name?.value.includes('PRIVATE')));
-  assert((await evaluate("performance.getEntriesByType('resource').length")) <= 6);
+  assert((await evaluate("performance.getEntriesByType('resource').length")) <= 7);
   const states = ['playing', 'ready', 'paused', 'live', 'no-metadata', 'connecting', 'buffering', 'reconnecting', 'lost', 'access', 'format', 'source', 'failed', 'hidden', 'hidden-paused', 'hidden-live', 'unsupported', 'unverified', 'pending', 'stayedOn', 'unknown', 'black', 'off', 'backOn', 'unblank'];
   const layouts = [['tv',1280,720], ['compact',640,480], ['small',480,320], ['large-type',480,320,true], ['overscan',1152,648]];
   const matrix = [];
@@ -141,7 +141,8 @@ try {
     assert(stats.readable, `${name}/${locale}/${scene}: horizontal clipping`);
     if (['hidden','hidden-paused','hidden-live','black','off','backOn','unblank','unknown'].includes(scene)) assert.equal(stats.privateText,false);
     if (name === 'large-type') assert.equal(stats.header,false);
-    if (name === 'large-type' && locale === 'ar' && scene === 'lost' || name === 'large-type' && locale === 'en' && scene === 'reconnecting') assert(stats.coreBottom <= height, `${name}/${locale}/${scene}: recovery below fold (${stats.coreBottom})`);
+    assert(stats.coreBottom <= height, `${name}/${locale}/${scene}: core content below viewport (${stats.coreBottom})`);
+    assert.equal(stats.height, height, `${name}/${locale}/${scene}: vertical overflow`);
     if (output || scene === 'black') {
       const capture = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,
         clip:{x:0,y:0,width,height:Math.max(height,stats.height),scale:1}});
@@ -157,7 +158,7 @@ try {
   assert(requests.every(path => assets.has(path) || path === '/favicon.ico'));
   const sources = [...assets].filter(([path]) => path.startsWith('/presentation/'));
   const payload = sources.reduce((sum,[,data]) => sum + data.byteLength,0);
-  assert(payload < 32768 && overhead.after < 100);
+  assert(payload < 40960 && overhead.after < 100);
   const cwd = fileURLToPath(directory);
   const git = args => execFileSync('git',args,{cwd,encoding:'utf8'}).trim();
   const evidence = {candidate:git(['rev-parse','HEAD']), clean:!git(['status','--porcelain']),

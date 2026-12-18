@@ -60,12 +60,11 @@ node receiver/tests/browser.mjs /absolute/path/to/ignored/evidence
 ```
 
 The last command captures English, German and Arabic across 25 scenarios at five
-layouts, including 200% root text and an overscan-constrained viewport. In the
-longest translations on very short or enlarged screens, copy stays in normal
-flow and can extend below the first viewport; full-page output records this in
-`matrix.json`. This is not evidence that a TV remote can scroll. The two large-type
-reference recovery frames fit in their first viewport. Chrome accessibility tree
-inspection is not equivalent to hardware assistive technology or remote validation.
+layouts, including 200% root text and an overscan-constrained viewport. The
+harness asserts no horizontal or vertical viewport overflow in the test matrix.
+In constrained layouts, the presentation omits secondary information and uses
+concise equivalent recovery copy without relying on scroll input. Chrome accessibility
+tree inspection is not equivalent to hardware assistive technology or remote validation.
 The harness records bytes, one synthetic progress update burst, node retention,
 external requests and errors. There is no media I/O, wall clock advancement, codec,
 platform accessibility, backlight or actual synchronisation benchmark in this layer.
