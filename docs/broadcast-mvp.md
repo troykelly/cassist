@@ -113,6 +113,20 @@ denied permissions and incompatible switches with explicit unavailable status.
   separately. Check [Linux timestamping](https://docs.kernel.org/networking/timestamping.html),
   PHC association, scheduling and shaping support. Zero 2 W needs an external
   wired interface; neither USB Ethernet nor onboard Ethernet proves timing.
+- Linux AES67 experimental association collection compares advertised
+  `TSINFO_GET` capabilities and active `TSCONFIG_GET` configuration for a
+  single provisioned physical interface. The latter is upstream Linux 6.14+
+  and driver-dependent (Raspberry Pi's 6.12 branch lacks it; 6.18 includes it).
+  An unsupported query is not a reason to substitute capabilities for active
+  configuration. The internal reader does not provision or discover sockets
+  or devices. It requires an exclusive kernel-connected generic netlink
+  unicast descriptor, a provisioned ethtool family ID and no subscribed
+  groups. The current safe adapter cannot verify per-datagram sender addresses;
+  message sequence and header PID are not proof of origin. A matched PHC index
+  is a bounded observation only, not continuity, PHC file identity, clock
+  discipline, traceability or a programme frame latch. No broadcast runtime
+  consumes it. Any future use needs independently verified sender provenance,
+  loss handling and an expiry fence independent of blocked driver I/O.
 - Exercise Intel and Apple silicon macOS natively. Verify actual Ethernet adapter,
   OS AVB facilities, clock visibility, permissions and access to the required
   stream roles. [Apple framework availability](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/OSX_Technology_Overview/MediaLayer/MediaLayer.html)

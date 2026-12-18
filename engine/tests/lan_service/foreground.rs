@@ -199,28 +199,42 @@ impl Reservation {
     #[cfg(target_os = "linux")]
     fn spawn_handoff(&mut self, command: &mut Command) -> io::Result<Child> {
         let _guard = handoff_guard();
-        drop(self.listener.take());
+        self.retire_guarded("release TCP reservation before spawn");
         command.spawn()
     }
     fn release(mut self) -> Arc<Port> {
-        self.close();
+        let _guard = handoff_guard();
+        self.retire_guarded("release TCP reservation before child bind");
         Arc::clone(&self.port)
     }
     fn rebind(mut self, stage: &str) -> Reservation {
         let _guard = handoff_guard();
-        drop(self.listener.take());
+        self.retire_guarded(stage);
         self.port.bind_guarded(stage)
     }
-    fn close(&mut self) {
-        if self.listener.is_some() {
-            let _guard = handoff_guard();
-            drop(self.listener.take());
-        }
+    fn retire_guarded(&mut self, stage: &str) {
+        let listener = self.listener.take().expect("fixture reservation present");
+        // Linux shuts down the listening socket itself, even if a fork or an
+        // explicit duplicate still holds an FD for it. This reservation was
+        // never passed to a child as its live listener. Keep the original
+        // close semantics on other platforms rather than assuming portability.
+        #[cfg(target_os = "linux")]
+        socket2::SockRef::from(&listener)
+            .shutdown(std::net::Shutdown::Both)
+            .unwrap_or_else(|error| {
+                panic!("{stage}: TCP reservation shutdown: {:?}", error.kind())
+            });
+        #[cfg(not(target_os = "linux"))]
+        let _ = stage;
+        drop(listener);
     }
 }
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.close();
+        if self.listener.is_some() {
+            let _guard = handoff_guard();
+            drop(self.listener.take());
+        }
     }
 }
 fn reserve() -> Reservation {
@@ -288,7 +302,7 @@ fn fixture_port_claim_outlives_tcp_handoff() {
 }
 
 #[test]
-fn fixture_handoff_waits_for_inherited_listener_reference() {
+fn fixture_handoff_rebinds_after_retiring_inherited_listener() {
     use std::sync::mpsc;
 
     let reservation = reserve();
@@ -316,10 +330,16 @@ fn fixture_handoff_waits_for_inherited_listener_reference() {
             io::ErrorKind::AddrInUse
         );
         assert!(matches!(left.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        // On Linux the duplicate deliberately stays open during rebind: plain
+        // FD close is insufficient while another reference survives. Elsewhere
+        // keep the exclusion and close-before-rebind checks.
+        #[cfg(not(target_os = "linux"))]
         drop(inherited);
         drop(spawning);
         let rebound = left.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(rebound.local_addr().unwrap(), addr);
+        #[cfg(target_os = "linux")]
+        drop(inherited);
     });
 }
 fn provisioning(address: SocketAddr, origin: &str, san: &str) -> (Peer, Zeroizing<Vec<u8>>) {
@@ -592,7 +612,7 @@ fn supervisor_consumes_protected_stream_and_restart_discards_authority() {
 #[test]
 fn supervisor_rejects_absent_mismatched_or_incomplete_provider() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    use supervisor_boot::{launch, AuthorizedLaunch, Profile};
+    use supervisor_boot::{launch, launch_inner, AuthorizedLaunch, Profile};
     use tokio::{io::AsyncWriteExt, net::UnixStream};
 
     let rt = supervisor_runtime();
@@ -605,8 +625,8 @@ fn supervisor_rejects_absent_mismatched_or_incomplete_provider() {
         .unwrap()
         .try_into()
         .unwrap();
-    // A path that cannot execute distinguishes pre-spawn rejection from a
-    // spawn attempt. No alternate path is tried.
+    // Keep all malformed credential cases out of OS spawn, even on failure
+    // of the behavior being tested.
     let profile = |expected_pin| Profile {
         executable: std::path::Path::new("/"),
         address,
@@ -614,21 +634,28 @@ fn supervisor_rejects_absent_mismatched_or_incomplete_provider() {
         leaf: &leaf,
         expected_pin,
     };
+    let reject = |authorization| {
+        launch_inner(
+            authorization,
+            |_| panic!("invalid supervisor credentials reached spawn"),
+            std::future::ready(()),
+        )
+    };
     rt.block_on(async {
         assert!(matches!(launch(None).await, Err(e) if e.kind() == io::ErrorKind::PermissionDenied));
         let (_unresponsive, reader) = UnixStream::pair().unwrap();
-        assert!(matches!(launch(Some(AuthorizedLaunch::from_trusted_context(profile([0; 32]), reader))).await,
-            Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        assert!(matches!(reject(Some(AuthorizedLaunch::from_trusted_context(profile([0; 32]), reader))).await,
+                Err(e) if e.kind() == io::ErrorKind::InvalidData));
         for n in [0, 8193] {
             let (mut writer, reader) = UnixStream::pair().unwrap();
             writer.write_all(&vec![0; n]).await.unwrap();
             writer.shutdown().await.unwrap();
-            assert!(matches!(launch(Some(AuthorizedLaunch::from_trusted_context(profile(expected_pin), reader))).await,
+            assert!(matches!(reject(Some(AuthorizedLaunch::from_trusted_context(profile(expected_pin), reader))).await,
                 Err(e) if e.kind() == io::ErrorKind::InvalidData));
         }
         let (mut provider, reader) = UnixStream::pair().unwrap();
         provider.write_all(&[0; 16]).await.unwrap();
-        assert!(matches!(launch(Some(AuthorizedLaunch::from_trusted_context(profile(expected_pin), reader))).await,
+        assert!(matches!(reject(Some(AuthorizedLaunch::from_trusted_context(profile(expected_pin), reader))).await,
             Err(e) if e.kind() == io::ErrorKind::TimedOut));
     });
 }
