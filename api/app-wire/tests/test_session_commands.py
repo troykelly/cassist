@@ -2,12 +2,13 @@
 """Offline binding and commit interleaving vectors; not a dispatcher."""
 from dataclasses import dataclass, field
 import json
+import re
 import unittest
 
 from jsonschema import Draft202012Validator, ValidationError
 from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT202012
-from test_wire import ROOT, parse
+from test_wire import OPS, ROOT, parse
 
 DOC = json.loads((ROOT / 'session-commands.schema.json').read_text())
 REGISTRY = Registry().with_resources((
@@ -124,13 +125,27 @@ class Commands(unittest.TestCase):
             check('commandResult', dict(outcome='accepted', receipt=receipt | {'presented': True}))
 
     def test_position_binding_is_not_a_v1_play_or_write_offset(self):
-        check('positionSession', {'sessionId': 's'})
-        check('positionOptions', {'sessionId': 's', 'entryId': 'e', 'chapterId': 'chapter'})
         check('positionOptionsResult', dict(sessionId='s', entryId='e', sessionRevision='"v2_tag"',
                                            engineInstance='engine', options=[]))
         command = dict(kind='playAtPosition', entryId='e', positionProof='A'*43)
         body = dict(sessionId='s', ifMatch='"v2_tag"', idempotencyKey=KEY, command=command)
-        check('playAtPosition', body)
+        requests = (
+            ('session.positionsession', 'positionSession', {'sessionId': 's'}),
+            ('session.positionoptions', 'positionOptions', {'sessionId': 's', 'entryId': 'e', 'chapterId': 'chapter'}),
+            ('session.playatposition', 'playAtPosition', body),
+        )
+        documented = re.findall(r'^\| `([^`]+)` \|', (ROOT / 'session-commands.md').read_text(), re.M)
+        self.assertEqual(documented, ['session.command', *(op for op, _, _ in requests)])
+        self.assertEqual(len(documented), len(set(documented)))
+        self.assertTrue(set(documented).isdisjoint(OPS))  # negotiated direct-only extension
+        for ident, (op, kind, payload) in enumerate(requests, start=1):
+            with self.subTest(op=op):
+                frame = dict(type='request', id=ident, op=op, timeoutMs=5000, body=payload)
+                decoded = parse(json.dumps(frame).encode())
+                self.assertEqual(decoded, frame)
+                check(kind, decoded['body'])
+                with self.assertRaises(ValidationError):
+                    parse(json.dumps(frame | {'op': f'session.{kind}'}).encode())
         with self.assertRaises(ValidationError):
             check('command', body)
         with self.assertRaises(ValidationError):
