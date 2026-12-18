@@ -194,11 +194,14 @@ Local index probe (`node cloud/backend/artwork-index/cost.mjs`, SQLite 3.54.1,
 1,024 rows including 8 stale, 5,000 loops): on this refresh the earliest expiry
 lookup fell from about 191 to 0.47 microseconds; the expiry page fell from 200 to
 9.6 microseconds; stale selection fell from 9.5 to 7.4 microseconds. Allocation
-was 483,328 → 626,688 bytes. Plan-derived visit proxies fell from 1,016 to 1
-(next deadline), 1,016 to 16 (expiry page), and 8 to 8 (stale page). Results were
-unchanged. Each reserve and confirmed delete adds one lifecycle index entry
-mutation; the earlier cache-index test also covers no-op transitions. These
-are neither provider row counts nor CPU-ms billing measurements.
+was 483,328 → 626,688 bytes. Both variants returned the same 1 next-deadline
+row, 16 expiry rows and 8 stale rows. The probe reports result counts, plans,
+elapsed time and allocated bytes. It does **not** measure row visits.
+`EXPLAIN QUERY PLAN` shows a temporary sort and its replacement by an ordered
+covering search; it cannot establish the number of entries inspected. Each
+reserve and confirmed delete adds one lifecycle index entry mutation; the
+cache-index tests also cover no-op transitions. These measurements are not
+provider row or CPU-ms billing measurements.
 
 [browse.py](browse.py) scales the local counts separately from modeled units:
 
@@ -211,8 +214,10 @@ are neither provider row counts nor CPU-ms billing measurements.
   one DO request. Outgoing messages do not count as DO requests. Each cold
   operation assumes one R2 Class A PUT; each warm one Class B GET. With the stated
   traffic and no other usage, the partial projection is
-  $5.87 = plan $5 + DO requests $0.15 + R2 Class B $0.72; excludes CPU, wall
-  duration, rows, storage, other fees and retries. Not an expected total bill.
+  exactly $5.87: $5.00 plan + $0.15 for 1M DO request equivalents above the
+  1M allowance + $0.72 for 2M Class B GETs above the 10M allowance. The 1M
+  Class A PUTs fit their own allowance. CPU, wall duration, rows, storage,
+  other fees and retries are not included. This is not an expected total bill.
 - If every application write operation meters exactly one row, and the account
   has another 25M DO SQLite writes, the same composition's 30M would incur
   $5 in extra writes. The hypothetical reference excluding 26M mandatory quota
@@ -229,9 +234,12 @@ are neither provider row counts nor CPU-ms billing measurements.
   no observed provider savings follow from this attribution.
 - With both DO row allowances exhausted, 1M cleanup lifecycles with one
   earliest-deadline query each and two extra explicit lifecycle index mutations
-  have a read/write trade-off: treating every visit as a billed read and each
-  added mutation as a billed write, $1.016 of reads becomes $0.001 of reads
-  plus $2 of writes. Net added marginal cost $0.985 before invoice rounding;
+  have a read/write trade-off. Independently of the probe's output, assume
+  the unindexed query reads all 1,016 current-generation entries (1,024 fixture
+  rows minus 8 stale), the indexed query reads just its first qualifying entry,
+  and each additional index mutation bills one write. Those illustrative
+  assumptions give $1.016 of reads before, and $0.001 of reads plus $2 of writes
+  after. Net added marginal cost $0.985 before invoice rounding;
   the bounded indexed cleanup remains necessary for reliability and latency.
   This is not a prediction of real index billing or an instruction to remove it.
 - 20k genuine reconnect upgrades and 10k new snapshots would contribute 30k

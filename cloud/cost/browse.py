@@ -70,8 +70,10 @@ def browse_scenarios():
                          "reference without required quota (not a design option)")
 
     # Assume one million earliest lookups and one million reserve/delete cycles.
-    # Map plan-derived visits and explicit lifecycle index mutations 1:1 to
-    # billable rows as a sensitivity only, not measured DO cursor statistics.
+    # Assume a full scan of the 1,024 - 8 = 1,016 current entries per baseline
+    # lookup versus one index entry per new lookup. The probe prints no visit
+    # counts. Treat those hypothetical visits and explicit index mutations as
+    # billable rows for sensitivity only, not as measured DO cursor statistics.
     exhausted = [{"do_rows_read": 25_000_000_000, "do_rows_written": 50_000_000}]
     base = {"do_rows_read": 1_016_000_000}
     indexed = {"do_rows_read": 1_000_000, "do_rows_written": 2_000_000}

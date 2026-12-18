@@ -116,10 +116,9 @@ class PricingTests(unittest.TestCase):
     def test_actual_shape_projections_and_index_tradeoff(self):
         cases = {case.name: case for case in browse_scenarios()}
         session = cases["Stable established browse (partial)"]
-        self.assertEqual(session.before.lines["r2_b"], F("0.72"))
-        self.assertNotIn("r2_a", session.before.lines)
-        self.assertNotIn("worker_requests", session.before.lines)
-        self.assertEqual(session.before.lines["do_requests"], F("0.15"))
+        self.assertEqual(session.before.lines, {"subscription": F(5),
+                                                "do_requests": F("0.15"), "r2_b": F("0.72")})
+        self.assertEqual(session.before.total, F("5.87"))
         ledger = cases["Quota mutations at modeled row parity"]
         self.assertEqual((ledger.before.total, ledger.comparison.total), (10, 5))
         index = cases["Cleanup index read/write tradeoff"]
