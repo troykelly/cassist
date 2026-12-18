@@ -3,6 +3,8 @@
 //! This PCM boundary neither fetches nor sends media. Tokens fence stale work,
 //! not authorization; an adapter authorizes and chooses an owner before calling.
 
+pub mod output;
+
 use std::{
     num::{NonZeroU32, NonZeroUsize},
     ops::Range,
