@@ -4,6 +4,8 @@ This library implements part of the [continuous broadcast ADR](../docs/architect
 
 Use the [owning session](session.md) when integrating sleep transitions,
 announcements and presentation evidence on the same programme.
+See the [Audiobookshelf adapter](../docs/audiobookshelf.md) for provider browsing,
+engine-only track ingest and remote progress reconciliation.
 
 ## Render and evidence contract
 

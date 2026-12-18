@@ -38,6 +38,8 @@ python3 -B docs/emby/check_parity.py
 python3 -B docs/emby/test_check_parity.py
 bash -n api/v1/tests/check
 api/v1/tests/check
+bash -n api/v2/tests/check
+api/v2/tests/check
 
 # Node treats a file with no registered tests as a passing file-level test.
 # Require a successful per-file test summary with real passes from each suite.
@@ -69,7 +71,9 @@ cargo clippy --locked --offline --workspace --all-targets -- -D warnings
 discovered=$(cargo test --locked --offline --workspace -- --list)
 ignored=$(cargo test --locked --offline --workspace -- --list --ignored)
 for test_name in actual_presentation_is_intersection_not_render_or_fastest_sink \
+  cancelled_patch_keeps_uncertain_state_and_only_reads_back \
   graph::tests::output_as_input_and_complete_boundary_visibility \
+  tls_pair_bearer_and_revocation_on_loopback \
   decoded_pcm_seeks_and_switches_without_resetting_programme_time \
   compatible_fanout_reuses_pcm_and_separates_map_format_parameter_and_state \
   lan::tests::restarts_and_revocation_fail_closed_and_do_not_control_playback; do

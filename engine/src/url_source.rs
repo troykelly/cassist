@@ -10,7 +10,7 @@ use hyper::{
         HeaderValue, ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH,
         COOKIE, HOST, LOCATION, TRANSFER_ENCODING,
     },
-    Request, StatusCode,
+    Request, Response, StatusCode,
 };
 use hyper_util::rt::TokioIo;
 use std::{
@@ -73,12 +73,17 @@ impl std::error::Error for Error {}
 /// One exact scheme/normalized host/effective port and one approved IP. A hop
 /// can use this address only; there is no runtime name resolution or fallback.
 /// The grantor must obtain pins from trusted configuration, not requester DNS.
+#[derive(Clone)]
 pub struct OriginRule {
     origin: Origin,
     address: SocketAddr,
 }
 
 impl OriginRule {
+    pub(crate) fn destination(&self, url: &Url) -> Option<SocketAddr> {
+        (self.origin == url.origin()).then_some(self.address)
+    }
+
     pub fn new(origin: &str, ip: IpAddr) -> Result<Self, Error> {
         let url = parse_absolute(origin)?;
         if url.path() != "/" || url.query().is_some() || !permitted_ip(ip) {
@@ -154,7 +159,7 @@ impl HttpsTrust {
 
 /// Only engine-owned Authorization and Cookie request fields can be private.
 /// Neither this type nor the grant exposes headers, URLs, debug or serialization.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PrivateHeaders {
     authorization: Option<HeaderValue>,
     cookie: Option<HeaderValue>,
@@ -199,6 +204,7 @@ pub struct HttpSource {
     tls: Option<HttpsTrust>,
     private: PrivateHeaders,
     limits: Limits,
+    redirects: usize,
     revoked: watch::Sender<bool>,
     active: Semaphore,
 }
@@ -237,6 +243,7 @@ impl HttpSource {
             tls,
             private,
             limits,
+            redirects: MAX_REDIRECTS,
             revoked,
             active: Semaphore::new(1),
         };
@@ -245,12 +252,15 @@ impl HttpSource {
     }
 
     fn destination(&self, url: &Url) -> Result<SocketAddr, Error> {
-        let origin = url.origin();
         self.origins
             .iter()
-            .find(|rule| rule.origin == origin)
-            .map(|rule| rule.address)
+            .find_map(|rule| rule.destination(url))
             .ok_or(Error::Denied)
+    }
+
+    pub(crate) fn without_redirects(mut self) -> Self {
+        self.redirects = 0;
+        self
     }
 
     /// Permanently revoke this grant. An in-flight operation wakes immediately
@@ -288,82 +298,20 @@ impl HttpSource {
         let mut url = self.initial.clone();
         let mut private = &self.private;
         let empty = PrivateHeaders::default();
-        for hop in 0..=MAX_REDIRECTS {
+        for hop in 0..=self.redirects {
             let address = self.destination(&url)?;
-            let socket = TcpStream::connect(address)
-                .await
-                .map_err(|_| Error::Transport)?;
-            let io: Box<dyn Transport> = if url.scheme() == "https" {
-                let name = match url.host().ok_or(Error::InvalidUrl)? {
-                    Host::Domain(domain) => {
-                        ServerName::try_from(domain.to_owned()).map_err(|_| Error::InvalidUrl)?
-                    }
-                    Host::Ipv4(v4) => ServerName::IpAddress(IpAddr::V4(v4).into()),
-                    Host::Ipv6(v6) => ServerName::IpAddress(IpAddr::V6(v6).into()),
-                };
-                let tls = self.tls.as_ref().ok_or(Error::InvalidPolicy)?;
-                Box::new(
-                    tls.0
-                        .connect(name, socket)
-                        .await
-                        .map_err(|_| Error::Transport)?,
-                )
-            } else {
-                Box::new(socket)
-            };
-            let (mut sender, conn) = http1::Builder::new()
-                .max_headers(64)
-                .max_buf_size(HTTP_BUFFER_BYTES)
-                .handshake(TokioIo::new(io))
-                .await
-                .map_err(|_| Error::Transport)?;
-            let mut driver: Driver = Some(Box::pin(conn));
-            let response = drive(&mut driver, sender.send_request(request(&url, private)?)).await?;
+            let (response, driver) =
+                send(&url, address, self.tls.as_ref(), request(&url, private)?).await?;
             match response.status() {
                 StatusCode::OK => {
-                    let headers = response.headers();
-                    let mut length = headers.get_all(CONTENT_LENGTH).iter();
-                    let mut encoding = headers.get_all(TRANSFER_ENCODING).iter();
-                    // Inspect only Hyper's parsed headers. It trims field-edge
-                    // whitespace and removes Content-Length when TE is present.
-                    // Never recover raw framing or attempt a second parse.
-                    // Close-delimited responses cannot distinguish truncation
-                    // from normal completion. Require explicit framing instead.
-                    let framed = match (length.next(), encoding.next()) {
-                        (Some(n), None) => {
-                            !n.is_empty() && n.as_bytes().iter().all(u8::is_ascii_digit)
-                        }
-                        (None, Some(v)) => v.as_bytes().eq_ignore_ascii_case(b"chunked"),
-                        _ => false,
-                    };
-                    if !framed
-                        || headers.contains_key(CONTENT_ENCODING)
-                        || length.next().is_some()
-                        || encoding.next().is_some()
-                    {
-                        return Err(Error::Response);
-                    }
-                    let body = response.into_body();
-                    if body
-                        .size_hint()
-                        .exact()
-                        .is_some_and(|n| n > self.limits.body_bytes)
-                    {
-                        return Err(Error::BodyLimit);
-                    }
-                    return Ok(Transfer {
-                        body,
-                        driver,
-                        pending: Bytes::new(),
-                        remaining: self.limits.body_bytes,
-                    });
+                    return Transfer::framed(response, driver, self.limits.body_bytes)
                 }
                 StatusCode::MOVED_PERMANENTLY
                 | StatusCode::FOUND
                 | StatusCode::SEE_OTHER
                 | StatusCode::TEMPORARY_REDIRECT
                 | StatusCode::PERMANENT_REDIRECT => {
-                    if hop == MAX_REDIRECTS {
+                    if hop == self.redirects {
                         return Err(Error::RedirectLimit);
                     }
                     let mut locations = response.headers().get_all(LOCATION).iter();
@@ -419,7 +367,7 @@ fn validate(url: Url) -> Result<Url, Error> {
     }
 }
 
-fn parse_absolute(value: &str) -> Result<Url, Error> {
+pub(crate) fn parse_absolute(value: &str) -> Result<Url, Error> {
     if !clean_reference(value)
         || !value.split_once("://").is_some_and(|(s, a)| {
             (s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
@@ -449,15 +397,32 @@ fn parse_reference(base: &Url, value: &str) -> Result<Url, Error> {
     validate(base.join(value).map_err(|_| Error::InvalidUrl)?)
 }
 
-fn request(url: &Url, private: &PrivateHeaders) -> Result<Request<Empty>, Error> {
-    let mut request = Request::get(&url[url::Position::BeforePath..])
+fn request(url: &Url, private: &PrivateHeaders) -> Result<Request<Once>, Error> {
+    request_with_body(url, private, hyper::Method::GET, None)
+}
+
+fn request_with_body(
+    url: &Url,
+    private: &PrivateHeaders,
+    method: hyper::Method,
+    json: Option<Vec<u8>>,
+) -> Result<Request<Once>, Error> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(&url[url::Position::BeforePath..])
         .header(
             HOST,
             &url[url::Position::BeforeHost..url::Position::AfterPort],
         )
         .header(CONNECTION, "close")
-        .header(ACCEPT_ENCODING, "identity")
-        .body(Empty)
+        .header(ACCEPT_ENCODING, "identity");
+    if let Some(body) = &json {
+        builder = builder
+            .header(hyper::header::CONTENT_TYPE, "application/json")
+            .header(CONTENT_LENGTH, body.len());
+    }
+    let mut request = builder
+        .body(Once(json.map(Bytes::from)))
         .map_err(|_| Error::InvalidUrl)?;
     if let Some(header) = &private.authorization {
         request.headers_mut().insert(AUTHORIZATION, header.clone());
@@ -468,25 +433,113 @@ fn request(url: &Url, private: &PrivateHeaders) -> Result<Request<Empty>, Error>
     Ok(request)
 }
 
-struct Empty;
+struct Once(Option<Bytes>);
 
-impl Body for Empty {
+impl Body for Once {
     type Data = Bytes;
     type Error = std::convert::Infallible;
 
     fn poll_frame(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         _: &mut std::task::Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        Poll::Ready(None)
+        Poll::Ready(self.0.take().map(|bytes| Ok(Frame::data(bytes))))
     }
 
     fn is_end_stream(&self) -> bool {
-        true
+        self.0.is_none()
     }
     fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(0)
+        SizeHint::with_exact(self.0.as_ref().map_or(0, |data| data.len() as u64))
     }
+}
+
+async fn send(
+    url: &Url,
+    address: SocketAddr,
+    tls: Option<&HttpsTrust>,
+    request: Request<Once>,
+) -> Result<(Response<Incoming>, Driver), Error> {
+    let socket = TcpStream::connect(address)
+        .await
+        .map_err(|_| Error::Transport)?;
+    let io: Box<dyn Transport> = if url.scheme() == "https" {
+        let name = match url.host().ok_or(Error::InvalidUrl)? {
+            Host::Domain(domain) => {
+                ServerName::try_from(domain.to_owned()).map_err(|_| Error::InvalidUrl)?
+            }
+            Host::Ipv4(v4) => ServerName::IpAddress(IpAddr::V4(v4).into()),
+            Host::Ipv6(v6) => ServerName::IpAddress(IpAddr::V6(v6).into()),
+        };
+        let tls = tls.ok_or(Error::InvalidPolicy)?;
+        Box::new(
+            tls.0
+                .connect(name, socket)
+                .await
+                .map_err(|_| Error::Transport)?,
+        )
+    } else {
+        Box::new(socket)
+    };
+    let (mut sender, conn) = http1::Builder::new()
+        .max_headers(64)
+        .max_buf_size(HTTP_BUFFER_BYTES)
+        .handshake(TokioIo::new(io))
+        .await
+        .map_err(|_| Error::Transport)?;
+    let mut driver: Driver = Some(Box::pin(conn));
+    let response = drive(&mut driver, sender.send_request(request)).await?;
+    Ok((response, driver))
+}
+
+/// One authenticated, deadline-bounded provider API hop. No redirects, retries,
+/// proxies, DNS or returned headers. Only GET 200 is consumed as JSON bytes;
+/// PATCH status and all error statuses drop the connection without reading bodies.
+pub(crate) async fn provider_json(
+    url: &Url,
+    rule: &OriginRule,
+    tls: &HttpsTrust,
+    private: &PrivateHeaders,
+    patch: Option<Vec<u8>>,
+    wait: Duration,
+    limit: u64,
+) -> Result<(StatusCode, Vec<u8>), Error> {
+    if url.scheme() != "https" || wait.is_zero() || wait > MAX_WAIT {
+        return Err(Error::InvalidPolicy);
+    }
+    let address = rule.destination(url).ok_or(Error::Denied)?;
+    let read = patch.is_none();
+    let method = if read {
+        hyper::Method::GET
+    } else {
+        hyper::Method::PATCH
+    };
+    let mut request = request_with_body(url, private, method, patch)?;
+    request.headers_mut().insert(
+        hyper::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store"),
+    );
+    timeout_at(Instant::now() + wait, async {
+        let (response, driver) = send(url, address, Some(tls), request).await?;
+        let status = response.status();
+        let mut bytes = Vec::new();
+        if read && status == StatusCode::OK {
+            let mut transfer = Transfer::framed(response, driver, limit)?;
+            if let Some(n) = transfer.body.size_hint().exact() {
+                bytes.reserve_exact(n as usize);
+            }
+            loop {
+                transfer.fill().await?;
+                if transfer.pending.is_empty() {
+                    break;
+                }
+                bytes.extend_from_slice(&std::mem::take(&mut transfer.pending));
+            }
+        }
+        Ok((status, bytes))
+    })
+    .await
+    .map_err(|_| Error::Timeout)?
 }
 
 trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -529,6 +582,39 @@ struct Transfer {
 }
 
 impl Transfer {
+    fn framed(response: Response<Incoming>, driver: Driver, limit: u64) -> Result<Self, Error> {
+        let headers = response.headers();
+        let mut length = headers.get_all(CONTENT_LENGTH).iter();
+        let mut encoding = headers.get_all(TRANSFER_ENCODING).iter();
+        // Inspect only Hyper's parsed headers. It trims field-edge
+        // whitespace and removes Content-Length when TE is present.
+        // Never recover raw framing or attempt a second parse.
+        // Close-delimited responses cannot distinguish truncation
+        // from normal completion. Require explicit framing instead.
+        let framed = match (length.next(), encoding.next()) {
+            (Some(n), None) => !n.is_empty() && n.as_bytes().iter().all(u8::is_ascii_digit),
+            (None, Some(v)) => v.as_bytes().eq_ignore_ascii_case(b"chunked"),
+            _ => false,
+        };
+        if !framed
+            || headers.contains_key(CONTENT_ENCODING)
+            || length.next().is_some()
+            || encoding.next().is_some()
+        {
+            return Err(Error::Response);
+        }
+        let body = response.into_body();
+        if body.size_hint().exact().is_some_and(|n| n > limit) {
+            return Err(Error::BodyLimit);
+        }
+        Ok(Transfer {
+            body,
+            driver,
+            pending: Bytes::new(),
+            remaining: limit,
+        })
+    }
+
     async fn fill(&mut self) -> Result<(), Error> {
         if !self.pending.is_empty() {
             return Ok(());
