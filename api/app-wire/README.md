@@ -32,6 +32,8 @@ The separately negotiated [session watch extension](session-watch.md) adds sessi
 
 The independently negotiated [direct session commands extension](session-commands.md) adds local CAS mutations and optional atomic position starts; it does not authorize remote writes or provider/graph changes.
 
+The separately negotiated [direct Emby Audio detail extension](library-audio-detail.md) adds a connection-local row hint to children pages and enables only the existing detail read for eligible rows. It does not enable general detail or change the HTTP response shapes.
+
 ## Verification
 
 The Cloudflare adapter sees reassembled messages. A test of application byte limits before JSON parsing does not prove ingress framing, pre-handler memory or disabled extensions at Cloudflare's edge. Remote availability requires verification of those platform controls and bounds; if they cannot be enforced, keep the route unavailable rather than claiming conformance.
