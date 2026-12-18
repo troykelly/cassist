@@ -244,6 +244,34 @@ class ArchiveTests(unittest.TestCase):
                 pkg = dict(manifest, links=links)
                 selected_notices(key, pkg, digest, pkg, paths, paths, {key: dict(row, sha256=digest, notices=sorted(paths))})
 
+    def test_ring_fiat_reference_checks_entire_exact_subtree_and_dirty_pin(self):
+        from release.rights import engine
+
+        vcs = {"git": {"sha1": engine.RING_VCS, "dirty": True}, "path_in_vcs": ""}
+        files = {engine.FIAT_PATH + path: digest for path, digest in engine.FIAT_SOURCE_SHA256.items()}
+        self.assertEqual(len(files), 10)
+        evidence = engine.ring_fiat_provenance(RING_SHA256, dict(files, **{"crypto/unrelated.c": "not matched"}), vcs)
+        self.assertEqual(evidence["status"], "source-reference-only")
+        self.assertTrue(evidence["archive_vcs_dirty"])
+        self.assertEqual(evidence["authors"], {
+            "path": "third_party/fiat/AUTHORS", "git_blob": "b67f8f97c1585893b44d009ee717b341f79d4ead",
+            "sha256": "ad74c036a6afaedc418fed65f171c877c2f74a4c70938a03930aa11c98a20508", "bundled": False,
+        })
+        for path in files:
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(Invalid, "subtree membership"):
+                    engine.ring_fiat_provenance(RING_SHA256, {k: v for k, v in files.items() if k != path}, vcs)
+                with self.assertRaisesRegex(Invalid, "digest mismatch"):
+                    engine.ring_fiat_provenance(RING_SHA256, dict(files, **{path: "0" * 64}), vcs)
+        for path in ("AUTHORS", "asm/unreviewed.S", "nested/fiat.h"):
+            with self.subTest(extra=path), self.assertRaisesRegex(Invalid, "subtree membership"):
+                engine.ring_fiat_provenance(RING_SHA256, dict(files, **{engine.FIAT_PATH + path: "0" * 64}), vcs)
+        for pin, meta in (("0" * 64, vcs), (RING_SHA256, dict(vcs, path_in_vcs="other")),
+                          *((RING_SHA256, dict(vcs, git=dict(vcs["git"], **change))) for change in (
+                              {"sha1": "f" * 40}, {"dirty": False}, {"dirty": 1}))):
+            with self.subTest(pin=pin, meta=meta), self.assertRaisesRegex(Invalid, "archive or VCS pin"):
+                engine.ring_fiat_provenance(pin, files, meta)
+
 
 class OutputsTests(unittest.TestCase):
     def test_manifest_pins_exact_artifacts_and_never_grants_release_rights(self):
