@@ -35,6 +35,7 @@ pub enum Error {
     IdentityChanged,
     Unauthorized,
     Unavailable,
+    Unsupported,
     RateLimited,
     Redirect,
     Malformed,
@@ -154,6 +155,8 @@ pub struct ItemRef {
     id: Id,
     kind: ItemKind,
     container: bool,
+    /// Set only when a typed series listing proves a season's series.
+    verified_series: Option<Arc<Id>>,
 }
 impl ItemRef {
     pub fn id(&self) -> &Id {
@@ -272,32 +275,54 @@ pub struct Client {
 #[derive(Clone, Copy)]
 enum Listing<'a> {
     Children(&'a ItemRef),
-    Search(&'a Id, &'a str),
     Collections(&'a Id),
     Resume,
 }
 
 impl Listing<'_> {
-    fn matches(self, row: &wire::Entry) -> bool {
+    fn validate(self, row: &wire::Entry) -> Result<(), Error> {
+        fn logical(actual: Option<&Id>, expected: &Id) -> Result<(), Error> {
+            match actual {
+                None => Err(Error::Unsupported),
+                Some(id) if id == expected => Ok(()),
+                Some(_) => Err(Error::Malformed),
+            }
+        }
+        fn require(ok: bool) -> Result<(), Error> {
+            ok.then_some(()).ok_or(Error::Malformed)
+        }
         match self {
             Self::Children(parent) => match parent.kind {
                 ItemKind::Series => {
-                    row.kind == Some(ItemKind::Season)
-                        && row.series_id.as_ref().or(row.parent_id.as_ref()) == Some(&parent.id)
+                    require(row.kind == Some(ItemKind::Season))?;
+                    logical(row.series_id.as_ref(), &parent.id)
                 }
                 ItemKind::Season => {
-                    row.kind == Some(ItemKind::Episode)
-                        && row.season_id.as_ref() == Some(&parent.id)
+                    require(row.kind == Some(ItemKind::Episode))?;
+                    let series = parent
+                        .verified_series
+                        .as_deref()
+                        .ok_or(Error::Unsupported)?;
+                    let season_link = logical(row.season_id.as_ref(), &parent.id);
+                    let series_link = logical(row.series_id.as_ref(), series);
+                    if [season_link, series_link].contains(&Err(Error::Malformed)) {
+                        return Err(Error::Malformed);
+                    }
+                    season_link.and(series_link)
                 }
                 ItemKind::MusicAlbum => {
-                    row.kind == Some(ItemKind::Audio)
-                        && row.album_id.as_ref() == Some(&parent.id)
-                        && matches!(row.media_type, None | Some(MediaType::Audio))
+                    require(
+                        row.kind == Some(ItemKind::Audio)
+                            && matches!(row.media_type, None | Some(MediaType::Audio)),
+                    )?;
+                    logical(row.album_id.as_ref(), &parent.id)
                 }
-                _ => true,
+                _ => require(row.parent_id.as_ref() == Some(&parent.id)),
             },
-            Self::Collections(_) => row.kind == Some(ItemKind::BoxSet),
-            Self::Search(..) | Self::Resume => true,
+            Self::Collections(parent) => require(
+                row.kind == Some(ItemKind::BoxSet) && row.parent_id.as_ref() == Some(parent),
+            ),
+            Self::Resume => Ok(()),
         }
     }
 }
@@ -374,6 +399,7 @@ impl Client {
                     id: item.id,
                     kind: item.kind.unwrap_or(ItemKind::Other),
                     container: true,
+                    verified_series: None,
                 },
                 name: item.name,
                 collection_type: item.collection_type,
@@ -383,6 +409,13 @@ impl Client {
 
     pub async fn children(&self, parent: &ItemRef, page: PageRequest) -> Result<Page, Error> {
         self.check_ref(parent, true)?;
+        if matches!(
+            parent.kind,
+            ItemKind::BoxSet | ItemKind::Playlist | ItemKind::MusicArtist
+        ) || (parent.kind == ItemKind::Season && parent.verified_series.is_none())
+        {
+            return Err(Error::Unsupported);
+        }
         self.list(Listing::Children(parent), page).await
     }
 
@@ -390,7 +423,7 @@ impl Client {
         &self,
         parent: &ItemRef,
         term: &str,
-        page: PageRequest,
+        _page: PageRequest,
     ) -> Result<Page, Error> {
         self.check_ref(parent, true)?;
         // Match the v1 library-search contract: Unicode scalar count,
@@ -401,11 +434,13 @@ impl Client {
         {
             return Err(Error::Input);
         }
-        self.list(Listing::Search(&parent.id, term), page).await
+        // ParentId on a recursive query does not prove ancestry in its rows.
+        // No approved membership query or response projection proves scope.
+        Err(Error::Unsupported)
     }
 
-    /// Discover BoxSet records below the supplied view. Browse members with
-    /// `children` on a returned BoxSet reference; no placeholder members.
+    /// Discover BoxSet records with a proven direct physical parent.
+    /// Member browsing is unsupported without separate membership evidence.
     pub async fn collections(&self, parent: &ItemRef, page: PageRequest) -> Result<Page, Error> {
         self.check_ref(parent, true)?;
         self.list(Listing::Collections(&parent.id), page).await
@@ -432,7 +467,20 @@ impl Client {
         if detail.id != item.id {
             return Err(Error::Malformed);
         }
-        detail.project(self)
+        let mut detail = detail.project(self)?;
+        if let Some(series) = &item.verified_series {
+            if detail.item.reference.kind != ItemKind::Season
+                || detail
+                    .item
+                    .series_id
+                    .as_ref()
+                    .is_some_and(|returned| returned != series.as_ref())
+            {
+                return Err(Error::Malformed);
+            }
+            detail.item.reference.verified_series = Some(series.clone());
+        }
+        Ok(detail)
     }
 
     fn check_ref(&self, item: &ItemRef, container: bool) -> Result<(), Error> {
@@ -467,14 +515,9 @@ impl Client {
                         q.append_pair("IncludeItemTypes", kind);
                     }
                 }
-                Listing::Search(id, term) => {
-                    q.append_pair("ParentId", id.as_str())
-                        .append_pair("Recursive", "true")
-                        .append_pair("SearchTerm", term);
-                }
                 Listing::Collections(id) => {
                     q.append_pair("ParentId", id.as_str())
-                        .append_pair("Recursive", "true")
+                        .append_pair("Recursive", "false")
                         .append_pair("IncludeItemTypes", "BoxSet");
                 }
                 Listing::Resume => (),
@@ -494,14 +537,31 @@ impl Client {
             return Err(Error::CatalogChanged);
         }
         wire::validate_items(&items, &self.server)?;
-        if items.iter().any(|row| !listing.matches(row)) {
-            return Err(Error::Malformed);
+        let mut unsupported = false;
+        for row in &items {
+            match listing.validate(row) {
+                Err(Error::Unsupported) => unsupported = true,
+                result => result?,
+            }
         }
+        if unsupported {
+            return Err(Error::Unsupported);
+        }
+        let verified_series = match listing {
+            Listing::Children(parent) if parent.kind == ItemKind::Series && !items.is_empty() => {
+                Some(Arc::new(parent.id.clone()))
+            }
+            _ => None,
+        };
         let extra = end < total_record_count;
         Ok(Page {
             items: items
                 .into_iter()
-                .map(|item| item.project(&self.scope))
+                .map(|item| {
+                    let mut item = item.project(&self.scope);
+                    item.reference.verified_series = verified_series.clone();
+                    item
+                })
                 .collect(),
             reported_total: total_record_count,
             next_offset: (extra && end <= MAX_OFFSET).then_some(end),

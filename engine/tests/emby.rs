@@ -160,7 +160,7 @@ fn view() -> Value {
     json!({"Id":"lib-1","Name":"Synthetic library","Type":"CollectionFolder","CollectionType":"music","IsFolder":true})
 }
 fn item(id: &str) -> Value {
-    json!({"Id":id,"Type":"Audio","Name":"Example","RunTimeTicks":9007199254740993u64,"UserData":{"PlaybackPositionTicks":123,"Played":false}})
+    json!({"Id":id,"Type":"Audio","Name":"Example","ParentId":"lib-1","RunTimeTicks":9007199254740993u64,"UserData":{"PlaybackPositionTicks":123,"Played":false}})
 }
 
 #[tokio::test]
@@ -194,19 +194,10 @@ async fn emby_read_catalogue_keeps_scope_and_exact_ticks() {
     let first = first.unwrap();
     assert_eq!(first.next_offset, Some(1));
     assert_eq!(first.items[0].runtime_ticks, Some(9007199254740993));
-    let ((), search) = tokio::join!(
-        server.json(
-            ITEMS,
-            &[
-                ("ParentId", "lib-1"),
-                ("SearchTerm", "雪 & ?"),
-                ("Recursive", "true")
-            ],
-            page(vec![item("song-1")], 1)
-        ),
-        client.search(root, "雪 & ?", request)
-    );
-    assert_eq!(search.unwrap().items.len(), 1);
+    assert!(matches!(
+        client.search(root, "雪 & ?", request).await,
+        Err(Error::Unsupported)
+    ));
     let metadata = json!({
         "Id": "song-1", "Type": "Audio", "Path": "/not-returned",
         "Chapters": [{"Name":"First","StartPositionTicks":1},
@@ -281,6 +272,16 @@ async fn emby_page_and_identity_errors_are_bounded() {
     let views = views.unwrap();
     let root = &views[0].reference;
     let req = PageRequest::new(0, 2).unwrap();
+    for row in [
+        json!({"Id":"song-1","Type":"Audio"}),
+        json!({"Id":"song-1","Type":"Audio","ParentId":"other"}),
+    ] {
+        let ((), result) = tokio::join!(
+            server.json(ITEMS, &[("Fields", "ParentId")], page(vec![row], 1)),
+            client.children(root, req)
+        );
+        assert!(matches!(result, Err(Error::Malformed)));
+    }
     let ((), result) = tokio::join!(
         server.json(ITEMS, &[], page(vec![item("song-1"), item("song-1")], 4)),
         client.children(root, req)
@@ -299,7 +300,7 @@ async fn emby_page_and_identity_errors_are_bounded() {
 }
 
 #[tokio::test]
-async fn emby_boxset_members_and_unavailable_items_are_distinct() {
+async fn emby_boxset_discovery_and_unavailable_items_are_distinct() {
     let server = Server::new().await;
     let client = server.client();
     let ((), views) = tokio::join!(
@@ -311,26 +312,40 @@ async fn emby_boxset_members_and_unavailable_items_are_distinct() {
     let ((), sets) = tokio::join!(
         server.json(
             ITEMS,
-            &[("ParentId", "lib-1"), ("IncludeItemTypes", "BoxSet")],
-            page(vec![json!({"Type":"BoxSet","Id":"col-1"})], 1)
+            &[
+                ("ParentId", "lib-1"),
+                ("IncludeItemTypes", "BoxSet"),
+                ("Recursive", "false")
+            ],
+            page(
+                vec![json!({"Type":"BoxSet","Id":"col-1","ParentId":"lib-1"})],
+                1
+            )
         ),
         client.collections(&views[0].reference, page0)
     );
     let sets = sets.unwrap();
     let set = &sets.items[0].reference;
+    assert!(matches!(
+        client.children(set, page0).await,
+        Err(Error::Unsupported)
+    ));
+    assert!(timeout(Duration::from_millis(20), server.listener.accept())
+        .await
+        .is_err());
     let ((), members) = tokio::join!(
         server.json(
             ITEMS,
-            &[("ParentId", "col-1")],
+            &[("ParentId", "lib-1")],
             page(vec![item("song-1")], 2)
         ),
-        client.children(set, page0)
+        client.children(&views[0].reference, page0)
     );
     let members = members.unwrap();
     let ((), changed) = tokio::join!(
         server.json(ITEMS, &[("StartIndex", "1")], page(vec![], 0)),
         client.children(
-            set,
+            &views[0].reference,
             PageRequest::new(members.next_offset.unwrap(), 1).unwrap()
         )
     );
@@ -405,8 +420,8 @@ async fn emby_typed_children_validate_logical_relationships() {
             &[],
             page(
                 vec![
-                    json!({"Id":"series-1","Type":"Series"}),
-                    json!({"Id":"album-1","Type":"MusicAlbum"})
+                    json!({"Id":"series-1","Type":"Series","ParentId":"lib-1"}),
+                    json!({"Id":"album-1","Type":"MusicAlbum","ParentId":"lib-1"})
                 ],
                 2
             )
@@ -416,14 +431,42 @@ async fn emby_typed_children_validate_logical_relationships() {
     let roots = roots.unwrap();
     let series = &roots.items[0].reference;
     let album = &roots.items[1].reference;
+    let ((), missing_series) = tokio::join!(
+        server.json(
+            ITEMS,
+            &[("Fields", "ParentId")],
+            page(
+                vec![json!({"Id":"season-1","Type":"Season","ParentId":"series-1"})],
+                1
+            )
+        ),
+        client.children(series, page2)
+    );
+    assert!(matches!(missing_series, Err(Error::Unsupported)));
     let ((), seasons) = tokio::join!(
         server.json(ITEMS, &[("ParentId","series-1"),("IncludeItemTypes","Season")], page(vec![json!({"Id":"season-1","Type":"Season","SeriesId":"series-1","ParentId":"physical-1"})],1)),
         client.children(series, page2)
     );
     let seasons = seasons.unwrap();
     let season = &seasons.items[0].reference;
+    let detail_route = "/synthetic/emby/Users/user-1/Items/season-1";
+    let ((), contradictory) = tokio::join!(
+        server.json(
+            detail_route,
+            &[],
+            json!({"Id":"season-1","Type":"Season","SeriesId":"other"})
+        ),
+        client.detail(season)
+    );
+    assert!(matches!(contradictory, Err(Error::Malformed)));
+    let ((), detail) = tokio::join!(
+        server.json(detail_route, &[], json!({"Id":"season-1","Type":"Season"})),
+        client.detail(season)
+    );
+    let detail = detail.unwrap();
+    let season = &detail.item.reference;
     let ((), result) = tokio::join!(
-        server.json(ITEMS, &[("ParentId","season-1"),("IncludeItemTypes","Episode")], page(vec![json!({"Id":"episode-1","Type":"Episode","SeasonId":"season-1","ParentId":"physical-1","MediaType":"Video"})], 1)),
+        server.json(ITEMS, &[("Fields","ParentId"),("ParentId","season-1"),("IncludeItemTypes","Episode")], page(vec![json!({"Id":"episode-1","Type":"Episode","SeasonId":"season-1","SeriesId":"series-1","ParentId":"physical-1","MediaType":"Video"})], 1)),
         client.children(season, page2)
     );
     let result = result.unwrap();
@@ -442,13 +485,23 @@ async fn emby_typed_children_validate_logical_relationships() {
     for bad in [
         json!({"Id":"bad-1","Type":"Episode","SeasonId":"other","ParentId":"season-1"}),
         json!({"Id":"bad-1","Type":"Movie","SeasonId":"season-1"}),
-        json!({"Id":"bad-1","Type":"Episode","ParentId":"season-1"}),
+        json!({"Id":"bad-1","Type":"Episode","SeasonId":"season-1","SeriesId":"other","ParentId":"season-1"}),
     ] {
         let ((), result) = tokio::join!(
             server.json(ITEMS, &[], page(vec![bad], 1)),
             client.children(season, page2)
         );
         assert!(matches!(result, Err(Error::Malformed)));
+    }
+    for unproven in [
+        json!({"Id":"missing-1","Type":"Episode","ParentId":"season-1","SeasonId":"season-1"}),
+        json!({"Id":"missing-1","Type":"Episode","ParentId":"season-1","SeriesId":"series-1"}),
+    ] {
+        let ((), result) = tokio::join!(
+            server.json(ITEMS, &[], page(vec![unproven], 1)),
+            client.children(season, page2)
+        );
+        assert!(matches!(result, Err(Error::Unsupported)));
     }
     let ((), result) = tokio::join!(
         server.json(
@@ -478,6 +531,21 @@ async fn emby_typed_children_validate_logical_relationships() {
         );
         assert!(matches!(result, Err(Error::Malformed)));
     }
+    let ((), mixed) = tokio::join!(
+        server.json(
+            ITEMS,
+            &[],
+            page(
+                vec![
+                    json!({"Id":"good-1","Type":"Audio","AlbumId":"album-1"}),
+                    json!({"Id":"unknown-1","Type":"Audio","ParentId":"album-1"})
+                ],
+                2
+            )
+        ),
+        client.children(album, page2)
+    );
+    assert!(matches!(mixed, Err(Error::Unsupported)));
     let ((), empty) = tokio::join!(
         server.json(ITEMS, &[], page(vec![], 0)),
         client.children(album, page2)
@@ -498,12 +566,10 @@ async fn emby_search_unicode_matches_local_contract() {
     let request = PageRequest::new(0, 1).unwrap();
     let boundary = "🎵".repeat(128);
     for term in [&boundary[..], "x\u{0085}"] {
-        let query = [("SearchTerm", term), ("ParentId", "lib-1")];
-        let ((), result) = tokio::join!(
-            server.json(ITEMS, &query, page(vec![], 0)),
-            client.search(root, term, request)
-        );
-        assert!(result.unwrap().items.is_empty());
+        assert!(matches!(
+            client.search(root, term, request).await,
+            Err(Error::Unsupported)
+        ));
     }
     for term in [
         "🎵".repeat(129),
@@ -516,4 +582,7 @@ async fn emby_search_unicode_matches_local_contract() {
             Err(Error::Input)
         ));
     }
+    assert!(timeout(Duration::from_millis(20), server.listener.accept())
+        .await
+        .is_err());
 }

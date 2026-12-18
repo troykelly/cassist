@@ -158,6 +158,7 @@ impl Entry {
                 id: self.id,
                 kind,
                 container: kind.container() || self.is_folder == Some(true),
+                verified_series: None,
             },
             name: self.name,
             parent_id: self.parent_id,

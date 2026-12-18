@@ -14,7 +14,9 @@ IDs, cursor binding, presentation and deduplication across pages.
 | --- | --- |
 | Identity | [Public system info](https://dev.emby.media/reference/RestAPI/SystemService/getSystemInfoPublic.html), checked without the token before each operation. Ignore advertised addresses. A mismatched ID retires the binding; TLS verifies the configured hostname. |
 | Libraries | [User views](https://dev.emby.media/reference/RestAPI/UserViewsService/getUsersByUseridViews.html), `IncludeExternalContent=false`. The documented route does not paginate. Fetch one bounded result; do not silently truncate. |
-| Item pages, search, collections | [User items](https://dev.emby.media/reference/RestAPI/ItemsService/getUsersByUseridItems.html), always with an explicit `ParentId`. For series, seasons and albums, request the corresponding child kind and validate logical `SeriesId` (or physical parent for seasons), `SeasonId` or `AlbumId`. Keep the physical parent distinct from those logical links. Search adds `SearchTerm` and recursion; the public search-hints route does not document a parent scope. Collection discovery queries `BoxSet`; enumerate members by the selected collection's ID without assuming their physical parent. These are visible results for this user, not full physical membership. |
+| Item pages and collection discovery | [User items](https://dev.emby.media/reference/RestAPI/ItemsService/getUsersByUseridItems.html), with `ParentId`, `Recursive=false` and `Fields=ParentId`. Physical children and direct `BoxSet` discovery require a matching returned parent. Virtual membership in a collection, playlist or artist is unsupported. |
+| Typed hierarchy | Request the expected child kind for a series, season or album. Validate the optional logical DTO IDs when present: a season needs a matching `SeriesId`, its episodes need both matching `SeasonId` and the series proven by the season listing, and a track needs matching `AlbumId`. The [pinned reference](https://swagger.emby.media/openapi.json) does not list these logical IDs as `Fields` values. Missing logical proof returns unsupported; contradictory IDs fail the page. A physical parent does not replace a missing logical link. |
+| Search | Unsupported before network I/O. A recursive `ParentId` query does not prove each hit belongs to the requested scope, and an immediate parent cannot prove nested ancestry. Do not return an unproven page or silently search only direct children. |
 | Detail | [User item detail](https://dev.emby.media/reference/RestAPI/UserLibraryService/getUsersByUseridItemsById.html), bound to the requested ID. Return projected metadata, chapter positions and variant-scoped audio streams. Keep variant IDs distinct from item IDs; the same stream index may occur in several variants. Top-level audio streams are descriptive only. |
 | Resume | [User resume list](https://dev.emby.media/reference/RestAPI/ItemsService/getUsersByUseridItemsResume.html) and `UserData` on user items. Offsets retain nonnegative 100-ns ticks as integers; absent or negative offsets remain unknown. A marker, stream or variant does not establish seekability or playability. Re-read the selected detail before a later playback decision. |
 
@@ -34,7 +36,7 @@ without a queue; a call sends at most two GETs within one deadline (maximum
 15 s including both network hops). No retries, polling, extra dependencies or
 catalogue cache. Identity JSON is capped at 16 KiB and catalogue JSON at 1 MiB,
 with additional limits for views (256), pages (1–100), offsets (100,000),
-search (128 Unicode scalar values, no C0 or DEL), detail lists and projected strings. Normal browse
+search input (128 Unicode scalar values, no C0 or DEL), detail lists and projected strings. Normal browse
 requests do not ask for images or heavy detail. Caps apply before or during
 wire decoding where practical and owned results drop independently. The public
 ID check costs an additional TLS exchange and small envelope per operation;
@@ -46,11 +48,11 @@ pages by the engine-local binding and item ID and treat cursor navigation as a
 live view, not a complete inventory.
 
 Synthetic loopback TLS checks cover the reverse-proxy prefix and token placement,
-identity changes, Unicode search, paging and collections, item selection,
+identity changes, Unicode search input and fail-closed scope, paging and collection discovery, item selection,
 optional metadata, exact ticks, resume projection, redirects, response limits
 and distinct categories for authorization and unavailability. They do not
 establish behavior on any Emby version. The [parity matrix](parity.json)
-remains open: latest items, global search hints, artwork, collection edits,
+remains open: latest items, search, artwork, collection membership and edits,
 playback negotiation/byte reads, queues, session reports and resume application
 are not implemented here. No media service, device, external endpoint or real
 account is required by the checks.
