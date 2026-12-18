@@ -52,6 +52,11 @@ impl ClockInput {
         }
         true
     }
+
+    #[cfg(test)]
+    pub(super) async fn owner_closed(&self) {
+        self.events.closed().await;
+    }
 }
 
 impl Drop for ClockInput {
@@ -69,6 +74,13 @@ pub(super) enum End {
     Stream(StreamError),
     DecoderLost,
     InvalidAlarm,
+}
+
+fn stream_end(error: StreamError) -> End {
+    match error {
+        StreamError::Commit(crate::session::reservation::FirstBlockError::Revoked) => End::Retired,
+        other => End::Stream(other),
+    }
 }
 
 #[derive(Default, Debug)]
@@ -216,7 +228,7 @@ pub(super) fn run_with_decoder<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
                         cost.decode_loans += 1;
                     }
                     Ok(None) => (),
-                    Err(e) => break End::Stream(e),
+                    Err(e) => break stream_end(e),
                 }
                 match wait(&fence, captures, &mut decoded, alarm).await {
                     Wake::Retired => break End::Retired,
@@ -235,7 +247,7 @@ pub(super) fn run_with_decoder<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
                             break End::DecoderLost;
                         };
                         if let Err(e) = owner.stream.receive(completion) {
-                            break End::Stream(e);
+                            break stream_end(e);
                         }
                     }
                 }
@@ -261,7 +273,7 @@ pub(super) fn run_with_decoder<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
                     }
                     Ok(StreamPoll::NeedsRefresh) => packet_alarm = None,
                     Ok(StreamPoll::Finished { .. }) => break End::Finished,
-                    Err(e) => break End::Stream(e),
+                    Err(e) => break stream_end(e),
                 }
             }
         });
@@ -269,6 +281,7 @@ pub(super) fn run_with_decoder<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
         // drops before returning; canonical reconcile follows this owner join.
         fence.revoke();
         owner.stream.stop();
+        captures.events.close();
         let _ = admission.lost(clock, monotonic.now());
         drop(jobs);
         drop(decoded);

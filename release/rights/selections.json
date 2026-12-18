@@ -134,6 +134,17 @@
       },
       "sha256": "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
     },
+    "cfg_aliases@0.2.2": {
+      "declared": "MIT",
+      "notices": [
+        "LICENSE",
+        "NOTICES.md"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE"
+      },
+      "sha256": "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
+    },
     "chacha20@0.10.2": {
       "declared": "MIT OR Apache-2.0",
       "notices": [
@@ -643,6 +654,16 @@
         "MIT": "LICENSE"
       },
       "sha256": "2cdc282e00476816b4c0672d24e3cbf09caf9fef4916d8910fd9ffcefaebdc0b"
+    },
+    "nix@0.32.0": {
+      "declared": "MIT",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE"
+      },
+      "sha256": "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
     },
     "nom@7.1.3": {
       "declared": "MIT",

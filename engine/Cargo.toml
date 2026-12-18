@@ -35,6 +35,9 @@ zeroize = "=1.8.2"
 zune-core = { version = "=0.5.5", default-features = false }
 zune-jpeg = { version = "=0.5.17", default-features = false }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "=0.32.0", default-features = false, features = ["time"] }
+
 [dev-dependencies]
 rcgen = { version = "=0.14.12", default-features = false, features = ["ring"] }
 

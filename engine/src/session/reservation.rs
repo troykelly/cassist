@@ -48,6 +48,11 @@ pub struct Graph<'a> {
 }
 
 impl Owner {
+    #[cfg(test)]
+    pub(crate) fn reserved_in_fixture(&self) -> bool {
+        self.occupied.load(Ordering::Acquire)
+    }
+
     pub fn new(target: Transmit, scope: Scope, profile: Profile) -> Result<Self, Error> {
         if PcmFormat::from(target.description().pcm()).encoding() != Encoding::L16
             || profile != Profile::l16(&[0, 1]).map_err(|_| Error::Target)?
