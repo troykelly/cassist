@@ -116,8 +116,9 @@ class CheckedTransport(httpx.BaseTransport):
                 raise ValidationError('Incorrect media type or oversized request')
             body = _json_body(request.content)
             check(operation['requestBody']['content']['application/json']['schema'], body)
-            if (operation['operationId'] == 'searchLibrary' and body != self.case['request']['body']):
-                raise ValidationError('Search does not match checked query or scopes')
+            if (operation['operationId'] in ('searchLibrary', 'browseLibraryFacet', 'listLibraryFacetValues') and
+                    body != self.case['request']['body']):
+                raise ValidationError('Library read does not match checked query or scope')
         elif request.content:
             raise ValidationError('Unexpected request body')
         with_response = self.inner.handle_request(request)
