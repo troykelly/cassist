@@ -82,9 +82,12 @@ export class ArtworkIndex {
   #storage; #alarm;
   /** The alarm port is the transaction owner, not an independent side effect.
    * It MUST synchronously commit/roll back the callback's SQL and alarm work
-   * together. Only the trusted headless composition may install it. */
+   * together. peekPending must report only a durable unconsumed wake, not
+   * the delivered event. Delivery consumes its own wake before the handler,
+   * in the same serialization order, and must not clear a newer wake.
+   * Only the trusted headless composition may install this port. */
   constructor(storage, alarm = null) {
-    if (alarm !== null && ['transactionSync','peek','replace'].some(k=>typeof alarm[k] !== 'function')) throw TypeError('invalid atomic alarm port');
+    if (alarm !== null && ['transactionSync','peekPending','replace'].some(k=>typeof alarm[k] !== 'function')) throw TypeError('invalid pending atomic alarm port');
     this.#storage = storage; this.#alarm = alarm;
   }
   get scheduledExpiry() { return this.#alarm !== null; }
@@ -108,15 +111,20 @@ export class ArtworkIndex {
   initializeLifecycle() {
     if (!this.#alarm) throw Error('no lifecycle alarm');
     this.#tx(() => {
-      if (this.#alarm.peek() !== null || this.#rows(`SELECT name FROM sqlite_schema WHERE name GLOB 'art_*' LIMIT 1`).length)
+      if (this.#alarm.peekPending() !== null || this.#rows(`SELECT name FROM sqlite_schema WHERE name GLOB 'art_*' LIMIT 1`).length)
         throw Error('nonvirgin owner');
       for (const sql of scheduledSchema) this.#rows(sql);
     });
   }
   #soon(candidate) {
-    const before = this.#alarm.peek();
-    if (before !== null && !millis(before)) throw Error('invalid durable alarm');
+    const before = this.#pending();
     if (before === null || candidate < before) this.#alarm.replace(candidate);
+  }
+
+  #pending() {
+    const before = this.#alarm.peekPending();
+    if (before !== null && !millis(before)) throw Error('invalid durable alarm');
+    return before;
   }
 
   // Only trusted local evidence that this exact reservation never wrote.
@@ -139,14 +147,22 @@ export class ArtworkIndex {
   }
   #syncAlarm(generation, now) {
     const next = this.#next(generation,now);
-    if (this.#alarm.peek() !== next) this.#alarm.replace(next);
+    if (this.#pending() !== next) this.#alarm.replace(next);
+  }
+
+  #syncClaimAlarm(generation, now) {
+    const next = this.#next(generation,now);
+    const pending = this.#pending();
+    // The exact ordering of two overdue timestamps no longer affects when
+    // work becomes eligible. A consumed wake is null and never qualifies.
+    if (pending !== null && next !== null && pending <= now && next <= now) return;
+    if (pending !== next) this.#alarm.replace(next);
   }
 
   // Removal cannot introduce earlier work. If the current durable alarm is
   // strictly before the removed item's effective deadline, keep it.
   #afterRemoval(work, generation, now) {
-    const before = this.#alarm.peek();
-    if (before !== null && !millis(before)) throw Error('invalid durable alarm');
+    const before = this.#pending();
     const due = work.kind === 0 && work.generation < generation ? Math.min(now,work.due) : work.due;
     if (before === null || before >= due) this.#syncAlarm(generation,now);
   }
@@ -294,7 +310,7 @@ export class ArtworkIndex {
       if (work && !millis(work.due)) throw Error('invalid work deadline');
       if (!work || (work.priority !== 0 && work.due > now)) {
         const next = work?.due ?? null;
-        if (this.#alarm.peek() !== next) this.#alarm.replace(next);
+        if (this.#pending() !== next) this.#alarm.replace(next);
         return null;
       }
       const {attempt,generation:epoch} = work;
@@ -304,7 +320,7 @@ export class ArtworkIndex {
             : work.kind !== 0 || row.expires_at !== work.due || row.cleanup_active !== 1)) throw Error('invalid expiry work');
       if (row.state === 0) {
         this.#rows(`UPDATE art_descriptor SET cleanup_active=0 WHERE attempt=? AND generation=? AND state=0`,attempt,epoch);
-        this.#syncAlarm(generation,now);
+        this.#syncClaimAlarm(generation,now);
         return {kind:'quarantined'};
       }
       if (now > Number.MAX_SAFE_INTEGER - limits.ttlMs - 300000) throw Error('expiry clock out of range');
@@ -312,7 +328,7 @@ export class ArtworkIndex {
         cleanup_active=0,retry_due=?+6000,retries=1 WHERE attempt=? AND generation=? AND state=1`,now,attempt,epoch);
       else this.#rows(`UPDATE art_descriptor SET retry_due=?+MIN(300000,6000*(1<<retries)),retries=MIN(16,retries+1)
         WHERE attempt=? AND generation=? AND state=2`,now,attempt,epoch);
-      this.#syncAlarm(generation,now);
+      this.#syncClaimAlarm(generation,now);
       return Object.freeze({kind:'delete',attempt,generation:epoch});
     });
   }
