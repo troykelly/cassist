@@ -139,6 +139,10 @@ pub struct Mixer {
 }
 
 impl Mixer {
+    pub(crate) fn transparent(&self) -> bool {
+        self.slots.iter().all(|slot| slot.playing.is_none()) && self.envelope.current == 1.0
+    }
+
     pub fn new(limits: Limits) -> Result<Self, Error> {
         let slot_samples = limits
             .max_clip_frames

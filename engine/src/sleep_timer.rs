@@ -180,6 +180,10 @@ pub struct SleepTimer {
 }
 
 impl SleepTimer {
+    pub(crate) fn transparent(&self) -> bool {
+        !self.ended && self.plan.is_none() && self.recovery.is_none()
+    }
+
     pub fn new(
         owner: SessionId,
         start_frame: u64,

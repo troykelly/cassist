@@ -213,6 +213,17 @@ impl SessionOutput {
         .then_some(self.roster)
     }
 
+    pub(super) fn direct_first_block(&self) -> bool {
+        self.state() == State::Live
+            && self.head() == self.roster_start
+            && self
+                .session
+                .timer
+                .as_ref()
+                .is_some_and(|timer| timer.transparent())
+            && self.session.deck.transparent()
+    }
+
     pub fn schedule(
         &mut self,
         owner: SessionId,

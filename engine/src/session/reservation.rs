@@ -1,4 +1,5 @@
 //! Precommit owner for one configured physical output; no render or egress.
+mod first_block;
 use super::output::SessionOutput;
 use crate::{
     aes67_sdp::{self, Transmit},
@@ -10,6 +11,7 @@ use crate::{
     rtp::{Encoding, PcmFormat},
     Cohort,
 };
+pub use first_block::{FirstBlock, FirstBlockError, HandoffFence};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +134,10 @@ impl<'a> Lease<'a> {
         if self.cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
+        self.check_deadline(now_ns)
+    }
+
+    fn check_deadline(&self, now_ns: u64) -> Result<(), Error> {
         if now_ns < self.admitted_ns {
             return Err(Error::ClockRegressed);
         }
