@@ -135,6 +135,37 @@ and engine attestation, verified routing and aggregate admission before crypto,
 ordered authority ingress, credential delivery and restore fencing. This test
 does not establish provider CPU, billing or launch budgets.
 
+### Private app ingress ordering
+
+`createPrivateAppAdmission` is a private composition for the qualified native
+HTTP/1 upgrade profile, not a Worker entrypoint. It checks observable Request
+shape first: the configured canonical HTTPS authority, literal `/v1/app`,
+bodyless GET, exact `cassist.app.v1` offer, RFC 6455 version and canonical nonce,
+and the existing opaque proof syntax and cutoff rules without hashing. It
+rejects visible extension, Origin, cookie and body framing headers. It does
+not trust Host or forwarded headers, IP, protocol or proof claims for identity
+or routing. Then it requires an independent profile qualification, acquires
+aggregate admission, and calls a trusted resolver bound to server context.
+Only its dispatch port receives the original Request. It must use the bearer
+solely for the private app upgrade, never forward credentials or ambient
+identity headers downstream, and still enforce owner proof, authority and
+lease consumption. Budget releases on all post-admission outcomes. Resolve and
+dispatch must be bounded by the installation; there is no timer, queue, retry,
+generic proxy, lookup implementation, mint endpoint or production binding.
+
+This is observable-field validation, **not raw wire validation**. Pinned native
+workerd exposed the required HTTP/1 fields and combined duplicate Authorization
+headers (rejected) but normalized a dot-segment path to `/v1/app` (not detectable
+here). Keep production unavailable until the trusted edge can qualify raw path,
+exact headers, TLS, transport and bounds required by the app ADR. This slice
+does not classify HTTP/2 extended CONNECT or HTTP/3; do not infer profile from
+the client's fields or use the HTTP/1 policy as a fallback for either protocol.
+Local native evidence came from a raw loopback socket, not Cloudflare ingress,
+TLS or a deployed client. Rejected structural cases call no qualification,
+admission, resolver, dispatch or digest; structurally valid forged traffic
+still needs a real trusted resolver and aggregate admission. No billed savings
+are established.
+
 ## Cost and recovery checks
 
 The server uses `ctx.acceptWebSocket` for both legs, no outbound sockets, durable socket records, timers, alarms, heartbeats, polling, or autonomous reconnect/replay. Idle reinitialization rebuilds bounded socket indexes from role tags and socket attachments only on an event. The constructor performs no lookup. Versioned attachments carry routing hints, expiry and replay fences only (app ID high-water, private engine ticket high-water represented by its next value, and an app pending marker); do not store credentials, codec payloads, cursor, or pending request/result correlation. Idle eviction preserves completed sessions without reconnect. Unexpected eviction with lost in-flight work closes the affected app sockets and never reissues a read. Existing unrelated idle sockets can continue only under fresh authority. Engine disconnect fences all app sockets. App in-flight cap is one, further bounded by registration/controller caps. Cancel, timeout and socket loss detach local correlation without replay. No timer is scheduled for late messages; expiry is checked on meaningful events, so clients enforce their own deadline even when no terminal event is possible. Engine operations must obey bounded forwarded deadlines and cancellation by detachment; no long-lived background work.

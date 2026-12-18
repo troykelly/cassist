@@ -9,6 +9,7 @@ import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {once} from 'node:events';
+import { checkPrivateIngress } from './edge-client.mjs';
 import {binaryHash, compatibilityDate, runtimeVersion, schemaHash} from './pin.mjs';
 
 const [binary, schema] = process.argv.slice(2);
@@ -27,6 +28,7 @@ const files = ['cloud/backend/native-do/fixture.mjs', 'cloud/backend/native-do/a
   'cloud/backend/artwork-index/index.mjs', 'cloud/backend/remote-browse-wss/tenant.mjs',
   'cloud/backend/remote-browse-wss/upgrade-proof.mjs','cloud/backend/remote-browse-wss/synthetic-proof.test-helper.mjs',
   'cloud/backend/remote-browse-wss/authority.mjs','cloud/backend/remote-browse-wss/relay.mjs',
+  'cloud/backend/native-do/edge.mjs','cloud/backend/remote-browse-wss/app-admission.mjs',
   'cloud/backend/remote-browse-wss/app-wire.mjs','api/app-wire/operations.json'];
 const quote = JSON.stringify;
 const config = `using Workerd = import "schema.capnp";
@@ -95,6 +97,7 @@ try {
   const {port} = JSON.parse(line);
   assert.ok(Number.isInteger(port) && port>0 && port<65536);
   const local = `127.0.0.1:${port}`;
+  await checkPrivateIngress(port);
   const request = async(path, opts)=>{
     const response = await fetch(`http://${local}${path}`,{...opts,redirect:'error',signal:AbortSignal.timeout(4000)});
     assert.equal(response.status,200,path);
