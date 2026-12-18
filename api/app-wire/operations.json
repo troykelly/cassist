@@ -1,0 +1,58 @@
+{
+  "engine.capabilities": {
+    "method": "get",
+    "path": "/v1/capabilities"
+  },
+  "library.providers": {
+    "method": "get",
+    "path": "/v1/providers"
+  },
+  "library.roots": {
+    "method": "get",
+    "path": "/v1/providers/{providerId}/libraries"
+  },
+  "library.children": {
+    "method": "get",
+    "path": "/v1/library/items/{itemId}/children"
+  },
+  "library.detail": {
+    "method": "get",
+    "path": "/v1/library/items/{itemId}"
+  },
+  "library.continue": {
+    "method": "get",
+    "path": "/v1/providers/{providerId}/continue-listening"
+  },
+  "library.versions": {
+    "method": "get",
+    "path": "/v1/library/items/{itemId}/versions"
+  },
+  "library.versiontracks": {
+    "method": "get",
+    "path": "/v1/library/items/{itemId}/versions/{versionId}/tracks"
+  },
+  "library.chapters": {
+    "method": "get",
+    "path": "/v1/library/items/{itemId}/chapters"
+  },
+  "library.tracks": {
+    "method": "get",
+    "path": "/v1/library/items/{itemId}/tracks"
+  },
+  "library.search": {
+    "method": "post",
+    "path": "/v1/library/search"
+  },
+  "library.browseoptions": {
+    "method": "get",
+    "path": "/v1/library/items/{itemId}/browse-options"
+  },
+  "library.browse": {
+    "method": "post",
+    "path": "/v1/library/browse"
+  },
+  "library.facetvalues": {
+    "method": "post",
+    "path": "/v1/library/facet-values"
+  }
+}

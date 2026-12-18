@@ -672,6 +672,66 @@
           "503": {"$ref": "#/components/responses/LibraryRead503"}
         }
       }
+    },
+    "/v1/library/live-browse": {
+      "post": {
+        "operationId": "liveBrowseLibrary",
+        "summary": "Read one guarded live window of authorized root children, not a snapshot",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LiveBrowseRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful scoped read.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LiveBrowsePage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem401"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem404"
+          },
+          "409": {
+            "$ref": "#/components/responses/LibraryRead409"
+          },
+          "410": {
+            "$ref": "#/components/responses/Problem410"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem415"
+          },
+          "429": {
+            "$ref": "#/components/responses/LibraryRead429"
+          },
+          "503": {
+            "$ref": "#/components/responses/LibraryRead503"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -951,7 +1011,8 @@
               "presentationEvidence": {"$ref": "#/components/schemas/FeatureState"},
               "graphEditing": {"$ref": "#/components/schemas/FeatureState"},
               "providerLibrary": {"$ref": "#/components/schemas/FeatureState"},
-              "libraryFacets": {"$ref": "#/components/schemas/FeatureState"}
+              "libraryFacets": {"$ref": "#/components/schemas/FeatureState"},
+              "libraryLiveBrowse": {"$ref": "#/components/schemas/FeatureState"}
             },
             "maxProperties": 32
           },
@@ -2246,6 +2307,147 @@
         },
         "required": ["providerId", "scopeId", "mediaKind", "coverage", "basis", "total", "nextCursor", "facet", "values"],
         "additionalProperties": false
+      },
+      "LiveBrowseRequest": {
+        "type": "object",
+        "properties": {
+          "providerId": {
+            "$ref": "#/components/schemas/LibraryRef"
+          },
+          "scopeId": {
+            "$ref": "#/components/schemas/LibraryRef"
+          },
+          "after": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Secret"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "providerId",
+          "scopeId",
+          "after"
+        ],
+        "additionalProperties": false
+      },
+      "LiveBrowseRow": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/LibraryRef"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "library",
+              "folder",
+              "collection",
+              "series",
+              "season",
+              "movie",
+              "album",
+              "artist",
+              "song",
+              "video",
+              "audiobook",
+              "podcast",
+              "episode",
+              "playlist",
+              "other"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "title"
+        ],
+        "additionalProperties": false
+      },
+      "LiveBrowsePage": {
+        "type": "object",
+        "properties": {
+          "providerId": {
+            "$ref": "#/components/schemas/LibraryRef"
+          },
+          "scopeId": {
+            "$ref": "#/components/schemas/LibraryRef"
+          },
+          "consistency": {
+            "type": "string",
+            "enum": [
+              "live"
+            ]
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LiveBrowseRow"
+            },
+            "maxItems": 32
+          },
+          "nextCursor": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Secret"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "more",
+              "observed_tail",
+              "traversal_limit"
+            ]
+          }
+        },
+        "required": [
+          "providerId",
+          "scopeId",
+          "consistency",
+          "items",
+          "nextCursor",
+          "outcome"
+        ],
+        "additionalProperties": false,
+        "if": {
+          "properties": {
+            "outcome": {
+              "const": "more"
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "items": {
+              "minItems": 1
+            },
+            "nextCursor": {
+              "$ref": "#/components/schemas/Secret"
+            }
+          }
+        },
+        "else": {
+          "properties": {
+            "nextCursor": {
+              "type": "null"
+            }
+          }
+        }
       }
     }
   }

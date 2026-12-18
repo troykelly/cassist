@@ -40,6 +40,8 @@ bash -n api/v1/tests/check
 api/v1/tests/check
 bash -n api/v2/tests/check
 api/v2/tests/check
+bash -n api/app-wire/tests/check
+api/app-wire/tests/check
 
 # Node treats a file with no registered tests as a passing file-level test.
 # Require a successful per-file test summary with real passes from each suite.

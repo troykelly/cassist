@@ -16,7 +16,7 @@ IDs, cursor binding, presentation and deduplication across pages.
 | Libraries | [User views](https://dev.emby.media/reference/RestAPI/UserViewsService/getUsersByUseridViews.html), `IncludeExternalContent=false`. The documented route does not paginate. Fetch one bounded result; do not silently truncate. |
 | Item pages and collection discovery | [User items](https://dev.emby.media/reference/RestAPI/ItemsService/getUsersByUseridItems.html), with `ParentId`, `Recursive=false` and `Fields=ParentId`. Physical children and direct `BoxSet` discovery require a matching returned parent. Virtual membership in a collection, playlist or artist is unsupported. |
 | Typed hierarchy | Request the expected child kind for a series, season or album. Validate the optional logical DTO IDs when present: a season needs a matching `SeriesId`, its episodes need both matching `SeasonId` and the series proven by the season listing, and a track needs matching `AlbumId`. The [pinned reference](https://swagger.emby.media/openapi.json) does not list these logical IDs as `Fields` values. Missing logical proof returns unsupported; contradictory IDs fail the page. A physical parent does not replace a missing logical link. |
-| Search | Unsupported before network I/O. A recursive `ParentId` query does not prove each hit belongs to the requested scope, and an immediate parent cannot prove nested ancestry. Do not return an unproven page or silently search only direct children. |
+| Search | For eligible library and physical folder references, first recheck the original view in the current authenticated view list. Use the documented recursive user-items query and validate hits with [item ancestors](https://dev.emby.media/reference/RestAPI/LibraryService/getItemsByIdAncestors.html), explicitly passing the bound `UserId` as well as its token. Ancestors must include the requested folder and original view, plus the hit's immediate parent if returned. Reject duplicates, self-ancestry and contradictory server IDs. Missing proof fails the whole page. An empty nested result instead validates the folder's ancestry under the view. Virtual scopes fail before requests; views that do not appear in provider ancestry cannot yield proven hits. |
 | Detail | [User item detail](https://dev.emby.media/reference/RestAPI/UserLibraryService/getUsersByUseridItemsById.html), bound to the requested ID. Return projected metadata, chapter positions and variant-scoped audio streams. Keep variant IDs distinct from item IDs; the same stream index may occur in several variants. Top-level audio streams are descriptive only. |
 | Resume | [User resume list](https://dev.emby.media/reference/RestAPI/ItemsService/getUsersByUseridItemsResume.html) and `UserData` on user items. Offsets retain nonnegative 100-ns ticks as integers; absent or negative offsets remain unknown. A marker, stream or variant does not establish seekability or playability. Re-read the selected detail before a later playback decision. |
 
@@ -32,8 +32,14 @@ ID check can detect a replacement before a read but is not atomic with it.
 Trust in the pinned, authenticated endpoint remains necessary.
 
 This slice runs outside render. Per binding there is one in-flight operation
-without a queue; a call sends at most two GETs within one deadline (maximum
-15 s including both network hops). No retries, polling, extra dependencies or
+without a queue. An operation has one deadline (maximum 15 s), including all
+network hops. Non-search reads send at most two GETs. Search requests up to eight
+hits and at most eight sequential ancestor proofs, for at most eleven GETs including
+identity, current views and query. Empty search takes three GETs at a view and four
+at a nested folder. An extra TLS round trip per hit is the cost of checking scope
+without retaining a cache. Separate reads are not a provider-atomic snapshot.
+Each proof is capped at 64 KiB and 32 ancestors. No retries,
+polling, extra dependencies or
 catalogue cache. Identity JSON is capped at 16 KiB and catalogue JSON at 1 MiB,
 with additional limits for views (256), pages (1–100), offsets (100,000),
 search input (128 Unicode scalar values, no C0 or DEL), detail lists and projected strings. Normal browse
@@ -48,11 +54,11 @@ pages by the engine-local binding and item ID and treat cursor navigation as a
 live view, not a complete inventory.
 
 Synthetic loopback TLS checks cover the reverse-proxy prefix and token placement,
-identity changes, Unicode search input and fail-closed scope, paging and collection discovery, item selection,
+identity changes, Unicode search and all-or-nothing scope proof, paging and collection discovery, item selection,
 optional metadata, exact ticks, resume projection, redirects, response limits
 and distinct categories for authorization and unavailability. They do not
 establish behavior on any Emby version. The [parity matrix](parity.json)
-remains open: latest items, search, artwork, collection membership and edits,
+remains open: latest items, global search hints, artwork, collection membership and edits,
 playback negotiation/byte reads, queues, session reports and resume application
 are not implemented here. No media service, device, external endpoint or real
 account is required by the checks.

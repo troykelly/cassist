@@ -2,6 +2,10 @@
 
 This proprietary hosted policy is the first slice of [remote fleet control](https://github.com/troykelly/cassist/issues/30). It is not a Worker entry point or an engine connector. It makes no network calls, executes no commands and has no local-control or playback dependency. See the [commercial licence](../../LICENSE) and the [control-plane trust boundary](../../../docs/architecture.md#trust-boundary).
 
+Apply [mandatory app WSS routing](../../../docs/ws-routing.md) before dispatch.
+Hibernation must not erase durable replay fences or preserve stale authority.
+The following command body is not an app transport or a browse envelope.
+
 ## Control encoding
 
 The policy accepts one canonical UTF-8 JSON object, at most 256 bytes. Emit keys in exactly this order with no whitespace or escapes: `v`, `control`, `seq`, `expiresAt`, `action`, `target`, then `percent` or `source` if the action requires it. `v` is `1`. `seq` and `expiresAt` are positive safe integers in decimal, without fractions or exponents. `expiresAt` is UTC Unix milliseconds; accepted at most 15 seconds ahead of the trusted admission clock and never at or after expiry. This is a deadline, not proof of when a message was issued. The transport must bound the actual bytes it reads before buffering them, including on error or disconnect; `Content-Length` alone is insufficient. Do not accept compressed command bodies or interpret the bytes as a URL, file path or provider payload.

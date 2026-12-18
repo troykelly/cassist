@@ -2,6 +2,10 @@
 
 This is a contract, not an engine or playground. [OpenAPI](openapi.json) defines the HTTP surface and the out-of-band grant format. [Examples](tests/exchanges.json) contain only synthetic values. The `/v1` protocol major and OpenAPI revision are interface identifiers, not independent product release versions. Ship this contract with the unified release.
 
+For Cassist apps, [mandatory WSS routing](../../docs/ws-routing.md) governs
+the wire. HTTP examples, including artwork reads and bounded polling, remain
+contracts for HTTP integrations and tests, not an app path or fallback.
+
 ## Bootstrap and authority
 
 An engine installed on the LAN issues grants only through a trusted, operator-authorised local administration path. Network discovery is an address hint, never proof of engine identity or an API grant. The trusted handoff sends one UTF-8 JSON `PairingGrantEnvelope` (maximum 1 KiB) containing:
@@ -42,6 +46,10 @@ unsupported. The [library contract guide](library.md) specifies browse and searc
 scopes, typed detail, playback selection, confirmed checkpoints and artwork.
 Android, touch and TV clients use the same endpoints. The library contract does
 not change enqueue, play, seek, pause, reorder, removal or presentation semantics.
+The separate optional [live browse contract](live-browse.md) defines guarded
+non-snapshot traversal of large offset-only libraries, without weakening stable
+page guarantees. Its HTTP binding is an integration/test surface; app transport
+is separately specified and uses secure WSS with verified local preference.
 
 ## Sessions and graph edits
 

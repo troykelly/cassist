@@ -6,6 +6,11 @@ and [releases](releases.md) for versioning, deployment and publication rules.
 
 ## Audio MVP
 
+- **Mandatory [app transport](ws-routing.md): secure WebSockets, local first.**
+  Browse, search, thumbnails, control and live updates go directly to the
+  verified local engine whenever available, even for paid users. Off-network,
+  authorised remote features require Cloudflare Durable Objects with WebSocket
+  Hibernation. No cloud race, mirrored reads, REST or polling fallback.
 - Standalone Rust server/service on 64-bit Linux and macOS, including Raspberry
   Pi Zero 2 W and Pi 4/5 running 64-bit Linux. Audio first; do not design out video.
 - Require both live **input and output** for each of AES67, native RAVENNA,
@@ -49,6 +54,10 @@ and [releases](releases.md) for versioning, deployment and publication rules.
   local playground. No account required does not mean anonymous network control.
 
 ## Hosted scope
+
+Use [event-driven cloud updates](ws-routing.md#cloud-idle-cost-gate) instead of
+polling wherever applicable. An idle app socket must not trigger periodic wakes,
+database reads or gratuitous heartbeats.
 
 Cloudflare exclusively hosts cassist.app, static Cast code, management, telemetry,
 customer and support interfaces and first-party backend. Use Cloudflare Email

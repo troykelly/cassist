@@ -162,6 +162,27 @@ class ArchiveTests(unittest.TestCase):
                 selected_notices(key, manifest, row["sha256"], manifest, notices, notices,
                                  {key: dict(row, selected_texts=texts)})
 
+    def test_png_or_alternatives_do_not_expand_selectable_licenses(self):
+        from release.rights.engine import PNG_MIT_PINS
+
+        for key, (digest, declaration, text) in PNG_MIT_PINS.items():
+            other = "0BSD" if key.startswith("adler2") else "Zlib"
+            notices = {text: b"fixture MIT", "LICENSE-OTHER": b"fixture alternative"}
+            package = {"license": declaration}
+            row = {"sha256": digest, "declared": declaration, "notices": sorted(notices),
+                   "selected_texts": {"MIT": text}}
+            selected_notices(key, package, digest, package, notices, notices, {key: row})
+            for candidate, changed in (
+                    ("unknown@1.0.0", row),
+                    (key, dict(row, selected_texts={other: "LICENSE-OTHER"})),
+                    (key, dict(row, selected_texts={"MIT": "LICENSE-OTHER"})),
+                    (key, dict(row, notices=[text]))):
+                with self.assertRaises(Invalid):
+                    selected_notices(candidate, package, digest, package, notices, notices, {candidate: changed})
+            with self.assertRaises(Invalid):
+                wrong = "0" * 64
+                selected_notices(key, package, wrong, package, notices, notices, {key: dict(row, sha256=wrong)})
+
     def test_lan_alternative_is_scoped_to_exact_memchr_mit_text(self):
         key, digest, expression = engine.MEMCHR_MIT
         notices = {name: b"synthetic notice" for name in ("COPYING", "LICENSE-MIT", "UNLICENSE")}
