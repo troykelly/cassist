@@ -128,8 +128,13 @@ Accept only the PNG signature, one 13-byte IHDR (1–256 per axis, 8-bit RGB or
 RGBA, standard compression and filtering, no interlace), consecutive IDAT data
 and a final empty IEND. Check each length and CRC-32 before inflation. Reject
 ancillary data, palettes, animation and trailing bytes. Coalesce IDAT into at
-most 65,479 bytes of scratch and feed at most 256 compressed bytes per pull
-with no source prefetch. Enforce exact `(1 + width × channels) × height` bytes
+most 65,479 bytes of scratch. Feed at most 256 compressed bytes per pull
+with no source prefetch unless every block is provably stored (uncompressed).
+For that one-write shortcut require a dictionary-free zlib header, byte-aligned
+stored blocks with exact LEN/NLEN complements, exact aggregate output, and a
+final block ending immediately before Adler-32. Never infer this from the first
+block or compression level. Still run the same decoder, checksum and filter
+checks. Enforce exact `(1 + width × channels) × height` bytes
 (≤262,400 including filters), checking each row's filter 0–4 across buffers.
 Discard output as consumed. Cancel on excess or invalid data. Require clean
 stream completion, not just enough rows. No pixel array, image re-encoding or
@@ -172,12 +177,14 @@ decisions each. Values are process CPU / elapsed microseconds per decision.
 
 | Synthetic body | Baseline cold | Current cold | Baseline hit | Current hit |
 | --- | ---: | ---: | ---: | ---: |
-| 32 rows, 20,668 B | 3213 / 3209 | 3761 / 3774 | 3154 / 3188 | 3707 / 3743 |
-| 256×256 RGBA, 334 B | 178 / 211 | 1073 / 1194 | 158 / 196 | 869 / 1119 |
-| 255×64 RGBA, 65,412 B | 589 / 621 | 7826 / 11246 | 579 / 611 | 7737 / 11211 |
+| 32 rows, 20,668 B | 3213 / 3209 | 3750 / 3756 | 3154 / 3188 | 3722 / 3755 |
+| 256×256 RGBA, 334 B | 178 / 211 | 1058 / 1174 | 158 / 196 | 904 / 1114 |
+| 255×64 RGBA, 65,412 B | 589 / 621 | 1110 / 1194 | 579 / 611 | 1026 / 1116 |
 
 Both versions parse one request and check one body digest. The baseline lacks
-PNG validation. The largest encoded fixture requires 256 bounded stream writes;
-this trades CPU for smaller decompression bursts. The unchanged catalogue path
+PNG validation. With fixed 256-byte slicing (`b604909`), the largest fixture
+required 256 writes and measured 7826 / 11246 cold and 7737 / 11211 on hits.
+Proving its stored blocks reduces this to one write. Mixed or compressed
+streams still trade CPU for smaller bursts. The unchanged catalogue path
 also varied between runs, so do not treat timings as isolated codec costs.
 No I/O, engine computation, storage, billing or Cloudflare runtime is simulated.

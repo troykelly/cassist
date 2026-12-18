@@ -353,7 +353,7 @@ test('PNG framing, CRC, dimensions, split IDAT and static RGB/RGBA policy', asyn
 
 test('reject deflate errors even with valid CRC and matching proof digest', async () => {
   const valid = deflateSync(new Uint8Array(4));
-  const corrupt = valid.slice();
+  const corrupt = new Uint8Array(valid);
   corrupt[corrupt.length - 1] ^= 1;
   for (const stream of [valid.slice(0, -1), corrupt, join(valid, valid), join(valid, Uint8Array.of(0)),
     deflateSync(new Uint8Array(3)), deflateSync(new Uint8Array(5)), deflateSync(new Uint8Array(2 ** 20)),
@@ -413,4 +413,36 @@ test('authenticated legacy hit cannot release malformed PNG even with matching h
     () => { releases++; return true; }), false);
   assert.equal(releases, 0);
   assert.equal(gate.challenge(live, now), null);
+});
+
+test('only proven exact all-stored streams use a large write; native checksum and filters remain mandatory', async t => {
+  const raw = new Uint8Array(1025);
+  const ihdr = header(256, 1, 6);
+  const stored = deflateSync(raw, { level: 0 });
+  const enqueue = t.mock.method(ReadableStreamDefaultController.prototype, 'enqueue');
+  async function check(stream, accepted, fast) {
+    enqueue.mock.resetCalls();
+    await fillImage(png(ihdr, stream), accepted);
+    // Native inflate may itself enqueue output through another controller.
+    const source = enqueue.mock.calls[0].this;
+    const writes = enqueue.mock.calls.filter(call => call.this === source).map(call => call.arguments[0].length);
+    assert.ok(writes.length);
+    if (fast) assert.deepEqual(writes, [stream.length]);
+    else assert.ok(writes.every(n => n <= 256));
+  }
+  await check(stored, true, true);
+  const emptyBlock = Uint8Array.of(0, 0, 0, 255, 255);
+  await check(join(stored.subarray(0, 2), emptyBlock, stored.subarray(2)), true, true);
+  // An initial stored block is not proof that subsequent blocks are stored.
+  const mixed = join(stored.subarray(0, 2), emptyBlock, deflateSync(raw).subarray(2));
+  await check(join(mixed.subarray(0, 2), ...Array(55).fill(emptyBlock), mixed.subarray(2)), true, false);
+  for (const i of [2, 3, 5, stored.length - 1]) {
+    const bad = new Uint8Array(stored);
+    bad[i] ^= 1;
+    await check(bad, false, i === stored.length - 1);
+  }
+  await check(join(stored, Uint8Array.of(0)), false, false);
+  await check(deflateSync(new Uint8Array(1026), { level: 0 }), false, false);
+  raw[0] = 5;
+  await check(deflateSync(raw, { level: 0 }), false, true);
 });

@@ -45,17 +45,37 @@ function unpack(bytes) {
   return null;
 }
 
+// RFC 1950 + RFC 1951 §3.2.4. Only an all-stored stream can skip slicing.
+// Every stored block ends byte-aligned. Require zero padding as a conservative
+// fast-path condition; any uncertainty takes the normal bounded path instead.
+function exactStored(data, expected) {
+  if (data[0] !== 0x78 || (data[1] & 32) || (0x7800 + data[1]) % 31 !== 0) return false;
+  const end = data.length - 4; // leave Adler-32 to the standard decoder
+  for (let at = 2; at + 5 <= end;) {
+    const flags = data[at];
+    if (flags > 1) return false;
+    const len = data[at + 1] | (data[at + 2] << 8);
+    const inverse = data[at + 3] | (data[at + 4] << 8);
+    if ((len ^ inverse) !== 65535 || len > expected) return false;
+    expected -= len;
+    at += 5 + len;
+    if (flags === 1) return at === end && expected === 0;
+  }
+  return false;
+}
+
 // Standard deflate includes the zlib header and Adler-32, and must reject
 // trailing data. Never feed an entire potential bomb in one transform call.
 export async function validThumbnail(bytes, signal) {
   const image = unpack(bytes);
   if (!image) return false;
   const { compressed, stride, expected } = image;
+  const step = compressed.length > 256 && exactStored(compressed, expected) ? compressed.length : 256;
   let offset = 0, produced = 0, finished = false;
   const source = new ReadableStream({
     pull(controller) {
       if (signal.aborted) return controller.error(new Error('Cancelled'));
-      const next = Math.min(offset + 256, compressed.length);
+      const next = Math.min(offset + step, compressed.length);
       controller.enqueue(compressed.subarray(offset, next));
       offset = next;
       if (offset === compressed.length) controller.close();
