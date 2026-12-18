@@ -1,0 +1,578 @@
+use super::*;
+use crate::file_source::Error as WaveError;
+use crate::session::reservation::HandoffFence;
+use crate::{
+    aes67_sdp::{Origin, Transmit},
+    broadcast_clock::{
+        self as bc,
+        ptp::{
+            window::{packet_window, Budget},
+            Admission, Capture, Servo, Source,
+        },
+        BroadcastClock,
+    },
+    fanout::{Profile, Scope},
+    graph::{processing_graph, Change, NodeId, NodeKind, ProcessingControl, ProcessingRender},
+    processing::{Anchor, Domain, Format, Operation, Permission, Spec},
+    rtp::{Aes67Pcm, Encoding, Packet},
+    session::reservation::StreamPoll,
+};
+use crate::{
+    lan::{AccessList, LanAuthority},
+    session::{output::OutputLimits, Limits},
+    Config,
+};
+use std::{
+    cell::Cell,
+    num::{NonZeroU32, NonZeroUsize},
+    time::Duration,
+};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::PathBuf,
+    sync::atomic::AtomicUsize,
+};
+static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
+
+struct Fixture {
+    file: File,
+    path: PathBuf,
+}
+
+impl Fixture {
+    fn new(bytes: &[u8]) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "cassist-synthetic-wave-{}-{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut writer = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        writer.write_all(bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        Self { file, path }
+    }
+
+    fn open(&self) -> Result<LocalWave, WaveError> {
+        LocalWave::from_authorized_file(self.file.try_clone().unwrap())
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn chunk(out: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]) {
+    out.extend(id);
+    out.extend((payload.len() as u32).to_le_bytes());
+    out.extend(payload);
+    if !payload.len().is_multiple_of(2) {
+        out.push(0);
+    }
+}
+
+fn format(out: &mut Vec<u8>, channels: u16) {
+    let align = channels * 2;
+    let mut fmt = vec![];
+    fmt.extend(1u16.to_le_bytes());
+    fmt.extend(channels.to_le_bytes());
+    fmt.extend(48_000u32.to_le_bytes());
+    fmt.extend((48_000 * u32::from(align)).to_le_bytes());
+    fmt.extend(align.to_le_bytes());
+    fmt.extend(16u16.to_le_bytes());
+    chunk(out, b"fmt ", &fmt);
+}
+
+fn riff(chunks: Vec<u8>) -> Vec<u8> {
+    let mut wave = b"RIFF".to_vec();
+    wave.extend((4 + chunks.len() as u32).to_le_bytes());
+    wave.extend(b"WAVE");
+    wave.extend(chunks);
+    wave
+}
+
+fn wave(channels: u16, pcm: &[i16]) -> Vec<u8> {
+    let mut chunks = vec![];
+    format(&mut chunks, channels);
+    chunk(&mut chunks, b"JUNK", b"odd");
+    let data: Vec<_> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+    chunk(&mut chunks, b"data", &data);
+    riff(chunks)
+}
+
+fn session_output_at(max_block: usize, start: u64) -> SessionOutput {
+    let u = |v| NonZeroU32::new(v).unwrap();
+    let n = |v| NonZeroUsize::new(v).unwrap();
+    SessionOutput::new(
+        Limits {
+            programme: Config {
+                sample_rate: u(48_000),
+                channels: n(2),
+                max_block_frames: n(max_block),
+                history_blocks: n(8),
+                max_receivers: n(1),
+            },
+            max_fade_frames: u(4),
+            recovery_frames: u(1),
+            max_announcements: n(1),
+            max_clip_frames: n(4),
+            attack_frames: u(1),
+            release_frames: u(1),
+        },
+        OutputLimits {
+            scope: Scope {
+                domain: Domain(4),
+                permission: Permission(3),
+            },
+            history_blocks: n(4),
+        },
+        start,
+        &[Profile::l16(&[0, 1]).unwrap()],
+    )
+    .unwrap()
+}
+const START: u64 = 5280;
+const NOW: u64 = 100_000_100;
+const BUDGET: Budget = Budget {
+    min_lead_ns: 1_000_000,
+    max_lead_ns: 3_000_000,
+    wire_delay_ns: 50_000,
+    monotonic_delay_ns: 51_000,
+    read_error_ns: 11,
+};
+const SCOPE: Scope = Scope {
+    domain: Domain(4),
+    permission: Permission(3),
+};
+const SOURCE: NodeId = NodeId(1);
+const TAP: NodeId = NodeId(2);
+
+fn fixture() -> (
+    BroadcastClock,
+    Admission,
+    Owner,
+    ProcessingControl,
+    ProcessingRender,
+) {
+    let source = Source {
+        ifindex: 10.try_into().unwrap(),
+        phc_index: 0,
+        generation: 1.try_into().unwrap(),
+        domain: bc::Domain {
+            profile: bc::Profile::Aes67Ptp,
+            number: 12,
+            grandmaster: [1; 8],
+            time_base: 7,
+        },
+    };
+    let mut clock = BroadcastClock::new(bc::Config {
+        sample_rate: 48000.try_into().unwrap(),
+        min_spacing_ns: 100_000_000.try_into().unwrap(),
+        max_age_ns: 200_000_000.try_into().unwrap(),
+        horizon_frames: 4800.try_into().unwrap(),
+        max_rate_error_ppb: 1000,
+        max_error_ns: 5000.try_into().unwrap(),
+    })
+    .unwrap();
+    let ptp = Admission::arm(&mut clock, source, 0).unwrap();
+    for i in 0..2 {
+        let t = i * 100_000_000;
+        ptp.submit(
+            &mut clock,
+            t + 100,
+            Capture {
+                epoch: ptp.epoch(),
+                source,
+                servo: Servo::LockedFollower,
+                ptp_timescale: true,
+                time_traceable: true,
+                frequency_traceable: true,
+                hardware_timestamping: true,
+                before_ns: t,
+                after_ns: t + 100,
+                frame: i * 4800,
+                phc_tai_ns: 1_000_000_000 + t,
+                offset_ns: -50,
+                clock_error_ns: 100.try_into().unwrap(),
+                latch_error_ns: 50.try_into().unwrap(),
+            },
+        )
+        .unwrap();
+    }
+    let tx = Transmit::new(
+        Origin {
+            session: 1,
+            revision: 1,
+            address: "192.0.2.1".parse().unwrap(),
+        },
+        "239.1.2.3:5004".parse().unwrap(),
+        Aes67Pcm::new(Encoding::L16, 98, 48000, 2, 48).unwrap(),
+        17,
+        &mut clock,
+        ptp.epoch(),
+        NOW,
+    )
+    .unwrap();
+    let owner = Owner::new(tx, SCOPE, Profile::l16(&[0, 1]).unwrap()).unwrap();
+    let (mut control, mut render) = processing_graph(SCOPE.domain, 48).unwrap();
+    control
+        .submit(
+            0,
+            &[
+                Change::Add(SOURCE, NodeKind::Source),
+                Change::Add(TAP, NodeKind::Output),
+                Change::Connect(SOURCE, TAP),
+            ],
+            &[
+                Spec {
+                    node: SOURCE,
+                    permission: SCOPE.permission,
+                    operation: Operation::Source {
+                        format: Format {
+                            rate: 48000.try_into().unwrap(),
+                            channels: 2,
+                        },
+                        anchor: Anchor {
+                            epoch: 8,
+                            programme_frame: START,
+                            content_frame: 1,
+                        },
+                    },
+                },
+                Spec {
+                    node: TAP,
+                    permission: SCOPE.permission,
+                    operation: Operation::Output,
+                },
+            ],
+        )
+        .unwrap();
+    render.begin_block();
+    (clock, ptp, owner, control, render)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Forecast {
+    Good,
+    Replaced,
+    Stale,
+    Cancel,
+    Revoke,
+    Expired,
+    GraphDenied,
+    SourceDenied,
+    TargetDenied,
+    BindingChanged,
+}
+
+fn run(fault: Forecast) {
+    let raw: Vec<i16> = (-147..147).collect();
+    let wave = Fixture::new(&wave(2, &raw)).open().unwrap();
+    let (mut clock, ptp, owner, control, mut render) = fixture();
+    let win = packet_window(&mut clock, ptp.epoch(), NOW, START, BUDGET).unwrap();
+    let g = 1.try_into().unwrap();
+    let generations = Generations {
+        source: g,
+        target: g,
+        graph: g,
+        roster: g,
+        route: g,
+        clock: g,
+    };
+    let names = ["source", "target", "graph"];
+    let registered = Registered::new(names, &wave, &owner, (SOURCE, TAP), generations).unwrap();
+    let replacement = Registered::new(
+        names,
+        &wave,
+        &owner,
+        (SOURCE, TAP),
+        Generations {
+            route: 2.try_into().unwrap(),
+            ..generations
+        },
+    )
+    .unwrap();
+    let binding = Binding {
+        instance: [1; 16],
+        socket: [2; 16],
+    };
+    let now = ClockSample {
+        monotonic: Instant::now(),
+        unix_seconds: 1_800_000_000,
+    };
+    let deadline = now.monotonic + Duration::from_millis(20);
+    let mut authority = LanAuthority::start(now).unwrap();
+    let graphs: &[&str] = if matches!(fault, Forecast::GraphDenied) {
+        &[]
+    } else {
+        &["graph"]
+    };
+    let sources: &[&str] = if matches!(fault, Forecast::SourceDenied) {
+        &[]
+    } else {
+        &["source"]
+    };
+    let targets: &[&str] = if matches!(fault, Forecast::TargetDenied) {
+        &[]
+    } else {
+        &["target"]
+    };
+    let acl = AccessList::new(targets, sources, graphs, &[]).unwrap();
+    let grant = authority
+        .issue(now, crate::lan::Permission::Control, acl)
+        .unwrap();
+    let pair = authority
+        .redeem(
+            now,
+            &grant.secret,
+            &Secret::parse(&URL_SAFE_NO_PAD.encode([8; 32])).unwrap(),
+        )
+        .unwrap();
+    let mut sessions = Sessions::new(
+        SessionCatalog::new(&["target"], &["source"]).unwrap(),
+        binding.instance,
+    )
+    .unwrap();
+    let id = sessions
+        .control
+        .create(0, SessionAuthority::new(pair.controller_id), now.monotonic)
+        .unwrap()
+        .id
+        .clone();
+    let s = sessions
+        .control
+        .edit(
+            0,
+            Edit::Enqueue {
+                source: 0,
+                before: None,
+            },
+            now.monotonic,
+        )
+        .unwrap();
+    let entry = s.queue[0].id.clone();
+    let user = authority.authenticate(now, &pair.access_token).unwrap();
+    let revision = tag(
+        &id,
+        pair.controller_id,
+        s.revision,
+        user.binding_revision(),
+        true,
+    );
+    let captured = registered.capture(
+        &sessions,
+        &user,
+        super::Capture {
+            binding,
+            session: &id,
+            entry: &entry,
+            if_match: &revision,
+            generations,
+            now: now.monotonic,
+            deadline,
+        },
+    );
+    if matches!(
+        fault,
+        Forecast::GraphDenied | Forecast::SourceDenied | Forecast::TargetDenied
+    ) {
+        assert!(matches!(captured, Err(Problem::NotFound)));
+        return;
+    }
+    let (selected, cancel) = captured.unwrap();
+    let mut output = session_output_at(48, START);
+    let aborted = AtomicBool::new(false);
+    let fence = HandoffFence::default();
+    let mut scratch = [0.; 96];
+    let sends = Cell::new(0usize);
+    let gap = 1_100_000;
+    let mut staged = selected
+        .stage(
+            Preflight {
+                output: &mut output,
+                control: &control,
+                render: &mut render,
+                clock: &mut clock,
+                scratch: &mut scratch,
+                frame: 1,
+                cancelled: &aborted,
+                stream: StreamStart {
+                    fence: &fence,
+                    budget: BUDGET,
+                    min_gap_ns: gap.try_into().unwrap(),
+                    ssrc: 7,
+                    sequence: 65534,
+                },
+            },
+            || (now.monotonic, NOW),
+            |data| {
+                let i = sends.get();
+                assert!(i < 3);
+                let mut bytes = [0; 204];
+                bytes[..12].copy_from_slice(data.header());
+                bytes[12..].copy_from_slice(data.payload());
+                let packet = Packet::parse(&bytes).unwrap();
+                assert_eq!(packet.sequence, 65534u16.wrapping_add(i as u16));
+                assert_eq!(packet.timestamp, 48_000 + START as u32 + 17 + 48 * i as u32);
+                let expected = raw[2 + 96 * i..2 + 96 * (i + 1)]
+                    .iter()
+                    .flat_map(|s| s.to_be_bytes());
+                assert!(packet.payload.iter().copied().eq(expected));
+                sends.set(i + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(sends.get(), 0);
+    if matches!(fault, Forecast::Stale) {
+        sessions
+            .control
+            .edit(
+                0,
+                Edit::Enqueue {
+                    source: 0,
+                    before: None,
+                },
+                now.monotonic,
+            )
+            .unwrap();
+    }
+    if matches!(fault, Forecast::Revoke) {
+        assert!(authority.revoke_controller(now, pair.controller_id));
+    }
+    if matches!(fault, Forecast::Cancel) {
+        assert!(cancel.cancel());
+    }
+    let live = if matches!(fault, Forecast::Replaced) {
+        &replacement
+    } else {
+        &registered
+    };
+    let authority = std::sync::Mutex::new(authority);
+    let sessions = std::sync::Mutex::new(sessions);
+    let result = {
+        let mut guard = authority.lock().unwrap();
+        guard
+            .authenticate(now, &pair.access_token)
+            .map_err(Problem::from)
+            .and_then(|user| {
+                let sessions = sessions.try_lock().map_err(|_| Problem::RateLimited)?;
+                let current = if matches!(fault, Forecast::BindingChanged) {
+                    Binding {
+                        socket: [3; 16],
+                        ..binding
+                    }
+                } else {
+                    binding
+                };
+                staged.publish(
+                    live,
+                    &sessions,
+                    &user,
+                    current,
+                    if matches!(fault, Forecast::Expired) {
+                        deadline
+                    } else {
+                        now.monotonic
+                    },
+                )
+            })
+    };
+    let sessions = sessions.into_inner().unwrap();
+    assert_eq!(sends.get(), 0);
+    assert!(sessions.receipts.is_empty());
+    assert_eq!(
+        sessions.control.sessions[0].revision,
+        if matches!(fault, Forecast::Stale) {
+            2
+        } else {
+            1
+        }
+    );
+    if !matches!(fault, Forecast::Good) {
+        assert!(
+            match fault {
+                Forecast::Revoke | Forecast::BindingChanged =>
+                    matches!(result, Err(Problem::Unauthenticated)),
+                Forecast::Stale => matches!(result, Err(Problem::StaleRevision)),
+                Forecast::Cancel | Forecast::Expired => matches!(result, Err(Problem::Unavailable)),
+                Forecast::Replaced => matches!(result, Err(Problem::InvalidState)),
+                _ => false,
+            },
+            "{fault:?}"
+        );
+        drop(result);
+        drop(staged);
+        assert!(output.checkpoint().is_none());
+        return;
+    }
+    let mut published = result.unwrap();
+    assert!(!cancel.cancel());
+    assert_eq!(
+        published.stream.poll(&mut clock, || NOW).unwrap(),
+        StreamPoll::WaitUntil(win.earliest_ns())
+    );
+    for i in 0..3 {
+        if i != 1 {
+            let job = published.stream.request_decode().unwrap().unwrap();
+            let completed =
+                std::thread::scope(|scope| scope.spawn(|| job.decode()).join().unwrap());
+            published.stream.receive(completed).unwrap();
+        }
+        let at = win.earliest_ns() + i * gap;
+        if i > 0 {
+            assert_eq!(
+                published.stream.poll(&mut clock, || at - 1).unwrap(),
+                StreamPoll::WaitUntil(at)
+            );
+        }
+        assert_eq!(
+            published.stream.poll(&mut clock, || at).unwrap(),
+            StreamPoll::Sent
+        );
+    }
+    assert!(fence.revoke());
+    assert!(published
+        .stream
+        .poll(&mut clock, || win.earliest_ns() + 3 * gap)
+        .is_err());
+    assert_eq!(sends.get(), 3);
+    drop(published);
+    drop(staged);
+    assert!(output.checkpoint().is_none());
+}
+
+#[test]
+fn real_authorized_wav_stream_and_fail_closed_publication() {
+    for fault in [
+        Forecast::Good,
+        Forecast::Replaced,
+        Forecast::Stale,
+        Forecast::Cancel,
+        Forecast::Revoke,
+        Forecast::Expired,
+        Forecast::GraphDenied,
+        Forecast::SourceDenied,
+        Forecast::TargetDenied,
+        Forecast::BindingChanged,
+    ] {
+        run(fault);
+    }
+}
+
+#[test]
+#[ignore = "synthetic owner composition performance sample"]
+fn authorized_stream_cost_probe() {
+    let n = 100u32;
+    let before = Instant::now();
+    for _ in 0..n {
+        run(Forecast::Good);
+    }
+    println!("complete fixture mean {:?} (includes pairing, file creation, model clock, scoped decoder threads and 3 captured packets)", before.elapsed()/n);
+}

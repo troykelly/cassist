@@ -1,6 +1,8 @@
 //! Private precommit claim on the canonical stopped-session queue and authority.
-//! No playback state, receipt, publication, WSS operation or capability exists here.
-#![allow(dead_code)] // The physical owner composition is not yet installed.
+//! No LAN playback state, receipt, WSS operation or capability exists here.
+#![allow(dead_code)] // The private owner is exercised without a public dispatcher.
+
+mod authorized_stream;
 
 use super::*;
 use std::{
@@ -160,6 +162,9 @@ pub(super) struct Cancel<'a> {
     generation: u64,
 }
 impl Cancel<'_> {
+    fn is_cancelled(self) -> bool {
+        self.slot.state.load(Ordering::Acquire) == self.generation | CANCELLED
+    }
     /// True only if this precommit cancellation won; a claimed slot requires
     /// the distinct active-owner revoke fence. No recycling on cancel alone.
     pub(super) fn cancel(self) -> bool {
@@ -275,8 +280,8 @@ impl<'a> Ready<'a> {
 
 /// A linear precommit claim, NOT an accepted command. The shared references
 /// prevent dropping the two owner guards or mutating the queue while held.
-/// There is intentionally no publish function: receipt capacity, physical
-/// owner transfers and infallible canonical commit must be composed first.
+/// There is intentionally no LAN publish function: receipt capacity and
+/// infallible canonical commit must be composed first.
 #[must_use]
 pub(super) struct Claim<'a, 'owner> {
     _lease: Lease<'a>,
