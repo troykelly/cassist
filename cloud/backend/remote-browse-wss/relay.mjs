@@ -120,10 +120,12 @@ export class BrowseRelay {
     }
   }
 
-  // Trusted same-owner mutation hook. No wake or I/O when no sockets are
-  // hydrated; on a later event #init rejects stale recovery attachments.
+  // Trusted same-owner mutation event. Recover existing runtime attachments
+  // under the committed projection even if this instance has not received a
+  // socket event yet. Revocation acknowledgement follows local fencing.
   invalidateAuthority() {
-    if (!this.#initialized || !this.#deps.recoverAuthority) return;
+    if (!this.#deps.recoverAuthority) return;
+    this.#init();
     const e = this.#engine && this.#attachment(this.#engine);
     if (this.#engine && (!e || this.#deps.recoverAuthority(e) !== true)) this.#close(this.#engine);
     for (const [socket, s] of this.#sockets) {

@@ -39,13 +39,26 @@ The alias is not a bearer token. Only trusted runtime-owned attachments may
 recover already-admitted sockets, after current durable grant checks. Pending
 reads are dropped, not replayed. Updates commit before closing affected sockets
 and detaching pending work, all synchronously before local acknowledgement.
+An update can itself be the first event after eviction: rehydrate existing
+runtime attachments against the newly committed projection, deny invalid or
+pending sockets, and close revoked peers before returning the acknowledgement.
 Clock validation rejects invalid/backward samples within the live owner; a
 restart checks last persisted update/admission time, not the time of every hot
 decision. Trusted wall time must not roll back across eviction; restored data
 requires an external authority fence before reuse.
 
-Synthetic runtime + actual SQLite cost: no constructor work; lazy table check
-and one singleton SELECT on a needed first event; one conditional write per
+The private allocation lifecycle calls `provisionRelayAuthority` off-path.
+The external allocation authority selects `verified-virgin` only for an
+irreversibly fresh owner namespace; it creates the table and bound revision-0
+singleton in one transaction. `existing` reprovision validates the one row
+without writes. Neither missing singleton nor schema failure can trigger
+automatic creation/reset. A repeat virgin call fails without changing state.
+An external allocation/restore fence is essential: SQLite alone cannot
+distinguish complete storage loss from genuinely virgin storage. Never call
+the virgin path on wake or an error; a missing/corrupt owner faults closed.
+
+Synthetic runtime + actual SQLite cost: no constructor work; exactly one
+singleton SELECT on a needed first event, no DDL; one conditional write per
 new snapshot or spent upgrade. Hot dispatch and result check current owner
 authority with zero authority SQL, absolute expiry, and the original monotonic
 deadline. The relay verifies exact socket/ticket correlation in the same

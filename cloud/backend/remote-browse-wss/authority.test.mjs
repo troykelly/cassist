@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { createAuthorizedBrowseRelay } from './authority.mjs';
+import { createAuthorizedBrowseRelay, provisionRelayAuthority } from './authority.mjs';
 
 const id = key => `synthetic_opaque_${key}`;
 const instance = 'synthetic_engine_instance';
@@ -14,7 +14,7 @@ const app = (rev,key,overrides) => ({authority:id(`principal_${key}`),lease:leas
 const a=app(1,'a'), b=app(1,'b'), e=engine(1);
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve=r; }); return {resolve,promise}; };
 
-function fixture(overrides) {
+function fixture(overrides, {provision = true} = {}) {
   const scope = {environment:id('environment'),tenant:id('tenant'),registration:id('registration'),route:id('route'),...overrides};
   const clock = {wall:100,mono:100};
   const db = new DatabaseSync(':memory:');
@@ -48,6 +48,11 @@ function fixture(overrides) {
     encodeEngineRequest:({id,op})=>JSON.stringify({type:'private-read',id,op}),
     decodeEngine:JSON.parse,
   };
+  const provisionOwner = lifecycle => provisionRelayAuthority(storage,scope,clock.wall,lifecycle);
+  if (provision) {
+    assert.equal(provisionOwner('verified-virgin'),true);
+    queries.length=0;
+  }
   let owner=createAuthorizedBrowseRelay(ctx,ports);
   const event=(revision,engine,apps)=>({...scope,revision,engine,apps});
   const apply=(...args)=>owner.applyVerified(event(...args));
@@ -63,7 +68,7 @@ function fixture(overrides) {
   const reply=(s,id)=>owner.relay.webSocketMessage(s,JSON.stringify({type:'private-result',id,body:{engineInstance:instance,permission:'read',
     features:{sessionControl:'available',queueEditing:'available',seek:'available',presentationEvidence:'available',graphEditing:'available'},
     targetSetIds:[],maxSessions:1,maxQueueEntries:1,graphIds:[]}}));
-  return {scope,clock,db,queries,counts,sockets,ctx,ports,open,upgrade,apply,event,read,reply,
+  return {scope,clock,db,queries,counts,sockets,ctx,ports,open,upgrade,apply,event,read,reply,provisionOwner,
     get owner(){return owner;}, restart(){owner=createAuthorizedBrowseRelay(ctx,ports);}, fail(){failWrites=true;}};
 }
 
@@ -84,7 +89,7 @@ test('verified independent legs, burn-on-upgrade, no credentials in attachments 
   assert.equal(Object.hasOwn(client.attachment,'device'),false);
   assert.equal(Object.hasOwn(client.attachment,'session'),false);
   assert.equal(Object.hasOwn(server.attachment,'connection'),false);
-  assert.deepEqual(f.queries,['CREATE','SELECT','INSERT','UPDATE','UPDATE']);
+  assert.deepEqual(f.queries,['SELECT','UPDATE','UPDATE','UPDATE']);
   f.queries.length=0;
   await f.read(client,1); await f.reply(server,1);
   assert.equal(client.sent.at(-1).type,'result');
@@ -116,7 +121,7 @@ test('revocation commits before close and drops only exact grants; restart canno
   await f.read(other,2);
   assert.equal(client.closed,true);
   await f.reply(server,3); assert.equal(other.sent.at(-1).id,2);
-  assert.deepEqual(f.queries,['CREATE','SELECT']);
+  assert.deepEqual(f.queries,['SELECT']);
   assert.equal((await f.upgrade('app',b)).status,403);
   const renewed=app(3,'a'); assert.equal(f.apply(3,e,[renewed,b]),'applied');
   assert.ok(await f.open('app',renewed));
@@ -163,4 +168,71 @@ test('a verifier suspended across committed revocation cannot allocate new socke
   assert.equal(f.apply(2,e,[]),'applied');
   release.resolve(); assert.equal((await pending).status,403);
   assert.equal(f.counts.accepted,1);
+});
+
+test('off-path lifecycle only: never recover a missing or corrupt owner by inserting a new highwater', async () => {
+  const f=fixture(undefined,{provision:false});
+  assert.deepEqual(f.queries,[]);
+  assert.equal(f.apply(1,e,[a]),'denied'); // Missing schema; no DDL.
+  assert.deepEqual(f.queries,['SELECT']);
+  assert.equal(f.provisionOwner('existing'),false);
+  assert.equal(f.provisionOwner('verified-virgin'),true);
+  assert.equal(f.apply(1,e,[a]),'denied'); // Fault latched until explicit new owner.
+  f.restart();
+  assert.equal(f.apply(1,e,[a]),'applied');
+  const server=await f.open('engine',e);
+  const client=await f.open('app',a);
+  const state=f.db.prepare('SELECT * FROM browse_authority').get();
+  assert.equal(f.provisionOwner('existing'),true);
+  assert.equal(f.provisionOwner('verified-virgin'),false);
+  assert.deepEqual(f.db.prepare('SELECT * FROM browse_authority').get(),state);
+  f.restart(); f.queries.length=0;
+  assert.equal((await f.upgrade('app',a)).status,403); // Spent survives.
+  assert.deepEqual(f.queries,['SELECT']);
+  await f.read(client,1); await f.reply(server,1);
+  assert.equal(client.sent.at(-1).id,1);
+  assert.deepEqual(f.queries,['SELECT']);
+  // Destroy singleton without dropping table: neither lifecycle path can reset it.
+  f.db.exec('DELETE FROM browse_authority');
+  f.restart(); f.queries.length=0;
+  assert.equal(f.apply(2,e,[a]),'denied');
+  assert.deepEqual(f.queries,['SELECT']);
+  assert.equal(f.provisionOwner('existing'),false);
+  assert.equal(f.provisionOwner('verified-virgin'),false);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM browse_authority').get().n,0);
+  const corrupt=fixture(); assert.equal(corrupt.apply(1,e,[a]),'applied');
+  corrupt.db.exec("UPDATE browse_authority SET projection = 'not-json'");
+  corrupt.restart(); corrupt.queries.length=0;
+  assert.equal(corrupt.apply(2,e,[]),'denied');
+  assert.deepEqual(corrupt.queries,['SELECT']);
+  assert.equal(corrupt.provisionOwner('existing'),false);
+});
+
+test('first event after eviction can be revocation and fences hibernated peers before acknowledgement', async () => {
+  const f=fixture(); assert.equal(f.apply(1,e,[a,b]),'applied');
+  const server=await f.open('engine',e), client=await f.open('app',a), other=await f.open('app',b);
+  f.restart(); f.queries.length=0;
+  assert.equal(f.apply(2,e,[b]),'applied');
+  assert.equal(client.closed,true);
+  assert.equal(other.closed,undefined);
+  assert.equal(server.closed,undefined);
+  assert.deepEqual(f.queries,['SELECT','UPDATE']);
+  await f.read(other,1); await f.reply(server,1);
+  assert.equal(other.sent.at(-1).type,'result');
+  assert.deepEqual(f.queries,['SELECT','UPDATE']);
+  f.restart();
+  assert.equal(f.apply(3,null,[]),'applied');
+  assert.equal(server.closed,true); assert.equal(other.closed,true);
+});
+
+test('duplicate after commit but before socket close completes local revocation', async () => {
+  const f=fixture(); assert.equal(f.apply(1,e,[a,b]),'applied');
+  const server=await f.open('engine',e), client=await f.open('app',a), other=await f.open('app',b);
+  assert.equal(f.apply(2,e,[b]),'applied');
+  // Model an already committed update and pre-close hibernation metadata.
+  client.closed=false;
+  f.restart(); f.queries.length=0;
+  assert.equal(f.apply(2,e,[b]),'duplicate');
+  assert.equal(client.closed,true); assert.equal(other.closed,undefined); assert.equal(server.closed,undefined);
+  assert.deepEqual(f.queries,['SELECT']);
 });

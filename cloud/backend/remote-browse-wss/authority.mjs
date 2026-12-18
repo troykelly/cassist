@@ -3,10 +3,10 @@ import { BrowseRelay } from './relay.mjs';
 
 const MAX_APPS = 16;
 const STATE_LIMIT = 24576;
-const INIT = `CREATE TABLE IF NOT EXISTS browse_authority (
+const INIT = `CREATE TABLE browse_authority (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   environment TEXT NOT NULL, tenant TEXT NOT NULL, registration TEXT NOT NULL, route TEXT NOT NULL,
-  revision INTEGER NOT NULL CHECK (revision > 0), observed_at INTEGER NOT NULL CHECK (observed_at > 0),
+  revision INTEGER NOT NULL CHECK (revision >= 0), observed_at INTEGER NOT NULL CHECK (observed_at > 0),
   projection TEXT NOT NULL CHECK (length(projection) <= ${STATE_LIMIT}),
   consumed TEXT NOT NULL CHECK (length(consumed) <= 2048)) STRICT`;
 const LOAD = `SELECT environment, tenant, registration, route, revision, observed_at AS observedAt, projection, consumed
@@ -15,6 +15,7 @@ const keys = ['environment','tenant','registration','route'];
 const opaque = x => typeof x === 'string' && /^[A-Za-z0-9_-]{16,96}(?![\s\S])/.test(x);
 const instance = x => typeof x === 'string' && /^[A-Za-z0-9_-]{1,64}(?![\s\S])/.test(x);
 const natural = x => Number.isSafeInteger(x) && x > 0;
+const sequence = x => Number.isSafeInteger(x) && x >= 0;
 const shape = (x, fields) => x && typeof x === 'object' && Object.keys(x).length === fields.length && fields.every(k => Object.hasOwn(x,k));
 const appFields = ['authority','lease','device','session','member','role','deviceApproved','sessionLive','paid','optedIn','canRead','expires'];
 const engineFields = ['authority','lease','generation','instance','connection','registered','attested','expires'];
@@ -43,6 +44,45 @@ function validateProjection(value, revision) {
   return {engine:canonical(engine,engineFields), apps:apps.map(app=>canonical(app,appFields)).sort((a,b)=>a.lease < b.lease ? -1 : 1)};
 }
 
+const leaseSet = value => new Set([value.engine?.lease,...value.apps.map(app=>app.lease)]);
+function decodeOwner(rows, scope) {
+  const row = rows[0];
+  if (rows.length !== 1 || !same(scope,row) || !sequence(row.revision) || !natural(row.observedAt) ||
+      typeof row.projection !== 'string' || row.projection.length > STATE_LIMIT ||
+      typeof row.consumed !== 'string' || row.consumed.length > 2048) throw Error('invalid persisted owner');
+  const parsed = validateProjection(JSON.parse(row.projection),row.revision);
+  if (!parsed || JSON.stringify(parsed) !== row.projection) throw Error('invalid persisted projection');
+  const used = JSON.parse(row.consumed);
+  const leases = leaseSet(parsed);
+  if (!Array.isArray(used) || used.length > MAX_APPS + 1 || !used.every(x=>opaque(x) && leases.has(x)) ||
+      new Set(used).size !== used.length || JSON.stringify(used) !== row.consumed) throw Error('invalid persisted use');
+  return {row,parsed,used:new Set(used)};
+}
+
+/** Off-path lifecycle only. The trusted allocator chooses virgin allocation
+ * or existing-owner verification before invocation. A virgin allocation MUST
+ * be independently fenced against prior use/restore; table absence is not
+ * such proof. Never infer virgin status from a read error or missing row. */
+export function provisionRelayAuthority(storage, scope, now, lifecycle) {
+  if (!shape(scope,keys) || !keys.every(k=>opaque(scope[k])) || !natural(now) ||
+      !['verified-virgin','existing'].includes(lifecycle)) return false;
+  const sql = (query,...params) => storage.sql.exec(query,...params).toArray();
+  try {
+    return storage.transactionSync(() => {
+      if (lifecycle === 'verified-virgin') {
+        // No IF NOT EXISTS: even a lost singleton in an existing table
+        // must never enter the initial epoch again.
+        sql(INIT);
+        const rows = sql(`INSERT INTO browse_authority VALUES (1, ?, ?, ?, ?, 0, ?, ?, '[]') RETURNING revision`,
+          ...keys.map(k=>scope[k]),now,JSON.stringify({engine:null,apps:[]}));
+        if (rows.length !== 1) throw Error('initialization failed');
+      }
+      const {row} = decodeOwner(sql(LOAD),scope);
+      return now >= row.observedAt;
+    });
+  } catch { return false; }
+}
+
 // Private same-DO composition. applyVerified is an internal control-plane
 // port, not an event verifier or an RPC handler. Upstream serializes all
 // verified effects into complete snapshots for this one fixed registration.
@@ -55,7 +95,6 @@ export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgra
   let loaded = false, fault = false, locked = false, last = 0, lastMono = 0, revision = 0, observedAt = 0;
   let projection = {engine:null,apps:[]}, encoded = JSON.stringify(projection), grants = new Map(), consumed = new Set();
   const sql = (query,...params) => storage.sql.exec(query,...params).toArray();
-  const leaseSet = value => new Set([value.engine?.lease,...value.apps.map(app=>app.lease)]);
   function install(value, rev, at, blob, used) {
     projection = value; revision = rev; observedAt = at; encoded = blob;
     grants = new Map(projection.apps.map(app=>[app.lease,app]));
@@ -65,19 +104,8 @@ export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgra
     if (fault) return false;
     if (loaded) return true;
     try {
-      const row = storage.transactionSync(() => { sql(INIT); return sql(LOAD)[0]; });
-      if (row) {
-        if (!same(scope,row) || !natural(row.revision) || !natural(row.observedAt) ||
-            typeof row.projection !== 'string' || row.projection.length > STATE_LIMIT ||
-            typeof row.consumed !== 'string' || row.consumed.length > 2048) throw Error('invalid persisted owner');
-        const parsed = validateProjection(JSON.parse(row.projection),row.revision);
-        if (!parsed || JSON.stringify(parsed) !== row.projection) throw Error('invalid persisted projection');
-        const used = JSON.parse(row.consumed);
-        const leases = leaseSet(parsed);
-        if (!Array.isArray(used) || used.length > MAX_APPS + 1 || !used.every(x=>opaque(x) && leases.has(x)) ||
-            new Set(used).size !== used.length || JSON.stringify(used) !== row.consumed) throw Error('invalid persisted use');
-        install(parsed,row.revision,row.observedAt,row.projection,new Set(used));
-      }
+      const {row,parsed,used} = decodeOwner(sql(LOAD),scope);
+      install(parsed,row.revision,row.observedAt,row.projection,used);
       loaded = true;
       return true;
     } catch { fault = true; return false; }
@@ -160,11 +188,19 @@ export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgra
     if (locked || !shape(event,[...keys,'revision','engine','apps']) || !same(scope,event) || !natural(event.revision)) return 'denied';
     try {
       const next = validateProjection({engine:event.engine,apps:event.apps},event.revision);
-      if (!next || !load()) return 'denied';
+      if (!next) return 'denied';
+      if (!load()) { relay.invalidateAuthority(); return 'denied'; }
       const now = clock();
       if (now === null || event.revision < revision) return 'denied';
       const blob = JSON.stringify(next);
-      if (event.revision === revision) return blob === encoded ? 'duplicate' : 'denied';
+      if (event.revision === revision) {
+        if (blob !== encoded) return 'denied';
+        // A previous process may have committed but not completed local
+        // invalidation. Repeat the fence before acknowledging the replay.
+        locked = true;
+        try { relay.invalidateAuthority(); return 'duplicate'; }
+        finally { locked = false; }
+      }
       // Old grants may survive an unrelated event, but never change or return
       // after removal. New grants belong to the newly committed sequence.
       const engineChanged = JSON.stringify(projection.engine) !== JSON.stringify(next.engine);
@@ -176,11 +212,9 @@ export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgra
       locked = true;
       try {
         storage.transactionSync(() => {
-          const rows = revision ? sql(`UPDATE browse_authority SET revision = ?, observed_at = ?, projection = ?, consumed = ?
+          const rows = sql(`UPDATE browse_authority SET revision = ?, observed_at = ?, projection = ?, consumed = ?
             WHERE singleton = 1 AND revision = ? AND consumed = ? RETURNING revision`,
-          event.revision,now,blob,JSON.stringify([...used]),revision,JSON.stringify([...consumed]))
-            : sql(`INSERT INTO browse_authority VALUES (1, ?, ?, ?, ?, ?, ?, ?, '[]') RETURNING revision`,
-              ...keys.map(k=>scope[k]),event.revision,now,blob);
+          event.revision,now,blob,JSON.stringify([...used]),revision,JSON.stringify([...consumed]));
           if (rows.length !== 1) throw Error('authority owner changed');
         });
         install(next,event.revision,now,blob,used);
