@@ -1,4 +1,4 @@
-# Local HTTPS pairing transport
+# Local HTTPS pairing and native app transport
 
 `cassist_engine::lan_service::LocalService` owns one pre-bound TCP listener, one
 provisioned TLS identity, and one [process-local authority](lan.md). It serves
@@ -10,7 +10,7 @@ account, media, outbound request, multicast discovery, or browser surface.
 ## Opt-in stopped sessions
 
 `start_with_sessions` additionally takes immutable, engine-resolved target and
-source IDs. Base `start` still serves only pairing and capabilities. The
+source IDs. Base `start` has no stopped-session routes. The
 process-local control owner stores actual stopped session intent and a bounded
 queue; it does not instantiate a PCM owner, reserve outputs, or invoke a source.
 List, snapshot, stopped status, change pages, create, retire, and queue edits
@@ -82,15 +82,16 @@ most eight accepted connections can have application work concurrently, and at
 most 32 are accepted in any rolling second. Excess demand waits in the bounded
 OS listen backlog; transport errors/timeouts are possible without an HTTP
 reply. There is no unbounded application accept queue. A five-second monotonic
-deadline covers each accepted socket through handshake, request, response, and
-TLS shutdown, including partial messages. Idle authority maintenance runs once
+deadline covers TLS and HTTP including the upgrade response; ordinary HTTP also
+finishes its response and TLS shutdown in this budget. Idle authority maintenance runs once
 per second. Shutdown stops accept, drops the listener, cancels the connection
 tasks, and joins the worker. Time limits bound application work; they are not
 real-time OS scheduling guarantees or upstream network protections.
 
 Rustls offers TLS 1.3/1.2 with a full handshake on each connection, no session
 storage, tickets, or early data. HTTP/1.1 uses one request per connection. No
-keep-alive, pipelining, chunked uploads, compression, proxying, or upgrades.
+keep-alive, pipelining, chunked uploads, compression, or proxying. The only
+upgrade is the native app endpoint described below.
 The parser limits a header to 8 KiB, 32 fields, and a 1 KiB target. It requires
 CRLF, origin-form target, exactly one matching Host, and unambiguous lengths.
 The implemented pairing request is closed UTF-8 JSON, limited to 4 KiB. Two
@@ -114,6 +115,41 @@ local exposure qualification, discovery, client protected storage, complete
 playback-backed session lifecycle, graph authorization and replay, client reconnect/resnapshot,
 and real-client/physical-Pi acceptance. No product-wide v1 conformance claim.
 
+## Native app WSS
+
+Native clients can upgrade `GET /v1/app` over the same listener and identity
+with subprotocol `cassist.app.v1`. They must independently verify the pinned
+TLS identity before sending their paired Bearer header. The server rejects
+missing or duplicate credentials, compression/extension offers, mixed
+subprotocols, and HTTP body framing. It sends one `hello` and implements only
+`engine.capabilities` with the same response body and access as HTTPS. Library
+reads are not enabled. There are no events, mutations, relay, or automatic
+fallback to HTTP or another origin.
+
+Two sockets globally and one per controller can be upgraded, with one active
+request per socket. No requests wait for capacity. Idle sockets close after 60
+seconds without application traffic. The control owner fences each binding;
+local revocation or binding replacement wakes and closes an affected socket.
+Controller monotonic expiry has a one-shot deadline. Existing authority
+maintenance can also invalidate expired bindings; there is no periodic
+per-socket backend or authentication call. A nonblocking TLS write poll is
+ordered under the control authority lock and rechecks expiry, binding, and
+request deadline; no guard persists across a pending write. A result that
+cannot be sent immediately closes the connection instead of queuing it.
+
+The codec reassembles one message (8 KiB maximum including all fragments).
+Request JSON has a 4 KiB raw body cap, depth 32, and at most 2,048 value nodes.
+The input adapter timestamps the first decrypted byte, exposes no read-ahead
+to the codec, and caps framing at five seconds and 16 KiB wire bytes per
+message, including interleaved control frames. This deliberately trades CPU
+for deterministic timestamps without a competing frame parser; a TLS read
+can still buffer a record, not make one kernel call per byte. A socket closes
+after more than 32 delivered messages in a one-second window. The write codec
+cap is 68 KiB plus 256 framing bytes; actual capability replies are bounded by
+the compact fixed schema and the 64-target catalogue. No render objects,
+workers, or media allocations are added. These protocol limits do not include
+TLS record storage or kernel socket buffers.
+
 ## Third-party review
 
 Locked runtime libraries include rustls 0.23.49 (Apache-2.0, MIT or ISC),
@@ -126,6 +162,11 @@ and untrusted 0.9.0 use ISC. `httparse`, `serde`, `serde_json`, `idna`,
 several support/data crates use Unicode-3.0; `unicode-ident` includes Unicode
 terms in addition to its selectable source license. `memchr` may use MIT;
 `zmij` is MIT. `rcgen` (MIT or Apache-2.0) is only for synthetic test keys.
+The raw WebSocket codec pins `tokio-tungstenite` and `tungstenite` 0.30.0,
+with TLS, compression and their HTTP upgrade features disabled. Ring's existing
+SHA-1 primitive is used only for the RFC 6455 upgrade challenge, not identity
+or bearer authentication. The codec logs frame data at trace level upstream;
+the engine compiles its entire `log` facade out and asserts that configuration.
 Enumerate the final target closure and supply original applicable license and
 copyright texts before an executable release. This branch does not publish an
 artifact or change release authority.

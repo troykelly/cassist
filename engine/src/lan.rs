@@ -673,12 +673,22 @@ impl LanAuthority {
             .ok_or(AccessError::Unauthenticated)?;
         Ok(Authenticated(&self.controllers[index]))
     }
+
+    pub(crate) fn has_binding(&self, id: ControllerId, revision: u64) -> bool {
+        self.controllers
+            .iter()
+            .any(|c| c.id == id && c.binding_revision == revision)
+    }
 }
 
 /// Valid only under the same authority lock and clock sample as authentication.
 pub(crate) struct Authenticated<'a>(&'a Controller);
 
 impl Authenticated<'_> {
+    pub(crate) fn deadline(&self) -> Instant {
+        self.0.deadline
+    }
+
     pub(crate) fn binding_revision(&self) -> u64 {
         self.0.binding_revision
     }

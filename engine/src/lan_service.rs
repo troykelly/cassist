@@ -7,6 +7,7 @@
 mod http;
 mod identity;
 mod sessions;
+mod ws;
 
 use self::{http::Problem, identity::Identity};
 use crate::lan::{
@@ -60,6 +61,7 @@ struct State {
     instance: String,
     authority: Mutex<LanAuthority>,
     sessions: Option<Mutex<sessions::Sessions>>,
+    app: ws::Registry,
 }
 
 impl State {
@@ -138,6 +140,7 @@ impl LocalService {
                     .and_then(LanAuthority::start)
                     .map_err(|_| io::Error::other("local authority initialization failed"))?,
             ),
+            app: ws::Registry::default(),
         });
         listener.set_nonblocking(true)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -198,13 +201,21 @@ impl LocalService {
     /// Trusted process owner only. Also revokes a controller whose reply was lost.
     pub fn revoke_grant(&self, id: GrantId) -> Result<bool, PairingError> {
         let mut authority = self.state.authority()?;
-        Ok(authority.revoke_grant_immediately(id))
+        let revoked = authority.revoke_grant_immediately(id);
+        self.state
+            .app
+            .invalidate(|id, revision| !authority.has_binding(id, revision));
+        Ok(revoked)
     }
 
     /// Trusted process owner only. Does not stop playback.
     pub fn revoke_controller(&self, id: ControllerId) -> Result<bool, PairingError> {
         let mut authority = self.state.authority()?;
-        Ok(authority.revoke_controller_immediately(id))
+        let revoked = authority.revoke_controller_immediately(id);
+        self.state
+            .app
+            .invalidate(|id, revision| !authority.has_binding(id, revision));
+        Ok(revoked)
     }
 
     /// Trusted process owner only. Changes both the current ACL and the
@@ -220,7 +231,11 @@ impl LocalService {
             .authority()
             .map_err(|_| crate::lan::AccessError::Unavailable)?;
         let now = ClockSample::now().map_err(|_| crate::lan::AccessError::Unavailable)?;
-        authority.replace_binding(now, id, permission, acl)
+        let result = authority.replace_binding(now, id, permission, acl);
+        self.state
+            .app
+            .invalidate(|id, revision| !authority.has_binding(id, revision));
+        result
     }
 
     /// Trusted engine owner only. Sharing never bypasses current resource ACLs
@@ -293,11 +308,14 @@ async fn run(
             biased;
             _ = &mut stop => break,
             _ = maintenance.tick() => {
-                if let Ok(mut authority) = state.authority() {
-                    if let Ok(now) = ClockSample::now() {
-                        let _ = authority.maintain(now);
-                    }
-                }
+                match (state.authority(), ClockSample::now()) {
+                    (Ok(mut authority), Ok(now))
+                        if state.identity.valid_at(now.unix_seconds) => {
+                            let invalid = authority.maintain(now).is_err();
+                            state.app.invalidate(|id, revision| invalid || !authority.has_binding(id, revision));
+                        }
+                    _ => state.app.invalidate(|_, _| true),
+                };
             }
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
                 result.map_err(|_| io::Error::other("local connection task failed"))?;
@@ -315,12 +333,18 @@ async fn run(
                 let tls = tls.clone();
                 let state = Arc::clone(&state);
                 tasks.spawn(async move {
-                    let _ = time::timeout_at(accepted + CONNECTION_DEADLINE, async {
-                        let Ok(mut stream) = tls.accept(socket).await else { return };
+                    let result = time::timeout_at(accepted + CONNECTION_DEADLINE, async {
+                        let Ok(mut stream) = tls.accept(socket).await else { return None };
                         if state.identity.accepts_sni(stream.get_ref().1.server_name()) {
-                            let _ = http::serve(&mut stream, &state).await;
+                            if let Ok(Some(admission)) = http::serve(&mut stream, &state).await {
+                                return Some((stream, admission));
+                            }
                         }
+                        None
                     }).await;
+                    if let Ok(Some((stream, admission))) = result {
+                        ws::serve(stream, &state, admission).await;
+                    }
                 });
             }
         }
