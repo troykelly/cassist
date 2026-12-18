@@ -28,11 +28,27 @@ use x509_parser::parse_x509_certificate;
 const NONCE: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const DIFFERENT_NONCE: &str = "BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
+#[cfg(target_os = "linux")]
+#[path = "lan_service/foreground.rs"]
+mod foreground;
+
 struct Fixture {
     service: LocalService,
+    peer: Peer,
+}
+
+struct Peer {
     address: SocketAddr,
     leaf: CertificateDer<'static>,
     client: Arc<ClientConfig>,
+}
+
+impl std::ops::Deref for Fixture {
+    type Target = Peer;
+
+    fn deref(&self) -> &Peer {
+        &self.peer
+    }
 }
 
 struct CountedSocket {
@@ -91,22 +107,30 @@ fn setup_with_catalogs(
     let service =
         LocalService::start_with_catalogs(listener, &origin, leaf.clone(), key, catalog, library)
             .unwrap();
-    let mut roots = RootCertStore::empty();
-    roots.add(leaf.clone()).unwrap();
-    #[allow(deprecated, reason = "match the server's classical provider")]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut client = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    client.alpn_protocols = vec![b"http/1.1".to_vec()];
-    client.resumption = Resumption::disabled();
     Fixture {
         service,
-        address,
-        leaf,
-        client: Arc::new(client),
+        peer: Peer::new(address, leaf),
+    }
+}
+
+impl Peer {
+    fn new(address: SocketAddr, leaf: CertificateDer<'static>) -> Self {
+        let mut roots = RootCertStore::empty();
+        roots.add(leaf.clone()).unwrap();
+        #[allow(deprecated, reason = "match the server's classical provider")]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut client = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client.alpn_protocols = vec![b"http/1.1".to_vec()];
+        client.resumption = Resumption::disabled();
+        Self {
+            address,
+            leaf,
+            client: Arc::new(client),
+        }
     }
 }
 
@@ -120,7 +144,7 @@ fn acl() -> AccessList {
     .unwrap()
 }
 
-impl Fixture {
+impl Peer {
     fn peer(
         &self,
         host: &str,
@@ -282,20 +306,20 @@ fn app_head(token: &Value) -> String {
     )
 }
 
-fn app_connect(f: &Fixture, token: &Value) -> AppClient {
+fn app_connect(f: &Peer, token: &Value) -> AppClient {
     app_connect_watch(f, token, false)
 }
 
-fn app_connect_watch(f: &Fixture, token: &Value, watch: bool) -> AppClient {
+fn app_connect_watch(f: &Peer, token: &Value, watch: bool) -> AppClient {
     app_connect_offer(f, token, watch, watch)
 }
 
-fn app_connect_offer(f: &Fixture, token: &Value, offer: bool, echo: bool) -> AppClient {
+fn app_connect_offer(f: &Peer, token: &Value, offer: bool, echo: bool) -> AppClient {
     app_connect_extensions(f, token, offer, echo, false, false)
 }
 
 fn app_connect_extensions(
-    f: &Fixture,
+    f: &Peer,
     token: &Value,
     offer: bool,
     echo: bool,
@@ -312,7 +336,7 @@ fn app_connect_extensions(
 }
 
 fn app_connect_headers(
-    f: &Fixture,
+    f: &Peer,
     token: &Value,
     (offer, echo): (bool, bool),
     (commands, command_echo): (bool, bool),
@@ -920,7 +944,7 @@ fn tls_pair_bearer_and_revocation_on_loopback() {
         .request(&head, &payload)
         .problem(403, "invalid_pairing_grant", "Invalid pairing grant");
     fixture.service.shutdown().unwrap();
-    assert!(TcpStream::connect(fixture.address).is_err());
+    assert!(TcpStream::connect(fixture.peer.address).is_err());
 }
 
 #[test]
@@ -1045,7 +1069,7 @@ fn closes_slow_peers_by_absolute_deadline_and_cancels_on_shutdown() {
     let start = Instant::now();
     fixture.service.shutdown().unwrap();
     assert!(start.elapsed() < Duration::from_secs(2));
-    assert!(TcpStream::connect(fixture.address).is_err());
+    assert!(TcpStream::connect(fixture.peer.address).is_err());
 }
 
 #[test]
@@ -1099,7 +1123,7 @@ fn measure_lan_service_overhead() {
         );
     }
     fixture.service.shutdown().unwrap();
-    assert!(TcpStream::connect(fixture.address).is_err());
+    assert!(TcpStream::connect(fixture.peer.address).is_err());
 }
 
 #[test]
