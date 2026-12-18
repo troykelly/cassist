@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cassist local control API",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "description": "Contract only; no service is included. Conformance requires both schema validation and semantic validation of every value, including raw HTTP and generated-client decoded values. Reject invalid IDs and data before use. Enforce resource identity against the requested path (and creation Location against receipt), unique queue IDs and active-entry membership, an increasing programme frame interval using exact integer comparison, evidence generation matching now-playing selection and current evidence matching the control snapshot/revision, and unique ordered cursor events exclusive of the request cursor with correct nextCursor. Validate the complete accepted graph for node identity, input arity and absence of cycles. Validate canonical origin and pin trust independently of transport discovery before using a grant. Generated data models alone do not guarantee these checks. See README.md for reference validators, TLS trust, authorization, ordering and retry semantics."
   },
   "servers": [
@@ -596,6 +596,82 @@
           "503": {"$ref": "#/components/responses/LibraryRead503"}
         }
       }
+    },
+    "/v1/library/items/{itemId}/browse-options": {
+      "get": {
+        "operationId": "getFacetBrowseOptions",
+        "summary": "Read browse capabilities for one scope and media kind",
+        "parameters": [
+          {"$ref": "#/components/parameters/LibraryItemId"},
+          {"$ref": "#/components/parameters/FacetMediaKindQuery"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful scoped read.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/FacetBrowseOptions"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "404": {"$ref": "#/components/responses/Problem404"},
+          "409": {"$ref": "#/components/responses/LibraryRead409"},
+          "413": {"$ref": "#/components/responses/Problem413"},
+          "429": {"$ref": "#/components/responses/LibraryRead429"},
+          "503": {"$ref": "#/components/responses/LibraryRead503"}
+        }
+      }
+    },
+    "/v1/library/browse": {
+      "post": {
+        "operationId": "browseLibraryFacet",
+        "summary": "Read a typed browse page without changing state",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/FacetBrowseRequest"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Successful scoped read.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/FacetBrowsePage"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "404": {"$ref": "#/components/responses/Problem404"},
+          "409": {"$ref": "#/components/responses/LibraryRead409"},
+          "410": {"$ref": "#/components/responses/Problem410"},
+          "413": {"$ref": "#/components/responses/Problem413"},
+          "415": {"$ref": "#/components/responses/Problem415"},
+          "429": {"$ref": "#/components/responses/LibraryRead429"},
+          "503": {"$ref": "#/components/responses/LibraryRead503"}
+        }
+      }
+    },
+    "/v1/library/facet-values": {
+      "post": {
+        "operationId": "listLibraryFacetValues",
+        "summary": "Read values of one scoped browse facet",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/FacetValuesRequest"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Successful scoped read.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/FacetValuesPage"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "404": {"$ref": "#/components/responses/Problem404"},
+          "409": {"$ref": "#/components/responses/LibraryRead409"},
+          "410": {"$ref": "#/components/responses/Problem410"},
+          "413": {"$ref": "#/components/responses/Problem413"},
+          "415": {"$ref": "#/components/responses/Problem415"},
+          "429": {"$ref": "#/components/responses/LibraryRead429"},
+          "503": {"$ref": "#/components/responses/LibraryRead503"}
+        }
+      }
     }
   },
   "components": {
@@ -679,6 +755,12 @@
         "required": false,
         "schema": {"$ref": "#/components/schemas/Cursor"},
         "description": "Exclusive cursor from this exact library page scope."
+      },
+      "FacetMediaKindQuery": {
+        "name": "mediaKind",
+        "in": "query",
+        "required": true,
+        "schema": {"$ref": "#/components/schemas/FacetMediaKind"}
       }
     },
     "headers": {
@@ -868,7 +950,8 @@
               "seek": {"$ref": "#/components/schemas/FeatureState"},
               "presentationEvidence": {"$ref": "#/components/schemas/FeatureState"},
               "graphEditing": {"$ref": "#/components/schemas/FeatureState"},
-              "providerLibrary": {"$ref": "#/components/schemas/FeatureState"}
+              "providerLibrary": {"$ref": "#/components/schemas/FeatureState"},
+              "libraryFacets": {"$ref": "#/components/schemas/FeatureState"}
             },
             "maxProperties": 32
           },
@@ -1991,6 +2074,177 @@
           "sourceId": {"$ref": "#/components/schemas/Id"}
         },
         "required": ["itemId", "sourceId"],
+        "additionalProperties": false
+      },
+      "FacetMediaKind": {
+        "type": "string",
+        "enum": ["movie", "series", "season", "episode", "album", "artist", "song", "audiobook", "podcast", "collection", "playlist", "video"]
+      },
+      "FacetKind": {
+        "type": "string",
+        "enum": ["genre", "person", "artist", "author", "series", "narrator", "language", "publisher", "tag", "year", "decade", "progress", "title_initial"]
+      },
+      "FacetAvailability": {"type": "string", "enum": ["available", "unavailable", "unsupported"]},
+      "FacetBasis": {"type": "string", "enum": ["provider", "complete_local_index"]},
+      "FacetCoverage": {"type": "string", "enum": ["complete", "partial", "unknown"]},
+      "FacetSortKey": {"type": "string", "enum": ["provider_default", "title", "author", "year", "added"]},
+      "FacetDirection": {"type": "string", "enum": ["asc", "desc"]},
+      "FacetSort": {
+        "type": "object",
+        "properties": {
+          "key": {"$ref": "#/components/schemas/FacetSortKey"},
+          "direction": {"$ref": "#/components/schemas/FacetDirection"}
+        },
+        "required": ["key", "direction"],
+        "additionalProperties": false
+      },
+      "FacetSortOption": {
+        "type": "object",
+        "properties": {
+          "key": {"$ref": "#/components/schemas/FacetSortKey"},
+          "directions": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/FacetDirection"},
+            "maxItems": 2,
+            "uniqueItems": true
+          },
+          "state": {"$ref": "#/components/schemas/FacetAvailability"},
+          "basis": {"oneOf": [{"$ref": "#/components/schemas/FacetBasis"}, {"type": "null"}]}
+        },
+        "required": ["key", "directions", "state", "basis"],
+        "additionalProperties": false
+      },
+      "FacetChoiceOption": {
+        "type": "object",
+        "properties": {
+          "kind": {"$ref": "#/components/schemas/FacetKind"},
+          "values": {
+            "type": "object",
+            "properties": {
+              "state": {"$ref": "#/components/schemas/FacetAvailability"},
+              "basis": {"oneOf": [{"$ref": "#/components/schemas/FacetBasis"}, {"type": "null"}]}
+            },
+            "required": ["state", "basis"],
+            "additionalProperties": false
+          },
+          "apply": {
+            "type": "object",
+            "properties": {
+              "state": {"$ref": "#/components/schemas/FacetAvailability"},
+              "basis": {"oneOf": [{"$ref": "#/components/schemas/FacetBasis"}, {"type": "null"}]}
+            },
+            "required": ["state", "basis"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["kind", "values", "apply"],
+        "additionalProperties": false
+      },
+      "FacetBrowseOptions": {
+        "type": "object",
+        "properties": {
+          "providerId": {"$ref": "#/components/schemas/LibraryRef"},
+          "scopeId": {"$ref": "#/components/schemas/LibraryRef"},
+          "mediaKind": {"$ref": "#/components/schemas/FacetMediaKind"},
+          "browse": {
+            "type": "object",
+            "properties": {
+              "state": {"$ref": "#/components/schemas/FacetAvailability"},
+              "basis": {"oneOf": [{"$ref": "#/components/schemas/FacetBasis"}, {"type": "null"}]}
+            },
+            "required": ["state", "basis"],
+            "additionalProperties": false
+          },
+          "sorts": {"type": "array", "items": {"$ref": "#/components/schemas/FacetSortOption"}, "maxItems": 5},
+          "facets": {"type": "array", "items": {"$ref": "#/components/schemas/FacetChoiceOption"}, "maxItems": 13}
+        },
+        "required": ["providerId", "scopeId", "mediaKind", "browse", "sorts", "facets"],
+        "additionalProperties": false
+      },
+      "FacetSelection": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": ["genre", "person", "artist", "author", "series", "narrator", "language", "publisher", "tag", "year", "decade", "progress"]
+          },
+          "valueId": {"$ref": "#/components/schemas/LibraryRef"}
+        },
+        "required": ["kind", "valueId"],
+        "additionalProperties": false
+      },
+      "FacetTitleJump": {
+        "type": "object",
+        "properties": {"valueId": {"$ref": "#/components/schemas/LibraryRef"}},
+        "required": ["valueId"],
+        "additionalProperties": false
+      },
+      "FacetBrowseRequest": {
+        "type": "object",
+        "properties": {
+          "providerId": {"$ref": "#/components/schemas/LibraryRef"},
+          "scopeId": {"$ref": "#/components/schemas/LibraryRef"},
+          "mediaKind": {"$ref": "#/components/schemas/FacetMediaKind"},
+          "sort": {"$ref": "#/components/schemas/FacetSort"},
+          "filter": {"oneOf": [{"$ref": "#/components/schemas/FacetSelection"}, {"type": "null"}]},
+          "jump": {"oneOf": [{"$ref": "#/components/schemas/FacetTitleJump"}, {"type": "null"}]},
+          "after": {"oneOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}
+        },
+        "required": ["providerId", "scopeId", "mediaKind", "sort", "filter", "jump", "after"],
+        "additionalProperties": false
+      },
+      "FacetValuesRequest": {
+        "type": "object",
+        "properties": {
+          "providerId": {"$ref": "#/components/schemas/LibraryRef"},
+          "scopeId": {"$ref": "#/components/schemas/LibraryRef"},
+          "mediaKind": {"$ref": "#/components/schemas/FacetMediaKind"},
+          "facet": {"$ref": "#/components/schemas/FacetKind"},
+          "after": {"oneOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}
+        },
+        "required": ["providerId", "scopeId", "mediaKind", "facet", "after"],
+        "additionalProperties": false
+      },
+      "FacetBrowsePage": {
+        "type": "object",
+        "properties": {
+          "providerId": {"$ref": "#/components/schemas/LibraryRef"},
+          "scopeId": {"$ref": "#/components/schemas/LibraryRef"},
+          "mediaKind": {"$ref": "#/components/schemas/FacetMediaKind"},
+          "coverage": {"$ref": "#/components/schemas/FacetCoverage"},
+          "basis": {"oneOf": [{"$ref": "#/components/schemas/FacetBasis"}, {"type": "null"}]},
+          "total": {"oneOf": [{"type": "integer", "minimum": 0, "maximum": 9007199254740991}, {"type": "null"}]},
+          "nextCursor": {"oneOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]},
+          "items": {"type": "array", "items": {"$ref": "#/components/schemas/LibraryItem"}, "maxItems": 32}
+        },
+        "required": ["providerId", "scopeId", "mediaKind", "coverage", "basis", "total", "nextCursor", "items"],
+        "additionalProperties": false
+      },
+      "FacetValue": {
+        "type": "object",
+        "properties": {
+          "id": {"$ref": "#/components/schemas/LibraryRef"},
+          "label": {"type": "string", "minLength": 1, "maxLength": 160},
+          "count": {"oneOf": [{"type": "integer", "minimum": 0, "maximum": 9007199254740991}, {"type": "null"}]},
+          "kind": {"type": "string", "enum": ["value", "missing"]}
+        },
+        "required": ["id", "label", "count", "kind"],
+        "additionalProperties": false
+      },
+      "FacetValuesPage": {
+        "type": "object",
+        "properties": {
+          "providerId": {"$ref": "#/components/schemas/LibraryRef"},
+          "scopeId": {"$ref": "#/components/schemas/LibraryRef"},
+          "mediaKind": {"$ref": "#/components/schemas/FacetMediaKind"},
+          "coverage": {"$ref": "#/components/schemas/FacetCoverage"},
+          "basis": {"oneOf": [{"$ref": "#/components/schemas/FacetBasis"}, {"type": "null"}]},
+          "total": {"oneOf": [{"type": "integer", "minimum": 0, "maximum": 9007199254740991}, {"type": "null"}]},
+          "nextCursor": {"oneOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]},
+          "facet": {"$ref": "#/components/schemas/FacetKind"},
+          "values": {"type": "array", "items": {"$ref": "#/components/schemas/FacetValue"}, "maxItems": 32}
+        },
+        "required": ["providerId", "scopeId", "mediaKind", "coverage", "basis", "total", "nextCursor", "facet", "values"],
         "additionalProperties": false
       }
     }
