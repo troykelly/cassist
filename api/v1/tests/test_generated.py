@@ -74,10 +74,15 @@ class GeneratedClient(unittest.TestCase):
                 results=[{'url': 'https://provider.invalid/media'}])),
             ('schema', 'search expired scope', lambda body: body['scopes'][0].update(q='synthetic query')),
             ('semantic', 'audiobook tracks', lambda body: body['parts'][0].update(startMs=1)),
+            ('semantic', 'audiobook tracks', lambda body: body['parts'][0].update(endMs=359999)),
+            ('semantic', 'audiobook chapters', lambda body: body['parts'][0].update(endMs=360001)),
             ('semantic', 'audiobook chapters', lambda body: body['parts'].append({
                 **body['parts'][0], 'id': 'X' * 22, 'startMs': 1})),
             ('semantic', 'audiobook detail', lambda body: body['resume'].update(positionMs=360000)),
             ('schema', 'audiobook detail', lambda body: body['item'].update(artworkId='https://provider.invalid/art')),
+            ('schema', 'audiobook detail', lambda body: body.update(url='https://provider.invalid/private')),
+            ('schema', 'resolve audiobook', lambda body: body.update(positionMs=100)),
+            ('schema', 'resolve audiobook', lambda body: body.update(streamUrl='https://provider.invalid/private')),
         ]:
             with self.subTest(kind=kind, exchange=name, mutation=mutation):
                 case = deepcopy(cases[name])
@@ -140,6 +145,10 @@ class GeneratedClient(unittest.TestCase):
         self.round_trip(continued, previous_part_page=previous)
         with self.assertRaises(SemanticValidationError):
             self.round_trip(continued)
+        continued['response']['body']['durationMs'] = None
+        with self.assertRaises(SemanticValidationError):
+            self.round_trip(continued, previous_part_page=previous)
+        continued['response']['body']['durationMs'] = previous['durationMs']
         part['startMs'] += 1
         with self.assertRaises(SemanticValidationError):
             self.round_trip(continued, previous_part_page=previous)

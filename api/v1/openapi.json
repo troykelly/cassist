@@ -1621,11 +1621,11 @@
               "resolve": {"$ref": "#/components/schemas/FeatureState"}
             },
             "required": ["browse", "search", "continueListening", "artwork", "resolve"],
-            "additionalProperties": true
+            "additionalProperties": false
           }
         },
         "required": ["id", "kind", "label", "features"],
-        "additionalProperties": true
+        "additionalProperties": false
       },
       "LibraryProviders": {
         "type": "object",
@@ -1633,7 +1633,7 @@
           "providers": {"type": "array", "items": {"$ref": "#/components/schemas/LibraryProvider"}, "maxItems": 16}
         },
         "required": ["providers"],
-        "additionalProperties": true
+        "additionalProperties": false
       },
       "LibraryItem": {
         "type": "object",
@@ -1678,7 +1678,7 @@
           "nextCursor": {"oneOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}
         },
         "required": ["providerId", "items", "nextCursor"],
-        "additionalProperties": true
+        "additionalProperties": false
       },
       "LibraryChildrenPage": {
         "type": "object",
@@ -1689,7 +1689,7 @@
           "nextCursor": {"oneOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}
         },
         "required": ["itemId", "providerId", "items", "nextCursor"],
-        "additionalProperties": true
+        "additionalProperties": false
       },
       "ContinueLibraryItem": {
         "type": "object",
@@ -1698,7 +1698,7 @@
           "resume": {"$ref": "#/components/schemas/LibraryResumeConfirmed"}
         },
         "required": ["item", "resume"],
-        "additionalProperties": true
+        "additionalProperties": false
       },
       "ContinueListeningPage": {
         "type": "object",
@@ -1708,7 +1708,7 @@
           "nextCursor": {"oneOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}
         },
         "required": ["providerId", "items", "nextCursor"],
-        "additionalProperties": true
+        "additionalProperties": false
       },
       "LibraryResumeConfirmed": {
         "type": "object",
@@ -1718,7 +1718,7 @@
           "positionMs": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
         },
         "required": ["state", "basis", "positionMs"],
-        "additionalProperties": true
+        "additionalProperties": false
       },
       "LibraryResumeFinished": {
         "type": "object",
@@ -1727,15 +1727,13 @@
           "basis": {"type": "string", "enum": ["provider_checkpoint", "local_presentation"]}
         },
         "required": ["state", "basis"],
-        "additionalProperties": true,
-        "not": {"anyOf": [{"required": ["positionMs"]}]}
+        "additionalProperties": false
       },
       "LibraryResumeNoPosition": {
         "type": "object",
         "properties": {"state": {"type": "string", "enum": ["none", "unconfirmed", "unavailable"]}},
         "required": ["state"],
-        "additionalProperties": true,
-        "not": {"anyOf": [{"required": ["positionMs"]}, {"required": ["basis"]}]}
+        "additionalProperties": false
       },
       "LibraryResume": {
         "oneOf": [
@@ -1772,7 +1770,7 @@
           "episodeNumber",
           "artists"
         ],
-        "additionalProperties": true
+        "additionalProperties": false
       },
       "AudiobookshelfLibraryDetail": {
         "type": "object",
@@ -1802,7 +1800,7 @@
           "publishedYear",
           "episodeNumber"
         ],
-        "additionalProperties": true
+        "additionalProperties": false
       },
       "LibraryDetail": {
         "oneOf": [
@@ -1820,7 +1818,7 @@
           "tracks": {"$ref": "#/components/schemas/FeatureState"}
         },
         "required": ["id", "title", "durationMs", "selection", "tracks"],
-        "additionalProperties": true
+        "additionalProperties": false
       },
       "LibraryVersionPage": {
         "type": "object",
@@ -1830,7 +1828,7 @@
           "nextCursor": {"oneOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}
         },
         "required": ["itemId", "versions", "nextCursor"],
-        "additionalProperties": true
+        "additionalProperties": false
       },
       "LibraryVersionTrack": {
         "type": "object",
@@ -1843,7 +1841,7 @@
           "default": {"type": "boolean"}
         },
         "required": ["id", "kind", "title", "language", "selection", "default"],
-        "additionalProperties": true
+        "additionalProperties": false
       },
       "LibraryVersionTrackPage": {
         "type": "object",
@@ -1854,7 +1852,7 @@
           "nextCursor": {"oneOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}
         },
         "required": ["itemId", "versionId", "tracks", "nextCursor"],
-        "additionalProperties": true
+        "additionalProperties": false
       },
       "LibraryPart": {
         "type": "object",
@@ -1865,17 +1863,20 @@
           "endMs": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
         },
         "required": ["id", "title", "startMs", "endMs"],
-        "additionalProperties": true
+        "additionalProperties": false
       },
       "LibraryPartPage": {
         "type": "object",
         "properties": {
           "itemId": {"$ref": "#/components/schemas/LibraryRef"},
+          "durationMs": {
+            "oneOf": [{"type": "integer", "minimum": 0, "maximum": 9007199254740991}, {"type": "null"}]
+          },
           "parts": {"type": "array", "items": {"$ref": "#/components/schemas/LibraryPart"}, "maxItems": 32},
           "nextCursor": {"oneOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}
         },
-        "required": ["itemId", "parts", "nextCursor"],
-        "additionalProperties": true
+        "required": ["itemId", "durationMs", "parts", "nextCursor"],
+        "additionalProperties": false
       },
       "LibrarySearchScope": {
         "type": "object",
@@ -1990,7 +1991,7 @@
           "sourceId": {"$ref": "#/components/schemas/Id"}
         },
         "required": ["itemId", "sourceId"],
-        "additionalProperties": true
+        "additionalProperties": false
       }
     }
   }

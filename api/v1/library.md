@@ -46,8 +46,10 @@ Audiobookshelf file tracks cover the entire item contiguously from zero to its
 end; chapters can meet or have gaps and may cross file boundaries. Validate
 the entire layout including page boundaries before returning any page. Project
 absolute edges to whole milliseconds once; reject an unrepresentable span or
-layout rather than guessing, filling gaps or clamping. If the item duration is
-known, markers must fit within it and the final file track ends at that duration.
+layout rather than guessing, filling gaps or clamping. Each page carries the
+layout's nullable `durationMs`; it stays fixed across one cursor chain. If it
+is known, every marker ends at or before it. The final file track ends exactly
+at that duration, and a nonterminal file-track page ends before it.
 Where an Emby item has multiple layouts, expose item-level
 markers and confirmed resume only when they map unambiguously to the item's
 coordinate axis. Do not transfer positions across variants. Chapters and file
@@ -121,8 +123,8 @@ to the exact decoded `q` as well as its scope bindings (use a keyed digest; neve
 put search text in the cursor or retain it in logs). Resume or retry only the
 relevant scopes using the same query. Distinguish partial failure from zero
 matches. Reject duplicate providers, bad input and oversized bodies before any
-fan-out. The search response, each outcome and the common library-item schema
-are closed: no unknown properties, query echo, provider links or hidden
+fan-out. Library JSON response objects, including each search outcome, are
+closed: no unknown properties, query echo, provider links or hidden
 diagnostics. Check raw HTTP and decoded output before exposing results; bare
 generated client models can accept unknown properties and are untrusted.
 Recheck authorization before returning data. Abort entirely on bearer
