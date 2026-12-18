@@ -14,6 +14,38 @@ from release.rights.engine import (Invalid, RING, RING_LINKS, RING_NOTICES, RING
 from release.rights import engine
 
 
+class ProductionTargetsTests(unittest.TestCase):
+    def test_only_exact_first_party_lib_and_foreground_binary(self):
+        root = Path("/trusted/checkout")
+        lib = {"kind": ["lib"], "crate_types": ["lib"], "name": "cassist_engine",
+               "src_path": str(root / "engine/src/lib.rs")}
+        foreground = {"kind": ["bin"], "crate_types": ["bin"], "name": "cassist-engine",
+                      "src_path": str(root / "engine/src/main.rs")}
+        test = {"kind": ["test"], "crate_types": ["bin"]}
+        bench = {"kind": ["bench"], "crate_types": ["bin"]}
+        validate = lambda *targets: engine.production_targets(root, {"targets": targets})
+        self.assertEqual(validate(foreground, test, lib, bench), [
+            {"kind": "lib", "name": "cassist_engine", "path": "engine/src/lib.rs"},
+            {"kind": "bin", "name": "cassist-engine", "path": "engine/src/main.rs"},
+        ])
+        for targets in ([], [lib], [foreground], [lib, foreground, foreground], [lib, foreground, lib],
+                        [lib, foreground, dict(foreground, name="helper")],
+                        [lib, foreground, dict(foreground, kind=["example"])],
+                        [lib, foreground, dict(foreground, kind=["custom-build"])],
+                        [lib, foreground, dict(lib, kind=["proc-macro"])],
+                        [lib, dict(foreground, name="unreviewed")],
+                        [lib, dict(foreground, kind=["bin", "lib"])],
+                        [lib, dict(foreground, crate_types=["cdylib"])],
+                        [lib, dict(foreground, **{"required-features": ["experimental"]})],
+                        [lib, dict(foreground, src_path=str(root / "engine/src/alternate.rs"))],
+                        [lib, dict(foreground, src_path="/other/engine/src/main.rs")],
+                        [dict(lib, name="other"), foreground],
+                        [dict(lib, crate_types=["lib", "staticlib"]), foreground],
+                        [dict(lib, src_path=str(root / "engine/src/main.rs")), foreground]):
+            with self.subTest(targets=targets), self.assertRaises(Invalid):
+                validate(*targets)
+
+
 class TreeTests(unittest.TestCase):
     def test_target_and_build_feature_context_and_proc_macro(self):
         packages = {name + "@1.0.0": {"targets": [{"kind": ["lib"]}]}
@@ -277,7 +309,7 @@ class OutputsTests(unittest.TestCase):
     def test_manifest_pins_exact_artifacts_and_never_grants_release_rights(self):
         target = "engine-linux-arm64"
         sbom = canonical({"commit": "a" * 40, "target": "aarch64-unknown-linux-gnu", "release_target": target,
-                          "scope": "rust-library-source-closure"})
+                          "scope": "rust-library-and-foreground-source-closure"})
         outputs = {"rust-sbom.json": sbom, "third-party-notices.txt": b"synthetic"}
         manifest = {"schema": 1, "version": "2026.12.17.1", "channel": "stable", "environment": "production",
                     "inventory_sha256": "0" * 64, "commit": "a" * 40, "targets": {target: {"artifacts": {
