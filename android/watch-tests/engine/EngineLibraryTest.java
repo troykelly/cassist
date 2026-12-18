@@ -18,7 +18,7 @@ public final class EngineLibraryTest {
             if (code != null) check(cause instanceof SessionWatch.End && ((SessionWatch.End)cause).code.equals(code), "Wrong protocol error");
         } catch (CancellationException e) { check(code == null, "Unexpected cancellation"); }
     }
-    private static final class Fixture implements AutoCloseable {
+    static final class Fixture implements AutoCloseable {
         final Process p;
         final BufferedReader read;
         final BufferedWriter write;
@@ -51,7 +51,7 @@ public final class EngineLibraryTest {
             finally { if (p.isAlive()) p.destroyForcibly(); }
         }
     }
-    private static final class Trace extends OutputStream {
+    static final class Trace extends OutputStream {
         private final OutputStream out;
         private final List<String> operations = new ArrayList<>();
         Trace(OutputStream out) { this.out = out; }
@@ -78,7 +78,7 @@ public final class EngineLibraryTest {
     }
     public static void main(String[] command) throws Exception {
         try (Fixture fixture = new Fixture(command); WatchSocket channel = new WatchSocket()) {
-            boolean echo=channel.open(SocketFactory.getDefault(),InetAddress.getByName("127.0.0.1"),"127.0.0.1",fixture.origin.getRawAuthority(),fixture.origin.getPort(),fixture.pin,fixture.token);
+            boolean echo=channel.open(SocketFactory.getDefault(),InetAddress.getByName("127.0.0.1"),"127.0.0.1",fixture.origin.getRawAuthority(),fixture.origin.getPort(),fixture.pin,fixture.token,false);
             var field=WatchSocket.class.getDeclaredField("output"); field.setAccessible(true);
             var trace=new Trace((OutputStream)field.get(channel)); field.set(channel,trace);
             var queues=new ArrayBlockingQueue<Integer>(4);
