@@ -65,6 +65,15 @@ needs a typed, timed bypass **inside** the engine: reject PCM processing and
 asynchronous rate conversion rather than corrupt non-audio data. Keep graph
 validation, bounded buffering, revocation and presentation evidence on both paths.
 
+## App routing decision
+
+Adopt [local-first secure WebSockets](ws-routing.md) for all app browse and
+control operations. One verified route per selected engine prevents duplicate
+writes and leaking local queries to a paid account. A cloud cache hit cannot
+outrank authenticated local WSS. Remote app sockets must use Durable Object
+hibernation, so correctness must survive loss of every in-memory session map.
+HTTP resource contracts do not authorise an alternate app transport.
+
 ## Reliability and cost gate
 
 Compare identical builds/workloads with one, two and many sinks, shared vs distinct

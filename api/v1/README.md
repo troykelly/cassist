@@ -2,6 +2,10 @@
 
 This is a contract, not an engine or playground. [OpenAPI](openapi.json) defines the HTTP surface and the out-of-band grant format. [Examples](tests/exchanges.json) contain only synthetic values. The `/v1` protocol major and OpenAPI revision are interface identifiers, not independent product release versions. Ship this contract with the unified release.
 
+For Cassist apps, [mandatory WSS routing](../../docs/ws-routing.md) governs
+the wire. HTTP examples, including artwork reads and bounded polling, remain
+contracts for HTTP integrations and tests, not an app path or fallback.
+
 ## Bootstrap and authority
 
 An engine installed on the LAN issues grants only through a trusted, operator-authorised local administration path. Network discovery is an address hint, never proof of engine identity or an API grant. The trusted handoff sends one UTF-8 JSON `PairingGrantEnvelope` (maximum 1 KiB) containing:

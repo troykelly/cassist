@@ -19,6 +19,11 @@ browse, asset and engine contracts before handlers. LAN v1 stays paired,
 pinned, local and `no-store`; no forwarding LAN requests, grants or responses.
 Free local operation, playback and telemetry opt-out are independent of billing.
 
+Apply [mandatory app WSS routing](ws-routing.md) before cache admission, even
+on a warm hit. No remote browse when verified local is available. Use the
+hibernating remote app channel for off-network browse and a distinct bounded
+still-image binding, not an HTTP fetch or the command channel.
+
 ## Trust and data limits
 
 - Default off. Require explicit registration and per-library remote browse
