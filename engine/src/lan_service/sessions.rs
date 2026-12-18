@@ -768,10 +768,13 @@ pub(super) fn dispatch(
     }
 }
 
-pub(super) fn capabilities(
-    state: &State,
-    bearer: &Secret,
-) -> Result<(Permission, Vec<Box<str>>), Problem> {
+pub(super) struct CapabilityScope {
+    pub(super) permission: Permission,
+    pub(super) targets: Vec<Box<str>>,
+    pub(super) provider_library: Option<&'static str>,
+}
+
+pub(super) fn capabilities(state: &State, bearer: &Secret) -> Result<CapabilityScope, Problem> {
     let mut authority = state.authority()?;
     let now = ClockSample::now()?;
     if !state.identity.valid_at(now.unix_seconds) {
@@ -799,5 +802,12 @@ pub(super) fn capabilities(
             }
         }
     }
-    Ok((auth.permission, targets))
+    Ok(CapabilityScope {
+        permission: auth.permission,
+        targets,
+        provider_library: state
+            .library
+            .as_ref()
+            .map(|library| library.capability(&user)),
+    })
 }
