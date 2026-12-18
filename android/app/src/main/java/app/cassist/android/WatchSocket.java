@@ -95,11 +95,19 @@ final class WatchSocket implements AutoCloseable {
 
     boolean open(SocketFactory network, InetAddress address, String host, String authority,
                  int port, String pin, String bearer, boolean offerAudioDetail) throws IOException, GeneralSecurityException {
+        return open(network, address, host, authority, port, pin, bearer, offerAudioDetail, () -> {});
+    }
+
+    @FunctionalInterface interface Verified { void accept() throws IOException; }
+
+    boolean open(SocketFactory network, InetAddress address, String host, String authority,
+                 int port, String pin, String bearer, boolean offerAudioDetail, Verified verified)
+            throws IOException, GeneralSecurityException {
         if (!bearer.matches("[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")) throw protocol();
         Socket bound = network.createSocket();
         raw = bound;
         if (closed) { bound.close(); throw new IOException("Socket cancelled"); }
-        ScheduledFuture<?> timeout = expireAfter(5_000);
+        ScheduledFuture<?> timeout = expireAfter(ConnectionRoutePolicy.PROBE_MS);
         try {
             bound.connect(new InetSocketAddress(address, port), 3_000);
             SSLContext context = SSLContext.getInstance("TLS");
@@ -128,6 +136,10 @@ final class WatchSocket implements AutoCloseable {
                         && InetAddress.getByName(host).equals(InetAddress.getByName(name))) matched = true;
             }
             if (!matched) throw new javax.net.ssl.SSLPeerUnverifiedException("Engine SAN mismatch");
+            timeout.cancel(false);
+            verified.accept();
+            if (closed) throw new IOException("Socket cancelled");
+            timeout = expireAfter(ConnectionRoutePolicy.SETUP_MS);
             input = new BufferedInputStream(tls.getInputStream(), 4096);
             output = tls.getOutputStream();
             byte[] nonce = new byte[16];

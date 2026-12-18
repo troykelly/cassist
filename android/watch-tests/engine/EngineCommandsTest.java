@@ -14,7 +14,7 @@ public final class EngineCommandsTest {
     private static final class Fixture implements AutoCloseable {
         final Process child;
         final BufferedReader output;
-        final String pin, token, instance;
+        final String pin, token, instance, selected;
         final URI origin;
         Fixture(String[] command) throws Exception {
             var builder = new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.DISCARD);
@@ -25,6 +25,7 @@ public final class EngineCommandsTest {
                 origin = URI.create((String)fields.get("origin"));
                 check("https".equals(origin.getScheme()) && "127.0.0.1".equals(origin.getHost()), "Not a synthetic loopback");
                 pin = (String)fields.get("pin"); token = (String)fields.get("token"); instance = (String)fields.get("instance");
+                selected = (String)fields.get("session");
             } catch (Exception | AssertionError error) { child.destroyForcibly(); throw error; }
         }
         private String marker(String prefix) throws IOException {
@@ -93,6 +94,7 @@ public final class EngineCommandsTest {
     }
 
     public static void main(String[] command) throws Exception {
+        composed(command);
         try (Fixture fixture = new Fixture(command)) {
             var guard = new QueueCommand.Guard();
             try (var channel = new Channel(fixture, guard)) {
@@ -128,5 +130,46 @@ public final class EngineCommandsTest {
             }
         }
         System.out.println("Real Rust/JVM stopped queue commands: shared watch/read socket, one slot, lost receipt, fresh authorized watch, no replay.");
+    }
+
+    private static void composed(String[] command) throws Exception {
+        try (var fixture = new Fixture(command);
+             var app = new DirectLocalSession(() -> System.nanoTime()/1_000_000)) {
+            var address = InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
+            var network = SocketFactory.getDefault();
+            var binding = new DirectLocalSession.Binding(network, address, fixture.origin, fixture.pin);
+            var wrong = new DirectLocalSession.Binding(network, address, fixture.origin, "A".repeat(43));
+            reject(app.connect(wrong, fixture.token, fixture.instance, fixture.selected, false), null);
+            reject(app.connect(binding, fixture.token, fixture.instance, fixture.selected, false), null);
+            check(app.view() == null, "Bad pin retained protected state");
+            reject(app.connect(binding, "A".repeat(43), fixture.instance, fixture.selected, true), null);
+            reject(app.connect(binding, fixture.token, fixture.instance, fixture.selected, false), null);
+            check(app.view() == null, "Rejected bearer retained protected state");
+            var initial = get(app.connect(binding, fixture.token, fixture.instance, fixture.selected, true));
+            check(initial.browse() && initial.detail().controlAllowed() && initial.detail().queue().size() == 2,
+                    "Fresh joint projection missing");
+            var emby = get(app.providers(initial)).stream().filter(p -> p.kind().equals("emby")).findFirst().orElseThrow();
+            var root = get(app.roots(initial, emby)).items().get(0);
+            var song = get(app.children(initial, root)).items().stream().filter(i -> i.kind().equals("song")).findFirst().orElseThrow();
+            check("Synthetic song detail".equals(get(app.detail(initial, song)).description()), "Composed Audio detail missing");
+            check(get(app.edit(initial, song.id(), null, true)).equals(QueueCommand.UNSENT), "Library locator became a queue entry");
+            var first = initial.detail().queue().get(0).id();
+            var second = initial.detail().queue().get(1).id();
+            check(get(app.edit(initial, second, first, false)).state().equals("accepted"), "Move not accepted");
+            app.suspend();
+            check(app.view() == null && get(app.edit(initial, second, null, true)).equals(QueueCommand.UNSENT),
+                    "Retired projection retained control");
+            reject(app.providers(initial), null);
+            var fresh = get(app.connect(binding, fixture.token, fixture.instance, fixture.selected, false));
+            check(fresh.detail().queue().get(0).id().equals(second), "Fresh snapshot did not confirm move");
+            reject(app.detail(fresh, song), null);
+            check(get(app.edit(fresh, first, null, true)).state().equals("accepted"), "Remove was not accepted");
+            app.revoke();
+            check(app.view() == null, "Revocation retained a projection");
+            reject(app.connect(binding, fixture.token, fixture.instance, fixture.selected, false), null);
+            var repaired = get(app.connect(binding, fixture.token, fixture.instance, fixture.selected, true));
+            check(repaired.detail().queue().stream().map(SessionWatch.Entry::id).toList().equals(List.of(second)),
+                    "Reauthentication replayed or lost an acknowledged mutation");
+        }
     }
 }

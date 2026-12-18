@@ -65,7 +65,7 @@ fn java_commands_fixture() {
     }
     println!(
         "COMMAND_FIXTURE {}",
-        json!({"origin":format!("https://{}",fixture.address),"pin":leaf_pin(&fixture.leaf),"token":owner["accessToken"],"instance":caps["engineInstance"]})
+        json!({"origin":format!("https://{}",fixture.address),"pin":leaf_pin(&fixture.leaf),"token":owner["accessToken"],"instance":caps["engineInstance"],"session":path.rsplit('/').next().unwrap()})
     );
     io::stdout().flush().unwrap();
     assert_eq!(io::stdin().lock().lines().next().unwrap().unwrap(), "stop");
