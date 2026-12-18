@@ -74,9 +74,29 @@ RING_LINKS = "ring_core_0_17_14_"
 RING_SHA256 = "a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7"
 RING_NOTICES = {"LICENSE", "LICENSE-BoringSSL", "LICENSE-other-bits", "src/polyfill/once_cell/LICENSE-APACHE",
                 "src/polyfill/once_cell/LICENSE-MIT", "third_party/fiat/LICENSE"}
+RING_REPO = "https://github.com/briansmith/ring"
+RING_VCS = "2723abbca9e83347d82b056d5b239c6604f786df"
+FIAT_PATH = "third_party/fiat/"
+FIAT_AUTHORS_BLOB = "b67f8f97c1585893b44d009ee717b341f79d4ead"
+FIAT_AUTHORS_SHA256 = "ad74c036a6afaedc418fed65f171c877c2f74a4c70938a03930aa11c98a20508"
+# Every regular file in the locked archive's Fiat subtree matched the Git
+# blob in the exact ring revision, including files inactive on some targets.
+FIAT_SOURCE_SHA256 = {
+    "LICENSE": "9eacbcb81be660840c714a560a9d65ba07913db98dd4baf969f78dd499fdd60f",
+    "asm/fiat_curve25519_adx_mul.S": "98dc96d4d48c8c8c533cb81456e5e543e1f54cc3523de8dda991da599a9fc6ec",
+    "asm/fiat_curve25519_adx_square.S": "1303960a7bc3af812f039a708a852daf36d5b5f1c1d177f4ddff5d7da22323d1",
+    "curve25519_32.h": "7a0cf7a38603186c95a90e5b3a0faa6175b9217f1a06ea1e4040dee6153da68f",
+    "curve25519_64.h": "667579239122a91d03f3add822c8b81a08df30212fa5ff86b5de9a77f134096f",
+    "curve25519_64_adx.h": "a337e02d9838e43ae89bb402382f7349d82aa72ee883527a2ea5abbcb07e7768",
+    "curve25519_64_msvc.h": "d65f92642124d6f0e45950845aed6194fb299e0c69a95109744c5a5d29d133dc",
+    "p256_32.h": "0078a1d7723f9707a35488e14fad497514b482df3af368ef908bd79dbbf5dd83",
+    "p256_64.h": "c5f54bc513da6de13cfec3334ed095786a46ca25352a5e038437095157c4aa03",
+    "p256_64_msvc.h": "5a36a2b959c2b68ac7f197f472bee55d58f7ec58dda6c226f565d6bd721dbeda",
+}
 NATIVE_BLOCKERS = (
     "Verify target-specific native C and assembly input manifests, bundle attribution and generated/static outputs.",
-    "Resolve the referenced fiat-crypto AUTHORS provenance outside the published crate archive.",
+    "Verify inclusion of the applicable Fiat AUTHORS text and per-file attribution in the intended distribution; "
+    "the source record contains references and digests only.",
     "Verify final links, linked runtime/toolchain inputs and redistribution obligations on the intended build hosts.",
 )
 UNICODE_DATA = {"icu_normalizer_data@2.4.0", "icu_properties_data@2.4.0", "unicode-ident@1.0.27"}
@@ -360,6 +380,18 @@ def selected_notices(key, package, checksum, manifest, notices, files, policy):
     return row
 
 
+def ring_fiat_provenance(checksum, files, vcs):
+    require(checksum == RING_SHA256 and vcs == {"git": {"sha1": RING_VCS, "dirty": True}, "path_in_vcs": ""}
+            and vcs["git"]["dirty"] is True, "unsupported ring archive or VCS pin for Fiat evidence")
+    subtree = {path.removeprefix(FIAT_PATH): digest for path, digest in files.items() if path.startswith(FIAT_PATH)}
+    require(subtree == FIAT_SOURCE_SHA256, "ring Fiat source subtree membership or digest mismatch")
+    return {"status": "source-reference-only", "repository": RING_REPO, "revision": RING_VCS,
+            "archive_vcs_dirty": True, "path": FIAT_PATH.removesuffix("/"),
+            "matched_source_sha256": subtree,
+            "authors": {"path": FIAT_PATH + "AUTHORS", "git_blob": FIAT_AUTHORS_BLOB,
+                        "sha256": FIAT_AUTHORS_SHA256, "bundled": False}}
+
+
 def verify_crate(package, locked, policy, cache, read_upstream):
     key = identity(package)
     require(package["source"] == SOURCE and locked.get("source") == SOURCE, f"unsupported crate source: {key}")
@@ -387,6 +419,9 @@ def verify_crate(package, locked, policy, cache, read_upstream):
                                          "crate_path": "impl", "matched_source_sha256": ASN_IMPL_SOURCE,
                                          "license_sha256": ASN_IMPL_TEXTS}
     if key == RING:
+        vcs = (extracted / ".cargo_vcs_info.json").read_bytes()
+        require(files.get(".cargo_vcs_info.json") == sha(vcs), "ring VCS evidence changed during verification")
+        component["fiat_provenance"] = ring_fiat_provenance(checksum, files, decode(vcs, "ring crate VCS"))
         component["native"] = {"links": RING_LINKS, "status": "unverified", "blockers": NATIVE_BLOCKERS,
                                "candidate_source_sha256": {name: files[name] for name in files
                                 if name == "build.rs" or name.startswith(("crypto/", "include/", "pregenerated/",
@@ -493,6 +528,10 @@ def generate(root, commit, target, cargo_home):
         if "redistribution" in component:
             notice_parts.extend([f"\n--- {key}: REDISTRIBUTION BLOCKED ---\n".encode(),
                                  component["redistribution"]["blocker"].encode(), b"\n"])
+        if "fiat_provenance" in component:
+            notice_parts.append(b"\n--- ring Fiat attribution: source reference only ---\n"
+                                b"The AUTHORS text is not bundled; see fiat_provenance in rust-sbom.json.\n"
+                                b"Native outputs and redistribution remain unverified and blocked, respectively.\n")
         for name, data in sorted(notices.items()):
             notice_parts.extend([f"\n--- {key}/{name} (selected: {component['license_selected']}) ---\n".encode(), data, b"\n"])
     def unit(u):
