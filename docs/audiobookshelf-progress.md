@@ -1,6 +1,6 @@
 # Audiobookshelf progress reconciliation
 
-This is the engine-only progress slice of [#22](https://github.com/troykelly/cassist/issues/22), not a working Audiobookshelf integration. It adds no network calls, credentials, account dependencies, media storage, or cloud path.
+This is the transport-independent progress core of [#22](https://github.com/troykelly/cassist/issues/22). See the [engine adapter](audiobookshelf.md) for its bounded provider calls. The core itself does not handle credentials, media storage or any cloud path.
 
 ## Source coordinates and evidence
 
