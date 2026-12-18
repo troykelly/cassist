@@ -3,9 +3,11 @@
 `cassist_engine::lan_service::LocalService` owns one pre-bound TCP listener, one
 provisioned TLS identity, and one [process-local authority](lan.md). It serves
 `POST /v1/pairing` and bearer-authenticated `GET /v1/capabilities` per the
-[v1 control contract](../api/v1/README.md). There is no executable, implicit
-listener, plaintext fallback, HTTP redirect, public grant or revocation route,
+[v1 control contract](../api/v1/README.md). There is no implicit listener,
+plaintext fallback, HTTP redirect, public grant or revocation route,
 account, media, outbound request, multicast discovery, or browser surface.
+The Linux and macOS [development foreground child](foreground.md) can host the base
+service using already-authorized private provisioning from its supervisor.
 
 ## Opt-in stopped sessions
 

@@ -1,6 +1,5 @@
 use super::*;
 use crate::file_source::Error as WaveError;
-use crate::session::reservation::HandoffFence;
 use crate::{
     aes67_sdp::{Origin, Transmit},
     broadcast_clock::{
@@ -260,6 +259,10 @@ fn fixture() -> (
 #[derive(Clone, Copy, Debug)]
 enum Forecast {
     Good,
+    LostReceipt,
+    ClockLost,
+    OwnerDropped,
+    EndOfFile,
     Replaced,
     Stale,
     Cancel,
@@ -272,6 +275,10 @@ enum Forecast {
 }
 
 fn run(fault: Forecast) {
+    let accepted = matches!(
+        fault,
+        Forecast::Good | Forecast::LostReceipt | Forecast::OwnerDropped | Forecast::EndOfFile
+    );
     let raw: Vec<i16> = (-147..147).collect();
     let wave = Fixture::new(&wave(2, &raw)).open().unwrap();
     let (mut clock, ptp, owner, control, mut render) = fixture();
@@ -365,19 +372,17 @@ fn run(fault: Forecast) {
         user.binding_revision(),
         true,
     );
-    let captured = registered.capture(
-        &sessions,
-        &user,
-        super::Capture {
-            binding,
-            session: &id,
-            entry: &entry,
-            if_match: &revision,
-            generations,
-            now: now.monotonic,
-            deadline,
-        },
-    );
+    let key = "00000000-0000-4000-8000-000000000001";
+    let request = || super::Capture {
+        binding,
+        session: &id,
+        entry: &entry,
+        if_match: &revision,
+        generations,
+        now: now.monotonic,
+        deadline,
+    };
+    let captured = transaction::begin(&registered, &mut sessions, &user, request(), key);
     if matches!(
         fault,
         Forecast::GraphDenied | Forecast::SourceDenied | Forecast::TargetDenied
@@ -385,10 +390,18 @@ fn run(fault: Forecast) {
         assert!(matches!(captured, Err(Problem::NotFound)));
         return;
     }
-    let (selected, cancel) = captured.unwrap();
+    let (pending, selected, cancel) = captured.unwrap();
+    let dirty = sessions
+        .watches
+        .track_detail_for_fixture(&id, pair.controller_id);
+    assert!(!dirty());
+    assert!(matches!(
+        transaction::begin(&registered, &mut sessions, &user, request(), key),
+        Err(Problem::IdempotencyConflict)
+    ));
     let mut output = session_output_at(48, START);
     let aborted = AtomicBool::new(false);
-    let fence = HandoffFence::default();
+    let fence = pending.fence();
     let mut scratch = [0.; 96];
     let sends = Cell::new(0usize);
     let gap = 1_100_000;
@@ -430,6 +443,10 @@ fn run(fault: Forecast) {
         )
         .unwrap();
     assert_eq!(sends.get(), 0);
+    assert!(!dirty());
+    if matches!(fault, Forecast::ClockLost) {
+        clock.suspend(ptp.epoch(), NOW).unwrap();
+    }
     if matches!(fault, Forecast::Stale) {
         sessions
             .control
@@ -462,7 +479,7 @@ fn run(fault: Forecast) {
             .authenticate(now, &pair.access_token)
             .map_err(Problem::from)
             .and_then(|user| {
-                let sessions = sessions.try_lock().map_err(|_| Problem::RateLimited)?;
+                let mut sessions = sessions.try_lock().map_err(|_| Problem::RateLimited)?;
                 let current = if matches!(fault, Forecast::BindingChanged) {
                     Binding {
                         socket: [3; 16],
@@ -471,48 +488,123 @@ fn run(fault: Forecast) {
                 } else {
                     binding
                 };
-                staged.publish(
+                pending.commit(
+                    &mut staged,
                     live,
-                    &sessions,
+                    &mut sessions,
                     &user,
                     current,
-                    if matches!(fault, Forecast::Expired) {
-                        deadline
-                    } else {
-                        now.monotonic
-                    },
+                    &mut clock,
+                    (
+                        if matches!(fault, Forecast::Expired) {
+                            deadline
+                        } else {
+                            now.monotonic
+                        },
+                        NOW,
+                    ),
                 )
             })
     };
-    let sessions = sessions.into_inner().unwrap();
+    let mut sessions = sessions.into_inner().unwrap();
     assert_eq!(sends.get(), 0);
-    assert!(sessions.receipts.is_empty());
+    assert_eq!(dirty(), accepted);
+    assert_eq!(sessions.receipts.len(), 1);
     assert_eq!(
         sessions.control.sessions[0].revision,
-        if matches!(fault, Forecast::Stale) {
+        if matches!(fault, Forecast::Stale) || accepted {
             2
         } else {
             1
         }
     );
-    if !matches!(fault, Forecast::Good) {
+    if !accepted {
         assert!(
             match fault {
                 Forecast::Revoke | Forecast::BindingChanged =>
                     matches!(result, Err(Problem::Unauthenticated)),
                 Forecast::Stale => matches!(result, Err(Problem::StaleRevision)),
-                Forecast::Cancel | Forecast::Expired => matches!(result, Err(Problem::Unavailable)),
+                Forecast::Cancel | Forecast::Expired | Forecast::ClockLost =>
+                    matches!(result, Err(Problem::Unavailable)),
                 Forecast::Replaced => matches!(result, Err(Problem::InvalidState)),
                 _ => false,
             },
             "{fault:?}"
         );
+        assert!(matches!(sessions.receipts[0].kind, Committed::Rejected));
         drop(result);
         drop(staged);
         assert!(output.checkpoint().is_none());
         return;
     }
-    let mut published = result.unwrap();
+    let (mut published, release) = result.unwrap();
+    let session = &sessions.control.sessions[0];
+    assert_eq!(session.changes.back().unwrap().0, 2);
+    let status = Sessions::status_projection(session, "test");
+    assert_eq!(status["commandedState"], "playing");
+    assert_eq!(status["activeEntryId"], entry);
+    assert_eq!(status["contentGeneration"], "g2");
+    assert_eq!(status["presentation"]["state"], "unknown");
+    assert!(matches!(
+        sessions
+            .control
+            .edit(0, Edit::Remove { entry: &entry }, now.monotonic),
+        Err(core::Error::InvalidState)
+    ));
+    let mut authority = authority.into_inner().unwrap();
+    let user = authority.authenticate(now, &pair.access_token).unwrap();
+    let pre = Preconditions {
+        instance: None,
+        revision: Some(revision.clone()),
+        key: Some(key.to_owned()),
+    };
+    assert!(matches!(
+        sessions.write(
+            &Request {
+                user: &user,
+                controller: pair.controller_id,
+                instance: "unused",
+                now: now.monotonic,
+                pre: &pre,
+                app: None
+            },
+            super::Write::Edit(
+                &id,
+                &Command::Remove {
+                    entry_id: entry.clone()
+                }
+            )
+        ),
+        Err(Problem::IdempotencyConflict)
+    ));
+    if matches!(fault, Forecast::LostReceipt) {
+        let replacement_socket = Binding {
+            socket: [3; 16],
+            ..binding
+        };
+        assert!(matches!(
+            release.receipt(
+                &registered,
+                &sessions,
+                &user,
+                replacement_socket,
+                now.monotonic
+            ),
+            Err(Problem::Unauthenticated)
+        ));
+    } else {
+        assert_eq!(
+            release
+                .receipt(&registered, &sessions, &user, binding, now.monotonic)
+                .unwrap()
+                .revision,
+            2
+        );
+    }
+    assert!(matches!(
+        transaction::begin(&registered, &mut sessions, &user, request(), key),
+        Err(Problem::IdempotencyConflict)
+    ));
     assert!(!cancel.cancel());
     assert_eq!(
         published.stream.poll(&mut clock, || NOW).unwrap(),
@@ -537,21 +629,61 @@ fn run(fault: Forecast) {
             StreamPoll::Sent
         );
     }
-    assert!(fence.revoke());
-    assert!(published
-        .stream
-        .poll(&mut clock, || win.earliest_ns() + 3 * gap)
-        .is_err());
+    match fault {
+        Forecast::OwnerDropped => assert!(!fence.revoked()),
+        Forecast::EndOfFile => {
+            let job = published.stream.request_decode().unwrap().unwrap();
+            published.stream.receive(job.decode()).unwrap();
+            assert_eq!(
+                published
+                    .stream
+                    .poll(&mut clock, || win.earliest_ns() + 3 * gap)
+                    .unwrap(),
+                StreamPoll::Finished {
+                    discarded_tail_frames: 2
+                }
+            );
+        }
+        _ => {
+            assert!(transaction::terminal(
+                &mut sessions,
+                &id,
+                2,
+                &fence,
+                now.monotonic,
+                true
+            ));
+            assert!(published
+                .stream
+                .poll(&mut clock, || win.earliest_ns() + 3 * gap)
+                .is_err());
+        }
+    }
     assert_eq!(sends.get(), 3);
     drop(published);
     drop(staged);
     assert!(output.checkpoint().is_none());
+    transaction::reconcile(&mut sessions, now.monotonic);
+    assert!(!transaction::terminal(
+        &mut sessions,
+        &id,
+        2,
+        &fence,
+        now.monotonic,
+        true
+    ));
+    assert_eq!(sessions.control.sessions[0].revision, 3);
+    assert!(matches!(sessions.receipts[0].kind, Committed::Started(2)));
 }
 
 #[test]
 fn real_authorized_wav_stream_and_fail_closed_publication() {
     for fault in [
         Forecast::Good,
+        Forecast::LostReceipt,
+        Forecast::ClockLost,
+        Forecast::OwnerDropped,
+        Forecast::EndOfFile,
         Forecast::Replaced,
         Forecast::Stale,
         Forecast::Cancel,

@@ -116,6 +116,11 @@ impl GrantId {
     pub fn wire(self) -> String {
         URL_SAFE_NO_PAD.encode(self.0)
     }
+
+    /// Parse the opaque revocation identifier, never a redeemable grant.
+    pub fn parse(value: &str) -> Result<Self, InvalidScope> {
+        ControllerId::parse(value).map(|id| Self(id.0))
+    }
 }
 impl fmt::Debug for ControllerId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

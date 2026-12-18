@@ -134,6 +134,31 @@ impl LocalService {
         // caller's moved key copy; the provider owns the loaded signing key.
         let key = Zeroizing::new(key);
         let (identity, tls) = Identity::configure(address, origin, leaf, &key)?;
+        Self::start_configured(listener, identity, tls, catalog, library)
+    }
+
+    /// Start the base service on a dedicated address provided by a trusted
+    /// process owner. Validate identity and LAN scope before opening a socket.
+    pub fn bind(
+        address: SocketAddr,
+        origin: &str,
+        leaf: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+    ) -> io::Result<Self> {
+        let key = Zeroizing::new(key);
+        let (identity, tls) = Identity::configure(address, origin, leaf, &key)?;
+        let listener = TcpListener::bind(address)?;
+        Self::start_configured(listener, identity, tls, None, None)
+    }
+
+    fn start_configured(
+        listener: TcpListener,
+        identity: Identity,
+        tls: TlsAcceptor,
+        catalog: Option<SessionCatalog>,
+        library: Option<LibraryCatalog>,
+    ) -> io::Result<Self> {
+        let address = listener.local_addr()?;
         let mut instance = [0; 16];
         getrandom::fill(&mut instance)
             .map_err(|_| io::Error::other("local entropy unavailable"))?;

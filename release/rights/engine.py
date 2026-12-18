@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline, locked Rust library dependency evidence; not release authorisation."""
+"""Offline, locked first-party Rust source dependency evidence; not release authorisation."""
 
 import argparse
 import hashlib
@@ -24,6 +24,10 @@ TARGETS = {
 }
 SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 ROOT = "cassist-engine"
+PRODUCTION_TARGETS = {
+    "lib": ("cassist_engine", "engine/src/lib.rs"),
+    "bin": (ROOT, "engine/src/main.rs"),
+}
 HEX = re.compile(r"[0-9a-f]{64}")
 TREE = re.compile(r"(?P<indent>(?:\|   |    )*)(?P<branch>\|-- |`-- )?(?P<name>[A-Za-z0-9_-]+) "
                   r"v(?P<version>[0-9A-Za-z.+-]+)(?: \([^\n]*\))?\|(?P<features>[A-Za-z0-9_,./+-]*)")
@@ -457,6 +461,25 @@ def require_canonical_config(root, cargo_home):
                     f"Cargo/Rust compiler environment override is unsupported: {name}")
 
 
+def production_targets(root, package):
+    """Accept only the exact library and foreground binary of the approved package."""
+    seen = set()
+    for item in package["targets"]:
+        kind = tuple(item["kind"])
+        if kind in (("test",), ("bench",)):
+            continue
+        require(len(kind) == 1 and kind[0] in PRODUCTION_TARGETS and kind[0] not in seen,
+                "unsupported engine artifact kind or duplicate production target")
+        name, source = PRODUCTION_TARGETS[kind[0]]
+        require(item["name"] == name and item["src_path"] == str(root / source) and
+                item["crate_types"] == list(kind) and not item.get("required-features", []),
+                "unsupported engine production target identity")
+        seen.add(kind[0])
+    require(seen == PRODUCTION_TARGETS.keys(), "missing required engine production target")
+    return [{"kind": kind, "name": name, "path": source}
+            for kind, (name, source) in PRODUCTION_TARGETS.items()]
+
+
 def generate(root, commit, target, cargo_home):
     require(target in TARGETS, "unsupported engine target")
     require(re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", commit) is not None, "full commit required")
@@ -485,9 +508,7 @@ def generate(root, commit, target, cargo_home):
     own = packages[root_key]
     require(own["source"] is None and Path(own["manifest_path"]) == root / "engine/Cargo.toml"
             and own["license"] == "Apache-2.0", "unexpected engine license or source")
-    require({tuple(t["kind"]) for t in own["targets"]} <= {("lib",), ("test",), ("bench",)}
-            and any(t["kind"] == ["lib"] and t["crate_types"] == ["lib"] for t in own["targets"]),
-            "unsupported engine artifact kind")
+    artifacts = production_targets(root, own)
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
     reviewed = set()
     for platform in sorted(TARGETS):
@@ -515,7 +536,9 @@ def generate(root, commit, target, cargo_home):
     own_license = committed_input(root, commit, "LICENSES/Apache-2.0.txt")
     for name in ("Cargo.toml", "engine/Cargo.toml"):
         committed_input(root, commit, name)
-    notice_parts.extend([b"Cassist Rust library source notices; standalone release rights remain blocked.\n"
+    for artifact in artifacts:
+        committed_input(root, commit, artifact["path"])
+    notice_parts.extend([b"Cassist Rust library and foreground binary source notices; standalone release rights remain blocked.\n"
                          b"These are packaged source notices, not an inventory of final linked bytes.\n\n"
                          b"cassist-engine: Apache-2.0\n\n", own_license, b"\n"])
     for key in sorted({u[0] for u in units}):
@@ -536,16 +559,17 @@ def generate(root, commit, target, cargo_home):
             notice_parts.extend([f"\n--- {key}/{name} (selected: {component['license_selected']}) ---\n".encode(), data, b"\n"])
     def unit(u):
         return {"package": u[0], "role": u[1], "features": list(u[2])}
-    sbom = canonical({"schema": 2, "scope": "rust-library-source-closure", "commit": commit,
+    sbom = canonical({"schema": 3, "scope": "rust-library-and-foreground-source-closure", "commit": commit,
                      "target": target, "release_target": TARGETS[target], "host": host,
                      "cargo_version": cargo.splitlines()[0], "rustc_version": rustc.splitlines()[0],
                      "root_license_sha256": sha(own_license),
                      "cargo_lock_sha256": sha(lock_bytes), "rights_policy_sha256": sha(policy_bytes),
                      "build": ["cargo", "build", *flags, "--workspace", "--release", "--target", target],
-                     "artifact_kind": "library", "release_rights": "blocked", "root": root_key, "root_license": "Apache-2.0",
+                     "artifact_kind": "library-and-foreground-binary", "production_targets": artifacts,
+                     "release_rights": "blocked", "root": root_key, "root_license": "Apache-2.0",
                      "components": components, "units": [unit(u) for u in units],
                      "edges": [{"from": unit(a), "to": unit(b), "kind": k} for a, b, k in edges],
-                     "limits": ["No executable, native/system libraries, toolchain runtime, container or other packaging clearance.",
+                     "limits": ["No linked executable, native/system libraries, toolchain runtime, container or other packaging clearance.",
                                 "Cargo source graph, not proof of linked bytes or generated code; build scripts not executed."]})
     notices = b"".join(notice_parts)
     require_clean(root, commit)
@@ -562,7 +586,7 @@ def committed_input(root, commit, name):
 def manifest_binding(manifest_bytes, expected_sha256, outputs):
     """Check exact artifact bytes against independently pinned release inputs.
 
-    This is deliberately not a `rights: pass` record: library-only evidence
+    This is deliberately not a `rights: pass` record: source-only evidence
     cannot establish rights for the inventory's standalone binary/archive.
     """
     require(sha(manifest_bytes) == expected_sha256, "release manifest SHA-256 mismatch")
@@ -616,7 +640,7 @@ def main(argv=None):
     except (Invalid, OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.CalledProcessError) as error:
         print(f"Rust rights evidence refused: {error}", file=sys.stderr)
         return 1
-    print("Rust library evidence generated; standalone release rights remain blocked")
+    print("Rust library and foreground source evidence generated; standalone release rights remain blocked")
     return 0
 
 

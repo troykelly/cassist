@@ -48,6 +48,23 @@ struct Entry {
 #[derive(Default)]
 pub(super) struct Registry(Vec<Entry>);
 impl Registry {
+    #[cfg(test)]
+    pub(super) fn track_detail_for_fixture(
+        &mut self,
+        id: &str,
+        controller: ControllerId,
+    ) -> impl Fn() -> bool {
+        let wake = Arc::new(Wake::default());
+        self.0.push(Entry {
+            controller,
+            session: Some(id.to_owned()),
+            wake: Arc::downgrade(&wake),
+            targets: 1,
+            sources: 1,
+        });
+        move || wake.status.load(Ordering::Acquire) == DIRTY
+    }
+
     pub(super) fn changed(
         &self,
         id: &str,

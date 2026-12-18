@@ -1,12 +1,13 @@
 //! Serialized session intent, separate from PCM rendering and output evidence.
 //!
-//! Only a stopped session can currently be created. Nothing in this owner
-//! acquires outputs, decodes sources, or claims to change playback state.
+//! A session is always created stopped. The optional active record covers
+//! commanded intent only; it says nothing about receiver presentation.
 
-use crate::lan::SessionAuthority;
+use crate::{lan::SessionAuthority, session::reservation::HandoffFence};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use std::{
     collections::VecDeque,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -63,9 +64,32 @@ pub(crate) struct Session {
     pub(crate) authority: SessionAuthority,
     pub(crate) queue: Vec<Entry>,
     pub(crate) revision: u64,
+    pub(crate) active: Option<Active>,
     /// Revision boundaries including creation. The current snapshot boundary
     /// always remains usable even if its event time has expired.
     pub(crate) changes: VecDeque<(u64, Instant)>,
+}
+
+pub(crate) struct Active {
+    pub(crate) fence: Arc<HandoffFence>,
+    pub(crate) entry: String,
+    pub(crate) generation: String,
+    pub(crate) revision: u64,
+}
+
+impl Session {
+    pub(crate) fn record(&mut self, revision: u64, now: Instant) {
+        self.revision = revision;
+        while self
+            .changes
+            .front()
+            .is_some_and(|&(_, at)| now.saturating_duration_since(at) >= MAX_AGE)
+            || self.changes.len() == MAX_CHANGES
+        {
+            self.changes.pop_front();
+        }
+        self.changes.push_back((revision, now));
+    }
 }
 
 impl Control {
@@ -102,6 +126,7 @@ impl Control {
             authority,
             queue: Vec::new(),
             revision: 0,
+            active: None,
             changes: VecDeque::from([(0, now)]),
         });
         Ok(self.sessions.last().expect("just inserted"))
@@ -114,6 +139,9 @@ impl Control {
         now: Instant,
     ) -> Result<&Session, Error> {
         let session = &self.sessions[index];
+        if session.active.is_some() {
+            return Err(Error::InvalidState);
+        }
         let revision = session.revision.checked_add(1).ok_or(Error::Exhausted)?;
         let lookup = |id: &str| {
             session
@@ -150,16 +178,7 @@ impl Control {
             }
         }
         let session = &mut self.sessions[index];
-        session.revision = revision;
-        while session
-            .changes
-            .front()
-            .is_some_and(|&(_, at)| now.saturating_duration_since(at) >= MAX_AGE)
-            || session.changes.len() == MAX_CHANGES
-        {
-            session.changes.pop_front();
-        }
-        session.changes.push_back((revision, now));
+        session.record(revision, now);
         Ok(session)
     }
 }
