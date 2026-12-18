@@ -392,6 +392,10 @@ pub struct ProcessingControl {
 }
 
 impl ProcessingControl {
+    pub(crate) fn max_frames(&self) -> usize {
+        self.max_frames
+    }
+
     pub fn latest(&self) -> &Snapshot {
         &self.latest
     }
