@@ -1,4 +1,4 @@
-//! In-process binding of a session contribution to shared L16 fan-out.
+//! In-process binding of a session contribution to shared packed PCM fan-out.
 
 use super::{End, Limits, Rendered, Session, SessionId, State};
 use crate::{
