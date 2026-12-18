@@ -279,6 +279,7 @@ enum Forecast {
     WorkerStalled,
     WorkerClockLoss,
     WorkerExpiry,
+    WorkerRevokedBeforeStart,
 }
 
 fn run(fault: Forecast) {
@@ -292,6 +293,7 @@ fn run(fault: Forecast) {
             | Forecast::WorkerStalled
             | Forecast::WorkerClockLoss
             | Forecast::WorkerExpiry
+            | Forecast::WorkerRevokedBeforeStart
     );
     let raw: Vec<i16> = (-147..147).collect();
     let wave = Fixture::new(&wave(2, &raw)).open().unwrap();
@@ -634,6 +636,7 @@ fn run(fault: Forecast) {
             | Forecast::WorkerStalled
             | Forecast::WorkerClockLoss
             | Forecast::WorkerExpiry
+            | Forecast::WorkerRevokedBeforeStart
     ) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -641,6 +644,12 @@ fn run(fault: Forecast) {
             .unwrap();
         let decoded_count = std::sync::atomic::AtomicUsize::new(0);
         let (sender, mut captures) = worker::clock_slot(&fence);
+        let (entered, loaned) = std::sync::mpsc::sync_channel(1);
+        let (release_loan, release) = std::sync::mpsc::sync_channel(1);
+        let held = matches!(fault, Forecast::WorkerStalled);
+        if matches!(fault, Forecast::WorkerRevokedBeforeStart) {
+            fence.revoke();
+        }
         // Start close to the observation deadline while the next packet's
         // window still requires refresh. Keep a real time source and socket.
         let origin_ns = if matches!(fault, Forecast::WorkerExpiry) {
@@ -651,6 +660,8 @@ fn run(fault: Forecast) {
         let anchor = worker::Monotonic::new(Instant::now(), origin_ns);
         let (end, cost) = std::thread::scope(|scope| {
             let t = &fence;
+            let count = &decoded_count;
+            let target_owner = &owner;
             let epoch = ptp.epoch();
             scope.spawn(move || {
                 match fault {
@@ -680,6 +691,26 @@ fn run(fault: Forecast) {
                         drop(sender);
                         return;
                     }
+                    Forecast::WorkerStalled => {
+                        loaned.recv_timeout(Duration::from_secs(5)).unwrap();
+                        t.revoke();
+                        // Retire while decoder still owns its exact loan.
+                        // Wait for owner-stop cancellation, not the one
+                        // owning worker's terminal drain notification.
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_time()
+                            .build()
+                            .unwrap();
+                        rt.block_on(async {
+                            tokio::time::timeout(Duration::from_secs(5), sender.owner_closed())
+                                .await
+                                .unwrap();
+                        });
+                        assert!(t.is_drained());
+                        assert!(target_owner.reserved_in_fixture());
+                        release_loan.send(()).unwrap();
+                        return;
+                    }
                     _ => {}
                 }
                 // Keep the clock sender open until the actual worker closes.
@@ -687,10 +718,14 @@ fn run(fault: Forecast) {
                     .enable_time()
                     .build()
                     .unwrap();
-                rt.block_on(t.drained());
+                rt.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(5), sender.owner_closed())
+                        .await
+                        .unwrap();
+                });
                 drop(sender);
             });
-            if matches!(fault, Forecast::WorkerStalled) {
+            let outcome = if held {
                 worker::run_with_decoder(
                     &mut published,
                     &mut clock,
@@ -698,16 +733,18 @@ fn run(fault: Forecast) {
                     &anchor,
                     &mut captures,
                     &runtime,
-                    |job| {
-                        std::thread::sleep(Duration::from_millis(120));
-                        assert!(fence.is_drained());
-                        decoded_count.fetch_add(1, Ordering::Relaxed);
+                    move |job| {
+                        entered.send(()).unwrap();
+                        release.recv_timeout(Duration::from_secs(5)).unwrap();
+                        assert!(t.is_drained());
+                        count.fetch_add(1, Ordering::Relaxed);
                         job.decode()
                     },
                 )
             } else {
                 worker::run(published, &mut clock, &ptp, &anchor, captures, &runtime)
-            }
+            };
+            outcome
         });
         match fault {
             Forecast::Worker => {
@@ -722,10 +759,7 @@ fn run(fault: Forecast) {
             Forecast::WorkerStalled => assert!(
                 decoded_count.load(Ordering::Relaxed) == 1
                     && cost.decode_loans == 1
-                    && matches!(
-                        end,
-                        worker::End::Stream(StreamError::DecodeLate | StreamError::Timing(_))
-                    ),
+                    && matches!(end, worker::End::Retired),
                 "{end:?}, {cost:?}"
             ),
             Forecast::WorkerExpiry => {
@@ -735,6 +769,7 @@ fn run(fault: Forecast) {
                 );
                 assert_eq!((cost.polls, cost.packets, cost.captures), (0, 0, 0));
             }
+            Forecast::WorkerRevokedBeforeStart => assert!(matches!(end, worker::End::Retired)),
             _ => unreachable!(),
         }
         assert!(cost.polls < 20, "{cost:?}");
@@ -749,6 +784,7 @@ fn run(fault: Forecast) {
         assert_eq!(received, sends.get());
         assert_eq!(received as u64, cost.packets);
         assert!(fence.is_drained());
+        assert!(!owner.reserved_in_fixture());
         transaction::reconcile(&mut sessions, now.monotonic);
         assert_eq!(sessions.control.sessions[0].revision, 3);
         return;
@@ -830,6 +866,7 @@ fn event_worker_uses_real_nonblocking_udp_and_drains() {
         Forecast::WorkerStalled,
         Forecast::WorkerClockLoss,
         Forecast::WorkerExpiry,
+        Forecast::WorkerRevokedBeforeStart,
     ] {
         run(fault);
     }
