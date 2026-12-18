@@ -34,7 +34,9 @@ import javax.net.ssl.X509TrustManager;
 /** One native direct socket, I/O confined to the watch reader except for cancellation. */
 final class WatchSocket implements AutoCloseable {
     private boolean commands;
+    private boolean audioDetail;
     boolean commandsEcho() { return commands; }
+    boolean audioDetailEcho() { return audioDetail; }
     boolean isOpen() { return !closed; }
     static final int MAX_INPUT = 68 * 1024;
     private static final String SUBPROTOCOL = "cassist.app.v1";
@@ -88,6 +90,11 @@ final class WatchSocket implements AutoCloseable {
     // Caller passes canonical paired authority and an already-filtered LAN address from the same bound network.
     boolean open(SocketFactory network, InetAddress address, String host, String authority,
                  int port, String pin, String bearer) throws IOException, GeneralSecurityException {
+        return open(network, address, host, authority, port, pin, bearer, true);
+    }
+
+    boolean open(SocketFactory network, InetAddress address, String host, String authority,
+                 int port, String pin, String bearer, boolean offerAudioDetail) throws IOException, GeneralSecurityException {
         if (!bearer.matches("[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")) throw protocol();
         Socket bound = network.createSocket();
         raw = bound;
@@ -128,16 +135,18 @@ final class WatchSocket implements AutoCloseable {
             String key = Base64.getEncoder().encodeToString(nonce);
             output.write(("GET /v1/app HTTP/1.1\r\nHost: " + authority + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                     + "Sec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: " + SUBPROTOCOL
-                    + "\r\nCassist-Session-Watch: 1\r\nCassist-Session-Commands: 1\r\nAuthorization: Bearer " + bearer + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                     + "\r\nCassist-Session-Watch: 1\r\nCassist-Session-Commands: 1\r\n"
+                     + (offerAudioDetail ? "Cassist-Library-Audio-Detail: 1\r\n" : "")
+                     + "Authorization: Bearer " + bearer + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
             output.flush();
-            return accept(key);
+             return accept(key, offerAudioDetail);
         } catch (IOException | GeneralSecurityException | RuntimeException bad) {
             close();
             throw bad;
         } finally { timeout.cancel(false); }
     }
 
-    private boolean accept(String key) throws IOException, GeneralSecurityException {
+    private boolean accept(String key, boolean offerAudioDetail) throws IOException, GeneralSecurityException {
         int[] budget = {8192};
         String status = line(budget);
         if (!status.matches("HTTP/1\\.1 [1-5][0-9]{2}( .*)?")) throw protocol();
@@ -161,6 +170,9 @@ final class WatchSocket implements AutoCloseable {
         String command = headers.get("cassist-session-commands");
         if (command != null && !command.equals("1")) throw protocol();
         commands = command != null;
+        String detail = headers.get("cassist-library-audio-detail");
+        if (detail != null && (!offerAudioDetail || !detail.equals("1"))) throw protocol();
+        audioDetail = detail != null;
         return watch != null;
     }
 

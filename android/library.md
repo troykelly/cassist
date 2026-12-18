@@ -6,10 +6,13 @@ The read lane continues processing list/detail watch events while a provider rea
 
 Navigation methods are foreground-only internal APIs. The future UI owns the display lifecycle: render only on the Activity thread after checking the current owner and view generation; clear displayed rows before reset/route change, do not retain or persist IDs, labels or cursors across connection closure, and never interpret a browse reference as a selection or playback grant. No UI registration occurs in this slice.
 
+Optional [Emby Audio detail](../api/app-wire/library-audio-detail.md) requires the direct socket's exact offer/echo, `libraryAudioDetail: available`, and an explicit hint for the exact song object in the current children page. Only negotiated children pages have `detailItemIds`. The hint is dropped on page replacement, pane reset, authority change or detail failure. The explicit open reuses the same bounded request credit and validates the closed Emby Audio projection. Neither the hint nor the result authorizes playback, enqueue, resume, versions, or chapters. Legacy browse is unchanged and omits detail eligibility.
+
 ## Qualification
 
 - `android/check-watch` tests the watch socket and adapter validation against malformed or stale projections.
 - `android/check-library-engine` uses the actual Java transport and Rust LAN service with a synthetic TLS upstream. It verifies that inactivity and provider enumeration make zero upstream calls; explicit paging yields 32 then 1 item; a changed catalogue expires the old cursor; a stalled read does not block a watch ACK; and cancellation and revocation discard results. This check must fail if the server does not advertise browse/children support. HTTP is used only by the separate fixture owner to arrange state, never by the Java reader.
 - The producer capability correction merged in #127. Older engines that advertise `unavailable` fail at the capability gate; the adapter does not bypass it.
+- `android/check-library-engine engine detail` checks the merged #132 producer with a synthetic upstream, verifying legacy/unhinted/no-prefetch traffic, projected fields and bounded provider calls, parent drift, watch ACK during a stalled detail, cancellation, and revocation. It runs in standard Linux CI alongside the base and command cases.
 
-This is neither a standalone Android library nor Android/device qualification. User-visible screens still require approved navigation and reviewed WSS search, detail, and selection semantics. This change adds none of those, and does not replace playback controls.
+This is neither a standalone Android library nor Android/device qualification. User-visible screens still require approved navigation, scoped search, detail beyond the narrow Audio slice, and selection. This change does not replace playback controls.

@@ -31,7 +31,8 @@ PY
 python3 -B -m unittest -v release.test_android release.test_versions
 python3 -B -m unittest -v release.authority.test_policy
 python3 -B -m unittest -v release.recovery.test_state
-python3 -B -m unittest -v release.inventory.test_preflight
+python3 -B -m unittest -v release.inventory.test_preflight release.inventory.test_staged
+python3 -B -m unittest -v release.rights.test_engine
 python3 -B -m unittest discover -s cloud/cost -v
 python3 -B -m unittest discover -s tools/sync-lab -v
 python3 -B -m unittest discover -s tools/arm-lab -v
@@ -53,8 +54,10 @@ node --test-forbid-only - cloud/backend/remote-control/policy.test.mts \
   cloud/backend/artwork-storage/storage.test.mjs \
   cloud/backend/artwork-composition/composition.test.mjs \
   cloud/backend/browse-quota/quota.test.mjs \
+  cloud/backend/service-budget/budget.test.mjs \
   cloud/backend/remote-browse/protocol.test.mjs \
   cloud/backend/remote-browse-wss/authority.test.mjs \
+  cloud/backend/remote-browse-wss/tenant.test.mjs \
   cloud/backend/remote-browse-wss/relay.test.mjs cloud/telemetry/policy.test.mjs <<'JS'
 const { resolve } = require('node:path');
 const { run } = require('node:test');
