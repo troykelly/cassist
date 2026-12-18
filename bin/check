@@ -54,6 +54,7 @@ node --test-forbid-only - cloud/backend/remote-control/policy.test.mts \
   cloud/backend/artwork-storage/storage.test.mjs \
   cloud/backend/artwork-composition/composition.test.mjs \
   cloud/backend/browse-quota/quota.test.mjs \
+  cloud/backend/service-budget/budget.test.mjs \
   cloud/backend/remote-browse/protocol.test.mjs \
   cloud/backend/remote-browse-wss/authority.test.mjs \
   cloud/backend/remote-browse-wss/tenant.test.mjs \
