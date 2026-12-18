@@ -49,6 +49,7 @@ android/check-routing
 # Require a successful per-file test summary with real passes from each suite.
 node --test-forbid-only - cloud/backend/remote-control/policy.test.mts \
   cloud/backend/artwork-index/index.test.mjs \
+  cloud/backend/artwork-storage/storage.test.mjs \
   cloud/backend/remote-browse/protocol.test.mjs \
   cloud/backend/remote-browse-wss/relay.test.mjs cloud/telemetry/policy.test.mjs <<'JS'
 const { resolve } = require('node:path');
