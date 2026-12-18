@@ -3,6 +3,8 @@ use cassist_engine::broadcast_clock::{
     BroadcastClock, Config, Domain, Epoch, Error as ClockError, Observation, Profile, Status,
 };
 use std::{hint::black_box, time::Instant};
+#[path = "ptp_admission/window.rs"]
+mod window;
 const STEP: u64 = 100_000_000;
 fn source() -> Source {
     Source {
