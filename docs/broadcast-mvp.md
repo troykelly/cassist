@@ -1,0 +1,145 @@
+# Broadcast audio MVP: live inputs and outputs
+
+**Required, not implemented or qualified by this specification.** At `ea9aeb5`
+the [engine transport](../engine/src/rtp.rs) has scoped UDP multicast L16
+send/receive, [arrival-relative playout](../engine/rtp.md) and a
+[packed output tap](../engine/rtp-packed.md). Out-of-band parameters and a
+reorder window are not negotiated sessions, reference-clock lock or measured
+presentation. No profile below has directional interoperability evidence.
+
+## Twelve independent acceptance gates
+
+For every row, test **RX** from an independent sender into a selectable live
+engine source and **TX** from a live engine bus or transparent route into an
+independent receiver. Start, inspect, change, stop and reconnect through local
+authorised control, offline and without registration. Exercise concurrent RX
+and TX too. No cloud media path, including during recovery. Each cell must pass
+its row's profile rules and all shared gates below. A failure blocks Audio MVP.
+
+| Profile / tracking | Input | Output |
+| --- | --- | --- |
+| [AES67](https://github.com/troykelly/cassist/issues/75) | A67-RX: ingest SDP, join and render timed PCM | A67-TX: publish usable SDP and pace PCM to peer |
+| [RAVENNA](https://github.com/troykelly/cassist/issues/76) | RAV-RX: discover native source, obtain session and play | RAV-TX: advertise native stream, serve description and sustain peer subscription |
+| [SMPTE ST 2110-30](https://github.com/troykelly/cassist/issues/77) | S30-RX: activate described PCM essence and align channels | S30-TX: expose and send aligned PCM essence |
+| [SMPTE ST 2110-31](https://github.com/troykelly/cassist/issues/77) | S31-RX: recover AES3 pairs and block boundaries intact | S31-TX: packetise intact pairs and verify reconstructed peer AES3 |
+| [AVB/TSN](https://github.com/troykelly/cassist/issues/78) | AVB-RX: connect as listener and present reserved stream | AVB-TX: register as talker and deliver reserved stream |
+| [Milan](https://github.com/troykelly/cassist/issues/78) | MIL-RX: controlled Milan listener with media-clock recovery | MIL-TX: controlled Milan talker with media-clock distribution |
+
+## Profile rules for both directions
+
+Pin editions and implement their mandatory role requirements. Before testing,
+record a machine-checkable capability matrix of formats, rates, channel counts
+and order, packet times, payload mappings, MTU, clock options and limits. Test
+each declared combination and reject incompatible offers before activation.
+These minimum product cases do not replace normative requirements:
+
+- **AES67:** use the [AES interoperability mode](https://aes.org/publications/standards-store/)
+  with IEEE 1588 PTPv2 AES67 media profile. Include 48 kHz L16 and L24,
+  stereo, 1 ms, multicast. Import/export [SDP](https://www.rfc-editor.org/rfc/rfc8866)
+  and test [SAP](https://www.rfc-editor.org/rfc/rfc2974) announce, update and
+  withdrawal as a product discovery path, not a universal AES67 mandate.
+- **RAVENNA:** test [native operation](https://www.ravenna-network.com/technology/)
+  with DNS-SD/mDNS browse, advertise and expiry, RTSP DESCRIBE and SDP lifecycle,
+  profile-compatible PTPv2, unicast and multicast. Include native low-latency
+  48 kHz L24 at 125 µs. Test source disappearance and revised descriptions.
+  AES67-only compatibility on a RAVENNA device does not count.
+- **Both [ST 2110](https://www.smpte.org/standards/st2110) essences:** apply
+  [ST 2110-10](https://pub.smpte.org/doc/st2110-10/20220328-pub/st2110-10-2022.pdf)
+  timing, ST 2059-2 PTP profile and prescribed RTP clock relationship. Require
+  correct SDP per essence and controller-driven discovery, staged activation,
+  deactivation and rollback using [NMOS IS-04](https://specs.amwa.tv/is-04/)
+  and [IS-05](https://specs.amwa.tv/is-05/) as product integration, not as a
+  claim that elementary stream compliance supplies control.
+  - **[ST 2110-30](https://pub.smpte.org/pub/st2110-30/st2110-30-2017.pdf):**
+    cover Level A including 48 kHz, 1 ms, 1–8 channels; test L16 and L24,
+    channel order signalling and sample alignment. Record additional levels
+    separately. Passing AES67 tests alone is insufficient.
+  - **ST 2110-31:** carry AM824, not decoded L24. Compare synthetic PCM and
+    non-PCM AES3 test vectors bit for bit across block and packet boundaries:
+    payload, auxiliary bits, validity, user, channel status, parity and encoded
+    framing indications. Verify pair order and phase. Reject mixing, gain,
+    resampling and incompatible clock routes; never treat non-PCM as sound.
+- **[AVB/TSN](https://1.ieee802.org/tsn/):** use IEEE 1722 AVTP audio (include
+  AAF), 802.1AS gPTP and 1722.1 AVDECC discovery, enumeration and connection
+  management (ADP, AECP, ACMP). Verify stream ID, destination MAC, VLAN, PCP,
+  presentation timestamp, Class A reservation (SRP/MSRP) and credit-based
+  shaping through every bridge. Reject failed admission and release resources
+  on disconnect. Neither IP multicast nor a generic TSN-capable port suffices.
+- **[Milan](https://avnu.org/resource/milan-specification/):** additionally
+  verify the pinned Milan formats (including 48 kHz AAF), clock reference
+  streams (CRF), clock selection, descriptors, channel mapping, controller
+  binding, persistence and reconnection with independent Milan endpoints and
+  controller. Require 48 kHz media-clock operation for both MIL-RX and MIL-TX.
+  Redundancy is optional. For each implemented or advertised redundant mode,
+  verify path isolation, failover and restoration. Base AVB success is not Milan.
+
+## Shared timing, admission and failure gates
+
+1. [Clock qualification](https://github.com/troykelly/cassist/issues/74):
+   track profile, interface, domain, grandmaster, epoch, traceability, offset,
+   drift, uncertainty and observation age. Validate packet timestamps against
+   the selected reference and media rate, including wrap and discontinuities.
+   [RFC 7273](https://www.rfc-editor.org/rfc/rfc7273) signalling is not clock
+   recovery. Do not equate PTP profiles, gPTP or unrelated media clocks even
+   at identical rates. Cross domains only via a measured, bounded PCM rate
+   adapter with stated delay or a proven synchronous mapping; otherwise refuse.
+2. For IP routes validate SDP clock attributes, payload type, packet spacing,
+   RTP sequence, SSRC, timestamp origin, RTCP where applicable and group/source
+   filters. Bind explicit interfaces, verify IGMP joins/leaves, snooping and
+   querier behaviour. Check per-profile DSCP for clock, media and control at
+   both ends and queue mapping under contention. Budget bandwidth including
+   headers, replication and control. For AVTP check actual L2 reservations,
+   priority queues and gPTP path delay, not DSCP. Never silently fall back.
+3. Expose acquiring, locked, degraded, lost and requalifying states per route.
+   Predeclare numeric lock, freshness, holdover and recovery bounds. No live
+   start before lock and preroll. Bound reordering; count late, missing and
+   duplicate packets. Mark PCM gaps as silence without playback credit; flag
+   invalid AES3 intervals and suspend rather than fabricate transparent data.
+   On stale timing, grandmaster change or excessive error invalidate queued
+   mappings, withdraw sync status and suspend affected delivery. Require fresh
+   lock, admission and preroll at the current programme head before resuming.
+   Never rewind the programme or stall other routes.
+
+## Platform and evidence gates
+
+Automate preflight and teardown. Record native OS, CPU, driver, NIC, firmware,
+link speed, timestamp facilities, clock discipline, switch topology, VLAN,
+queue and permission requirements per direction. Prove hardware timestamp
+coverage and clock mapping, or qualify any permitted alternative to the same
+limits. Require an AVB-capable wired path for AVB/Milan. Test absent features,
+denied permissions and incompatible switches with explicit unavailable status.
+
+- Exercise Linux x86-64 and ARM64, including 64-bit Pi Zero 2 W, Pi 4 and Pi 5
+  separately. Check [Linux timestamping](https://docs.kernel.org/networking/timestamping.html),
+  PHC association, scheduling and shaping support. Zero 2 W needs an external
+  wired interface; neither USB Ethernet nor onboard Ethernet proves timing.
+- Exercise Intel and Apple silicon macOS natively. Verify actual Ethernet adapter,
+  OS AVB facilities, clock visibility, permissions and access to the required
+  stream roles. [Apple framework availability](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/OSX_Technology_Overview/MediaLayer/MediaLayer.html)
+  does not prove Milan, arbitrary PTP profiles or transparent AES3. A cross-build,
+  VM or Wi-Fi test cannot qualify the wired path.
+
+For each gate and target, attach to the exact candidate:
+
+- Deterministic synthetic packet, signalling and fake-clock tests, including
+  malformed descriptions, wrong domains, drift, wrap, loss, congestion,
+  reconfiguration, revocation and leak-free teardown. No site traffic in CI.
+- Authorised isolated lab results naming independent peer implementation and
+  version, profile edition, controller, topology, workload and duration. Compare
+  known input at the engine boundary and output at the remote presentation
+  point. Use common-clock impulses for PCM and a timed digital analyser for
+  AES3. Include startup, steady soak, overload, link flap, reference loss,
+  failover and rejoin. Self-loopback and transmit timestamps are insufficient.
+- Predeclare numeric latency, skew, drift, loss and recovery budgets per mode;
+  fail missing or exceeded limits. Report end-to-end delay and skew p50/p95/p99/max,
+  drift, underruns, lock/relock time and [resource costs](architecture.md#reliability-and-cost-gate).
+  Apply the [physical sync gate](https://github.com/troykelly/cassist/issues/20).
+  Publish sanitised measurements only, not network captures or identifiers.
+
+Record unsupported combinations and missing evidence as blockers, not waivers.
+Public references are starting points, not grants of access or implementation
+rights. Verify normative editions, SDK/stack licences, distribution and mark
+permissions under the [release policy](releases.md). Do not assume proprietary
+access or accept terms on anyone's behalf. Keep interoperability results distinct
+from conformance and formal certification; require applicable programme approval
+before any certification or logo claim.

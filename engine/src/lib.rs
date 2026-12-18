@@ -8,6 +8,7 @@
 pub mod abs_progress;
 pub mod announcement;
 pub mod audiobookshelf;
+pub mod broadcast_clock;
 pub mod cast_discovery;
 pub mod fanout;
 pub mod file_source;
