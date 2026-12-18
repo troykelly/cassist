@@ -1327,7 +1327,12 @@ async fn answer_provider(
         }
         "/emby/emby/System/Info/Public" | "/emby/System/Info/Public" => json!({"Id":"server-1"}),
         "/emby/emby/Users/user-1/Views" | "/emby/Users/user-1/Views" => {
-            json!({"Items":[{"Id":"emby-root","Name":"Music library","Type":"CollectionFolder","IsFolder":true}],"TotalRecordCount":1})
+            let kind = match mode {
+                4 => "FutureProviderKind",
+                5 => "BoxSet",
+                _ => "CollectionFolder",
+            };
+            json!({"Items":[{"Id":"emby-root","Name":"Music library","Type":kind,"IsFolder":true}],"TotalRecordCount":1})
         }
         "/emby/emby/Users/user-1/Items" | "/emby/Users/user-1/Items" => {
             for (key, value) in [
@@ -1394,6 +1399,7 @@ fn actual_provider_reads_are_scoped_bounded_and_revalidated() {
     let roots = browse(&fixture, &pair, &roots_path);
     assert_eq!(roots.status, 200);
     assert_eq!(roots.body["items"].as_array().unwrap().len(), 1);
+    assert_eq!(roots.body["items"][0]["children"], "available");
     let id = roots.body["items"][0]["id"].as_str().unwrap();
     let path = format!("/v1/library/items/{id}/children");
     let page = browse(&fixture, &pair, &path);
@@ -1417,6 +1423,7 @@ fn actual_provider_reads_are_scoped_bounded_and_revalidated() {
         &format!("/v1/providers/{emby_provider}/libraries"),
     );
     assert_eq!(roots.status, 200);
+    assert_eq!(roots.body["items"][0]["children"], "available");
     let emby_root = roots.body["items"][0]["id"].as_str().unwrap();
     let page = browse(
         &fixture,
@@ -1434,6 +1441,16 @@ fn actual_provider_reads_are_scoped_bounded_and_revalidated() {
         .unwrap()
         .iter()
         .all(|r| r["children"] == "unsupported"));
+    for (mode, expected) in [(4, "unavailable"), (5, "unsupported")] {
+        upstream.mode.store(mode, Ordering::SeqCst);
+        let roots = browse(
+            &fixture,
+            &pair,
+            &format!("/v1/providers/{emby_provider}/libraries"),
+        );
+        assert_eq!(roots.status, 200);
+        assert_eq!(roots.body["items"][0]["children"], expected);
+    }
 }
 
 #[test]
@@ -1465,6 +1482,12 @@ fn app_wss_library_reads_are_scoped_without_provider_fallback() {
     let providers = app_read(&mut client);
     assert_eq!(providers["type"], "result");
     assert_eq!(providers["body"]["providers"].as_array().unwrap().len(), 2);
+    for provider in providers["body"]["providers"].as_array().unwrap() {
+        assert_eq!(
+            provider["features"],
+            json!({"browse":"available","search":"unsupported","continueListening":"unsupported","artwork":"unsupported","resolve":"unsupported"})
+        );
+    }
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
     let provider = &providers["body"]["providers"][0]["id"];
     let https = browse(&fixture, &pair, "/v1/providers");
@@ -1508,6 +1531,7 @@ fn app_wss_library_reads_are_scoped_without_provider_fallback() {
     );
     assert_eq!(roots["type"], "result");
     assert_eq!(roots["body"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(roots["body"]["items"][0]["children"], "available");
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
     let root = &roots["body"]["items"][0]["id"];
     let page = app_call(
