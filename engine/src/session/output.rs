@@ -43,6 +43,7 @@ struct Receiver {
     subscription: Option<Subscription>,
     offered_through: u64,
     failed: bool,
+    claimed: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -61,6 +62,7 @@ pub struct SessionOutput {
     scope: Scope,
     receivers: Vec<Receiver>,
     roster: Cohort,
+    roster_start: u64,
     channels: usize,
     revoked: bool,
 }
@@ -121,6 +123,7 @@ impl SessionOutput {
                 subscription: Some(subscription),
                 offered_through: start,
                 failed: false,
+                claimed: false,
             });
         }
         limits.programme.max_receivers = count;
@@ -133,6 +136,7 @@ impl SessionOutput {
             scope: output.scope,
             receivers: roster,
             roster: cohort,
+            roster_start: start,
             channels,
             revoked: false,
         })
@@ -331,11 +335,56 @@ impl SessionOutput {
     /// Borrow one shared payload only when the adapter has bounded capacity.
     /// Read does not mean sent, received or presented. `Drained` is not evidence.
     pub fn next(&mut self, owner: SessionId, endpoint: Endpoint) -> Result<Read<'_>, Error> {
+        self.read_slot(owner, endpoint, false)
+    }
+
+    /// Exclusively transfer this existing cursor before its first publication.
+    pub(crate) fn claim_rtp(
+        &mut self,
+        owner: SessionId,
+        endpoint: Endpoint,
+        scope: Scope,
+        profile: Profile,
+    ) -> Result<(), Error> {
+        let slot = self.check_endpoint(owner, endpoint)?;
+        if self.revoked
+            || self.state() != State::Live
+            || self.head() != self.roster_start
+            || self.scope != scope
+            || self.fanout.rate().get() != 48_000
+        {
+            return Err(Error::Config);
+        }
+        let reader = &mut self.receivers[slot];
+        if reader.claimed || reader.subscription.is_none() || reader.profile != profile {
+            return Err(Error::Config);
+        }
+        reader.claimed = true;
+        Ok(())
+    }
+
+    pub(crate) fn next_rtp(
+        &mut self,
+        owner: SessionId,
+        endpoint: Endpoint,
+    ) -> Result<Read<'_>, Error> {
+        self.read_slot(owner, endpoint, true)
+    }
+
+    fn read_slot(
+        &mut self,
+        owner: SessionId,
+        endpoint: Endpoint,
+        claimed: bool,
+    ) -> Result<Read<'_>, Error> {
         let slot = self.check_endpoint(owner, endpoint)?;
         if self.revoked {
             return Err(Error::Fanout(fanout::Error::Closed));
         }
         let reader = &mut self.receivers[slot];
+        if reader.claimed != claimed {
+            return Err(Error::StaleEndpoint);
+        }
         let subscription = reader.subscription.ok_or(Error::StaleEndpoint)?;
         let read = self.fanout.next(subscription).map_err(Error::Fanout)?;
         match &read {
@@ -425,9 +474,11 @@ impl SessionOutput {
             );
             reader.offered_through = head;
             reader.failed = false;
+            reader.claimed = false;
         }
         let count = NonZeroUsize::new(self.receivers.len()).expect("nonempty roster");
         self.roster = self.session.arm(owner, count).map_err(Error::Session)?;
+        self.roster_start = head;
         Ok(())
     }
 

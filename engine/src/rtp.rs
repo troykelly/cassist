@@ -3,6 +3,7 @@
 //! recovery, authentication or physical presentation evidence in this module.
 
 pub use crate::network_pcm::Encoding;
+pub mod session;
 use crate::{fanout, network_pcm, Programme};
 use socket2::{Domain, Protocol, SockAddr, SockRef, Socket, Type};
 use std::{
@@ -334,13 +335,18 @@ pub enum PackedError {
 pub struct PackedOutput {
     producer: fanout::Producer,
     subscription: Option<fanout::Subscription>,
+    framing: Framing<{ MAX_DATAGRAM - HEADER }>,
+}
+
+// Shared by standalone fanout readers and already-subscribed session slots.
+struct Framing<const CAP: usize> {
     format: PcmFormat,
     profile: fanout::Profile,
     head: u64,
     sequence: u16,
     timestamp: u32,
     header: [u8; HEADER],
-    partial: [u8; MAX_DATAGRAM - HEADER],
+    partial: [u8; CAP],
     filled: usize,
 }
 
@@ -361,21 +367,10 @@ impl PackedOutput {
         }
         let frame = fanout.head();
         let subscription = fanout.join(scope, profile).map_err(PackedError::Fanout)?;
-        let mut header = [0; HEADER];
-        header[0] = 0x80;
-        header[1] = format.payload_type;
-        header[8..12].copy_from_slice(&start.ssrc.to_be_bytes());
         Ok(Self {
             producer: fanout.producer(),
             subscription: Some(subscription),
-            format,
-            profile,
-            head: frame,
-            sequence: start.sequence,
-            timestamp: start.timestamp,
-            header,
-            partial: [0; MAX_DATAGRAM - HEADER],
-            filled: 0,
+            framing: Framing::new(format, profile, frame, start),
         })
     }
 
@@ -397,12 +392,12 @@ impl PackedOutput {
             return Err(PackedError::Fanout(fanout::Error::Producer));
         }
         let result = match fanout.next(subscription) {
-            Ok(fanout::Read::Block(payload)) => self.block(payload, &mut emit),
+            Ok(fanout::Read::Block(payload)) => self.framing.block(payload, &mut emit),
             Ok(fanout::Read::Empty) => return Ok(PackedPoll::Empty),
             Ok(fanout::Read::Drained) => {
                 self.subscription = None;
                 return Ok(PackedPoll::Drained {
-                    discarded: self.discard_partial(),
+                    discarded: self.framing.discard_partial(),
                 });
             }
             Ok(fanout::Read::Resync { expected, live }) => {
@@ -449,7 +444,27 @@ impl PackedOutput {
         if let Some(subscription) = self.subscription.take() {
             let _ = fanout.disconnect(subscription);
         }
-        self.discard_partial()
+        self.framing.discard_partial()
+    }
+}
+
+impl<const CAP: usize> Framing<CAP> {
+    fn new(format: PcmFormat, profile: fanout::Profile, frame: u64, start: RtpStart) -> Self {
+        assert!(format.payload_bytes() <= CAP);
+        let mut header = [0; HEADER];
+        header[0] = 0x80;
+        header[1] = format.payload_type;
+        header[8..12].copy_from_slice(&start.ssrc.to_be_bytes());
+        Self {
+            format,
+            profile,
+            head: frame,
+            sequence: start.sequence,
+            timestamp: start.timestamp,
+            header,
+            partial: [0; CAP],
+            filled: 0,
+        }
     }
 
     fn discard_partial(&mut self) -> Option<Range<u64>> {
