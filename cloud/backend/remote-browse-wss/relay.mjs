@@ -128,8 +128,12 @@ export class BrowseRelay {
     this.#init();
     const e = this.#engine && this.#attachment(this.#engine);
     if (this.#engine && (!e || this.#deps.recoverAuthority(e) !== true)) this.#close(this.#engine);
-    for (const [socket, s] of this.#sockets) {
-      if (s.attachment.leg === 'app' && this.#deps.recoverAuthority(s.attachment, e) !== true) this.#close(socket);
+    // Retry an earlier close that never reached the runtime, even when the
+    // in-memory authorization map already forgot that socket. Never re-adopt.
+    for (const socket of this.#ctx.getWebSockets('engine')) if (socket !== this.#engine) this.#close(socket);
+    for (const socket of this.#ctx.getWebSockets('app')) {
+      const s = this.#sockets.get(socket);
+      if (!this.#engine || !s || this.#deps.recoverAuthority(s.attachment, e) !== true) this.#close(socket);
     }
   }
 

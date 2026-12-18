@@ -4,13 +4,13 @@ import { BrowseRelay } from './relay.mjs';
 const MAX_APPS = 16;
 const STATE_LIMIT = 24576;
 const INIT = `CREATE TABLE browse_authority (
-  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  singleton INTEGER PRIMARY KEY CHECK (singleton BETWEEN 1 AND 4),
   environment TEXT NOT NULL, tenant TEXT NOT NULL, registration TEXT NOT NULL, route TEXT NOT NULL,
   revision INTEGER NOT NULL CHECK (revision >= 0), observed_at INTEGER NOT NULL CHECK (observed_at > 0),
   projection TEXT NOT NULL CHECK (length(projection) <= ${STATE_LIMIT}),
   consumed TEXT NOT NULL CHECK (length(consumed) <= 2048)) STRICT`;
 const LOAD = `SELECT environment, tenant, registration, route, revision, observed_at AS observedAt, projection, consumed
-  FROM browse_authority WHERE singleton = 1`;
+  FROM browse_authority WHERE singleton = ?`;
 const keys = ['environment','tenant','registration','route'];
 const opaque = x => typeof x === 'string' && /^[A-Za-z0-9_-]{16,96}(?![\s\S])/.test(x);
 const instance = x => typeof x === 'string' && /^[A-Za-z0-9_-]{1,64}(?![\s\S])/.test(x);
@@ -20,6 +20,8 @@ const shape = (x, fields) => x && typeof x === 'object' && Object.keys(x).length
 const appFields = ['authority','lease','device','session','member','role','deviceApproved','sessionLive','paid','optedIn','canRead','expires'];
 const engineFields = ['authority','lease','generation','instance','connection','registered','attested','expires'];
 const appFlags = ['member','deviceApproved','sessionLive','paid','optedIn','canRead'];
+const tenantAppFields = [...appFields.filter(k=>k !== 'paid'),'entitlement'];
+const tenantAppFlags = appFlags.filter(k=>k !== 'paid');
 const same = (left, right) => keys.every(k => left?.[k] === right?.[k]);
 function leaseRevision(value) {
   if (!opaque(value)) return NaN;
@@ -28,7 +30,7 @@ function leaseRevision(value) {
 }
 function canonical(x, fields) { return Object.fromEntries(fields.map(k=>[k,x[k]])); }
 
-function validateProjection(value, revision) {
+function validateProjection(value, revision, tenant = false) {
   if (!shape(value,['engine','apps']) || !Array.isArray(value.apps) || value.apps.length > MAX_APPS) return null;
   const {engine,apps} = value;
   const lease = x => natural(leaseRevision(x)) && leaseRevision(x) <= revision;
@@ -36,21 +38,24 @@ function validateProjection(value, revision) {
   if (!shape(engine,engineFields) || !['authority','generation','connection'].every(k=>opaque(engine[k])) || !instance(engine.instance) ||
       !lease(engine.lease) || engine.registered !== true || engine.attested !== true || !natural(engine.expires)) return null;
   const seen = new Set([engine.lease]);
+  const fields = tenant ? tenantAppFields : appFields;
+  const flags = tenant ? tenantAppFlags : appFlags;
   for (const app of apps) {
-    if (!shape(app,appFields) || !['authority','device','session','role'].every(k=>opaque(app[k])) ||
-        !appFlags.every(k=>app[k] === true) || !lease(app.lease) || seen.has(app.lease) || !natural(app.expires)) return null;
+    if (!shape(app,fields) || !['authority','device','session','role'].every(k=>opaque(app[k])) ||
+        !flags.every(k=>app[k] === true) || !lease(app.lease) || seen.has(app.lease) || !natural(app.expires) ||
+        (tenant && !natural(app.entitlement))) return null;
     seen.add(app.lease);
   }
-  return {engine:canonical(engine,engineFields), apps:apps.map(app=>canonical(app,appFields)).sort((a,b)=>a.lease < b.lease ? -1 : 1)};
+  return {engine:canonical(engine,engineFields), apps:apps.map(app=>canonical(app,fields)).sort((a,b)=>a.lease < b.lease ? -1 : 1)};
 }
 
 const leaseSet = value => new Set([value.engine?.lease,...value.apps.map(app=>app.lease)]);
-function decodeOwner(rows, scope) {
+function decodeOwner(rows, scope, tenant = false) {
   const row = rows[0];
   if (rows.length !== 1 || !same(scope,row) || !sequence(row.revision) || !natural(row.observedAt) ||
       typeof row.projection !== 'string' || row.projection.length > STATE_LIMIT ||
       typeof row.consumed !== 'string' || row.consumed.length > 2048) throw Error('invalid persisted owner');
-  const parsed = validateProjection(JSON.parse(row.projection),row.revision);
+  const parsed = validateProjection(JSON.parse(row.projection),row.revision,tenant);
   if (!parsed || JSON.stringify(parsed) !== row.projection) throw Error('invalid persisted projection');
   const used = JSON.parse(row.consumed);
   const leases = leaseSet(parsed);
@@ -72,25 +77,43 @@ export function provisionRelayAuthority(storage, scope, now, lifecycle) {
       if (lifecycle === 'verified-virgin') {
         // No IF NOT EXISTS: even a lost singleton in an existing table
         // must never enter the initial epoch again.
-        sql(INIT);
-        const rows = sql(`INSERT INTO browse_authority VALUES (1, ?, ?, ?, ?, 0, ?, ?, '[]') RETURNING revision`,
-          ...keys.map(k=>scope[k]),now,JSON.stringify({engine:null,apps:[]}));
-        if (rows.length !== 1) throw Error('initialization failed');
+        provisionRegistrationRows(storage,[scope],now);
       }
-      const {row} = decodeOwner(sql(LOAD),scope);
+      const {row} = decodeOwner(sql(LOAD,1),scope);
       return now >= row.observedAt;
     });
   } catch { return false; }
+}
+
+// Internal allocation port. Caller holds the exclusive provisioning transaction
+// and has independently established the entire namespace is virgin.
+export function provisionRegistrationRows(storage, scopes, now) {
+  if (!Array.isArray(scopes) || !scopes.length || scopes.length > 4 || !natural(now) ||
+      !scopes.every(scope=>shape(scope,keys) && keys.every(k=>opaque(scope[k])))) throw Error('invalid registration allocation');
+  const sql = (query,...params) => storage.sql.exec(query,...params).toArray();
+  sql(INIT);
+  for (const [index,scope] of scopes.entries()) {
+    const rows = sql(`INSERT INTO browse_authority VALUES (?, ?, ?, ?, ?, 0, ?, ?, '[]') RETURNING revision`,
+      index+1,...keys.map(k=>scope[k]),now,JSON.stringify({engine:null,apps:[]}));
+    if (rows.length !== 1) throw Error('initialization failed');
+  }
+}
+
+export function verifyRegistrationRows(storage, scopes, now) {
+  return scopes.every((scope,i)=>decodeOwner(storage.sql.exec(LOAD,i+1).toArray(),scope,true).row.observedAt <= now);
 }
 
 // Private same-DO composition. applyVerified is an internal control-plane
 // port, not an event verifier or an RPC handler. Upstream serializes all
 // verified effects into complete snapshots for this one fixed registration.
 // Nobody else may write this table while the owner is live.
-export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgrade, verifyEngineUpgrade, ...deps}) {
+export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgrade, verifyEngineUpgrade, ...deps}, tenant = null) {
   if (!shape(scope,keys) || !keys.every(k=>opaque(scope[k])) || typeof verifyAppUpgrade !== 'function' ||
       typeof verifyEngineUpgrade !== 'function' || typeof deps.wallClock !== 'function' || typeof deps.monotonicClock !== 'function')
     throw new TypeError('invalid private relay authority composition');
+  const slot = tenant?.slot ?? 1;
+  if (!Number.isInteger(slot) || slot < 1 || slot > 4 || (tenant && typeof tenant.current !== 'function'))
+    throw new TypeError('invalid tenant registration owner');
   scope = Object.freeze(canonical(scope,keys));
   let loaded = false, fault = false, locked = false, last = 0, lastMono = 0, revision = 0, observedAt = 0;
   let projection = {engine:null,apps:[]}, encoded = JSON.stringify(projection), grants = new Map(), consumed = new Set();
@@ -104,7 +127,7 @@ export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgra
     if (fault) return false;
     if (loaded) return true;
     try {
-      const {row,parsed,used} = decodeOwner(sql(LOAD),scope);
+      const {row,parsed,used} = decodeOwner(sql(LOAD,slot),scope,!!tenant);
       install(parsed,row.revision,row.observedAt,row.projection,used);
       loaded = true;
       return true;
@@ -122,7 +145,8 @@ export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgra
         (peer.leg !== 'engine' && peer.leg !== 'app') || peer.generation !== engine.generation || peer.instance !== engine.instance ||
         !natural(peer.expires) || peer.expires <= now) return false;
     const grant = peer.leg === 'engine' ? engine : grants.get(peer.lease);
-    return !!grant && grant.authority === peer.authority && grant.lease === peer.lease &&
+    return !!grant && (!tenant || tenant.current(peer.leg, grant, now, peer.expires)) &&
+      grant.authority === peer.authority && grant.lease === peer.lease &&
       consumed.has(peer.lease) !== upgrading &&
       peer.expires <= Math.min(engine.expires,grant.expires);
   }
@@ -155,8 +179,8 @@ export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgra
           // effect. A failed upgrade requires a newly verified lease too.
           const next = new Set(consumed).add(peer.lease);
           const rows = storage.transactionSync(() => sql(`UPDATE browse_authority SET consumed = ?, observed_at = ?
-            WHERE singleton = 1 AND revision = ? AND consumed = ? RETURNING revision`,
-          JSON.stringify([...next]),now,revision,JSON.stringify([...consumed])));
+             WHERE singleton = ? AND revision = ? AND consumed = ? RETURNING revision`,
+           JSON.stringify([...next]),now,slot,revision,JSON.stringify([...consumed])));
           if (rows.length !== 1) throw Error('authority owner changed');
           consumed = next; observedAt = now;
         }
@@ -187,11 +211,11 @@ export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgra
   function applyVerified(event) {
     if (locked || !shape(event,[...keys,'revision','engine','apps']) || !same(scope,event) || !natural(event.revision)) return 'denied';
     try {
-      const next = validateProjection({engine:event.engine,apps:event.apps},event.revision);
+      const next = validateProjection({engine:event.engine,apps:event.apps},event.revision,!!tenant);
       if (!next) return 'denied';
       if (!load()) { relay.invalidateAuthority(); return 'denied'; }
       const now = clock();
-      if (now === null || event.revision < revision) return 'denied';
+      if (now === null || event.revision < revision || (tenant && !tenant.current('engine',next.engine,now))) return 'denied';
       const blob = JSON.stringify(next);
       if (event.revision === revision) {
         if (blob !== encoded) return 'denied';
@@ -206,15 +230,15 @@ export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgra
       const engineChanged = JSON.stringify(projection.engine) !== JSON.stringify(next.engine);
       if (next.engine && engineChanged && leaseRevision(next.engine.lease) !== event.revision) return 'denied';
       for (const app of next.apps) if ((engineChanged || JSON.stringify(grants.get(app.lease)) !== JSON.stringify(app)) &&
-          leaseRevision(app.lease) !== event.revision) return 'denied';
+          (leaseRevision(app.lease) !== event.revision || (tenant && !tenant.current('app',app,now,app.expires)))) return 'denied';
       const leases = leaseSet(next);
       const used = new Set([...consumed].filter(x=>leases.has(x)));
       locked = true;
       try {
         storage.transactionSync(() => {
           const rows = sql(`UPDATE browse_authority SET revision = ?, observed_at = ?, projection = ?, consumed = ?
-            WHERE singleton = 1 AND revision = ? AND consumed = ? RETURNING revision`,
-          event.revision,now,blob,JSON.stringify([...used]),revision,JSON.stringify([...consumed]));
+             WHERE singleton = ? AND revision = ? AND consumed = ? RETURNING revision`,
+           event.revision,now,blob,JSON.stringify([...used]),slot,revision,JSON.stringify([...consumed]));
           if (rows.length !== 1) throw Error('authority owner changed');
         });
         install(next,event.revision,now,blob,used);
