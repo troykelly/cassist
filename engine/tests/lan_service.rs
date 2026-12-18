@@ -1143,6 +1143,39 @@ fn actual_provider_reads_are_scoped_bounded_and_revalidated() {
         .all(|r| r["children"] == "unsupported"));
 }
 
+#[test]
+fn app_wss_preserves_https_provider_capabilities_without_provider_work() {
+    use tokio_tungstenite::tungstenite::Message;
+    let (upstream, catalog) = provider_fixture();
+    let fixture = setup_with_catalogs("127.0.0.1", "127.0.0.1:0", None, Some(catalog));
+    let pair = session_pair(&fixture, library_acl());
+    let token = &pair["accessToken"];
+    let caps = fixture.request(&cap_head(token), &[]).body;
+    let mut client = app_connect(&fixture, token);
+    app_read(&mut client);
+    client
+        .send(Message::Text(
+            r#"{"type":"request","id":1,"op":"engine.capabilities","timeoutMs":5000,"body":{}}"#
+                .into(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app_read(&mut client),
+        json!({"type":"result","id":1,"body":caps})
+    );
+    client
+        .send(Message::Text(
+            r#"{"type":"request","id":2,"op":"library.providers","timeoutMs":5000,"body":{}}"#
+                .into(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app_read(&mut client),
+        json!({"type":"error","id":2,"code":"capability_unsupported"})
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+}
+
 fn session_acl(source: bool) -> AccessList {
     AccessList::new(
         &["syntheticTarget"],
