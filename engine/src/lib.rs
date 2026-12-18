@@ -6,7 +6,9 @@
 #![forbid(unsafe_code)]
 
 pub mod abs_progress;
+pub mod aes67_sdp;
 pub mod announcement;
+pub mod artwork;
 pub mod audiobookshelf;
 pub mod broadcast_clock;
 pub mod cast_discovery;
