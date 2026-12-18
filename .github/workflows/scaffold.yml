@@ -19,6 +19,10 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.13.5'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '26.15.0'
+          package-manager-cache: false
       - name: Install checksum-pinned uv
         shell: bash
         run: |
@@ -38,6 +42,61 @@ jobs:
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal \
             --component rustfmt,clippy --target aarch64-unknown-linux-gnu,x86_64-unknown-linux-gnu
+      - name: Install checksum-pinned Arm GNU cross toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          version=13.3.rel1
+          archive="arm-gnu-toolchain-$version-x86_64-aarch64-none-linux-gnu.tar.xz"
+          toolchain=$(mktemp -d "$RUNNER_TEMP/cassist-arm-gnu.XXXXXX")
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://developer.arm.com/-/media/Files/downloads/gnu/$version/binrel/$archive" \
+            -o "$toolchain/$archive"
+          printf '%s  %s\n' 322f0b4482fc0d9fa0bb468134841f08d8c554c54ff5aa29a13a7a24bf7e1eb5 "$toolchain/$archive" | sha256sum -c -
+          tar --no-same-owner -xJf "$toolchain/$archive" -C "$toolchain" --strip-components=1
+          compiler="$toolchain/bin/aarch64-none-linux-gnu-gcc"
+          test -x "$compiler"
+          printf '%s\n' "CASSIST_ARM_GNU_ROOT=$toolchain" \
+            "CC_aarch64_unknown_linux_gnu=$compiler" \
+            "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=$compiler" >> "$GITHUB_ENV"
+      - name: Verify Linux compilers and linkers
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          probe="$RUNNER_TEMP/cassist-cross-probe"
+          mkdir -p "$probe"
+          printf '#include <stdio.h>\nint main(void) { return puts("cassist") < 0; }\n' > "$probe/main.c"
+          printf 'fn main() {}\n' > "$probe/main.rs"
+          for arch in aarch64 x86_64; do
+            if [[ $arch == aarch64 ]]; then
+              compiler=$CC_aarch64_unknown_linux_gnu
+              triple=aarch64-none-linux-gnu
+              machine='AArch64'
+              test "$compiler" = "$CASSIST_ARM_GNU_ROOT/bin/$triple-gcc"
+              test "$compiler" = "$CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER"
+              sysroot=$(realpath "$("$compiler" -print-sysroot)")
+              [[ $sysroot == "$CASSIST_ARM_GNU_ROOT/"* && -d $sysroot ]]
+              for tool in as ld; do
+                tool_path=$(realpath "$("$compiler" "-print-prog-name=$tool")")
+                [[ $tool_path == "$CASSIST_ARM_GNU_ROOT/"* && -x $tool_path ]]
+              done
+            else
+              compiler=gcc
+              triple=x86_64-linux-gnu
+              machine='Advanced Micro Devices X86-64'
+            fi
+            test "$("$compiler" -dumpmachine)" = "$triple"
+            "$compiler" -Wall -Wextra -Werror "$probe/main.c" -o "$probe/$arch-c"
+            rustc --target "$arch-unknown-linux-gnu" -C "linker=$compiler" "$probe/main.rs" -o "$probe/$arch-rust"
+            for binary in "$probe/$arch-c" "$probe/$arch-rust"; do
+              readelf -h "$binary" | awk -F: -v machine="$machine" '
+                $1 ~ /^[[:space:]]*Machine$/ { sub(/^[[:space:]]+/, "", $2); found = ($2 == machine) }
+                END { exit !found }
+              '
+            done
+          done
       - name: Fetch locked Cargo dependencies for Linux
         run: cargo fetch --locked --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu
       - name: Check repository and run synthetic tests
