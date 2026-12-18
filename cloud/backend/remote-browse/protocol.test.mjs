@@ -4,6 +4,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseRequest, parseRoute, parsePage } from './protocol.mjs';
 import { openLookup } from './gate.mjs';
+import { deflateSync } from 'node:zlib';
+import { signature, join, chunk, header, png, maxRaster, largeBody } from './png-fixtures.mjs';
 
 const encode = s => new TextEncoder().encode(s);
 const wire = obj => encode(JSON.stringify(obj));
@@ -29,8 +31,7 @@ const live = {
 const indexKey = await crypto.subtle.generateKey({ name: 'HMAC', hash: 'SHA-256', length: 256 }, false, ['sign']);
 const lookup = (state = live, request = thumbnail) => openLookup(wire(request), state, indexKey, now);
 const descriptorKey = await crypto.subtle.generateKey({ name: 'HMAC', hash: 'SHA-256', length: 256 }, false, ['sign', 'verify']);
-// Digest fixture only, not a PNG validator or delivery test.
-const body = Uint8Array.of(1, 2, 3, 4);
+const body = png();
 const sha = async bytes => Buffer.from(await crypto.subtle.digest('SHA-256', bytes)).toString('hex');
 const digest = await sha(body);
 const read = (snapshot = live, when = now) => () => ({ snapshot, when });
@@ -313,4 +314,135 @@ test('retained cold bytes cannot override a new denial, digest mismatch or stale
       assert.equal(gate.challenge(live, now), null);
     }
   }
+});
+
+async function fillImage(bytes, expected) {
+  const gate = await cold();
+  const proof = reply(gate.challenge(live, now), { digest: await sha(bytes) });
+  let calls = 0;
+  assert.equal(await gate.accept(proof, live.connection, read(), bytes, () => { calls++; return true; }), expected);
+  assert.equal(calls, Number(expected));
+  if (!expected) assert.equal(gate.challenge(live, now), null);
+}
+
+test('PNG framing, CRC, dimensions, split IDAT and static RGB/RGBA policy', async () => {
+  const h = chunk('IHDR', header()), end = chunk('IEND');
+  const compressed = deflateSync(Uint8Array.of(4, 1, 2, 3));
+  const data = chunk('IDAT', compressed);
+  for (const bytes of [body, maxRaster(), largeBody(), join(signature, h,
+    ...Array.from(compressed, b => chunk('IDAT', Uint8Array.of(b))), end)]) await fillImage(bytes, true);
+  for (const idx of [0, 29, body.length - 13, body.length - 1]) {
+    const bytes = body.slice();
+    bytes[idx] ^= 1;
+    await fillImage(bytes, false);
+  }
+  const oversized = body.slice();
+  oversized.fill(255, 33, 37);
+  for (const bad of [oversized, body.slice(0, -1), join(body, end), join(signature, data, h, end),
+    join(signature, h, h, data, end), join(signature, h, end), join(signature, h, data, chunk('IEND', Uint8Array.of(0))),
+    ...['PLTE', 'tEXt', 'acTL', 'abcd'].map(type => join(signature, h, data, chunk(type), end)),
+    ...[header(0), header(1, 0), header(257), header(1, 257), header(1, 1, 3), header().slice(0, 12)].map(x => png(x))]) {
+    await fillImage(bad, false);
+  }
+  for (const offset of [8, 10, 11, 12]) {
+    const ihdr = header();
+    ihdr[offset] = 1;
+    await fillImage(png(ihdr), false);
+  }
+});
+
+test('reject deflate errors even with valid CRC and matching proof digest', async () => {
+  const valid = deflateSync(new Uint8Array(4));
+  const corrupt = new Uint8Array(valid);
+  corrupt[corrupt.length - 1] ^= 1;
+  for (const stream of [valid.slice(0, -1), corrupt, join(valid, valid), join(valid, Uint8Array.of(0)),
+    deflateSync(new Uint8Array(3)), deflateSync(new Uint8Array(5)), deflateSync(new Uint8Array(2 ** 20)),
+    deflateSync(Uint8Array.of(5, 1, 2, 3))]) await fillImage(png(header(), stream), false);
+  const later = new Uint8Array(256 * 1025);
+  later[255 * 1025] = 5;
+  await fillImage(png(header(256, 256, 6), deflateSync(later)), false);
+});
+
+test('one inflate per private fill or decrypted hit, none on bad digest; cancel while reading', async t => {
+  const pipe = t.mock.method(ReadableStream.prototype, 'pipeThrough');
+  let record = null;
+  for (const hit of [false, true]) {
+    const gate = await (await lookup()).start(record, live, now, descriptorKey);
+    for (const phase of hit ? ['decrypt', 'release'] : ['fill', 'publish', 'release']) {
+      const bytes = phase === 'fill' || (hit && phase === 'release') ? body : undefined;
+      assert.ok(await gate.accept(reply(gate.challenge(live, now)), live.connection, read(), bytes,
+        (step, output, state, descriptor) => {
+          if (step === 'publish') record = descriptor;
+          if (step === 'release') assert.deepEqual(output, body);
+          return true;
+        }));
+    }
+    assert.equal(pipe.mock.callCount(), hit ? 2 : 1);
+  }
+  const gate = await cold();
+  assert.equal(await gate.accept(reply(gate.challenge(live, now)), live.connection, read(), largeBody(), decide), false);
+  assert.equal(pipe.mock.callCount(), 2);
+  const cancelled = await cold();
+  const bytes = largeBody();
+  const proof = reply(cancelled.challenge(live, now), { digest: await sha(bytes) });
+  const original = ReadableStreamDefaultReader.prototype.read;
+  let calls = 0;
+  t.mock.method(ReadableStreamDefaultReader.prototype, 'read', function () {
+    const pending = original.call(this);
+    cancelled.cancel();
+    return pending;
+  });
+  assert.equal(await cancelled.accept(proof, live.connection, read(), bytes, () => { calls++; return true; }), false);
+  assert.equal(pipe.mock.calls.at(-1).arguments[1].signal.aborted, true);
+  assert.equal(calls, 0);
+  assert.equal(cancelled.challenge(live, now), null);
+});
+
+test('authenticated legacy hit cannot release malformed PNG even with matching hash and proof', async () => {
+  const bytes = png(header(), deflateSync(Uint8Array.of(5, 1, 2, 3)));
+  const digest = await sha(bytes);
+  const lookupState = await lookup();
+  const scope = Object.fromEntries(generations.map(k => [k, live[k]]));
+  const index = lookupState.index, expiresAt = live.validUntil;
+  const signed = wire(['descriptor/1', scope, index, digest, now, expiresAt]);
+  const tag = Buffer.from(await crypto.subtle.sign('HMAC', descriptorKey, signed)).toString('hex');
+  const gate = await lookupState.start({ index, digest, createdAt: now, expiresAt, tag }, live, now, descriptorKey);
+  assert.ok(await gate.accept(reply(gate.challenge(live, now), { digest }), live.connection, read(), undefined, decide));
+  let releases = 0;
+  assert.equal(await gate.accept(reply(gate.challenge(live, now), { digest }), live.connection, read(), bytes,
+    () => { releases++; return true; }), false);
+  assert.equal(releases, 0);
+  assert.equal(gate.challenge(live, now), null);
+});
+
+test('only proven exact all-stored streams use a large write; native checksum and filters remain mandatory', async t => {
+  const raw = new Uint8Array(1025);
+  const ihdr = header(256, 1, 6);
+  const stored = deflateSync(raw, { level: 0 });
+  const enqueue = t.mock.method(ReadableStreamDefaultController.prototype, 'enqueue');
+  async function check(stream, accepted, fast) {
+    enqueue.mock.resetCalls();
+    await fillImage(png(ihdr, stream), accepted);
+    // Native inflate may itself enqueue output through another controller.
+    const source = enqueue.mock.calls[0].this;
+    const writes = enqueue.mock.calls.filter(call => call.this === source).map(call => call.arguments[0].length);
+    assert.ok(writes.length);
+    if (fast) assert.deepEqual(writes, [stream.length]);
+    else assert.ok(writes.every(n => n <= 256));
+  }
+  await check(stored, true, true);
+  const emptyBlock = Uint8Array.of(0, 0, 0, 255, 255);
+  await check(join(stored.subarray(0, 2), emptyBlock, stored.subarray(2)), true, true);
+  // An initial stored block is not proof that subsequent blocks are stored.
+  const mixed = join(stored.subarray(0, 2), emptyBlock, deflateSync(raw).subarray(2));
+  await check(join(mixed.subarray(0, 2), ...Array(55).fill(emptyBlock), mixed.subarray(2)), true, false);
+  for (const i of [2, 3, 5, stored.length - 1]) {
+    const bad = new Uint8Array(stored);
+    bad[i] ^= 1;
+    await check(bad, false, i === stored.length - 1);
+  }
+  await check(join(stored, Uint8Array.of(0)), false, false);
+  await check(deflateSync(new Uint8Array(1026), { level: 0 }), false, false);
+  raw[0] = 5;
+  await check(deflateSync(raw, { level: 0 }), false, true);
 });

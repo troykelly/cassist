@@ -30,6 +30,8 @@ Use closed error codes only. `invalid_request`, `unsupported_operation`, `capabi
 
 The separately negotiated [session watch extension](session-watch.md) adds session snapshots pushed on change. Base peers do not send or accept its additional envelopes.
 
+The independently negotiated [direct session commands extension](session-commands.md) adds local CAS mutations and optional atomic position starts; it does not authorize remote writes or provider/graph changes.
+
 ## Verification
 
 The Cloudflare adapter sees reassembled messages. A test of application byte limits before JSON parsing does not prove ingress framing, pre-handler memory or disabled extensions at Cloudflare's edge. Remote availability requires verification of those platform controls and bounds; if they cannot be enforced, keep the route unavailable rather than claiming conformance.

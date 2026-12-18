@@ -29,9 +29,19 @@ The validation workflow needs none. Never inject credentials into PR builds.
 `bin/check` preserves the scaffold checks and runs the CalVer and Android
 version reservation tests, release authority, recovery and inventory tests, synthetic
 sync-lab tests, ARM lab Python unit tests, the offline Emby matrix checker and
-its tests, OpenAPI/generated-client contract tests, and remote control, remote browse and
-telemetry Node tests. The Node tests use built-ins only and require a passing
-test in each suite. ARM lab benchmarks and hardware checks are not part of CI.
+its tests, OpenAPI/generated-client contract tests, Android routing policy and
+cloud cost tests, and remote control, remote browse, WSS relay, artwork index and telemetry
+Node tests. The Node tests use built-ins only and require a passing test in each
+suite. The artwork index executes actual SQLite statements through `node:sqlite`
+in memory; it needs no database service and does not qualify hosted storage.
+ARM lab benchmarks and hardware checks are not part of CI.
+
+Android routing runs without the Android SDK, Gradle or a device. Use a JDK
+that supports `javac --release 17`, including the devcontainer JDK 21. Linux CI
+selects the [GitHub Ubuntu 24.04 image's preinstalled JDK 17](https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md#java)
+with `JAVA_HOME_17_X64`. It verifies the compiler and runtime major versions
+and logs the actual versions; patch updates follow the runner image. This adds
+no JDK download, Android SDK setup, license acceptance or Maven/Gradle settings.
 
 Engine formatting, Clippy (warnings denied), debug tests and release tests use
 the workspace. Cargo lint, test and build commands use the committed lockfile
@@ -63,8 +73,11 @@ python3 -B -m unittest discover -s tools/arm-lab -v
 python3 -B docs/emby/check_parity.py
 python3 -B docs/emby/test_check_parity.py
 api/v1/tests/check
+android/check-routing
 node --test --test-forbid-only cloud/backend/remote-control/policy.test.mts \
-  cloud/backend/remote-browse/protocol.test.mjs cloud/telemetry/policy.test.mjs
+  cloud/backend/artwork-index/index.test.mjs \
+  cloud/backend/remote-browse/protocol.test.mjs \
+  cloud/backend/remote-browse-wss/relay.test.mjs cloud/telemetry/policy.test.mjs
 cargo fmt --all -- --check
 cargo clippy --locked --offline --workspace --all-targets -- -D warnings
 cargo test --locked --offline --workspace
