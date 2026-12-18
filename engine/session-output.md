@@ -26,6 +26,18 @@ The initial play request and active transport need distinct cancellation and
 revocation fences. No v1 playback or v2 positional start is exposed by this
 precommit code.
 
+The private authorized-stream integration resolves the real stopped queue
+entry to one registered WAV and physical owner, and checks graph access in
+addition to full queue and target access. The runner stages an isolated
+output, render graph, initial PCM and bounded RTP sink outside LAN locks.
+The staged type cannot poll or lend decode work. Only a fresh LAN precommit
+claim can transfer the already-built stream to the runner; publication is a
+linear move, not a LAN acceptance. Rejected staged output is torn down off
+the authority path. Synthetic tests verify exact nonzero-start PCM, paced
+RTP and fail-closed publication, with no presentation inferred from sends.
+The production owner loop, route-loss supervision and atomic LAN acceptance
+are not installed here.
+
 Parse a pre-opened, authorized regular PCM WAVE descriptor on the ingest side.
 The trusted caller must authorize the exact descriptor and existing output
 scope; process-local owner and content identities are not credentials. Prepare
