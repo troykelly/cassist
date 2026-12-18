@@ -23,7 +23,7 @@ jobs:
         with:
           node-version: '26.15.0'
           package-manager-cache: false
-      - name: Select the runner JDK 17 for routing tests
+      - name: Select the runner JDK 17 for Android protocol tests
         shell: bash
         run: |
           set -euo pipefail
@@ -117,11 +117,16 @@ jobs:
         run: cargo fetch --locked --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu
       - name: Check repository and run synthetic tests
         run: bin/check
+      - name: Check Java transport against the Rust LAN service
+        run: |
+          android/check-library-engine
+          android/check-library-engine engine commands
       - name: ShellCheck
         run: |
           shellcheck -x bin/* .devcontainer/android-sdk .devcontainer/post-*.sh \
             .devcontainer/test-tools.sh api/v1/tests/check api/v2/tests/check \
-            api/app-wire/tests/check android/check-routing
+            api/app-wire/tests/check android/check-routing android/check-watch \
+            android/check-watch-engine android/check-library-engine
       - name: Build both Linux engine targets
         run: |
           cargo build --locked --offline --workspace --release --target aarch64-unknown-linux-gnu

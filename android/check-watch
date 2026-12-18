@@ -1,0 +1,17 @@
+#!/usr/bin/env sh
+set -eu
+cd "$(dirname "$0")"
+build=$(mktemp -d /tmp/cassist-watch.XXXXXXXX)
+case "$build" in /tmp/cassist-watch.????????) ;; *) exit 1 ;; esac
+[ "$(realpath -- "$build")" = "$build" ]
+trap 'rm -rf -- "${build:?}"' EXIT
+trap 'exit 1' HUP INT TERM
+src=app/src/main/java/app/cassist/android
+javac --release 17 -Xlint:all -Werror -d "$build" \
+    "$src/WatchSocket.java" "$src/WatchJson.java" "$src/SessionWatch.java" "$src/LibraryBrowse.java" "$src/QueueCommand.java" \
+    watch-tests/WatchLoopbackTest.java watch-tests/LibraryBrowseTest.java
+keytool -genkeypair -alias synthetic -dname CN=localhost -ext SAN=dns:localhost \
+    -keyalg EC -groupname secp256r1 -validity 1 -storetype PKCS12 \
+    -keystore "$build/fixture.p12" -storepass synthetic-test -noprompt
+java -cp "$build" app.cassist.android.WatchLoopbackTest "$build/fixture.p12"
+java -cp "$build" app.cassist.android.LibraryBrowseTest

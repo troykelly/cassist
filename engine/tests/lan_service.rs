@@ -2145,3 +2145,8 @@ fn authenticated_session_reads_share_replay_and_retirement() {
     f.service.revoke_controller(owner_id).unwrap();
     delete().problem(401, "unauthenticated", "Unauthenticated");
 }
+
+#[path = "lan_service/java_commands_fixture.rs"]
+mod java_commands_fixture;
+#[path = "lan_service/java_library_fixture.rs"]
+mod java_library_fixture;

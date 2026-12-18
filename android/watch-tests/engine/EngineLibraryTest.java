@@ -1,0 +1,126 @@
+package app.cassist.android;
+
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.concurrent.*;
+import javax.net.SocketFactory;
+
+/** Real Rust LAN service plus real synthetic upstream. No SDK, REST app fallback or fake client. */
+public final class EngineLibraryTest {
+    static void check(boolean ok, String message) { if (!ok) throw new AssertionError(message); }
+    static <T> T get(CompletableFuture<T> result) throws Exception { return result.get(6, TimeUnit.SECONDS); }
+    static void reject(CompletableFuture<?> result, String code) throws Exception {
+        try { get(result); throw new AssertionError("Expected rejected operation"); }
+        catch (ExecutionException e) {
+            Throwable cause = e.getCause(); while (cause instanceof CompletionException) cause = cause.getCause();
+            if (code != null) check(cause instanceof SessionWatch.End && ((SessionWatch.End)cause).code.equals(code), "Wrong protocol error");
+        } catch (CancellationException e) { check(code == null, "Unexpected cancellation"); }
+    }
+    private static final class Fixture implements AutoCloseable {
+        final Process p;
+        final BufferedReader read;
+        final BufferedWriter write;
+        final String pin, token, instance;
+        final URI origin;
+        Fixture(String[] command) throws Exception {
+            var builder = new ProcessBuilder(command);
+            builder.environment().put("CASSIST_SYNTHETIC_LIBRARY_TEST", "1");
+            builder.redirectError(ProcessBuilder.Redirect.DISCARD);
+            p = builder.start(); read = p.inputReader(StandardCharsets.UTF_8); write = p.outputWriter(StandardCharsets.UTF_8);
+            try {
+                var value = WatchJson.parse(marker("LIBRARY_FIXTURE "));
+                origin = URI.create((String)value.get("origin"));
+                check("https".equals(origin.getScheme()) && "127.0.0.1".equals(origin.getHost()), "Not a synthetic loopback");
+                pin = (String)value.get("pin"); token = (String)value.get("token"); instance = (String)value.get("instance");
+            } catch (Exception | AssertionError error) { p.destroyForcibly(); throw error; }
+        }
+        String marker(String prefix) throws IOException {
+            for (String line; (line = read.readLine()) != null;) {
+                int n = line.indexOf(prefix); if (n >= 0) return line.substring(n+prefix.length());
+            }
+            throw new IOException("Missing synthetic fixture response");
+        }
+        void send(String command) throws IOException { write.write(command); write.newLine(); write.flush(); }
+        void command(String command) throws IOException { send(command); marker("LIBRARY_OK"); }
+        int count() throws IOException { send("count"); return Integer.parseInt(marker("LIBRARY_COUNT ")); }
+        @Override public void close() {
+            try { command("stop"); check(p.waitFor(5,TimeUnit.SECONDS) && p.exitValue() == 0,"Fixture failed"); }
+            catch (IOException | InterruptedException failure) { throw new AssertionError("Fixture failed to stop"); }
+            finally { if (p.isAlive()) p.destroyForcibly(); }
+        }
+    }
+    private static final class Trace extends OutputStream {
+        private final OutputStream out;
+        private final List<String> operations = new ArrayList<>();
+        Trace(OutputStream out) { this.out = out; }
+        synchronized List<String> snapshot() { return List.copyOf(operations); }
+        @Override public void write(int b) { throw new AssertionError(); }
+        @Override public synchronized void write(byte[] frame) throws IOException {
+            out.write(frame); out.flush();
+            if ((frame[0] & 15) != 1) return;
+            int head = (frame[1] & 127) == 126 ? 4 : 2;
+            byte[] body = new byte[frame.length-head-4];
+            for (int i=0; i<body.length;i++) body[i]=(byte)(frame[head+4+i]^frame[head+(i&3)]);
+            var value = WatchJson.parse(new String(body,StandardCharsets.UTF_8));
+            operations.add("request".equals(value.get("type")) ? (String)value.get("op") : (String)value.get("type"));
+            check(operations.size()<64,"Unexpected request burst"); notifyAll();
+        }
+        @Override public void flush() throws IOException { out.flush(); }
+        synchronized void await(String op, long count) throws InterruptedException {
+            long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(5);
+            while (operations.stream().filter(op::equals).count()<count) {
+                long remaining=deadline-System.nanoTime(); check(remaining>0,"Expected wire frame missing");
+                TimeUnit.NANOSECONDS.timedWait(this,remaining);
+            }
+        }
+    }
+    public static void main(String[] command) throws Exception {
+        try (Fixture fixture = new Fixture(command); WatchSocket channel = new WatchSocket()) {
+            boolean echo=channel.open(SocketFactory.getDefault(),InetAddress.getByName("127.0.0.1"),"127.0.0.1",fixture.origin.getRawAuthority(),fixture.origin.getPort(),fixture.pin,fixture.token);
+            var field=WatchSocket.class.getDeclaredField("output"); field.setAccessible(true);
+            var trace=new Trace((OutputStream)field.get(channel)); field.set(channel,trace);
+            var queues=new ArrayBlockingQueue<Integer>(4);
+            var session=new SessionWatch(channel,()->System.nanoTime()/1_000_000,new SessionWatch.Consumer(){
+                public String sessions(List<String> ids){check(ids.size()==1,"Wrong shared list");return ids.get(0);}
+                public void detail(SessionWatch.Detail detail){check(queues.offer(detail.queue().size()),"Unexpected update burst");}
+            });
+            var run=new FutureTask<Void>(()->{session.run(echo,fixture.instance,id->{});return null;});
+            var thread=new Thread(run); thread.setDaemon(true); thread.start();
+            try {
+                check(get(session.libraryAvailability()),"Provider library capability unavailable");
+                check(Integer.valueOf(0).equals(queues.poll(5,TimeUnit.SECONDS)),"Wrong initial detail");
+                var initial=trace.snapshot(); check(initial.equals(List.of("engine.capabilities","session.watch","watchAck","session.watch","watchAck")),"Unexpected initial traffic");
+                Thread.sleep(1200);
+                check(initial.equals(trace.snapshot()) && fixture.count()==0,"Inactive pane emitted traffic");
+                var library=session.library();
+                var providers=get(library.providers()); check(providers.size()==2 && fixture.count()==0,"Provider list invoked upstream");
+                var books=providers.stream().filter(p->p.kind().equals("audiobookshelf")).findFirst().orElseThrow();
+                check(books.browse(), "Engine advertises provider browse unavailable; client will not override it");
+                var roots=get(library.roots(books)); check(roots.items().size()==1 && fixture.count()==1,"Wrong roots");
+                var root=roots.items().get(0);
+                check(root.children(), "Engine advertises root children unavailable; client will not override it");
+                var page=get(library.children(root)); check(page.items().size()==32 && page.more() && fixture.count()==3,"Wrong first page");
+                var stable=trace.snapshot(); Thread.sleep(1200); check(stable.equals(trace.snapshot()) && fixture.count()==3,"Implicit paging or polling");
+                fixture.command("changed"); reject(library.more(),"cursor_expired"); reject(library.more(),null);
+                fixture.command("normal"); root=get(library.back()).items().get(0);
+                page=get(library.children(root)); check(page.more(),"Expected pagination");
+                var last=get(library.more()); check(last.items().size()==1 && !last.more(),"Wrong last page"); reject(library.more(),null);
+                fixture.command("stall"); var slow=library.roots(books); fixture.command("await-stall");
+                fixture.command("enqueue"); check(Integer.valueOf(1).equals(queues.poll(3,TimeUnit.SECONDS)),"Watch update missing during provider work"); trace.await("watchAck",3);
+                check(!slow.isDone(),"Provider completed before cancellation"); library.reset(); reject(slow,null); trace.await("cancel",1);
+                // No stale root object becomes valid after navigation cancellation.
+                reject(library.children(root),null);
+                fixture.command("revoke");
+                try { run.get(5,TimeUnit.SECONDS); } catch (ExecutionException e) { check(e.getCause() instanceof IOException,"Unexpected close reason"); }
+                reject(library.providers(),null);
+                var sent=trace.snapshot(); check(sent.stream().allMatch(Set.of("engine.capabilities","session.watch","watchAck","library.providers","library.roots","library.children","cancel")::contains),"Unexpected app operation");
+                check(Collections.frequency(sent,"engine.capabilities")==1 && Collections.frequency(sent,"session.watch")==2
+                        && Collections.frequency(sent,"library.providers")==1 && Collections.frequency(sent,"library.roots")==3
+                        && Collections.frequency(sent,"library.children")==4 && Collections.frequency(sent,"cancel")==1,"Repeated or stale operations");
+                System.out.println("Real Rust/JVM library+watch passed: explicit pages, zero inactive work, cursor expiry, concurrent watch ACK, cancel and revoke.");
+            } finally { session.shutdown(); thread.join(6000); check(!thread.isAlive(),"Reader leaked"); }
+        }
+    }
+}

@@ -1,0 +1,285 @@
+package app.cassist.android;
+
+import java.io.BufferedInputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ProtocolException;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.security.cert.CertificateException;
+import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import javax.net.SocketFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.X509TrustManager;
+
+/** One native direct socket, I/O confined to the watch reader except for cancellation. */
+final class WatchSocket implements AutoCloseable {
+    private boolean commands;
+    boolean commandsEcho() { return commands; }
+    boolean isOpen() { return !closed; }
+    static final int MAX_INPUT = 68 * 1024;
+    private static final String SUBPROTOCOL = "cassist.app.v1";
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private static final ScheduledThreadPoolExecutor TIMERS = new ScheduledThreadPoolExecutor(1, task -> {
+        Thread thread = new Thread(task, "Cassist WSS deadlines");
+        thread.setDaemon(true);
+        return thread;
+    });
+    static { TIMERS.setRemoveOnCancelPolicy(true); }
+
+    private volatile Socket raw;
+    private volatile boolean closed;
+    private SSLSocket tls;
+    private BufferedInputStream input;
+    private OutputStream output;
+    private long firstByteNanos;
+    private final byte[] message = new byte[MAX_INPUT];
+    private final byte[] control = new byte[125];
+
+    static final class Rejected extends IOException {
+        private static final long serialVersionUID = 1L;
+        final int status;
+        Rejected(int status) { super("WebSocket upgrade rejected"); this.status = status; }
+    }
+
+    static final class Pin implements X509TrustManager {
+        private final byte[] bytes;
+        Pin(String pin) {
+            if (!pin.matches("[A-Za-z0-9_-]{43}")) throw new IllegalArgumentException("Invalid pin");
+            bytes = Base64.getUrlDecoder().decode(pin);
+            if (!Base64.getUrlEncoder().withoutPadding().encodeToString(bytes).equals(pin))
+                throw new IllegalArgumentException("Invalid pin");
+        }
+        @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+        @Override public void checkClientTrusted(X509Certificate[] chain, String auth) throws CertificateException {
+            throw new CertificateException("Client TLS certificate not supported");
+        }
+        @Override public void checkServerTrusted(X509Certificate[] chain, String auth) throws CertificateException {
+            if (chain == null || chain.length == 0 || chain[0] == null) throw new CertificateException("Missing peer certificate");
+            X509Certificate leaf = chain[0];
+            leaf.checkValidity();
+            if (leaf.getSubjectAlternativeNames() == null) throw new CertificateException("Missing peer SAN");
+            try {
+                if (!MessageDigest.isEqual(bytes, MessageDigest.getInstance("SHA-256").digest(leaf.getPublicKey().getEncoded())))
+                    throw new CertificateException("Engine fingerprint mismatch");
+            } catch (GeneralSecurityException ex) { throw new CertificateException("Engine identity not verified", ex); }
+        }
+    }
+
+    // Caller passes canonical paired authority and an already-filtered LAN address from the same bound network.
+    boolean open(SocketFactory network, InetAddress address, String host, String authority,
+                 int port, String pin, String bearer) throws IOException, GeneralSecurityException {
+        if (!bearer.matches("[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")) throw protocol();
+        Socket bound = network.createSocket();
+        raw = bound;
+        if (closed) { bound.close(); throw new IOException("Socket cancelled"); }
+        ScheduledFuture<?> timeout = expireAfter(5_000);
+        try {
+            bound.connect(new InetSocketAddress(address, port), 3_000);
+            SSLContext context = SSLContext.getInstance("TLS");
+            context.init(null, new X509TrustManager[]{new Pin(pin)}, RANDOM);
+            tls = (SSLSocket) context.getSocketFactory().createSocket(bound, host, port, true);
+            SSLParameters params = tls.getSSLParameters();
+            params.setEndpointIdentificationAlgorithm("HTTPS");
+            List<String> protocols = new ArrayList<>();
+            for (String version : tls.getSupportedProtocols())
+                if (version.equals("TLSv1.3") || version.equals("TLSv1.2")) protocols.add(version);
+            params.setProtocols(protocols.toArray(new String[0]));
+            List<String> ciphers = new ArrayList<>();
+            for (String cipher : tls.getSupportedCipherSuites())
+                if (cipher.matches("TLS_(AES_(128|256)_GCM_SHA(256|384)|CHACHA20_POLY1305_SHA256|ECDHE_(ECDSA|RSA)_WITH_(AES_(128|256)_GCM_SHA(256|384)|CHACHA20_POLY1305_SHA256))"))
+                    ciphers.add(cipher);
+            params.setCipherSuites(ciphers.toArray(new String[0]));
+            tls.setSSLParameters(params);
+            tls.startHandshake(); // Pin, SAN and certificate validity must pass before the bearer is written.
+            var leaf = (X509Certificate) tls.getSession().getPeerCertificates()[0];
+            boolean literal = host.indexOf(':') >= 0 || host.matches("[0-9.]+");
+            boolean matched = false;
+            for (List<?> san : leaf.getSubjectAlternativeNames()) {
+                if (san.size() < 2 || !(san.get(1) instanceof String name)) continue;
+                if (!literal && Integer.valueOf(2).equals(san.get(0)) && host.equalsIgnoreCase(name)) matched = true;
+                if (literal && Integer.valueOf(7).equals(san.get(0)) && name.matches("[0-9a-fA-F:.]+")
+                        && InetAddress.getByName(host).equals(InetAddress.getByName(name))) matched = true;
+            }
+            if (!matched) throw new javax.net.ssl.SSLPeerUnverifiedException("Engine SAN mismatch");
+            input = new BufferedInputStream(tls.getInputStream(), 4096);
+            output = tls.getOutputStream();
+            byte[] nonce = new byte[16];
+            RANDOM.nextBytes(nonce);
+            String key = Base64.getEncoder().encodeToString(nonce);
+            output.write(("GET /v1/app HTTP/1.1\r\nHost: " + authority + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                    + "Sec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: " + SUBPROTOCOL
+                    + "\r\nCassist-Session-Watch: 1\r\nCassist-Session-Commands: 1\r\nAuthorization: Bearer " + bearer + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+            output.flush();
+            return accept(key);
+        } catch (IOException | GeneralSecurityException | RuntimeException bad) {
+            close();
+            throw bad;
+        } finally { timeout.cancel(false); }
+    }
+
+    private boolean accept(String key) throws IOException, GeneralSecurityException {
+        int[] budget = {8192};
+        String status = line(budget);
+        if (!status.matches("HTTP/1\\.1 [1-5][0-9]{2}( .*)?")) throw protocol();
+        int code = Integer.parseInt(status.substring(9, 12));
+        if (code != 101) throw new Rejected(code);
+        Map<String, String> headers = new HashMap<>();
+        for (String line; !(line = line(budget)).isEmpty();) {
+            int colon = line.indexOf(':');
+            if (colon <= 0 || !line.substring(0, colon).matches("[!#$%&'*+.^_`|~0-9A-Za-z-]+")) throw protocol();
+            String name = line.substring(0, colon).toLowerCase(Locale.ROOT);
+            if (headers.put(name, line.substring(colon + 1).trim()) != null || headers.size() > 32) throw protocol();
+        }
+        String expected = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-1").digest(
+                (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes(StandardCharsets.US_ASCII)));
+        if (!expected.equals(headers.get("sec-websocket-accept")) || !SUBPROTOCOL.equals(headers.get("sec-websocket-protocol"))
+                || !"websocket".equalsIgnoreCase(headers.get("upgrade")) || !"upgrade".equalsIgnoreCase(headers.get("connection"))
+                || headers.containsKey("sec-websocket-extensions") || headers.containsKey("set-cookie")
+                || headers.containsKey("transfer-encoding") || headers.containsKey("content-length")) throw protocol();
+        String watch = headers.get("cassist-session-watch");
+        if (watch != null && !watch.equals("1")) throw protocol();
+        String command = headers.get("cassist-session-commands");
+        if (command != null && !command.equals("1")) throw protocol();
+        commands = command != null;
+        return watch != null;
+    }
+
+    private String line(int[] budget) throws IOException {
+        StringBuilder line = new StringBuilder();
+        while (budget[0]-- > 0) {
+            int c = next();
+            if (c == '\r') {
+                if (budget[0]-- <= 0 || next() != '\n') throw protocol();
+                return line.toString();
+            }
+            if ((c < 32 && c != '\t') || c >= 127 || line.length() >= 1024) throw protocol();
+            line.append((char)c);
+        }
+        throw protocol();
+    }
+
+    /** No timer while a negotiated watch is quiet. A partial message may take at most five seconds. */
+    String read() throws IOException {
+        int size = 0;
+        boolean fragmented = false;
+        ScheduledFuture<?> deadline = null;
+        try {
+            for (int frames = 0; frames < 256; frames++) {
+                int flags = next();
+                if (deadline == null) { firstByteNanos = System.nanoTime(); deadline = expireAfter(5_000); }
+                int marker = next();
+                int op = flags & 15;
+                boolean fin = (flags & 128) != 0;
+                if ((flags & 112) != 0 || (marker & 128) != 0) throw protocol();
+                if (op >= 8) {
+                    if (!fin || marker > 125 || op > 10) throw protocol();
+                    fill(control, 0, marker);
+                    if (op == 8) {
+                        if (marker == 1) throw protocol();
+                        if (marker >= 2) {
+                            int code = (control[0] & 255) * 256 + (control[1] & 255);
+                            if (!(code >= 1000 && code <= 1014 && code != 1004 && code != 1005 && code != 1006
+                                    || code >= 3000 && code <= 4999)) throw protocol();
+                            utf8(control, 2, marker - 2);
+                        }
+                        send(8, control, marker);
+                        return null;
+                    }
+                    if (op == 9) send(10, control, marker);
+                    if (!fragmented) { deadline.cancel(false); deadline = null; frames = -1; }
+                    continue;
+                }
+                if (op != (fragmented ? 0 : 1)) throw protocol();
+                int length = marker;
+                if (length == 126) {
+                    length = next() * 256 + next();
+                    if (length < 126) throw protocol();
+                } else if (length == 127) {
+                    if ((next() | next() | next() | next() | next()) != 0) throw protocol();
+                    length = next() * 65536 + next() * 256 + next();
+                    if (length < 65536) throw protocol();
+                }
+                if (length > MAX_INPUT - size) throw protocol();
+                fill(message, size, length);
+                size += length;
+                if (fin) return utf8(message, 0, size);
+                fragmented = true;
+            }
+            throw protocol();
+        } catch (ProtocolException bad) {
+            try { send(8, new byte[]{3, (byte)234}, 2); } catch (IOException ignored) { }
+            throw bad;
+        } finally { if (deadline != null) deadline.cancel(false); }
+    }
+
+    void sendText(String text) throws IOException {
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > 8192) throw protocol();
+        ScheduledFuture<?> deadline = expireAfter(5_000);
+        try { send(1, bytes, bytes.length); } finally { deadline.cancel(false); }
+    }
+
+    private synchronized void send(int op, byte[] bytes, int count) throws IOException {
+        if (closed) throw new IOException("Socket cancelled");
+        int header = count < 126 ? 2 : 4;
+        byte[] frame = new byte[header + 4 + count];
+        frame[0] = (byte)(128 | op);
+        frame[1] = (byte)(128 | (count < 126 ? count : 126));
+        if (header == 4) { frame[2] = (byte)(count >>> 8); frame[3] = (byte)count; }
+        int mask = RANDOM.nextInt();
+        for (int i = 0; i < 4; i++) frame[header + i] = (byte)(mask >>> (i * 8));
+        for (int i = 0; i < count; i++) frame[header + 4 + i] = (byte)(bytes[i] ^ frame[header + (i & 3)]);
+        output.write(frame);
+        output.flush();
+    }
+
+    private int next() throws IOException {
+        int b = input.read();
+        if (b < 0) throw new EOFException("WebSocket closed");
+        return b;
+    }
+
+    private void fill(byte[] data, int offset, int length) throws IOException {
+        for (int n; length > 0; length -= n, offset += n) {
+            n = input.read(data, offset, length);
+            if (n < 0) throw new EOFException("WebSocket closed");
+        }
+    }
+
+    private static String utf8(byte[] data, int offset, int length) throws IOException {
+        try { return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(data, offset, length)).toString(); }
+        catch (CharacterCodingException bad) { throw protocol(); }
+    }
+
+    long firstByteMs(long started, long now) {
+        return Math.max(started, now - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - firstByteNanos));
+    }
+
+    ScheduledFuture<?> expireAfter(long millis) { return TIMERS.schedule(this::close, millis, TimeUnit.MILLISECONDS); }
+    private static ProtocolException protocol() { return new ProtocolException("Invalid direct WebSocket"); }
+    @Override public void close() {
+        closed = true;
+        Socket socket = raw;
+        if (socket != null) try { socket.close(); } catch (IOException ignored) { }
+    }
+}
