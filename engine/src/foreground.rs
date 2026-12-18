@@ -4,22 +4,28 @@ use cassist_engine::{
     lan_service::LocalService,
 };
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+#[cfg(target_os = "linux")]
 use std::{
     fs::File,
-    io,
-    net::SocketAddr,
-    os::{
-        fd::AsFd,
-        unix::fs::{FileTypeExt, MetadataExt},
-    },
-    time::Duration,
+    os::unix::fs::{FileTypeExt, MetadataExt},
 };
+use std::{io, net::SocketAddr, os::fd::AsFd, time::Duration};
+#[cfg(target_os = "linux")]
+use tokio::{io::Interest, net::unix::pipe};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, Interest},
-    net::unix::pipe,
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     time::timeout,
 };
 use zeroize::Zeroizing;
+
+#[cfg(any(target_os = "macos", test))]
+#[path = "foreground/socket.rs"]
+pub(crate) mod socket;
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn run_socket_fixture(fd: std::os::fd::OwnedFd) -> io::Result<()> {
+    socket::run(fd)
+}
 
 const VERSION: u8 = 1;
 const MAX_BOOTSTRAP: usize = 17 * 1024;
@@ -38,6 +44,14 @@ pub(super) fn run() -> io::Result<()> {
     if std::env::args_os().nth(1).is_some() {
         return Err(invalid());
     }
+    #[cfg(target_os = "linux")]
+    return run_pipes();
+    #[cfg(target_os = "macos")]
+    socket::run(io::stdin().as_fd().try_clone_to_owned()?)
+}
+
+#[cfg(target_os = "linux")]
+fn run_pipes() -> io::Result<()> {
     let input = File::from(io::stdin().as_fd().try_clone_to_owned()?);
     let output = File::from(io::stdout().as_fd().try_clone_to_owned()?);
     let (a, b) = (input.metadata()?, output.metadata()?);
@@ -61,7 +75,7 @@ pub(super) fn run() -> io::Result<()> {
         .build()?
         .block_on(async move {
             let closed = pipe::Sender::from_file(output.try_clone()?)?;
-            serve(
+            serve_pipes(
                 pipe::Receiver::from_file(input)?,
                 pipe::Sender::from_file(output)?,
                 closed,
@@ -70,6 +84,7 @@ pub(super) fn run() -> io::Result<()> {
         })
 }
 
+#[cfg(target_os = "linux")]
 async fn reader_gone(watcher: &pipe::Sender) -> io::Result<()> {
     // Linux pipes signal EPOLLERR on the write end once the last reader
     // closes. Await only error readiness on the separate registration so its
@@ -81,7 +96,11 @@ async fn reader_gone(watcher: &pipe::Sender) -> io::Result<()> {
     Ok(())
 }
 
-async fn frame(input: &mut pipe::Receiver, first: u8, dst: &mut [u8]) -> io::Result<usize> {
+async fn frame(
+    input: &mut (impl AsyncRead + Unpin),
+    first: u8,
+    dst: &mut [u8],
+) -> io::Result<usize> {
     let mut header = [first, 0];
     input.read_exact(&mut header[1..]).await?;
     let len = usize::from(u16::from_be_bytes(header));
@@ -92,7 +111,7 @@ async fn frame(input: &mut pipe::Receiver, first: u8, dst: &mut [u8]) -> io::Res
     Ok(len)
 }
 
-async fn bootstrap(input: &mut pipe::Receiver) -> io::Result<LocalService> {
+async fn bootstrap(input: &mut (impl AsyncRead + Unpin)) -> io::Result<LocalService> {
     let mut bytes = Zeroizing::new(vec![0; MAX_BOOTSTRAP]);
     let first = input.read_u8().await?;
     let len = frame(input, first, &mut bytes).await?;
@@ -131,12 +150,15 @@ fn text(bytes: &[u8]) -> io::Result<&str> {
     std::str::from_utf8(bytes).map_err(|_| invalid())
 }
 
-async fn reply(output: &mut pipe::Sender, code: u8, parts: &[&[u8]]) -> io::Result<()> {
+async fn reply<const ATOMIC: bool>(
+    output: &mut (impl AsyncWrite + Unpin),
+    code: u8,
+    parts: &[&[u8]],
+) -> io::Result<()> {
     let len = 1 + parts.iter().map(|v| v.len()).sum::<usize>();
     if len > MAX_REPLY {
         return Err(invalid());
     }
-    // One Linux pipe write, below PIPE_BUF even with the full envelope.
     let mut frame = Zeroizing::new([0; MAX_REPLY + 2]);
     frame[..2].copy_from_slice(&(len as u16).to_be_bytes());
     frame[2] = code;
@@ -145,16 +167,23 @@ async fn reply(output: &mut pipe::Sender, code: u8, parts: &[&[u8]]) -> io::Resu
         frame[at..at + part.len()].copy_from_slice(part);
         at += part.len();
     }
-    let written = timeout(DEADLINE, output.write(&frame[..at]))
-        .await
-        .map_err(|_| expired())??;
-    if written != at {
-        return Err(invalid());
-    }
-    Ok(())
+    timeout(DEADLINE, async {
+        if ATOMIC {
+            // One Linux pipe write, below PIPE_BUF even with the full envelope.
+            if output.write(&frame[..at]).await? != at {
+                return Err(invalid());
+            }
+            Ok(())
+        } else {
+            output.write_all(&frame[..at]).await
+        }
+    })
+    .await
+    .map_err(|_| expired())?
 }
 
-async fn serve(
+#[cfg(target_os = "linux")]
+async fn serve_pipes(
     mut input: pipe::Receiver,
     mut output: pipe::Sender,
     closed: pipe::Sender,
@@ -169,21 +198,20 @@ async fn serve(
     let outcome = tokio::select! {
         biased;
         gone = reader_gone(&closed) => gone,
-        done = commands(&mut input, &mut output, &service) => done,
+        done = commands::<true>(&mut input, &mut output, &service) => done,
     };
     outcome.and(service.shutdown())
 }
 
-async fn commands(
-    input: &mut pipe::Receiver,
-    output: &mut pipe::Sender,
+async fn commands<const ATOMIC: bool>(
+    input: &mut (impl AsyncRead + Unpin),
+    output: &mut (impl AsyncWrite + Unpin),
     service: &LocalService,
 ) -> io::Result<()> {
-    reply(output, 0x80, &[]).await?;
+    reply::<ATOMIC>(output, 0x80, &[]).await?;
     let mut bytes = [0; MAX_COMMAND];
     loop {
-        // No idle timer in the healthy case; the outer select notices reply
-        // reader loss independently.
+        // No idle timer in the healthy case.
         let mut first = [0];
         if input.read(&mut first).await? == 0 {
             return Ok(());
@@ -196,20 +224,20 @@ async fn commands(
                 let acl = AccessList::new(&[], &[], &[], &[]).map_err(|_| invalid())?;
                 if let Ok(handoff) = service.issue_grant(Permission::Read, acl) {
                     let id = handoff.id.wire();
-                    reply(output, 0x81, &[id.as_bytes(), &handoff.envelope]).await?;
+                    reply::<ATOMIC>(output, 0x81, &[id.as_bytes(), &handoff.envelope]).await?;
                 } else {
-                    reply(output, 0xff, &[]).await?;
+                    reply::<ATOMIC>(output, 0xff, &[]).await?;
                 }
             }
             [2, id @ ..] if id.len() == 22 => {
                 let id = GrantId::parse(text(id)?).map_err(|_| invalid())?;
                 let revoked = service.revoke_grant(id).map_err(|_| invalid())?;
-                reply(output, 0x82, &[&[u8::from(revoked)]]).await?;
+                reply::<ATOMIC>(output, 0x82, &[&[u8::from(revoked)]]).await?;
             }
             [3, id @ ..] if id.len() == 22 => {
                 let id = ControllerId::parse(text(id)?).map_err(|_| invalid())?;
                 let revoked = service.revoke_controller(id).map_err(|_| invalid())?;
-                reply(output, 0x82, &[&[u8::from(revoked)]]).await?;
+                reply::<ATOMIC>(output, 0x82, &[&[u8::from(revoked)]]).await?;
             }
             [4] => return Ok(()),
             _ => return Err(invalid()),
