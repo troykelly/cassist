@@ -4,6 +4,7 @@
 //! not authorization; an adapter authorizes and chooses an owner before calling.
 
 pub mod output;
+pub mod reservation;
 
 use std::{
     num::{NonZeroU32, NonZeroUsize},

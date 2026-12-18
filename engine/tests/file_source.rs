@@ -103,6 +103,315 @@ fn engine(channels: usize, max_block: usize) -> Programme {
     .unwrap()
 }
 
+#[test]
+fn preroll_reads_exact_descriptor_before_epoch_commit() {
+    use std::sync::atomic::AtomicBool;
+    let source = Fixture::new(&wave(2, &[1, 2, -16384, 8192, 3, 4]))
+        .open()
+        .unwrap();
+    let mut sink = session_output();
+    let owner = sink.id();
+    let cancel = AtomicBool::new(false);
+    let mut dst = [77.; 4];
+    let staged = source
+        .prepare_output(&sink, owner, 1)
+        .unwrap()
+        .preroll(&mut dst, &cancel)
+        .unwrap();
+    assert_eq!(staged.frames(), 2);
+    assert_eq!(sink.head(), 100);
+    assert!(sink.checkpoint().is_none());
+    let (selection, first) = staged.commit(&mut sink).unwrap();
+    assert_eq!(first.start_frame, 1);
+    let mut pcm = [0.; 4];
+    sink.render(owner, 100, Some(first), [None, None], &mut pcm)
+        .unwrap();
+    assert_eq!(pcm, [-0.5, 0.25, 3. / 32768., 4. / 32768.]);
+    assert!(selection.read(3, &mut dst).unwrap().is_none());
+    assert_eq!(
+        source
+            .prepare_output(&sink, owner, 3)
+            .unwrap()
+            .preroll(&mut dst, &cancel)
+            .err(),
+        Some(Error::NoPreroll)
+    );
+    let pending = source
+        .prepare_output(&sink, owner, 1)
+        .unwrap()
+        .preroll(&mut dst, &cancel)
+        .unwrap();
+    cancel.store(true, Ordering::Release);
+    assert_eq!(pending.commit(&mut sink).err(), Some(Error::Cancelled));
+    assert_eq!(sink.head(), 102);
+    assert_eq!(
+        source
+            .prepare_output(&sink, owner, 1)
+            .unwrap()
+            .preroll(&mut dst, &cancel)
+            .err(),
+        Some(Error::Cancelled)
+    );
+}
+
+#[test]
+fn precommit_owner_fences_contention_clock_graph_and_cancel() {
+    use cassist_engine::{
+        aes67_sdp::{Origin, Transmit},
+        broadcast_clock::{self as bc, BroadcastClock, Observation},
+        graph::{processing_graph, Change, NodeId, NodeKind},
+        processing::{Anchor, Format, Operation, Spec},
+        rtp::{Aes67Pcm, Encoding},
+        session::reservation::{Error as ReserveError, Graph, Owner},
+    };
+    use std::sync::atomic::AtomicBool;
+    let now = 100_000_000;
+    let domain = bc::Domain {
+        profile: bc::Profile::Aes67Ptp,
+        number: 12,
+        grandmaster: [2, 0, 0, 255, 254, 0, 0, 1],
+        time_base: 7,
+    };
+    let mut clock = BroadcastClock::new(bc::Config {
+        sample_rate: 48_000.try_into().unwrap(),
+        max_age_ns: (now * 2).try_into().unwrap(),
+        min_spacing_ns: now.try_into().unwrap(),
+        horizon_frames: 5_000.try_into().unwrap(),
+        max_error_ns: 100_000.try_into().unwrap(),
+        max_rate_error_ppb: 1000,
+    })
+    .unwrap();
+    let epoch = clock.arm(domain, 0).unwrap();
+    for i in 0..2 {
+        clock
+            .observe(
+                i * now,
+                Observation {
+                    epoch,
+                    domain,
+                    monotonic_ns: i * now,
+                    frame: i * 4800,
+                    network_ns: 1_000_000_000 + i * now,
+                    error_ns: 0,
+                    locked: true,
+                    traceable: true,
+                },
+            )
+            .unwrap();
+    }
+    let tx = Transmit::new(
+        Origin {
+            session: 1,
+            revision: 1,
+            address: "192.0.2.1".parse().unwrap(),
+        },
+        "239.1.2.3:5004".parse().unwrap(),
+        Aes67Pcm::new(Encoding::L16, 98, 48_000, 2, 48).unwrap(),
+        0,
+        &mut clock,
+        epoch,
+        now,
+    )
+    .unwrap();
+    let scope = Scope {
+        domain: Domain(4),
+        permission: Permission(3),
+    };
+    let mut output = session_output();
+    let owner = Owner::new(tx, scope, Profile::l16(&[0, 1]).unwrap()).unwrap();
+    let wrong_target = Owner::new(
+        tx,
+        Scope {
+            permission: Permission(5),
+            ..scope
+        },
+        Profile::l16(&[0, 1]).unwrap(),
+    )
+    .unwrap();
+    let (mut control, mut render) = processing_graph(scope.domain, 2).unwrap();
+    let (source, tap) = (NodeId(1), NodeId(2));
+    let nodes = [
+        Change::Add(source, NodeKind::Source),
+        Change::Add(tap, NodeKind::Output),
+        Change::Connect(source, tap),
+    ];
+    let specs = [
+        Spec {
+            node: source,
+            permission: scope.permission,
+            operation: Operation::Source {
+                format: Format {
+                    rate: 48_000.try_into().unwrap(),
+                    channels: 2,
+                },
+                anchor: Anchor {
+                    epoch: 1,
+                    programme_frame: 100,
+                    content_frame: 1,
+                },
+            },
+        },
+        Spec {
+            node: tap,
+            permission: scope.permission,
+            operation: Operation::Output,
+        },
+    ];
+    control.submit(0, &nodes, &specs).unwrap();
+    let wav = Fixture::new(&wave(2, &[0, 0, 32767, -32768]))
+        .open()
+        .unwrap();
+    let cancelled = AtomicBool::new(false);
+    let fresh = AtomicBool::new(false);
+    macro_rules! graph {
+        () => {
+            Graph {
+                control: &control,
+                render: &render,
+                source,
+                tap,
+            }
+        };
+    }
+    let deadline = now + 2000;
+    assert_eq!(
+        owner
+            .reserve(
+                &wav,
+                &output,
+                1,
+                graph!(),
+                &mut clock,
+                now,
+                deadline,
+                &fresh
+            )
+            .err(),
+        Some(ReserveError::Graph)
+    );
+    render.begin_block();
+    assert_eq!(
+        wrong_target
+            .reserve(
+                &wav,
+                &output,
+                1,
+                graph!(),
+                &mut clock,
+                now,
+                deadline,
+                &fresh
+            )
+            .err(),
+        Some(ReserveError::Target)
+    );
+    let held = owner
+        .reserve(
+            &wav,
+            &output,
+            1,
+            graph!(),
+            &mut clock,
+            now,
+            deadline,
+            &cancelled,
+        )
+        .unwrap();
+    cancelled.store(true, Ordering::Release);
+    assert_eq!(
+        owner
+            .reserve(
+                &wav,
+                &output,
+                1,
+                graph!(),
+                &mut clock,
+                now,
+                deadline,
+                &fresh
+            )
+            .err(),
+        Some(ReserveError::Busy)
+    );
+    let mut pcm = [0.; 4];
+    assert_eq!(
+        held.preroll(&mut pcm, || now).err(),
+        Some(ReserveError::Cancelled)
+    );
+    let overdue = owner
+        .reserve(
+            &wav,
+            &output,
+            1,
+            graph!(),
+            &mut clock,
+            now,
+            deadline,
+            &fresh,
+        )
+        .unwrap();
+    let mut stamps = [now, deadline].into_iter();
+    assert_eq!(
+        overdue.preroll(&mut pcm, || stamps.next().unwrap()).err(),
+        Some(ReserveError::Expired)
+    );
+    let ready = owner
+        .reserve(
+            &wav,
+            &output,
+            1,
+            graph!(),
+            &mut clock,
+            now,
+            deadline,
+            &fresh,
+        )
+        .unwrap()
+        .preroll(&mut pcm, || now)
+        .unwrap();
+    ready.validate(&output, graph!(), &mut clock, now).unwrap();
+    assert_eq!(
+        ready.validate(&output, graph!(), &mut clock, now - 1),
+        Err(ReserveError::ClockRegressed)
+    );
+    output.reset_receivers(output.id()).unwrap();
+    assert_eq!(
+        ready.validate(&output, graph!(), &mut clock, now),
+        Err(ReserveError::Target)
+    );
+    drop(ready);
+    let ready = owner
+        .reserve(
+            &wav,
+            &output,
+            1,
+            graph!(),
+            &mut clock,
+            now,
+            deadline,
+            &fresh,
+        )
+        .unwrap()
+        .preroll(&mut pcm, || now)
+        .unwrap();
+    clock.suspend(epoch, now).unwrap();
+    assert!(matches!(
+        ready.validate(&output, graph!(), &mut clock, now),
+        Err(ReserveError::Clock(_))
+    ));
+    control.submit(1, &[], &specs).unwrap();
+    assert_eq!(
+        ready.validate(&output, graph!(), &mut clock, now),
+        Err(ReserveError::Graph)
+    );
+    assert_eq!(
+        ready.validate(&output, graph!(), &mut clock, deadline),
+        Err(ReserveError::Expired)
+    );
+    assert_eq!(output.head(), 100);
+    assert!(output.checkpoint().is_none());
+}
+
 fn session_output() -> SessionOutput {
     let u = |v| NonZeroU32::new(v).unwrap();
     let n = |v| NonZeroUsize::new(v).unwrap();

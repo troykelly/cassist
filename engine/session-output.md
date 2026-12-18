@@ -50,3 +50,33 @@ of 4,096 frames, also limited by the output's maximum block size. Read scratch
 is at most 16 KiB on the ingest stack plus the caller's decoded PCM (at most
 32 KiB for stereo). Control validation and commit do not allocate, read, or
 copy PCM; the render and output read paths are unchanged.
+
+## Precommit reservation (#12, #16)
+
+`PreparedWave::preroll` decodes one nonempty prefix before rotation of the
+content epoch. The token immutably borrows caller-owned PCM and binds it to the
+same descriptor, frame and previous selection. There is no public operation to
+tag unrelated PCM as that prefix. Commit rechecks preparation and cancellation
+and returns the new selection together with the exact first input. Caller code
+must serialize the commit decision against revocation; the cooperative flag is
+not a cross-thread transaction. No new memory is retained by `SessionOutput`.
+
+`session::reservation::Owner` admits at most one such preparation per configured
+physical output. Trusted composition must map aliases to the same owner and
+must not create parallel owners for the same egress. This first owner accepts
+only an existing live stereo 48 kHz session with one identity-map L16 slot and
+an engine-configured, qualified `Transmit`. It matches the exact visible and
+accepted direct source-to-tap graph, its compiled source identity and anchor,
+and the output head. It revalidates those bindings and the clock epoch after
+pre-roll, including the final prepared frame. A pending graph edit or an
+advanced head invalidates the reservation rather than relabeling data.
+
+The owner has one atomic occupancy flag, no worker, no admission queue, and
+no render-path interaction. Hold the slot until the worker and its borrowed
+PCM leave, even after cancellation. The ingest side samples the trusted
+monotonic clock before and after the bounded blocking read. Cancellation does
+not interrupt a system call. The caller owns storage, descriptor lifetime,
+authority and deadlines. `Ready` validates, but cannot publish, start, or send
+anything. A subsequent owner integration must atomically hand off authority
+and commit, and must fence stale transport immediately before egress. This
+slice supplies neither a production clock backend nor a playback capability.

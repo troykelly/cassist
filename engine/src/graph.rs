@@ -444,6 +444,14 @@ impl ProcessingRender {
         &self.current.snapshot
     }
 
+    pub(crate) fn current_sources(&self) -> &[SourceInput] {
+        self.current.plan.sources()
+    }
+
+    pub(crate) fn matches_control(&self, control: &ProcessingControl, domain: Domain) -> bool {
+        self.domain == domain && Arc::ptr_eq(&self.current.snapshot, &control.latest)
+    }
+
     /// Once per output block, attempt one nonblocking activation. On contention,
     /// poison, or occupied retirement, keep using the previous complete pair.
     pub fn begin_block(&mut self) -> ProcessingBlock<'_> {
