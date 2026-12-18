@@ -16,11 +16,16 @@ The object port exposes `putOnce(path, envelope, {ifAbsent:true,signal}) → com
 ## Optional headless scheduled lifecycle
 
 `ArtworkIndex(storage, alarm)` opts into an owner-local lifecycle. The trusted
-port has `transactionSync(fn)`, `peek()` and `replace(absoluteMsOrNull)`; it
+port has `transactionSync(fn)`, `peekPending()` and `replace(absoluteMsOrNull)`; it
 **must** durably commit or roll back the SQLite statements and alarm intent
 together. The local test uses an actual SQLite alarm row in the same savepoint.
 No Worker `setAlarm` binding or claim about atomic provider alarm semantics is
-made. A non-atomic adapter, stale independently writable projection or detached
+made. `peekPending()` exposes only a durable **unconsumed** wake. Its exact
+delivery consumes that wake in the same serialization order as the SQL/port
+transaction, before the handler starts. A duplicate or replay cannot clear a
+newer wake, even if its timestamp is the same; completion of an older handler
+does not clear or rewrite newer pending intent. A callback's timestamp is not
+pending intent. A non-atomic adapter, stale independently writable projection or detached
 best-effort alarm write would be incorrect and is not supported. The owner
 must prove lifecycle delivery/retry after crash and externally fence the
 namespace on restore. The trusted provisioning path runs `initializeLifecycle`
@@ -52,9 +57,17 @@ committed object is first retired and its next retry deadline durably armed
 before awaiting DELETE; the retry delay starts at six seconds (longer than
 the local wait) and doubles to a five-minute cap. Expected unknown/failed
 deletions don't throw away this deadline or block other candidates. Runtime
-delivery consumes an alarm, and an unexpected failure before a reconciled
+delivery consumes its own alarm; an unexpected failure before a reconciled
 claim must be retried or recovered by the qualified alarm runtime, never
-acknowledged as progress. Cancellation, early/duplicate delivery and concurrent
+acknowledged as progress. A retry of that event does not consume another alarm.
+Claim reconciliation can keep an existing unconsumed wake when both it and the
+next eligible head are already due at the trusted sample. Only relative ordering
+among overdue times is relaxed; a consumed wake, empty queue or future deadline
+still reconciles exactly. No scan, added alarm read or changed wait limit.
+The synthetic test with three distinct deadlines due in one delivery observes
+two versus three claim replacements; equal deadlines or an isolated successful
+claim save none. This is a workload-dependent local port operation count, not
+provider billing or retry qualification. Cancellation, early/duplicate delivery and concurrent
 owner mutations are not deletion receipts. Only exact definitely-absent
 acknowledgement under a fresh owner fence refunds bytes and object count.
 No stale-generation receipt operates on a new attempt. State-0 due/stale

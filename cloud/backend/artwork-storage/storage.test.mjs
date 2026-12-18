@@ -28,13 +28,14 @@ async function fixture({scheduled=false}={}) {
   }};
   const alarm = scheduled ? {
     transactionSync:sql.transactionSync,
-    peek:()=>db.prepare('SELECT due FROM fixture_alarm').get().due,
+    peekPending:()=>db.prepare('SELECT due FROM fixture_alarm').get().due,
+    peek() { return this.peekPending(); }, // Inspection shorthand for existing assertions, not the port.
     replace(due) {
-      db.prepare('UPDATE fixture_alarm SET due=?').run(due); alarms.push(due);
+      db.prepare('UPDATE fixture_alarm SET due=?,version=version+1').run(due); alarms.push(due);
       if (failArm) throw Error('synthetic alarm transaction failure');
     },
   } : null;
-  if (alarm) db.exec('CREATE TABLE fixture_alarm(due INTEGER); INSERT INTO fixture_alarm VALUES(NULL)');
+  if (alarm) db.exec('CREATE TABLE fixture_alarm(due INTEGER,version INTEGER); INSERT INTO fixture_alarm VALUES(NULL,0)');
   const index = new ArtworkIndex(sql,alarm);
   if (alarm) index.initializeLifecycle();
   else index.initialize();
@@ -66,9 +67,11 @@ async function fixture({scheduled=false}={}) {
   const service = compose();
   const stage = extras => service.stage({binding,descriptor,bytes:text,fence,verify,...extras});
   const look = () => service.lookup(binding,fence);
-  return {db,index,cache,calls,objects,key,custody,state,fence,binding,descriptor,compose,service,stage,look,statements,alarms,alarm,executed,sql,
+  const pendingWake=()=>db.prepare('SELECT due,version FROM fixture_alarm WHERE due IS NOT NULL').get();
+  return {db,index,cache,calls,objects,key,custody,state,fence,binding,descriptor,compose,service,stage,look,statements,alarms,alarm,executed,sql,pendingWake,
     restart:()=>compose({index:new ArtworkIndex(sql,alarm)}), failArm:v=>{failArm=v;}, owner:v=>{owner=v;},
-    consumeWake:()=>db.exec('UPDATE fixture_alarm SET due=NULL')};
+    consumeWake:(event=pendingWake())=>!!event && sql.transactionSync(()=>
+      db.prepare('UPDATE fixture_alarm SET due=NULL WHERE version=? AND due<=?').run(event.version,state.now).changes===1)};
 }
 
 test('cold reserves before PUT, publishes one exact ciphertext, and warm uses one GET', async () => {
@@ -340,7 +343,8 @@ test('scheduled schema is virgin-only and all-state keyset diagnostics still enu
   assert.throws(()=>legacy.initialize());
   assert.throws(()=>legacy.reserve({index:hex(10),generation:1,now:100,rightsUntil:300,maxStoredBytes:30}));
   const old=await fixture();
-  const scheduled=new ArtworkIndex(old.sql,{transactionSync:old.sql.transactionSync,peek:()=>null,replace(){assert.fail('no alarm');}});
+  assert.throws(()=>new ArtworkIndex(old.sql,{transactionSync:old.sql.transactionSync,peek:()=>null,replace(){}}),/pending atomic alarm port/);
+  const scheduled=new ArtworkIndex(old.sql,{transactionSync:old.sql.transactionSync,peekPending:()=>null,replace(){assert.fail('no alarm');}});
   assert.throws(()=>scheduled.initializeLifecycle());
   assert.throws(()=>scheduled.usage());
   const pending=f.index.reserve({index:hex(10),generation:1,now:100,rightsUntil:300,maxStoredBytes:30});
@@ -434,4 +438,76 @@ test('retry is durable before provider await; cancellation or stale owner cannot
     }
     assert.equal(f.index.usage().objects,0);
   }
+});
+
+test('only claim preserves a durable unconsumed due wake; advancing clock does not postpone it', async () => {
+  for (const [deadlines,expected] of [
+    [[300,301,302],[301,301,6302]], // Previously 301, 302, 6302; one write saved.
+    [[300,300,300],[300,300,6300]], // Equal deadlines were already a no-op.
+    [[300],[6300]], // No other due work: must arm the retry.
+  ]) {
+    const f=await fixture({scheduled:true});
+    for (const [k,expiresAt] of deadlines.entries()) {
+      const descriptor={...f.descriptor,index:hex(201+k),expiresAt};
+      const h=f.index.reserve({index:descriptor.index,generation:1,now:100,rightsUntil:expiresAt,maxStoredBytes:30});
+      assert.ok(f.index.publish(h,descriptor,30,100));
+    }
+    f.state.now=deadlines.at(-1);
+    const first=f.pendingWake(); assert.ok(f.consumeWake(first));
+    assert.equal(f.alarm.peek(),null);
+    const seen=[];
+    f.objects.deleteExact=async()=>{
+      seen.push(f.alarm.peek());
+      assert.equal(f.consumeWake(first),false); // duplicate/stale delivery cannot clear the new wake
+      if (deadlines.length===3 && deadlines[2]===302) f.state.now++;
+      return unknown;
+    };
+    const before=f.alarms.length, firstRetry=f.state.now+6000;
+    assert.equal((await f.restart().expire()).examined,deadlines.length);
+    assert.deepEqual(seen,expected);
+    assert.deepEqual(f.alarms.slice(before),[...new Set(expected)]);
+    assert.equal(f.alarm.peek(),firstRetry);
+    assert.equal(f.consumeWake(),false); // attempts to deliver the future guard cannot consume it
+  }
+});
+
+test('a future pending wake is replaced by overdue work and an empty queue clears a due wake', async () => {
+  const f=await fixture({scheduled:true});
+  for (const index of [hex(250),hex(251)]) {
+    assert.ok(f.index.reserve({index,generation:1,now:100,rightsUntil:300,maxStoredBytes:30}));
+  }
+  f.state.now=300;
+  f.alarm.transactionSync(()=>f.alarm.replace(400)); // Synthetic displaced wake, e.g. an early unrelated replay.
+  f.alarms.length=0;
+  assert.deepEqual(f.index.claimExpiry(300),{kind:'quarantined'});
+  assert.deepEqual(f.alarms,[300]);
+  assert.deepEqual(f.index.claimExpiry(300),{kind:'quarantined'});
+  assert.deepEqual(f.alarms,[300,null]);
+  assert.equal(f.index.usage().fills,2);
+  assert.deepEqual(f.calls,[]);
+});
+
+test('mandatory re-arm failure rolls back; failed deliveries replay without consuming a newer wake', async () => {
+  const f=await fixture({scheduled:true});
+  const h=f.index.reserve({index:f.binding.index,generation:1,now:100,rightsUntil:300,maxStoredBytes:30});
+  assert.ok(f.index.publish(h,f.descriptor,30,100));
+  f.state.now=300;
+  const delivery=f.pendingWake(); assert.ok(f.consumeWake(delivery));
+  f.failArm(true);
+  await assert.rejects(f.restart().expire(),/transaction failure/);
+  assert.equal(f.index.attemptState(h),1);
+  assert.equal(f.alarm.peek(),null);
+  assert.deepEqual(f.calls,[]);
+  f.failArm(false);
+  f.objects.deleteExact=async()=>{
+    assert.equal(f.alarm.peek(),6300);
+    assert.equal(f.consumeWake(delivery),false);
+    return unknown;
+  };
+  assert.equal((await f.restart().expire()).examined,1);
+  assert.equal(f.alarm.peek(),6300);
+  f.state.now=6300; assert.ok(f.consumeWake());
+  f.objects.deleteExact=async()=>absent;
+  assert.equal((await f.restart().expire()).deleted,1);
+  assert.equal(f.alarm.peek(),null);
 });
