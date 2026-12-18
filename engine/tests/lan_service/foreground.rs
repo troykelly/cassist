@@ -12,8 +12,9 @@ use std::{
 };
 use std::{
     io::{self, Read},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     process::{Child, ExitStatus},
+    sync::Arc,
     time::Duration,
 };
 use zeroize::Zeroizing;
@@ -24,7 +25,13 @@ use tokio::{io::AsyncReadExt, net::unix::pipe, time::timeout};
 #[path = "foreground_socket.rs"]
 mod unix_socket;
 
-struct Process(Child);
+#[derive(Default)]
+struct Lifetime {
+    port: Option<Arc<Port>>,
+    probe: Option<TcpStream>,
+}
+
+struct Process(Child, Lifetime);
 impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -40,23 +47,23 @@ impl Process {
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap(),
+            Lifetime::default(),
         )
     }
     #[cfg(target_os = "linux")]
     fn send(&mut self, data: &[u8]) {
-        self.0.stdin.as_mut().unwrap().write_all(data).unwrap();
+        let result = self.0.stdin.as_mut().unwrap().write_all(data);
+        self.expect_io("write pipe request", result);
     }
     #[cfg(target_os = "linux")]
-    fn send_boot(&mut self, frame: &[u8], reservation: TcpListener) {
+    fn send_boot(&mut self, frame: &[u8], reservation: Reservation) {
         let (last, prefix) = frame.split_last().unwrap();
         self.send(prefix);
-        // The child cannot bind before the complete frame arrives. Keep the
-        // port through provisioning and spawn; close-to-child-bind can still race.
-        drop(reservation);
+        self.1.port = Some(reservation.release());
         self.send(std::slice::from_ref(last));
     }
     #[cfg(target_os = "linux")]
-    fn receive(&mut self) -> Zeroizing<Vec<u8>> {
+    fn receive(&mut self, stage: &str) -> Zeroizing<Vec<u8>> {
         let fd = self
             .0
             .stdout
@@ -65,23 +72,40 @@ impl Process {
             .as_fd()
             .try_clone_to_owned()
             .unwrap();
-        tokio::runtime::Builder::new_current_thread()
+        let result = tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .enable_time()
             .build()
             .unwrap()
             .block_on(async move {
                 timeout(Duration::from_secs(5), async move {
-                    let mut recv = pipe::Receiver::from_owned_fd(fd).unwrap();
-                    let len = usize::from(recv.read_u16().await.unwrap());
-                    assert!(len <= 1047);
+                    let mut recv = pipe::Receiver::from_owned_fd(fd)?;
+                    let len = usize::from(recv.read_u16().await?);
+                    if !(1..=1047).contains(&len) {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
                     let mut bytes = Zeroizing::new(vec![0; len]);
-                    recv.read_exact(&mut bytes).await.unwrap();
-                    bytes
+                    recv.read_exact(&mut bytes).await?;
+                    Ok(bytes)
                 })
                 .await
-                .expect("supervised test reply deadline")
-            })
+                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+            });
+        self.expect_io(stage, result)
+    }
+    fn expect_io<T>(&mut self, stage: &str, result: io::Result<T>) -> T {
+        result.unwrap_or_else(|error| {
+            let status = self.0.try_wait().ok().flatten();
+            panic!("{stage}: {:?}; child status: {status:?}", error.kind());
+        })
+    }
+    fn watch_listener(&mut self) {
+        let addr = self.1.port.as_ref().unwrap().address();
+        let deadline = Duration::from_secs(3);
+        let result = TcpStream::connect_timeout(&addr, deadline);
+        let probe = self.expect_io("connect listener ownership probe", result);
+        probe.set_read_timeout(Some(deadline)).unwrap();
+        self.1.probe = Some(probe);
     }
     fn wait(mut self) -> ExitStatus {
         let start = std::time::Instant::now();
@@ -105,6 +129,16 @@ impl Process {
             self.0.stdout.as_mut().unwrap().read(&mut errors).unwrap(),
             0
         );
+        if let Some(mut probe) = self.1.probe.take() {
+            match probe.read(&mut [0]) {
+                Ok(0) => (),
+                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => (),
+                _ => panic!("retired child did not close its own listener connection"),
+            }
+            // Prove the listener itself is reusable, not just that one accepted
+            // connection closed. Keep the cooperating claim through this bind.
+            let _released = self.1.port.as_ref().unwrap().bind();
+        }
         status
     }
 }
@@ -118,8 +152,98 @@ fn pack(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend(u16::try_from(bytes.len()).unwrap().to_be_bytes());
     out.extend(bytes);
 }
-fn reserve() -> TcpListener {
-    TcpListener::bind("127.0.0.1:0").unwrap()
+// Use an OS-owned UDP lock on the exact port, independent of checkout/TMPDIR.
+// Only cooperating fixtures honor it; the separate TCP bind detects existing
+// owners. Prefer below standard dynamic ranges; host tuning or other users
+// can still race the intentional release-to-bind gap. Never retry that gap.
+struct Port(UdpSocket);
+impl Port {
+    fn address(&self) -> SocketAddr {
+        self.0.local_addr().unwrap()
+    }
+    fn bind(self: &Arc<Self>) -> Reservation {
+        Reservation {
+            port: Arc::clone(self),
+            listener: TcpListener::bind(self.address()).expect("reserve pinned restart address"),
+        }
+    }
+}
+struct Reservation {
+    port: Arc<Port>,
+    listener: TcpListener,
+}
+impl Reservation {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+    fn release(self) -> Arc<Port> {
+        drop(self.listener);
+        self.port
+    }
+}
+fn reserve() -> Reservation {
+    let mut random = [0; 2];
+    getrandom::fill(&mut random).expect("fixture port selection entropy");
+    let first = u16::from_be_bytes(random) % 16_384;
+    for step in 0..128 {
+        let port = 12_000 + (first + step) % 16_384;
+        let addr = (Ipv4Addr::LOCALHOST, port);
+        let udp = match UdpSocket::bind(addr) {
+            Ok(socket) => socket,
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(e) => panic!("fixture UDP reservation: {:?}", e.kind()),
+        };
+        match TcpListener::bind(addr) {
+            Ok(listener) => {
+                return Reservation {
+                    port: Arc::new(Port(udp)),
+                    listener,
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(e) => panic!("fixture TCP reservation: {:?}", e.kind()),
+        }
+    }
+    panic!("fixture port selection exhausted before bootstrap");
+}
+
+#[test]
+fn invalid_boot_identity_is_rejected_before_bind() {
+    let reservation = reserve();
+    let addr = reservation.local_addr().unwrap();
+    let (leaf, key) = keypair("different.example");
+    // An occupied address would otherwise give AddrInUse. Assert identity
+    // validation wins without relying on a numeric-port probe after failure.
+    let Err(error) = cassist_engine::lan_service::LocalService::bind(
+        addr,
+        &format!("https://{addr}"),
+        leaf,
+        key,
+    ) else {
+        panic!("invalid boot identity accepted");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        error.to_string(),
+        "local leaf SAN does not match the origin"
+    );
+}
+
+#[test]
+fn fixture_port_claim_outlives_tcp_handoff() {
+    let reservation = reserve();
+    let addr = reservation.local_addr().unwrap();
+    let claim = reservation.release();
+    // TCP is deliberately released for the real child; the cooperating claim
+    // must still exclude another fixture in this network namespace.
+    let tcp = TcpListener::bind(addr).unwrap();
+    assert_eq!(
+        UdpSocket::bind(addr).unwrap_err().kind(),
+        io::ErrorKind::AddrInUse
+    );
+    drop(tcp);
+    let reservation = claim.bind();
+    assert_eq!(reservation.local_addr().unwrap(), addr);
 }
 fn provisioning(address: SocketAddr, origin: &str, san: &str) -> (Peer, Zeroizing<Vec<u8>>) {
     let (leaf, key) = keypair(san);
@@ -143,21 +267,25 @@ fn provision(address: SocketAddr) -> (Peer, Zeroizing<Vec<u8>>) {
 fn launch() -> (Peer, Process) {
     let reservation = reserve();
     let (peer, boot) = provision(reservation.local_addr().unwrap());
-    let child = start(&boot, reservation);
+    let child = start(&boot, reservation, "pipe initial bootstrap");
     (peer, child)
 }
 
 #[cfg(target_os = "linux")]
-fn start(boot: &[u8], reservation: TcpListener) -> Process {
+fn start(boot: &[u8], reservation: Reservation, stage: &str) -> Process {
     let mut child = Process::new();
     child.send_boot(boot, reservation);
-    assert_eq!(*child.receive(), [0x80]);
+    assert!(
+        child.receive(stage).as_slice() == [0x80],
+        "{stage}: wrong acknowledgement"
+    );
+    child.watch_listener();
     child
 }
 #[cfg(target_os = "linux")]
 fn issue(child: &mut Process) -> (Vec<u8>, Value) {
     child.send(&[0, 1, 1]);
-    let grant = child.receive();
+    let grant = child.receive("pipe issue-grant reply");
     assert_eq!(grant[0], 0x81);
     (
         grant[1..23].to_vec(),
@@ -170,11 +298,7 @@ fn revoke(child: &mut Process, op: u8, id: &[u8]) {
     let mut command = vec![0, 23, op];
     command.extend(id);
     child.send(&command);
-    assert_eq!(*child.receive(), [0x82, 1]);
-}
-fn assert_closed(addr: SocketAddr) {
-    let error = TcpStream::connect_timeout(&addr, Duration::from_millis(300)).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+    assert!(child.receive("pipe revoke reply").as_slice() == [0x82, 1]);
 }
 
 #[cfg(target_os = "linux")]
@@ -213,7 +337,6 @@ fn child_pins_pairs_reads_wss_revokes_and_joins() {
     assert_eq!(peer.request(&pair_head(body.len()), &body).status, 403);
     child.send(&[0, 1, 4]);
     assert!(child.wait().success());
-    assert_closed(peer.address);
 }
 
 #[cfg(target_os = "linux")]
@@ -225,12 +348,17 @@ fn child_refuses_absent_invalid_or_stalled_authority() {
             .stdout(Stdio::null())
             .spawn()
             .unwrap(),
+        Lifetime::default(),
     );
     assert!(child.0.stdin.is_none());
     assert!(!child.wait().success());
     let mut child = Process::new();
     child.send(&[0]); // no EOF: deadline, not pipe close, must wake
     assert!(!child.wait().success());
+    let mut child = Process::new();
+    child.send(&[0]);
+    drop(child.0.stdin.take());
+    assert_eq!(child.wait().code(), Some(1));
     for wildcard in [false, true] {
         let reservation = reserve();
         let addr = reservation.local_addr().unwrap();
@@ -241,9 +369,9 @@ fn child_refuses_absent_invalid_or_stalled_authority() {
         };
         let (_, boot) = provisioning(bind, &format!("https://{addr}"), san);
         let mut child = Process::new();
-        child.send_boot(&boot, reservation);
-        assert!(!child.wait().success());
-        assert_closed(addr);
+        child.send(&boot);
+        assert_eq!(child.wait().code(), Some(1));
+        drop(reservation);
     }
     let (recv, send) = io::pipe().unwrap();
     let child = Process(
@@ -252,6 +380,7 @@ fn child_refuses_absent_invalid_or_stalled_authority() {
             .stdout(Stdio::from(send))
             .spawn()
             .unwrap(),
+        Lifetime::default(),
     );
     assert!(!child.wait().success());
 }
@@ -260,7 +389,7 @@ fn child_refuses_absent_invalid_or_stalled_authority() {
 #[test]
 fn child_stops_on_either_parent_pipe_loss_and_body_stall() {
     for mode in 0..5 {
-        let (peer, mut child) = launch();
+        let (_peer, mut child) = launch();
         match mode {
             0 => drop(child.0.stdin.take()),
             1 => drop(child.0.stdout.take()),
@@ -280,7 +409,6 @@ fn child_stops_on_either_parent_pipe_loss_and_body_stall() {
         if mode < 4 {
             assert_eq!(status.success(), mode < 2);
         }
-        assert_closed(peer.address);
     }
 }
 
@@ -288,8 +416,9 @@ fn child_stops_on_either_parent_pipe_loss_and_body_stall() {
 #[test]
 fn child_restart_invalidates_unrevoked_grants_and_bearers() {
     let reservation = reserve();
+    let port = Arc::clone(&reservation.port);
     let (peer, boot) = provision(reservation.local_addr().unwrap());
-    let mut child = start(&boot, reservation);
+    let mut child = start(&boot, reservation, "pipe initial bootstrap");
     let (_, old) = issue(&mut child);
     let (_, pending) = issue(&mut child);
     let frame = pairing(&old, NONCE);
@@ -299,8 +428,7 @@ fn child_restart_invalidates_unrevoked_grants_and_bearers() {
     assert_eq!(peer.request(&auth, &[]).status, 200);
     drop(child.0.stdin.take());
     assert!(child.wait().success());
-    assert_closed(peer.address);
-    let mut child = start(&boot, TcpListener::bind(peer.address).unwrap());
+    let mut child = start(&boot, port.bind(), "pipe restart bootstrap");
     assert_eq!(peer.request(&auth, &[]).status, 401);
     let frame = pairing(&pending, NONCE);
     assert_eq!(peer.request(&pair_head(frame.len()), &frame).status, 403);
@@ -312,7 +440,7 @@ fn child_restart_invalidates_unrevoked_grants_and_bearers() {
 #[test]
 fn child_abandons_undrained_reply() {
     let reservation = reserve();
-    let (peer, boot) = provision(reservation.local_addr().unwrap());
+    let (_, boot) = provision(reservation.local_addr().unwrap());
     let (recv, send) = io::pipe().unwrap();
     let fill = send.as_fd().try_clone_to_owned().unwrap();
     let mut child = Process(
@@ -321,6 +449,7 @@ fn child_abandons_undrained_reply() {
             .stdout(Stdio::from(send))
             .spawn()
             .unwrap(),
+        Lifetime::default(),
     );
     child.send_boot(&boot, reservation);
     let fd = recv.as_fd().try_clone_to_owned().unwrap();
@@ -329,13 +458,13 @@ fn child_abandons_undrained_reply() {
         .enable_time()
         .build()
         .unwrap()
-        .block_on(async move {
+        .block_on(async {
             let mut ready = pipe::Receiver::from_owned_fd(fd).unwrap();
             let mut bytes = [0; 3];
-            timeout(Duration::from_secs(5), ready.read_exact(&mut bytes))
+            let result = timeout(Duration::from_secs(5), ready.read_exact(&mut bytes))
                 .await
-                .unwrap()
-                .unwrap();
+                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+            child.expect_io("pipe undrained test bootstrap", result);
             assert_eq!(bytes, [0, 1, 0x80]);
             let fill = pipe::Sender::from_owned_fd(fill).unwrap();
             timeout(Duration::from_secs(1), fill.writable())
@@ -353,9 +482,9 @@ fn child_abandons_undrained_reply() {
                 }
             }
         });
+    child.watch_listener();
     child.send(&[0, 1, 1]);
     // Keep the reader open but never drain it. A broken pipe is not a timeout.
     assert!(!child.wait().success());
     drop(recv);
-    assert_closed(peer.address);
 }
