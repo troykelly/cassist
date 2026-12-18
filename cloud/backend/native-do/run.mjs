@@ -141,14 +141,40 @@ try {
     await sleep(25);
   }
   assert.deepEqual(observed,{race:{entry:null,after:newWake},pending:newWake});
-  await request('/artwork/retry-arm',post);
-  let retry;
-  for (let n=0;n<70;n++) {
-    await sleep(100);
-    retry=await request('/artwork/retry-state');
-    if (retry.retry?.length>=2) break;
+  async function waitFor(path, meets, options) {
+    const end=performance.now()+12_000;
+    while (performance.now()<end) {
+      const observation=await request(path,options);
+      if (meets(observation)) return observation;
+      await sleep(25);
+    }
+    assert.fail(`native alarm fixture did not reach ${path}`);
   }
-  assert.deepEqual(retry,{retry:[null,null],pending:null},'native failed delivery is replayed without pending timestamp');
+  const [retry,combined]=await Promise.all([
+    (async()=>{
+      const old=await request('/artwork/retry-arm',post);
+      let between;
+      const final=await waitFor('/artwork/retry-state',state=>{
+        if (state.retry?.length===1 && state.pending===old) between=state.pending;
+        return state.retry?.length===2 && state.pending===null;
+      });
+      assert.equal(between,old,'failed delivery timestamp is visible outside handler while retry is pending');
+      return final.retry;
+    })(),
+    (async()=>{
+      await request('/artwork/combined-arm',post);
+      const newer=await waitFor('/artwork/combined-rearm',value=>value!==null,post);
+      assert.equal(newer.before,null,'ordinary ingress sees masked null during active handler');
+      assert.equal(newer.after,newer.at);
+      const final=await waitFor('/artwork/combined-state',state=>state.retry?.length>=2 && state.pending===null);
+      return {newer,entries:final.retry};
+    })(),
+  ]);
+  assert.deepEqual(retry,[{entry:null,isRetry:false,retryCount:0},{entry:null,isRetry:true,retryCount:1}]);
+  assert.deepEqual(combined.entries,[
+    {entry:null,isRetry:false,retryCount:0,beforeThrow:combined.newer.at},
+    {entry:null,isRetry:false,retryCount:0},
+  ],'a newly scheduled delivery replaces the failed event retry on this runtime');
   const expires = Date.now()+120_000;
   const allocated = await request(`/allocate?expires=${expires}`,post);
   assert.deepEqual(allocated.result,[true,'applied','applied','applied']);

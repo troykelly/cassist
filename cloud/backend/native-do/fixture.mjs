@@ -119,7 +119,7 @@ export default {fetch(request,env) {
   const path = new URL(request.url).pathname;
   if (path.startsWith('/artwork/')) {
     const name=path.slice(9);
-    if (['scheduled','legacy','race-arm','race-newer','race-state','retry-arm','retry-state'].includes(name))
+    if (['scheduled','legacy','race-arm','race-newer','race-state','retry-arm','retry-state','combined-arm','combined-rearm','combined-state'].includes(name))
       return env.ARTWORK.getByName(name.split('-')[0]).fetch(request);
     return new Response(null,{status:404});
   }

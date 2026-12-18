@@ -66,8 +66,11 @@ among overdue times is relaxed; a consumed wake, empty queue or future deadline
 still reconciles exactly. No scan, added alarm read or changed wait limit.
 The synthetic test with three distinct deadlines due in one delivery observes
 two versus three claim replacements; equal deadlines or an isolated successful
-claim save none. This is a workload-dependent local port operation count, not
-provider billing or retry qualification. Cancellation, early/duplicate delivery and concurrent
+claim save none. This is a workload-dependent **headless-only** port operation
+count, not a native or provider saving. Do not implement `peekPending()` using
+native `getAlarm()`; the [offline native regression](../native-do/README.md#artwork-lifecycle)
+observes a failed delivery's past timestamp between callbacks, and a newer wake
+can replace the old retry. Cancellation, early/duplicate delivery and concurrent
 owner mutations are not deletion receipts. Only exact definitely-absent
 acknowledgement under a fresh owner fence refunds bytes and object count.
 No stale-generation receipt operates on a new attempt. State-0 due/stale

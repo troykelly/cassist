@@ -11,6 +11,7 @@ export class NativeArtwork extends DurableObject {
   #release;
   #race;
   #retry;
+  #combined = false;
 
   // Serialize fixture storage phases (not the separately held alarm handler).
   async #phase(fn) {
@@ -140,22 +141,47 @@ export class NativeArtwork extends DurableObject {
       return at;
     }));
     if (path==='/artwork/race-state') return Response.json(await this.#phase(async()=>({race:this.#race,pending:await storage.getAlarm()})));
-    if (path==='/artwork/retry-arm') return Response.json(await this.#phase(async()=>{
+    if (path==='/artwork/retry-arm' || path==='/artwork/combined-arm') return Response.json(await this.#phase(async()=>{
       this.#retry=[];
+      this.#combined=path==='/artwork/combined-arm';
       const at=Date.now()+150;
       await storage.setAlarm(at);
       return at;
     }));
-    if (path==='/artwork/retry-state') return Response.json(await this.#phase(async()=>({retry:this.#retry,pending:await storage.getAlarm()})));
+    if (path==='/artwork/retry-state' || path==='/artwork/combined-state') return Response.json(await this.#phase(async()=>({retry:this.#retry,pending:await storage.getAlarm()})));
+    if (path==='/artwork/combined-rearm') return Response.json(await this.#phase(async()=>{
+      if (!this.#release) return null;
+      const before=await storage.getAlarm();
+      // Long enough to separate from the ordinary retry delay; delivery
+      // identity is still checked via native alarm metadata, not timing.
+      const at=Date.now()+3500;
+      await storage.setAlarm(at);
+      const after=await storage.getAlarm();
+      this.#release();
+      return {before,at,after};
+    }));
     return new Response(null,{status:404});
   }
 
-  async alarm() {
+  async alarm(info) {
     if (this.#retry) {
+      let release, timer;
+      const held=new Promise(resolve=>{release=resolve;});
       const first=await this.#phase(async()=>{
-        this.#retry.push(await this.ctx.storage.getAlarm());
-        return this.#retry.length===1;
+        const entry=await this.ctx.storage.getAlarm();
+        this.#retry.push({entry,isRetry:info.isRetry,retryCount:info.retryCount});
+        const first=this.#retry.length===1;
+        if (first && this.#combined) this.#release=release;
+        return first;
       });
+      if (first && this.#combined) {
+        try { await Promise.race([held,new Promise(resolve=>{timer=setTimeout(resolve,4000);})]); }
+        finally { clearTimeout(timer); }
+        await this.#phase(async()=>{
+          this.#release=undefined;
+          this.#retry[0].beforeThrow=await this.ctx.storage.getAlarm();
+        });
+      }
       if (first) throw Error('intentional native retry probe');
       return;
     }

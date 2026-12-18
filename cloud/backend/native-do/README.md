@@ -127,10 +127,20 @@ density distribution or compare a modified schema.
 A separate real alarm test waits until the handler starts, observes consumed
 `null`, then sets a newer wake via concurrent ingress while the handler is
 held outside the storage phase. The handler sees that wake and its completion
-does not clear it. A separate fixture owner intentionally throws on its first
-alarm invocation without rearming and observes an actual retry with null pending
-at both entries and after success. These interleavings do not qualify the dispatch gap,
-ambiguous commit, automatic retry versus a newer wake, or all masking behavior
-of [native `getAlarm`](https://developers.cloudflare.com/durable-objects/api/alarms/).
+does not clear it. Two more isolated owners compare failure without a rearm
+and failure after concurrent ingress re-arms during the active handler. In the
+control, an ordinary request between callbacks sees the **old due timestamp**,
+but both the original and actual retry handlers see null on entry. In the
+combined case, ingress initially sees null; it sets a newer wake, the first
+handler observes it and intentionally throws, and the next delivery is labeled
+fresh by native alarm metadata, not an automatic retry of the old event. The
+local fixture waits for observed states within a bound and checks the delivery
+metadata rather than assuming retry time from elapsed wall-clock time.
+
+Do **not** use [native `getAlarm`](https://developers.cloudflare.com/durable-objects/api/alarms/)
+as proof of a truly pending, unconsumed wake: an old timestamp can describe a
+failed delivery, and replacing it can replace the pending retry rather than
+add a second wake. These observations are pinned local workerd evidence only;
+they do not qualify the dispatch gap, ambiguous commit, or production behavior.
 The fixture does not activate native overdue coalescing, install a cache
 binding, or qualify a production owner/restore fence.
