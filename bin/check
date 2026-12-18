@@ -43,7 +43,8 @@ api/v2/tests/check
 
 # Node treats a file with no registered tests as a passing file-level test.
 # Require a successful per-file test summary with real passes from each suite.
-node --test-forbid-only - cloud/backend/remote-control/policy.test.mts cloud/telemetry/policy.test.mjs <<'JS'
+node --test-forbid-only - cloud/backend/remote-control/policy.test.mts \
+  cloud/backend/remote-browse/protocol.test.mjs cloud/telemetry/policy.test.mjs <<'JS'
 const { resolve } = require('node:path');
 const { run } = require('node:test');
 const { tap } = require('node:test/reporters');
