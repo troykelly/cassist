@@ -4,7 +4,7 @@ import test from 'node:test';
 import { ArtworkIndex, limits, queries } from './index.mjs';
 
 const key = n => n.toString(16).padStart(64, '0');
-const setup = () => {
+const setup = (authoritative=false) => {
   const db = new DatabaseSync(':memory:');
   const calls = [];
   const storage = {
@@ -18,10 +18,17 @@ const setup = () => {
       catch (error) { db.exec('ROLLBACK TO artwork; RELEASE artwork'); throw error; }
     },
   };
-  const index = new ArtworkIndex(storage);
-  index.initialize();
+  db.exec('CREATE TABLE fixture_alarm(due INTEGER); INSERT INTO fixture_alarm VALUES(NULL)');
+  const replacements=[];
+  let fault=false;
+  const port={transactionSync:storage.transactionSync,replace(at) {
+    replacements.push(at); db.prepare('UPDATE fixture_alarm SET due=?').run(at);
+    if (fault) throw Error('atomic fixture failure');
+  }};
+  const index=authoritative?new ArtworkIndex(storage,port,'sql-authoritative'):new ArtworkIndex(storage);
+  if (authoritative) index.initializeLifecycle(); else index.initialize();
   calls.length = 0;
-  return { db, storage, index, calls };
+  return { db, storage, index, calls, replacements, port, fault:value=>{fault=value;} };
 };
 const request = (n, generation = 1, now = 100, maxStoredBytes = 4096) =>
   ({ index: key(n), generation, now, rightsUntil: now + 3000, maxStoredBytes });
@@ -35,6 +42,97 @@ function published(index, req) {
   assert.equal(index.publish(handle, descriptor(req), req.maxStoredBytes, req.now), true);
   return handle;
 }
+
+test('authoritative claim and refund use one alarm replacement per transaction and group exact charges', () => {
+  const {index,calls,replacements,db,storage,port,fault}=setup(true);
+  const handles=Array.from({length:9},(_,n)=>published(index,request(n,1,100+n)));
+  assert.deepEqual(replacements,Array(9).fill(3100)); // no alarm calls from equal publishes
+  const now=3108;
+  replacements.length=calls.length=0;
+  fault(true);
+  assert.throws(()=>index.claimExpiryBatch(now),/atomic fixture failure/);
+  assert.ok(handles.every(h=>index.attemptState(h)===1));
+  assert.equal(db.prepare('SELECT due FROM fixture_alarm').get().due,3100);
+  fault(false); replacements.length=calls.length=0;
+  const batch=index.claimExpiryBatch(now);
+  assert.equal(batch.examined,8);
+  assert.deepEqual(batch.handles.map(x=>x.attempt),handles.slice(0,8).map(x=>x.attempt));
+  assert.deepEqual(replacements,[3108]); // not selected: its earlier wake is kept
+  assert.equal(calls.length,26); // budget + eight indexed head/exact/update triples + final head
+  const confirmed=[...batch.handles.slice(0,6),batch.handles[0],handles[8]];
+  calls.length=replacements.length=0;
+  fault(true);
+  assert.throws(()=>index.confirmDeletionBatch(confirmed,now),/atomic fixture failure/);
+  assert.equal(index.usage().objects,9);
+  fault(false); calls.length=replacements.length=0;
+  assert.equal(index.confirmDeletionBatch(confirmed,now),6);
+  assert.equal(calls.filter(q=>q.startsWith('UPDATE art_authoritative_budget')).length,1);
+  assert.deepEqual(replacements,[3108]);
+  assert.equal(index.usage().objects,3);
+  assert.equal(index.confirmDeletionBatch(confirmed,now),0);
+  const resumed=new ArtworkIndex(storage,port,'sql-authoritative');
+  assert.equal(resumed.claimExpiryBatch(now).handles[0].attempt,handles[8].attempt);
+  const retried=resumed.claimExpiryBatch(now+6000).handles;
+  assert.deepEqual(retried.map(h=>h.attempt).sort(),handles.slice(6).map(h=>h.attempt).sort());
+  assert.equal(index.confirmDeletionBatch(retried,now+6000),3);
+});
+
+test('authoritative claims preserve stale/quarantine/retry fairness across bounded turns and mode mismatch fails closed', () => {
+  const {index,db,storage,port,replacements}=setup(true);
+  const abandoned=index.reserve(request(99));
+  const first=published(index,request(1));
+  const second=published(index,request(2));
+  assert.ok(index.retireQuiesced(first,200));
+  assert.ok(index.invalidate(1,200));
+  const current=published(index,request(3,2,200));
+  replacements.length=0;
+  const firstBatch=index.claimExpiryBatch(300,{maxExamined:1,maxDelete:1});
+  assert.deepEqual(firstBatch,{examined:1,quarantined:0,handles:[{kind:'delete',attempt:first.attempt,generation:1}]});
+  const stale=index.claimExpiryBatch(300,{maxExamined:2,maxDelete:2});
+  assert.equal(stale.examined,2);
+  assert.equal(stale.quarantined,1);
+  assert.deepEqual(stale.handles.map(h=>h.attempt),[second.attempt]);
+  assert.deepEqual(replacements,[300,3200]);
+  assert.equal(index.usage().fills,1);
+  assert.equal(index.attemptState(abandoned),0);
+  assert.equal(index.claimExpiryBatch(3200).handles[0].attempt,current.attempt);
+  assert.equal(index.confirmDeletionBatch([abandoned],3200),0);
+  assert.throws(()=>index.claimExpiryBatch(3200,{maxExamined:33}));
+  assert.throws(()=>index.confirmDeletionBatch(Array(9).fill(abandoned),3200));
+  assert.throws(()=>new ArtworkIndex(storage).initialize(),/different lifecycle schema/);
+  assert.throws(()=>new ArtworkIndex(storage,{...port,peekPending:()=>null}).usage(),/no such table/);
+  assert.throws(()=>index.initializeLifecycle(),/nonvirgin/);
+  assert.ok(db.prepare(`SELECT 1 FROM sqlite_schema WHERE name='art_authoritative_active'`).get());
+});
+
+test('bounded authoritative turns make progress beyond a page without abandoning unstarted or failed deletes', () => {
+  const {index,replacements}=setup(true);
+  const old=Array.from({length:35},(_,n)=>published(index,request(n,1,100+n)));
+  const unknown=index.reserve(request(100,1,100));
+  assert.ok(unknown);
+  assert.ok(index.invalidate(1,200));
+  const current=published(index,request(200,2,100));
+  const seen=new Set(), unconfirmed=new Set();
+  const now=4000;
+  for(let turn=0;turn<5;turn++) {
+    const writes=replacements.length;
+    const batch=index.claimExpiryBatch(now);
+    assert.equal(replacements.length,writes+1);
+    assert.ok(batch.examined<=limits.page && batch.handles.length<=8);
+    for(const handle of batch.handles) {
+      assert.equal(seen.has(handle.attempt),false);
+      seen.add(handle.attempt);
+    }
+    const [unstarted,...success]=batch.handles;
+    if (unstarted) unconfirmed.add(unstarted.attempt);
+    assert.equal(index.confirmDeletionBatch(success,now),success.length);
+  }
+  assert.deepEqual(seen,new Set([...old,current].map(h=>h.attempt)));
+  assert.equal(index.attemptState(unknown),0);
+  assert.equal(index.usage().fills,1);
+  assert.equal(replacements.at(-1),now+6000);
+  assert.deepEqual(new Set(index.claimExpiryBatch(now+6000).handles.map(h=>h.attempt)),unconfirmed);
+});
 
 test('joined lookup is one statement with two keyed searches and never hides blocked/malformed or failed storage', () => {
   const { db, index, calls } = setup();
