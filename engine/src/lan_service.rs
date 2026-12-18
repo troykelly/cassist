@@ -255,6 +255,11 @@ impl LocalService {
         reader: ControllerId,
         shared: bool,
     ) -> Result<(), crate::lan::AccessError> {
+        // Match authenticated dispatch and watch release ordering.
+        let _authority = self
+            .state
+            .authority()
+            .map_err(|_| crate::lan::AccessError::Unavailable)?;
         let sessions = self
             .state
             .sessions

@@ -2,6 +2,7 @@
 use super::{
     http::{self, Problem},
     library::Browse,
+    sessions::watch::{self, ReleaseFence, Subscription, WatchScope},
     ws_library, State,
 };
 use crate::lan::{ClockSample, ControllerId, Operation, Secret};
@@ -11,6 +12,8 @@ use base64::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     future::Future,
     io,
@@ -45,15 +48,17 @@ const FRAME_TIME: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(60);
 const SEND_TIME: Duration = Duration::from_secs(2);
 const MAX_SOCKETS: usize = 2;
+const ACK_TIME: Duration = Duration::from_secs(10);
 
-pub(super) struct Handshake([u8; 24]);
+pub(super) struct Handshake([u8; 24], pub(super) bool);
 impl Handshake {
-    const HEADERS: [&'static str; 5] = [
+    const HEADERS: [&'static str; 6] = [
         "Connection",
         "Upgrade",
         "Sec-WebSocket-Key",
         "Sec-WebSocket-Version",
         "Sec-WebSocket-Protocol",
+        "Cassist-Session-Watch",
     ];
     pub(super) fn is_upgrade_header(name: &str) -> bool {
         Self::HEADERS
@@ -61,7 +66,7 @@ impl Handshake {
             .any(|key| name.eq_ignore_ascii_case(key))
     }
     pub(super) fn parse(headers: &[httparse::Header<'_>]) -> Result<Self, Problem> {
-        let mut values = [None; 5];
+        let mut values = [None; 6];
         for field in headers {
             if let Some(index) = Self::HEADERS
                 .iter()
@@ -78,7 +83,8 @@ impl Handshake {
                 return Err(Problem::Invalid);
             }
         }
-        let [Some(connection), Some(upgrade), Some(key), Some(b"13"), Some(protocol)] = values
+        let [Some(connection), Some(upgrade), Some(key), Some(b"13"), Some(protocol), watch] =
+            values
         else {
             return Err(Problem::Invalid);
         };
@@ -94,16 +100,25 @@ impl Handshake {
         if STANDARD.decode_slice(key, &mut nonce).ok() != Some(16) {
             return Err(Problem::Invalid);
         }
-        Ok(Self(key))
+        Ok(Self(key, watch == Some(b"1")))
     }
-    pub(super) async fn accept(self, stream: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
+    pub(super) async fn accept(
+        self,
+        stream: &mut (impl AsyncWrite + Unpin),
+        watch: bool,
+    ) -> io::Result<()> {
         let mut input = [0; 60];
         input[..24].copy_from_slice(&self.0);
         input[24..].copy_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
         // RFC 6455 mandatory challenge response; TLS authenticates the peer.
         let hash = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &input);
         let value = STANDARD.encode(hash.as_ref());
-        let reply = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {value}\r\nSec-WebSocket-Protocol: {SUBPROTOCOL}\r\n\r\n");
+        let watch = if watch {
+            "Cassist-Session-Watch: 1\r\n"
+        } else {
+            ""
+        };
+        let reply = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {value}\r\nSec-WebSocket-Protocol: {SUBPROTOCOL}\r\n{watch}\r\n");
         stream.write_all(reply.as_bytes()).await?;
         stream.flush().await
     }
@@ -145,9 +160,10 @@ pub(super) struct Admission<'a> {
     deadline: Instant,
     wake: std::sync::Arc<Revocation>,
     connection_id: [u8; 16],
+    watch: bool,
 }
 impl<'a> Admission<'a> {
-    pub(super) fn new(state: &'a State, bearer: Secret) -> Result<Self, Problem> {
+    pub(super) fn new(state: &'a State, bearer: Secret, watch: bool) -> Result<Self, Problem> {
         let mut authority = state.authority()?;
         let now = ClockSample::now()?;
         if !state.identity.valid_at(now.unix_seconds) {
@@ -186,9 +202,17 @@ impl<'a> Admission<'a> {
             deadline,
             wake,
             connection_id: nonce,
+            watch,
         })
     }
     fn check(&self, state: &State) -> Result<(), Problem> {
+        self.authorized(state, |_| Ok(()))
+    }
+    fn authorized<T>(
+        &self,
+        state: &State,
+        work: impl FnOnce(&crate::lan::Authenticated<'_>) -> Result<T, Problem>,
+    ) -> Result<T, Problem> {
         if self.wake.invalid.load(Ordering::Acquire) || Instant::now() >= self.deadline {
             return Err(Problem::Unauthenticated);
         }
@@ -203,13 +227,132 @@ impl<'a> Admission<'a> {
         {
             return Err(Problem::Unauthenticated);
         }
-        Ok(())
+        work(&user)
     }
     async fn invalidated(&self) {
         if !self.wake.invalid.load(Ordering::Acquire) {
             tokio::select! { _ = self.wake.notify.notified() => {}, _ = time::sleep_until(self.deadline) => {} }
         }
     }
+}
+
+struct ActiveWatch {
+    id: [u8; 16],
+    subscription: Subscription,
+    sequence: u32,
+    digest: [u8; 32],
+    due: Option<Instant>,
+    last_release: Instant,
+}
+impl ActiveWatch {
+    fn encode_id(&self) -> String {
+        URL_SAFE_NO_PAD.encode(self.id)
+    }
+    fn end(&self, code: &'static str) -> String {
+        json!({"type":"watchEnd","watchId":self.encode_id(),"code":code}).to_string()
+    }
+    fn register(
+        state: &State,
+        admission: &Admission<'_>,
+        scope: WatchScope,
+    ) -> Result<(Self, Value), Problem> {
+        let mut id = [0; 16];
+        getrandom::fill(&mut id).map_err(|_| Problem::Unavailable)?;
+        let (subscription, snapshot) = admission.authorized(state, |user| {
+            watch::register(state, user, admission.controller, scope)
+        })?;
+        Ok((
+            Self {
+                id,
+                subscription,
+                sequence: 0,
+                digest: snapshot_digest(&snapshot),
+                due: None,
+                last_release: Instant::now(),
+            },
+            snapshot,
+        ))
+    }
+}
+
+fn snapshot_digest(snapshot: &Value) -> [u8; 32] {
+    // Store just a digest, not a retained replacement payload.
+    struct HashWriter(Sha256);
+    impl io::Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = HashWriter(Sha256::new());
+    serde_json::to_writer(&mut writer, snapshot).expect("fixed projection serializes");
+    writer.0.finalize().into()
+}
+
+async fn when_due(due: Option<Instant>) {
+    match due {
+        Some(at) => time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+struct IdleLimit {
+    deadline: Instant,
+    watching: bool,
+}
+impl IdleLimit {
+    fn new(now: Instant) -> Self {
+        Self {
+            deadline: now + IDLE,
+            watching: false,
+        }
+    }
+
+    fn activity(&mut self, now: Instant) {
+        self.deadline = now + IDLE;
+    }
+
+    fn deadline(&mut self, watching: bool, now: Instant) -> Option<Instant> {
+        if self.watching && !watching {
+            self.activity(now);
+        }
+        self.watching = watching;
+        (!watching).then_some(self.deadline)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn app_watch_disarms_idle_until_last_subscription_ends() {
+    let start = Instant::now();
+    let mut idle = IdleLimit::new(start);
+    let later = start + IDLE * 2;
+    assert_eq!(idle.deadline(false, start), Some(start + IDLE));
+    assert_eq!(idle.deadline(true, start), None);
+    assert_eq!(idle.deadline(true, later), None);
+    assert_eq!(idle.deadline(false, later), Some(later + IDLE));
+    assert_eq!(idle.deadline(false, later + IDLE), Some(later + IDLE));
+}
+
+async fn watch_changed(watches: &[Option<ActiveWatch>; 2]) -> usize {
+    async fn wait(watch: &Option<ActiveWatch>) {
+        match watch {
+            Some(watch) => {
+                watch.subscription.changed(watch.due.is_none()).await;
+                if !watch.subscription.revoked() {
+                    tokio::select! {
+                        _ = watch.subscription.removal() => {},
+                        _ = time::sleep_until(watch.last_release + Duration::from_secs(1)) => {},
+                    }
+                }
+            }
+            None => std::future::pending().await,
+        }
+    }
+    tokio::select! { _ = wait(&watches[0]) => 0, _ = wait(&watches[1]) => 1 }
 }
 impl Drop for Admission<'_> {
     fn drop(&mut self) {
@@ -324,6 +467,7 @@ fn error(id: u32, code: &'static str) -> String {
 enum AppOperation {
     Capabilities,
     Library(Browse),
+    Watch(WatchScope),
 }
 
 struct Request {
@@ -334,29 +478,38 @@ struct Request {
 
 // One future, polled in the socket task. Dropping it ends the provider request
 // and releases the shared no-wait browse permit without a detached worker.
-type ReadWork<'a> = Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>>;
+enum Ready {
+    Reply(String),
+    Watch(WatchScope),
+}
+type ReadWork<'a> = Pin<Box<dyn Future<Output = Option<Ready>> + Send + 'a>>;
 struct Pending<'a> {
     id: u32,
     deadline: Instant,
     work: ReadWork<'a>,
 }
 
-async fn execute(state: &State, admission: &Admission<'_>, request: Request) -> Option<String> {
+async fn execute(state: &State, admission: &Admission<'_>, request: Request) -> Option<Ready> {
     if admission.check(state).is_err() {
         return None;
     }
     let id = request.id;
     if Instant::now() >= request.deadline {
-        return Some(error(id, "deadline_exceeded"));
+        return Some(Ready::Reply(error(id, "deadline_exceeded")));
     }
     let problem = match request.operation {
-        Err(code) => return Some(error(id, code)),
+        Err(code) => return Some(Ready::Reply(error(id, code))),
+        Ok(AppOperation::Watch(scope)) => return Some(Ready::Watch(scope)),
         Ok(AppOperation::Capabilities) => match http::capabilities(state, &admission.bearer) {
             Ok(body) => {
-                return Some(
+                let mut body = serde_json::to_value(body).expect("bounded capabilities");
+                if admission.watch {
+                    body["features"]["sessionWatch"] = json!("available");
+                }
+                return Some(Ready::Reply(
                     serde_json::to_string(&Reply::Result { id, body })
                         .expect("bounded capabilities"),
-                )
+                ));
             }
             Err(problem) => problem,
         },
@@ -380,11 +533,11 @@ async fn execute(state: &State, admission: &Admission<'_>, request: Request) -> 
                     // Bound the entire reply to the body cap without a second buffer.
                     let reply = serde_json::to_string(&Reply::Result { id, body })
                         .expect("bounded library response");
-                    return Some(if reply.len() <= MAX_RESULT_BODY {
+                    return Some(Ready::Reply(if reply.len() <= MAX_RESULT_BODY {
                         reply
                     } else {
                         error(id, "unavailable")
-                    });
+                    }));
                 }
                 Err(problem) => problem,
             }
@@ -400,9 +553,15 @@ async fn execute(state: &State, admission: &Admission<'_>, request: Request) -> 
         Problem::CapabilityUnsupported => "capability_unsupported",
         _ => "unavailable",
     };
-    Some(error(id, code))
+    Some(Ready::Reply(error(id, code)))
 }
-fn request(text: &str, first: Instant, last: &mut u32) -> Result<Result<Request, u32>, CloseCode> {
+enum Frame {
+    Request(Request),
+    Cancel(u32),
+    Ack([u8; 16], u32),
+    Close([u8; 16]),
+}
+fn request(text: &str, first: Instant, last: &mut u32, watch: bool) -> Result<Frame, CloseCode> {
     use serde::de::DeserializeSeed;
     if !text.trim_ascii_start().starts_with('{') {
         return Err(CloseCode::Protocol);
@@ -419,10 +578,30 @@ fn request(text: &str, first: Instant, last: &mut u32) -> Result<Result<Request,
         serde_json::from_str(text).map_err(|_| CloseCode::Protocol)?;
     let kind: String = serde_json::from_str(fields.get("type").ok_or(CloseCode::Protocol)?.get())
         .map_err(|_| CloseCode::Protocol)?;
+    if matches!(kind.as_str(), "watchAck" | "watchClose") {
+        if !watch {
+            return Err(CloseCode::Protocol);
+        }
+        let field = |name| fields.get(name).map(|r| r.get()).ok_or(CloseCode::Protocol);
+        let id: String =
+            serde_json::from_str(field("watchId")?).map_err(|_| CloseCode::Protocol)?;
+        let mut bytes = [0u8; 16];
+        if id.len() != 22 || URL_SAFE_NO_PAD.decode_slice(id, &mut bytes).ok() != Some(16) {
+            return Err(CloseCode::Protocol);
+        }
+        return match kind.as_str() {
+            "watchAck" if fields.len() == 3 => Ok(Frame::Ack(
+                bytes,
+                serde_json::from_str(field("sequence")?).map_err(|_| CloseCode::Protocol)?,
+            )),
+            "watchClose" if fields.len() == 2 => Ok(Frame::Close(bytes)),
+            _ => Err(CloseCode::Protocol),
+        };
+    }
     let id: u32 = serde_json::from_str(fields.get("id").ok_or(CloseCode::Protocol)?.get())
         .map_err(|_| CloseCode::Protocol)?;
     match kind.as_str() {
-        "cancel" if id != 0 && fields.len() == 2 => Ok(Err(id)),
+        "cancel" if id != 0 && fields.len() == 2 => Ok(Frame::Cancel(id)),
         "request" => {
             if id <= *last {
                 return Err(CloseCode::Protocol);
@@ -453,10 +632,20 @@ fn request(text: &str, first: Instant, last: &mut u32) -> Result<Result<Request,
                 serde_json::from_str::<Empty>(value)
                     .map(|_| AppOperation::Capabilities)
                     .map_err(|_| "invalid_request")
+            } else if op == "session.watch" {
+                if watch {
+                    serde_json::from_str::<WatchScope>(value)
+                        .ok()
+                        .filter(WatchScope::valid)
+                        .map(AppOperation::Watch)
+                        .ok_or("invalid_request")
+                } else {
+                    Err("capability_unsupported")
+                }
             } else {
                 ws_library::parse(op.as_str(), value).map(AppOperation::Library)
             };
-            Ok(Ok(Request {
+            Ok(Frame::Request(Request {
                 id,
                 deadline: first + Duration::from_millis(u64::from(timeout_ms.clamp(1, 5000))),
                 operation,
@@ -479,6 +668,7 @@ struct Timed<'a, S> {
     state: &'a State,
     admission: &'a Admission<'a>,
     write_deadline: Option<Instant>,
+    watch_fence: Option<ReleaseFence>,
 }
 impl<S: AsyncRead + Unpin> AsyncRead for Timed<'_, S> {
     fn poll_read(
@@ -526,12 +716,22 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Timed<'_, S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let _authority = write_authority(this.state, this.admission, this.write_deadline)?;
+        let _authority = write_authority(
+            this.state,
+            this.admission,
+            this.write_deadline,
+            this.watch_fence.as_ref(),
+        )?;
         Pin::new(&mut this.inner).poll_write(cx, buf)
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let _authority = write_authority(this.state, this.admission, this.write_deadline)?;
+        let _authority = write_authority(
+            this.state,
+            this.admission,
+            this.write_deadline,
+            this.watch_fence.as_ref(),
+        )?;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -544,6 +744,7 @@ fn write_authority<'a>(
     state: &'a State,
     admission: &Admission<'_>,
     deadline: Option<Instant>,
+    watch: Option<&ReleaseFence>,
 ) -> io::Result<std::sync::MutexGuard<'a, crate::lan::LanAuthority>> {
     let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "app authority ended");
     let mut authority = state.authority().map_err(|_| denied())?;
@@ -552,6 +753,7 @@ fn write_authority<'a>(
     if admission.wake.invalid.load(Ordering::Acquire)
         || at >= admission.deadline
         || deadline.is_some_and(|d| at >= d)
+        || watch.is_some_and(|fence| !fence.current())
         || !state.identity.valid_at(now.unix_seconds)
     {
         return Err(denied());
@@ -592,6 +794,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             state,
             admission: &admission,
             write_deadline: None,
+            watch_fence: None,
         },
         Role::Server,
         Some(config),
@@ -619,21 +822,28 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     }
     let mut last = 0;
     let mut pending: Option<Pending<'_>> = None;
-    let mut idle = Instant::now() + IDLE;
+    let mut watches: [Option<ActiveWatch>; 2] = [None, None];
+    let mut idle = IdleLimit::new(Instant::now());
     let mut per_second = 0;
     let mut second = Instant::now();
     loop {
-        let deadline = pending.as_ref().map(|job| job.deadline);
+        let idle_deadline = idle.deadline(watches.iter().any(Option::is_some), Instant::now());
+        let watch_deadline = watches.iter().flatten().filter_map(|w| w.due).min();
+        let request_deadline = pending.as_ref().map(|job| job.deadline);
         tokio::select! {
             biased;
             _=admission.invalidated()=>break,
-            _=time::sleep_until(idle)=>break,
-            _=async {
-                match deadline {
-                    Some(deadline)=>time::sleep_until(deadline).await,
-                    None=>std::future::pending().await,
+            _=when_due(idle_deadline)=>break,
+            _=when_due(watch_deadline)=>{
+                let now = Instant::now();
+                for slot in &mut watches {
+                    if slot.as_ref().is_some_and(|w| w.due.is_some_and(|due| due <= now)) {
+                        let watch = slot.take().expect("expired watch");
+                        if !send(&mut ws,state,&admission,watch.end("resync_required"),now+SEND_TIME).await {return;}
+                    }
                 }
-            }=>{
+            }
+            _=when_due(request_deadline)=>{
                 let id=pending.take().expect("pending read").id;
                 if !send(&mut ws,state,&admission,error(id,"deadline_exceeded"),Instant::now()+SEND_TIME).await {break;}
             }
@@ -644,22 +854,39 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 if per_second>32 || admission.check(state).is_err() {break;}
                 let code=match message {
                     Some(Ok(Message::Text(text)))=>{
-                        let first=ws.get_mut().finish(); idle=now+IDLE;
-                        match request(text.as_str(),first,&mut last) {
+                        let first=ws.get_mut().finish(); idle.activity(now);
+                        match request(text.as_str(),first,&mut last,admission.watch) {
                             Err(code)=>code,
-                            Ok(Err(id))=>{
+                            Ok(Frame::Cancel(id))=>{
                                 if pending.as_ref().is_some_and(|r|r.id==id) {
                                     pending=None;
                                     if !send(&mut ws,state,&admission,error(id,"cancelled"),now+SEND_TIME).await {break;}
                                 }
                                 continue;
                             }
-                            Ok(Ok(new))=>{
+                            Ok(Frame::Request(new))=>{
                                 if pending.is_some() {
                                     if !send(&mut ws,state,&admission,error(new.id,"rate_limited"),now+SEND_TIME).await {break;}
                                 } else {
                                     pending=Some(Pending{id:new.id, deadline:new.deadline, work:Box::pin(execute(state,&admission,new))});
                                 }
+                                continue;
+                            }
+                            Ok(Frame::Ack(id, sequence))=>{
+                                if let Some(slot) = watches.iter_mut().find(|slot| slot.as_ref().is_some_and(|w| w.id == id)) {
+                                    let watch = slot.as_mut().expect("matched live watch");
+                                    if sequence > watch.sequence {
+                                        let message = watch.end("resync_required");
+                                        *slot = None;
+                                        if !send(&mut ws,state,&admission,message,now+SEND_TIME).await {break;}
+                                    } else if sequence == watch.sequence {
+                                        watch.due = None;
+                                    }
+                                }
+                                continue;
+                            }
+                            Ok(Frame::Close(id))=>{
+                                if let Some(slot) = watches.iter_mut().find(|slot| slot.as_ref().is_some_and(|w| w.id == id)) { *slot = None; }
                                 continue;
                             }
                         }
@@ -685,15 +912,72 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 job.work.as_mut().await
             }=>{
                 let request=pending.take().expect("pending read");
+                if admission.check(state).is_err() {break;}
+                let now=Instant::now();
+                let mut registered = None;
+                let result=if now>=request.deadline {error(request.id,"deadline_exceeded")} else { match ready {
+                    None=>break,
+                    Some(Ready::Reply(reply))=>reply,
+                    Some(Ready::Watch(scope))=>{
+                        let index=scope.slot();
+                        if watches[index].is_some() {error(request.id,"rate_limited")} else {
+                            match ActiveWatch::register(state,&admission,scope) {
+                                Ok((watch,snapshot))=>{
+                                    let body=json!({"watchId":watch.encode_id(),"sequence":0,"snapshot":snapshot});
+                                    registered=Some((index,watch));
+                                    serde_json::to_string(&Reply::Result{id:request.id,body}).expect("bounded snapshot")
+                                },
+                                Err(Problem::NotFound)=>error(request.id,"not_found"),
+                                Err(Problem::RateLimited)=>error(request.id,"rate_limited"),
+                                Err(Problem::Unavailable)=>error(request.id,"unavailable"),
+                                Err(Problem::CapabilityUnsupported)=>error(request.id,"capability_unsupported"),
+                                Err(_)=>break,
+                            }
+                        }
+                    }
+                }
+                };
                 let now=Instant::now();
                 if now>=request.deadline {
-                    let id=request.id;
-                    drop(request);
-                    if !send(&mut ws,state,&admission,error(id,"deadline_exceeded"),now+SEND_TIME).await {break;}
-                } else {
-                    let Some(result)=ready else {break};
+                    if !send(&mut ws,state,&admission,error(request.id,"deadline_exceeded"),now+SEND_TIME).await {break;}
+                } else if let Some((index,mut watch))=registered {
+                    ws.get_mut().watch_fence=Some(watch.subscription.release_fence());
                     if !send(&mut ws,state,&admission,result,request.deadline.min(now+SEND_TIME)).await {break;}
-                }
+                    ws.get_mut().watch_fence=None;
+                    watch.last_release=Instant::now();
+                    watch.due=Some(watch.last_release+ACK_TIME);
+                    watches[index]=Some(watch);
+                } else if !send(&mut ws,state,&admission,result,request.deadline.min(now+SEND_TIME)).await {break;}
+            }
+            index=watch_changed(&watches)=>{
+                let watch=watches[index].as_mut().expect("changed watch");
+                let snapshot=admission.authorized(state, |user| watch.subscription.capture(state,user,admission.controller));
+                let snapshot=match snapshot {
+                    Ok(snapshot)=>snapshot,
+                    Err(Problem::NotFound)=>{
+                        let message=watch.end("not_found");
+                        watches[index]=None;
+                        if !send(&mut ws,state,&admission,message,Instant::now()+SEND_TIME).await {break;}
+                        continue;
+                    },
+                    Err(_)=>break,
+                };
+                let digest=snapshot_digest(&snapshot);
+                if digest==watch.digest {continue;}
+                let Some(sequence)=watch.sequence.checked_add(1) else {
+                    let message=watch.end("resync_required");
+                    watches[index]=None;
+                    if !send(&mut ws,state,&admission,message,Instant::now()+SEND_TIME).await {break;}
+                    continue;
+                };
+                let message=json!({"type":"watchEvent","watchId":watch.encode_id(),"sequence":sequence,"snapshot":snapshot}).to_string();
+                ws.get_mut().watch_fence=Some(watch.subscription.release_fence());
+                if !send(&mut ws,state,&admission,message,Instant::now()+SEND_TIME).await {break;}
+                ws.get_mut().watch_fence=None;
+                watch.sequence=sequence;
+                watch.digest=digest;
+                watch.last_release=Instant::now();
+                watch.due=Some(watch.last_release+ACK_TIME);
             }
         }
     }

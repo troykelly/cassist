@@ -283,9 +283,20 @@ fn app_head(token: &Value) -> String {
 }
 
 fn app_connect(f: &Fixture, token: &Value) -> AppClient {
+    app_connect_watch(f, token, false)
+}
+
+fn app_connect_watch(f: &Fixture, token: &Value, watch: bool) -> AppClient {
+    app_connect_offer(f, token, watch, watch)
+}
+
+fn app_connect_offer(f: &Fixture, token: &Value, offer: bool, echo: bool) -> AppClient {
     use tokio_tungstenite::tungstenite::{protocol::Role, WebSocket};
     let mut tls = f.peer("127.0.0.1", &leaf_pin(&f.leaf)).unwrap();
-    let head = app_head(token).replace("@host", &f.address.to_string());
+    let mut head = app_head(token).replace("@host", &f.address.to_string());
+    if offer {
+        head.insert_str(head.len() - 2, "Cassist-Session-Watch: 1\r\n");
+    }
     tls.write_all(head.as_bytes()).unwrap();
     tls.flush().unwrap();
     let mut reply = Vec::new();
@@ -299,11 +310,257 @@ fn app_connect(f: &Fixture, token: &Value) -> AppClient {
     assert!(reply.starts_with("HTTP/1.1 101 "));
     assert!(reply.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
     assert!(reply.contains("Sec-WebSocket-Protocol: cassist.app.v1\r\n"));
+    assert_eq!(reply.contains("Cassist-Session-Watch: 1\r\n"), echo);
     WebSocket::from_raw_socket(tls, Role::Client, None)
 }
 
 fn app_read(client: &mut AppClient) -> Value {
     serde_json::from_str(client.read().unwrap().to_text().unwrap()).unwrap()
+}
+
+fn app_send_frame(client: &mut AppClient, message: Value) {
+    use tokio_tungstenite::tungstenite::Message;
+    client
+        .send(Message::Text(message.to_string().into()))
+        .unwrap();
+}
+
+fn app_watch(client: &mut AppClient, id: u32, body: Value) -> Value {
+    app_send_frame(
+        client,
+        json!({"type":"request","id":id,"op":"session.watch","timeoutMs":5000,"body":body}),
+    );
+    app_read(client)
+}
+
+fn watch_quiet(client: &mut AppClient) {
+    use tokio_tungstenite::tungstenite::Error;
+    let stream = &client.get_mut().sock.tcp;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(70)))
+        .unwrap();
+    assert!(
+        matches!(client.read(), Err(Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut))
+    );
+    client
+        .get_mut()
+        .sock
+        .tcp
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+}
+
+#[test]
+fn app_wss_watch_coalesces_and_fences_shared_sessions() {
+    let f = session_fixture();
+    let owner = session_pair(&f, session_acl(true));
+    let reader = session_pair(&f, session_acl(true));
+    let token = &reader["accessToken"];
+    let reader_id = ControllerId::parse(reader["controllerId"].as_str().unwrap()).unwrap();
+    let caps = f.request(&cap_head(&owner["accessToken"]), &[]).body;
+    assert!(caps["features"].get("sessionWatch").is_none());
+    let create = |n| {
+        let headers = format!(
+            "{}Engine-Instance: {}\r\n",
+            key(n),
+            caps["engineInstance"].as_str().unwrap()
+        );
+        let result = request_session(
+            &f,
+            &owner,
+            "POST",
+            "/v1/sessions",
+            &headers,
+            r#"{"targetSetId":"syntheticTarget"}"#,
+        );
+        assert_eq!(result.status, 201);
+        result
+    };
+    let created = create(0);
+    let path = created
+        .headers
+        .lines()
+        .find_map(|h| h.strip_prefix("Location: "))
+        .unwrap();
+    let id = path.rsplit('/').next().unwrap();
+    f.service
+        .set_session_read_share(id, reader_id, true)
+        .unwrap();
+    let mut client = app_connect_watch(&f, token, true);
+    app_read(&mut client);
+    app_send_frame(
+        &mut client,
+        json!({"type":"request","id":1,"op":"engine.capabilities","timeoutMs":5000,"body":{}}),
+    );
+    assert_eq!(
+        app_read(&mut client)["body"]["features"]["sessionWatch"],
+        "available"
+    );
+    let list = app_watch(&mut client, 2, json!({"scope":"list"}));
+    assert_eq!(
+        list["body"]["snapshot"],
+        json!({"scope":"list","sessions":{"sessionIds":[id]}})
+    );
+    let detail = app_watch(&mut client, 3, json!({"scope":"detail","sessionId":id}));
+    assert_eq!(detail["body"]["sequence"], 0);
+    assert_eq!(
+        detail["body"]["snapshot"]["session"],
+        request_session(&f, &reader, "GET", path, "", "").body
+    );
+    assert_eq!(
+        detail["body"]["snapshot"]["status"],
+        request_session(&f, &reader, "GET", &format!("{path}/now-playing"), "", "").body
+    );
+    assert_eq!(
+        app_watch(&mut client, 4, json!({"scope":"list"}))["code"],
+        "rate_limited"
+    );
+    let ack = |client: &mut AppClient, watch: &Value, sequence| {
+        app_send_frame(
+            client,
+            json!({"type":"watchAck","watchId":watch["body"]["watchId"],"sequence":sequence}),
+        )
+    };
+    ack(&mut client, &list, 0);
+    let edit = |n, rev: &Value| {
+        let headers = format!("{}If-Match: {}\r\n", key(n), rev.as_str().unwrap());
+        let result = request_session(
+            &f,
+            &owner,
+            "POST",
+            path,
+            &headers,
+            r#"{"kind":"enqueue","sourceId":"syntheticSource","beforeEntryId":null}"#,
+        );
+        assert_eq!(result.status, 200);
+        result.body
+    };
+    let first = edit(1, &created.body["revision"]);
+    let latest = edit(2, &first["revision"]);
+    assert_eq!(edit(2, &first["revision"]), latest);
+    let _hidden = create(3);
+    watch_quiet(&mut client);
+    ack(&mut client, &detail, 0);
+    let event = app_read(&mut client);
+    assert_eq!(event["type"], "watchEvent");
+    assert_eq!(event["sequence"], 1);
+    assert_eq!(event["watchId"], detail["body"]["watchId"]);
+    assert_eq!(
+        event["snapshot"]["session"]["queue"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        event["snapshot"]["revision"],
+        event["snapshot"]["status"]["controlRevision"]
+    );
+    ack(&mut client, &detail, 0);
+    f.service
+        .set_session_read_share(id, reader_id, true)
+        .unwrap();
+    watch_quiet(&mut client);
+    f.service
+        .set_session_read_share(id, reader_id, false)
+        .unwrap();
+    let a = app_read(&mut client);
+    let b = app_read(&mut client);
+    // Independent watches do not impose a cross-watch order.
+    let (end, next) = if a["type"] == "watchEnd" {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(
+        end,
+        json!({"type":"watchEnd","watchId":event["watchId"],"code":"not_found"})
+    );
+    assert_eq!(next["watchId"], list["body"]["watchId"]);
+    assert_eq!(next["snapshot"]["sessions"], json!({"sessionIds":[]}));
+    ack(&mut client, &detail, 999);
+    watch_quiet(&mut client);
+    ack(&mut client, &list, 3);
+    assert_eq!(
+        app_read(&mut client),
+        json!({"type":"watchEnd","watchId":next["watchId"],"code":"resync_required"})
+    );
+    assert_eq!(
+        app_watch(&mut client, 5, json!({"scope":"detail","sessionId":id}))["code"],
+        "not_found"
+    );
+    assert!(f.service.revoke_controller(reader_id).unwrap());
+    assert!(client.read().is_err());
+}
+
+#[test]
+fn app_wss_watch_negotiation_and_ack_expiry() {
+    let plain = setup("127.0.0.1", "127.0.0.1:0");
+    let (plain_user, _) = app_pair(&plain);
+    let header = |token: &Value| {
+        let mut head = app_head(token);
+        head.insert_str(head.len() - 2, "Cassist-Session-Watch: 1\r\n");
+        head
+    };
+    let mut unsupported = app_connect_offer(&plain, &plain_user["accessToken"], true, false);
+    app_read(&mut unsupported);
+    assert_eq!(
+        app_watch(&mut unsupported, 1, json!({"scope":"list"}))["code"],
+        "capability_unsupported"
+    );
+
+    let f = session_fixture();
+    let auth = session_pair(&f, session_acl(true));
+    let token = &auth["accessToken"];
+    let mut legacy = app_connect(&f, token);
+    app_read(&mut legacy);
+    assert_eq!(
+        app_watch(&mut legacy, 1, json!({"scope":"list"}))["code"],
+        "capability_unsupported"
+    );
+    legacy.close(None).unwrap();
+    drop(legacy);
+    let auth = session_pair(&f, session_acl(true));
+    let token = &auth["accessToken"];
+    let mut duplicate = header(token);
+    duplicate.insert_str(duplicate.len() - 2, "cassist-session-watch: 1\r\n");
+    assert_eq!(f.request(&duplicate, &[]).status, 400);
+    let mut client = app_connect_watch(&f, token, true);
+    app_read(&mut client);
+    assert_eq!(
+        app_watch(&mut client, 1, json!({"scope":"list","sessionId":"extra"}))["code"],
+        "invalid_request"
+    );
+    let list = app_watch(&mut client, 2, json!({"scope":"list"}));
+    let watch_id = &list["body"]["watchId"];
+    assert_eq!(list["body"]["sequence"], 0);
+    let started = Instant::now();
+    client
+        .get_mut()
+        .sock
+        .tcp
+        .set_read_timeout(Some(Duration::from_secs(14)))
+        .unwrap();
+    assert_eq!(
+        app_read(&mut client),
+        json!({"type":"watchEnd","watchId":watch_id,"code":"resync_required"})
+    );
+    assert!(started.elapsed() >= Duration::from_secs(9));
+    let fresh = app_watch(&mut client, 3, json!({"scope":"list"}));
+    assert_eq!(fresh["body"]["sequence"], 0);
+    assert_ne!(fresh["body"]["watchId"], *watch_id);
+    app_send_frame(
+        &mut client,
+        json!({"type":"watchClose","watchId":fresh["body"]["watchId"]}),
+    );
+    app_send_frame(
+        &mut client,
+        json!({"type":"watchClose","watchId":fresh["body"]["watchId"]}),
+    );
+    assert_eq!(
+        app_watch(&mut client, 4, json!({"scope":"list"}))["body"]["sequence"],
+        0
+    );
 }
 
 #[test]

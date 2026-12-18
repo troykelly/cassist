@@ -200,7 +200,10 @@ pub(super) struct Sessions {
     cursor_key: zeroize::Zeroizing<[u8; 32]>,
     control: Control,
     receipts: VecDeque<Receipt>,
+    watches: watch::Registry,
 }
+
+pub(super) mod watch;
 
 impl Sessions {
     pub(super) fn new(catalog: SessionCatalog, instance: [u8; 16]) -> std::io::Result<Self> {
@@ -212,6 +215,7 @@ impl Sessions {
             cursor_key,
             control: Control::new(instance),
             receipts: VecDeque::new(),
+            watches: watch::Registry::default(),
         })
     }
 
@@ -258,13 +262,24 @@ impl Sessions {
     ) -> Result<(), crate::lan::AccessError> {
         use crate::lan::AccessError;
         let index = self.index(id).ok_or(AccessError::NotFound)?;
+        let refs = Self::refs(&self.control.sessions[index]);
         let authority = &mut self.control.sessions[index].authority;
+        let before = authority.visible(reader);
         if shared {
             authority
                 .share_read(reader)
                 .map_err(|_| AccessError::Unavailable)?;
         } else {
             authority.unshare(reader);
+        }
+        if before != authority.visible(reader) {
+            self.watches.changed(
+                id,
+                authority,
+                Some((reader, shared)),
+                Some(refs),
+                Some(refs),
+            );
         }
         Ok(())
     }
@@ -328,17 +343,7 @@ impl Sessions {
         now: Instant,
     ) -> Result<Reply, Problem> {
         if matches!(route, Route::List) {
-            let ids: Vec<_> = self
-                .control
-                .sessions
-                .iter()
-                .filter(|s| {
-                    self.authorize(user, Self::refs(s), Some(&s.authority), false)
-                        .is_ok()
-                })
-                .map(|s| &s.id)
-                .collect();
-            return Reply::json("200 OK", String::new(), &json!({"sessionIds":ids}));
+            return Reply::json("200 OK", String::new(), &self.list_projection(user));
         }
         let id = match &route {
             Route::Get(id) | Route::Status(id) | Route::Changes(id, _) => id,
@@ -351,22 +356,15 @@ impl Sessions {
         let view = user.binding_revision();
         let revision = tag(id, controller, s.revision, view, hint);
         match route {
-            Route::Get(_) => {
-                let entries: Vec<_> = s
-                    .queue
-                    .iter()
-                    .map(|e| json!({"id":e.id,"sourceId":self.catalog.sources[e.source]}))
-                    .collect();
-                Reply::json(
-                    "200 OK",
-                    format!("ETag: {revision}\r\n"),
-                    &json!({"id":s.id,"targetSetId":self.catalog.targets[s.target],"commandedState":"stopped","activeEntryId":null,"contentGeneration":null,"controlAllowed":hint,"queue":entries,"cursor":cursor(&self.cursor_key, &s.id, controller, s.revision)}),
-                )
-            }
+            Route::Get(_) => Reply::json(
+                "200 OK",
+                format!("ETag: {revision}\r\n"),
+                &self.session_projection(s, controller, hint),
+            ),
             Route::Status(_) => Reply::json(
                 "200 OK",
                 String::new(),
-                &json!({"sessionId":s.id,"controlRevision":revision,"commandedState":"stopped","activeEntryId":null,"contentGeneration":null,"presentation":{"state":"unknown"}}),
+                &Self::status_projection(s, &revision),
             ),
             Route::Changes(_, after) => {
                 let after = after
@@ -412,6 +410,38 @@ impl Sessions {
             }
             _ => unreachable!(),
         }
+    }
+
+    fn list_projection(&self, user: &Authenticated<'_>) -> serde_json::Value {
+        let ids: Vec<_> = self
+            .control
+            .sessions
+            .iter()
+            .filter(|s| {
+                self.authorize(user, Self::refs(s), Some(&s.authority), false)
+                    .is_ok()
+            })
+            .map(|s| &s.id)
+            .collect();
+        json!({"sessionIds":ids})
+    }
+
+    fn session_projection(
+        &self,
+        s: &Session,
+        controller: ControllerId,
+        hint: bool,
+    ) -> serde_json::Value {
+        let entries: Vec<_> = s
+            .queue
+            .iter()
+            .map(|e| json!({"id":e.id,"sourceId":self.catalog.sources[e.source]}))
+            .collect();
+        json!({"id":s.id,"targetSetId":self.catalog.targets[s.target],"commandedState":"stopped","activeEntryId":null,"contentGeneration":null,"controlAllowed":hint,"queue":entries,"cursor":cursor(&self.cursor_key, &s.id, controller, s.revision)})
+    }
+
+    fn status_projection(s: &Session, revision: &str) -> serde_json::Value {
+        json!({"sessionId":s.id,"controlRevision":revision,"commandedState":"stopped","activeEntryId":null,"contentGeneration":null,"presentation":{"state":"unknown"}})
     }
 
     fn write(&mut self, ctx: &Request<'_>, write: Write<'_>) -> Result<Reply, Problem> {
@@ -543,6 +573,7 @@ impl Sessions {
         {
             return Err(Problem::ReplayCapacity);
         }
+        let before = index.map(|i| Self::refs(&self.control.sessions[i]));
         // No awaits or recoverable fallible allocations between commit and receipt.
         let (id, kind) = match write {
             Write::Create(_) => (
@@ -559,15 +590,27 @@ impl Sessions {
                     .edit(index.ok_or(Problem::NotFound)?, edit, now)?;
                 (s.id.clone(), Committed::Edited(s.revision))
             }
-            Write::Delete(_) => (
-                self.control
+            Write::Delete(_) => {
+                let deleted = self
+                    .control
                     .sessions
-                    .remove(index.ok_or(Problem::NotFound)?)
-                    .id,
-                Committed::Deleted,
-            ),
+                    .remove(index.ok_or(Problem::NotFound)?);
+                self.watches
+                    .changed(&deleted.id, &deleted.authority, None, before, None);
+                (deleted.id, Committed::Deleted)
+            }
         };
         let result = kind.reply(&self.cursor_key, &id, controller, view);
+        if let Some(i) = self.index(&id) {
+            let session = &self.control.sessions[i];
+            self.watches.changed(
+                &id,
+                &session.authority,
+                None,
+                before,
+                Some(Self::refs(session)),
+            );
+        }
         self.receipts.push_back(Receipt {
             at: now,
             controller,
