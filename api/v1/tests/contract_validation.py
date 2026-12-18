@@ -64,6 +64,8 @@ def check(schema, value, *, after=None):
                  distinct([scope['providerId'] for scope in value['scopes']]))
     elif name == 'LibraryProviders':
         valid = distinct([provider['id'] for provider in value['providers']])
+    elif name == 'LibraryPart':
+        valid = value['startMs'] < value['endMs']
     else:
         valid = True
     if not valid:
@@ -119,11 +121,13 @@ def _check_library_response(case, body, previous_part_page):
     elif route.endswith(('/chapters', '/tracks')):
         parts = body['parts']
         tracks = route.endswith('/tracks')
+        duration = body['durationMs']
         if not (_library_page(parts, body['nextCursor'], after) and
                 all(part['endMs'] > part['startMs'] for part in parts)):
             return False
         if after is not None:
             if (not previous_part_page or previous_part_page['itemId'] != body['itemId'] or
+                    previous_part_page['durationMs'] != duration or
                     previous_part_page['nextCursor'] != after or not previous_part_page['parts'] or not parts):
                 return False
             last = previous_part_page['parts'][-1]
@@ -133,10 +137,15 @@ def _check_library_response(case, body, previous_part_page):
         else:
             last = {'endMs': 0}
         for current in parts:
-            if current['startMs'] < last['endMs'] or (tracks and current['startMs'] != last['endMs']):
+            if (current['startMs'] < last['endMs'] or (tracks and current['startMs'] != last['endMs']) or
+                    (duration is not None and current['endMs'] > duration)):
                 return False
             last = current
-        return not tracks or bool(parts)
+        if not tracks:
+            return True
+        if not parts or duration is None:
+            return bool(parts)
+        return last['endMs'] == duration if body['nextCursor'] is None else last['endMs'] < duration
     elif route.endswith('/{itemId}'):
         return body['item']['id'] == path['itemId'] and _resume_fits(body['resume'], body['item'])
     return True

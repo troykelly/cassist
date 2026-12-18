@@ -49,6 +49,7 @@ class LibraryContract(unittest.TestCase):
         for label in ('audiobook tracks', 'audiobook chapters'):
             first = deepcopy(CASES[label])
             previous = first['response']['body']
+            previous['durationMs'] = 3
             previous['nextCursor'] = 'part_next'
             previous['parts'][0]['endMs'] = 1
             check_response(first, first['response'])
@@ -70,6 +71,13 @@ class LibraryContract(unittest.TestCase):
                 body['parts'][0]['startMs'] = start
                 with self.assertRaises(SemanticValidationError):
                     check_response(continued, continued['response'], previous_part_page=previous)
+
+    def test_lone_part_requires_positive_span(self):
+        part = CASES['audiobook tracks']['response']['body']['parts'][0]
+        check_named('LibraryPart', part)
+        for end in (0, 1):
+            with self.assertRaises(SemanticValidationError):
+                check_named('LibraryPart', {**part, 'startMs': 1, 'endMs': end})
 
     def test_only_explicit_variant_selection(self):
         emby = {'kind': 'emby', 'versionId': 'V' * 22}
