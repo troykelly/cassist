@@ -69,8 +69,9 @@ These minimum product cases do not replace normative requirements:
   verify the pinned Milan formats (including 48 kHz AAF), clock reference
   streams (CRF), clock selection, descriptors, channel mapping, controller
   binding, persistence and reconnection with independent Milan endpoints and
-  controller. Test mandated redundancy and every advertised redundant mode
-  with path isolation, failure and restoration. Base AVB success is not Milan.
+  controller. Require 48 kHz media-clock operation for both MIL-RX and MIL-TX.
+  Redundancy is optional. For each implemented or advertised redundant mode,
+  verify path isolation, failover and restoration. Base AVB success is not Milan.
 
 ## Shared timing, admission and failure gates
 
