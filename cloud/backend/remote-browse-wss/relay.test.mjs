@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BrowseRelay } from './relay.mjs';
+import { decodeApp, utf8Fits } from './app-wire.mjs';
 
 // Synthetic runtime and typed-codec boundary, not an implementation or proof
 // of the native upgrade, app parser, private attestation or Cloudflare runtime.
@@ -45,11 +46,8 @@ function fixture() {
       return [{ server }, server];
     },
     upgradeResponse: ({ server }) => ({ status: 101, server }),
-    encodeHello: (a, maxInFlight) => JSON.stringify({ type: 'hello', version: 1, engineInstance: a.instance, connectionId: 'AAAAAAAAAAAAAAAAAAAAAA', binding: 'remote_attested', maxInFlight }),
-    encodeError: (id, code) => JSON.stringify({ type: 'error', id, code }),
     encodeEngineRequest: ({ id, op, timeoutMs }) => JSON.stringify({ type: 'private-read', id, op, timeoutMs }),
-    encodeResult: (_op, id, m) => JSON.stringify({ type: 'result', id, body: m.body }),
-    decodeApp: JSON.parse, decodeEngine: JSON.parse,
+    decodeEngine: JSON.parse,
   };
   let relay = new BrowseRelay(ctx, deps);
   return {
@@ -60,7 +58,11 @@ function fixture() {
     async open(leg, overrides) { const r = await relay.fetch(peer(leg, overrides)); assert.equal(r.status, 101); return r.server; },
     raw(ws, msg) { return relay.webSocketMessage(ws, msg); },
     read(ws, id, timeoutMs = 5000, op = 'engine.capabilities') { return this.raw(ws, JSON.stringify({ type: 'request', id, timeoutMs, op, body: {} })); },
-    result(ws, id) { return this.raw(ws, JSON.stringify({ type: 'private-result', id, body: { synthetic: true } })); },
+    result(ws, id, extra = {}) { return this.raw(ws, JSON.stringify({ type: 'private-result', id, body: {
+      engineInstance: instance, permission: 'read', features: { sessionControl: 'available', queueEditing: 'unavailable',
+        seek: 'unsupported', presentationEvidence: 'available', graphEditing: 'unsupported' }, targetSetIds: ['private_target'],
+      maxSessions: 1, maxQueueEntries: 1, graphIds: ['private_graph'], ignored: 'must not escape', ...extra,
+    } })); },
     cancel(ws, id) { return this.raw(ws, JSON.stringify({ type: 'cancel', id })); },
     drop(ws) { relay.webSocketError(ws); },
   };
@@ -97,6 +99,12 @@ test('completed reads survive repeated idle state loss with no reconnect, replay
     assert.deepEqual(f.counts, snapshot);
   }
   assert.deepEqual(app.sent.map((m) => m.id), [undefined, 8, 9, 10]);
+  assert.match(app.sent[0].connectionId, /^[A-Za-z0-9_-]{21}[AQgw]$/);
+  assert.equal(app.sent[0].binding, 'remote_attested');
+  assert.deepEqual(app.sent[1].body.targetSetIds, []);
+  assert.deepEqual(app.sent[1].body.graphIds, []);
+  assert.ok(Object.values(app.sent[1].body.features).every((v) => v === 'unsupported'));
+  assert.ok(!Object.hasOwn(app.sent[1].body, 'ignored'));
   assert.equal(f.counts.dispatch, 3);
   assert.deepEqual(f.counts.authority, ['upgrade', 'upgrade', 'dispatch', 'result', 'dispatch', 'result', 'dispatch', 'result']);
   assert.equal(f.counts.accept, 2);
@@ -212,4 +220,49 @@ test('fresh upgrade reclaims an expired idle engine without timers or polling', 
   assert.ok(old.closed && app.closed && !current.closed);
   assert.equal(f.counts.accept, 3);
   assert.equal(f.counts.storage + f.counts.timers + f.counts.polls, 0);
+});
+
+test('public codecs handle registered unimplemented ops, exact wire tokens, nested duplicates and raw bounds', async () => {
+  const prefix = '{"type":"request","id":1,"op":"engine.capabilities","timeoutMs":5000,"body":';
+  const good = prefix + '{}}';
+  assert.equal(decodeApp(good).op, 'engine.capabilities');
+  assert.equal(decodeApp(good.replace('engine.capabilities', 'library.children')).error, 'capability_unsupported');
+  assert.equal(decodeApp(good.replace('5000', '5e3')).error, 'invalid_request');
+  assert.equal(decodeApp(good.replace('"id":1', '"id":1.0')), null);
+  assert.throws(() => decodeApp(prefix + '{"x":1,"\\u0078":2}}'));
+  assert.throws(() => decodeApp(prefix + '{"a":"\\ud800"}}'));
+  assert.equal(decodeApp(prefix + '{' + ' '.repeat(4095) + '}}').error, 'invalid_request');
+  assert.equal(utf8Fits('😃'.repeat(2048), 8192), true);
+});
+
+test('misbound engine capability payload never reaches the app', async () => {
+  const f = fixture();
+  const [engine, app] = await connected(f);
+  await f.read(app, 1);
+  await f.result(engine, 1, { engineInstance: 'synthetic_wrong_instance' });
+  assert.ok(app.closed);
+  assert.equal(app.sent.length, 1);
+});
+
+test('bounded reusable UTF-8 sizing matches native allocation at every actual limit', () => {
+  const encoder = new TextEncoder();
+  let seed = 0x85ebca6b;
+  const samples = ['a', 'é', '漢', '😃', '\ud800', '\udc00', '\ud800A\udc00', '\ud83d\ude03'];
+  for (let i = 0; i < 128; i++) {
+    let text = '';
+    for (let j = 0; j < 17; j++) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      text += String.fromCharCode(seed >>> 16);
+    }
+    samples.push(text);
+  }
+  for (const max of [4096, 8192, 69632]) {
+    for (const sample of samples) {
+      const size = encoder.encode(sample).length;
+      for (const offset of [-1, 0, 1]) {
+        const s = 'a'.repeat(max - size + offset) + sample;
+        assert.equal(utf8Fits(s, max), encoder.encode(s).length <= max);
+      }
+    }
+  }
 });

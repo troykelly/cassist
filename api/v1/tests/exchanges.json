@@ -2785,5 +2785,38 @@
           "values": []
         }
       }
+    },
+  {
+    "name": "live browse observed tail",
+    "method": "post",
+    "path": "/v1/library/live-browse",
+    "request": {
+      "body": {
+        "providerId": "EEEEEEEEEEEEEEEEEEEEEE",
+        "scopeId": "LLLLLLLLLLLLLLLLLLLLLL",
+        "after": null
+      }
+    },
+    "response": {
+      "status": 200,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/json",
+      "body": {
+        "providerId": "EEEEEEEEEEEEEEEEEEEEEE",
+        "scopeId": "LLLLLLLLLLLLLLLLLLLLLL",
+        "consistency": "live",
+        "items": [
+          {
+            "id": "FFFFFFFFFFFFFFFFFFFFFF",
+            "kind": "audiobook",
+            "title": "Synthetic Book"
+          }
+        ],
+        "nextCursor": null,
+        "outcome": "observed_tail"
+      }
     }
+  }
 ]

@@ -1,5 +1,6 @@
 // Cloudflare-compatible hibernatable DO core. Private upgrade and codecs are
 // deliberately injected; this module has no public Worker entry or auth fallback.
+import { decodeApp, encodeHello, encodeError, encodeCapabilities, utf8Fits as fits } from './app-wire.mjs';
 const MAX_CLIENTS = 16;
 const MAX_PENDING = 1;
 const MAX_SHARD_PENDING = 64;
@@ -12,13 +13,12 @@ const attachmentKeys = ['v', 'leg', 'authority', 'route', 'generation', 'instanc
 const validAttachment = (a) => a && typeof a === 'object' &&
   Object.keys(a).length === attachmentKeys.length && attachmentKeys.every((k) => Object.hasOwn(a, k)) &&
   a.v === 1 && (a.leg === 'app' || a.leg === 'engine') &&
-  ['authority', 'route', 'generation', 'instance'].every((k) => opaque(a[k])) &&
+  ['authority', 'route', 'generation'].every((k) => opaque(a[k])) &&
+  typeof a.instance === 'string' && /^[A-Za-z0-9_-]{1,64}(?![\s\S])/.test(a.instance) &&
   Number.isSafeInteger(a.expires) && a.expires > 0 && (a.high === 0 || u32(a.high)) &&
   (a.next === 0 || u32(a.next)) && typeof a.pending === 'boolean' &&
   (a.leg === 'engine' ? a.high === 0 && !a.pending : a.next === 0);
 const sameRoute = (a, b) => a.route === b.route && a.generation === b.generation && a.instance === b.instance;
-const encoder = new TextEncoder();
-const fits = (s, max) => typeof s === 'string' && s.length <= max && encoder.encode(s).length <= max;
 
 export class BrowseRelay {
   #ctx;
@@ -146,7 +146,7 @@ export class BrowseRelay {
           this.#sockets.set(server, { attachment: a, busy: false });
           if (a.leg === 'engine') this.#engine = server;
           else {
-            const hello = d.encodeHello(a, MAX_PENDING);
+            const hello = encodeHello(a, MAX_PENDING);
             if (!fits(hello, ENGINE_LIMIT)) throw new Error('invalid hello');
             server.send(hello);
           }
@@ -179,7 +179,7 @@ export class BrowseRelay {
     }
     if (s.busy) {
       try {
-      const m = d.decodeApp(message);
+        const m = decodeApp(message);
         if (m?.type === 'cancel' && u32(m.id)) this.#cancel(socket, s, m.id);
         else this.#close(socket);
       } catch { this.#close(socket); }
@@ -203,7 +203,7 @@ export class BrowseRelay {
     const d = this.#deps;
     // The approved closed protocol implementation is a mandatory adapter.
     // This slice is limited to capabilities (no catalogue or asset forwarding).
-    const m = d.decodeApp(message);
+    const m = decodeApp(message);
     if (!m || !u32(m.id)) { this.#close(socket); return; }
     if (m.type === 'cancel') {
       this.#cancel(socket, s, m.id);
@@ -225,14 +225,14 @@ export class BrowseRelay {
       if (this.#sockets.get(socket) !== s || this.#engine !== engine ||
           a.expires <= d.wallClock() || b.expires <= d.wallClock()) return false;
       const remaining = Math.floor(deadline - now);
-      if (s.cancelling === m.id || remaining <= 0 || op !== 'engine.capabilities') {
+      if (s.cancelling === m.id || remaining <= 0 || m.error) {
         const idle = { ...s.attachment, pending: false };
         socket.serializeAttachment(idle);
         s.attachment = idle;
       }
       if (s.cancelling === m.id) return true;
       if (remaining <= 0) return this.#sendError(socket, m.id, 'deadline_exceeded');
-      if (op !== 'engine.capabilities') return this.#sendError(socket, m.id, 'unsupported_operation');
+      if (m.error) return this.#sendError(socket, m.id, m.error);
       this.#prune(now);
       let outstanding = 0;
       let controllerOutstanding = 0;
@@ -258,7 +258,7 @@ export class BrowseRelay {
   }
 
   #sendError(socket, id, code) {
-    const wire = this.#deps.encodeError(id, code);
+    const wire = encodeError(id, code);
     if (!fits(wire, APP_LIMIT)) return false;
     socket.send(wire);
     return true;
@@ -268,7 +268,7 @@ export class BrowseRelay {
     const d = this.#deps;
     if (this.#engine !== socket) { this.#close(socket); return; }
     const m = d.decodeEngine(message);
-    if (!m || !u32(m.id)) { this.#close(socket); return; }
+    if (!m || m.type !== 'private-result' || !u32(m.id)) { this.#close(socket); return; }
     const p = this.#pending.get(m.id);
     if (!p || p.engine !== socket || p.settling) return;
     if (p.cancelled) { this.#remove(m.id); return; }
@@ -282,7 +282,7 @@ export class BrowseRelay {
       if (!this.#sockets.has(p.app)) return 'gone';
       if (a.expires <= d.wallClock() || b.expires <= d.wallClock()) return 'denied';
       if (d.monotonicClock() >= p.deadline) return 'gone';
-      const wire = d.encodeResult(p.op, p.appId, m);
+      const wire = encodeCapabilities(p.appId, a.instance, m);
       if (!fits(wire, ENGINE_LIMIT)) return 'denied';
       if (d.monotonicClock() >= p.deadline) return 'gone';
       p.app.send(wire);

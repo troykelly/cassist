@@ -46,6 +46,10 @@ unsupported. The [library contract guide](library.md) specifies browse and searc
 scopes, typed detail, playback selection, confirmed checkpoints and artwork.
 Android, touch and TV clients use the same endpoints. The library contract does
 not change enqueue, play, seek, pause, reorder, removal or presentation semantics.
+The separate optional [live browse contract](live-browse.md) defines guarded
+non-snapshot traversal of large offset-only libraries, without weakening stable
+page guarantees. Its HTTP binding is an integration/test surface; app transport
+is separately specified and uses secure WSS with verified local preference.
 
 ## Sessions and graph edits
 

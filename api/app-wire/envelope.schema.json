@@ -1,0 +1,214 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Cassist app WebSocket envelopes",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/hello"
+    },
+    {
+      "$ref": "#/$defs/request"
+    },
+    {
+      "$ref": "#/$defs/cancel"
+    },
+    {
+      "$ref": "#/$defs/result"
+    },
+    {
+      "$ref": "#/$defs/error"
+    }
+  ],
+  "$defs": {
+    "hello": {
+      "type": "object",
+      "required": [
+        "type",
+        "engineInstance",
+        "connectionId",
+        "binding",
+        "version",
+        "maxInFlight"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "hello"
+          ]
+        },
+        "engineInstance": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
+        },
+        "connectionId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{21}[AQgw](?![\\s\\S])"
+        },
+        "binding": {
+          "type": "string",
+          "enum": [
+            "direct_tls",
+            "remote_attested"
+          ]
+        },
+        "version": {
+          "type": "integer",
+          "const": 1
+        },
+        "maxInFlight": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        }
+      },
+      "additionalProperties": false
+    },
+    "request": {
+      "type": "object",
+      "required": [
+        "type",
+        "id",
+        "op",
+        "timeoutMs",
+        "body"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "request"
+          ]
+        },
+        "id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "op": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9.]{0,63}(?![\\s\\S])"
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5000
+        },
+        "body": {
+          "type": "object"
+        }
+      },
+      "additionalProperties": false
+    },
+    "cancel": {
+      "type": "object",
+      "required": [
+        "type",
+        "id"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "cancel"
+          ]
+        },
+        "id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        }
+      },
+      "additionalProperties": false
+    },
+    "result": {
+      "type": "object",
+      "required": [
+        "type",
+        "id",
+        "body"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "result"
+          ]
+        },
+        "id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "body": {
+          "type": "object"
+        }
+      },
+      "additionalProperties": false
+    },
+    "error": {
+      "type": "object",
+      "required": [
+        "type",
+        "id",
+        "code"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "error"
+          ]
+        },
+        "id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "code": {
+          "type": "string",
+          "enum": [
+            "invalid_request",
+            "unsupported_operation",
+            "capability_unsupported",
+            "forbidden",
+            "not_found",
+            "cursor_expired",
+            "rate_limited",
+            "unavailable",
+            "deadline_exceeded",
+            "cancelled"
+          ]
+        },
+        "retryAfterMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400000
+        }
+      },
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "rate_limited",
+              "unavailable"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "retryAfterMs"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "retryAfterMs"
+          ]
+        }
+      }
+    }
+  }
+}
