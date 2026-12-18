@@ -6,7 +6,8 @@ use serde::{
 };
 
 use super::{
-    AudioTrack, Chapter, Client, Error, Id, Item, ItemKind, ItemRef, Resume, Variant, MAX_VIEWS,
+    AudioTrack, Chapter, Client, Error, Id, Item, ItemKind, ItemRef, MediaType, Resume, Variant,
+    MAX_VIEWS,
 };
 
 const MAX_CHAPTERS: usize = 256;
@@ -85,7 +86,11 @@ macro_rules! dto {
             pub kind: Option<ItemKind>,
             pub collection_type: Option<String>,
             is_folder: Option<bool>,
-            parent_id: Option<Id>,
+            pub parent_id: Option<Id>,
+            pub series_id: Option<Id>,
+            pub season_id: Option<Id>,
+            pub album_id: Option<Id>,
+            pub media_type: Option<MediaType>,
             run_time_ticks: Option<i64>,
             supports_resume: Option<bool>,
             user_data: Option<UserData>,
@@ -137,6 +142,11 @@ impl Entry {
         if self.server_id.as_ref().is_some_and(|id| id != server) {
             return Err(Error::Malformed);
         }
+        if self.kind == Some(ItemKind::AudioBook)
+            && matches!(self.media_type, Some(MediaType::Video | MediaType::Photo))
+        {
+            return Err(Error::Malformed);
+        }
         validate_text(self.name.as_ref(), LABEL)?;
         validate_text(self.collection_type.as_ref(), LABEL)
     }
@@ -151,6 +161,10 @@ impl Entry {
             },
             name: self.name,
             parent_id: self.parent_id,
+            series_id: self.series_id,
+            season_id: self.season_id,
+            album_id: self.album_id,
+            media_type: self.media_type,
             runtime_ticks: ticks(self.run_time_ticks),
             supports_resume: self.supports_resume,
             resume: self.user_data.map(|data| Resume {
@@ -171,6 +185,10 @@ impl Detail {
             collection_type: self.collection_type,
             is_folder: self.is_folder,
             parent_id: self.parent_id,
+            series_id: self.series_id,
+            season_id: self.season_id,
+            album_id: self.album_id,
+            media_type: self.media_type,
             run_time_ticks: self.run_time_ticks,
             supports_resume: self.supports_resume,
             user_data: self.user_data,

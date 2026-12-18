@@ -388,3 +388,132 @@ async fn emby_rejects_redirects_and_oversized_responses() {
         ))
     ));
 }
+
+#[tokio::test]
+async fn emby_typed_children_validate_logical_relationships() {
+    let server = Server::new().await;
+    let client = server.client();
+    let ((), views) = tokio::join!(
+        server.json(VIEWS, &[], page(vec![view()], 1)),
+        client.libraries()
+    );
+    let views = views.unwrap();
+    let page2 = PageRequest::new(0, 2).unwrap();
+    let ((), roots) = tokio::join!(
+        server.json(
+            ITEMS,
+            &[],
+            page(
+                vec![
+                    json!({"Id":"series-1","Type":"Series"}),
+                    json!({"Id":"album-1","Type":"MusicAlbum"})
+                ],
+                2
+            )
+        ),
+        client.children(&views[0].reference, page2)
+    );
+    let roots = roots.unwrap();
+    let series = &roots.items[0].reference;
+    let album = &roots.items[1].reference;
+    let ((), seasons) = tokio::join!(
+        server.json(ITEMS, &[("ParentId","series-1"),("IncludeItemTypes","Season")], page(vec![json!({"Id":"season-1","Type":"Season","SeriesId":"series-1","ParentId":"physical-1"})],1)),
+        client.children(series, page2)
+    );
+    let seasons = seasons.unwrap();
+    let season = &seasons.items[0].reference;
+    let ((), result) = tokio::join!(
+        server.json(ITEMS, &[("ParentId","season-1"),("IncludeItemTypes","Episode")], page(vec![json!({"Id":"episode-1","Type":"Episode","SeasonId":"season-1","ParentId":"physical-1","MediaType":"Video"})], 1)),
+        client.children(season, page2)
+    );
+    let result = result.unwrap();
+    assert_eq!(
+        result.items[0].season_id.as_ref().unwrap().as_str(),
+        "season-1"
+    );
+    assert_eq!(
+        result.items[0].parent_id.as_ref().unwrap().as_str(),
+        "physical-1"
+    );
+    assert_eq!(
+        result.items[0].media_type,
+        Some(cassist_engine::emby::MediaType::Video)
+    );
+    for bad in [
+        json!({"Id":"bad-1","Type":"Episode","SeasonId":"other","ParentId":"season-1"}),
+        json!({"Id":"bad-1","Type":"Movie","SeasonId":"season-1"}),
+        json!({"Id":"bad-1","Type":"Episode","ParentId":"season-1"}),
+    ] {
+        let ((), result) = tokio::join!(
+            server.json(ITEMS, &[], page(vec![bad], 1)),
+            client.children(season, page2)
+        );
+        assert!(matches!(result, Err(Error::Malformed)));
+    }
+    let ((), result) = tokio::join!(
+        server.json(
+            ITEMS,
+            &[("ParentId", "album-1"), ("IncludeItemTypes", "Audio")],
+            page(
+                vec![json!({"Id":"song-1","Type":"Audio","AlbumId":"album-1","MediaType":"Audio"})],
+                1
+            )
+        ),
+        client.children(album, page2)
+    );
+    let result = result.unwrap();
+    assert_eq!(
+        result.items[0].album_id.as_ref().unwrap().as_str(),
+        "album-1"
+    );
+    assert!(result.items[0].parent_id.is_none());
+    for bad in [
+        json!({"Id":"bad-1","Type":"Audio","AlbumId":"other","ParentId":"album-1"}),
+        json!({"Id":"bad-1","Type":"AudioBook","AlbumId":"album-1"}),
+        json!({"Id":"bad-1","Type":"Audio","AlbumId":"album-1","MediaType":"Video"}),
+    ] {
+        let ((), result) = tokio::join!(
+            server.json(ITEMS, &[], page(vec![bad], 1)),
+            client.children(album, page2)
+        );
+        assert!(matches!(result, Err(Error::Malformed)));
+    }
+    let ((), empty) = tokio::join!(
+        server.json(ITEMS, &[], page(vec![], 0)),
+        client.children(album, page2)
+    );
+    assert!(empty.unwrap().items.is_empty());
+}
+
+#[tokio::test]
+async fn emby_search_unicode_matches_local_contract() {
+    let server = Server::new().await;
+    let client = server.client();
+    let ((), views) = tokio::join!(
+        server.json(VIEWS, &[], page(vec![view()], 1)),
+        client.libraries()
+    );
+    let views = views.unwrap();
+    let root = &views[0].reference;
+    let request = PageRequest::new(0, 1).unwrap();
+    let boundary = "🎵".repeat(128);
+    for term in [&boundary[..], "x\u{0085}"] {
+        let query = [("SearchTerm", term), ("ParentId", "lib-1")];
+        let ((), result) = tokio::join!(
+            server.json(ITEMS, &query, page(vec![], 0)),
+            client.search(root, term, request)
+        );
+        assert!(result.unwrap().items.is_empty());
+    }
+    for term in [
+        "🎵".repeat(129),
+        "\u{0085}\u{3000}".to_owned(),
+        "x\u{007f}".to_owned(),
+        "x\n".to_owned(),
+    ] {
+        assert!(matches!(
+            client.search(root, &term, request).await,
+            Err(Error::Input)
+        ));
+    }
+}

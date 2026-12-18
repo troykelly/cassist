@@ -23,7 +23,7 @@ const MAX_IDENTITY_BODY: u64 = 16 * 1024;
 const MAX_VIEWS: usize = 256;
 const MAX_PAGE: u32 = 100;
 const MAX_OFFSET: u32 = 100_000;
-const MAX_SEARCH_BYTES: usize = 256;
+const MAX_SEARCH_SCALARS: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -92,6 +92,8 @@ fn segment_byte(byte: u8) -> bool {
 #[derive(Clone, Copy, Deserialize, Debug, PartialEq, Eq)]
 pub enum ItemKind {
     Audio,
+    /// Literal server item type only. No audiobook capability or collection
+    /// classifier is inferred from an ordinary Audio or Book item.
     AudioBook,
     MusicAlbum,
     MusicArtist,
@@ -122,6 +124,26 @@ impl ItemKind {
                 | Self::Playlist
         )
     }
+
+    fn child_query_type(self) -> Option<&'static str> {
+        match self {
+            Self::Series => Some("Season"),
+            Self::Season => Some("Episode"),
+            Self::MusicAlbum => Some("Audio"),
+            _ => None,
+        }
+    }
+}
+
+/// Provider media class, independent of item kind and playback capabilities.
+#[derive(Clone, Copy, Deserialize, Debug, PartialEq, Eq)]
+pub enum MediaType {
+    Audio,
+    Video,
+    Photo,
+    Book,
+    #[serde(other)]
+    Other,
 }
 
 /// A selected view or item and the exact in-process binding it came from.
@@ -154,7 +176,12 @@ pub struct Library {
 pub struct Item {
     pub reference: ItemRef,
     pub name: Option<String>,
+    pub media_type: Option<MediaType>,
+    /// Physical parent; not necessarily the logical browse container.
     pub parent_id: Option<Id>,
+    pub series_id: Option<Id>,
+    pub season_id: Option<Id>,
+    pub album_id: Option<Id>,
     pub runtime_ticks: Option<u64>,
     /// Capabilities and values are independent: a marker is not a seek grant.
     pub supports_resume: Option<bool>,
@@ -244,10 +271,35 @@ pub struct Client {
 
 #[derive(Clone, Copy)]
 enum Listing<'a> {
-    Children(&'a Id),
+    Children(&'a ItemRef),
     Search(&'a Id, &'a str),
     Collections(&'a Id),
     Resume,
+}
+
+impl Listing<'_> {
+    fn matches(self, row: &wire::Entry) -> bool {
+        match self {
+            Self::Children(parent) => match parent.kind {
+                ItemKind::Series => {
+                    row.kind == Some(ItemKind::Season)
+                        && row.series_id.as_ref().or(row.parent_id.as_ref()) == Some(&parent.id)
+                }
+                ItemKind::Season => {
+                    row.kind == Some(ItemKind::Episode)
+                        && row.season_id.as_ref() == Some(&parent.id)
+                }
+                ItemKind::MusicAlbum => {
+                    row.kind == Some(ItemKind::Audio)
+                        && row.album_id.as_ref() == Some(&parent.id)
+                        && matches!(row.media_type, None | Some(MediaType::Audio))
+                }
+                _ => true,
+            },
+            Self::Collections(_) => row.kind == Some(ItemKind::BoxSet),
+            Self::Search(..) | Self::Resume => true,
+        }
+    }
 }
 
 impl Client {
@@ -331,7 +383,7 @@ impl Client {
 
     pub async fn children(&self, parent: &ItemRef, page: PageRequest) -> Result<Page, Error> {
         self.check_ref(parent, true)?;
-        self.list(Listing::Children(&parent.id), page).await
+        self.list(Listing::Children(parent), page).await
     }
 
     pub async fn search(
@@ -341,10 +393,11 @@ impl Client {
         page: PageRequest,
     ) -> Result<Page, Error> {
         self.check_ref(parent, true)?;
-        if term.is_empty()
-            || term.trim().is_empty()
-            || term.len() > MAX_SEARCH_BYTES
-            || term.chars().any(char::is_control)
+        // Match the v1 library-search contract: Unicode scalar count,
+        // non-blank, no C0 or DEL. C1 is not reserved by that contract.
+        if term.trim().is_empty()
+            || term.chars().take(MAX_SEARCH_SCALARS + 1).count() > MAX_SEARCH_SCALARS
+            || term.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
         {
             return Err(Error::Input);
         }
@@ -407,9 +460,12 @@ impl Client {
                 .append_pair("SortBy", if resume { "DatePlayed" } else { "SortName" })
                 .append_pair("SortOrder", if resume { "Descending" } else { "Ascending" });
             match listing {
-                Listing::Children(id) => {
-                    q.append_pair("ParentId", id.as_str())
+                Listing::Children(parent) => {
+                    q.append_pair("ParentId", parent.id.as_str())
                         .append_pair("Recursive", "false");
+                    if let Some(kind) = parent.kind.child_query_type() {
+                        q.append_pair("IncludeItemTypes", kind);
+                    }
                 }
                 Listing::Search(id, term) => {
                     q.append_pair("ParentId", id.as_str())
@@ -438,9 +494,7 @@ impl Client {
             return Err(Error::CatalogChanged);
         }
         wire::validate_items(&items, &self.server)?;
-        if matches!(listing, Listing::Collections(_))
-            && items.iter().any(|row| row.kind != Some(ItemKind::BoxSet))
-        {
+        if items.iter().any(|row| !listing.matches(row)) {
             return Err(Error::Malformed);
         }
         let extra = end < total_record_count;
