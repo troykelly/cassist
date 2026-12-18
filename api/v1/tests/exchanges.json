@@ -2256,5 +2256,534 @@
         "status": 409
       }
     }
-  }
+  },
+    {
+      "name": "movie browse options",
+      "method": "get",
+      "path": "/v1/library/items/{itemId}/browse-options",
+      "request": {
+        "path": {
+          "itemId": "LLLLLLLLLLLLLLLLLLLLLL"
+        },
+        "query": {
+          "mediaKind": "movie"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/json",
+        "body": {
+          "providerId": "EEEEEEEEEEEEEEEEEEEEEE",
+          "scopeId": "LLLLLLLLLLLLLLLLLLLLLL",
+          "mediaKind": "movie",
+          "browse": {
+            "state": "available",
+            "basis": "provider"
+          },
+          "sorts": [
+            {
+              "key": "title",
+              "directions": [
+                "asc",
+                "desc"
+              ],
+              "state": "available",
+              "basis": "provider"
+            },
+            {
+              "key": "added",
+              "directions": [],
+              "state": "unavailable",
+              "basis": null
+            }
+          ],
+          "facets": [
+            {
+              "kind": "genre",
+              "values": {
+                "state": "available",
+                "basis": null
+              },
+              "apply": {
+                "state": "available",
+                "basis": "provider"
+              }
+            },
+            {
+              "kind": "title_initial",
+              "values": {
+                "state": "available",
+                "basis": null
+              },
+              "apply": {
+                "state": "unsupported",
+                "basis": null
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "book browse options",
+      "method": "get",
+      "path": "/v1/library/items/{itemId}/browse-options",
+      "request": {
+        "path": {
+          "itemId": "MMMMMMMMMMMMMMMMMMMMMM"
+        },
+        "query": {
+          "mediaKind": "audiobook"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/json",
+        "body": {
+          "providerId": "AAAAAAAAAAAAAAAAAAAAAA",
+          "scopeId": "MMMMMMMMMMMMMMMMMMMMMM",
+          "mediaKind": "audiobook",
+          "browse": {
+            "state": "available",
+            "basis": "provider"
+          },
+          "sorts": [
+            {
+              "key": "provider_default",
+              "directions": [
+                "asc"
+              ],
+              "state": "available",
+              "basis": "provider"
+            },
+            {
+              "key": "author",
+              "directions": [
+                "asc"
+              ],
+              "state": "available",
+              "basis": "provider"
+            }
+          ],
+          "facets": [
+            {
+              "kind": "decade",
+              "values": {
+                "state": "available",
+                "basis": "provider"
+              },
+              "apply": {
+                "state": "available",
+                "basis": "provider"
+              }
+            },
+            {
+              "kind": "year",
+              "values": {
+                "state": "unsupported",
+                "basis": null
+              },
+              "apply": {
+                "state": "unsupported",
+                "basis": null
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "filtered movies",
+      "method": "post",
+      "path": "/v1/library/browse",
+      "request": {
+        "body": {
+          "providerId": "EEEEEEEEEEEEEEEEEEEEEE",
+          "scopeId": "LLLLLLLLLLLLLLLLLLLLLL",
+          "mediaKind": "movie",
+          "sort": {
+            "key": "title",
+            "direction": "desc"
+          },
+          "filter": {
+            "kind": "genre",
+            "valueId": "GGGGGGGGGGGGGGGGGGGGGG"
+          },
+          "jump": null,
+          "after": null
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/json",
+        "body": {
+          "providerId": "EEEEEEEEEEEEEEEEEEEEEE",
+          "scopeId": "LLLLLLLLLLLLLLLLLLLLLL",
+          "mediaKind": "movie",
+          "coverage": "complete",
+          "basis": "provider",
+          "total": 2,
+          "nextCursor": "movie_next",
+          "items": [
+            {
+              "id": "FFFFFFFFFFFFFFFFFFFFFF",
+              "providerId": "EEEEEEEEEEEEEEEEEEEEEE",
+              "kind": "movie",
+              "title": "Synthetic Film",
+              "subtitle": null,
+              "durationMs": null,
+              "artworkId": null,
+              "children": "unsupported",
+              "selection": "unsupported"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "filtered movies continuation",
+      "method": "post",
+      "path": "/v1/library/browse",
+      "request": {
+        "body": {
+          "providerId": "EEEEEEEEEEEEEEEEEEEEEE",
+          "scopeId": "LLLLLLLLLLLLLLLLLLLLLL",
+          "mediaKind": "movie",
+          "sort": {
+            "key": "title",
+            "direction": "desc"
+          },
+          "filter": {
+            "kind": "genre",
+            "valueId": "GGGGGGGGGGGGGGGGGGGGGG"
+          },
+          "jump": null,
+          "after": "movie_next"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/json",
+        "body": {
+          "providerId": "EEEEEEEEEEEEEEEEEEEEEE",
+          "scopeId": "LLLLLLLLLLLLLLLLLLLLLL",
+          "mediaKind": "movie",
+          "coverage": "complete",
+          "basis": "provider",
+          "total": 2,
+          "nextCursor": null,
+          "items": [
+            {
+              "id": "HHHHHHHHHHHHHHHHHHHHHH",
+              "providerId": "EEEEEEEEEEEEEEEEEEEEEE",
+              "kind": "movie",
+              "title": "Another Synthetic Film",
+              "subtitle": null,
+              "durationMs": null,
+              "artworkId": null,
+              "children": "unsupported",
+              "selection": "unsupported"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "filtered movies cursor expired",
+      "method": "post",
+      "path": "/v1/library/browse",
+      "request": {
+        "body": {
+          "providerId": "EEEEEEEEEEEEEEEEEEEEEE",
+          "scopeId": "LLLLLLLLLLLLLLLLLLLLLL",
+          "mediaKind": "movie",
+          "sort": {
+            "key": "title",
+            "direction": "desc"
+          },
+          "filter": {
+            "kind": "genre",
+            "valueId": "GGGGGGGGGGGGGGGGGGGGGG"
+          },
+          "jump": null,
+          "after": "expired"
+        }
+      },
+      "response": {
+        "status": 410,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/problem+json",
+        "body": {
+          "type": "/problems/cursor_expired",
+          "title": "Cursor expired",
+          "status": 410
+        }
+      }
+    },
+    {
+      "name": "typed filter unavailable",
+      "method": "post",
+      "path": "/v1/library/browse",
+      "request": {
+        "body": {
+          "providerId": "EEEEEEEEEEEEEEEEEEEEEE",
+          "scopeId": "LLLLLLLLLLLLLLLLLLLLLL",
+          "mediaKind": "movie",
+          "sort": {
+            "key": "title",
+            "direction": "desc"
+          },
+          "filter": {
+            "kind": "genre",
+            "valueId": "GGGGGGGGGGGGGGGGGGGGGG"
+          },
+          "jump": null,
+          "after": null
+        }
+      },
+      "response": {
+        "status": 503,
+        "headers": {
+          "Cache-Control": "no-store",
+          "Retry-After": 2
+        },
+        "mediaType": "application/problem+json",
+        "body": {
+          "type": "/problems/unavailable",
+          "title": "Unavailable",
+          "status": 503
+        }
+      }
+    },
+    {
+      "name": "unsupported filter combination",
+      "method": "post",
+      "path": "/v1/library/browse",
+      "request": {
+        "body": {
+          "providerId": "EEEEEEEEEEEEEEEEEEEEEE",
+          "scopeId": "LLLLLLLLLLLLLLLLLLLLLL",
+          "mediaKind": "movie",
+          "sort": {
+            "key": "title",
+            "direction": "desc"
+          },
+          "filter": {
+            "kind": "genre",
+            "valueId": "GGGGGGGGGGGGGGGGGGGGGG"
+          },
+          "jump": null,
+          "after": null
+        }
+      },
+      "response": {
+        "status": 409,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/problem+json",
+        "body": {
+          "type": "/problems/capability_unsupported",
+          "title": "Capability unsupported",
+          "status": 409
+        }
+      }
+    },
+    {
+      "name": "invisible facet match",
+      "method": "post",
+      "path": "/v1/library/browse",
+      "request": {
+        "body": {
+          "providerId": "EEEEEEEEEEEEEEEEEEEEEE",
+          "scopeId": "LLLLLLLLLLLLLLLLLLLLLL",
+          "mediaKind": "movie",
+          "sort": {
+            "key": "title",
+            "direction": "desc"
+          },
+          "filter": {
+            "kind": "genre",
+            "valueId": "GGGGGGGGGGGGGGGGGGGGGG"
+          },
+          "jump": null,
+          "after": null
+        }
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/problem+json",
+        "body": {
+          "type": "/problems/not_found",
+          "title": "Not found",
+          "status": 404
+        }
+      }
+    },
+    {
+      "name": "partial facet values",
+      "method": "post",
+      "path": "/v1/library/facet-values",
+      "request": {
+        "body": {
+          "providerId": "EEEEEEEEEEEEEEEEEEEEEE",
+          "scopeId": "LLLLLLLLLLLLLLLLLLLLLL",
+          "mediaKind": "movie",
+          "facet": "genre",
+          "after": null
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/json",
+        "body": {
+          "providerId": "EEEEEEEEEEEEEEEEEEEEEE",
+          "scopeId": "LLLLLLLLLLLLLLLLLLLLLL",
+          "mediaKind": "movie",
+          "facet": "genre",
+          "coverage": "partial",
+          "basis": null,
+          "total": null,
+          "nextCursor": null,
+          "values": [
+            {
+              "id": "GGGGGGGGGGGGGGGGGGGGGG",
+              "label": "Synthetic Genre",
+              "kind": "value",
+              "count": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "exact decade facets",
+      "method": "post",
+      "path": "/v1/library/facet-values",
+      "request": {
+        "body": {
+          "providerId": "AAAAAAAAAAAAAAAAAAAAAA",
+          "scopeId": "MMMMMMMMMMMMMMMMMMMMMM",
+          "mediaKind": "audiobook",
+          "facet": "decade",
+          "after": null
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/json",
+        "body": {
+          "providerId": "AAAAAAAAAAAAAAAAAAAAAA",
+          "scopeId": "MMMMMMMMMMMMMMMMMMMMMM",
+          "mediaKind": "audiobook",
+          "facet": "decade",
+          "coverage": "complete",
+          "basis": "provider",
+          "total": 1,
+          "nextCursor": null,
+          "values": [
+            {
+              "id": "DDDDDDDDDDDDDDDDDDDDDD",
+              "label": "Synthetic Decade",
+              "kind": "value",
+              "count": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "local index year facets",
+      "method": "post",
+      "path": "/v1/library/facet-values",
+      "request": {
+        "body": {
+          "providerId": "AAAAAAAAAAAAAAAAAAAAAA",
+          "scopeId": "MMMMMMMMMMMMMMMMMMMMMM",
+          "mediaKind": "audiobook",
+          "facet": "year",
+          "after": null
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/json",
+        "body": {
+          "providerId": "AAAAAAAAAAAAAAAAAAAAAA",
+          "scopeId": "MMMMMMMMMMMMMMMMMMMMMM",
+          "mediaKind": "audiobook",
+          "facet": "year",
+          "coverage": "complete",
+          "basis": "complete_local_index",
+          "total": 1,
+          "nextCursor": null,
+          "values": [
+            {
+              "id": "YYYYYYYYYYYYYYYYYYYYYY",
+              "label": "Unknown year",
+              "kind": "missing",
+              "count": 2
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "unknown title initials",
+      "method": "post",
+      "path": "/v1/library/facet-values",
+      "request": {
+        "body": {
+          "providerId": "AAAAAAAAAAAAAAAAAAAAAA",
+          "scopeId": "MMMMMMMMMMMMMMMMMMMMMM",
+          "mediaKind": "audiobook",
+          "facet": "title_initial",
+          "after": null
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/json",
+        "body": {
+          "providerId": "AAAAAAAAAAAAAAAAAAAAAA",
+          "scopeId": "MMMMMMMMMMMMMMMMMMMMMM",
+          "mediaKind": "audiobook",
+          "facet": "title_initial",
+          "coverage": "unknown",
+          "basis": null,
+          "total": null,
+          "nextCursor": null,
+          "values": []
+        }
+      }
+    }
 ]

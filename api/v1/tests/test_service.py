@@ -13,12 +13,17 @@ import selectors
 import ssl
 import subprocess
 import unittest
+import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
 from cassist_local_client import AuthenticatedClient, Client
-from cassist_local_client.api.default import exchange_pairing_grant, get_capabilities
+from cassist_local_client.api.default import (apply_session_command, create_session, delete_session,
+                                              exchange_pairing_grant, get_capabilities, get_now_playing,
+                                              get_session, get_session_changes, list_sessions)
+from cassist_local_client.models.create_session import CreateSession
+from cassist_local_client.models.enqueue import Enqueue
 from cassist_local_client.models.pairing_request import PairingRequest
 from client_adapter import checked_call, with_trusted_pairing
 
@@ -99,6 +104,68 @@ def compiled_fixture():
 
 
 class GeneratedServiceClient(unittest.TestCase):
+    def test_compiled_session_create_edit_changes_and_retire(self):
+        with subprocess.Popen([compiled_fixture(), 'generated_client_loopback_fixture', '--ignored', '--exact', '--nocapture'],
+                              env={**os.environ, 'CASSIST_SYNTHETIC_CLIENT_TEST': '1', 'CASSIST_SYNTHETIC_SESSIONS': '1'},
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0) as child:
+            try:
+                envelope64, cert64 = read_frame(child, b'FIXTURE ').decode().split(' ')
+                envelope, leaf = json.loads(decode(envelope64)), decode(cert64)
+                origin = envelope['origin']
+
+                def call(endpoint, method, path, request, *, token=None, **params):
+                    return checked_call({'path': path, 'method': method, 'request': request},
+                                        endpoint.sync_detailed, AuthenticatedClient if token else Client,
+                                        origin=origin, token=token,
+                                        verified_transport=FixtureTransport(origin, envelope['spkiSha256'], leaf),
+                                        **params)
+
+                nonce = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip('=')
+                paired = call(exchange_pairing_grant, 'post', '/v1/pairing', {},
+                              body=PairingRequest(grant=envelope['grant'], retry_nonce=nonce))
+                token = paired.parsed.access_token
+                caps = call(get_capabilities, 'get', '/v1/capabilities', {}, token=token).parsed
+                self.assertEqual(caps.features.to_dict()['queueEditing'], 'available')
+                self.assertEqual(caps.features.to_dict()['sessionControl'], 'unsupported')
+                target = caps.target_set_ids[0]
+                first = str(uuid.uuid4())
+                create_args = {'body': CreateSession(target_set_id=target), 'idempotency_key': first,
+                               'engine_instance': caps.engine_instance}
+                create_request = {'body': {'targetSetId': target},
+                                  'headers': {'Idempotency-Key': first, 'Engine-Instance': caps.engine_instance}}
+                created = call(create_session, 'post', '/v1/sessions', create_request, token=token, **create_args)
+                sid = created.parsed.session_id
+                self.assertEqual(call(create_session, 'post', '/v1/sessions', create_request, token=token, **create_args).content,
+                                 created.content)
+                self.assertEqual(call(list_sessions, 'get', '/v1/sessions', {}, token=token).parsed.session_ids, [sid])
+                path = '/v1/sessions/{sessionId}'
+                req = {'path': {'sessionId': sid}}
+                snapshot = call(get_session, 'get', path, req, token=token, session_id=sid)
+                self.assertEqual(snapshot.headers['etag'], created.parsed.revision)
+                self.assertEqual(snapshot.parsed.queue, [])
+                edit_key = str(uuid.uuid4())
+                wire = {'kind': 'enqueue', 'sourceId': 'syntheticSource', 'beforeEntryId': None}
+                edit = call(apply_session_command, 'post', path,
+                            {**req, 'headers': {'If-Match': snapshot.headers['etag'], 'Idempotency-Key': edit_key}, 'body': wire},
+                            token=token, session_id=sid, if_match=snapshot.headers['etag'], idempotency_key=edit_key,
+                            body=Enqueue.from_dict(wire))
+                old_cursor = snapshot.parsed.cursor
+                changes = call(get_session_changes, 'get', f'{path}/changes', {**req, 'query': {'after': old_cursor}},
+                               token=token, session_id=sid, after=old_cursor).parsed
+                self.assertEqual(changes.next_cursor, edit.parsed.cursor)
+                self.assertEqual([event.revision for event in changes.events], [edit.parsed.revision])
+                status = call(get_now_playing, 'get', f'{path}/now-playing', req, token=token, session_id=sid).parsed
+                self.assertEqual(status.presentation.to_dict(), {'state': 'unknown'})
+                self.assertEqual(status.control_revision, edit.parsed.revision)
+                retirement = str(uuid.uuid4())
+                deleted = call(delete_session, 'delete', path,
+                               {**req, 'headers': {'If-Match': edit.parsed.revision, 'Idempotency-Key': retirement}},
+                               token=token, session_id=sid, if_match=edit.parsed.revision, idempotency_key=retirement)
+                self.assertEqual(deleted.status_code, 204)
+                self.assertEqual(call(list_sessions, 'get', '/v1/sessions', {}, token=token).parsed.session_ids, [])
+            finally:
+                child.kill()
+
     def test_compiled_service_pair_replay_capabilities_revoke(self):
         child = subprocess.Popen([compiled_fixture(), 'generated_client_loopback_fixture', '--ignored', '--exact', '--nocapture'],
                                  env={**os.environ, 'CASSIST_SYNTHETIC_CLIENT_TEST': '1'},

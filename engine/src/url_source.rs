@@ -157,32 +157,47 @@ impl HttpsTrust {
     }
 }
 
-/// Only engine-owned Authorization and Cookie request fields can be private.
-/// Neither this type nor the grant exposes headers, URLs, debug or serialization.
+/// Engine-owned credentials, never exposed by headers, debug or serialization.
 #[derive(Clone, Default)]
 pub struct PrivateHeaders {
     authorization: Option<HeaderValue>,
     cookie: Option<HeaderValue>,
+    emby_token: Option<HeaderValue>,
 }
 
 impl PrivateHeaders {
     pub fn new(authorization: Option<&str>, cookie: Option<&str>) -> Result<Self, Error> {
-        fn parse(value: &str) -> Result<HeaderValue, Error> {
-            if value.is_empty() || value.len() > MAX_HEADER_BYTES {
-                return Err(Error::InvalidPolicy);
-            }
-            let mut value = HeaderValue::from_str(value).map_err(|_| Error::InvalidPolicy)?;
-            value.set_sensitive(true);
-            Ok(value)
-        }
         Ok(Self {
-            authorization: authorization.map(parse).transpose()?,
-            cookie: cookie.map(parse).transpose()?,
+            authorization: authorization.map(Self::parse).transpose()?,
+            cookie: cookie.map(Self::parse).transpose()?,
+            emby_token: None,
         })
     }
 
+    pub(crate) fn emby(token: &str) -> Result<Self, Error> {
+        if !token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+        {
+            return Err(Error::InvalidPolicy);
+        }
+        Ok(Self {
+            emby_token: Some(Self::parse(token)?),
+            ..Self::default()
+        })
+    }
+
+    fn parse(value: &str) -> Result<HeaderValue, Error> {
+        if value.is_empty() || value.len() > MAX_HEADER_BYTES {
+            return Err(Error::InvalidPolicy);
+        }
+        let mut value = HeaderValue::from_str(value).map_err(|_| Error::InvalidPolicy)?;
+        value.set_sensitive(true);
+        Ok(value)
+    }
+
     fn is_empty(&self) -> bool {
-        self.authorization.is_none() && self.cookie.is_none()
+        self.authorization.is_none() && self.cookie.is_none() && self.emby_token.is_none()
     }
 }
 
@@ -227,6 +242,7 @@ impl HttpSource {
                     || (tls.is_none()
                         && matches!(&rule.origin, Origin::Tuple(scheme, _, _) if scheme == "https"))
             })
+            || private.emby_token.is_some()
             || (!private.is_empty() && initial.scheme() != "https")
             || limits.open.is_zero()
             || limits.open > MAX_WAIT
@@ -515,6 +531,18 @@ pub(crate) async fn provider_json(
         hyper::Method::PATCH
     };
     let mut request = request_with_body(url, private, method, patch)?;
+    if let Some(token) = &private.emby_token {
+        if !read {
+            return Err(Error::InvalidPolicy);
+        }
+        request.headers_mut().insert("x-emby-token", token.clone());
+    }
+    if read {
+        request.headers_mut().insert(
+            hyper::header::ACCEPT,
+            HeaderValue::from_static("application/json"),
+        );
+    }
     request.headers_mut().insert(
         hyper::header::CACHE_CONTROL,
         HeaderValue::from_static("no-cache, no-store"),

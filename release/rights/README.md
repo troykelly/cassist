@@ -42,3 +42,13 @@ not establish the exact revision, applicable terms or attribution for the
 code in this archive. Preserve in-source credits, resolve exact provenance
 with upstream, and independently verify obligations and notices before source
 or binary redistribution. Source checksum evidence does not waive this gate.
+
+## LAN closure: exact upstream texts and the memchr selection
+
+The `asn1-rs-impl@0.2.0` registry package is a host proc macro. Its manifest declares legacy `MIT/Apache-2.0` but its archive omits both license files. The locked archive identifies upstream [revision `a20e5f7`, path `impl`](https://github.com/rusticata/asn1-rs/tree/a20e5f7319c896737ad0f2557037817b91ad854f/impl). We verified the exact upstream Git tree and raw blobs: its complete `impl` file set (`Cargo.toml`, `src/lib.rs`, `tests/test_oid.rs`) matched the registry archive's original manifest and source/test bytes. This revision's repository root contains `LICENSE-MIT` and `LICENSE-APACHE`, with no `impl`-specific replacement. Both exact upstream texts are tracked under `upstream/asn1-rs-impl-0.2.0`; the SBOM distinguishes these texts from registry archive notices and records their revision and SHA-256 digests. The generator checks the archive checksum, VCS metadata, source correspondence, and both verbatim license files offline from the candidate commit. It selects MIT. This is not a waiver or general fallback for missing notices.
+
+For `memchr@2.8.4`, only its exact pinned `Unlicense OR MIT` declaration with `LICENSE-MIT` selected is recognised; `COPYING` and `UNLICENSE` are still retained. Unlicense is not a generally supported selection. The other legacy slash declarations for `minimal-lexical` and `rusticata-macros` include both texts in their archives. These are source obligations, not release approval.
+
+## Artwork closure: narrowly pinned MIT selections
+
+The [engine artwork increment](../../engine/artwork.md) adds nine active registry packages to the LAN source closure. Only the exact pinned `adler2@2.0.1` declaration `0BSD OR MIT OR Apache-2.0`, and `miniz_oxide@0.8.9` and `miniz_oxide@0.9.1` declarations `MIT OR Zlib OR Apache-2.0`, receive the explicit MIT-only selection rule. All packaged alternative notices remain mandatory. Neither 0BSD nor Zlib becomes a generally selectable licence. The lock-only `zlib-rs` is inactive for these default-feature builds. The policy covers the exact 115-crate source union on the development host; final binary evidence and provider artwork rights remain separate.

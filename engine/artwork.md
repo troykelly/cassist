@@ -14,7 +14,7 @@ Limits per engine artwork service: one active request, no application queue, 2 s
 
 Synthetic ARM64 release normalization probe: 30 passes, 1024×1024 RGBA (flat synthetic pixels), 6,358 B received and 662 B produced, median 0.96 ms and observed max 1.56 ms on the development host. Reproduce with `cargo test --locked --offline --release -p cassist-engine --lib maximum_resolution_cost_probe -- --ignored --nocapture`. This excludes TLS, queueing, and audio deadlines; it neither proves a hard 100 ms limit nor zero missed deadlines. Constrained ARM64/Pi load, worst-case CPU, retained-memory measurements, and simultaneous audio drift/loopback remain unverified.
 
-Pinned `png` and `flate2` use the pure-Rust defaults; nine new active upstream archives were inspected and have exact checksum, MIT text selection and complete packaged notice paths under [engine dependency rights](../release/rights/README.md). The four supported Cargo target closure checks have the same image dependency set. The `zlib-rs` lock entry is inactive. This is source-dependency evidence, not binary or redistribution clearance. Pre-existing release rights blockers from the LAN changes are outside this increment.
+Pinned `png` and `flate2` use the pure-Rust defaults; nine new active upstream archives were inspected and have exact checksum, MIT text selection and complete packaged notice paths under [engine dependency rights](../release/rights/README.md). The four supported Cargo target closure checks have the same image dependency set. The `zlib-rs` lock entry is inactive. This is source-dependency evidence, not binary or redistribution clearance. The LAN source evidence has been integrated; native TLS/link and release blockers remain.
 
 ### Baseline JPEG increment
 

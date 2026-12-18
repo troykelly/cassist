@@ -1,6 +1,6 @@
 # Emby Server API parity baseline
 
-This is the public contract inventory for [issue #23](https://github.com/troykelly/cassist/issues/23). The [matrix](parity.json) describes the local user workflows the issue requires, not every Emby Server operation. All rows are **not implemented**. There are no synthetic adapter passes or tested server versions. A working stream alone does not close parity.
+This is the public contract inventory for [issue #23](https://github.com/troykelly/cassist/issues/23). The [matrix](parity.json) describes the local user workflows the issue requires, not every Emby Server operation. All rows remain **not implemented** as complete workflows. The [read-only catalogue adapter](catalogue.md) covers a subset with synthetic tests; no Emby server versions have been tested. A working stream alone does not close parity.
 
 ## Reference and scope
 
@@ -17,7 +17,7 @@ The pinned Swagger and developer docs disagree on permissions and DTOs. Use the 
 
 ## Local ownership and check-ins
 
-Use the engine for source identity, authentication, negotiation, media reads and Emby reports. Bind tokens to the configured origin and base path, verified server ID, user and device. Do not learn a credential destination from an embedded reference server, `LocalAddress` or `WanAddress`. Use authenticated TLS for credentials because the protocol sends `Pw` unhashed. Keep credentials, source URLs, provider-supplied headers and raw responses in the engine; do not log them or expose them to controllers, receivers or cloud services. Validate negotiated URLs, manifests and redirects before issuing requests. Do not send Emby authorization outside the configured origin and approved path scope. Provide only bounded typed results and opaque references to the controller. Any LAN artwork delivery stays local; no cassist cloud byte path for media or artwork. See the [architecture](../architecture.md#trust-boundary) and Emby's [authentication guide](https://dev.emby.media/doc/restapi/User-Authentication.html).
+Use the engine for source identity, authentication, negotiation, media reads and Emby reports. Bind tokens to the configured origin and base path, verified server ID, user and device. Do not learn a credential destination from an embedded reference server, `LocalAddress` or `WanAddress`. Use authenticated TLS for credentials because the protocol sends `Pw` unhashed. Keep credentials, source URLs, provider-supplied headers and raw responses in the engine; do not log them or expose them to controllers, receivers or cloud services. Validate negotiated URLs, manifests and redirects before issuing requests. Do not send Emby authorization outside the configured origin and approved path scope. Provide only bounded typed results and opaque references to the controller. LAN artwork stays local. Only the [protected asset service](../remote-browse.md) may carry separately authorised engine-derived renditions, never source files. See the [architecture](../architecture.md#trust-boundary) and Emby's [authentication guide](https://dev.emby.media/doc/restapi/User-Authentication.html).
 
 Keep the local engine generation, Emby `SessionId`, negotiated `PlaySessionId`, media source ID, queue occurrence and library item ID separate. The intended progression is:
 

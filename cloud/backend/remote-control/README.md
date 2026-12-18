@@ -21,6 +21,10 @@ Each ID is `<kind>_` followed by exactly 32 lowercase hex digits. Format validat
 
 These are command intents, not implemented engine features. Visibility responses, enumeration and engine execution semantics need their own bounded contracts. No response may carry source metadata, provider strings or media by default.
 
+The [paid remote browse and asset service](../../../docs/remote-browse.md) needs
+its own authenticated outbound protocol. It adds no actions, fields, asset
+bytes, catalogue data or tunnel permissions to this command channel.
+
 ## Authority, replay and dispatch
 
 - Authenticate the caller on the server before invoking `admitCommand`. Pass the verified principal and requested tenant/engine as the scope, never trust identity or entitlement claims from the wire body. The policy matches the principal, tenant and engine against authoritative records and checks ownership of every resource, including the secondary source ID. An operator can only request the listed control actions on the permitted tenant's engine. No staff bypass exists.

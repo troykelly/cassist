@@ -8,6 +8,10 @@ for every call, including artwork. Use only the paired engine origin.
 
 ## Browse, detail and continue listening
 
+The optional [browse and facet contract](facets.md) defines typed scope options,
+sort, filter, title jump and coverage-aware facet-value pages. It does not change
+these routes or their existing response shapes.
+
 Start at `GET /v1/capabilities`; absence of `features.providerLibrary` means
 unsupported. On unsupported older engines, keep existing `/v1/sources` and queue
 flows available. Do not infer support for any provider, item or action from a

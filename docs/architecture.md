@@ -36,7 +36,7 @@ Keep source request headers private and separate from receiver response headers.
 Target sample accuracy. Estimate each sink's presentation offset and drift against
 the engine clock. Schedule common starts, compensate measured latency plus user
 trim and correct drift continuously. Do not infer audible sync from send time.
-Use [RTP/RTCP](https://www.rfc-editor.org/rfc/rfc3550), UDP multicast and
+For generic IP audio use [RTP/RTCP](https://www.rfc-editor.org/rfc/rfc3550), UDP multicast and
 [SDP](https://www.rfc-editor.org/rfc/rfc8866) for send and receive. Evaluate
 [RFC 7273](https://www.rfc-editor.org/rfc/rfc7273) clock signalling. Test IPv4
 and IPv6, interface selection, loss, reordering and multicast scope.
@@ -48,6 +48,22 @@ Separate group-managed timing from independently controlled sinks. Do not double
 address group members. Test channel isolation. Refuse or explicitly suspend a
 stereo pair outside tolerance; never silently degrade. A receiver without a
 measurable timing guarantee is not a verified synchronised endpoint.
+
+## Broadcast input and output boundaries
+
+Apply the [broadcast MVP gates](broadcast-mvp.md) in both directions. AES67,
+RAVENNA and ST 2110-30/-31 need profile-specific RTP, session control and
+PTP timing. AVB/TSN and Milan need Ethernet AVTP, gPTP and admission control,
+not UDP encapsulation. Keep discovery, clock discipline, network I/O and
+reservation off the renderer. Validate capabilities before publishing a route;
+bind it to an authorised interface, peer, format and clock generation.
+
+Map reference time to the monotonic programme separately per clock domain.
+Invalidate stale mappings and queued work on lock loss. Isolate failed routes;
+never reset unrelated timelines. PCM can enter the mix graph. Transparent AES3
+needs a typed, timed bypass **inside** the engine: reject PCM processing and
+asynchronous rate conversion rather than corrupt non-audio data. Keep graph
+validation, bounded buffering, revocation and presentation evidence on both paths.
 
 ## Reliability and cost gate
 
@@ -63,14 +79,51 @@ sink block the graph. Prefer measured simplifications over speculative caches.
 
 `register=no` and `telemetry=no` independently by default. Local control, LAN
 Android and Home Assistant work without cassist cloud. Explicit registration
-allows an authenticated outbound-only control connection, never inbound internet
-ports. Entitlement gates remote control only. Revocation, cloud loss or payment
+allows authenticated outbound-only connections, never inbound internet ports.
+Entitlement gates remote features only. Revocation, cloud loss or payment
 failure must not interrupt local playback. Test offline boot and opt-out traffic.
 
-External provider → engine → receiver is the only media route. Cloudflare may
-serve application code but never audio, video, artwork, segments, previews,
-recordings or stream relays, even encrypted or temporary. No fallback via a
-Worker, tunnel, CDN or storage. Use bounded typed control events and opaque IDs;
+External provider → engine → receiver is the only playback route. No playback
+fallback via a Worker, tunnel, CDN or storage, even encrypted or temporary.
+The [owner-approved asset exception](remote-browse.md) supersedes the previous
+blanket prohibition only for protected proxy and caching of engine-derived
+artwork for paid remote browse and future paid Android video-source previews.
+The latter must use [Cloudflare MoQ Relay](remote-browse.md#future-paid-android-video-source-previews-only)
+when video launches. Never send these previews to a Cast receiver or web client,
+and never use a conventional stream or alternate preview path.
+Keep minimum authorised catalogue display data separate from source files.
+Use bounded typed control events and opaque IDs;
 resolve sources locally. Test network destinations and byte flows with synthetic
 media, including failures. Treat local pairing, URL/file access, redirect policy,
 secret redaction and tenant isolation as design requirements before implementation.
+
+## Artwork is media
+
+The [artwork proxy](artwork.md) terminates provider access inside the engine.
+It resolves opaque references, checks rights and current authority, and delivers
+bounded renditions directly to authenticated local clients or via the separate
+paid remote asset service. Neither is a URL forwarder. Separate image workers
+and budgets from playback: slow or missing
+artwork changes the placeholder, never the programme. If the client cannot
+securely receive an authorised image, omit it rather than relaxing transport,
+exposing credentials or bypassing authorisation on a cache hit.
+
+## Future local Cast video
+
+Outside the Audio MVP, local Cast video playback must use MoQ directly from the
+engine to the video-capable Cast receiver on the LAN. No hosted relay,
+Cloudflare, cloud cache, public endpoint or alternate playback transport on
+failure. Static receiver code hosting is not a media path. Keep local playback
+independent of account, entitlement, preview availability and WAN connectivity
+once the receiver app is loaded. Publication of receiver code is a separate
+matter from proving device bootstrap behavior.
+
+Qualify the [Custom Web Receiver](https://developers.google.com/cast/docs/web_receiver)
+on actual models and firmware. Google's [documented player protocols](https://developers.google.com/cast/docs/web_receiver/streaming_protocols)
+do not establish MoQ or secure local WebTransport/QUIC support. Separately
+prove a matching MoQT client and endpoint, local authenticated session and
+certificate/origin handling, decoder and A/V timing, bounded buffering, and
+loss, reconnect and LAN-only media flows under WAN loss. Verify network
+destinations and media byte flows with synthetic data. Do not offer local Cast
+video on unqualified devices or replace the transport. This qualification is
+independent of the Android Cloudflare preview client and relay.

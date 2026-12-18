@@ -6,18 +6,23 @@
 #![forbid(unsafe_code)]
 
 pub mod abs_progress;
+pub mod aes67_sdp;
 pub mod announcement;
 pub mod artwork;
 pub mod audiobookshelf;
+pub mod broadcast_clock;
 pub mod cast_discovery;
+pub mod emby;
 pub mod fanout;
 pub mod file_source;
 pub mod graph;
 pub mod lan;
 pub mod lan_service;
+mod network_pcm;
 pub mod processing;
 pub mod rtp;
 pub mod session;
+mod session_control;
 pub mod sleep_timer;
 pub mod telemetry;
 pub mod url_source;

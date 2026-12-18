@@ -43,7 +43,7 @@ enum PageValue<'a> {
     String(&'a str),
 }
 
-fn page_value<'de, D: de::Deserializer<'de>>(decoder: D) -> Result<u32, D::Error> {
+pub(super) fn page_value<'de, D: de::Deserializer<'de>>(decoder: D) -> Result<u32, D::Error> {
     match PageValue::deserialize(decoder)? {
         PageValue::Number(value) => Ok(value),
         PageValue::String(value) if value.bytes().all(|c| c.is_ascii_digit()) => {

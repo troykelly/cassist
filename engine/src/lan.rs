@@ -660,10 +660,31 @@ impl LanAuthority {
         bearer: &Secret,
         operation: Operation<'_>,
     ) -> Result<Authorized, AccessError> {
+        self.authenticate(now, bearer)?.authorize(operation)
+    }
+
+    pub(crate) fn authenticate(
+        &mut self,
+        now: ClockSample,
+        bearer: &Secret,
+    ) -> Result<Authenticated<'_>, AccessError> {
         self.maintain(now).map_err(|_| AccessError::Unavailable)?;
         let index = find_digest(self.controllers.iter().map(|c| &c.digest), &bearer.digest())
             .ok_or(AccessError::Unauthenticated)?;
-        let c = &self.controllers[index];
+        Ok(Authenticated(&self.controllers[index]))
+    }
+}
+
+/// Valid only under the same authority lock and clock sample as authentication.
+pub(crate) struct Authenticated<'a>(&'a Controller);
+
+impl Authenticated<'_> {
+    pub(crate) fn binding_revision(&self) -> u64 {
+        self.0.binding_revision
+    }
+
+    pub(crate) fn authorize(&self, operation: Operation<'_>) -> Result<Authorized, AccessError> {
+        let c = self.0;
         let (visible, write_allowed, write) = match operation {
             Operation::ReadEngine => (true, false, false),
             Operation::ReadResources(scope) => (c.acl.visible(scope), false, false),
