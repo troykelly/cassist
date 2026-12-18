@@ -265,6 +265,22 @@ impl<'a, 'p> Ready<'a, 'p> {
 }
 
 impl<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>> Stream<'a, '_, '_, Sink> {
+    /// Called on the serialized isolated owner immediately before publication.
+    /// Must not be interleaved with owner clock/route edits or a render poll.
+    pub(crate) fn can_publish(&self, clock: &mut BroadcastClock, now: u64) -> bool {
+        self.state.as_ref().is_some_and(|s| {
+            s.first.is_some()
+                && s.fence.live()
+                && window::packet_window(
+                    clock,
+                    s.run._lease.owner.target.epoch(),
+                    now,
+                    s.programme,
+                    s.budget,
+                )
+                .is_ok()
+        })
+    }
     /// Loan one slot for the exact next descriptor block. No allocation or IO.
     pub fn request_decode(&mut self) -> Result<Option<DecodeJob<'a>>, StreamError> {
         let state = self.state.as_mut().ok_or(StreamError::Closed)?;

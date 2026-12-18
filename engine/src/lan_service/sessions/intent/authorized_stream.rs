@@ -13,6 +13,8 @@ use crate::{
 };
 use std::{io, sync::atomic::AtomicBool};
 
+mod transaction;
+
 /// Exactly one trusted registration. A request can name a queue entry, not
 /// a path, descriptor, physical owner, graph, receiver or socket destination.
 /// The running composition must create one registration per physical output.
@@ -59,8 +61,18 @@ impl<'a> Registered<'a> {
         sessions: &Sessions,
         user: &Authenticated<'_>,
     ) -> Result<(), Problem> {
-        if sessions.catalog.sources[b.source].as_ref() != self.source_alias
-            || sessions.catalog.targets[b.target].as_ref() != self.target_alias
+        self.authorize_selection(b.source, b.target, sessions, user)
+    }
+
+    fn authorize_selection(
+        &self,
+        source: usize,
+        target: usize,
+        sessions: &Sessions,
+        user: &Authenticated<'_>,
+    ) -> Result<(), Problem> {
+        if sessions.catalog.sources.get(source).map(AsRef::as_ref) != Some(self.source_alias)
+            || sessions.catalog.targets.get(target).map(AsRef::as_ref) != Some(self.target_alias)
         {
             return Err(Problem::NotFound);
         }
@@ -100,8 +112,8 @@ pub(super) struct Selected<'a> {
 }
 
 /// Owned by the bounded runner: these are an isolated output/render, not an
-/// active LAN or device output. The mutable graph and clock are not used under
-/// the LAN locks. Owner must own and revoke `stream.fence` on route loss.
+/// active LAN or device output. The owner must close `stream.fence` on route
+/// loss. Only the bounded clock/window recheck runs under the LAN locks.
 pub(super) struct Preflight<'a, 'o, 'c> {
     pub(super) output: &'o mut SessionOutput,
     pub(super) control: &'o ProcessingControl,
@@ -175,6 +187,7 @@ impl<'a> Selected<'a> {
         if retired || now >= basis.deadline || self.work.lease.token.is_cancelled() {
             return Err(Error::Retired);
         }
+        let fence = input.stream.fence;
         let stream = ready
             .start_stream(
                 input.output,
@@ -192,41 +205,17 @@ impl<'a> Selected<'a> {
             registry: self.registry,
             ready: Some(ready),
             stream: Some(stream),
+            fence,
         })
     }
 }
 
-/// No lending, polling, sink access, or egress until `publish` succeeds.
+/// No lending, polling, sink access, or egress until canonical commit succeeds.
 pub(super) struct Staged<'a, 'o, Sink> {
     registry: &'a Registered<'a>,
     stream: Option<Stream<'a, 'o, 'o, Sink>>,
     ready: Option<Ready<'a>>,
-}
-
-impl<'a, 'o, Sink> Staged<'a, 'o, Sink> {
-    /// Run under existing authority → sessions with the live registered route.
-    /// The linear handoff after a successful claim moves only prebuilt values.
-    /// This publishes to the *private engine runner*, not to LAN or watch.
-    pub(super) fn publish(
-        &mut self,
-        live: &Registered<'_>,
-        sessions: &Sessions,
-        user: &Authenticated<'_>,
-        binding: Binding,
-        now: Instant,
-    ) -> Result<Published<'a, 'o, Sink>, Problem> {
-        if !std::ptr::eq(self.registry, live) {
-            return Err(Problem::InvalidState);
-        }
-        let ready = self.ready.take().ok_or(Problem::Unavailable)?;
-        live.authorize(&ready.lease.basis, sessions, user)?;
-        let claim = ready.claim(sessions, user, binding, live.generations, now)?;
-        // On rejection the runner drops staged resources after releasing LAN locks.
-        Ok(Published {
-            stream: self.stream.take().expect("linear staged stream"),
-            _lease: claim._lease,
-        })
-    }
+    fence: &'a crate::session::reservation::HandoffFence,
 }
 
 pub(super) struct Published<'a, 'o, Sink> {

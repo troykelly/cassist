@@ -35,8 +35,17 @@ claim can transfer the already-built stream to the runner; publication is a
 linear move, not a LAN acceptance. Rejected staged output is torn down off
 the authority path. Synthetic tests verify exact nonzero-start PCM, paced
 RTP and fail-closed publication, with no presentation inferred from sends.
-The production owner loop, route-loss supervision and atomic LAN acceptance
-are not installed here.
+The internal transaction reserves the bounded canonical receipt key before
+staging, revalidates current authority, owner, clock and queue, then updates
+commanded state, revision, change cursor and watch wake before transferring
+the isolated stream. Receipt release is one-shot and separately fenced; a
+lost receipt is not retried. The same fence lives in the canonical active
+record. Stop or authority loss closes send admission before acknowledgement;
+if a previously admitted send is in flight, terminal acknowledgement must
+wait outside the locks. A bounded owner reconciliation tick clears the exact
+terminal generation after EOF, error or drop (never reports presentation).
+The production owner loop, route/controller loss supervision and LAN start
+dispatch remain absent. This internal transaction is not a public capability.
 
 Parse a pre-opened, authorized regular PCM WAVE descriptor on the ingest side.
 The trusted caller must authorize the exact descriptor and existing output
