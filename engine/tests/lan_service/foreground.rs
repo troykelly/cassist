@@ -21,6 +21,10 @@ use tokio::{io::AsyncReadExt, net::unix::pipe, time::timeout};
 #[path = "foreground_socket.rs"]
 mod unix_socket;
 
+#[cfg(target_os = "linux")]
+#[path = "../../src/supervisor_boot.rs"]
+mod supervisor_boot;
+
 // fork/exec may briefly retain CLOEXEC descriptors from other test threads.
 // Serialize actual spawn with local reservation mutations. This is per test
 // process, not an interprocess lock; Port's UDP socket still coordinates
@@ -191,6 +195,12 @@ struct Reservation {
 impl Reservation {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.as_ref().unwrap().local_addr()
+    }
+    #[cfg(target_os = "linux")]
+    fn spawn_handoff(&mut self, command: &mut Command) -> io::Result<Child> {
+        let _guard = handoff_guard();
+        drop(self.listener.take());
+        command.spawn()
     }
     fn release(mut self) -> Arc<Port> {
         self.close();
@@ -493,6 +503,240 @@ fn child_restart_invalidates_unrevoked_grants_and_bearers() {
     assert_eq!(peer.request(&pair_head(frame.len()), &frame).status, 403);
     drop(child.0.stdin.take());
     assert!(child.wait().success());
+}
+
+#[cfg(target_os = "linux")]
+fn supervisor_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn supervisor_consumes_protected_stream_and_restart_discards_authority() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use supervisor_boot::{launch_inner, AuthorizedLaunch, Profile};
+    use tokio::{io::AsyncWriteExt, net::UnixStream};
+
+    let rt = supervisor_runtime();
+    let reservation = reserve();
+    let address = reservation.local_addr().unwrap();
+    let executable = std::path::Path::new(env!("CARGO_BIN_EXE_cassist-engine"));
+    let origin = format!("https://{address}");
+    let (leaf, key) = keypair("127.0.0.1");
+    let key = Zeroizing::new(key);
+    let expected_pin: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(leaf_pin(&leaf))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let peer = Peer::new(address, leaf.clone());
+    let boot = |mut reservation: Reservation| {
+        let port = Arc::clone(&reservation.port);
+        let running = rt.block_on(async {
+            let (mut provider, consumer) = UnixStream::pair().unwrap();
+            provider.write_all(key.secret_der()).await.unwrap();
+            provider.shutdown().await.unwrap();
+            launch_inner(
+                Some(AuthorizedLaunch::from_trusted_context(
+                    Profile {
+                        executable,
+                        address,
+                        origin: &origin,
+                        leaf: &leaf,
+                        expected_pin,
+                    },
+                    consumer,
+                )),
+                |command| reservation.spawn_handoff(command),
+                std::future::ready(()),
+            )
+            .await
+            .unwrap()
+        });
+        (running, port)
+    };
+    let issue = |child: &mut supervisor_boot::Running| {
+        let grant = rt.block_on(child.test_issue_read_grant()).unwrap();
+        assert_eq!(grant[0], 0x81);
+        serde_json::from_slice::<Value>(&grant[23..]).unwrap()
+    };
+    let (mut child, port) = boot(reservation);
+    let handoff = issue(&mut child);
+    let pending = issue(&mut child);
+    let original = pairing(&handoff, NONCE);
+    let pair = peer.request(&pair_head(original.len()), &original);
+    assert_eq!(pair.status, 201);
+    let auth = cap_head(&pair.body["accessToken"]);
+    assert_eq!(peer.request(&auth, &[]).status, 200);
+    rt.block_on(child.shutdown()).unwrap();
+    let (mut child, _) = boot(port.bind());
+    assert_eq!(peer.request(&auth, &[]).status, 401);
+    let prior = pairing(&pending, NONCE);
+    assert_eq!(peer.request(&pair_head(prior.len()), &prior).status, 403);
+    assert_eq!(
+        peer.request(&pair_head(original.len()), &original).status,
+        403
+    );
+    let fresh = pairing(&issue(&mut child), NONCE);
+    assert_eq!(peer.request(&pair_head(fresh.len()), &fresh).status, 201);
+    // Dropping a live child closes/reaps it; the same port is reusable.
+    drop(child);
+    let _reusable = port.bind();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn supervisor_rejects_absent_mismatched_or_incomplete_provider() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use supervisor_boot::{launch, AuthorizedLaunch, Profile};
+    use tokio::{io::AsyncWriteExt, net::UnixStream};
+
+    let rt = supervisor_runtime();
+    let reservation = reserve();
+    let address = reservation.local_addr().unwrap();
+    let origin = format!("https://{address}");
+    let (leaf, _) = keypair("127.0.0.1");
+    let expected_pin = URL_SAFE_NO_PAD
+        .decode(leaf_pin(&leaf))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    // A path that cannot execute distinguishes pre-spawn rejection from a
+    // spawn attempt. No alternate path is tried.
+    let profile = |expected_pin| Profile {
+        executable: std::path::Path::new("/"),
+        address,
+        origin: &origin,
+        leaf: &leaf,
+        expected_pin,
+    };
+    rt.block_on(async {
+        assert!(matches!(launch(None).await, Err(e) if e.kind() == io::ErrorKind::PermissionDenied));
+        let (_unresponsive, reader) = UnixStream::pair().unwrap();
+        assert!(matches!(launch(Some(AuthorizedLaunch::from_trusted_context(profile([0; 32]), reader))).await,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        for n in [0, 8193] {
+            let (mut writer, reader) = UnixStream::pair().unwrap();
+            writer.write_all(&vec![0; n]).await.unwrap();
+            writer.shutdown().await.unwrap();
+            assert!(matches!(launch(Some(AuthorizedLaunch::from_trusted_context(profile(expected_pin), reader))).await,
+                Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        }
+        let (mut provider, reader) = UnixStream::pair().unwrap();
+        provider.write_all(&[0; 16]).await.unwrap();
+        assert!(matches!(launch(Some(AuthorizedLaunch::from_trusted_context(profile(expected_pin), reader))).await,
+            Err(e) if e.kind() == io::ErrorKind::TimedOut));
+        let (mut provider, reader) = UnixStream::pair().unwrap();
+        // Cancellation disposes of the owned stream even if the provider
+        // stalls after a partial credential.
+        provider.write_all(&[0; 16]).await.unwrap();
+        let result = timeout(Duration::from_millis(25), launch(Some(AuthorizedLaunch::from_trusted_context(profile(expected_pin), reader)))).await;
+        assert!(result.is_err());
+        assert!(matches!(provider.write_all(&[0]).await, Err(e) if e.kind() == io::ErrorKind::BrokenPipe));
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn supervisor_child_rejects_wrong_key_and_releases_listener() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use supervisor_boot::{launch_inner, AuthorizedLaunch, Profile};
+    use tokio::{io::AsyncWriteExt, net::UnixStream};
+    let rt = supervisor_runtime();
+    let mut reservation = reserve();
+    let address = reservation.local_addr().unwrap();
+    let port = Arc::clone(&reservation.port);
+    let origin = format!("https://{address}");
+    let (leaf, _) = keypair("127.0.0.1");
+    let (_, wrong_key) = keypair("127.0.0.1");
+    let wrong_key = Zeroizing::new(wrong_key);
+    let expected_pin = URL_SAFE_NO_PAD
+        .decode(leaf_pin(&leaf))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    rt.block_on(async {
+        let (mut provider, consumer) = UnixStream::pair().unwrap();
+        provider.write_all(wrong_key.secret_der()).await.unwrap();
+        provider.shutdown().await.unwrap();
+        let result = launch_inner(
+            Some(AuthorizedLaunch::from_trusted_context(
+                Profile {
+                    executable: std::path::Path::new(env!("CARGO_BIN_EXE_cassist-engine")),
+                    address,
+                    origin: &origin,
+                    leaf: &leaf,
+                    expected_pin,
+                },
+                consumer,
+            )),
+            |command| reservation.spawn_handoff(command),
+            std::future::ready(()),
+        )
+        .await;
+        assert!(result.is_err());
+    });
+    let _reusable = port.bind();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn supervisor_unconsumed_ack_timeout_and_cancellation_reap_child() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use supervisor_boot::{launch_inner, AuthorizedLaunch, Profile};
+    use tokio::{io::AsyncWriteExt, net::UnixStream, sync::oneshot};
+
+    for cancel in [true, false] {
+        let rt = supervisor_runtime();
+        let mut reservation = reserve();
+        let address = reservation.local_addr().unwrap();
+        let port = Arc::clone(&reservation.port);
+        let origin = format!("https://{address}");
+        let (leaf, key) = keypair("127.0.0.1");
+        let key = Zeroizing::new(key);
+        let expected_pin = URL_SAFE_NO_PAD
+            .decode(leaf_pin(&leaf))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        rt.block_on(async {
+            let (mut provider, consumer) = UnixStream::pair().unwrap();
+            provider.write_all(key.secret_der()).await.unwrap();
+            provider.shutdown().await.unwrap();
+            let (written, written_rx) = oneshot::channel();
+            let mut startup = std::pin::pin!(launch_inner(
+                Some(AuthorizedLaunch::from_trusted_context(
+                    Profile {
+                        executable: std::path::Path::new(env!("CARGO_BIN_EXE_cassist-engine")),
+                        address,
+                        origin: &origin,
+                        leaf: &leaf,
+                        expected_pin,
+                    },
+                    consumer
+                )),
+                |command| reservation.spawn_handoff(command),
+                async move {
+                    written.send(()).unwrap();
+                    std::future::pending().await
+                },
+            ));
+            tokio::select! {
+                ready = written_rx => ready.unwrap(),
+                _ = &mut startup => panic!("startup completed before ACK read"),
+            }
+            // Omit the read of the real child's ACK. Either cancel the outer
+            // future or let the existing total ACK deadline expire.
+            if !cancel {
+                assert!(matches!(startup.await, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+            }
+        });
+        let _reusable = port.bind();
+    }
 }
 
 #[cfg(target_os = "linux")]
