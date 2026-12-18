@@ -92,7 +92,23 @@ pushes and cache hits. Serialize with revocation. Fence lost generations,
 cancel outstanding work and subscriptions, clear client data and close revoked
 sockets. No memory-only timers for expiry; enforce absolute deadlines even on
 the first message after idle. Never use keepalive as evidence of entitlement.
-Avoid polling, heartbeat loops and timers that prevent hibernation.
+
+## Cloud idle cost gate
+
+Across cloud services use change events, webhooks and hibernating WSS instead
+of polling wherever appropriate. For independent one-way non-app consumers,
+SSE can deliver events if it does not pin a Durable Object in memory. Never
+use SSE as an app WSS substitute or put a polling loop behind a push facade.
+Require an explicit cost justification and limits for unavoidable polling.
+
+Idle sockets generate no periodic application wakes, database rereads, lease
+refresh loops or gratuitous heartbeats. Use event-triggered revocation and
+client-side display expiry; fail closed on the next event. Where a hard
+deadline requires server action, schedule that specific one-shot action, not a
+recurring socket sweep. Local rediscovery must not wake the cloud. Test an
+idle interval across hibernation with zero app-driven wake events and storage
+reads, then a real change, revocation and reconnect. Account separately for
+necessary scheduled work, retries and provider transport overhead.
 
 ## Bindings and limits
 
