@@ -94,7 +94,7 @@ class Route:
         self.watch = Watch()
 
     def reprobe(self, verdict):
-        if verdict == 'verified_local':
+        if self.remote and verdict == 'verified_local':
             self.watch.close('route_change')
             self.lease += 1
             self.remote = False
@@ -197,6 +197,9 @@ class SessionWatch(unittest.TestCase):
         self.assertEqual((route.lease, route.remote), (2, False))
         self.assertTrue(old.closed)
         self.assertIsNone(old.emit(current='wrong_route', now=1))
+        for _ in range(1000):
+            route.reprobe('verified_local')
+        self.assertEqual((route.lease, route.remote, route.cloud_actions), (2, False, 0))
         for changes in ({'continuity': False}, {'current_authority': False}, {'pending_lost': True}):
             route = Route()
             opts = {'continuity': True, 'current_authority': True, 'pending_lost': False} | changes
