@@ -4,6 +4,7 @@ import { DurableObject } from 'cloudflare:workers';
 import { createTenantRelay, provisionTenantRelay } from '../remote-browse-wss/tenant.mjs';
 import { syntheticProof } from '../remote-browse-wss/synthetic-proof.test-helper.mjs';
 export { NativeArtwork } from './artwork.mjs';
+export { NativeSettlement } from './settlement.mjs';
 
 const opaque = value => `synthetic_opaque_${value}`;
 const scope = {environment:opaque('environment'), tenant:opaque('tenant'),
@@ -117,6 +118,8 @@ export class NativeSql extends DurableObject {
 
 export default {fetch(request,env) {
   const path = new URL(request.url).pathname;
+  if (/^\/settlement\/(single1|batch1|single8|batch8|faults|wake)$/.test(path))
+    return env.SETTLEMENT.getByName(path).fetch(request);
   if (path.startsWith('/artwork/')) {
     const name=path.slice(9);
     if (['scheduled','legacy','race-arm','race-newer','race-state','retry-arm','retry-state','combined-arm','combined-rearm','combined-state'].includes(name))

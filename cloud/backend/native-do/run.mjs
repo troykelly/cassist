@@ -23,7 +23,7 @@ async function validateBinary() {
 }
 await validateBinary();
 const root = fileURLToPath(new URL('../../../',import.meta.url));
-const files = ['cloud/backend/native-do/fixture.mjs', 'cloud/backend/native-do/artwork.mjs',
+const files = ['cloud/backend/native-do/fixture.mjs', 'cloud/backend/native-do/artwork.mjs','cloud/backend/native-do/settlement.mjs',
   'cloud/backend/artwork-index/index.mjs', 'cloud/backend/remote-browse-wss/tenant.mjs',
   'cloud/backend/remote-browse-wss/upgrade-proof.mjs','cloud/backend/remote-browse-wss/synthetic-proof.test-helper.mjs',
   'cloud/backend/remote-browse-wss/authority.mjs','cloud/backend/remote-browse-wss/relay.mjs',
@@ -37,10 +37,11 @@ const config :Workerd.Config = (
       modules = [${files.map(name=>`(name = ${quote(name)}, ${name.endsWith('.json')?'json':'esModule'} = embed ${quote(name)})`).join(',')}],
       globalOutbound = "deny",
        bindings = [(name = "RELAY", durableObjectNamespace = "NativeRelay"), (name = "SQL", durableObjectNamespace = "NativeSql"),
-         (name = "ARTWORK", durableObjectNamespace = "NativeArtwork")],
+         (name = "ARTWORK", durableObjectNamespace = "NativeArtwork"), (name = "SETTLEMENT", durableObjectNamespace = "NativeSettlement")],
       durableObjectNamespaces = [(className = "NativeRelay", uniqueKey = "synthetic-relay", enableSql = true),
          (className = "NativeSql", uniqueKey = "synthetic-sql", enableSql = true),
-         (className = "NativeArtwork", uniqueKey = "synthetic-artwork", enableSql = true)], durableObjectStorage = (localDisk = "scratch")
+         (className = "NativeArtwork", uniqueKey = "synthetic-artwork", enableSql = true),
+         (className = "NativeSettlement", uniqueKey = "synthetic-settlement", enableSql = true)], durableObjectStorage = (localDisk = "scratch")
     )),
     (name = "deny", worker = (compatibilityDate = ${quote(compatibilityDate)}, globalOutbound = "deny",
       modules = [(name = "deny.mjs", esModule = "export default { fetch(){ throw Error('native fixture outbound denied') } };")])),
@@ -96,11 +97,29 @@ try {
   assert.ok(Number.isInteger(port) && port>0 && port<65536);
   const local = `127.0.0.1:${port}`;
   const request = async(path, opts)=>{
-    const response = await fetch(`http://${local}${path}`,{...opts,redirect:'error',signal:AbortSignal.timeout(4000)});
+    const response = await fetch(`http://${local}${path}`,{redirect:'error',signal:AbortSignal.timeout(4000),...opts});
     assert.equal(response.status,200,path);
     return response.json();
   };
   const sql = await request('/sql');
+  const settle = async mode=>request(`/settlement/${mode}`,{...post,signal:AbortSignal.timeout(8000)});
+  const [single1,batch1,single8,batch8,faults,wake]=await Promise.all(['single1','batch1','single8','batch8','faults','wake'].map(settle));
+  assert.deepEqual(single1,batch1,'sparse authoritative traces must match');
+  assert.deepEqual([single8.calls,batch8.calls,faults.calls,wake.calls],[8,8,2,1]);
+  assert.deepEqual(single8.counts.claim,[40,94,16]);
+  assert.deepEqual(single8.counts.refund,[32,63,16]);
+  assert.deepEqual(batch8.counts.claim,[26,59,16]);
+  assert.deepEqual(batch8.counts.refund,[11,21,9]);
+  assert.deepEqual([single8.counts.reserve,single8.counts.publish],[batch8.counts.reserve,batch8.counts.publish]);
+  const full = ({counts,alarm,waits,calls})=>({
+    sql:Object.entries(counts).filter(([k])=>k!=='init').reduce((sum,[,v])=>sum.map((n,i)=>n+v[i]),[0,0,0]),
+    alarm:Object.values(alarm).reduce(([a,b],[s,d])=>[a+s,b+d],[0,0]),
+    syncs:Object.entries(waits).filter(([k])=>k!=='init').reduce((sum,[,n])=>sum+n,0), calls,
+  });
+  assert.deepEqual(full(single1),{sql:[17,27,11],alarm:[2,1],syncs:4,calls:1});
+  assert.deepEqual(full(single8),{sql:[136,237,88],alarm:[23,1],syncs:32,calls:8});
+  assert.deepEqual(full(batch8),{sql:[101,160,81],alarm:[9,1],syncs:18,calls:8});
+  console.log('native authoritative trace [statements,rowsRead,rowsWritten], alarm [set,delete]',JSON.stringify({sparse:full(single1),single8:full(single8),batch8:full(batch8)}));
   assert.deepEqual([sql.row,sql.read,sql.write],[{due:10},1,2]);
   assert.deepEqual([sql.committed,sql.afterReplace,sql.afterCancel],[sql.original,sql.original,sql.original]);
   assert.deepEqual([sql.remaining,sql.cleared],[[{id:1},{id:2}],null]);
