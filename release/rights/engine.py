@@ -40,6 +40,16 @@ PNG_MIT_PINS = {
     "miniz_oxide@0.9.1": ("b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c",
                          "MIT OR Zlib OR Apache-2.0", "LICENSE-MIT.md"),
 }
+JPEG_MIT_PINS = {
+    "zune-core@0.5.5": ("3514e5fd6f1c692bc739bae3db0800e91556c305919b06c4d757f69be1da4453",
+                       "MIT OR Apache-2.0 OR Zlib", "LICENSE-MIT"),
+    "zune-jpeg@0.5.17": ("6eb1cee40a2340f6da285a47e41ff72a40a3a62b23ded56a1612683014489165",
+                        "MIT OR Apache-2.0 OR Zlib", "LICENSE-MIT"),
+}
+JPEG_BLOCKER = ("Borrowed stb code attribution and license provenance unresolved; packaged zune MIT selection "
+                "does not clear source or binary redistribution. Resolve exact upstream revision, applicable terms "
+                "and notices before redistribution.")
+JPEG_BORROWED = {"src/bitstream.rs", "src/mcu.rs", "src/worker.rs"}
 COMPOUND_SELECTIONS = {
     "Apache-2.0 AND ISC": {("Apache-2.0", "ISC")},
     "(MIT OR Apache-2.0) AND Unicode-3.0": {("MIT", "Unicode-3.0"), ("Apache-2.0", "Unicode-3.0")},
@@ -284,6 +294,11 @@ def selected_notices(key, package, checksum, manifest, notices, files, policy):
         require((checksum, declared, row["selected_texts"]) == (pin, expression, {"MIT": text}),
                 f"unsupported PNG dependency license pin: {key}")
         valid = {("MIT",)}
+    elif key in JPEG_MIT_PINS:
+        pin, expression, text = JPEG_MIT_PINS[key]
+        require((checksum, declared, row["selected_texts"]) == (pin, expression, {"MIT": text}),
+                f"unsupported JPEG dependency license pin: {key}")
+        valid = {("MIT",)}
     elif valid is None:
         require(all(a in SELECTABLE for a in alternatives), f"unsupported license expression: {key}")
         valid = {(alternative,) for alternative in alternatives}
@@ -328,6 +343,10 @@ def verify_crate(package, locked, policy, cache):
         data_paths = {name for name in files if name.startswith("data/")} if key != "unicode-ident@1.0.27" else {"src/tables.rs"}
         require(data_paths and data_paths <= files.keys(), f"missing generated Unicode data: {key}")
         component["generated_data_sha256"] = {name: files[name] for name in data_paths}
+    if key == "zune-jpeg@0.5.17":
+        require(JPEG_BORROWED <= files.keys(), "missing JPEG attribution sources")
+        component["redistribution"] = {"status": "blocked", "blocker": JPEG_BLOCKER,
+                                       "attribution_source_sha256": {name: files[name] for name in sorted(JPEG_BORROWED)}}
     return component, notices
 
 
@@ -418,6 +437,9 @@ def generate(root, commit, target, cargo_home):
             continue
         component, notices = verify_crate(packages[key], locked[key], policy["crates"], cargo_home / "registry")
         components.append(component)
+        if "redistribution" in component:
+            notice_parts.extend([f"\n--- {key}: REDISTRIBUTION BLOCKED ---\n".encode(),
+                                 component["redistribution"]["blocker"].encode(), b"\n"])
         for name, data in sorted(notices.items()):
             notice_parts.extend([f"\n--- {key}/{name} (selected: {component['license_selected']}) ---\n".encode(), data, b"\n"])
     def unit(u):

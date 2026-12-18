@@ -27,3 +27,18 @@ Final binary/archive names and link evidence, toolchain/runtime/OS libraries, na
 - The source closure after #68 includes Unicode-3.0 ICU crates and their generated normalization and property data. The report hashes the exact packaged data files and selected notice bytes. For host-build `unicode-ident`, the selection is **MIT AND Unicode-3.0** from `(MIT OR Apache-2.0) AND Unicode-3.0`; both texts remain mandatory. Generated tables are hashed even for a build-only component. This records packaged inputs, not proof of which tables or bytes a standalone executable embeds. Preserve the applicable copyright and permission notices with covered data/software or associated documentation; no acceptance of terms is performed by this tool.
 - The sole supported Cargo `links` entry for inventory purposes is `ring@0.17.14`, pinned to its audited checksum and exact `ring_core_0_17_14_` value. Both **Apache-2.0 AND ISC** must be preserved. Notices also include the BoringSSL/ISC selection sources, nested once_cell and Fiat Crypto license texts; source packages contain further per-file attributions. The report hashes candidate native inputs including C, headers, target-specific pregenerated assembly/objects, and vendored inputs. Presence in a crate does not make a Windows object, test, or other inactive file a shipped dependency. The registry package refers to a Fiat Crypto `AUTHORS` file it does not include, and the crate's VCS info marks its source dirty; do not substitute an unverified upstream tag/branch for the packaged bytes or invent attribution.
 - The ring native status remains **unverified** and overall release rights remain **blocked**. Before binary redistribution, resolve missing vendored attribution and preserve applicable per-file notices; record the active target-specific native sources, compiler/assembler/archiver and sysroot, generated and static archive members and hashes, final links and system/runtime evidence. Verify actual intended hosts and signed package contents. No checksum-only result here grants native rights or attests which objects were linked.
+
+## JPEG source evidence only
+
+The exact `zune-jpeg@0.5.17` and `zune-core@0.5.5` archive pins select the
+packaged MIT text and preserve all three packaged alternatives. No vendored
+dependency source, binary, release package or distribution permission is
+provided. The JPEG SBOM entry and notice report explicitly block redistribution:
+the pinned [decoder source](https://github.com/etemesi254/zune-image/tree/eea06300e1f50ad31f7ca8e3ee99a936d2e6d18c/crates/zune-jpeg/src)
+credits stb-derived code in `bitstream.rs`, `mcu.rs`, and `worker.rs`, but no
+separate stb terms are packaged. The [stb repository](https://github.com/nothings/stb/blob/master/LICENSE)
+currently offers MIT (Sean Barrett) and a public-domain alternative; that does
+not establish the exact revision, applicable terms or attribution for the
+code in this archive. Preserve in-source credits, resolve exact provenance
+with upstream, and independently verify obligations and notices before source
+or binary redistribution. Source checksum evidence does not waive this gate.

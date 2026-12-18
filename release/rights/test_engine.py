@@ -160,10 +160,10 @@ class ArchiveTests(unittest.TestCase):
                 selected_notices(key, manifest, row["sha256"], manifest, notices, notices,
                                  {key: dict(row, selected_texts=texts)})
 
-    def test_png_or_alternatives_do_not_expand_selectable_licenses(self):
-        from release.rights.engine import PNG_MIT_PINS
+    def test_image_or_alternatives_do_not_expand_selectable_licenses(self):
+        from release.rights.engine import JPEG_MIT_PINS, PNG_MIT_PINS
 
-        for key, (digest, declaration, text) in PNG_MIT_PINS.items():
+        for key, (digest, declaration, text) in (PNG_MIT_PINS | JPEG_MIT_PINS).items():
             other = "0BSD" if key.startswith("adler2") else "Zlib"
             notices = {text: b"fixture MIT", "LICENSE-OTHER": b"fixture alternative"}
             package = {"license": declaration}
