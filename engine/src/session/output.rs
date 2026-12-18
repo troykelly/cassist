@@ -189,6 +189,18 @@ impl SessionOutput {
         self.session.select(owner, frame).map_err(Error::Session)
     }
 
+    pub(crate) fn selection_basis(
+        &self,
+        owner: SessionId,
+    ) -> Result<(&crate::Config, Option<ContentEpoch>), Error> {
+        self.session.check_live(owner).map_err(Error::Session)?;
+        let programme = &self.session.programme;
+        Ok((
+            &programme.config,
+            programme.selection.as_ref().map(|s| s.epoch),
+        ))
+    }
+
     pub fn schedule(
         &mut self,
         owner: SessionId,
