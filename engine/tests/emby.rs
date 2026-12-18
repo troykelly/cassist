@@ -74,6 +74,23 @@ impl Server {
         status: &str,
         body: &[u8],
     ) {
+        let mut socket = self
+            .response_head(path, query, authenticated, status, body.len())
+            .await;
+        timeout(WAIT, socket.write_all(body))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    async fn response_head(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        authenticated: bool,
+        status: &str,
+        length: usize,
+    ) -> tokio_rustls::server::TlsStream<tokio::net::TcpStream> {
         let (socket, _) = timeout(WAIT, self.listener.accept())
             .await
             .unwrap()
@@ -114,17 +131,19 @@ impl Server {
         assert!(!head.contains("authorization:"));
         assert!(!head.contains("cookie:"));
         assert!(!line.contains("synthetic-token"));
-        socket
-            .write_all(
+        timeout(
+            WAIT,
+            socket.write_all(
                 format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
+                    "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
                 )
                 .as_bytes(),
-            )
-            .await
-            .unwrap();
-        socket.write_all(body).await.unwrap();
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        socket
     }
     async fn identity(&self, id: &str) {
         self.response(
@@ -389,11 +408,29 @@ async fn emby_rejects_redirects_and_oversized_responses() {
         .await
         .is_err());
     let ((), result) = tokio::join!(
-        server.json(
-            VIEWS,
-            &[],
-            json!({"Items": [], "TotalRecordCount": 0, "Padding": "x".repeat(1024 * 1024)})
-        ),
+        async {
+            server.identity("server-1").await;
+            // The client must reject the declared size before reading the
+            // body. Do not race a body write against the expected close.
+            let mut socket = server
+                .response_head(VIEWS, &[], true, "200 OK", 1024 * 1024 + 1)
+                .await;
+            match timeout(WAIT, socket.read(&mut [0; 1]))
+                .await
+                .expect("client closes the oversized response")
+            {
+                Ok(0) => (),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    ()
+                }
+                result => panic!("expected TLS connection teardown, got {result:?}"),
+            }
+        },
         client.libraries()
     );
     assert!(matches!(
