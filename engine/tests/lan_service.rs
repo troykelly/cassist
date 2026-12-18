@@ -1364,7 +1364,12 @@ async fn answer_provider(
             ] {
                 assert!(url.query_pairs().any(|(k, v)| k == key && v == value));
             }
-            json!({"Items":[{"Id":"emby-child","Name":"Song","Type":"Audio","ParentId":"emby-root","RunTimeTicks":33330000},{"Id":"emby-folder","Type":"Folder","IsFolder":true,"Name":"https://discard.invalid","ParentId":"emby-root"}],"TotalRecordCount":2})
+            if matches!(mode, 9 | 10) {
+                let items: Vec<_> = (0..100).map(|i| json!({"Id":format!("emby-test-{mode}-{i}"),"Name":"Song","Type":"Audio","ParentId":"emby-root"})).collect();
+                json!({"Items":items,"TotalRecordCount":100})
+            } else {
+                json!({"Items":[{"Id":"emby-child","Name":"Song","Type":"Audio","ParentId":"emby-root","RunTimeTicks":33330000},{"Id":"emby-folder","Type":"Folder","IsFolder":true,"Name":"https://discard.invalid","ParentId":"emby-root"}],"TotalRecordCount":2})
+            }
         }
         "/emby/emby/Users/user-1/Items/emby-child" | "/emby/Users/user-1/Items/emby-child" => {
             if mode == 8 {
@@ -1374,7 +1379,7 @@ async fn answer_provider(
                 abandoned.fetch_add(1, Ordering::SeqCst);
                 return;
             }
-            json!({"Id":if mode==7 {"other-item"} else {"emby-child"},"ServerId":"server-1","Name":"Song","Type":"Audio","MediaType":"Audio","ParentId":if mode==6 {"other-root"} else {"emby-root"},"RunTimeTicks":33330000,"Overview":"Synthetic song detail","Path":"/private/synthetic-only.mp3"})
+            json!({"Id":if mode==7 {"other-item"} else {"emby-child"},"ServerId":if mode==11 {"other-server"} else {"server-1"},"Name":"Song","Type":"Audio","MediaType":"Audio","ParentId":if mode==6 {"other-root"} else {"emby-root"},"RunTimeTicks":33330000,"Overview":if mode==12 {"https://hidden.invalid"} else {"Synthetic song detail"},"Path":"/private/synthetic-only.mp3"})
         }
         _ => panic!("unexpected synthetic provider route"),
     };
@@ -1733,14 +1738,22 @@ fn app_wss_direct_audio_detail_is_negotiated_and_rechecks_parent() {
         json!({"kind":"emby","item":song,"description":"Synthetic song detail","resume":{"state":"unavailable"},"chapters":"unsupported","versions":"unsupported","productionYear":null,"seriesTitle":null,"seasonNumber":null,"episodeNumber":null,"artists":[]})
     );
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 9);
-    for (id, mode, expected) in [(7, 6, "not_found"), (8, 7, "unavailable")] {
+    for (id, mode, expected) in [
+        (7, 6, "not_found"),
+        (8, 7, "unavailable"),
+        (9, 11, "unavailable"),
+    ] {
         upstream.mode.store(mode, Ordering::SeqCst);
         assert_eq!(
             app_call(&mut client, id, "library.detail", request.clone(), 5000)["code"],
             expected
         );
     }
-    assert_eq!(upstream.calls.load(Ordering::SeqCst), 15);
+    upstream.mode.store(12, Ordering::SeqCst);
+    let redacted = app_call(&mut client, 10, "library.detail", request.clone(), 5000);
+    assert_eq!(redacted["type"], "result");
+    assert_eq!(redacted["body"]["description"], Value::Null);
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 21);
     let duplicate_offer = format!("{offer}{offer}");
     let mut old = app_connect_headers(
         &fixture,
@@ -1751,10 +1764,35 @@ fn app_wss_direct_audio_detail_is_negotiated_and_rechecks_parent() {
     );
     app_read(&mut old);
     assert_eq!(
-        app_call(&mut old, 1, "library.detail", request, 5000)["code"],
+        app_call(&mut old, 1, "library.detail", request.clone(), 5000)["code"],
         "capability_unsupported"
     );
-    assert_eq!(upstream.calls.load(Ordering::SeqCst), 15);
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 21);
+    // Publish four complete pages (100 locators), then a further 32. The
+    // original song must no longer carry a usable locator on this socket.
+    let mut cursor = Value::Null;
+    for id in 11..=15 {
+        upstream
+            .mode
+            .store(if id == 15 { 10 } else { 9 }, Ordering::SeqCst);
+        let body = if cursor.is_null() {
+            json!({"itemId":root})
+        } else {
+            json!({"itemId":root,"after":cursor})
+        };
+        let page = app_call(&mut client, id, "library.children", body, 5000);
+        let expected = if id == 14 { 4 } else { 32 };
+        assert_eq!(
+            page["body"]["detailItemIds"].as_array().unwrap().len(),
+            expected
+        );
+        cursor = page["body"]["nextCursor"].clone();
+    }
+    assert_eq!(
+        app_call(&mut client, 16, "library.detail", request, 5000)["code"],
+        "not_found"
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 41);
 }
 
 #[test]

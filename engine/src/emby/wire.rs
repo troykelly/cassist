@@ -140,7 +140,22 @@ macro_rules! dto {
     };
 }
 dto!(Entry {});
-dto!(AudioDetail { overview: Option<String>, });
+// Ignore all fields unrelated to direct display and physical membership;
+// in particular do not materialize playback variants or progress.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct AudioDetail {
+    id: Id,
+    server_id: Option<Id>,
+    name: Option<String>,
+    #[serde(rename = "Type")]
+    kind: Option<ItemKind>,
+    is_folder: Option<bool>,
+    parent_id: Option<Id>,
+    media_type: Option<MediaType>,
+    run_time_ticks: Option<i64>,
+    overview: Option<String>,
+}
 dto!(Detail {
     overview: Option<String>,
     album: Option<String>,
