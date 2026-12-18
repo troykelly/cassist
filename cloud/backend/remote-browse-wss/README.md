@@ -66,22 +66,34 @@ synchronous callback. No polling, renewals, timers, background work or quota
 changes. Real issuer, private codecs, Cloudflare eviction semantics and quota
 integration remain unqualified here.
 
-**Topology:** The physical per-registration owner retains one engine and isolated
-socket/projection/backlog limits. Tenant-wide quota remains independent. External
-tenant serialization and a coordinated revocation barrier (or fail-closed owners)
-are prerequisites to claiming tenant-wide completion. Receiving one local ack
-or broadcasting asynchronous invalidations is not an instant cross-owner revoke.
-A tenant-local send owner could serialize quota, updates and delivery without
-a cross-object fence, but couples engine capacity and failure. It would require
-an ADR, strict per-engine sharding and measured tenant density before changing
-the physical registration-owner contract.
+**Topology:** The original standalone authority is a single-registration
+fixture, not a second production path. The [tenant authority ADR](../../../docs/tenant-remote-authority.md)
+supersedes its physical topology. The private `tenant.mjs` composition keeps
+one paid projection and up to four independent registration slots in the same
+SQLite database and DO runtime. Registration snapshots omit `paid` and bind
+new app leases to the paid projection generation. That generation is the
+revision at the most recent effective change of eligibility or expiry; do not
+use the latest ordering revision as a substitute. Trusted callers supply a
+fixed verified roster and independently fenced allocation. The supplied
+revision must order complete verified entitlement projections, not unordered
+provider timestamps. The host must supply a nondecreasing trusted clock even
+across eviction; local checks additionally reject observed rollback.
+
+The tenant wrapper takes one keyed parent read and one keyed registration read
+when both are first needed. Hot messages add no authority SQL; a distinct
+verified paid update advances one row (even if equivalent terms advance the
+ordering revision), and exact replay writes none. Tenant revocation rechecks
+the bounded active roster synchronously, without cross-DO calls or child row
+writes; on cold recovery only registrations with recoverable sockets need
+child reads. All counts are local statements/runtime events, not billed rows.
+There is no public route, provider integration, or protected quota/cache path.
 
 ## Cost and recovery checks
 
 The server uses `ctx.acceptWebSocket` for both legs, no outbound sockets, durable socket records, timers, alarms, heartbeats, polling, or autonomous reconnect/replay. Idle reinitialization rebuilds bounded socket indexes from role tags and socket attachments only on an event. The constructor performs no lookup. Versioned attachments carry routing hints, expiry and replay fences only (app ID high-water, private engine ticket high-water represented by its next value, and an app pending marker); do not store credentials, codec payloads, cursor, or pending request/result correlation. Idle eviction preserves completed sessions without reconnect. Unexpected eviction with lost in-flight work closes the affected app sockets and never reissues a read. Existing unrelated idle sockets can continue only under fresh authority. Engine disconnect fences all app sockets. App in-flight cap is one, further bounded by registration/controller caps. Cancel, timeout and socket loss detach local correlation without replay. No timer is scheduled for late messages; expiry is checked on meaningful events, so clients enforce their own deadline even when no terminal event is possible. Engine operations must obey bounded forwarded deadlines and cancellation by detachment; no long-lived background work.
 
 ```sh
-node --test --test-forbid-only cloud/backend/remote-browse-wss/{relay,authority}.test.mjs
+node --test --test-forbid-only cloud/backend/remote-browse-wss/{relay,authority,tenant}.test.mjs
 ```
 
 Synthetic counters cover idle no-I/O, simulated evictions and reconnects, per-read authority/dispatch/release, attachment work, no storage, and no duplicate authority or sends for stale replies. Attachment serialization is runtime metadata, not an asserted billed database operation. No dollar savings are claimed without a representative workload and measured pricing inputs.
