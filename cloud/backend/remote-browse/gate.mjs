@@ -53,7 +53,7 @@ function binding(state, request, now) {
 
 // A lookup is not permission to decrypt. Re-open on any invalidation. The
 // adapter must supply fresh state under its revocation fence at each step.
-export async function openLookup(input, state, key, now) {
+export async function openLookup(input, state, key, now, installPrivate) {
   const request = lookupRequest(input);
   if (!request) return null;
   const scope = binding(state, request, now);
@@ -67,7 +67,7 @@ export async function openLookup(input, state, key, now) {
 
   // Values from an authenticated cache descriptor, or exactly null on miss.
   // No fallback to miss on a mismatched object, invalid tag or stale metadata.
-  async function start(record, live, at, descriptorKey) {
+  async function start(record, live, at, descriptorKey, bridge) {
     if (closed) return null;
     closed = true;
     if (at < last || !same(live, at)) return null;
@@ -100,9 +100,10 @@ export async function openLookup(input, state, key, now) {
     let busy = false;
     let failed = false;
     let decoding = null;
+    let staged = null;
     function abort() {
       failed = true;
-      pending = retained = null;
+      pending = retained = staged = null;
       decoding?.abort();
       return false;
     }
@@ -113,7 +114,7 @@ export async function openLookup(input, state, key, now) {
       return true;
     }
     function challenge(snapshot, when) {
-      if (busy || failed || pending || !phases.length || !current(snapshot, when)) {
+      if (busy || failed || pending || staged || !phases.length || !current(snapshot, when)) {
         abort();
         return null;
       }
@@ -135,9 +136,12 @@ export async function openLookup(input, state, key, now) {
         const phase = expected.phase;
         const incoming = phase === 'fill' || (hit && phase === 'release');
         if (!incoming && body !== undefined) return abort();
-        const owned = incoming ? copyBody(body) : retained;
+        const privateRead = bridge && hit && phase === 'release';
+        if (privateRead && body !== undefined) return abort();
+        const owned = incoming ? (privateRead ? bridge.takeDecoded() : copyBody(body)) : retained;
         if (incoming) {
-          if (!owned || (request.op !== 'thumbnail' && !parsePage(owned, request))) return abort();
+          if (!owned || !owned.byteLength || owned.byteLength > MAX_BODY ||
+              (request.op !== 'thumbnail' && !parsePage(owned, request))) return abort();
           if (await digestOf(owned) !== proof.digest || failed) return abort();
           if (request.op === 'thumbnail') {
             decoding = new AbortController();
@@ -152,7 +156,7 @@ export async function openLookup(input, state, key, now) {
           const mac = await crypto.subtle.sign('HMAC', descriptorKey, descriptorInput(data, scope));
           descriptor = Object.freeze({ ...data, tag: Array.from(new Uint8Array(mac), b => b.toString(16).padStart(2, '0')).join('') });
         }
-        if (incoming && (body.byteLength !== owned.byteLength ||
+        if (incoming && !privateRead && (body.byteLength !== owned.byteLength ||
             owned.some((byte, n) => byte !== body[n]))) return abort();
         // The only retained copy stays private and unmodified until release.
         // Each subsequent confirms() independently binds the new proof to
@@ -161,12 +165,24 @@ export async function openLookup(input, state, key, now) {
           digest = proof.digest;
           retained = owned;
         }
-        const handoff = phase === 'publish' ? new Uint8Array(owned) : phase === 'release' ? owned : null;
         if (phase === 'release') retained = null;
-        const { snapshot, when } = read();
-        if (failed || !current(snapshot, when)) return abort();
-        if (descriptor && descriptor.expiresAt > snapshot.validUntil) return abort();
-        if (decide(phase, handoff, snapshot, descriptor) !== true || failed) return abort();
+        const commit = (snapshot, when) => {
+          if (failed || !current(snapshot, when) || (descriptor && descriptor.expiresAt > snapshot.validUntil)) return false;
+          if (bridge && phase === 'publish') {
+            // The private bridge owns the alias; no plaintext enters a port.
+            staged = descriptor;
+            return bridge.prepare(owned, descriptor) === true && !failed;
+          }
+          const handoff = phase === 'publish' ? new Uint8Array(owned) : phase === 'release' ? owned : null;
+          const decided = bridge ? decide(phase, handoff, snapshot, descriptor, when) : decide(phase, handoff, snapshot, descriptor);
+          return decided === true && !failed;
+        };
+        if (bridge) {
+          if (bridge.fence(commit) !== true) return abort();
+        } else {
+          const { snapshot, when } = read();
+          if (!commit(snapshot, when)) return abort();
+        }
         return true;
       } catch {
         return abort();
@@ -175,7 +191,16 @@ export async function openLookup(input, state, key, now) {
         busy = false;
       }
     }
-    return Object.freeze({ challenge, accept, cancel: abort });
+    function finishPublish(descriptor, snapshot, when) {
+      if (failed || busy || !staged || staged !== descriptor || !current(snapshot, when) ||
+          descriptor.expiresAt > snapshot.validUntil) return abort();
+      staged = null;
+      return true;
+    }
+    return Object.freeze({ challenge, accept, cancel: abort, ...(bridge ? {
+      check: (snapshot, when) => !failed && current(snapshot, when), finishPublish,
+    } : {}) });
   }
-  return Object.freeze({ index, start });
+  installPrivate?.(Object.freeze({ sameScope: (live, at) => at >= now && same(live, at), start }));
+  return Object.freeze({ index, start: (record, live, at, descriptorKey) => start(record, live, at, descriptorKey) });
 }
