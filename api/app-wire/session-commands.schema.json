@@ -1,0 +1,198 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.cassist.invalid/api/app-wire/session-commands.schema.json",
+  "title": "Cassist optional direct session command bindings",
+  "$defs": {
+    "command": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "../v1/openapi.json#/components/schemas/Id"
+        },
+        "ifMatch": {
+          "$ref": "../v1/openapi.json#/components/schemas/RevisionTag"
+        },
+        "idempotencyKey": {
+          "$ref": "../v1/openapi.json#/components/schemas/IdempotencyKey"
+        },
+        "command": {
+          "$ref": "../v1/openapi.json#/components/schemas/Command"
+        }
+      },
+      "required": [
+        "sessionId",
+        "ifMatch",
+        "idempotencyKey",
+        "command"
+      ],
+      "additionalProperties": false
+    },
+    "positionSession": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "../v2/openapi.json#/components/schemas/Id"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "additionalProperties": false
+    },
+    "positionSessionResult": {
+      "type": "object",
+      "properties": {
+        "revision": {
+          "$ref": "../v2/openapi.json#/components/schemas/RevisionTag"
+        },
+        "session": {
+          "$ref": "../v2/openapi.json#/components/schemas/Session"
+        }
+      },
+      "required": [
+        "revision",
+        "session"
+      ],
+      "additionalProperties": false
+    },
+    "positionOptions": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "../v2/openapi.json#/components/schemas/Id"
+        },
+        "entryId": {
+          "$ref": "../v2/openapi.json#/components/schemas/Id"
+        },
+        "chapterId": {
+          "$ref": "../v2/openapi.json#/components/schemas/Id"
+        }
+      },
+      "required": [
+        "sessionId",
+        "entryId"
+      ],
+      "additionalProperties": false
+    },
+    "positionOptionsResult": {
+      "$ref": "../v2/openapi.json#/components/schemas/PositionOptions"
+    },
+    "playAtPosition": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "../v2/openapi.json#/components/schemas/Id"
+        },
+        "ifMatch": {
+          "$ref": "../v2/openapi.json#/components/schemas/RevisionTag"
+        },
+        "idempotencyKey": {
+          "$ref": "../v2/openapi.json#/components/schemas/IdempotencyKey"
+        },
+        "command": {
+          "$ref": "../v2/openapi.json#/components/schemas/StartCommand"
+        }
+      },
+      "required": [
+        "sessionId",
+        "ifMatch",
+        "idempotencyKey",
+        "command"
+      ],
+      "additionalProperties": false
+    },
+    "commandAccepted": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "accepted"
+        },
+        "receipt": {
+          "type": "object",
+          "properties": {
+            "sessionId": {
+              "$ref": "../v1/openapi.json#/components/schemas/Id"
+            },
+            "revision": {
+              "$ref": "../v1/openapi.json#/components/schemas/RevisionTag"
+            },
+            "cursor": {
+              "$ref": "../v1/openapi.json#/components/schemas/Cursor"
+            }
+          },
+          "required": [
+            "sessionId",
+            "revision",
+            "cursor"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "outcome",
+        "receipt"
+      ],
+      "additionalProperties": false
+    },
+    "positionAccepted": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "accepted"
+        },
+        "receipt": {
+          "$ref": "../v2/openapi.json#/components/schemas/StartReceipt"
+        }
+      },
+      "required": [
+        "outcome",
+        "receipt"
+      ],
+      "additionalProperties": false
+    },
+    "commandRejected": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "rejected"
+        },
+        "code": {
+          "enum": [
+            "stale_revision",
+            "invalid_state",
+            "idempotency_conflict",
+            "write_in_flight",
+            "position_proof_invalid",
+            "position_evidence_changed",
+            "selection_changed"
+          ]
+        }
+      },
+      "required": [
+        "outcome",
+        "code"
+      ],
+      "additionalProperties": false
+    },
+    "commandResult": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/commandAccepted"
+        },
+        {
+          "$ref": "#/$defs/commandRejected"
+        }
+      ]
+    },
+    "playAtPositionResult": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/positionAccepted"
+        },
+        {
+          "$ref": "#/$defs/commandRejected"
+        }
+      ]
+    }
+  }
+}
