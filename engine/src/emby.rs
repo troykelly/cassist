@@ -213,6 +213,49 @@ pub struct Detail {
     pub variants: Vec<Variant>,
 }
 
+/// A direct Audio child admitted using the physical parent, not a virtual
+/// membership edge. Both references belong to the same configured client.
+#[derive(Clone)]
+pub(crate) struct DirectAudio {
+    root: ItemRef,
+    item: ItemRef,
+}
+
+pub(crate) struct AudioDisplay {
+    pub(crate) title: Option<String>,
+    pub(crate) overview: Option<String>,
+    pub(crate) runtime_ticks: Option<u64>,
+}
+
+impl DirectAudio {
+    pub(crate) fn from_child(root: &ItemRef, item: &Item) -> Option<Self> {
+        let reference = &item.reference;
+        (matches!(root.kind, ItemKind::Folder | ItemKind::CollectionFolder)
+            && root.container
+            && root.search_root.as_deref() == Some(&root.id)
+            && Arc::ptr_eq(&root.scope, &reference.scope)
+            && reference.kind == ItemKind::Audio
+            && !reference.container
+            && matches!(item.media_type, None | Some(MediaType::Audio))
+            && item.parent_id.as_ref() == Some(&root.id)
+            && root.id != reference.id
+            && !["latest", "resume", "root"]
+                .iter()
+                .any(|id| reference.id.as_str().eq_ignore_ascii_case(id)))
+        .then(|| Self {
+            root: root.clone(),
+            item: reference.clone(),
+        })
+    }
+
+    pub(crate) fn root_id(&self) -> &Id {
+        &self.root.id
+    }
+    pub(crate) fn item_id(&self) -> &Id {
+        &self.item.id
+    }
+}
+
 pub struct Chapter {
     pub index: Option<u32>,
     pub name: Option<String>,
@@ -590,6 +633,43 @@ impl Client {
             detail.item.reference.verified_series = Some(series.clone());
         }
         Ok(detail)
+    }
+
+    pub(crate) async fn direct_audio_detail(
+        &self,
+        target: &DirectAudio,
+    ) -> Result<AudioDisplay, Error> {
+        self.check_ref(&target.root, true)?;
+        self.check_ref(&target.item, false)?;
+        let _permit = self.enter()?;
+        tokio::time::timeout(self.wait, async {
+            self.check_identity().await?;
+            let mut views = self.user_route(&["Views"]);
+            views
+                .query_pairs_mut()
+                .append_pair("IncludeExternalContent", "false");
+            let views: wire::Envelope = self.get(&views, &self.token, MAX_BODY).await?;
+            if usize::try_from(views.total_record_count).ok() != Some(views.items.len()) {
+                return Err(Error::CatalogChanged);
+            }
+            wire::validate_items(&views.items, &self.server)?;
+            if !views
+                .items
+                .iter()
+                .any(|root| root.id == target.root.id && root.kind == Some(target.root.kind))
+            {
+                return Err(Error::Scope);
+            }
+            let mut url = self.user_route(&["Items", target.item.id.as_str()]);
+            url.query_pairs_mut()
+                .append_pair("Fields", "ParentId,Overview")
+                .append_pair("EnableImages", "false")
+                .append_pair("EnableUserData", "false");
+            let detail: wire::AudioDetail = self.get(&url, &self.token, MAX_BODY).await?;
+            detail.project(self, target)
+        })
+        .await
+        .map_err(|_| Error::Transport(url_source::Error::Timeout))?
     }
 
     fn check_ref(&self, item: &ItemRef, container: bool) -> Result<(), Error> {
