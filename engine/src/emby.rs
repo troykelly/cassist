@@ -17,6 +17,12 @@ use url::Url;
 use crate::url_source::{self, HttpsTrust, OriginRule, PrivateHeaders};
 
 mod wire;
+// Metadata prerequisite, deliberately not wired to LAN selection or playback.
+#[allow(
+    dead_code,
+    reason = "private original-audio prerequisite until body and owner qualification"
+)]
+mod original;
 
 const MAX_BODY: u64 = 1024 * 1024;
 const MAX_IDENTITY_BODY: u64 = 16 * 1024;
@@ -644,22 +650,7 @@ impl Client {
         let _permit = self.enter()?;
         tokio::time::timeout(self.wait, async {
             self.check_identity().await?;
-            let mut views = self.user_route(&["Views"]);
-            views
-                .query_pairs_mut()
-                .append_pair("IncludeExternalContent", "false");
-            let views: wire::Envelope = self.get(&views, &self.token, MAX_BODY).await?;
-            if usize::try_from(views.total_record_count).ok() != Some(views.items.len()) {
-                return Err(Error::CatalogChanged);
-            }
-            wire::validate_items(&views.items, &self.server)?;
-            if !views
-                .items
-                .iter()
-                .any(|root| root.id == target.root.id && root.kind == Some(target.root.kind))
-            {
-                return Err(Error::Scope);
-            }
+            self.check_direct_root(target).await?;
             let mut url = self.user_route(&["Items", target.item.id.as_str()]);
             url.query_pairs_mut()
                 .append_pair("Fields", "ParentId,Overview")
@@ -670,6 +661,26 @@ impl Client {
         })
         .await
         .map_err(|_| Error::Transport(url_source::Error::Timeout))?
+    }
+
+    async fn check_direct_root(&self, target: &DirectAudio) -> Result<(), Error> {
+        let mut views = self.user_route(&["Views"]);
+        views
+            .query_pairs_mut()
+            .append_pair("IncludeExternalContent", "false");
+        let views: wire::Envelope = self.get(&views, &self.token, MAX_BODY).await?;
+        if usize::try_from(views.total_record_count).ok() != Some(views.items.len()) {
+            return Err(Error::CatalogChanged);
+        }
+        wire::validate_items(&views.items, &self.server)?;
+        if !views
+            .items
+            .iter()
+            .any(|root| root.id == target.root.id && root.kind == Some(target.root.kind))
+        {
+            return Err(Error::Scope);
+        }
+        Ok(())
     }
 
     fn check_ref(&self, item: &ItemRef, container: bool) -> Result<(), Error> {
