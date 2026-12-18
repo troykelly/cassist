@@ -12,3 +12,10 @@ messages. Test rejection, offline fallback and revocation. Isolate tenants and
 staff roles. Verify Stripe webhook signatures and replay handling; never trust
 client entitlement claims. Keep telemetry separate from registration and billing.
 Use local Worker tests and Stripe test mode, never production as a fixture.
+
+Use the [Durable Objects WebSocket Hibernation API](../docs/ws-routing.md)
+for remote app connections. Reauthorise on wake and at every operation. Never
+depend on in-memory socket state, mirror LAN activity or route playback here.
+Use event-driven delivery instead of cloud polling wherever possible. No
+periodic wake, idle database refresh or gratuitous heartbeat. SSE is for
+appropriate non-app consumers only; never use it to keep a Durable Object awake.

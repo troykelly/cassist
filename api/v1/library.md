@@ -5,6 +5,8 @@ or a claim of provider parity. It applies to authenticated Android, touch and TV
 controllers without an account, internet entitlement or cloud dependency. Use
 the [paired TLS connection and current bearer authority](README.md#bootstrap-and-authority)
 for every call, including artwork. Use only the paired engine origin.
+For app clients, map these semantics to [mandatory local WSS](../../docs/ws-routing.md);
+HTTP examples are not an alternative app wire, even for thumbnails.
 
 ## Browse, detail and continue listening
 
