@@ -13,6 +13,75 @@ Use a single adapter instance per tenant/environment owner. The private authorit
 
 The object port exposes `putOnce(path, envelope, {ifAbsent:true,signal}) → committed | provablyNoWrite | unknown`, `getExact(path,{signal}) → {kind:'stream',size,body} | absent | unavailable`, and `deleteExact(path,{signal}) → definitelyAbsent | unknown` (outcome objects carry `kind`). Rejected or interrupted writes are ambiguous. It must enforce per-attempt immutability and no overlapping late provider work beyond admitted limits. Work that arrives after a local wait is abandoned cannot publish. Late GET bodies are cancelled. An in-flight operation has a one-shot wait cap of at most five seconds (cleanup has its own bounded wait); no timer is scheduled while idle. Two foreground slots include pre-reservation crypto/verification; one deletion wait, zero application queue. These bound local waiting/working memory, not provider I/O that ignores cancellation.
 
+## Optional headless scheduled lifecycle
+
+`ArtworkIndex(storage, alarm)` opts into an owner-local lifecycle. The trusted
+port has `transactionSync(fn)`, `peek()` and `replace(absoluteMsOrNull)`; it
+**must** durably commit or roll back the SQLite statements and alarm intent
+together. The local test uses an actual SQLite alarm row in the same savepoint.
+No Worker `setAlarm` binding or claim about atomic provider alarm semantics is
+made. A non-atomic adapter, stale independently writable projection or detached
+best-effort alarm write would be incorrect and is not supported. The owner
+must prove lifecycle delivery/retry after crash and externally fence the
+namespace on restore. The trusted provisioning path runs `initializeLifecycle`
+once for a verified virgin, empty owner following index initialization; never
+infer virgin status from missing SQL or switch live owners between modes. No
+constructor/wake DDL or automatic repair of lost lifecycle work. Existing
+unscheduled fixtures keep their legacy interface; do not mix scheduled and
+legacy handles over the same database.
+
+An enabled storage instance requires `expiry.fence(namespace,keyGeneration,
+action)` to synchronously check live ownership (including restore/namespace
+fencing) and supply trusted absolute time. This is cleanup authorization, not
+viewer rights: retired immutable attempts may require cleanup after viewer
+revocation. Invalidation takes the current generation and trusted `now`.
+The sole owner installs the earliest committed alarm before any PUT can begin;
+published earlier expiry shortens it, and generation invalidation advances it
+without scanning descriptors. Equal/later additions don't write the alarm.
+Foreground warm reads never touch the work queue or alarm. Trusted no-write
+proof can atomically abandon a state-0 reservation; known committed denial
+retires into the scheduled queue. Unknown writes still consume all capacity.
+
+The private `expire(signal)` handler claims at most 32 work records and starts
+at most eight sequential exact deletions within its five-second wait budget.
+It processes three bounded indexed heads (stale active generation, current
+active expiry, retired retry), comparing effective deadlines. Every selected
+committed object is first retired and its next retry deadline durably armed
+before awaiting DELETE; the retry delay starts at six seconds (longer than
+the local wait) and doubles to a five-minute cap. Expected unknown/failed
+deletions don't throw away this deadline or block other candidates. Runtime
+delivery consumes an alarm, and an unexpected failure before a reconciled
+claim must be retried or recovered by the qualified alarm runtime, never
+acknowledged as progress. Cancellation, early/duplicate delivery and concurrent
+owner mutations are not deletion receipts. Only exact definitely-absent
+acknowledgement under a fresh owner fence refunds bytes and object count.
+No stale-generation receipt operates on a new attempt. State-0 due/stale
+work is removed from the schedulable queue without changing any quota or
+descriptor; it is a charged quarantine, not a completed purge. A still-running
+writer with definitive quiescence evidence may retire that exact row or prove
+no write; a restarted writer cannot assume it. No HEAD, LIST, or PUT retry.
+
+Cost statement model (excludes owner authentication, actual provider metadata
+charges and the alarm port's own transaction operations): reservation adds
+one work-row INSERT and its active partial index entry, one alarm comparison
+and a write only if earlier; equal-expiry publish adds one exact work SELECT,
+not an index rewrite; shorter publish adds one work UPDATE and index-key
+change. Invalidation adds one bounded head query + alarm comparison, not a
+table rewrite. Each delete claim reads budget, the three indexed heads
+(one UNION statement), and exact descriptor, updates work retry (and retires
+state 1 once), then checks the three heads to reconcile the alarm. Exact refund
+deletes work in addition to descriptor/budget writes, then reads budget and
+recomputes the heads only if the removed entry could be earliest. A final
+no-work claim can read budget + heads once, but
+does not write/re-arm an unchanged alarm. No empty sweep or idle cadence:
+when no schedulable rows remain, the alarm is null even if quarantine remains.
+Physical cleanup outage may exceed the strict 15-minute serve deadline;
+provider quiescence/restore, retry liveness, actual rows read/written, alarm
+and storage billing, accrued purge age and correlated owner density must be
+qualified before launch. A charged quarantine is an unresolved launch blocker,
+not evidence the data expired physically; report aggregate state only on existing
+events, not via periodic reporting or exposed identities.
+
 ## Envelope, custody and cost
 
 Version 1 is a byte of version, 12 bytes of unique IV, and AES-256-GCM ciphertext with a 16-byte tag. The canonical associated data binds domain/version, opaque tenant/environment namespace, key generation, cache epoch, attempt, exact scope-keyed index, and all signed descriptor fields. Max 65,536 B plaintext, 65,565 B stored, and 66,589 B charged including the 1 KiB descriptor budget. The 64 MiB owner quota permits at most 1,007 such full charges, also subject to the 1,024 object limit and two reserved fills. No TTL refresh, optimistic refund or server-side plaintext cache. Per-operation staged/decoded buffers are bounded; crypto implementation scratch/provider chunk allocations and worst-case runtime still need measurement.

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { ArtworkIndex } from '../artwork-index/index.mjs';
+import { ArtworkIndex, expiryHead } from '../artwork-index/index.mjs';
 import { ArtworkStorage, ENVELOPE_OVERHEAD, MAX_CIPHERTEXT } from './storage.mjs';
 
 const hex = number => number.toString(16).padStart(64, '0');
@@ -15,14 +15,29 @@ const digest = async bytes => Buffer.from(await crypto.subtle.digest('SHA-256', 
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return {promise, resolve}; };
 const run = () => new Promise(resolve => setImmediate(resolve));
 
-async function fixture() {
+async function fixture({scheduled=false}={}) {
   const db = new DatabaseSync(':memory:');
-  const sql = {sql:{exec:(query,...args) => ({toArray:() => db.prepare(query).all(...args)})}, transactionSync(fn) {
+  const statements = [], alarms = [];
+  let failArm = false;
+  const sql = {sql:{exec:(query,...args) => ({toArray:() => {
+    statements.push(query); return db.prepare(query).all(...args);
+  }})}, transactionSync(fn) {
     db.exec('SAVEPOINT owner');
     try { const result = fn(); db.exec('RELEASE owner'); return result; }
     catch (error) { db.exec('ROLLBACK TO owner; RELEASE owner'); throw error; }
   }};
-  const index = new ArtworkIndex(sql); index.initialize();
+  const alarm = scheduled ? {
+    transactionSync:sql.transactionSync,
+    peek:()=>db.prepare('SELECT due FROM fixture_alarm').get().due,
+    replace(due) {
+      db.prepare('UPDATE fixture_alarm SET due=?').run(due); alarms.push(due);
+      if (failArm) throw Error('synthetic alarm transaction failure');
+    },
+  } : null;
+  if (alarm) db.exec('CREATE TABLE fixture_alarm(due INTEGER); INSERT INTO fixture_alarm VALUES(NULL)');
+  const index = new ArtworkIndex(sql,alarm); index.initialize();
+  if (alarm) index.initializeLifecycle();
+  statements.length=0;
   const cache = new Map(), calls = [];
   const objects = {
     async putOnce(path, bytes, condition) {
@@ -42,11 +57,17 @@ async function fixture() {
   const fence = (binding, action) => state.allow && binding.generation === index.usage().generation ? action(state) : undefined;
   const binding = {index:hex(1),generation:1,namespace:hex(20),keyGeneration:hex(30),validUntil:10000};
   const descriptor = {index:binding.index,digest:await digest(text),tag:hex(2),createdAt:100,expiresAt:300};
-  const compose = overrides => new ArtworkStorage({index,objects,namespace:binding.namespace,keyGeneration:binding.keyGeneration,custody,...overrides});
+  let owner = true;
+  const compose = overrides => new ArtworkStorage({index,objects,namespace:binding.namespace,keyGeneration:binding.keyGeneration,custody,
+    expiry:alarm && {fence(namespace,keyGeneration,act) {
+      if (owner && namespace===binding.namespace && keyGeneration===binding.keyGeneration) act(state.now);
+    }},...overrides});
   const service = compose();
   const stage = extras => service.stage({binding,descriptor,bytes:text,fence,verify,...extras});
   const look = () => service.lookup(binding,fence);
-  return {db,index,cache,calls,objects,key,custody,state,fence,binding,descriptor,compose,service,stage,look};
+  return {db,index,cache,calls,objects,key,custody,state,fence,binding,descriptor,compose,service,stage,look,statements,alarms,alarm,
+    restart:()=>compose({index:new ArtworkIndex(sql,alarm)}), failArm:v=>{failArm=v;}, owner:v=>{owner=v;},
+    consumeWake:()=>db.exec('UPDATE fixture_alarm SET due=NULL')};
 }
 
 test('cold reserves before PUT, publishes one exact ciphertext, and warm uses one GET', async () => {
@@ -129,6 +150,27 @@ test('pre-PUT denial or proved no-write refunds with no fake deletion receipt', 
   assert.equal((await f.stage()).kind,'unavailable');
   assert.deepEqual(f.calls.map(x=>x[0]),['put']);
   assert.equal(f.index.usage().bytes,0);
+});
+
+test('earlier publish and failed invalidate/claim are atomic; no late alarm moves earlier work', async () => {
+  const f=await fixture({scheduled:true});
+  const h=f.index.reserve({index:f.binding.index,generation:1,now:100,rightsUntil:450,maxStoredBytes:30});
+  assert.equal(f.alarm.peek(),450);
+  f.failArm(true);
+  assert.throws(()=>f.index.publish(h,f.descriptor,30,100));
+  assert.equal(f.alarm.peek(),450); assert.equal(f.index.usage().fills,1);
+  f.failArm(false);
+  assert.equal(f.index.publish(h,f.descriptor,30,100),true);
+  assert.equal(f.alarm.peek(),300);
+  f.failArm(true);
+  assert.throws(()=>f.index.invalidate(1,110));
+  assert.equal(f.index.usage().generation,1); assert.equal(f.alarm.peek(),300);
+  f.state.now=300; f.consumeWake();
+  await assert.rejects(f.restart().expire());
+  assert.equal(f.index.attemptState(h),1); assert.equal(f.alarm.peek(),null); assert.deepEqual(f.calls,[]);
+  f.failArm(false); // Explicit replay by the modeled alarm runtime after handler failure.
+  assert.equal((await f.restart().expire()).deleted,1);
+  assert.equal(f.alarm.peek(),null);
 });
 
 test('warm rejects absent, tampered, too large and falsely announced streams without refill', async () => {
@@ -226,4 +268,115 @@ test('wall timeout cancels a stalled actual stream and never consumes partial da
     consume(){ assert.fail('partial stream'); }});
   assert.equal(read.kind,'unavailable');
   assert.equal(cancelled,true);
+});
+
+test('scheduled expiry couples reservation and alarm rollback before any PUT; warm is unchanged', async () => {
+  const f=await fixture({scheduled:true});
+  assert.equal(f.alarm.peek(),null);
+  const failed=f.stage(); f.failArm(true);
+  assert.equal((await failed).kind,'unavailable');
+  assert.equal(f.alarm.peek(),null);
+  assert.equal(f.index.usage().objects,0);
+  assert.deepEqual(f.calls,[]);
+  f.failArm(false); f.alarms.length=0;
+  const put=f.objects.putOnce;
+  f.objects.putOnce=(...args)=>{ assert.equal(f.alarm.peek(),300); return put(...args); };
+  assert.equal((await f.stage()).kind,'published');
+  assert.deepEqual(f.alarms,[300]);
+  f.statements.length=0;
+  const record=f.look().record;
+  assert.equal((await f.service.read({binding:f.binding,record,fence:f.fence,verify,consume:()=>true})).kind,'consumed');
+  assert.ok(f.statements.every(q=>!q.includes('art_work')));
+  assert.deepEqual(f.alarms,[300]);
+  f.state.now=299;
+  assert.deepEqual(await f.service.expire(),{examined:0,deleted:0,quarantined:0});
+  assert.deepEqual(f.alarms,[300]);
+  f.state.now=300;
+  assert.equal(f.look().kind,'blocked');
+  f.consumeWake();
+  assert.deepEqual(await f.restart().expire(),{examined:1,deleted:1,quarantined:0});
+  assert.equal(f.alarm.peek(),null);
+  assert.deepEqual(f.calls.map(x=>x[0]),['put','get','delete']);
+  assert.equal(f.index.usage().bytes,0);
+  const changes=f.alarms.length;
+  await f.restart().expire(); assert.equal(f.alarms.length,changes);
+});
+
+test('restart quarantines ambiguous late PUT and exact known no-write can abandon without DELETE', async () => {
+  const f=await fixture({scheduled:true});
+  f.objects.putOnce=async path=>{f.calls.push(['put',path]);return unknown;};
+  assert.equal((await f.stage()).kind,'unavailable');
+  f.state.now=300; f.consumeWake();
+  assert.deepEqual(await f.restart().expire(),{examined:1,deleted:0,quarantined:1});
+  assert.equal(f.alarm.peek(),null);
+  const charged=f.index.usage();
+  f.cache.set(f.calls[0][1],text); // synthetic late completion after quarantine
+  await f.restart().expire();
+  assert.deepEqual(f.index.usage(),charged);
+  assert.equal(charged.fills,1);
+  assert.deepEqual(f.calls.map(x=>x[0]),['put']);
+  const another={...f.binding,index:hex(42)};
+  f.objects.putOnce=async()=>({kind:'provablyNoWrite'});
+  assert.equal((await f.stage({binding:another,descriptor:{...f.descriptor,index:another.index,createdAt:300,expiresAt:500}})).kind,'unavailable');
+  assert.deepEqual(f.index.usage(),charged);
+  assert.equal(f.alarm.peek(),null);
+});
+
+test('bounded stale and current work makes progress alongside persistently failing deletions', async () => {
+  const f=await fixture({scheduled:true});
+  const plans=f.db.prepare(`EXPLAIN QUERY PLAN ${expiryHead}`).all(2,2,250).map(r=>r.detail);
+  assert.equal(plans.filter(x=>x.includes('SEARCH art_work USING COVERING INDEX art_work_active')).length,2);
+  assert.ok(plans.some(x=>x.includes('SCAN art_work USING COVERING INDEX art_work_retry')));
+  function fill(n,g,expiry) {
+    const descriptor={...f.descriptor,index:hex(n),expiresAt:expiry};
+    const handle=f.index.reserve({index:descriptor.index,generation:g,now:100,rightsUntil:expiry,maxStoredBytes:30});
+    assert.ok(handle); assert.equal(f.index.publish(handle,descriptor,30,100),true); return handle;
+  }
+  const first=fill(100,1,250);
+  for (let n=101;n<136;n++) fill(n,1,250);
+  assert.deepEqual(f.alarms,[250]); // equal earliest is not re-armed
+  f.state.now=110;
+  assert.equal(f.index.invalidate(1,110),true);
+  assert.equal(f.alarm.peek(),110);
+  fill(200,2,240);
+  f.state.now=250;
+  const calls=[];
+  f.objects.deleteExact=async path=>{calls.push(path);return path.endsWith(first.attempt)?unknown:absent;};
+  for (let n=0;n<5;n++) {
+    f.consumeWake();
+    const r=await f.restart().expire(); assert.ok(r.examined<=8);
+  }
+  assert.equal(new Set(calls).size,37);
+  assert.equal(calls.length,37);
+  assert.equal(f.index.usage().objects,1);
+  assert.equal(f.alarm.peek(),6250);
+  f.state.now=6250; f.consumeWake(); await f.restart().expire();
+  assert.equal(f.alarm.peek(),18250);
+  assert.equal(f.index.usage().objects,1);
+});
+
+test('retry is durable before provider await; cancellation or stale owner cannot refund', async () => {
+  for (const kind of ['cancel','owner','clock','generation']) {
+    const f=await fixture({scheduled:true}); assert.equal((await f.stage()).kind,'published');
+    f.state.now=300; f.consumeWake();
+    const stop=new AbortController(), late=deferred(), called=deferred();
+    f.objects.deleteExact=path=>{called.resolve(path); return late.promise;};
+    const current=f.restart(), cleaning=current.expire(stop.signal);
+    const path=await called.promise;
+    assert.equal(f.alarm.peek(),6300);
+    if (kind==='cancel') stop.abort();
+    if (kind==='owner') f.owner(false);
+    if (kind==='clock') f.state.now=299;
+    if (kind==='generation') assert.equal(f.index.invalidate(1,300),true);
+    late.resolve(absent);
+    const r=await cleaning;
+    assert.equal(r.deleted,kind==='generation'?1:0); // immutable exact old path, not replacement
+    if (kind!=='generation') {
+      assert.equal(f.index.usage().objects,1);
+      f.owner(true); f.state.now=6300; f.consumeWake();
+      f.objects.deleteExact=async candidate=>{assert.equal(candidate,path);return absent;};
+      assert.equal((await f.restart().expire()).deleted,1);
+    }
+    assert.equal(f.index.usage().objects,0);
+  }
 });

@@ -95,7 +95,8 @@ async function readExact(result, active, wait) {
  */
 export class ArtworkStorage {
   #index; #objects; #namespace; #keyGeneration; #custody; #wallMs; #active = 0; #deleting = false;
-  constructor({ index, objects, namespace, keyGeneration, custody, wallMs = 5000 }, installPrivate) {
+  #expiry;
+  constructor({ index, objects, namespace, keyGeneration, custody, wallMs = 5000, expiry }, installPrivate) {
     if (!hex(namespace) || !hex(keyGeneration) || !index || !objects || !custody ||
         typeof custody.key !== 'function' || typeof custody.nextIv !== 'function' ||
         typeof objects.putOnce !== 'function' || typeof objects.getExact !== 'function' || typeof objects.deleteExact !== 'function' ||
@@ -104,6 +105,8 @@ export class ArtworkStorage {
     this.#index = index; this.#objects = objects; this.#namespace = namespace;
     this.#keyGeneration = keyGeneration; this.#custody = custody;
     this.#wallMs = wallMs;
+    if (index.scheduledExpiry && (!expiry || typeof expiry.fence !== 'function')) throw new TypeError('missing expiry owner fence');
+    this.#expiry = index.scheduledExpiry ? expiry.fence : null;
     // The composition constructs this instance and keeps these capabilities
     // private. No caller-asserted verified flag on the standalone methods.
     installPrivate?.(Object.freeze({
@@ -201,7 +204,8 @@ export class ArtworkStorage {
       if (handle && !published && (!putStarted || quiesced)) {
         try {
           if (!putStarted || noWrite) {
-            if (this.#index.retireQuiesced(handle)) this.#index.confirmDeletion(handle);
+            if (this.#expiry) this.#expiryUnder(now => this.#index.abandonUnwritten(handle,now));
+            else if (this.#index.retireQuiesced(handle)) this.#index.confirmDeletion(handle);
           } else await this.#retireCommitted(handle);
         } catch { /* durable charges remain; no logging of identities */ }
       }
@@ -264,6 +268,7 @@ export class ArtworkStorage {
   }
 
   async #retireCommitted(handle) {
+    if (this.#expiry) return this.#expiryUnder(now => this.#index.retireQuiesced(handle,now)) === true;
     if (!this.#index.retireQuiesced(handle)) return false;
     return this.retryDeletion(handle);
   }
@@ -278,7 +283,7 @@ export class ArtworkStorage {
   }
   /** Retry only immutable attempts already durably retired after quiescence. */
   async retryDeletion(handle) {
-    if (!exact(handle) || this.#deleting) return false;
+    if (this.#expiry || !exact(handle) || this.#deleting) return false;
     handle = Object.freeze({attempt:handle.attempt,generation:handle.generation});
     this.#deleting = true;
     const operation = waiter(undefined, this.#wallMs);
@@ -288,5 +293,55 @@ export class ArtworkStorage {
       return result?.kind === 'definitelyAbsent' && this.#index.confirmDeletion(handle);
     } catch { return false; }
     finally { operation.close(); this.#deleting = false; }
+  }
+
+  #expiryUnder(act) {
+    let open = true, called = false, result;
+    try {
+      this.#expiry(this.#namespace,this.#keyGeneration,now => {
+          if (open && !called && Number.isSafeInteger(now) && now >= this.#expiryLast) {
+            called = true; this.#expiryLast = now; result = act(now);
+          }
+      });
+    } finally { open = false; }
+    return result;
+  }
+  #expiryLast = 0;
+
+  /** Private alarm entry. No authorization is carried across object awaits.
+   * The alarm port owns delivery/consumption of the old wake; each claim
+   * and its next deadline are committed before contacting the provider. */
+  async expire(signal) {
+    if (!this.#expiry) return {examined:0,deleted:0,quarantined:0};
+    if (this.#deleting || signal?.aborted) throw Error('expiry delivery not reconciled');
+    this.#deleting = true;
+    const operation = waiter(signal,this.#wallMs);
+    const result = {examined:0,deleted:0,quarantined:0};
+    let attempts = 0;
+    let reconciled = false;
+    try {
+      while (result.examined < limits.page && attempts < 8 && !operation.signal.aborted) {
+        let receipt;
+        const work = this.#expiryUnder(now => {
+          const claim = this.#index.claimExpiry(now);
+          reconciled = true;
+          if (claim?.kind === 'delete') {
+            attempts++;
+            try { receipt = this.#objects.deleteExact(this.#path(claim),{signal:operation.signal}); }
+            catch { /* durable retry was already armed */ }
+          }
+          return claim;
+        });
+        if (!work) break;
+        result.examined++;
+        if (work.kind === 'quarantined') { result.quarantined++; continue; }
+        let removed;
+        try { removed = await operation.wait(receipt); } catch { continue; }
+        if (removed?.kind === 'definitelyAbsent' && !operation.signal.aborted &&
+            this.#expiryUnder(now => this.#index.confirmDeletion(work,now))) result.deleted++;
+      }
+      if (!reconciled) throw Error('expiry delivery not reconciled');
+      return result;
+    } finally { operation.close(); this.#deleting = false; }
   }
 }
