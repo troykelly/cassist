@@ -1,0 +1,738 @@
+//! Engine-local, pinned HTTP(S) source grants and one bounded ingest stream.
+//!
+//! This is not a control endpoint or an HTTP forwarder. Only the trusted engine
+//! grantor may construct grants, after authenticating and authorizing a session.
+
+use hyper::{
+    body::{Body, Bytes, Frame, Incoming, SizeHint},
+    client::conn::http1,
+    header::{
+        HeaderValue, ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH,
+        COOKIE, HOST, LOCATION, TRANSFER_ENCODING,
+    },
+    Request, Response, StatusCode,
+};
+use hyper_util::rt::TokioIo;
+use std::{
+    fmt,
+    future::{poll_fn, Future},
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+    sync::Arc,
+    task::Poll,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    sync::{watch, Semaphore, SemaphorePermit},
+    time::{timeout_at, Instant},
+};
+use tokio_rustls::{
+    rustls::{
+        self,
+        pki_types::{CertificateDer, ServerName},
+    },
+    TlsConnector,
+};
+use url::{Host, Origin, Url};
+
+const MAX_URL_BYTES: usize = 4096;
+const MAX_ORIGINS: usize = 8;
+const MAX_REDIRECTS: usize = 5;
+const MAX_HEADER_BYTES: usize = 2048;
+const HTTP_BUFFER_BYTES: usize = 32 * 1024;
+pub const MAX_READ_BYTES: usize = 16 * 1024;
+const MAX_WAIT: Duration = Duration::from_secs(30);
+
+/// Redacted failure categories. No HTTP values or wrapped transport errors.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum Error {
+    InvalidPolicy,
+    InvalidUrl,
+    Denied,
+    Busy,
+    Revoked,
+    Timeout,
+    Transport,
+    Response,
+    RedirectLimit,
+    BodyLimit,
+    InvalidRead,
+    Closed,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// One exact scheme/normalized host/effective port and one approved IP. A hop
+/// can use this address only; there is no runtime name resolution or fallback.
+/// The grantor must obtain pins from trusted configuration, not requester DNS.
+#[derive(Clone)]
+pub struct OriginRule {
+    origin: Origin,
+    address: SocketAddr,
+}
+
+impl OriginRule {
+    pub(crate) fn destination(&self, url: &Url) -> Option<SocketAddr> {
+        (self.origin == url.origin()).then_some(self.address)
+    }
+
+    pub fn new(origin: &str, ip: IpAddr) -> Result<Self, Error> {
+        let url = parse_absolute(origin)?;
+        if url.path() != "/" || url.query().is_some() || !permitted_ip(ip) {
+            return Err(Error::InvalidPolicy);
+        }
+        match url.host() {
+            Some(Host::Ipv4(host)) if IpAddr::V4(host) != ip => return Err(Error::InvalidPolicy),
+            Some(Host::Ipv6(host)) if IpAddr::V6(host) != ip => return Err(Error::InvalidPolicy),
+            _ => (),
+        }
+        let port = url.port_or_known_default().ok_or(Error::InvalidPolicy)?;
+        if port == 0 {
+            return Err(Error::InvalidPolicy);
+        }
+        Ok(Self {
+            origin: url.origin(),
+            address: SocketAddr::new(ip, port),
+        })
+    }
+}
+
+fn permitted_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            !ip.is_unspecified()
+                && ip.octets()[0] != 0
+                && !ip.is_multicast()
+                && !ip.is_broadcast()
+                && !ip.is_link_local()
+        }
+        IpAddr::V6(ip) => {
+            !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !ip.is_unicast_link_local()
+                && (ip.is_loopback() || ip.to_ipv4().is_none())
+        }
+    }
+}
+
+/// Explicit engine-owned trust anchors for HTTPS. Does not load roots, proxy
+/// settings, identities or credentials from the process environment.
+#[derive(Clone)]
+pub struct HttpsTrust(TlsConnector);
+
+impl HttpsTrust {
+    pub fn from_der(roots: &[&[u8]]) -> Result<Self, Error> {
+        if roots.is_empty() || roots.len() > 256 {
+            return Err(Error::InvalidPolicy);
+        }
+        let mut store = rustls::RootCertStore::empty();
+        for der in roots {
+            if der.len() > 16 * 1024 {
+                return Err(Error::InvalidPolicy);
+            }
+            store
+                .add(CertificateDer::from(*der))
+                .map_err(|_| Error::InvalidPolicy)?;
+        }
+        // Use the smaller ring backend on supported targets. This is classical
+        // Web PKI TLS only, with no post-quantum key exchange.
+        #[allow(deprecated)]
+        let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| Error::InvalidPolicy)?
+        .with_root_certificates(store)
+        .with_no_client_auth();
+        cfg.resumption = rustls::client::Resumption::disabled();
+        Ok(Self(TlsConnector::from(Arc::new(cfg))))
+    }
+}
+
+/// Engine-owned credentials, never exposed by headers, debug or serialization.
+#[derive(Clone, Default)]
+pub struct PrivateHeaders {
+    authorization: Option<HeaderValue>,
+    cookie: Option<HeaderValue>,
+    emby_token: Option<HeaderValue>,
+}
+
+impl PrivateHeaders {
+    pub fn new(authorization: Option<&str>, cookie: Option<&str>) -> Result<Self, Error> {
+        Ok(Self {
+            authorization: authorization.map(Self::parse).transpose()?,
+            cookie: cookie.map(Self::parse).transpose()?,
+            emby_token: None,
+        })
+    }
+
+    pub(crate) fn emby(token: &str) -> Result<Self, Error> {
+        if !token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+        {
+            return Err(Error::InvalidPolicy);
+        }
+        Ok(Self {
+            emby_token: Some(Self::parse(token)?),
+            ..Self::default()
+        })
+    }
+
+    fn parse(value: &str) -> Result<HeaderValue, Error> {
+        if value.is_empty() || value.len() > MAX_HEADER_BYTES {
+            return Err(Error::InvalidPolicy);
+        }
+        let mut value = HeaderValue::from_str(value).map_err(|_| Error::InvalidPolicy)?;
+        value.set_sensitive(true);
+        Ok(value)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.authorization.is_none() && self.cookie.is_none() && self.emby_token.is_none()
+    }
+}
+
+pub struct Limits {
+    /// Deadline across all connects, handshakes, redirects and response heads.
+    pub open: Duration,
+    /// Deadline for each caller read, including gaps within HTTP framing.
+    pub read: Duration,
+    /// Maximum decoded HTTP body bytes (chunk framing excluded, no compression).
+    pub body_bytes: u64,
+}
+
+/// A session-scoped grant for one configured initial URL, not an arbitrary URL
+/// fetch capability. Rules authorize the whole origin for redirects (not paths).
+/// Share only within the same authorized session. No implicit retry or replay.
+pub struct HttpSource {
+    initial: Url,
+    origins: Vec<OriginRule>,
+    tls: Option<HttpsTrust>,
+    private: PrivateHeaders,
+    limits: Limits,
+    redirects: usize,
+    revoked: watch::Sender<bool>,
+    active: Semaphore,
+}
+
+impl HttpSource {
+    pub fn authorize(
+        initial: &str,
+        origins: Vec<OriginRule>,
+        tls: Option<HttpsTrust>,
+        private: PrivateHeaders,
+        limits: Limits,
+    ) -> Result<Self, Error> {
+        let initial = parse_absolute(initial)?;
+        if origins.is_empty()
+            || origins.len() > MAX_ORIGINS
+            || origins.iter().enumerate().any(|(i, rule)| {
+                origins[..i]
+                    .iter()
+                    .any(|earlier| earlier.origin == rule.origin)
+                    || (tls.is_none()
+                        && matches!(&rule.origin, Origin::Tuple(scheme, _, _) if scheme == "https"))
+            })
+            || private.emby_token.is_some()
+            || (!private.is_empty() && initial.scheme() != "https")
+            || limits.open.is_zero()
+            || limits.open > MAX_WAIT
+            || limits.read.is_zero()
+            || limits.read > MAX_WAIT
+            || limits.body_bytes == 0
+        {
+            return Err(Error::InvalidPolicy);
+        }
+        let (revoked, _) = watch::channel(false);
+        let grant = Self {
+            initial,
+            origins,
+            tls,
+            private,
+            limits,
+            redirects: MAX_REDIRECTS,
+            revoked,
+            active: Semaphore::new(1),
+        };
+        grant.destination(&grant.initial)?;
+        Ok(grant)
+    }
+
+    fn destination(&self, url: &Url) -> Result<SocketAddr, Error> {
+        self.origins
+            .iter()
+            .find_map(|rule| rule.destination(url))
+            .ok_or(Error::Denied)
+    }
+
+    pub(crate) fn without_redirects(mut self) -> Self {
+        self.redirects = 0;
+        self
+    }
+
+    /// Permanently revoke this grant. An in-flight operation wakes immediately
+    /// when polled; the owner must also drop idle streams and retire queued PCM.
+    pub fn revoke(&self) {
+        self.revoked.send_replace(true);
+    }
+
+    async fn revocation(&self) {
+        let mut rx = self.revoked.subscribe();
+        let _ = rx.wait_for(|revoked| *revoked).await;
+    }
+
+    /// Run on a timer and I/O enabled Tokio ingest runtime, not the render loop.
+    pub async fn open(&self) -> Result<SourceRead<'_>, Error> {
+        if *self.revoked.borrow() {
+            return Err(Error::Revoked);
+        }
+        let permit = self.active.try_acquire().map_err(|_| Error::Busy)?;
+        let deadline = Instant::now() + self.limits.open;
+        tokio::select! {
+            biased;
+            _ = self.revocation() => Err(Error::Revoked),
+            answered = timeout_at(deadline, self.open_inner()) => {
+                let transfer = answered.map_err(|_| Error::Timeout)??;
+                if *self.revoked.borrow() {
+                    return Err(Error::Revoked);
+                }
+                Ok(SourceRead { grant: self, transfer: Some(transfer), permit: Some(permit), eof: false })
+            }
+        }
+    }
+
+    async fn open_inner(&self) -> Result<Transfer, Error> {
+        let mut url = self.initial.clone();
+        let mut private = &self.private;
+        let empty = PrivateHeaders::default();
+        for hop in 0..=self.redirects {
+            let address = self.destination(&url)?;
+            let (response, driver) =
+                send(&url, address, self.tls.as_ref(), request(&url, private)?).await?;
+            match response.status() {
+                StatusCode::OK => {
+                    return Transfer::framed(response, driver, self.limits.body_bytes)
+                }
+                StatusCode::MOVED_PERMANENTLY
+                | StatusCode::FOUND
+                | StatusCode::SEE_OTHER
+                | StatusCode::TEMPORARY_REDIRECT
+                | StatusCode::PERMANENT_REDIRECT => {
+                    if hop == self.redirects {
+                        return Err(Error::RedirectLimit);
+                    }
+                    let mut locations = response.headers().get_all(LOCATION).iter();
+                    let location = locations
+                        .next()
+                        .and_then(|v| v.to_str().ok())
+                        .ok_or(Error::Response)?;
+                    if locations.next().is_some() {
+                        return Err(Error::Response);
+                    }
+                    let next = parse_reference(&url, location)?;
+                    if url.scheme() == "https" && next.scheme() != "https" {
+                        return Err(Error::Denied);
+                    }
+                    self.destination(&next)?;
+                    if next.origin() != url.origin() {
+                        private = &empty;
+                    }
+                    url = next;
+                    // Never read redirect bodies; dropping the driver closes the socket.
+                }
+                _ => return Err(Error::Response),
+            }
+        }
+        Err(Error::RedirectLimit)
+    }
+}
+
+fn clean_reference(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_URL_BYTES
+        && !value
+            .bytes()
+            .any(|b| b <= b' ' || b == 0x7f || matches!(b, b'\\' | b'#'))
+}
+
+fn valid_authority(value: &str) -> bool {
+    let authority = value.split(['/', '?']).next().unwrap_or_default();
+    !authority.is_empty() && !authority.contains('@')
+}
+
+fn validate(url: Url) -> Result<Url, Error> {
+    if matches!(url.scheme(), "http" | "https")
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && url.as_str().len() <= MAX_URL_BYTES
+    {
+        Ok(url)
+    } else {
+        Err(Error::InvalidUrl)
+    }
+}
+
+pub(crate) fn parse_absolute(value: &str) -> Result<Url, Error> {
+    if !clean_reference(value)
+        || !value.split_once("://").is_some_and(|(s, a)| {
+            (s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+                && valid_authority(a)
+        })
+    {
+        return Err(Error::InvalidUrl);
+    }
+    validate(Url::parse(value).map_err(|_| Error::InvalidUrl)?)
+}
+
+fn parse_reference(base: &Url, value: &str) -> Result<Url, Error> {
+    if !clean_reference(value) {
+        return Err(Error::InvalidUrl);
+    }
+    if let Some(authority) = value.strip_prefix("//") {
+        if !valid_authority(authority) {
+            return Err(Error::InvalidUrl);
+        }
+    } else if value
+        .split(['/', '?'])
+        .next()
+        .is_some_and(|part| part.contains(':'))
+    {
+        return parse_absolute(value);
+    }
+    validate(base.join(value).map_err(|_| Error::InvalidUrl)?)
+}
+
+fn request(url: &Url, private: &PrivateHeaders) -> Result<Request<Once>, Error> {
+    request_with_body(url, private, hyper::Method::GET, None)
+}
+
+fn request_with_body(
+    url: &Url,
+    private: &PrivateHeaders,
+    method: hyper::Method,
+    json: Option<Vec<u8>>,
+) -> Result<Request<Once>, Error> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(&url[url::Position::BeforePath..])
+        .header(
+            HOST,
+            &url[url::Position::BeforeHost..url::Position::AfterPort],
+        )
+        .header(CONNECTION, "close")
+        .header(ACCEPT_ENCODING, "identity");
+    if let Some(body) = &json {
+        builder = builder
+            .header(hyper::header::CONTENT_TYPE, "application/json")
+            .header(CONTENT_LENGTH, body.len());
+    }
+    let mut request = builder
+        .body(Once(json.map(Bytes::from)))
+        .map_err(|_| Error::InvalidUrl)?;
+    if let Some(header) = &private.authorization {
+        request.headers_mut().insert(AUTHORIZATION, header.clone());
+    }
+    if let Some(header) = &private.cookie {
+        request.headers_mut().insert(COOKIE, header.clone());
+    }
+    Ok(request)
+}
+
+struct Once(Option<Bytes>);
+
+impl Body for Once {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        Poll::Ready(self.0.take().map(|bytes| Ok(Frame::data(bytes))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_none()
+    }
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.0.as_ref().map_or(0, |data| data.len() as u64))
+    }
+}
+
+async fn send(
+    url: &Url,
+    address: SocketAddr,
+    tls: Option<&HttpsTrust>,
+    request: Request<Once>,
+) -> Result<(Response<Incoming>, Driver), Error> {
+    let socket = TcpStream::connect(address)
+        .await
+        .map_err(|_| Error::Transport)?;
+    let io: Box<dyn Transport> = if url.scheme() == "https" {
+        let name = match url.host().ok_or(Error::InvalidUrl)? {
+            Host::Domain(domain) => {
+                ServerName::try_from(domain.to_owned()).map_err(|_| Error::InvalidUrl)?
+            }
+            Host::Ipv4(v4) => ServerName::IpAddress(IpAddr::V4(v4).into()),
+            Host::Ipv6(v6) => ServerName::IpAddress(IpAddr::V6(v6).into()),
+        };
+        let tls = tls.ok_or(Error::InvalidPolicy)?;
+        Box::new(
+            tls.0
+                .connect(name, socket)
+                .await
+                .map_err(|_| Error::Transport)?,
+        )
+    } else {
+        Box::new(socket)
+    };
+    let (mut sender, conn) = http1::Builder::new()
+        .max_headers(64)
+        .max_buf_size(HTTP_BUFFER_BYTES)
+        .handshake(TokioIo::new(io))
+        .await
+        .map_err(|_| Error::Transport)?;
+    let mut driver: Driver = Some(Box::pin(conn));
+    let response = drive(&mut driver, sender.send_request(request)).await?;
+    Ok((response, driver))
+}
+
+/// One authenticated, deadline-bounded provider API hop. No redirects, retries,
+/// proxies, DNS or returned headers. Only GET 200 is consumed as JSON bytes;
+/// PATCH status and all error statuses drop the connection without reading bodies.
+pub(crate) async fn provider_json(
+    url: &Url,
+    rule: &OriginRule,
+    tls: &HttpsTrust,
+    private: &PrivateHeaders,
+    patch: Option<Vec<u8>>,
+    wait: Duration,
+    limit: u64,
+) -> Result<(StatusCode, Vec<u8>), Error> {
+    if url.scheme() != "https" || wait.is_zero() || wait > MAX_WAIT {
+        return Err(Error::InvalidPolicy);
+    }
+    let address = rule.destination(url).ok_or(Error::Denied)?;
+    let read = patch.is_none();
+    let method = if read {
+        hyper::Method::GET
+    } else {
+        hyper::Method::PATCH
+    };
+    let mut request = request_with_body(url, private, method, patch)?;
+    if let Some(token) = &private.emby_token {
+        if !read {
+            return Err(Error::InvalidPolicy);
+        }
+        request.headers_mut().insert("x-emby-token", token.clone());
+    }
+    if read {
+        request.headers_mut().insert(
+            hyper::header::ACCEPT,
+            HeaderValue::from_static("application/json"),
+        );
+    }
+    request.headers_mut().insert(
+        hyper::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store"),
+    );
+    timeout_at(Instant::now() + wait, async {
+        let (response, driver) = send(url, address, Some(tls), request).await?;
+        let status = response.status();
+        let mut bytes = Vec::new();
+        if read && status == StatusCode::OK {
+            let mut transfer = Transfer::framed(response, driver, limit)?;
+            if let Some(n) = transfer.body.size_hint().exact() {
+                bytes.reserve_exact(n as usize);
+            }
+            loop {
+                transfer.fill().await?;
+                if transfer.pending.is_empty() {
+                    break;
+                }
+                bytes.extend_from_slice(&std::mem::take(&mut transfer.pending));
+            }
+        }
+        Ok((status, bytes))
+    })
+    .await
+    .map_err(|_| Error::Timeout)?
+}
+
+trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
+
+type Driver = Option<Pin<Box<dyn Future<Output = Result<(), hyper::Error>> + Send>>>;
+
+// Drive exactly this connection while waiting for its response or body frame;
+// there is no spawned task or socket that can survive dropping the operation.
+async fn drive<T, E>(
+    driver: &mut Driver,
+    operation: impl Future<Output = Result<T, E>>,
+) -> Result<T, Error> {
+    let mut operation = std::pin::pin!(operation);
+    poll_fn(|cx| {
+        let first = operation.as_mut().poll(cx);
+        if let Poll::Ready(result) = first {
+            return Poll::Ready(result.map_err(|_| Error::Transport));
+        }
+        if let Some(conn) = driver {
+            if conn.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            *driver = None;
+        }
+        // The final connection poll can publish a frame or EOF before returning.
+        match operation.as_mut().poll(cx) {
+            Poll::Ready(result) => Poll::Ready(result.map_err(|_| Error::Transport)),
+            Poll::Pending => Poll::Ready(Err(Error::Transport)),
+        }
+    })
+    .await
+}
+
+struct Transfer {
+    body: Incoming,
+    driver: Driver,
+    pending: Bytes,
+    remaining: u64,
+}
+
+impl Transfer {
+    fn framed(response: Response<Incoming>, driver: Driver, limit: u64) -> Result<Self, Error> {
+        let headers = response.headers();
+        let mut length = headers.get_all(CONTENT_LENGTH).iter();
+        let mut encoding = headers.get_all(TRANSFER_ENCODING).iter();
+        // Inspect only Hyper's parsed headers. It trims field-edge
+        // whitespace and removes Content-Length when TE is present.
+        // Never recover raw framing or attempt a second parse.
+        // Close-delimited responses cannot distinguish truncation
+        // from normal completion. Require explicit framing instead.
+        let framed = match (length.next(), encoding.next()) {
+            (Some(n), None) => !n.is_empty() && n.as_bytes().iter().all(u8::is_ascii_digit),
+            (None, Some(v)) => v.as_bytes().eq_ignore_ascii_case(b"chunked"),
+            _ => false,
+        };
+        if !framed
+            || headers.contains_key(CONTENT_ENCODING)
+            || length.next().is_some()
+            || encoding.next().is_some()
+        {
+            return Err(Error::Response);
+        }
+        let body = response.into_body();
+        if body.size_hint().exact().is_some_and(|n| n > limit) {
+            return Err(Error::BodyLimit);
+        }
+        Ok(Transfer {
+            body,
+            driver,
+            pending: Bytes::new(),
+            remaining: limit,
+        })
+    }
+
+    async fn fill(&mut self) -> Result<(), Error> {
+        if !self.pending.is_empty() {
+            return Ok(());
+        }
+        loop {
+            let next = drive(
+                &mut self.driver,
+                poll_fn(|cx| {
+                    Pin::new(&mut self.body)
+                        .poll_frame(cx)
+                        .map(Option::transpose)
+                }),
+            )
+            .await?;
+            let Some(frame) = next else {
+                return Ok(());
+            };
+            if let Ok(data) = frame.into_data() {
+                if data.is_empty() {
+                    continue;
+                }
+                self.remaining = self
+                    .remaining
+                    .checked_sub(data.len() as u64)
+                    .ok_or(Error::BodyLimit)?;
+                self.pending = data;
+                return Ok(());
+            }
+            // No trailer fields are exported or acted on.
+        }
+    }
+}
+
+/// The only output is HTTP body bytes into caller-owned ingest memory. Response
+/// headers, status, redirect URLs and request headers never enter the renderer.
+pub struct SourceRead<'a> {
+    grant: &'a HttpSource,
+    transfer: Option<Transfer>,
+    permit: Option<SemaphorePermit<'a>>,
+    eof: bool,
+}
+
+impl SourceRead<'_> {
+    /// Read at most one bounded block; `Ok(0)` means clean EOF. A read error
+    /// never mutates `dst`. Transport/policy/deadline failures close the stream;
+    /// invalid buffer lengths are caller errors and leave it unchanged.
+    pub async fn read(&mut self, dst: &mut [u8]) -> Result<usize, Error> {
+        if dst.is_empty() || dst.len() > MAX_READ_BYTES {
+            return Err(Error::InvalidRead);
+        }
+        if *self.grant.revoked.borrow() {
+            self.close();
+            return Err(Error::Revoked);
+        }
+        let Some(transfer) = self.transfer.as_mut() else {
+            return if self.eof { Ok(0) } else { Err(Error::Closed) };
+        };
+        let deadline = Instant::now() + self.grant.limits.read;
+        let result = tokio::select! {
+            biased;
+            _ = self.grant.revocation() => Err(Error::Revoked),
+            filled = timeout_at(deadline, transfer.fill()) => filled.unwrap_or(Err(Error::Timeout)),
+        };
+        // Linearize publication under the revocation read guard: a completed
+        // revoke cannot race newly copied bytes into the consumer's block.
+        let revoked = self.grant.revoked.borrow();
+        let result = if *revoked {
+            Err(Error::Revoked)
+        } else {
+            result
+        };
+        let count = match result {
+            Ok(()) if !transfer.pending.is_empty() => {
+                let n = dst.len().min(transfer.pending.len());
+                dst[..n].copy_from_slice(&transfer.pending.split_to(n));
+                return Ok(n);
+            }
+            Ok(()) => {
+                self.eof = true;
+                Ok(0)
+            }
+            Err(error) => Err(error),
+        };
+        drop(revoked);
+        self.close();
+        count
+    }
+
+    fn close(&mut self) {
+        self.transfer = None;
+        self.permit = None;
+    }
+}

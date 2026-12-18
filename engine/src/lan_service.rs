@@ -1,0 +1,343 @@
+//! Explicit, TLS-only v1 local control listener. It owns no playback state.
+//!
+//! The process owner supplies a dedicated listening socket, a provisioned TLS
+//! keypair, and the canonical origin. Only the caller receives the administration
+//! handle. Authenticate the operator and out-of-band handoff before calling it.
+
+mod http;
+mod identity;
+mod sessions;
+
+use self::{http::Problem, identity::Identity};
+use crate::lan::{
+    AccessList, ClockSample, ControllerId, GrantId, LanAuthority, PairingError, Permission,
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use serde::Serialize;
+pub use sessions::SessionCatalog;
+use std::{
+    collections::VecDeque,
+    io,
+    net::{SocketAddr, TcpListener},
+    sync::{Arc, Mutex, MutexGuard},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+use tokio::{
+    sync::oneshot,
+    task::JoinSet,
+    time::{self, Instant},
+};
+use tokio_rustls::TlsAcceptor;
+use zeroize::Zeroizing;
+
+const MAX_CONNECTIONS: usize = 8;
+const ADMISSIONS_PER_SECOND: usize = 32;
+const CONNECTION_DEADLINE: Duration = Duration::from_secs(5);
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
+
+// v1 interoperates with classical TLS implementations. Ring already serves the
+// URL input policy; do not pull in a second crypto backend for the listener.
+#[allow(deprecated, reason = "classical TLS 1.2 and 1.3 per the v1 contract")]
+fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// Owns the listener and the process-local authority. Not a cloneable or remotely
+/// callable administration capability. Drop closes the listener and joins its
+/// control thread, including cancellation of all outstanding connections.
+#[must_use]
+pub struct LocalService {
+    address: SocketAddr,
+    state: Arc<State>,
+    stop: Option<oneshot::Sender<()>>,
+    worker: Option<JoinHandle<io::Result<()>>>,
+}
+
+struct State {
+    identity: Identity,
+    instance: String,
+    authority: Mutex<LanAuthority>,
+    sessions: Option<Mutex<sessions::Sessions>>,
+}
+
+impl State {
+    fn authority(&self) -> Result<MutexGuard<'_, LanAuthority>, PairingError> {
+        self.authority.lock().map_err(|_| PairingError::Unavailable)
+    }
+}
+
+/// Local revocation ID and one canonical v1 handoff envelope. The envelope
+/// contains the grant secret. Do not log, persist, or send it via this listener.
+pub struct PairingHandoff {
+    pub id: GrantId,
+    pub envelope: Zeroizing<Vec<u8>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Envelope<'a> {
+    version: u8,
+    origin: &'a str,
+    spki_sha256: &'a str,
+    grant: &'a str,
+}
+
+impl LocalService {
+    /// Take exclusive ownership of a pre-bound, dedicated TCP listener. Pass a
+    /// concrete private/link-local/loopback address, not a wildcard. Do not
+    /// duplicate the descriptor or configure port sharing. The actual port and
+    /// (for IP origins) address must match `origin`. `leaf` is the complete DER
+    /// end-entity certificate, whose key and SAN must match. No plaintext or
+    /// fallback listener is created, even on configuration errors.
+    pub fn start(
+        listener: TcpListener,
+        origin: &str,
+        leaf: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+    ) -> io::Result<Self> {
+        Self::start_inner(listener, origin, leaf, key, None)
+    }
+
+    /// Opt in with an immutable catalogue resolved by the engine owner. Only
+    /// stopped intent and queue commands are available, never playback.
+    pub fn start_with_sessions(
+        listener: TcpListener,
+        origin: &str,
+        leaf: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        catalog: SessionCatalog,
+    ) -> io::Result<Self> {
+        Self::start_inner(listener, origin, leaf, key, Some(catalog))
+    }
+
+    fn start_inner(
+        listener: TcpListener,
+        origin: &str,
+        leaf: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        catalog: Option<SessionCatalog>,
+    ) -> io::Result<Self> {
+        let address = listener.local_addr()?;
+        // rustls own session key formats may not wipe on Drop. Protect the
+        // caller's moved key copy; the provider owns the loaded signing key.
+        let key = Zeroizing::new(key);
+        let (identity, tls) = Identity::configure(address, origin, leaf, &key)?;
+        let mut instance = [0; 16];
+        getrandom::fill(&mut instance)
+            .map_err(|_| io::Error::other("local entropy unavailable"))?;
+        let state = Arc::new(State {
+            identity,
+            instance: URL_SAFE_NO_PAD.encode(instance),
+            sessions: catalog
+                .map(|catalog| sessions::Sessions::new(catalog, instance).map(Mutex::new))
+                .transpose()?,
+            authority: Mutex::new(
+                ClockSample::now()
+                    .and_then(LanAuthority::start)
+                    .map_err(|_| io::Error::other("local authority initialization failed"))?,
+            ),
+        });
+        listener.set_nonblocking(true)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()?;
+        let listener = {
+            let _entered = runtime.enter();
+            tokio::net::TcpListener::from_std(listener)?
+        };
+        let (stop, signal) = oneshot::channel();
+        let worker_state = Arc::clone(&state);
+        let worker = thread::Builder::new()
+            .name("cassist-lan-control".into())
+            .spawn(move || runtime.block_on(run(listener, tls, worker_state, signal)))?;
+        Ok(Self {
+            address,
+            state,
+            stop: Some(stop),
+            worker: Some(worker),
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// Trusted process owner only. The caller must authenticate the envelope as
+    /// a unit with a handoff independent of this TCP listener and discovery.
+    pub fn issue_grant(
+        &self,
+        permission: Permission,
+        acl: AccessList,
+    ) -> Result<PairingHandoff, PairingError> {
+        let mut authority = self.state.authority()?;
+        let now = ClockSample::now()?;
+        if self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+            || !self.state.identity.valid_at(now.unix_seconds)
+        {
+            return Err(PairingError::Unavailable);
+        }
+        let grant = authority.issue(now, permission, acl)?;
+        let envelope = Envelope {
+            version: 1,
+            origin: &self.state.identity.origin,
+            spki_sha256: &self.state.identity.pin,
+            grant: grant.secret.expose(),
+        };
+        // Maximum origin: 8 + 253 + 6 bytes. This closed schema never exceeds 1 KiB.
+        let mut bytes = Zeroizing::new(Vec::with_capacity(1024));
+        serde_json::to_writer(&mut *bytes, &envelope).expect("fixed envelope into Vec");
+        Ok(PairingHandoff {
+            id: grant.id,
+            envelope: bytes,
+        })
+    }
+
+    /// Trusted process owner only. Also revokes a controller whose reply was lost.
+    pub fn revoke_grant(&self, id: GrantId) -> Result<bool, PairingError> {
+        let mut authority = self.state.authority()?;
+        Ok(authority.revoke_grant_immediately(id))
+    }
+
+    /// Trusted process owner only. Does not stop playback.
+    pub fn revoke_controller(&self, id: ControllerId) -> Result<bool, PairingError> {
+        let mut authority = self.state.authority()?;
+        Ok(authority.revoke_controller_immediately(id))
+    }
+
+    /// Trusted process owner only. Changes both the current ACL and the
+    /// permission. The authority invalidates any previous pairing receipt.
+    pub fn replace_binding(
+        &self,
+        id: ControllerId,
+        permission: Permission,
+        acl: AccessList,
+    ) -> Result<(), crate::lan::AccessError> {
+        let mut authority = self
+            .state
+            .authority()
+            .map_err(|_| crate::lan::AccessError::Unavailable)?;
+        let now = ClockSample::now().map_err(|_| crate::lan::AccessError::Unavailable)?;
+        authority.replace_binding(now, id, permission, acl)
+    }
+
+    /// Trusted engine owner only. Sharing never bypasses current resource ACLs
+    /// and never permits a shared controller to write.
+    pub fn set_session_read_share(
+        &self,
+        session_id: &str,
+        reader: ControllerId,
+        shared: bool,
+    ) -> Result<(), crate::lan::AccessError> {
+        let sessions = self
+            .state
+            .sessions
+            .as_ref()
+            .ok_or(crate::lan::AccessError::NotFound)?;
+        sessions
+            .lock()
+            .map_err(|_| crate::lan::AccessError::Unavailable)?
+            .set_read_share(session_id, reader, shared)
+    }
+
+    /// Stop accepting, cancel partial handshakes/requests and join the worker.
+    /// Dropping the service invalidates all grants, receipts and bearer tokens.
+    pub fn shutdown(mut self) -> io::Result<()> {
+        self.join()
+    }
+
+    fn join(&mut self) -> io::Result<()> {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(worker) = self.worker.take() {
+            worker
+                .join()
+                .map_err(|_| io::Error::other("local control thread failed"))??;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LocalService {
+    fn drop(&mut self) {
+        let _ = self.join();
+    }
+}
+
+async fn run(
+    listener: tokio::net::TcpListener,
+    tls: TlsAcceptor,
+    state: Arc<State>,
+    mut stop: oneshot::Receiver<()>,
+) -> io::Result<()> {
+    let mut tasks = JoinSet::new();
+    let mut admissions = VecDeque::with_capacity(ADMISSIONS_PER_SECOND);
+    let mut maintenance = time::interval(MAINTENANCE_INTERVAL);
+    maintenance.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    loop {
+        let now = Instant::now();
+        while admissions
+            .front()
+            .is_some_and(|start| now - *start >= Duration::from_secs(1))
+        {
+            admissions.pop_front();
+        }
+        let rate_limited = admissions.len() >= ADMISSIONS_PER_SECOND;
+        let next_admission = admissions
+            .front()
+            .map_or(now, |t| *t + Duration::from_secs(1));
+        tokio::select! {
+            biased;
+            _ = &mut stop => break,
+            _ = maintenance.tick() => {
+                if let Ok(mut authority) = state.authority() {
+                    if let Ok(now) = ClockSample::now() {
+                        let _ = authority.maintain(now);
+                    }
+                }
+            }
+            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                result.map_err(|_| io::Error::other("local connection task failed"))?;
+            }
+            _ = time::sleep_until(next_admission), if rate_limited => {},
+            incoming = listener.accept(), if !rate_limited && tasks.len() < MAX_CONNECTIONS => {
+                let (socket, _) = incoming?;
+                let accepted = Instant::now();
+                admissions.push_back(accepted);
+                // The TLS/HTTP response consists of small records; do not make
+                // an interactive control request wait for delayed TCP ACKs.
+                if socket.set_nodelay(true).is_err() {
+                    continue;
+                }
+                let tls = tls.clone();
+                let state = Arc::clone(&state);
+                tasks.spawn(async move {
+                    let _ = time::timeout_at(accepted + CONNECTION_DEADLINE, async {
+                        let Ok(mut stream) = tls.accept(socket).await else { return };
+                        if state.identity.accepts_sni(stream.get_ref().1.server_name()) {
+                            let _ = http::serve(&mut stream, &state).await;
+                        }
+                    }).await;
+                });
+            }
+        }
+    }
+    drop(listener);
+    tasks.shutdown().await;
+    Ok(())
+}
+
+impl From<PairingError> for Problem {
+    fn from(error: PairingError) -> Self {
+        match error {
+            PairingError::InvalidGrant => Self::InvalidGrant,
+            // Recovery can be retained for up to 60 s. Signal bounded retry;
+            // the client also applies its own 60 s first-send deadline.
+            PairingError::Capacity => Self::RateLimited,
+            PairingError::Unavailable => Self::Unavailable,
+        }
+    }
+}

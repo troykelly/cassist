@@ -1,0 +1,254 @@
+# SPDX-License-Identifier: Apache-2.0
+import io
+import json
+from pathlib import Path
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from release.rights.engine import (Invalid, RING, RING_LINKS, RING_NOTICES, RING_SHA256, active_platform,
+                                   archive_contents, canonical, corroborate_edges,
+                                   manifest_binding, parse_tree, require_exact_selections, selected_notices,
+                                   sha, write_outputs)
+from release.rights import engine
+
+
+class TreeTests(unittest.TestCase):
+    def test_target_and_build_feature_context_and_proc_macro(self):
+        packages = {name + "@1.0.0": {"targets": [{"kind": ["lib"]}]}
+                    for name in ("root", "a", "b", "derive", "helper")}
+        packages["derive@1.0.0"]["targets"][0]["kind"] = ["proc-macro"]
+        units, edges = parse_tree("""root v1.0.0 (/tmp/root)|
+|-- a v1.0.0|target
+|   [build-dependencies]
+|   `-- b v1.0.0|build
+|       `-- a v1.0.0|host
+`-- derive v1.0.0 (proc-macro)|
+    `-- helper v1.0.0|
+""", packages, "root@1.0.0")
+        self.assertEqual(set(units), {("root@1.0.0", "target", ()), ("a@1.0.0", "target", ("target",)),
+                                      ("a@1.0.0", "host-build", ("host",)), ("b@1.0.0", "host-build", ("build",)),
+                                      ("derive@1.0.0", "host-build", ()), ("helper@1.0.0", "host-build", ())})
+        self.assertEqual([edge[1][0] for edge in edges if edge[2] == "build"], ["b@1.0.0"])
+
+    def test_unrecognised_output_fails_closed(self):
+        for text in ("", "root v1.0.0|\n[dev-dependencies]", "root v1.0.0|\n    `-- root v1.0.0|",
+                     "root v1.0.0| (*)", "root v1.0.0|\n`-- other v1.0.0|"):
+            with self.subTest(text=text), self.assertRaises(Invalid):
+                parse_tree(text, {"root@1.0.0": {"targets": []}}, "root@1.0.0")
+
+    def test_platform_predicates_distinguish_host_target_and_proc_macro_entry(self):
+        linux, mac = "aarch64-unknown-linux-gnu", "x86_64-apple-darwin"
+        cfgs = {linux: {'unix', 'target_os="linux"'}, mac: {'unix', 'target_os="macos"'}}
+        packages = {name: {"id": name} for name in ("root", "macro", "helper")}
+        root, macro, helper = ("root", "target", ()), ("macro", "host-build", ()), ("helper", "host-build", ())
+
+        def dep(name, kind, cfg):
+            return {"pkg": name, "dep_kinds": [{"kind": kind, "target": cfg}]}
+
+        mac_cfg = 'cfg(all(unix, any(target_os="macos", target_os="ios"), not(windows),))'
+        nodes = {"root": {"deps": [dep("macro", None, mac_cfg), dep("helper", "build", linux)]},
+                 "macro": {"deps": [dep("helper", None, 'cfg(target_os = "linux")')]}}
+        edges = [(root, macro, "normal"), (root, helper, "build"), (macro, helper, "normal")]
+        corroborate_edges(edges, packages, nodes, mac, linux, cfgs)
+        with self.assertRaisesRegex(Invalid, "no active Cargo metadata edge"):
+            corroborate_edges(edges, packages, nodes, linux, mac, cfgs)
+        nodes["root"]["deps"][1] = dep("helper", "build", mac)
+        with self.assertRaisesRegex(Invalid, "no active Cargo metadata edge"):
+            corroborate_edges(edges, packages, nodes, mac, linux, cfgs)
+        for malformed in ('cfg(any(unix,invalid()))', 'cfg(not(unix,windows))', 'cfg(unix) extra', 'cfg(target_os=macos)'):
+            with self.subTest(malformed=malformed), self.assertRaises(Invalid):
+                active_platform(malformed, mac, cfgs[mac])
+
+    def test_selections_must_equal_supported_target_union(self):
+        union = {"both@1.0.0", "other-target@1.0.0"}
+        require_exact_selections(dict.fromkeys(union), union)
+        with self.assertRaisesRegex(Invalid, "stale: not-in-tree@9.9.9"):
+            require_exact_selections(dict.fromkeys(union | {"not-in-tree@9.9.9"}), union)
+        with self.assertRaisesRegex(Invalid, "missing: other-target@1.0.0"):
+            require_exact_selections({"both@1.0.0": None}, union)
+
+
+class ArchiveTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.stem = "synthetic-1.0.0"
+        self.extracted = self.root / self.stem
+        self.extracted.mkdir()
+        self.archive = self.root / (self.stem + ".crate")
+        self.entries = {"Cargo.toml": b'[package]\nname="synthetic"\nversion="1.0.0"\nlicense="MIT"\n',
+                        "LICENSE": b"fixture, not upstream terms\r\n", "src/lib.rs": b"// fixture\n"}
+        for name, data in self.entries.items():
+            path = self.extracted / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(data)
+
+    def pack(self, extra=None):
+        with tarfile.open(self.archive, "w:gz") as tar:
+            for name, data in self.entries.items():
+                entry = tarfile.TarInfo(f"{self.stem}/{name}")
+                entry.size = len(data)
+                tar.addfile(entry, io.BytesIO(data))
+            if extra:
+                tar.addfile(extra)
+        return sha(self.archive.read_bytes())
+
+    def unpack(self, digest):
+        return archive_contents(self.archive, self.stem, digest, self.extracted, ["LICENSE"])
+
+    def test_exact_extracted_bytes_and_membership(self):
+        digest = self.pack()
+        manifest, notices, files = self.unpack(digest)
+        self.assertEqual(manifest["license"], "MIT")
+        self.assertEqual(notices, {"LICENSE": self.entries["LICENSE"]})
+        self.assertEqual(files, {name: sha(data) for name, data in self.entries.items()})
+        (self.extracted / "rogue.rs").touch()
+        with self.assertRaisesRegex(Invalid, "membership mismatch"):
+            self.unpack(digest)
+
+    def test_tampered_source_and_archive(self):
+        digest = self.pack()
+        with self.assertRaisesRegex(Invalid, "checksum mismatch"):
+            self.unpack("0" * 64)
+        (self.extracted / "src/lib.rs").write_bytes(b"other")
+        with self.assertRaisesRegex(Invalid, "extracted source mismatch"):
+            self.unpack(digest)
+
+    def test_reject_archive_traversal_duplicates_and_symlinks(self):
+        symlink = tarfile.TarInfo(f"{self.stem}/link")
+        symlink.type = tarfile.SYMTYPE
+        symlink.linkname = "/nonexistent"
+        for member in (tarfile.TarInfo(f"{self.stem}/../other"),
+                       tarfile.TarInfo(f"{self.stem}/LICENSE"), symlink):
+            with self.subTest(member=member.name), self.assertRaises(Invalid):
+                self.unpack(self.pack(member))
+
+    def test_no_unreviewed_or_mismatched_terms(self):
+        digest = self.pack()
+        manifest, notices, files = self.unpack(digest)
+        key = "synthetic@1.0.0"
+        row = {"sha256": digest, "declared": "MIT", "selected_texts": {"MIT": "LICENSE"}, "notices": ["LICENSE"]}
+        pkg = {"license": "MIT"}
+        self.assertIs(selected_notices(key, pkg, digest, manifest, notices, files, {key: row}), row)
+        for policy in ({}, {key: dict(row, selected_texts={"Apache-2.0": "LICENSE"})}, {key: dict(row, notices=[])},
+                       {key: dict(row, sha256="0" * 64)}, {key: dict(row, selected_texts={"MIT": "MISSING"})}):
+            with self.subTest(policy=policy), self.assertRaises(Invalid):
+                selected_notices(key, pkg, digest, manifest, notices, files, policy)
+        legacy = dict(row, declared="MIT/Apache-2.0", exception="fixture legacy rationale")
+        for expression in ("MIT/Apache-2.0", "MIT AND Apache-2.0", "MIT WITH LLVM-exception"):
+            package = {"license": expression}
+            if expression == "MIT/Apache-2.0":
+                selected_notices(key, package, digest, package, notices, files, {key: legacy})
+            with self.assertRaises(Invalid):
+                selected_notices(key, package, digest, package, notices, files,
+                                 {key: dict(row, declared=expression)})
+        with self.assertRaisesRegex(Invalid, "unsupported native link"):
+            selected_notices(key, dict(pkg, links="native"), digest, dict(manifest, links="native"), notices, files, {key: row})
+
+    def test_compound_selection_does_not_drop_required_unicode(self):
+        key = "unicode-ident@1.0.27"
+        declaration = "(MIT OR Apache-2.0) AND Unicode-3.0"
+        notices = {"LICENSE-MIT": b"fixture MIT", "LICENSE-UNICODE": b"fixture Unicode"}
+        row = {"sha256": "0" * 64, "declared": declaration, "notices": sorted(notices),
+               "selected_texts": {"MIT": "LICENSE-MIT", "Unicode-3.0": "LICENSE-UNICODE"}}
+        manifest = {"license": declaration}
+        selected_notices(key, manifest, row["sha256"], manifest, notices, notices, {key: row})
+        for texts in ({"MIT": "LICENSE-MIT"}, {"MIT": "LICENSE-MIT", "Unicode-3.0": "LICENSE-MIT"},
+                      {"MIT": "LICENSE-UNICODE", "Unicode-3.0": "LICENSE-MIT"}):
+            with self.subTest(texts=texts), self.assertRaises(Invalid):
+                selected_notices(key, manifest, row["sha256"], manifest, notices, notices,
+                                 {key: dict(row, selected_texts=texts)})
+
+    def test_lan_alternative_is_scoped_to_exact_memchr_mit_text(self):
+        key, digest, expression = engine.MEMCHR_MIT
+        notices = {name: b"synthetic notice" for name in ("COPYING", "LICENSE-MIT", "UNLICENSE")}
+        row = {"sha256": digest, "declared": expression, "notices": sorted(notices),
+               "selected_texts": {"MIT": "LICENSE-MIT"}}
+
+        def select(k, d, r, n):
+            package = {"license": r["declared"]}
+            return selected_notices(k, package, d, package, n, n, {k: r})
+
+        self.assertIs(select(key, digest, row, notices), row)
+        for k, d, r, n in (("another@2.8.4", digest, row, notices),
+                           (key, "0" * 64, dict(row, sha256="0" * 64), notices),
+                           (key, digest, dict(row, declared="MIT OR Unlicense"), notices),
+                           (key, digest, dict(row, selected_texts={"Unlicense": "UNLICENSE"}), notices),
+                           (key, digest, dict(row, selected_texts={"MIT": "UNLICENSE"}), notices),
+                           (key, digest, dict(row, notices=["LICENSE-MIT"]), {"LICENSE-MIT": b"fixture"})):
+            with self.subTest(key=k, row=r), self.assertRaises(Invalid):
+                select(k, d, r, n)
+
+    def test_asn_upstream_requires_exact_source_vcs_and_both_texts(self):
+        manifest = {"repository": engine.ASN_IMPL_REPO, "license": "MIT/Apache-2.0"}
+        files = dict(engine.ASN_IMPL_SOURCE, **{"Cargo.toml": "fixture", ".cargo_vcs_info.json": "fixture"})
+        vcs = {"git": {"sha1": engine.ASN_IMPL_VCS}, "path_in_vcs": "impl"}
+        texts = {"LICENSE-MIT": b"synthetic MIT", "LICENSE-APACHE": b"synthetic Apache"}
+        pins = {name: sha(data) for name, data in texts.items()}
+        digest = engine.ASN_IMPL_SHA256
+        read = lambda path: texts[Path(path).name]
+        with patch.object(engine, "ASN_IMPL_TEXTS", pins):
+            notices = engine.asn_upstream_notices(digest, manifest, {}, files, vcs, read)
+            self.assertEqual(notices, {f"upstream/{name}": data for name, data in texts.items()})
+            row = {"sha256": digest, "declared": manifest["license"], "notices": sorted(notices),
+                   "selected_texts": {"MIT": "upstream/LICENSE-MIT"}, "exception": "legacy synthetic"}
+            select = lambda r, n: selected_notices(engine.ASN_IMPL, manifest, digest, manifest, n, files,
+                                                   {engine.ASN_IMPL: r})
+            self.assertIs(select(row, notices), row)
+            for alternative, n in (({"Apache-2.0": "upstream/LICENSE-APACHE"}, notices),
+                                   (row["selected_texts"], {"upstream/LICENSE-MIT": texts["LICENSE-MIT"]})):
+                with self.subTest(alternative=alternative), self.assertRaisesRegex(Invalid, "exact verified upstream"):
+                    select(dict(row, selected_texts=alternative), n)
+            for d, f, v, reader in (("0" * 64, files, vcs, read),
+                                     (digest, dict(files, **{"src/lib.rs": "changed"}), vcs, read),
+                                     (digest, files, dict(vcs, git={"sha1": "f" * 40}), read),
+                                     (digest, files, vcs, lambda _: b"tampered")):
+                with self.subTest(digest=d, vcs=v), self.assertRaises(Invalid):
+                    engine.asn_upstream_notices(d, manifest, {}, f, v, reader)
+
+    def test_exact_native_pin_is_source_only_and_must_preserve_nested_notices(self):
+        manifest = {"license": "Apache-2.0 AND ISC", "links": RING_LINKS}
+        notices = dict.fromkeys(RING_NOTICES, b"fixture license")
+        row = {"sha256": RING_SHA256, "declared": manifest["license"], "notices": sorted(notices),
+               "selected_texts": {"Apache-2.0": "LICENSE-BoringSSL", "ISC": "LICENSE-other-bits"}}
+        selected_notices(RING, manifest, RING_SHA256, manifest, notices, notices, {RING: row})
+        for key, digest, links, paths in (("ring@0.17.15", RING_SHA256, RING_LINKS, notices),
+                                          (RING, "0" * 64, RING_LINKS, notices),
+                                          (RING, RING_SHA256, "wrong", notices),
+                                          (RING, RING_SHA256, RING_LINKS, {"LICENSE": b"fixture"})):
+            with self.subTest(key=key, digest=digest, links=links, paths=paths), self.assertRaisesRegex(Invalid, "unsupported native"):
+                pkg = dict(manifest, links=links)
+                selected_notices(key, pkg, digest, pkg, paths, paths, {key: dict(row, sha256=digest, notices=sorted(paths))})
+
+
+class OutputsTests(unittest.TestCase):
+    def test_manifest_pins_exact_artifacts_and_never_grants_release_rights(self):
+        target = "engine-linux-arm64"
+        sbom = canonical({"commit": "a" * 40, "target": "aarch64-unknown-linux-gnu", "release_target": target,
+                          "scope": "rust-library-source-closure"})
+        outputs = {"rust-sbom.json": sbom, "third-party-notices.txt": b"synthetic"}
+        manifest = {"schema": 1, "version": "2026.12.17.1", "channel": "stable", "environment": "production",
+                    "inventory_sha256": "0" * 64, "commit": "a" * 40, "targets": {target: {"artifacts": {
+            "rust-sbom": sha(sbom), "third-party-notices": sha(b"synthetic")}}}}
+        blob = canonical(manifest)
+        self.assertEqual(json.loads(manifest_binding(blob, sha(blob), outputs))["release_rights"], "blocked")
+        with self.assertRaisesRegex(Invalid, "manifest SHA-256"):
+            manifest_binding(blob, "0" * 64, outputs)
+        with self.assertRaisesRegex(Invalid, "artifact mismatch"):
+            manifest_binding(blob, sha(blob), dict(outputs, **{"third-party-notices.txt": b"changed"}))
+        other = canonical(dict(manifest, commit="b" * 40))
+        with self.assertRaisesRegex(Invalid, "commit mismatch"):
+            manifest_binding(other, sha(other), outputs)
+
+    def test_atomic_directory_and_retry_without_replacement(self):
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp) / "report"
+            outputs = {"a.txt": b"test"}
+            write_outputs(target, outputs)
+            write_outputs(target, outputs)
+            with self.assertRaisesRegex(Invalid, "refusing replacement"):
+                write_outputs(target, {"a.txt": b"changed"})
+            self.assertEqual((target / "a.txt").read_bytes(), b"test")

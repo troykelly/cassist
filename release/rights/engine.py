@@ -1,0 +1,549 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Offline, locked Rust library dependency evidence; not release authorisation."""
+
+import argparse
+import hashlib
+import io
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+
+from release.inventory.preflight import Invalid, decode, read_regular, require, schema, sha, validate_channel
+
+TARGETS = {
+    "x86_64-unknown-linux-gnu": "engine-linux-amd64",
+    "aarch64-unknown-linux-gnu": "engine-linux-arm64",
+    "x86_64-apple-darwin": "engine-macos-amd64",
+    "aarch64-apple-darwin": "engine-macos-arm64",
+}
+SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
+ROOT = "cassist-engine"
+HEX = re.compile(r"[0-9a-f]{64}")
+TREE = re.compile(r"(?P<indent>(?:\|   |    )*)(?P<branch>\|-- |`-- )?(?P<name>[A-Za-z0-9_-]+) "
+                  r"v(?P<version>[0-9A-Za-z.+-]+)(?: \([^\n]*\))?\|(?P<features>[A-Za-z0-9_,./+-]*)")
+HEADING = re.compile(r"(?P<indent>(?:\|   |    )*)\[build-dependencies\]")
+CFG_TOKEN = re.compile(r'\s*([A-Za-z_][A-Za-z0-9_]*|"[^"\\]*"|[(),=])')
+NOTICE_MARKERS = ("license", "licence", "copying", "notice", "unlicense", "copyright", "patent", "authors", "credits")
+SELECTABLE = {"MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0"}
+COMPOUND_SELECTIONS = {
+    "Apache-2.0 AND ISC": {("Apache-2.0", "ISC")},
+    "(MIT OR Apache-2.0) AND Unicode-3.0": {("MIT", "Unicode-3.0"), ("Apache-2.0", "Unicode-3.0")},
+}
+MEMCHR_MIT = ("memchr@2.8.4", "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36",
+              "Unlicense OR MIT")
+ASN_IMPL = "asn1-rs-impl@0.2.0"
+ASN_IMPL_SHA256 = "7b18050c2cd6fe86c3a76584ef5e0baf286d038cda203eb6223df2cc413565f7"
+ASN_IMPL_VCS = "a20e5f7319c896737ad0f2557037817b91ad854f"
+ASN_IMPL_REPO = "https://github.com/rusticata/asn1-rs.git"
+ASN_IMPL_SOURCE = {
+    "Cargo.toml.orig": "f4d839a0543fac286eb3be3b6c56cb75bb5910f3cb8a98f44a448ff36a8e50ec",
+    "src/lib.rs": "c052170f4c8f719ef07a722a1961c0e52423e28951ddbdf3700d7329bb79a277",
+    "tests/test_oid.rs": "0a4ed684b2c503315955b28d0587cf27ee7ed07e860f598960a99ee0415684d8",
+}
+ASN_IMPL_TEXTS = {
+    "LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+    "LICENSE-MIT": "a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513",
+}
+RING = "ring@0.17.14"
+RING_LINKS = "ring_core_0_17_14_"
+RING_SHA256 = "a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7"
+RING_NOTICES = {"LICENSE", "LICENSE-BoringSSL", "LICENSE-other-bits", "src/polyfill/once_cell/LICENSE-APACHE",
+                "src/polyfill/once_cell/LICENSE-MIT", "third_party/fiat/LICENSE"}
+NATIVE_BLOCKERS = (
+    "Verify target-specific native C and assembly input manifests, bundle attribution and generated/static outputs.",
+    "Resolve the referenced fiat-crypto AUTHORS provenance outside the published crate archive.",
+    "Verify final links, linked runtime/toolchain inputs and redistribution obligations on the intended build hosts.",
+)
+UNICODE_DATA = {"icu_normalizer_data@2.4.0", "icu_properties_data@2.4.0", "unicode-ident@1.0.27"}
+MAX_ARCHIVE = 64 * 1024 * 1024
+MAX_FILES = 50000
+MAX_MEMBER_TOTAL = 256 * 1024 * 1024
+
+
+def canonical(value):
+    return (json.dumps(value, sort_keys=True, indent=2, ensure_ascii=True) + "\n").encode()
+
+
+def run(root, *args):
+    return subprocess.check_output(args, cwd=root, stderr=subprocess.PIPE).decode("utf-8")
+
+
+def identity(package):
+    return package["name"] + "@" + package["version"]
+
+
+def parse_tree(text, packages, root_key):
+    """Cargo's non-deduplicated ASCII tree preserves actual host/build edges.
+
+    Propagate host role through all descendants of a build edge or proc macro.
+    Keep separate resolved feature sets per role rather than unifying them.
+    Reject unknown output, do not guess a new Cargo format.
+    """
+    stack = []
+    build = set()
+    units = {}
+    edges = set()
+    for line in text.splitlines():
+        heading = HEADING.fullmatch(line)
+        if heading:
+            depth = len(heading["indent"]) // 4 + 1
+            require(0 < depth <= len(stack), "invalid build heading")
+            stack = stack[:depth]
+            build = {d for d in build if d < depth}
+            build.add(depth)
+            continue
+        row = TREE.fullmatch(line)
+        require(row is not None and (row["branch"] or not row["indent"]), "unexpected Cargo tree row")
+        depth = len(row["indent"]) // 4 + bool(row["branch"])
+        require(depth <= len(stack), "invalid Cargo tree depth")
+        key = row["name"] + "@" + row["version"]
+        require(key in packages, f"tree package not in metadata: {key}")
+        if depth == 0:
+            require(not stack and key == root_key, "unexpected Cargo tree root")
+        stack = stack[:depth]
+        build = {d for d in build if d <= depth}
+        proc = any("proc-macro" in item["kind"] for item in packages[key]["targets"])
+        role = "host-build" if depth in build or proc or (stack and stack[-1][1] == "host-build") else "target"
+        features = tuple(sorted(set(row["features"].split(",")) - {""}))
+        unit = (key, role, features)
+        units[unit] = None
+        if stack:
+            kind = "build" if depth in build else "normal"
+            edges.add((stack[-1], unit, kind))
+        stack.append(unit)
+    require(bool(units), "empty Cargo tree")
+    return sorted(units), sorted(edges)
+
+
+def active_platform(predicate, triple, cfg):
+    """Evaluate Cargo's target predicates against rustc's cfg for this triple."""
+    if predicate is None:
+        return True
+    require(isinstance(predicate, str), "invalid Cargo target predicate")
+    if not predicate.startswith("cfg("):
+        require(re.fullmatch(r"[A-Za-z0-9_.-]+", predicate) is not None, "invalid target triple predicate")
+        return predicate == triple
+    tokens = []
+    pos = 0
+    while pos < len(predicate):
+        match = CFG_TOKEN.match(predicate, pos)
+        require(match is not None and len(tokens) < 512, "unsupported Cargo cfg syntax")
+        tokens.append(match[1])
+        pos = match.end()
+    it = iter(tokens)
+    token = next(it, None)
+
+    def take(expected=None):
+        nonlocal token
+        value = token
+        require(value is not None and (expected is None or value == expected), "invalid Cargo cfg syntax")
+        token = next(it, None)
+        return value
+
+    def expr(depth=0):
+        require(depth < 32, "Cargo cfg nesting exceeds limit")
+        name = take()
+        require(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is not None, "invalid Cargo cfg identifier")
+        if token == "=":
+            take("=")
+            value = take()
+            require(value.startswith('"'), "invalid Cargo cfg value")
+            return f"{name}={value}" in cfg
+        if token != "(":
+            return name in cfg
+        require(name in ("all", "any", "not"), "unsupported Cargo cfg function")
+        take("(")
+        values = []
+        while token != ")":
+            values.append(expr(depth + 1))
+            if token != ",":
+                break
+            take(",")
+        take(")")
+        if name == "not":
+            require(len(values) == 1, "invalid Cargo cfg not()")
+            return not values[0]
+        return all(values) if name == "all" else any(values)
+
+    take("cfg")
+    take("(")
+    result = expr()
+    take(")")
+    require(token is None, "trailing Cargo cfg tokens")
+    return result
+
+
+def corroborate_edges(edges, packages, nodes, target, host, cfgs):
+    for parent, child, kind in edges:
+        parent_id, child_id = packages[parent[0]]["id"], packages[child[0]]["id"]
+        platform = host if kind == "build" or parent[1] == "host-build" else target
+        require(any(dep["pkg"] == child_id and any(
+            (k["kind"] or "normal") == kind and active_platform(k["target"], platform, cfgs[platform])
+            for k in dep["dep_kinds"]) for dep in nodes[parent_id]["deps"]),
+            f"no active Cargo metadata edge: {parent[0]} -> {child[0]} ({kind}, {platform})")
+
+
+def require_exact_selections(policy, reviewed):
+    require(isinstance(policy, dict), "invalid crate selections")
+    missing, stale = reviewed - set(policy), set(policy) - reviewed
+    require(not (missing or stale), f"crate selections differ from supported target union; "
+            f"missing: {', '.join(sorted(missing)) or '-'}; stale: {', '.join(sorted(stale)) or '-'}")
+
+
+def hash_file(path):
+    require(path.is_file() and not path.is_symlink(), "missing or unsafe input file")
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def safe_relative(name):
+    parts = name.split("/")
+    return (bool(name) and not any(p in ("", ".", "..") for p in parts) and "\\" not in name
+            and not any(ord(c) < 32 or ord(c) == 127 for c in name))
+
+
+def archive_contents(archive, stem, checksum, extracted, text_paths):
+    """Check locked archive AND the files Cargo actually reads, not just metadata."""
+    require(archive.is_file() and not archive.is_symlink() and archive.stat().st_size <= MAX_ARCHIVE,
+            f"missing or oversized crate archive: {stem}")
+    blob = archive.read_bytes()
+    require(sha(blob) == checksum, f"crate checksum mismatch: {stem}")
+    require(extracted.is_dir() and not extracted.is_symlink(), f"missing extracted crate: {stem}")
+    files, notices = {}, {}
+    total = 0
+    manifest = None
+    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tar:
+        seen = set()
+        for member in tar:
+            require(len(seen) < MAX_FILES and member.name not in seen, f"invalid archive members: {stem}")
+            seen.add(member.name)
+            if member.isdir() and member.name == stem:
+                continue
+            prefix = stem + "/"
+            require(member.name.startswith(prefix), f"unexpected archive root: {stem}")
+            name = member.name[len(prefix):]
+            require(safe_relative(name) and (member.isdir() or member.isfile()), f"unsafe archive member: {stem}")
+            if member.isdir():
+                continue
+            total += member.size
+            require(total <= MAX_MEMBER_TOTAL, f"archive expansion limit: {stem}")
+            require(name != ".cargo-ok", f"reserved archive member: {stem}")
+            path = extracted / name
+            require(all(not (extracted / parent).is_symlink() for parent in PurePosixPath(name).parents),
+                    f"unsafe extracted path: {stem}")
+            data = tar.extractfile(member).read()
+            digest = sha(data)
+            require(hash_file(path) == digest, f"extracted source mismatch: {stem}/{name}")
+            files[name] = digest
+            if name == "Cargo.toml":
+                manifest = tomllib.loads(data.decode("utf-8"))["package"]
+            if name in text_paths or any(token in PurePosixPath(name).name.lower() for token in NOTICE_MARKERS):
+                notices[name] = data
+    actual = set()
+    for path in extracted.rglob("*"):
+        require(not path.is_symlink() and (path.is_file() or path.is_dir()), f"unsafe extracted member: {stem}")
+        if path.is_file():
+            actual.add(path.relative_to(extracted).as_posix())
+    require(actual - {".cargo-ok"} == files.keys(), f"extracted source membership mismatch: {stem}")
+    require(manifest is not None, f"crate archive missing manifest: {stem}")
+    return manifest, notices, files
+
+
+def asn_upstream_notices(checksum, manifest, notices, files, vcs, read_upstream):
+    """Recover only the exact repository-root texts of this specific archive.
+
+    The original manifest, source and test were matched byte-for-byte to the
+    pinned Git tree. Runtime verification needs no network or inferred text.
+    """
+    require(checksum == ASN_IMPL_SHA256 and manifest.get("repository") == ASN_IMPL_REPO and
+            manifest.get("license") == "MIT/Apache-2.0" and not notices and
+            vcs == {"git": {"sha1": ASN_IMPL_VCS}, "path_in_vcs": "impl"} and
+            set(files) == {*ASN_IMPL_SOURCE, "Cargo.toml", ".cargo_vcs_info.json"} and
+            all(files[name] == digest for name, digest in ASN_IMPL_SOURCE.items()),
+            "ASN upstream evidence applies only to the exact verified archive and source revision")
+    result = {}
+    for name, digest in ASN_IMPL_TEXTS.items():
+        data = read_upstream(f"release/rights/upstream/asn1-rs-impl-0.2.0/{name}")
+        require(sha(data) == digest, f"ASN upstream license checksum mismatch: {name}")
+        result[f"upstream/{name}"] = data
+    return result
+
+
+def selected_notices(key, package, checksum, manifest, notices, files, policy):
+    require(key in policy, f"unreviewed crate: {key}")
+    row = policy[key]
+    fields = {"sha256", "declared", "selected_texts", "notices"}
+    require(isinstance(row, dict) and set(row) - {"exception"} == fields, f"invalid rights selection: {key}")
+    declared = manifest.get("license")
+    require(row["sha256"] == checksum and row["declared"] == declared == package["license"],
+            f"rights declaration or archive pin mismatch: {key}")
+    links = manifest.get("links")
+    require(links == package.get("links"), f"native link declaration mismatch: {key}")
+    if links is not None or key == RING:
+        require(key == RING and checksum == RING_SHA256 and links == RING_LINKS and
+                declared == "Apache-2.0 AND ISC" and RING_NOTICES <= notices.keys() and
+                row["selected_texts"] == {"Apache-2.0": "LICENSE-BoringSSL", "ISC": "LICENSE-other-bits"},
+                f"unsupported native link dependency: {key}")
+    license_file = manifest.get("license-file")
+    if license_file:
+        require(safe_relative(license_file) and license_file in files and license_file in notices,
+                f"unreviewed license-file: {key}")
+    require(package.get("license_file") == license_file, f"license-file mismatch: {key}")
+    # Recognise only simple alternatives and the explicitly supported complete
+    # compound expressions. No substring matches or ad hoc SPDX waivers.
+    require(isinstance(declared, str), f"missing SPDX declaration: {key}")
+    alternatives = declared.split(" OR ")
+    if declared == "MIT/Apache-2.0":
+        require(isinstance(row.get("exception"), str) and row["exception"].strip(), f"legacy license needs exception: {key}")
+        alternatives = ["MIT", "Apache-2.0"]
+    else:
+        require("exception" not in row, f"unsupported exception: {key}")
+    valid = COMPOUND_SELECTIONS.get(declared)
+    if (key, checksum, declared) == MEMCHR_MIT:
+        require(row["selected_texts"] == {"MIT": "LICENSE-MIT"} and
+                {"COPYING", "LICENSE-MIT", "UNLICENSE"} <= notices.keys(),
+                "memchr requires the exact MIT selection and packaged alternatives")
+        valid = {("MIT",)}
+    if valid is None:
+        require(all(a in SELECTABLE for a in alternatives), f"unsupported license expression: {key}")
+        valid = {(alternative,) for alternative in alternatives}
+    texts = row["selected_texts"]
+    require(isinstance(texts, dict) and tuple(sorted(texts)) in valid,
+            f"unsupported or unselected license expression: {key}")
+    if key == "unicode-ident@1.0.27":
+        require(texts.get("Unicode-3.0") == "LICENSE-UNICODE" and
+                (texts.get("MIT") == "LICENSE-MIT" or texts.get("Apache-2.0") == "LICENSE-APACHE"),
+                "unicode-ident requires separate Rust and Unicode license texts")
+    if key == ASN_IMPL:
+        require(checksum == ASN_IMPL_SHA256 and texts == {"MIT": "upstream/LICENSE-MIT"} and
+                all(sha(notices.get(f"upstream/{name}", b"")) == digest for name, digest in ASN_IMPL_TEXTS.items()),
+                "ASN requires the exact verified upstream MIT selection and alternative")
+    require(row["notices"] == sorted(notices) and bool(notices), f"missing or changed notice paths: {key}")
+    require(all(isinstance(path, str) and path in notices and notices[path].strip() for path in texts.values()) and
+            len(set(texts.values())) == len(texts),
+            f"missing selected license text: {key}")
+    return row
+
+
+def verify_crate(package, locked, policy, cache, read_upstream):
+    key = identity(package)
+    require(package["source"] == SOURCE and locked.get("source") == SOURCE, f"unsupported crate source: {key}")
+    checksum = locked.get("checksum", "")
+    require(HEX.fullmatch(checksum) is not None, f"missing crate checksum: {key}")
+    stem = package["name"] + "-" + package["version"]
+    extracted = Path(package["manifest_path"]).parent
+    require(extracted.name == stem and extracted.parent.parent == cache / "src", f"unexpected crate source path: {key}")
+    archive = cache / "cache" / extracted.parent.name / (stem + ".crate")
+    require(key in policy, f"unreviewed crate: {key}")
+    manifest, notices, files = archive_contents(archive, stem, checksum, extracted, policy[key]["notices"])
+    require(identity(manifest) == key, f"archive identity mismatch: {key}")
+    if key == ASN_IMPL:
+        vcs = (extracted / ".cargo_vcs_info.json").read_bytes()
+        require(files.get(".cargo_vcs_info.json") == sha(vcs), "ASN VCS evidence changed during verification")
+        notices = asn_upstream_notices(checksum, manifest, notices, files, decode(vcs, "ASN crate VCS"), read_upstream)
+    row = selected_notices(key, package, checksum, manifest, notices, files, policy)
+    component = {"id": key, "source": SOURCE, "archive_sha256": checksum, "license_declared": row["declared"],
+                 "license_selected": " AND ".join(sorted(row["selected_texts"])), "selected_texts": row["selected_texts"],
+                 "selection_exception": row.get("exception"),
+                 "has_build_script": any("custom-build" in t["kind"] for t in package["targets"]),
+                 "notice_sha256": {name: sha(data) for name, data in notices.items()}}
+    if key == ASN_IMPL:
+        component["upstream_notices"] = {"repository": ASN_IMPL_REPO, "revision": ASN_IMPL_VCS,
+                                         "crate_path": "impl", "matched_source_sha256": ASN_IMPL_SOURCE,
+                                         "license_sha256": ASN_IMPL_TEXTS}
+    if key == RING:
+        component["native"] = {"links": RING_LINKS, "status": "unverified", "blockers": NATIVE_BLOCKERS,
+                               "candidate_source_sha256": {name: files[name] for name in files
+                                if name == "build.rs" or name.startswith(("crypto/", "include/", "pregenerated/",
+                                                                           "third_party/", "src/polyfill/once_cell/"))}}
+    if key in UNICODE_DATA:
+        data_paths = {name for name in files if name.startswith("data/")} if key != "unicode-ident@1.0.27" else {"src/tables.rs"}
+        require(data_paths and data_paths <= files.keys(), f"missing generated Unicode data: {key}")
+        component["generated_data_sha256"] = {name: files[name] for name in data_paths}
+    return component, notices
+
+
+def require_clean(root, commit):
+    require(run(root, "git", "--no-replace-objects", "rev-parse", "HEAD").strip() == commit and
+            not run(root, "git", "status", "--porcelain", "--untracked-files=all") and
+            not run(root, "git", "ls-files", "--others", "--ignored", "--exclude-standard", "--", "engine"),
+            "candidate checkout must be clean and match commit")
+
+
+def require_canonical_config(root, cargo_home):
+    dirs = [*(p / ".cargo" for p in (root, *root.parents)), cargo_home]
+    for directory in dirs:
+        require(not any(os.path.lexists(directory / name) for name in ("config", "config.toml")),
+                "Cargo configuration overrides are unsupported")
+    # Linker overrides don't participate in Cargo's source resolution; this
+    # generator cannot attest linker flags, behavior or linked bytes.
+    for name in os.environ:
+        if name.startswith(("CARGO_", "RUSTC", "RUSTFLAGS")):
+            require(name == "CARGO_HOME" or re.fullmatch(r"CARGO_TARGET_[A-Z0-9_]+_LINKER", name),
+                    f"Cargo/Rust compiler environment override is unsupported: {name}")
+
+
+def generate(root, commit, target, cargo_home):
+    require(target in TARGETS, "unsupported engine target")
+    require(re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", commit) is not None, "full commit required")
+    require_clean(root, commit)
+    require_canonical_config(root, cargo_home)
+    cargo = run(root, "cargo", "-Vv")
+    rustc = run(root, "rustc", "-vV")
+    host_lines = [line.removeprefix("host: ") for line in cargo.splitlines() if line.startswith("host: ")]
+    require(len(host_lines) == 1 and "host: " + host_lines[0] in rustc.splitlines(), "Cargo/rustc host mismatch")
+    host = host_lines[0]
+    # Metadata is a superset when both platforms are requested. Cargo tree's
+    # resolver-2 host/target and feature traversal provides the actual closure.
+    flags = ["--locked", "--offline"]
+    platforms = sorted(set(TARGETS) | {host})
+    cfgs = {platform: set(run(root, "rustc", "--print", "cfg", "--target", platform).splitlines())
+            for platform in platforms}
+    metadata = decode(run(root, "cargo", "metadata", "--format-version", "1", *flags,
+                          *(arg for platform in platforms for arg in ("--filter-platform", platform))).encode(),
+                      "Cargo metadata")
+    require(metadata["version"] == 1, "unexpected Cargo metadata version")
+    packages = {identity(p): p for p in metadata["packages"]}
+    require(len(packages) == len(metadata["packages"]), "ambiguous package identity")
+    roots = [identity(p) for p in packages.values() if p["id"] in metadata["workspace_members"]]
+    require(len(roots) == 1 and packages[roots[0]]["name"] == ROOT, "unexpected workspace membership")
+    root_key = roots[0]
+    own = packages[root_key]
+    require(own["source"] is None and Path(own["manifest_path"]) == root / "engine/Cargo.toml"
+            and own["license"] == "Apache-2.0", "unexpected engine license or source")
+    require({tuple(t["kind"]) for t in own["targets"]} <= {("lib",), ("test",), ("bench",)}
+            and any(t["kind"] == ["lib"] and t["crate_types"] == ["lib"] for t in own["targets"]),
+            "unsupported engine artifact kind")
+    nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
+    reviewed = set()
+    for platform in sorted(TARGETS):
+        tree = run(root, "cargo", "tree", *flags, "-p", ROOT, "--target", platform, "-e", "normal,build",
+                   "--charset", "ascii", "--color", "never", "--no-dedupe", "--format", "{p}|{f}")
+        platform_units, platform_edges = parse_tree(tree, packages, root_key)
+        corroborate_edges(platform_edges, packages, nodes, platform, host, cfgs)
+        reviewed.update(u[0] for u in platform_units if u[0] != root_key)
+        if platform == target:
+            units, edges = platform_units, platform_edges
+    lock_bytes = committed_input(root, commit, "Cargo.lock")
+    lock = tomllib.loads(lock_bytes.decode())
+    require(lock["version"] == 4, "unsupported Cargo lock format")
+    locked = {identity(p): p for p in lock["package"]}
+    require(len(locked) == len(lock["package"]), "ambiguous lock package identity")
+    policy_bytes = committed_input(root, commit, "release/rights/selections.json")
+    policy = decode(policy_bytes, "rights policy")
+    require(set(policy) == {"schema", "crates"} and policy["schema"] == 2, "unsupported rights policy")
+    require_exact_selections(policy["crates"], reviewed)
+    for key in reviewed:
+        require(key in locked and locked[key].get("source") == packages[key]["source"] == SOURCE and
+                HEX.fullmatch(locked[key].get("checksum", "")) is not None and
+                policy["crates"][key]["sha256"] == locked[key]["checksum"], f"unlocked or changed union crate: {key}")
+    components, notice_parts = [], []
+    own_license = committed_input(root, commit, "LICENSES/Apache-2.0.txt")
+    for name in ("Cargo.toml", "engine/Cargo.toml"):
+        committed_input(root, commit, name)
+    notice_parts.extend([b"Cassist Rust library source notices; standalone release rights remain blocked.\n"
+                         b"These are packaged source notices, not an inventory of final linked bytes.\n\n"
+                         b"cassist-engine: Apache-2.0\n\n", own_license, b"\n"])
+    for key in sorted({u[0] for u in units}):
+        require(key in locked, f"package not in lock: {key}")
+        if key == root_key:
+            continue
+        component, notices = verify_crate(packages[key], locked[key], policy["crates"], cargo_home / "registry",
+                                         lambda name: committed_input(root, commit, name))
+        components.append(component)
+        for name, data in sorted(notices.items()):
+            notice_parts.extend([f"\n--- {key}/{name} (selected: {component['license_selected']}) ---\n".encode(), data, b"\n"])
+    def unit(u):
+        return {"package": u[0], "role": u[1], "features": list(u[2])}
+    sbom = canonical({"schema": 2, "scope": "rust-library-source-closure", "commit": commit,
+                     "target": target, "release_target": TARGETS[target], "host": host,
+                     "cargo_version": cargo.splitlines()[0], "rustc_version": rustc.splitlines()[0],
+                     "root_license_sha256": sha(own_license),
+                     "cargo_lock_sha256": sha(lock_bytes), "rights_policy_sha256": sha(policy_bytes),
+                     "build": ["cargo", "build", *flags, "--workspace", "--release", "--target", target],
+                     "artifact_kind": "library", "release_rights": "blocked", "root": root_key, "root_license": "Apache-2.0",
+                     "components": components, "units": [unit(u) for u in units],
+                     "edges": [{"from": unit(a), "to": unit(b), "kind": k} for a, b, k in edges],
+                     "limits": ["No executable, native/system libraries, toolchain runtime, container or other packaging clearance.",
+                                "Cargo source graph, not proof of linked bytes or generated code; build scripts not executed."]})
+    notices = b"".join(notice_parts)
+    require_clean(root, commit)
+    return {"rust-sbom.json": sbom, "third-party-notices.txt": notices}
+
+
+def committed_input(root, commit, name):
+    data = read_regular(root / name, 1024 * 1024)
+    require(data == subprocess.check_output(["git", "--no-replace-objects", "show", f"{commit}:{name}"],
+                                            cwd=root, stderr=subprocess.PIPE), f"uncommitted input: {name}")
+    return data
+
+
+def manifest_binding(manifest_bytes, expected_sha256, outputs):
+    """Check exact artifact bytes against independently pinned release inputs.
+
+    This is deliberately not a `rights: pass` record: library-only evidence
+    cannot establish rights for the inventory's standalone binary/archive.
+    """
+    require(sha(manifest_bytes) == expected_sha256, "release manifest SHA-256 mismatch")
+    manifest = decode(manifest_bytes, "release manifest")
+    schema(manifest, ("version", "channel", "environment", "commit", "inventory_sha256", "targets"), "manifest")
+    validate_channel(manifest["version"], manifest["channel"], manifest["environment"])
+    sbom = decode(outputs["rust-sbom.json"], "Rust SBOM")
+    require(manifest["commit"] == sbom["commit"], "release manifest commit mismatch")
+    require(sbom["target"] in TARGETS and TARGETS[sbom["target"]] == sbom["release_target"], "release target mismatch")
+    artifacts = manifest["targets"][sbom["release_target"]]["artifacts"]
+    digests = {"rust-sbom": sha(outputs["rust-sbom.json"]), "third-party-notices": sha(outputs["third-party-notices.txt"])}
+    require(all(artifacts.get(name) == digest for name, digest in digests.items()), "release evidence artifact mismatch")
+    return canonical({"schema": 1, "manifest_sha256": expected_sha256, "target": sbom["release_target"],
+                      "scope": sbom["scope"], "artifacts": digests, "release_rights": "blocked"})
+
+
+def write_outputs(destination, outputs):
+    if destination.exists():
+        require(destination.is_dir() and not destination.is_symlink() and
+                {p.name for p in destination.iterdir()} == set(outputs) and
+                all(not (destination / name).is_symlink() and (destination / name).is_file() and
+                    (destination / name).read_bytes() == data for name, data in outputs.items()),
+                "existing output differs; refusing replacement")
+        return
+    with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
+        staging = Path(temp) / "evidence"
+        staging.mkdir()
+        for name, data in outputs.items():
+            (staging / name).write_bytes(data)
+        staging.rename(destination)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--commit", required=True)
+    parser.add_argument("--target", required=True, choices=TARGETS)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--manifest-sha256")
+    args = parser.parse_args(argv)
+    root = Path(__file__).resolve().parents[2]
+    cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve()
+    try:
+        require(bool(args.manifest) == bool(args.manifest_sha256), "manifest and pin must be given together")
+        outputs = generate(root, args.commit, args.target, cargo_home)
+        if args.manifest:
+            outputs["manifest-binding.json"] = manifest_binding(read_regular(args.manifest, 1024 * 1024),
+                                                               args.manifest_sha256, outputs)
+        outputs["SHA256SUMS"] = "".join(f"{sha(data)}  {name}\n" for name, data in sorted(outputs.items())).encode()
+        write_outputs(args.output, outputs)
+    except (Invalid, OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.CalledProcessError) as error:
+        print(f"Rust rights evidence refused: {error}", file=sys.stderr)
+        return 1
+    print("Rust library evidence generated; standalone release rights remain blocked")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

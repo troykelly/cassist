@@ -5,6 +5,7 @@ Use an independently authenticated TLS transport. This adapter does not establis
 TLS trust, implement retries, or decide whether a server reports truthful evidence.
 """
 import json
+from io import BytesIO
 import re
 
 import httpx
@@ -55,7 +56,10 @@ def _wire_value(case, status, headers, content):
         value['headers'][name] = field
     if 'content' in definition:
         value['mediaType'] = headers.get('Content-Type')
-        value['body'] = _json_body(content)
+        if 'image/png' in definition['content']:
+            value['bodyBytes'] = content
+        else:
+            value['body'] = _json_body(content)
     elif content:
         raise ValidationError('Unexpected response body')
     return value
@@ -64,13 +68,14 @@ def _wire_value(case, status, headers, content):
 class CheckedTransport(httpx.BaseTransport):
     """Validate a single operation's raw response before generated code decodes it."""
 
-    def __init__(self, case, origin, inner, *, token):
+    def __init__(self, case, origin, inner, *, token, previous_part_page=None):
         if not valid_pairing_origin(origin):
             raise ValidationError('Invalid trusted HTTPS origin')
         self.case = case
         self.origin = httpx.URL(origin)
         self.inner = inner
         self.authorization = [] if token is None else [f'Bearer {token}']
+        self.previous_part_page = previous_part_page
 
     def handle_request(self, request):
         path = self.case['path'].format(**self.case['request'].get('path', {}))
@@ -109,7 +114,11 @@ class CheckedTransport(httpx.BaseTransport):
             limit = 24576 if operation['operationId'] == 'replaceGraphInputs' else 4096
             if request.headers.get('Content-Type') != 'application/json' or len(request.content) > limit:
                 raise ValidationError('Incorrect media type or oversized request')
-            check(operation['requestBody']['content']['application/json']['schema'], _json_body(request.content))
+            body = _json_body(request.content)
+            check(operation['requestBody']['content']['application/json']['schema'], body)
+            if (operation['operationId'] in ('searchLibrary', 'browseLibraryFacet', 'listLibraryFacetValues') and
+                    body != self.case['request']['body']):
+                raise ValidationError('Library read does not match checked query or scope')
         elif request.content:
             raise ValidationError('Unexpected request body')
         with_response = self.inner.handle_request(request)
@@ -132,7 +141,8 @@ class CheckedTransport(httpx.BaseTransport):
             if len(content) > 65536:
                 raise ValidationError('Response exceeds wire budget')
             check_response(self.case, _wire_value(self.case, with_response.status_code,
-                                                  with_response.headers, content))
+                                                  with_response.headers, content),
+                           previous_part_page=self.previous_part_page)
             return httpx.Response(with_response.status_code, headers=with_response.headers, content=content)
         finally:
             with_response.close()
@@ -141,9 +151,11 @@ class CheckedTransport(httpx.BaseTransport):
         self.inner.close()
 
 
-def checked_call(case, generated_detailed, client_type, *, origin, verified_transport, token=None, **kwargs):
+def checked_call(case, generated_detailed, client_type, *, origin, verified_transport, token=None,
+                 previous_part_page=None, **kwargs):
     """Use checked transport and return only a validated generated result."""
-    transport = CheckedTransport(case, origin, verified_transport, token=token)
+    transport = CheckedTransport(case, origin, verified_transport, token=token,
+                                 previous_part_page=previous_part_page)
     options = {'base_url': origin, 'follow_redirects': False, 'raise_on_unexpected_status': True,
                'headers': {'Accept-Encoding': 'identity'},
                'httpx_args': {'transport': transport, 'trust_env': False}}
@@ -160,9 +172,13 @@ def checked_call(case, generated_detailed, client_type, *, origin, verified_tran
         if response.parsed is None:
             raise ValidationError('Generated model did not decode the response')
         value['body'] = response.parsed.to_dict()
+    elif 'bodyBytes' in value:
+        payload = getattr(response.parsed, 'payload', None)
+        if not isinstance(payload, BytesIO) or payload.getvalue() != value['bodyBytes']:
+            raise ValidationError('Generated artwork differs from checked bytes')
     elif response.parsed is not None:
         raise ValidationError('Generated model decoded a bodyless response')
-    check_response(case, value)
+    check_response(case, value, previous_part_page=previous_part_page)
     return response
 
 

@@ -22,8 +22,11 @@ This scaffold contains no product: do not add demo implementations to fill gaps.
 - Prefer applicable RFCs, platform APIs and measured evidence. Review every change
   for reliability, CPU cycles, allocations, retained bytes and network overhead.
   Explain non-applicability. Never trade correctness or sync for a benchmark.
-- All media runs through the engine. Never relay, proxy, cache or upload media
-  through cassist cloud, even on failure. Local operation needs no account.
+- All media runs through the engine. Never route playback through cassist cloud.
+  The only [asset exceptions](docs/remote-browse.md) are protected proxy/cache
+  of engine-derived artwork for paid remote browse and, only with future Cast
+  video support, bounded video previews. No generic relay or failure fallback.
+  Local operation needs no account.
   Registration and telemetry are separate opt-ins, both off by default.
 - This is public. Use synthetic fixtures. Fetch private test settings only from
   the root DSH environment at point of use. Never read workspace dotenv files
