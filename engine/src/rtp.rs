@@ -120,6 +120,9 @@ impl From<L16> for PcmFormat {
 }
 
 impl PcmFormat {
+    pub(crate) fn payload_type(self) -> u8 {
+        self.payload_type
+    }
     pub fn frames_per_packet(self) -> usize {
         self.frames
     }

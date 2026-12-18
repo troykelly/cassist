@@ -293,6 +293,23 @@ impl BroadcastClock {
         }
     }
 
+    /// Signalling adapters need the exact clock identity and a stable phase
+    /// origin. Do not recompute RTP phase from a rounded ns value per frame.
+    pub(crate) fn qualified_anchor(
+        &mut self,
+        epoch: Epoch,
+        now_ns: u64,
+        frame: Option<u64>,
+    ) -> Result<(u32, Observation), Error> {
+        let rate = self.config.sample_rate.get();
+        let (_, horizon) = self.limits();
+        let binding = self.qualified(epoch, now_ns)?;
+        if let Some(frame) = frame {
+            check_window(horizon, binding, frame)?;
+        }
+        Ok((rate, binding.anchor.expect("qualified anchor")))
+    }
+
     /// TX presentation reference in the qualified network timescale. Device
     /// send lead/queue, network delay and actual sink playout are separate.
     pub fn network_time(&mut self, epoch: Epoch, now_ns: u64, frame: u64) -> Result<u64, Error> {
