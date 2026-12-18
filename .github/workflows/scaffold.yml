@@ -169,7 +169,7 @@ jobs:
           printf '%s\n' "CHROMIUM=$chrome" >> "$GITHUB_ENV"
       - name: Run receiver state and full browser matrix
         run: |
-          node --test receiver/tests/state.test.mjs
+          node --test receiver/tests/*.test.mjs
           node receiver/tests/browser.mjs "$RUNNER_TEMP/cassist-receiver-matrix"
   macos:
     runs-on: macos-15
