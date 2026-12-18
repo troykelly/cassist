@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cassist local control API",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "Contract only; no service is included. Conformance requires both schema validation and semantic validation of every value, including raw HTTP and generated-client decoded values. Reject invalid IDs and data before use. Enforce resource identity against the requested path (and creation Location against receipt), unique queue IDs and active-entry membership, an increasing programme frame interval using exact integer comparison, evidence generation matching now-playing selection and current evidence matching the control snapshot/revision, and unique ordered cursor events exclusive of the request cursor with correct nextCursor. Validate the complete accepted graph for node identity, input arity and absence of cycles. Validate canonical origin and pin trust independently of transport discovery before using a grant. Generated data models alone do not guarantee these checks. See README.md for reference validators, TLS trust, authorization, ordering and retry semantics."
   },
   "servers": [
@@ -306,6 +306,296 @@
           "503": {"$ref": "#/components/responses/Problem503"}
         }
       }
+    },
+    "/v1/providers": {
+      "get": {
+        "operationId": "listLibraryProviders",
+        "summary": "List visible provider roots",
+        "responses": {
+          "200": {
+            "description": "Successful response.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LibraryProviders"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "409": {"$ref": "#/components/responses/Problem409"},
+          "413": {"$ref": "#/components/responses/Problem413"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
+    },
+    "/v1/providers/{providerId}/libraries": {
+      "get": {
+        "operationId": "listProviderLibraries",
+        "summary": "Read a page of provider library roots",
+        "parameters": [{"$ref": "#/components/parameters/ProviderId"}, {"$ref": "#/components/parameters/LibraryCursor"}],
+        "responses": {
+          "200": {
+            "description": "Successful response.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProviderLibraryPage"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "404": {"$ref": "#/components/responses/Problem404"},
+          "409": {"$ref": "#/components/responses/Problem409"},
+          "410": {"$ref": "#/components/responses/Problem410"},
+          "413": {"$ref": "#/components/responses/Problem413"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
+    },
+    "/v1/library/items/{itemId}/children": {
+      "get": {
+        "operationId": "listLibraryChildren",
+        "summary": "Read children, collection members or episodes",
+        "parameters": [
+          {"$ref": "#/components/parameters/LibraryItemId"},
+          {"$ref": "#/components/parameters/LibraryCursor"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LibraryChildrenPage"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "404": {"$ref": "#/components/responses/Problem404"},
+          "409": {"$ref": "#/components/responses/Problem409"},
+          "410": {"$ref": "#/components/responses/Problem410"},
+          "413": {"$ref": "#/components/responses/Problem413"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
+    },
+    "/v1/providers/{providerId}/continue-listening": {
+      "get": {
+        "operationId": "listContinueListening",
+        "summary": "Read the provider continue listening page",
+        "parameters": [{"$ref": "#/components/parameters/ProviderId"}, {"$ref": "#/components/parameters/LibraryCursor"}],
+        "responses": {
+          "200": {
+            "description": "Successful response.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ContinueListeningPage"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "404": {"$ref": "#/components/responses/Problem404"},
+          "409": {"$ref": "#/components/responses/Problem409"},
+          "410": {"$ref": "#/components/responses/Problem410"},
+          "413": {"$ref": "#/components/responses/Problem413"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
+    },
+    "/v1/library/items/{itemId}": {
+      "get": {
+        "operationId": "getLibraryItem",
+        "summary": "Read provider-specific item detail",
+        "parameters": [{"$ref": "#/components/parameters/LibraryItemId"}],
+        "responses": {
+          "200": {
+            "description": "Successful response.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LibraryDetail"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "404": {"$ref": "#/components/responses/Problem404"},
+          "409": {"$ref": "#/components/responses/Problem409"},
+          "413": {"$ref": "#/components/responses/Problem413"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
+    },
+    "/v1/library/items/{itemId}/versions": {
+      "get": {
+        "operationId": "listLibraryVersions",
+        "summary": "Read a page of Emby playback variants",
+        "parameters": [
+          {"$ref": "#/components/parameters/LibraryItemId"},
+          {"$ref": "#/components/parameters/LibraryCursor"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LibraryVersionPage"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "404": {"$ref": "#/components/responses/Problem404"},
+          "409": {"$ref": "#/components/responses/Problem409"},
+          "410": {"$ref": "#/components/responses/Problem410"},
+          "413": {"$ref": "#/components/responses/Problem413"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
+    },
+    "/v1/library/items/{itemId}/versions/{versionId}/tracks": {
+      "get": {
+        "operationId": "listLibraryVersionTracks",
+        "summary": "Read Emby audio and subtitle choices for one variant",
+        "parameters": [
+          {"$ref": "#/components/parameters/LibraryItemId"},
+          {"$ref": "#/components/parameters/LibraryVersionId"},
+          {"$ref": "#/components/parameters/LibraryCursor"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LibraryVersionTrackPage"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "404": {"$ref": "#/components/responses/Problem404"},
+          "409": {"$ref": "#/components/responses/Problem409"},
+          "410": {"$ref": "#/components/responses/Problem410"},
+          "413": {"$ref": "#/components/responses/Problem413"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
+    },
+    "/v1/library/items/{itemId}/chapters": {
+      "get": {
+        "operationId": "listLibraryChapters",
+        "summary": "Read a page of item-relative chapter markers",
+        "parameters": [
+          {"$ref": "#/components/parameters/LibraryItemId"},
+          {"$ref": "#/components/parameters/LibraryCursor"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LibraryPartPage"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "404": {"$ref": "#/components/responses/Problem404"},
+          "409": {"$ref": "#/components/responses/Problem409"},
+          "410": {"$ref": "#/components/responses/Problem410"},
+          "413": {"$ref": "#/components/responses/Problem413"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
+    },
+    "/v1/library/items/{itemId}/tracks": {
+      "get": {
+        "operationId": "listLibraryTracks",
+        "summary": "Read a page of Audiobookshelf item-relative file markers",
+        "parameters": [
+          {"$ref": "#/components/parameters/LibraryItemId"},
+          {"$ref": "#/components/parameters/LibraryCursor"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LibraryPartPage"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "404": {"$ref": "#/components/responses/Problem404"},
+          "409": {"$ref": "#/components/responses/Problem409"},
+          "410": {"$ref": "#/components/responses/Problem410"},
+          "413": {"$ref": "#/components/responses/Problem413"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
+    },
+    "/v1/library/search": {
+      "post": {
+        "operationId": "searchLibrary",
+        "summary": "Search explicit scopes without storing query or mutating state",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LibrarySearchRequest"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LibrarySearchResponse"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "409": {"$ref": "#/components/responses/Problem409"},
+          "413": {"$ref": "#/components/responses/Problem413"},
+          "415": {"$ref": "#/components/responses/Problem415"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
+    },
+    "/v1/library/items/{itemId}/resolve": {
+      "post": {
+        "operationId": "resolveLibrarySelection",
+        "summary": "Resolve a playable item and variant to a queueable source ID",
+        "parameters": [
+          {"$ref": "#/components/parameters/LibraryItemId"},
+          {"$ref": "#/components/parameters/Idempotency"},
+          {"$ref": "#/components/parameters/EngineInstance"}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ResolveLibrarySelection"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ResolvedLibrarySelection"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "403": {"$ref": "#/components/responses/Problem403"},
+          "404": {"$ref": "#/components/responses/Problem404"},
+          "409": {"$ref": "#/components/responses/ResolveConflict"},
+          "413": {"$ref": "#/components/responses/Problem413"},
+          "415": {"$ref": "#/components/responses/Problem415"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
+    },
+    "/v1/library/artwork/{artworkId}": {
+      "get": {
+        "operationId": "getLibraryArtwork",
+        "summary": "Read a bounded static engine-normalized thumbnail",
+        "parameters": [{"$ref": "#/components/parameters/ArtworkId"}],
+        "responses": {
+          "200": {
+            "description": "Successful response.",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/CacheControl"},
+              "X-Content-Type-Options": {"required": true, "schema": {"type": "string", "enum": ["nosniff"]}},
+              "Content-Length": {"required": true, "schema": {"type": "integer", "minimum": 1, "maximum": 65536}}
+            },
+            "content": {"image/png": {"schema": {"type": "string", "format": "binary"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem400"},
+          "401": {"$ref": "#/components/responses/Problem401"},
+          "404": {"$ref": "#/components/responses/Problem404"},
+          "409": {"$ref": "#/components/responses/Problem409"},
+          "413": {"$ref": "#/components/responses/Problem413"},
+          "429": {"$ref": "#/components/responses/Problem429"},
+          "503": {"$ref": "#/components/responses/Problem503"}
+        }
+      }
     }
   },
   "components": {
@@ -358,7 +648,38 @@
         "required": false,
         "schema": {"$ref": "#/components/schemas/Cursor"}
       },
-      "GraphId": {"name": "graphId", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/Id"}}
+      "GraphId": {"name": "graphId", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/Id"}},
+      "ProviderId": {
+        "name": "providerId",
+        "in": "path",
+        "required": true,
+        "schema": {"$ref": "#/components/schemas/LibraryRef"}
+      },
+      "LibraryItemId": {
+        "name": "itemId",
+        "in": "path",
+        "required": true,
+        "schema": {"$ref": "#/components/schemas/LibraryRef"}
+      },
+      "ArtworkId": {
+        "name": "artworkId",
+        "in": "path",
+        "required": true,
+        "schema": {"$ref": "#/components/schemas/LibraryRef"}
+      },
+      "LibraryVersionId": {
+        "name": "versionId",
+        "in": "path",
+        "required": true,
+        "schema": {"$ref": "#/components/schemas/LibraryRef"}
+      },
+      "LibraryCursor": {
+        "name": "after",
+        "in": "query",
+        "required": false,
+        "schema": {"$ref": "#/components/schemas/Cursor"},
+        "description": "Exclusive cursor from this exact library page scope."
+      }
     },
     "headers": {
       "CacheControl": {
@@ -407,7 +728,7 @@
         "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem403"}}}
       },
       "Problem404": {
-        "description": "The session, target set or source is absent or not visible.",
+        "description": "The resource is absent or not visible.",
         "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
         "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem404"}}}
       },
@@ -416,8 +737,13 @@
         "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
         "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem409"}}}
       },
+      "ResolveConflict": {
+        "description": "Resolution conflict with selection, capability, instance, key or source capacity.",
+        "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/ResolveConflictProblem"}}}
+      },
       "Problem410": {
-        "description": "The cursor is no longer replayable for this session.",
+        "description": "The cursor is no longer replayable for this scope.",
         "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
         "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem410"}}}
       },
@@ -526,7 +852,8 @@
               "queueEditing": {"$ref": "#/components/schemas/FeatureState"},
               "seek": {"$ref": "#/components/schemas/FeatureState"},
               "presentationEvidence": {"$ref": "#/components/schemas/FeatureState"},
-              "graphEditing": {"$ref": "#/components/schemas/FeatureState"}
+              "graphEditing": {"$ref": "#/components/schemas/FeatureState"},
+              "providerLibrary": {"$ref": "#/components/schemas/FeatureState"}
             },
             "maxProperties": 32
           },
@@ -1206,6 +1533,421 @@
           }
         },
         "required": ["to", "fromIds"],
+        "additionalProperties": true
+      },
+      "ResolveConflictProblem": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "title", "status"],
+        "properties": {
+          "type": {"type": "string", "enum": ["/problems/idempotency_conflict", "/problems/invalid_state", "/problems/capability_unsupported", "/problems/engine_instance_changed", "/problems/source_limit"]},
+          "title": {"type": "string", "enum": ["Idempotency key conflict", "Invalid state", "Capability unsupported", "Engine instance changed", "Source limit"]},
+          "status": {"type": "integer", "enum": [409]}
+        },
+        "not": {"anyOf": [
+          {"properties": {"type": {"const": "/problems/idempotency_conflict"}, "title": {"not": {"const": "Idempotency key conflict"}}}},
+          {"properties": {"type": {"const": "/problems/invalid_state"}, "title": {"not": {"const": "Invalid state"}}}},
+          {"properties": {"type": {"const": "/problems/capability_unsupported"}, "title": {"not": {"const": "Capability unsupported"}}}},
+          {"properties": {"type": {"const": "/problems/engine_instance_changed"}, "title": {"not": {"const": "Engine instance changed"}}}},
+          {"properties": {"type": {"const": "/problems/source_limit"}, "title": {"not": {"const": "Source limit"}}}}
+        ]}
+      },
+      "LibraryRef": {
+        "type": "string",
+        "minLength": 22,
+        "maxLength": 43,
+        "pattern": "^[A-Za-z0-9_-]{22,43}(?![\\s\\S])",
+        "description": "Opaque engine-local reference, never an upstream ID, route or permission."
+      },
+      "LibraryProviderKind": {"type": "string", "enum": ["emby", "audiobookshelf"]},
+      "LibraryProvider": {
+        "type": "object",
+        "properties": {
+          "id": {"$ref": "#/components/schemas/LibraryRef"},
+          "kind": {"$ref": "#/components/schemas/LibraryProviderKind"},
+          "label": {"type": "string", "minLength": 1, "maxLength": 160},
+          "features": {
+            "type": "object",
+            "properties": {
+              "browse": {"$ref": "#/components/schemas/FeatureState"},
+              "search": {"$ref": "#/components/schemas/FeatureState"},
+              "continueListening": {"$ref": "#/components/schemas/FeatureState"},
+              "artwork": {"$ref": "#/components/schemas/FeatureState"},
+              "resolve": {"$ref": "#/components/schemas/FeatureState"}
+            },
+            "required": ["browse", "search", "continueListening", "artwork", "resolve"],
+            "additionalProperties": true
+          }
+        },
+        "required": ["id", "kind", "label", "features"],
+        "additionalProperties": true
+      },
+      "LibraryProviders": {
+        "type": "object",
+        "properties": {
+          "providers": {"type": "array", "items": {"$ref": "#/components/schemas/LibraryProvider"}, "maxItems": 16}
+        },
+        "required": ["providers"],
+        "additionalProperties": true
+      },
+      "LibraryItem": {
+        "type": "object",
+        "properties": {
+          "id": {"$ref": "#/components/schemas/LibraryRef"},
+          "providerId": {"$ref": "#/components/schemas/LibraryRef"},
+          "kind": {
+            "type": "string",
+            "enum": [
+              "library",
+              "folder",
+              "collection",
+              "series",
+              "season",
+              "movie",
+              "album",
+              "artist",
+              "song",
+              "video",
+              "audiobook",
+              "podcast",
+              "episode",
+              "playlist",
+              "other"
+            ]
+          },
+          "title": {"type": "string", "minLength": 1, "maxLength": 160},
+          "subtitle": {"oneOf": [{"type": "string", "minLength": 1, "maxLength": 160}, {"type": "null"}]},
+          "durationMs": {"oneOf": [{"type": "integer", "minimum": 0, "maximum": 9007199254740991}, {"type": "null"}]},
+          "artworkId": {"oneOf": [{"$ref": "#/components/schemas/LibraryRef"}, {"type": "null"}]},
+          "children": {"$ref": "#/components/schemas/FeatureState"},
+          "selection": {"$ref": "#/components/schemas/FeatureState"}
+        },
+        "required": ["id", "providerId", "kind", "title", "subtitle", "durationMs", "artworkId", "children", "selection"],
+        "additionalProperties": true
+      },
+      "ProviderLibraryPage": {
+        "type": "object",
+        "properties": {
+          "providerId": {"$ref": "#/components/schemas/LibraryRef"},
+          "items": {"type": "array", "items": {"$ref": "#/components/schemas/LibraryItem"}, "maxItems": 32},
+          "nextCursor": {"oneOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}
+        },
+        "required": ["providerId", "items", "nextCursor"],
+        "additionalProperties": true
+      },
+      "LibraryChildrenPage": {
+        "type": "object",
+        "properties": {
+          "itemId": {"$ref": "#/components/schemas/LibraryRef"},
+          "providerId": {"$ref": "#/components/schemas/LibraryRef"},
+          "items": {"type": "array", "items": {"$ref": "#/components/schemas/LibraryItem"}, "maxItems": 32},
+          "nextCursor": {"oneOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}
+        },
+        "required": ["itemId", "providerId", "items", "nextCursor"],
+        "additionalProperties": true
+      },
+      "ContinueLibraryItem": {
+        "type": "object",
+        "properties": {
+          "item": {"$ref": "#/components/schemas/LibraryItem"},
+          "resume": {"$ref": "#/components/schemas/LibraryResumeConfirmed"}
+        },
+        "required": ["item", "resume"],
+        "additionalProperties": true
+      },
+      "ContinueListeningPage": {
+        "type": "object",
+        "properties": {
+          "providerId": {"$ref": "#/components/schemas/LibraryRef"},
+          "items": {"type": "array", "items": {"$ref": "#/components/schemas/ContinueLibraryItem"}, "maxItems": 32},
+          "nextCursor": {"oneOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}
+        },
+        "required": ["providerId", "items", "nextCursor"],
+        "additionalProperties": true
+      },
+      "LibraryResumeConfirmed": {
+        "type": "object",
+        "properties": {
+          "state": {"type": "string", "enum": ["confirmed"]},
+          "basis": {"type": "string", "enum": ["provider_checkpoint", "local_presentation"]},
+          "positionMs": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+        },
+        "required": ["state", "basis", "positionMs"],
+        "additionalProperties": true
+      },
+      "LibraryResumeFinished": {
+        "type": "object",
+        "properties": {
+          "state": {"type": "string", "enum": ["finished"]},
+          "basis": {"type": "string", "enum": ["provider_checkpoint", "local_presentation"]}
+        },
+        "required": ["state", "basis"],
+        "additionalProperties": true,
+        "not": {"anyOf": [{"required": ["positionMs"]}]}
+      },
+      "LibraryResumeNoPosition": {
+        "type": "object",
+        "properties": {"state": {"type": "string", "enum": ["none", "unconfirmed", "unavailable"]}},
+        "required": ["state"],
+        "additionalProperties": true,
+        "not": {"anyOf": [{"required": ["positionMs"]}, {"required": ["basis"]}]}
+      },
+      "LibraryResume": {
+        "oneOf": [
+          {"$ref": "#/components/schemas/LibraryResumeConfirmed"},
+          {"$ref": "#/components/schemas/LibraryResumeFinished"},
+          {"$ref": "#/components/schemas/LibraryResumeNoPosition"}
+        ]
+      },
+      "EmbyLibraryDetail": {
+        "type": "object",
+        "properties": {
+          "kind": {"type": "string", "enum": ["emby"]},
+          "item": {"$ref": "#/components/schemas/LibraryItem"},
+          "description": {"oneOf": [{"type": "string", "minLength": 1, "maxLength": 2048}, {"type": "null"}]},
+          "resume": {"$ref": "#/components/schemas/LibraryResume"},
+          "chapters": {"$ref": "#/components/schemas/FeatureState"},
+          "versions": {"$ref": "#/components/schemas/FeatureState"},
+          "productionYear": {"oneOf": [{"type": "integer", "minimum": 1, "maximum": 9999}, {"type": "null"}]},
+          "seriesTitle": {"oneOf": [{"type": "string", "minLength": 1, "maxLength": 160}, {"type": "null"}]},
+          "seasonNumber": {"oneOf": [{"type": "integer", "minimum": 0, "maximum": 65535}, {"type": "null"}]},
+          "episodeNumber": {"oneOf": [{"type": "integer", "minimum": 0, "maximum": 65535}, {"type": "null"}]},
+          "artists": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 160}, "maxItems": 16}
+        },
+        "required": [
+          "kind",
+          "item",
+          "description",
+          "resume",
+          "chapters",
+          "versions",
+          "productionYear",
+          "seriesTitle",
+          "seasonNumber",
+          "episodeNumber",
+          "artists"
+        ],
+        "additionalProperties": true
+      },
+      "AudiobookshelfLibraryDetail": {
+        "type": "object",
+        "properties": {
+          "kind": {"type": "string", "enum": ["audiobookshelf"]},
+          "item": {"$ref": "#/components/schemas/LibraryItem"},
+          "description": {"oneOf": [{"type": "string", "minLength": 1, "maxLength": 2048}, {"type": "null"}]},
+          "resume": {"$ref": "#/components/schemas/LibraryResume"},
+          "chapters": {"$ref": "#/components/schemas/FeatureState"},
+          "tracks": {"$ref": "#/components/schemas/FeatureState"},
+          "authors": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 160}, "maxItems": 16},
+          "narrators": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 160}, "maxItems": 16},
+          "seriesTitle": {"oneOf": [{"type": "string", "minLength": 1, "maxLength": 160}, {"type": "null"}]},
+          "publishedYear": {"oneOf": [{"type": "integer", "minimum": 1, "maximum": 9999}, {"type": "null"}]},
+          "episodeNumber": {"oneOf": [{"type": "integer", "minimum": 0, "maximum": 65535}, {"type": "null"}]}
+        },
+        "required": [
+          "kind",
+          "item",
+          "description",
+          "resume",
+          "chapters",
+          "tracks",
+          "authors",
+          "narrators",
+          "seriesTitle",
+          "publishedYear",
+          "episodeNumber"
+        ],
+        "additionalProperties": true
+      },
+      "LibraryDetail": {
+        "oneOf": [
+          {"$ref": "#/components/schemas/EmbyLibraryDetail"},
+          {"$ref": "#/components/schemas/AudiobookshelfLibraryDetail"}
+        ]
+      },
+      "LibraryVersion": {
+        "type": "object",
+        "properties": {
+          "id": {"$ref": "#/components/schemas/LibraryRef"},
+          "title": {"type": "string", "minLength": 1, "maxLength": 160},
+          "durationMs": {"oneOf": [{"type": "integer", "minimum": 0, "maximum": 9007199254740991}, {"type": "null"}]},
+          "selection": {"$ref": "#/components/schemas/FeatureState"},
+          "tracks": {"$ref": "#/components/schemas/FeatureState"}
+        },
+        "required": ["id", "title", "durationMs", "selection", "tracks"],
+        "additionalProperties": true
+      },
+      "LibraryVersionPage": {
+        "type": "object",
+        "properties": {
+          "itemId": {"$ref": "#/components/schemas/LibraryRef"},
+          "versions": {"type": "array", "items": {"$ref": "#/components/schemas/LibraryVersion"}, "maxItems": 32},
+          "nextCursor": {"oneOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}
+        },
+        "required": ["itemId", "versions", "nextCursor"],
+        "additionalProperties": true
+      },
+      "LibraryVersionTrack": {
+        "type": "object",
+        "properties": {
+          "id": {"$ref": "#/components/schemas/LibraryRef"},
+          "kind": {"type": "string", "enum": ["audio", "subtitle"]},
+          "title": {"type": "string", "minLength": 1, "maxLength": 160},
+          "language": {"oneOf": [{"type": "string", "minLength": 1, "maxLength": 35}, {"type": "null"}]},
+          "selection": {"$ref": "#/components/schemas/FeatureState"},
+          "default": {"type": "boolean"}
+        },
+        "required": ["id", "kind", "title", "language", "selection", "default"],
+        "additionalProperties": true
+      },
+      "LibraryVersionTrackPage": {
+        "type": "object",
+        "properties": {
+          "itemId": {"$ref": "#/components/schemas/LibraryRef"},
+          "versionId": {"$ref": "#/components/schemas/LibraryRef"},
+          "tracks": {"type": "array", "items": {"$ref": "#/components/schemas/LibraryVersionTrack"}, "maxItems": 32},
+          "nextCursor": {"oneOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}
+        },
+        "required": ["itemId", "versionId", "tracks", "nextCursor"],
+        "additionalProperties": true
+      },
+      "LibraryPart": {
+        "type": "object",
+        "properties": {
+          "id": {"$ref": "#/components/schemas/LibraryRef"},
+          "title": {"type": "string", "minLength": 1, "maxLength": 160},
+          "startMs": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+          "endMs": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+        },
+        "required": ["id", "title", "startMs", "endMs"],
+        "additionalProperties": true
+      },
+      "LibraryPartPage": {
+        "type": "object",
+        "properties": {
+          "itemId": {"$ref": "#/components/schemas/LibraryRef"},
+          "parts": {"type": "array", "items": {"$ref": "#/components/schemas/LibraryPart"}, "maxItems": 32},
+          "nextCursor": {"oneOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}
+        },
+        "required": ["itemId", "parts", "nextCursor"],
+        "additionalProperties": true
+      },
+      "LibrarySearchScope": {
+        "type": "object",
+        "properties": {
+          "providerId": {"$ref": "#/components/schemas/LibraryRef"},
+          "scopeId": {"$ref": "#/components/schemas/LibraryRef"},
+          "after": {"$ref": "#/components/schemas/Cursor"}
+        },
+        "required": ["providerId", "scopeId"],
+        "additionalProperties": false
+      },
+      "LibrarySearchRequest": {
+        "type": "object",
+        "properties": {
+          "q": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^(?=.*\\S)[^\\u0000-\\u001f\\u007f]+(?![\\s\\S])"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/LibrarySearchScope"},
+            "maxItems": 4,
+            "minItems": 1
+          }
+        },
+        "required": ["q", "scopes"],
+        "additionalProperties": false
+      },
+      "LibrarySearchMatches": {
+        "type": "object",
+        "properties": {
+          "providerId": {"$ref": "#/components/schemas/LibraryRef"},
+          "scopeId": {"$ref": "#/components/schemas/LibraryRef"},
+          "state": {"type": "string", "enum": ["ok"]},
+          "items": {"type": "array", "items": {"$ref": "#/components/schemas/LibraryItem"}, "maxItems": 16},
+          "nextCursor": {"oneOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}
+        },
+        "required": ["providerId", "scopeId", "state", "items", "nextCursor"],
+        "additionalProperties": true
+      },
+      "LibrarySearchFailed": {
+        "type": "object",
+        "properties": {
+          "providerId": {"$ref": "#/components/schemas/LibraryRef"},
+          "scopeId": {"$ref": "#/components/schemas/LibraryRef"},
+          "state": {"type": "string", "enum": ["not_found", "unsupported", "cursor_expired"]}
+        },
+        "required": ["providerId", "scopeId", "state"],
+        "additionalProperties": true,
+        "not": {
+          "anyOf": [{"required": ["items"]}, {"required": ["nextCursor"]}, {"required": ["retryAfterSeconds"]}]
+        }
+      },
+      "LibrarySearchRetry": {
+        "type": "object",
+        "properties": {
+          "providerId": {"$ref": "#/components/schemas/LibraryRef"},
+          "scopeId": {"$ref": "#/components/schemas/LibraryRef"},
+          "state": {"type": "string", "enum": ["unavailable", "rate_limited"]},
+          "retryAfterSeconds": {"type": "integer", "minimum": 1, "maximum": 86400}
+        },
+        "required": ["providerId", "scopeId", "state", "retryAfterSeconds"],
+        "additionalProperties": true,
+        "not": {"anyOf": [{"required": ["items"]}, {"required": ["nextCursor"]}]}
+      },
+      "LibrarySearchResult": {
+        "oneOf": [
+          {"$ref": "#/components/schemas/LibrarySearchMatches"},
+          {"$ref": "#/components/schemas/LibrarySearchFailed"},
+          {"$ref": "#/components/schemas/LibrarySearchRetry"}
+        ]
+      },
+      "LibrarySearchResponse": {
+        "type": "object",
+        "properties": {
+          "scopes": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/LibrarySearchResult"},
+            "maxItems": 4,
+            "minItems": 1
+          }
+        },
+        "required": ["scopes"],
+        "additionalProperties": true
+      },
+      "ResolveEmbySelection": {
+        "type": "object",
+        "properties": {
+          "kind": {"type": "string", "enum": ["emby"]},
+          "versionId": {"$ref": "#/components/schemas/LibraryRef"},
+          "audioTrackId": {"$ref": "#/components/schemas/LibraryRef"},
+          "subtitleTrackId": {"oneOf": [{"$ref": "#/components/schemas/LibraryRef"}, {"type": "null"}]}
+        },
+        "required": ["kind", "versionId"],
+        "additionalProperties": false
+      },
+      "ResolveAudiobookshelfSelection": {
+        "type": "object",
+        "properties": {"kind": {"type": "string", "enum": ["audiobookshelf"]}},
+        "required": ["kind"],
+        "additionalProperties": false
+      },
+      "ResolveLibrarySelection": {
+        "oneOf": [
+          {"$ref": "#/components/schemas/ResolveEmbySelection"},
+          {"$ref": "#/components/schemas/ResolveAudiobookshelfSelection"}
+        ]
+      },
+      "ResolvedLibrarySelection": {
+        "type": "object",
+        "properties": {
+          "itemId": {"$ref": "#/components/schemas/LibraryRef"},
+          "sourceId": {"$ref": "#/components/schemas/Id"}
+        },
+        "required": ["itemId", "sourceId"],
         "additionalProperties": true
       }
     }

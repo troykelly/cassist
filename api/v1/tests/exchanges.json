@@ -1456,5 +1456,803 @@
         "title": "Forbidden"
       }
     }
+  },
+    {
+      "name": "provider roots",
+      "method": "get",
+      "path": "/v1/providers",
+      "request": {},
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/json",
+        "body": {
+          "providers": [
+            {
+              "id": "EEEEEEEEEEEEEEEEEEEEEE",
+              "kind": "emby",
+              "label": "Synthetic Emby",
+              "features": {
+                "browse": "available",
+                "search": "available",
+                "continueListening": "available",
+                "artwork": "available",
+                "resolve": "available"
+              }
+            },
+            {
+              "id": "AAAAAAAAAAAAAAAAAAAAAA",
+              "kind": "audiobookshelf",
+              "label": "Synthetic Audiobookshelf",
+              "features": {
+                "browse": "available",
+                "search": "available",
+                "continueListening": "available",
+                "artwork": "available",
+                "resolve": "available"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "provider libraries",
+      "method": "get",
+      "path": "/v1/providers/{providerId}/libraries",
+      "request": {
+        "path": {
+          "providerId": "EEEEEEEEEEEEEEEEEEEEEE"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/json",
+        "body": {
+          "providerId": "EEEEEEEEEEEEEEEEEEEEEE",
+          "items": [
+            {
+              "id": "LLLLLLLLLLLLLLLLLLLLLL",
+              "providerId": "EEEEEEEEEEEEEEEEEEEEEE",
+              "kind": "library",
+              "title": "Synthetic Music",
+              "subtitle": null,
+              "durationMs": null,
+              "artworkId": null,
+              "children": "available",
+              "selection": "unsupported"
+            }
+          ],
+          "nextCursor": null
+        }
+      }
+    },
+    {
+      "name": "continue listening",
+      "method": "get",
+      "path": "/v1/providers/{providerId}/continue-listening",
+      "request": {
+        "path": {
+          "providerId": "AAAAAAAAAAAAAAAAAAAAAA"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/json",
+        "body": {
+          "providerId": "AAAAAAAAAAAAAAAAAAAAAA",
+          "items": [
+            {
+              "item": {
+                "id": "BBBBBBBBBBBBBBBBBBBBBB",
+                "providerId": "AAAAAAAAAAAAAAAAAAAAAA",
+                "kind": "audiobook",
+                "title": "Synthetic Audiobook",
+                "subtitle": null,
+                "durationMs": 360000,
+                "artworkId": "RRRRRRRRRRRRRRRRRRRRRR",
+                "children": "unsupported",
+                "selection": "available"
+              },
+              "resume": {
+                "state": "confirmed",
+                "basis": "provider_checkpoint",
+                "positionMs": 42000
+              }
+            }
+          ],
+          "nextCursor": null
+        }
+      }
+    },
+    {
+      "name": "browse podcast episodes",
+      "method": "get",
+      "path": "/v1/library/items/{itemId}/children",
+      "request": {
+        "path": {
+          "itemId": "PPPPPPPPPPPPPPPPPPPPPP"
+        },
+        "query": {
+          "after": "same_cursor"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/json",
+        "body": {
+          "itemId": "PPPPPPPPPPPPPPPPPPPPPP",
+          "providerId": "AAAAAAAAAAAAAAAAAAAAAA",
+          "items": [
+            {
+              "id": "NNNNNNNNNNNNNNNNNNNNNN",
+              "providerId": "AAAAAAAAAAAAAAAAAAAAAA",
+              "kind": "episode",
+              "title": "Synthetic Episode",
+              "subtitle": null,
+              "durationMs": 15000,
+              "artworkId": null,
+              "children": "unsupported",
+              "selection": "available"
+            }
+          ],
+          "nextCursor": "last_episode"
+        }
+      }
+    },
+    {
+      "name": "browse cursor expired",
+      "method": "get",
+      "path": "/v1/library/items/{itemId}/children",
+      "request": {
+        "path": {
+          "itemId": "PPPPPPPPPPPPPPPPPPPPPP"
+        },
+        "query": {
+          "after": "old_cursor"
+        }
+      },
+      "response": {
+        "status": 410,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/problem+json",
+        "body": {
+          "type": "/problems/cursor_expired",
+          "title": "Cursor expired",
+          "status": 410
+        }
+      }
+    },
+    {
+      "name": "emby episode detail",
+      "method": "get",
+      "path": "/v1/library/items/{itemId}",
+      "request": {
+        "path": {
+          "itemId": "SSSSSSSSSSSSSSSSSSSSSS"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/json",
+        "body": {
+          "kind": "emby",
+          "item": {
+            "id": "SSSSSSSSSSSSSSSSSSSSSS",
+            "providerId": "EEEEEEEEEEEEEEEEEEEEEE",
+            "kind": "episode",
+            "title": "Synthetic Show Episode",
+            "subtitle": null,
+            "durationMs": 18000,
+            "artworkId": null,
+            "children": "unsupported",
+            "selection": "available"
+          },
+          "description": "Synthetic synopsis.",
+          "resume": {
+            "state": "unconfirmed"
+          },
+          "chapters": "available",
+          "versions": "available",
+          "productionYear": 2022,
+          "seriesTitle": "Synthetic Show",
+          "seasonNumber": 1,
+          "episodeNumber": 2,
+          "artists": []
+        }
+      }
+    },
+    {
+      "name": "audiobook detail",
+      "method": "get",
+      "path": "/v1/library/items/{itemId}",
+      "request": {
+        "path": {
+          "itemId": "BBBBBBBBBBBBBBBBBBBBBB"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/json",
+        "body": {
+          "kind": "audiobookshelf",
+          "item": {
+            "id": "BBBBBBBBBBBBBBBBBBBBBB",
+            "providerId": "AAAAAAAAAAAAAAAAAAAAAA",
+            "kind": "audiobook",
+            "title": "Synthetic Audiobook",
+            "subtitle": null,
+            "durationMs": 360000,
+            "artworkId": "RRRRRRRRRRRRRRRRRRRRRR",
+            "children": "unsupported",
+            "selection": "available"
+          },
+          "description": null,
+          "resume": {
+            "state": "confirmed",
+            "basis": "provider_checkpoint",
+            "positionMs": 42000
+          },
+          "chapters": "available",
+          "tracks": "available",
+          "authors": [
+            "Synthetic Author"
+          ],
+          "narrators": [
+            "Synthetic Narrator"
+          ],
+          "seriesTitle": null,
+          "publishedYear": null,
+          "episodeNumber": null
+        }
+      }
+    },
+    {
+      "name": "emby versions",
+      "method": "get",
+      "path": "/v1/library/items/{itemId}/versions",
+      "request": {
+        "path": {
+          "itemId": "SSSSSSSSSSSSSSSSSSSSSS"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/json",
+        "body": {
+          "itemId": "SSSSSSSSSSSSSSSSSSSSSS",
+          "versions": [
+            {
+              "id": "VVVVVVVVVVVVVVVVVVVVVV",
+              "title": "Synthetic variant",
+              "durationMs": 18000,
+              "selection": "available",
+              "tracks": "available"
+            }
+          ],
+          "nextCursor": null
+        }
+      }
+    },
+    {
+      "name": "emby version tracks",
+      "method": "get",
+      "path": "/v1/library/items/{itemId}/versions/{versionId}/tracks",
+      "request": {
+        "path": {
+          "itemId": "SSSSSSSSSSSSSSSSSSSSSS",
+          "versionId": "VVVVVVVVVVVVVVVVVVVVVV"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/json",
+        "body": {
+          "itemId": "SSSSSSSSSSSSSSSSSSSSSS",
+          "tracks": [
+            {
+              "id": "TTTTTTTTTTTTTTTTTTTTTT",
+              "kind": "audio",
+              "title": "Synthetic audio",
+              "language": "en",
+              "selection": "available",
+              "default": true
+            }
+          ],
+          "nextCursor": null,
+          "versionId": "VVVVVVVVVVVVVVVVVVVVVV"
+        }
+      }
+    },
+    {
+      "name": "audiobook chapters",
+      "method": "get",
+      "path": "/v1/library/items/{itemId}/chapters",
+      "request": {
+        "path": {
+          "itemId": "BBBBBBBBBBBBBBBBBBBBBB"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/json",
+        "body": {
+          "itemId": "BBBBBBBBBBBBBBBBBBBBBB",
+          "parts": [
+            {
+              "id": "HHHHHHHHHHHHHHHHHHHHHH",
+              "title": "Synthetic Chapter",
+              "startMs": 0,
+              "endMs": 180000
+            }
+          ],
+          "nextCursor": null
+        }
+      }
+    },
+    {
+      "name": "audiobook tracks",
+      "method": "get",
+      "path": "/v1/library/items/{itemId}/tracks",
+      "request": {
+        "path": {
+          "itemId": "BBBBBBBBBBBBBBBBBBBBBB"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/json",
+        "body": {
+          "itemId": "BBBBBBBBBBBBBBBBBBBBBB",
+          "parts": [
+            {
+              "id": "FFFFFFFFFFFFFFFFFFFFFF",
+              "title": "Synthetic File",
+              "startMs": 0,
+              "endMs": 360000
+            }
+          ],
+          "nextCursor": null
+        }
+      }
+    },
+    {
+      "name": "search partial failure",
+      "method": "post",
+      "path": "/v1/library/search",
+      "request": {
+        "body": {
+          "q": "synthetic term with café",
+          "scopes": [
+            {
+              "providerId": "EEEEEEEEEEEEEEEEEEEEEE",
+              "scopeId": "LLLLLLLLLLLLLLLLLLLLLL"
+            },
+            {
+              "providerId": "AAAAAAAAAAAAAAAAAAAAAA",
+              "scopeId": "MMMMMMMMMMMMMMMMMMMMMM",
+              "after": "scope_cursor"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/json",
+        "body": {
+          "scopes": [
+            {
+              "providerId": "EEEEEEEEEEEEEEEEEEEEEE",
+              "scopeId": "LLLLLLLLLLLLLLLLLLLLLL",
+              "state": "ok",
+              "items": [
+                {
+                  "id": "SSSSSSSSSSSSSSSSSSSSSS",
+                  "providerId": "EEEEEEEEEEEEEEEEEEEEEE",
+                  "kind": "episode",
+                  "title": "Synthetic Show Episode",
+                  "subtitle": null,
+                  "durationMs": 18000,
+                  "artworkId": null,
+                  "children": "unsupported",
+                  "selection": "available"
+                }
+              ],
+              "nextCursor": "emby_next"
+            },
+            {
+              "providerId": "AAAAAAAAAAAAAAAAAAAAAA",
+              "scopeId": "MMMMMMMMMMMMMMMMMMMMMM",
+              "state": "unavailable",
+              "retryAfterSeconds": 3
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "search expired scope",
+      "method": "post",
+      "path": "/v1/library/search",
+      "request": {
+        "body": {
+          "q": "synthetic term",
+          "scopes": [
+            {
+              "providerId": "AAAAAAAAAAAAAAAAAAAAAA",
+              "scopeId": "MMMMMMMMMMMMMMMMMMMMMM",
+              "after": "scope_cursor"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/json",
+        "body": {
+          "scopes": [
+            {
+              "providerId": "AAAAAAAAAAAAAAAAAAAAAA",
+              "scopeId": "MMMMMMMMMMMMMMMMMMMMMM",
+              "state": "cursor_expired"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "resolve version and audio track",
+      "method": "post",
+      "path": "/v1/library/items/{itemId}/resolve",
+      "request": {
+        "path": {
+          "itemId": "SSSSSSSSSSSSSSSSSSSSSS"
+        },
+        "headers": {
+          "Idempotency-Key": "00000000-0000-4000-8000-000000000024",
+          "Engine-Instance": "engine_fixture"
+        },
+        "body": {
+          "kind": "emby",
+          "versionId": "VVVVVVVVVVVVVVVVVVVVVV",
+          "audioTrackId": "TTTTTTTTTTTTTTTTTTTTTT",
+          "subtitleTrackId": null
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/json",
+        "body": {
+          "itemId": "SSSSSSSSSSSSSSSSSSSSSS",
+          "sourceId": "synthetic_queue_source"
+        }
+      }
+    },
+    {
+      "name": "resolve audiobook",
+      "method": "post",
+      "path": "/v1/library/items/{itemId}/resolve",
+      "request": {
+        "path": {
+          "itemId": "BBBBBBBBBBBBBBBBBBBBBB"
+        },
+        "headers": {
+          "Idempotency-Key": "00000000-0000-4000-8000-000000000024",
+          "Engine-Instance": "engine_fixture"
+        },
+        "body": {
+          "kind": "audiobookshelf"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/json",
+        "body": {
+          "itemId": "BBBBBBBBBBBBBBBBBBBBBB",
+          "sourceId": "synthetic_audiobook_source"
+        }
+      }
+    },
+    {
+      "name": "resolve without control",
+      "method": "post",
+      "path": "/v1/library/items/{itemId}/resolve",
+      "request": {
+        "path": {
+          "itemId": "SSSSSSSSSSSSSSSSSSSSSS"
+        },
+        "headers": {
+          "Idempotency-Key": "00000000-0000-4000-8000-000000000024",
+          "Engine-Instance": "engine_fixture"
+        },
+        "body": {
+          "kind": "emby",
+          "versionId": "VVVVVVVVVVVVVVVVVVVVVV",
+          "audioTrackId": "TTTTTTTTTTTTTTTTTTTTTT",
+          "subtitleTrackId": null
+        }
+      },
+      "response": {
+        "status": 403,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/problem+json",
+        "body": {
+          "type": "/problems/forbidden",
+          "title": "Forbidden",
+          "status": 403
+        }
+      }
+    },
+    {
+      "name": "resolve inaccessible track",
+      "method": "post",
+      "path": "/v1/library/items/{itemId}/resolve",
+      "request": {
+        "path": {
+          "itemId": "SSSSSSSSSSSSSSSSSSSSSS"
+        },
+        "headers": {
+          "Idempotency-Key": "00000000-0000-4000-8000-000000000024",
+          "Engine-Instance": "engine_fixture"
+        },
+        "body": {
+          "kind": "emby",
+          "versionId": "VVVVVVVVVVVVVVVVVVVVVV",
+          "audioTrackId": "TTTTTTTTTTTTTTTTTTTTTT",
+          "subtitleTrackId": null
+        }
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/problem+json",
+        "body": {
+          "type": "/problems/not_found",
+          "title": "Not found",
+          "status": 404
+        }
+      }
+    },
+    {
+      "name": "resolve stale selection",
+      "method": "post",
+      "path": "/v1/library/items/{itemId}/resolve",
+      "request": {
+        "path": {
+          "itemId": "SSSSSSSSSSSSSSSSSSSSSS"
+        },
+        "headers": {
+          "Idempotency-Key": "00000000-0000-4000-8000-000000000024",
+          "Engine-Instance": "engine_fixture"
+        },
+        "body": {
+          "kind": "emby",
+          "versionId": "VVVVVVVVVVVVVVVVVVVVVV",
+          "audioTrackId": "TTTTTTTTTTTTTTTTTTTTTT",
+          "subtitleTrackId": null
+        }
+      },
+      "response": {
+        "status": 409,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/problem+json",
+        "body": {
+          "type": "/problems/invalid_state",
+          "title": "Invalid state",
+          "status": 409
+        }
+      }
+    },
+    {
+      "name": "resolve temporarily unavailable",
+      "method": "post",
+      "path": "/v1/library/items/{itemId}/resolve",
+      "request": {
+        "path": {
+          "itemId": "SSSSSSSSSSSSSSSSSSSSSS"
+        },
+        "headers": {
+          "Idempotency-Key": "00000000-0000-4000-8000-000000000024",
+          "Engine-Instance": "engine_fixture"
+        },
+        "body": {
+          "kind": "emby",
+          "versionId": "VVVVVVVVVVVVVVVVVVVVVV",
+          "audioTrackId": "TTTTTTTTTTTTTTTTTTTTTT",
+          "subtitleTrackId": null
+        }
+      },
+      "response": {
+        "status": 503,
+        "headers": {
+          "Cache-Control": "no-store",
+          "Retry-After": 2
+        },
+        "mediaType": "application/problem+json",
+        "body": {
+          "type": "/problems/unavailable",
+          "title": "Unavailable",
+          "status": 503
+        }
+      }
+    },
+    {
+      "name": "resolve at replay capacity",
+      "method": "post",
+      "path": "/v1/library/items/{itemId}/resolve",
+      "request": {
+        "path": {
+          "itemId": "SSSSSSSSSSSSSSSSSSSSSS"
+        },
+        "headers": {
+          "Idempotency-Key": "00000000-0000-4000-8000-000000000024",
+          "Engine-Instance": "engine_fixture"
+        },
+        "body": {
+          "kind": "emby",
+          "versionId": "VVVVVVVVVVVVVVVVVVVVVV",
+          "audioTrackId": "TTTTTTTTTTTTTTTTTTTTTT",
+          "subtitleTrackId": null
+        }
+      },
+      "response": {
+        "status": 429,
+        "headers": {
+          "Cache-Control": "no-store",
+          "Retry-After": 60
+        },
+        "mediaType": "application/problem+json",
+        "body": {
+          "type": "/problems/replay_capacity",
+          "title": "Replay capacity",
+          "status": 429
+        }
+      }
+    },
+    {
+      "name": "engine artwork",
+      "method": "get",
+      "path": "/v1/library/artwork/{artworkId}",
+      "request": {
+        "path": {
+          "artworkId": "RRRRRRRRRRRRRRRRRRRRRR"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store",
+          "Content-Length": 69,
+          "X-Content-Type-Options": "nosniff"
+        },
+        "mediaType": "image/png",
+        "bodyBase64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNYtfsMAAREAjLFENlZAAAAAElFTkSuQmCC"
+      }
+    },
+    {
+      "name": "artwork unavailable",
+      "method": "get",
+      "path": "/v1/library/artwork/{artworkId}",
+      "request": {
+        "path": {
+          "artworkId": "RRRRRRRRRRRRRRRRRRRRRR"
+        }
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "mediaType": "application/problem+json",
+        "body": {
+          "type": "/problems/not_found",
+          "title": "Not found",
+          "status": 404
+        }
+      }
+    },
+    {
+      "name": "artwork unauthorized",
+      "method": "get",
+      "path": "/v1/library/artwork/{artworkId}",
+      "request": {
+        "path": {
+          "artworkId": "RRRRRRRRRRRRRRRRRRRRRR"
+        }
+      },
+      "response": {
+        "status": 401,
+        "headers": {
+          "Cache-Control": "no-store",
+          "WWW-Authenticate": "Bearer realm=\"cassist-local\""
+        },
+        "mediaType": "application/problem+json",
+        "body": {
+          "type": "/problems/unauthenticated",
+          "title": "Unauthenticated",
+          "status": 401
+        }
+      }
+    },
+  {
+    "name": "resolve at source capacity",
+    "method": "post",
+    "path": "/v1/library/items/{itemId}/resolve",
+    "request": {
+      "path": {
+        "itemId": "SSSSSSSSSSSSSSSSSSSSSS"
+      },
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000024",
+        "Engine-Instance": "engine_fixture"
+      },
+      "body": {
+        "kind": "emby",
+        "versionId": "VVVVVVVVVVVVVVVVVVVVVV",
+        "audioTrackId": "TTTTTTTTTTTTTTTTTTTTTT",
+        "subtitleTrackId": null
+      }
+    },
+    "response": {
+      "status": 409,
+      "headers": {
+        "Cache-Control": "no-store"
+      },
+      "mediaType": "application/problem+json",
+      "body": {
+        "type": "/problems/source_limit",
+        "title": "Source limit",
+        "status": 409
+      }
+    }
   }
 ]

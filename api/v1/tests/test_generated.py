@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import base64
 import importlib
 from copy import deepcopy
 import json
@@ -12,7 +13,10 @@ from cassist_local_client import AuthenticatedClient, Client
 from cassist_local_client.models.create_session import CreateSession
 from cassist_local_client.models.enqueue import Enqueue
 from cassist_local_client.models.graph_edit import GraphEdit
+from cassist_local_client.models.library_search_request import LibrarySearchRequest
 from cassist_local_client.models.pairing_request import PairingRequest
+from cassist_local_client.models.resolve_audiobookshelf_selection import ResolveAudiobookshelfSelection
+from cassist_local_client.models.resolve_emby_selection import ResolveEmbySelection
 from cassist_local_client.models.stop import Stop
 from cassist_local_client.types import UNSET
 from client_adapter import checked_call, with_trusted_pairing
@@ -25,6 +29,7 @@ BODY_MODELS = {
     'exchangePairingGrant': PairingRequest,
     'createSession': CreateSession,
     'replaceGraphInputs': GraphEdit,
+    'searchLibrary': LibrarySearchRequest,
     'enqueue': Enqueue,
     'stop': Stop,
 }
@@ -60,6 +65,9 @@ class GeneratedClient(unittest.TestCase):
                 {**body['devices'][0], 'label': 'Another synthetic label'})),
             ('semantic', 'visible sources', lambda body: body['sources'].append(
                 {**body['sources'][0], 'title': 'Another synthetic reference'})),
+            ('semantic', 'search partial failure', lambda body: body['scopes'].reverse()),
+            ('semantic', 'audiobook detail', lambda body: body['resume'].update(positionMs=360000)),
+            ('schema', 'audiobook detail', lambda body: body['item'].update(artworkId='https://provider.invalid/art')),
         ]:
             with self.subTest(kind=kind, exchange=name, mutation=mutation):
                 case = deepcopy(cases[name])
@@ -132,6 +140,10 @@ class GeneratedClient(unittest.TestCase):
             else:
                 self.assertFalse(wire.content)
             headers = {k: str(v) for k, v in expected['headers'].items()}
+            if 'bodyBase64' in expected:
+                headers['Content-Type'] = expected['mediaType']
+                return httpx.Response(expected['status'], headers=headers,
+                                      content=base64.b64decode(expected['bodyBase64']))
             if 'body' not in expected:
                 return httpx.Response(expected['status'], headers=headers)
             headers['Content-Type'] = expected['mediaType']
@@ -141,7 +153,10 @@ class GeneratedClient(unittest.TestCase):
         for key, value in request_headers.items():
             kwargs[key.lower().replace('-', '_')] = value
         if 'body' in request:
-            model = BODY_MODELS[request['body']['kind'] if operation == 'applySessionCommand' else operation]
+            if operation == 'resolveLibrarySelection':
+                model = ResolveEmbySelection if request['body']['kind'] == 'emby' else ResolveAudiobookshelfSelection
+            else:
+                model = BODY_MODELS[request['body']['kind'] if operation == 'applySessionCommand' else operation]
             kwargs['body'] = model.from_dict(request['body'])
         module = importlib.import_module(f'cassist_local_client.api.default.{snake(operation)}')
         client_type = Client if pairing else AuthenticatedClient
@@ -185,6 +200,8 @@ class GeneratedClient(unittest.TestCase):
                 self.assertEqual(features.queue_editing, 'available')
                 self.assertEqual(features.graph_editing, 'future_state')
                 self.assertEqual(features.additional_properties['roomCalibration'], 'available')
+        elif 'bodyBase64' in expected:
+            self.assertEqual(response.parsed.payload.getvalue(), base64.b64decode(expected['bodyBase64']))
         else:
             self.assertIsNone(response.parsed)
             self.assertFalse(response.content)

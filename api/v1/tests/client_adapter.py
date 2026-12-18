@@ -5,6 +5,7 @@ Use an independently authenticated TLS transport. This adapter does not establis
 TLS trust, implement retries, or decide whether a server reports truthful evidence.
 """
 import json
+from io import BytesIO
 import re
 
 import httpx
@@ -55,7 +56,10 @@ def _wire_value(case, status, headers, content):
         value['headers'][name] = field
     if 'content' in definition:
         value['mediaType'] = headers.get('Content-Type')
-        value['body'] = _json_body(content)
+        if 'image/png' in definition['content']:
+            value['bodyBytes'] = content
+        else:
+            value['body'] = _json_body(content)
     elif content:
         raise ValidationError('Unexpected response body')
     return value
@@ -109,7 +113,10 @@ class CheckedTransport(httpx.BaseTransport):
             limit = 24576 if operation['operationId'] == 'replaceGraphInputs' else 4096
             if request.headers.get('Content-Type') != 'application/json' or len(request.content) > limit:
                 raise ValidationError('Incorrect media type or oversized request')
-            check(operation['requestBody']['content']['application/json']['schema'], _json_body(request.content))
+            body = _json_body(request.content)
+            check(operation['requestBody']['content']['application/json']['schema'], body)
+            if (operation['operationId'] == 'searchLibrary' and body != self.case['request']['body']):
+                raise ValidationError('Search does not match checked query or scopes')
         elif request.content:
             raise ValidationError('Unexpected request body')
         with_response = self.inner.handle_request(request)
@@ -160,6 +167,10 @@ def checked_call(case, generated_detailed, client_type, *, origin, verified_tran
         if response.parsed is None:
             raise ValidationError('Generated model did not decode the response')
         value['body'] = response.parsed.to_dict()
+    elif 'bodyBytes' in value:
+        payload = getattr(response.parsed, 'payload', None)
+        if not isinstance(payload, BytesIO) or payload.getvalue() != value['bodyBytes']:
+            raise ValidationError('Generated artwork differs from checked bytes')
     elif response.parsed is not None:
         raise ValidationError('Generated model decoded a bodyless response')
     check_response(case, value)

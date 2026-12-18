@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Schema plus semantic validation shared by the fixtures and client adapter."""
+import base64
 import json
 from pathlib import Path
+import struct
+import zlib
 
 from jsonschema import Draft202012Validator, ValidationError
 
@@ -56,6 +59,10 @@ def check(schema, value, *, after=None):
     elif name == 'Sources':
         valid = distinct([source['id'] for source in value['sources']]) and (
             value['nextCursor'] is None or value['nextCursor'] != after)
+    elif name == 'LibrarySearchRequest':
+        valid = distinct([scope['providerId'] for scope in value['scopes']])
+    elif name == 'LibraryProviders':
+        valid = distinct([provider['id'] for provider in value['providers']])
     else:
         valid = True
     if not valid:
@@ -64,6 +71,91 @@ def check(schema, value, *, after=None):
 
 def check_named(name, value, **context):
     check({'$ref': f'#/components/schemas/{name}'}, value, **context)
+
+
+def _library_page(rows, cursor, after):
+    return distinct([row['id'] for row in rows]) and (cursor is None or (bool(rows) and cursor != after))
+
+
+def _resume_fits(resume, item):
+    return (resume['state'] != 'confirmed' or item['durationMs'] is None or
+            resume['positionMs'] < item['durationMs'])
+
+
+def _check_library_response(case, body):
+    path = case['request'].get('path', {})
+    after = case['request'].get('query', {}).get('after')
+    if any(body[key] != path[key] for key in ('itemId', 'providerId', 'versionId')
+           if key in body and key in path):
+        return False
+    route = case['path']
+    if route.endswith('/search'):
+        requested = case['request']['body']['scopes']
+        results = body['scopes']
+        if len(results) != len(requested):
+            return False
+        for result, scope in zip(results, requested):
+            if any(result[key] != scope[key] for key in ('providerId', 'scopeId')):
+                return False
+            if result['state'] == 'ok' and (
+                    not _library_page(result['items'], result['nextCursor'], scope.get('after')) or
+                    any(item['providerId'] != scope['providerId'] for item in result['items'])):
+                return False
+    elif route.endswith('/continue-listening'):
+        items = body['items']
+        return (_library_page([row['item'] for row in items], body['nextCursor'], after) and
+                all(row['item']['providerId'] == path['providerId'] and _resume_fits(row['resume'], row['item'])
+                    for row in items))
+    elif route.endswith('/libraries'):
+        return (_library_page(body['items'], body['nextCursor'], after) and
+                all(item['providerId'] == path['providerId'] and item['kind'] == 'library' for item in body['items']))
+    elif route.endswith('/children'):
+        return (_library_page(body['items'], body['nextCursor'], after) and
+                all(item['id'] != path['itemId'] and item['providerId'] == body['providerId']
+                    for item in body['items']))
+    elif route.endswith('/versions') or route.endswith('/{versionId}/tracks'):
+        return _library_page(body['versions' if route.endswith('/versions') else 'tracks'], body['nextCursor'], after)
+    elif route.endswith(('/chapters', '/tracks')):
+        parts = body['parts']
+        return (_library_page(parts, body['nextCursor'], after) and
+                all(part['endMs'] > part['startMs'] for part in parts) and
+                all(right['startMs'] >= left['startMs'] for left, right in zip(parts, parts[1:])))
+    elif route.endswith('/{itemId}'):
+        return body['item']['id'] == path['itemId'] and _resume_fits(body['resume'], body['item'])
+    return True
+
+
+def check_artwork(payload, length):
+    """Check the bounded PNG envelope; a bounded image decoder is still required."""
+    if (len(payload) != length or len(payload) < 45 or len(payload) > 65536 or
+            payload[:16] != b'\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR' or
+            payload[-12:] != b'\x00\x00\x00\x00IEND\xaeB\x60\x82'):
+        raise ValidationError('Invalid artwork envelope')
+    width, height, depth, color, compression, filtering, interlacing = struct.unpack('>IIBBBBB', payload[16:29])
+    if not (1 <= width <= 256 and 1 <= height <= 256 and depth == 8 and color in (2, 6) and
+            compression == filtering == interlacing == 0):
+        raise ValidationError('Unsupported artwork encoding or dimensions')
+    # Only IHDR, consecutive IDAT, IEND. Reject ancillary data/animation and
+    # malformed framing before giving bytes to any platform decoder.
+    offset, chunks = 8, 0
+    while offset < len(payload):
+        if len(payload) - offset < 12:
+            raise ValidationError('Truncated artwork chunk')
+        size, kind = struct.unpack_from('>I4s', payload, offset)
+        end = offset + 12 + size
+        if end > len(payload) or zlib.crc32(payload[offset + 4:end - 4]) != int.from_bytes(payload[end - 4:end]):
+            raise ValidationError('Invalid artwork chunk')
+        if chunks == 0 and kind == b'IHDR' and size == 13:
+            pass
+        elif chunks > 0 and kind == b'IDAT':
+            pass
+        elif chunks > 1 and kind == b'IEND' and size == 0 and end == len(payload):
+            return
+        else:
+            raise ValidationError('Unsupported artwork chunk')
+        chunks += 1
+        offset = end
+    raise ValidationError('Missing artwork terminator')
 
 
 def check_response(case, response):
@@ -75,8 +167,15 @@ def check_response(case, response):
     for name, value in response['headers'].items():
         check(resolve(description['headers'][name])['schema'], value)
     if 'content' not in description:
-        if 'body' in response or 'mediaType' in response:
+        if {'body', 'bodyBase64', 'mediaType'} & response.keys():
             raise ValidationError('Response must be bodyless')
+        return
+    if 'image/png' in description['content']:
+        if response.get('mediaType') != 'image/png' or 'body' in response:
+            raise ValidationError('Incorrect artwork media type')
+        payload = response['bodyBytes'] if 'bodyBytes' in response else base64.b64decode(
+            response['bodyBase64'], validate=True)
+        check_artwork(payload, response['headers']['Content-Length'])
         return
     mime = 'application/problem+json' if response['status'] >= 400 else 'application/json'
     if response['mediaType'] != mime:
@@ -85,6 +184,8 @@ def check_response(case, response):
     check(description['content'][mime]['schema'], body,
           after=case['request'].get('query', {}).get('after'))
     if response['status'] < 300:
+        if case['path'].startswith(('/v1/providers', '/v1/library')) and not _check_library_response(case, body):
+            raise SemanticValidationError('Library response does not match request or bounded page rules')
         path = case['request'].get('path', {})
         for parameter, fields in [('sessionId', ('sessionId', 'id')), ('graphId', ('graphId', 'id'))]:
             for field in fields:
