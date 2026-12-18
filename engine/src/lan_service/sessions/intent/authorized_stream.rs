@@ -14,6 +14,7 @@ use crate::{
 use std::{io, sync::atomic::AtomicBool};
 
 mod transaction;
+mod worker;
 
 /// Exactly one trusted registration. A request can name a queue entry, not
 /// a path, descriptor, physical owner, graph, receiver or socket destination.
@@ -222,6 +223,7 @@ pub(super) struct Published<'a, 'o, Sink> {
     // Stream teardown before releasing the intent. The physical owner also
     // retains its own lease while any already loaned decode is outstanding.
     pub(super) stream: Stream<'a, 'o, 'o, Sink>,
+    fence: std::sync::Arc<crate::session::reservation::HandoffFence>,
     _lease: Lease<'a>,
 }
 
