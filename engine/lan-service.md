@@ -6,7 +6,7 @@ provisioned TLS identity, and one [process-local authority](lan.md). It serves
 [v1 control contract](../api/v1/README.md). There is no implicit listener,
 plaintext fallback, HTTP redirect, public grant or revocation route,
 account, media, outbound request, multicast discovery, or browser surface.
-The Linux [development foreground child](foreground.md) can host the base
+The Linux and macOS [development foreground child](foreground.md) can host the base
 service using already-authorized private provisioning from its supervisor.
 
 ## Opt-in stopped sessions

@@ -2,16 +2,27 @@
 use super::{
     app_call, app_connect, app_read, cap_head, keypair, leaf_pin, pair_head, pairing, Peer, NONCE,
 };
+#[cfg(target_os = "linux")]
 use serde_json::{json, Value};
+#[cfg(target_os = "linux")]
 use std::{
-    io::{self, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    io::Write,
     os::fd::AsFd,
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Command, Stdio},
+};
+use std::{
+    io::{self, Read},
+    net::{SocketAddr, TcpListener, TcpStream},
+    process::{Child, ExitStatus},
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, net::unix::pipe, time::timeout};
 use zeroize::Zeroizing;
+
+#[cfg(target_os = "linux")]
+use tokio::{io::AsyncReadExt, net::unix::pipe, time::timeout};
+
+#[path = "foreground_socket.rs"]
+mod unix_socket;
 
 struct Process(Child);
 impl Drop for Process {
@@ -21,6 +32,7 @@ impl Drop for Process {
     }
 }
 impl Process {
+    #[cfg(target_os = "linux")]
     fn new() -> Self {
         Self(
             command()
@@ -30,9 +42,11 @@ impl Process {
                 .unwrap(),
         )
     }
+    #[cfg(target_os = "linux")]
     fn send(&mut self, data: &[u8]) {
         self.0.stdin.as_mut().unwrap().write_all(data).unwrap();
     }
+    #[cfg(target_os = "linux")]
     fn send_boot(&mut self, frame: &[u8], reservation: TcpListener) {
         let (last, prefix) = frame.split_last().unwrap();
         self.send(prefix);
@@ -41,6 +55,7 @@ impl Process {
         drop(reservation);
         self.send(std::slice::from_ref(last));
     }
+    #[cfg(target_os = "linux")]
     fn receive(&mut self) -> Zeroizing<Vec<u8>> {
         let fd = self
             .0
@@ -85,9 +100,15 @@ impl Process {
             self.0.stderr.as_mut().unwrap().read(&mut errors).unwrap(),
             0
         );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            self.0.stdout.as_mut().unwrap().read(&mut errors).unwrap(),
+            0
+        );
         status
     }
 }
+#[cfg(target_os = "linux")]
 fn command() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cassist-engine"));
     cmd.env_clear().stderr(Stdio::piped());
@@ -118,6 +139,7 @@ fn provisioning(address: SocketAddr, origin: &str, san: &str) -> (Peer, Zeroizin
 fn provision(address: SocketAddr) -> (Peer, Zeroizing<Vec<u8>>) {
     provisioning(address, &format!("https://{address}"), "127.0.0.1")
 }
+#[cfg(target_os = "linux")]
 fn launch() -> (Peer, Process) {
     let reservation = reserve();
     let (peer, boot) = provision(reservation.local_addr().unwrap());
@@ -125,12 +147,14 @@ fn launch() -> (Peer, Process) {
     (peer, child)
 }
 
+#[cfg(target_os = "linux")]
 fn start(boot: &[u8], reservation: TcpListener) -> Process {
     let mut child = Process::new();
     child.send_boot(boot, reservation);
     assert_eq!(*child.receive(), [0x80]);
     child
 }
+#[cfg(target_os = "linux")]
 fn issue(child: &mut Process) -> (Vec<u8>, Value) {
     child.send(&[0, 1, 1]);
     let grant = child.receive();
@@ -140,6 +164,7 @@ fn issue(child: &mut Process) -> (Vec<u8>, Value) {
         serde_json::from_slice(&grant[23..]).unwrap(),
     )
 }
+#[cfg(target_os = "linux")]
 fn revoke(child: &mut Process, op: u8, id: &[u8]) {
     assert_eq!(id.len(), 22);
     let mut command = vec![0, 23, op];
@@ -152,6 +177,7 @@ fn assert_closed(addr: SocketAddr) {
     assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn child_pins_pairs_reads_wss_revokes_and_joins() {
     let (peer, mut child) = launch();
@@ -190,6 +216,7 @@ fn child_pins_pairs_reads_wss_revokes_and_joins() {
     assert_closed(peer.address);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn child_refuses_absent_invalid_or_stalled_authority() {
     let child = Process(
@@ -229,6 +256,7 @@ fn child_refuses_absent_invalid_or_stalled_authority() {
     assert!(!child.wait().success());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn child_stops_on_either_parent_pipe_loss_and_body_stall() {
     for mode in 0..5 {
@@ -256,6 +284,7 @@ fn child_stops_on_either_parent_pipe_loss_and_body_stall() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn child_restart_invalidates_unrevoked_grants_and_bearers() {
     let reservation = reserve();
@@ -279,6 +308,7 @@ fn child_restart_invalidates_unrevoked_grants_and_bearers() {
     assert!(child.wait().success());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn child_abandons_undrained_reply() {
     let reservation = reserve();
