@@ -426,6 +426,10 @@ impl Transmit {
     pub fn description(&self) -> Description {
         self.description
     }
+
+    pub(crate) fn epoch(&self) -> Epoch {
+        self.epoch
+    }
     fn check(&self, clock: &mut BroadcastClock, now_ns: u64) -> Result<(), Error> {
         let (rate, anchor) = clock.qualified_anchor(self.epoch, now_ns, None)?;
         if rate != 48_000 || anchor.domain != self.domain {

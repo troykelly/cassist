@@ -18,6 +18,9 @@ use std::{
 
 static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
 
+#[path = "file_source/stream.rs"]
+mod stream;
+
 struct Fixture {
     file: File,
     path: PathBuf,
@@ -417,6 +420,10 @@ fn session_output() -> SessionOutput {
 }
 
 fn session_output_with_block(max_block: usize) -> SessionOutput {
+    session_output_at(max_block, 100)
+}
+
+fn session_output_at(max_block: usize, start: u64) -> SessionOutput {
     let u = |v| NonZeroU32::new(v).unwrap();
     let n = |v| NonZeroUsize::new(v).unwrap();
     SessionOutput::new(
@@ -442,7 +449,7 @@ fn session_output_with_block(max_block: usize) -> SessionOutput {
             },
             history_blocks: n(4),
         },
-        100,
+        start,
         &[Profile::l16(&[0, 1]).unwrap()],
     )
     .unwrap()
