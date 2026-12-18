@@ -109,6 +109,7 @@ pub(super) fn begin<'a>(
         generation: format!("g{next_revision}"),
         revision: next_revision,
     };
+    user.register_output(&active.fence, basis.deadline)?;
     let session = &mut sessions.control.sessions[index];
     // Two bounded history inserts: start, and exactly one terminal transition.
     session
@@ -210,12 +211,10 @@ impl<'a> Pending<'a> {
         let lease = ready
             .claim(sessions, user, binding, live.generations, now.0)?
             ._lease;
-        // The slot CAS excludes precommit cancellation. This final fence
-        // read linearizes against physical revocation (including one racing
-        // the slot CAS). From here on, acceptance and transfer are infallible.
-        if staged.fence.revoked() {
-            return Err(Problem::Unavailable);
-        }
+        // The slot CAS excludes precommit cancellation. Authority transfer
+        // checks the fence against physical revocation before removing the
+        // credential deadline. From there on, acceptance is infallible.
+        user.commit_output(&self.active.fence, now.0)?;
         let session = &mut sessions.control.sessions[index];
         session.active = Some(self.active);
         session.record(self.next_revision, now.0);
