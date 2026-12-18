@@ -25,20 +25,28 @@ const schema = [
   `CREATE INDEX IF NOT EXISTS art_cleanup ON art_descriptor(generation, expires_at, attempt)`,
   `INSERT INTO art_budget SELECT 1, 1, 0, 0, 0 WHERE NOT EXISTS (SELECT 1 FROM art_budget WHERE singleton = 1)`,
 ];
-const workSchema = [
-  `CREATE TABLE art_work (attempt TEXT PRIMARY KEY, generation INTEGER NOT NULL,
-    due INTEGER NOT NULL, retries INTEGER NOT NULL DEFAULT 0 CHECK(retries BETWEEN 0 AND 16),
-    kind INTEGER NOT NULL CHECK(kind IN (0,2))) WITHOUT ROWID`,
-  `CREATE INDEX art_work_active ON art_work(generation,due,attempt) WHERE kind=0`,
-  `CREATE INDEX art_work_retry ON art_work(due,attempt,generation) WHERE kind=2`,
-];
+// Explicitly separate physical schema. A legacy handle cannot write a
+// scheduled namespace (nor can a scheduled handle adopt legacy data).
+const scheduledSchema = schema.slice(0,2).map(sql => sql.replace('IF NOT EXISTS ', '').replace('art_budget','art_scheduled_budget').replace('art_descriptor','art_scheduled_descriptor'));
+scheduledSchema[1] = scheduledSchema[1].replace('tag TEXT,', `tag TEXT,
+    cleanup_active INTEGER NOT NULL DEFAULT 1 CHECK(cleanup_active IN (0,1)),
+    retry_due INTEGER, retries INTEGER CHECK(retries BETWEEN 0 AND 16),
+    CHECK((state=0 AND retry_due IS NULL AND retries IS NULL) OR
+          (state=1 AND cleanup_active=1 AND retry_due IS NULL AND retries IS NULL) OR
+          (state=2 AND cleanup_active=0 AND retry_due IS NOT NULL AND retries IS NOT NULL)),`);
+scheduledSchema.push(
+  `CREATE INDEX art_scheduled_cleanup ON art_scheduled_descriptor(generation,expires_at,attempt)`,
+  `CREATE INDEX art_scheduled_active ON art_scheduled_descriptor(generation,expires_at,attempt) WHERE cleanup_active=1`,
+  `CREATE INDEX art_scheduled_retry ON art_scheduled_descriptor(retry_due,attempt,generation) WHERE retry_due IS NOT NULL`,
+  `INSERT INTO art_scheduled_budget VALUES (1,1,0,0,0)`,
+);
 export const expiryHead = `SELECT * FROM (
-  SELECT * FROM (SELECT attempt,generation,due,kind,0 AS priority FROM art_work WHERE kind=0 AND generation < ?
-    ORDER BY generation,due,attempt LIMIT 1)
-  UNION ALL SELECT * FROM (SELECT attempt,generation,due,kind,1 AS priority FROM art_work WHERE kind=0 AND generation = ?
-    ORDER BY due,attempt LIMIT 1)
-  UNION ALL SELECT * FROM (SELECT attempt,generation,due,kind,1 AS priority FROM art_work WHERE kind=2
-    ORDER BY due,attempt LIMIT 1)
+  SELECT * FROM (SELECT attempt,generation,expires_at AS due,0 AS kind,0 AS priority FROM art_scheduled_descriptor
+    WHERE cleanup_active=1 AND generation < ? ORDER BY generation,expires_at,attempt LIMIT 1)
+  UNION ALL SELECT * FROM (SELECT attempt,generation,expires_at AS due,0 AS kind,1 AS priority FROM art_scheduled_descriptor
+    WHERE cleanup_active=1 AND generation = ? ORDER BY expires_at,attempt LIMIT 1)
+  UNION ALL SELECT * FROM (SELECT attempt,generation,retry_due AS due,2 AS kind,1 AS priority FROM art_scheduled_descriptor
+    WHERE retry_due IS NOT NULL ORDER BY retry_due,attempt LIMIT 1)
 ) ORDER BY CASE WHEN priority=0 THEN MIN(due,?) ELSE due END,priority,attempt LIMIT 1`;
 
 export const queries = Object.freeze({
@@ -80,20 +88,29 @@ export class ArtworkIndex {
     this.#storage = storage; this.#alarm = alarm;
   }
   get scheduledExpiry() { return this.#alarm !== null; }
-  #rows(sql, ...args) { return this.#storage.sql.exec(sql, ...args).toArray(); }
+  #rows(sql, ...args) {
+    if (this.#alarm) sql = sql.replaceAll('art_budget','art_scheduled_budget').replaceAll('art_descriptor','art_scheduled_descriptor');
+    return this.#storage.sql.exec(sql, ...args).toArray();
+  }
   #tx(op) { return (this.#alarm ?? this.#storage).transactionSync(op); }
 
   // Run once per namespace schema version (not on requests). On wake a new
   // handle can attach to existing schema without any storage operation.
-  initialize() { this.#tx(() => schema.forEach(sql => this.#rows(sql))); }
-  // Offline, virgin owner only; never infer freshness from missing schema.
+  initialize() {
+    if (this.#alarm) throw Error('use explicit scheduled virgin provisioning');
+    this.#tx(() => {
+      if (this.#rows(`SELECT name FROM sqlite_schema WHERE name GLOB 'art_scheduled_*' OR name='art_work' LIMIT 1`).length)
+        throw Error('different lifecycle schema');
+      schema.forEach(sql => this.#rows(sql));
+    });
+  }
+  // Offline, externally verified virgin owner only; no migration or adoption.
   initializeLifecycle() {
     if (!this.#alarm) throw Error('no lifecycle alarm');
     this.#tx(() => {
-      const budget = this.usage();
-      if (budget.generation !== 1 || budget.objects !== 0 || budget.bytes !== 0 || budget.fills !== 0 ||
-          this.#alarm.peek() !== null) throw Error('nonvirgin owner');
-      for (const sql of workSchema) this.#rows(sql);
+      if (this.#alarm.peek() !== null || this.#rows(`SELECT name FROM sqlite_schema WHERE name GLOB 'art_*' LIMIT 1`).length)
+        throw Error('nonvirgin owner');
+      for (const sql of scheduledSchema) this.#rows(sql);
     });
   }
   #soon(candidate) {
@@ -110,7 +127,6 @@ export class ArtworkIndex {
         RETURNING charge`,handle.attempt,handle.generation)[0];
       if (!row) return false;
       this.#rows(`UPDATE art_budget SET objects=objects-1,bytes=bytes-?,fills=fills-1 WHERE singleton=1`,row.charge);
-      this.#rows(`DELETE FROM art_work WHERE attempt=? AND generation=? AND kind=0`,handle.attempt,handle.generation);
       this.#syncAlarm(this.usage().generation,now);
       return true;
     });
@@ -186,7 +202,6 @@ export class ArtworkIndex {
         VALUES (?, ?, ?, 0, ?, ?, ?)`, attempt, generation, index, charge, now, expiresAt);
       this.#rows(`UPDATE art_budget SET objects = objects + 1, bytes = bytes + ?, fills = fills + 1 WHERE singleton = 1`, charge);
       if (this.#alarm) {
-        this.#rows(`INSERT INTO art_work(attempt,generation,due,kind) VALUES (?,?,?,0)`,attempt,generation,expiresAt);
         this.#soon(expiresAt);
       }
       return Object.freeze({ attempt, generation, expiresAt, maxStoredBytes });
@@ -206,23 +221,13 @@ export class ArtworkIndex {
       // cleanup index in that case. The equality is also checked against SQL.
       const sameExpiry = descriptor.expiresAt === handle.expiresAt;
       const row = this.#rows(`UPDATE art_descriptor SET state = 1, created_at = ?, digest = ?, tag = ?${sameExpiry ? '' : ', expires_at = ?'}
-        WHERE attempt = ? AND generation = ? AND idx = ? AND state = 0 AND reserved_at <= ? AND expires_at ${sameExpiry ? '=' : '>='} ? AND charge >= ?
+        WHERE attempt = ? AND generation = ? AND idx = ? AND state = 0${this.#alarm ? ' AND cleanup_active=1' : ''} AND reserved_at <= ? AND expires_at ${sameExpiry ? '=' : '>='} ? AND charge >= ?
         RETURNING attempt`, descriptor.createdAt, descriptor.digest, descriptor.tag, ...(sameExpiry ? [] : [descriptor.expiresAt]),
       handle.attempt, handle.generation, descriptor.index, descriptor.createdAt, descriptor.expiresAt,
       storedBytes + limits.descriptorCharge)[0];
       if (!row) return false;
       this.#rows(`UPDATE art_budget SET fills = fills - 1 WHERE singleton = 1`);
-      if (this.#alarm) {
-        // An expired/stale reservation may have been quarantined already.
-        // Refuse publication unless the exact live work item still exists.
-        const work = sameExpiry
-          ? this.#rows(`SELECT attempt FROM art_work WHERE attempt=? AND generation=? AND kind=0 AND due=?`,
-            handle.attempt,handle.generation,descriptor.expiresAt)
-          : this.#rows(`UPDATE art_work SET due=? WHERE attempt=? AND generation=? AND kind=0 RETURNING attempt`,
-            descriptor.expiresAt,handle.attempt,handle.generation);
-        if (work.length !== 1) throw Error('lost work item');
-        if (!sameExpiry) this.#soon(descriptor.expiresAt);
-      }
+      if (this.#alarm && !sameExpiry) this.#soon(descriptor.expiresAt);
       return true;
     });
   }
@@ -249,12 +254,12 @@ export class ArtworkIndex {
     return this.#tx(() => {
       const row = this.#rows(queries.exact, handle.attempt, handle.generation)[0];
       if (!row || row.state === 2) return false;
-      this.#rows(`UPDATE art_descriptor SET state = 2, created_at = NULL, digest = NULL, tag = NULL
+      if (this.#alarm) this.#rows(`UPDATE art_descriptor SET state=2,created_at=NULL,digest=NULL,tag=NULL,
+        cleanup_active=0,retry_due=?,retries=0 WHERE attempt=?`,now,handle.attempt);
+      else this.#rows(`UPDATE art_descriptor SET state = 2, created_at = NULL, digest = NULL, tag = NULL
         WHERE attempt = ?`, handle.attempt);
       if (row.state === 0) this.#rows(`UPDATE art_budget SET fills = fills - 1 WHERE singleton = 1`);
       if (this.#alarm) {
-        this.#rows(`INSERT INTO art_work(attempt,generation,due,kind) VALUES (?,?,?,2)
-          ON CONFLICT(attempt) DO UPDATE SET due=excluded.due,kind=2`,handle.attempt,handle.generation,now);
         this.#soon(now);
       }
       return true;
@@ -269,13 +274,11 @@ export class ArtworkIndex {
     if (this.#alarm && !millis(now)) return false;
     return this.#tx(() => {
       const row = this.#rows(`DELETE FROM art_descriptor WHERE attempt = ? AND generation = ? AND state = 2
-        RETURNING charge`, handle.attempt, handle.generation)[0];
+        RETURNING charge${this.#alarm ? ',retry_due AS due,generation,2 AS kind' : ''}`, handle.attempt, handle.generation)[0];
       if (!row) return false;
       this.#rows(`UPDATE art_budget SET objects = objects - 1, bytes = bytes - ? WHERE singleton = 1`, row.charge);
       if (this.#alarm) {
-        const removed = this.#rows(`DELETE FROM art_work WHERE attempt=? AND generation=? AND kind=2 RETURNING generation,due,kind`,handle.attempt,handle.generation)[0];
-        if (!removed) throw Error('lost deletion work item');
-        this.#afterRemoval(removed,this.usage().generation,now);
+        this.#afterRemoval(row,this.usage().generation,now);
       }
       return true;
     });
@@ -295,21 +298,20 @@ export class ArtworkIndex {
         return null;
       }
       const {attempt,generation:epoch} = work;
-      const row = this.#rows(queries.exact,attempt,epoch)[0];
+      const row = this.#rows(`SELECT state,expires_at,cleanup_active,retry_due FROM art_descriptor WHERE attempt=? AND generation=?`,attempt,epoch)[0];
       if (!exact(work) || !millis(work.due) || !row ||
-          (row.state === 2 ? work.kind !== 2 : work.kind !== 0 || row.expires_at !== work.due)) throw Error('invalid expiry work');
+          (row.state === 2 ? work.kind !== 2 || row.retry_due !== work.due || row.cleanup_active !== 0
+            : work.kind !== 0 || row.expires_at !== work.due || row.cleanup_active !== 1)) throw Error('invalid expiry work');
       if (row.state === 0) {
-        this.#rows(`DELETE FROM art_work WHERE attempt=? AND kind=0`,attempt);
+        this.#rows(`UPDATE art_descriptor SET cleanup_active=0 WHERE attempt=? AND generation=? AND state=0`,attempt,epoch);
         this.#syncAlarm(generation,now);
         return {kind:'quarantined'};
       }
-      if (row.state === 1) {
-        this.#rows(`UPDATE art_descriptor SET state=2,created_at=NULL,digest=NULL,tag=NULL
-          WHERE attempt=? AND generation=? AND state=1`,attempt,epoch);
-      }
       if (now > Number.MAX_SAFE_INTEGER - limits.ttlMs - 300000) throw Error('expiry clock out of range');
-      this.#rows(`UPDATE art_work SET kind=2,due=?+MIN(300000,6000*(1<<retries)),retries=MIN(16,retries+1)
-        WHERE attempt=? AND generation=?`,now,attempt,epoch);
+      if (row.state === 1) this.#rows(`UPDATE art_descriptor SET state=2,created_at=NULL,digest=NULL,tag=NULL,
+        cleanup_active=0,retry_due=?+6000,retries=1 WHERE attempt=? AND generation=? AND state=1`,now,attempt,epoch);
+      else this.#rows(`UPDATE art_descriptor SET retry_due=?+MIN(300000,6000*(1<<retries)),retries=MIN(16,retries+1)
+        WHERE attempt=? AND generation=? AND state=2`,now,attempt,epoch);
       this.#syncAlarm(generation,now);
       return Object.freeze({kind:'delete',attempt,generation:epoch});
     });

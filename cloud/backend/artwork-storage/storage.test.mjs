@@ -17,10 +17,10 @@ const run = () => new Promise(resolve => setImmediate(resolve));
 
 async function fixture({scheduled=false}={}) {
   const db = new DatabaseSync(':memory:');
-  const statements = [], alarms = [];
+  const statements = [], executed = [], alarms = [];
   let failArm = false;
   const sql = {sql:{exec:(query,...args) => ({toArray:() => {
-    statements.push(query); return db.prepare(query).all(...args);
+    statements.push(query); executed.push([query,args]); return db.prepare(query).all(...args);
   }})}, transactionSync(fn) {
     db.exec('SAVEPOINT owner');
     try { const result = fn(); db.exec('RELEASE owner'); return result; }
@@ -35,9 +35,10 @@ async function fixture({scheduled=false}={}) {
     },
   } : null;
   if (alarm) db.exec('CREATE TABLE fixture_alarm(due INTEGER); INSERT INTO fixture_alarm VALUES(NULL)');
-  const index = new ArtworkIndex(sql,alarm); index.initialize();
+  const index = new ArtworkIndex(sql,alarm);
   if (alarm) index.initializeLifecycle();
-  statements.length=0;
+  else index.initialize();
+  statements.length=executed.length=0;
   const cache = new Map(), calls = [];
   const objects = {
     async putOnce(path, bytes, condition) {
@@ -65,7 +66,7 @@ async function fixture({scheduled=false}={}) {
   const service = compose();
   const stage = extras => service.stage({binding,descriptor,bytes:text,fence,verify,...extras});
   const look = () => service.lookup(binding,fence);
-  return {db,index,cache,calls,objects,key,custody,state,fence,binding,descriptor,compose,service,stage,look,statements,alarms,alarm,
+  return {db,index,cache,calls,objects,key,custody,state,fence,binding,descriptor,compose,service,stage,look,statements,alarms,alarm,executed,sql,
     restart:()=>compose({index:new ArtworkIndex(sql,alarm)}), failArm:v=>{failArm=v;}, owner:v=>{owner=v;},
     consumeWake:()=>db.exec('UPDATE fixture_alarm SET due=NULL')};
 }
@@ -286,7 +287,7 @@ test('scheduled expiry couples reservation and alarm rollback before any PUT; wa
   f.statements.length=0;
   const record=f.look().record;
   assert.equal((await f.service.read({binding:f.binding,record,fence:f.fence,verify,consume:()=>true})).kind,'consumed');
-  assert.ok(f.statements.every(q=>!q.includes('art_work')));
+  assert.ok(f.statements.every(q=>!q.includes('cleanup_active') && !q.includes('retry_due')));
   assert.deepEqual(f.alarms,[300]);
   f.state.now=299;
   assert.deepEqual(await f.service.expire(),{examined:0,deleted:0,quarantined:0});
@@ -300,6 +301,60 @@ test('scheduled expiry couples reservation and alarm rollback before any PUT; wa
   assert.equal(f.index.usage().bytes,0);
   const changes=f.alarms.length;
   await f.restart().expire(); assert.equal(f.alarms.length,changes);
+});
+
+test('integrated sparse lifecycle uses three fewer logical row mutations without rewriting expiry indexes at equal publish', async () => {
+  const f=await fixture({scheduled:true});
+  assert.equal((await f.stage()).kind,'published');
+  const tables=f.db.prepare(`SELECT name,rootpage FROM sqlite_schema WHERE name GLOB 'art_*'`).all();
+  assert.equal(tables.some(x=>x.name==='art_work'),false);
+  const indexes=tables.filter(x=>x.name.startsWith('art_scheduled_') && ['cleanup','active','retry'].some(k=>x.name.endsWith(k)));
+  const tableWrites = () => f.executed.filter(([s])=>/^\s*(INSERT|UPDATE|DELETE) /.test(s));
+  function indexChanges(query,args) {
+    const ops=f.db.prepare(`EXPLAIN ${query}`).all(...args);
+    const cursors=new Map(ops.filter(x=>x.opcode==='OpenWrite').map(x=>[x.p1,indexes.find(i=>i.rootpage===x.p2)?.name]));
+    return ops.filter(x=>['IdxDelete','IdxInsert','Delete','Insert'].includes(x.opcode) && cursors.get(x.p1)).map(x=>[x.opcode,cursors.get(x.p1)]);
+  }
+  const publish=tableWrites().find(([s])=>s.includes('state = 1'));
+  assert.ok(publish);
+  assert.deepEqual(indexChanges(...publish),[]);
+  assert.equal(tableWrites().length,4); // reserve + publish descriptor/budget only
+  f.state.now=300; f.consumeWake(); await f.restart().expire();
+  assert.equal(tableWrites().length,7); // retire + exact refund descriptor/budget
+  const retire=tableWrites().find(([s])=>s.includes('retry_due=?+6000'));
+  const retireMods=indexChanges(...retire);
+  assert.deepEqual(new Set(retireMods.map(x=>x[1])),new Set(['art_scheduled_active','art_scheduled_retry']));
+  assert.ok(retireMods.some(([op,name])=>op==='IdxDelete' && name==='art_scheduled_active'));
+  assert.ok(retireMods.some(([op,name])=>op==='IdxInsert' && name==='art_scheduled_retry'));
+  // VDBE includes conditional retry removal/active insertion branches; runtime
+  // state constraints determine which actually execute, not opcode count.
+  const refund=tableWrites().find(([s])=>s.includes('DELETE FROM art_scheduled_descriptor'));
+  assert.ok(indexChanges(...refund).some(([op,name])=>op==='IdxDelete' && name==='art_scheduled_retry'));
+});
+
+test('scheduled schema is virgin-only and all-state keyset diagnostics still enumerate quarantine and retired attempts', async () => {
+  const f=await fixture({scheduled:true});
+  assert.throws(()=>f.index.initialize());
+  assert.throws(()=>f.index.initializeLifecycle());
+  const legacy=new ArtworkIndex(f.sql);
+  assert.throws(()=>legacy.initialize());
+  assert.throws(()=>legacy.reserve({index:hex(10),generation:1,now:100,rightsUntil:300,maxStoredBytes:30}));
+  const old=await fixture();
+  const scheduled=new ArtworkIndex(old.sql,{transactionSync:old.sql.transactionSync,peek:()=>null,replace(){assert.fail('no alarm');}});
+  assert.throws(()=>scheduled.initializeLifecycle());
+  assert.throws(()=>scheduled.usage());
+  const pending=f.index.reserve({index:hex(10),generation:1,now:100,rightsUntil:300,maxStoredBytes:30});
+  const committed=f.index.reserve({index:hex(11),generation:1,now:100,rightsUntil:300,maxStoredBytes:30});
+  assert.ok(f.index.publish(committed,{...f.descriptor,index:hex(11)},30,100));
+  assert.ok(f.index.retireQuiesced(committed,150));
+  f.state.now=300;
+  f.objects.deleteExact=async()=>unknown;
+  await f.restart().expire();
+  assert.equal(f.index.usage().fills,1);
+  const rows=f.index.cleanupPage({type:'due',generation:1,now:300});
+  assert.deepEqual(new Set(rows.map(r=>r.attempt)),new Set([pending.attempt,committed.attempt]));
+  assert.equal(f.index.nextExpiry(1),300);
+  assert.equal(f.index.publish(pending,{...f.descriptor,index:hex(10)},30,100),false);
 });
 
 test('restart quarantines ambiguous late PUT and exact known no-write can abandon without DELETE', async () => {
@@ -325,8 +380,8 @@ test('restart quarantines ambiguous late PUT and exact known no-write can abando
 test('bounded stale and current work makes progress alongside persistently failing deletions', async () => {
   const f=await fixture({scheduled:true});
   const plans=f.db.prepare(`EXPLAIN QUERY PLAN ${expiryHead}`).all(2,2,250).map(r=>r.detail);
-  assert.equal(plans.filter(x=>x.includes('SEARCH art_work USING COVERING INDEX art_work_active')).length,2);
-  assert.ok(plans.some(x=>x.includes('SCAN art_work USING COVERING INDEX art_work_retry')));
+  assert.equal(plans.filter(x=>x.includes('SEARCH art_scheduled_descriptor USING COVERING INDEX art_scheduled_active')).length,2);
+  assert.ok(plans.some(x=>x.includes('art_scheduled_descriptor USING COVERING INDEX art_scheduled_retry')),plans.join('\n'));
   function fill(n,g,expiry) {
     const descriptor={...f.descriptor,index:hex(n),expiresAt:expiry};
     const handle=f.index.reserve({index:descriptor.index,generation:g,now:100,rightsUntil:expiry,maxStoredBytes:30});
