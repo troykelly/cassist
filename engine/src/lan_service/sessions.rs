@@ -184,6 +184,7 @@ struct Receipt {
     refs: References,
     kind: Committed,
     view: u64,
+    socket: Option<[u8; 16]>,
 }
 
 const _: () = assert!(std::mem::size_of::<Receipt>() + 32 <= 4096);
@@ -193,6 +194,53 @@ enum Committed {
     Created,
     Edited(u64),
     Deleted,
+    /// An admitted WSS key is consumed even if CAS or staging rejects it.
+    Rejected,
+}
+
+struct WriteResult {
+    id: String,
+    kind: Committed,
+    view: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct AppCommand {
+    session_id: String,
+    if_match: String,
+    idempotency_key: String,
+    command: Command,
+}
+
+pub(super) struct AppReceipt {
+    pub(super) body: serde_json::Value,
+    pub(super) fence: CommandFence,
+}
+
+pub(super) struct CommandFence {
+    id: String,
+    refs: References,
+}
+
+impl CommandFence {
+    pub(super) fn check(&self, state: &State, user: &Authenticated<'_>) -> Result<(), Problem> {
+        let sessions = state
+            .sessions
+            .as_ref()
+            .ok_or(Problem::NotFound)?
+            .try_lock()
+            .map_err(|_| Problem::Unavailable)?;
+        let session =
+            &sessions.control.sessions[sessions.index(&self.id).ok_or(Problem::NotFound)?];
+        sessions.authorize(user, self.refs, Some(&session.authority), true)?;
+        sessions.authorize(
+            user,
+            Sessions::refs(session),
+            Some(&session.authority),
+            true,
+        )
+    }
 }
 
 pub(super) struct Sessions {
@@ -444,13 +492,14 @@ impl Sessions {
         json!({"sessionId":s.id,"controlRevision":revision,"commandedState":"stopped","activeEntryId":null,"contentGeneration":null,"presentation":{"state":"unknown"}})
     }
 
-    fn write(&mut self, ctx: &Request<'_>, write: Write<'_>) -> Result<Reply, Problem> {
+    fn write(&mut self, ctx: &Request<'_>, write: Write<'_>) -> Result<WriteResult, Problem> {
         let Request {
             user,
             controller,
             now,
             instance,
             pre,
+            app,
         } = *ctx;
         while self
             .receipts
@@ -544,9 +593,12 @@ impl Sessions {
         if let Some(old) = self.receipt(controller, key) {
             self.authorize_existing(user, controller, &old.id, None, true)?;
             self.authorize(user, old.refs, None, true)?;
-            return if old.binding == digest {
-                old.kind
-                    .reply(&self.cursor_key, &old.id, controller, old.view)
+            return if app.is_none() && old.socket.is_none() && old.binding == digest {
+                Ok(WriteResult {
+                    id: old.id.clone(),
+                    kind: old.kind,
+                    view: old.view,
+                })
             } else {
                 Err(Problem::IdempotencyConflict)
             };
@@ -555,6 +607,29 @@ impl Sessions {
             return Err(Problem::EngineChanged);
         }
         let view = user.binding_revision();
+        let replay_full = self.receipts.len() >= 1024
+            || self
+                .receipts
+                .iter()
+                .filter(|r| r.controller == controller)
+                .count()
+                >= 64;
+        if let Some((socket, _, _)) = app {
+            if replay_full {
+                return Err(Problem::ReplayCapacity);
+            }
+            self.receipts.push_back(Receipt {
+                at: now,
+                controller,
+                key,
+                binding: digest,
+                id: id.expect("app edit ID").to_owned(),
+                refs,
+                kind: Committed::Rejected,
+                view,
+                socket: Some(socket),
+            });
+        }
         if let Some(index) = index {
             let s = &self.control.sessions[index];
             if pre.revision.as_deref()
@@ -563,17 +638,22 @@ impl Sessions {
                 return Err(Problem::StaleRevision);
             }
         }
-        if self.receipts.len() >= 1024
-            || self
-                .receipts
-                .iter()
-                .filter(|r| r.controller == controller)
-                .count()
-                >= 64
-        {
+        if replay_full {
             return Err(Problem::ReplayCapacity);
         }
         let before = index.map(|i| Self::refs(&self.control.sessions[i]));
+        let now = if let Some((_, deadline, state)) = app {
+            let fresh = ClockSample::now()?;
+            if fresh.monotonic >= user.deadline() || !state.identity.valid_at(fresh.unix_seconds) {
+                return Err(Problem::Unauthenticated);
+            }
+            if fresh.monotonic >= deadline {
+                return Err(Problem::Unavailable);
+            }
+            fresh.monotonic
+        } else {
+            now
+        };
         // No awaits or recoverable fallible allocations between commit and receipt.
         let (id, kind) = match write {
             Write::Create(_) => (
@@ -600,7 +680,6 @@ impl Sessions {
                 (deleted.id, Committed::Deleted)
             }
         };
-        let result = kind.reply(&self.cursor_key, &id, controller, view);
         if let Some(i) = self.index(&id) {
             let session = &self.control.sessions[i];
             self.watches.changed(
@@ -611,17 +690,23 @@ impl Sessions {
                 Some(Self::refs(session)),
             );
         }
-        self.receipts.push_back(Receipt {
+        let receipt = Receipt {
             at: now,
             controller,
             key,
             binding: digest,
-            id,
+            id: id.clone(),
             refs,
             kind,
             view,
-        });
-        result
+            socket: app.map(|(socket, _, _)| socket),
+        };
+        if app.is_some() {
+            *self.receipts.back_mut().expect("reserved key") = receipt;
+        } else {
+            self.receipts.push_back(receipt);
+        }
+        Ok(WriteResult { id, kind, view })
     }
 }
 
@@ -681,6 +766,7 @@ struct Request<'a> {
     instance: &'a str,
     now: Instant,
     pre: &'a Preconditions,
+    app: Option<([u8; 16], Instant, &'a State)>,
 }
 
 impl Committed {
@@ -701,6 +787,7 @@ impl Committed {
                     body: Vec::new(),
                 })
             }
+            Self::Rejected => return Err(Problem::IdempotencyConflict),
         };
         Reply::json(
             status,
@@ -802,13 +889,90 @@ pub(super) fn dispatch(
         instance: &state.instance,
         now: now.monotonic,
         pre: &pre,
+        app: None,
     };
-    match route {
+    let result = match route {
         Route::Create => sessions.write(&ctx, Write::Create(&parse(body)?)),
         Route::Edit(id) => sessions.write(&ctx, Write::Edit(&id, &parse_command(body)?)),
         Route::Delete(id) => sessions.write(&ctx, Write::Delete(&id)),
-        route => sessions.read(&user, auth.controller_id, route, now.monotonic),
+        route => return sessions.read(&user, auth.controller_id, route, now.monotonic),
+    }?;
+    result.kind.reply(
+        &sessions.cursor_key,
+        &result.id,
+        auth.controller_id,
+        result.view,
+    )
+}
+
+/// Call under the exact upgraded authority lock. The nonblocking sessions
+/// acquisition is the mutation reservation; no task waits or detaches.
+pub(super) fn app_command(
+    state: &State,
+    user: &Authenticated<'_>,
+    controller: ControllerId,
+    socket: [u8; 16],
+    deadline: Instant,
+    body: AppCommand,
+) -> Result<AppReceipt, Problem> {
+    use std::sync::TryLockError;
+    if !core::valid_id(&body.session_id)
+        || !valid_revision(&body.if_match)
+        || uuid(&body.idempotency_key).is_none()
+    {
+        return Err(Problem::Invalid);
     }
+    if !matches!(
+        body.command,
+        Command::Enqueue { .. } | Command::Move { .. } | Command::Remove { .. }
+    ) {
+        return Err(Problem::CapabilityUnsupported);
+    }
+    let mut sessions = state
+        .sessions
+        .as_ref()
+        .ok_or(Problem::CapabilityUnsupported)?
+        .try_lock()
+        .map_err(|e| match e {
+            TryLockError::WouldBlock => Problem::RateLimited,
+            TryLockError::Poisoned(_) => Problem::Unavailable,
+        })?;
+    let now = ClockSample::now()?;
+    if !state.identity.valid_at(now.unix_seconds) || now.monotonic >= user.deadline() {
+        return Err(Problem::Unauthenticated);
+    }
+    let pre = Preconditions {
+        revision: Some(body.if_match),
+        key: Some(body.idempotency_key),
+        instance: None,
+    };
+    let ctx = Request {
+        user,
+        controller,
+        instance: &state.instance,
+        now: now.monotonic,
+        pre: &pre,
+        app: Some((socket, deadline, state)),
+    };
+    let result = sessions.write(&ctx, Write::Edit(&body.session_id, &body.command))?;
+    let Committed::Edited(rev) = result.kind else {
+        unreachable!("only app edit")
+    };
+    let refs = sessions
+        .receipts
+        .back()
+        .expect("commit inserted receipt")
+        .refs;
+    let body = json!({"outcome":"accepted","receipt":{"sessionId":result.id,
+        "revision":tag(&result.id, controller, rev, result.view, true),
+        "cursor":cursor(&sessions.cursor_key, &result.id, controller, rev)}});
+    Ok(AppReceipt {
+        body,
+        fence: CommandFence {
+            id: result.id,
+            refs,
+        },
+    })
 }
 
 pub(super) struct CapabilityScope {

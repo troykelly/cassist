@@ -125,12 +125,18 @@ subprotocols, and HTTP body framing. It sends one `hello` and implements only
 `engine.capabilities` with the same response body and access as HTTPS, and
 `library.providers`, `library.roots`, and `library.children` when the library
 catalogue is configured. Other registered library reads remain unsupported.
-There are no events, mutations, relay, or automatic
-fallback to HTTP or another origin.
+Independently negotiated session watches can push authorized changes. The
+[direct command binding](../api/app-wire/session-commands.md) accepts only
+enqueue, move and remove on the stopped session owner; no playback, seek,
+presentation evidence, position proofs, relay, or automatic HTTP fallback.
+The shared authority and session locks fence the CAS commit; a command cannot
+await or start detached work. WSS duplicate keys (including cross-transport
+reuse) never replay a receipt. If an accepted edit loses its receipt to an
+expiry, revocation, disconnect or backpressure, treat the outcome as unknown.
 
 Two sockets globally and one per controller can be upgraded, with one active
-request per socket. No requests wait for capacity. Idle sockets close after 60
-seconds without application traffic. This is not a reconnect trigger: clients
+request per socket. No requests wait for capacity. Sockets without active
+watches close after 60 seconds without application traffic. This is not a reconnect trigger: clients
 must not add background reconnects, polling, or keepalive workarounds. The
 control owner fences each binding;
 local revocation or binding replacement wakes and closes an affected socket.

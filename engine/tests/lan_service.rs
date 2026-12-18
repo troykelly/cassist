@@ -291,11 +291,25 @@ fn app_connect_watch(f: &Fixture, token: &Value, watch: bool) -> AppClient {
 }
 
 fn app_connect_offer(f: &Fixture, token: &Value, offer: bool, echo: bool) -> AppClient {
+    app_connect_extensions(f, token, offer, echo, false, false)
+}
+
+fn app_connect_extensions(
+    f: &Fixture,
+    token: &Value,
+    offer: bool,
+    echo: bool,
+    commands: bool,
+    command_echo: bool,
+) -> AppClient {
     use tokio_tungstenite::tungstenite::{protocol::Role, WebSocket};
     let mut tls = f.peer("127.0.0.1", &leaf_pin(&f.leaf)).unwrap();
     let mut head = app_head(token).replace("@host", &f.address.to_string());
     if offer {
         head.insert_str(head.len() - 2, "Cassist-Session-Watch: 1\r\n");
+    }
+    if commands {
+        head.insert_str(head.len() - 2, "Cassist-Session-Commands: 1\r\n");
     }
     tls.write_all(head.as_bytes()).unwrap();
     tls.flush().unwrap();
@@ -311,6 +325,10 @@ fn app_connect_offer(f: &Fixture, token: &Value, offer: bool, echo: bool) -> App
     assert!(reply.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
     assert!(reply.contains("Sec-WebSocket-Protocol: cassist.app.v1\r\n"));
     assert_eq!(reply.contains("Cassist-Session-Watch: 1\r\n"), echo);
+    assert_eq!(
+        reply.contains("Cassist-Session-Commands: 1\r\n"),
+        command_echo
+    );
     WebSocket::from_raw_socket(tls, Role::Client, None)
 }
 
@@ -1687,6 +1705,209 @@ fn request_session(
 
 fn key(n: u64) -> String {
     format!("Idempotency-Key: 00000000-0000-4000-8000-{n:012x}\r\n")
+}
+
+#[test]
+fn app_wss_stopped_queue_commands_share_cas_watch_and_replay() {
+    let f = session_fixture();
+    let owner = session_pair(&f, session_acl(true));
+    let token = &owner["accessToken"];
+    let caps = f.request(&cap_head(token), &[]).body;
+    assert!(caps["features"].get("sessionCommands").is_none());
+    let created = request_session(
+        &f,
+        &owner,
+        "POST",
+        "/v1/sessions",
+        &format!(
+            "{}Engine-Instance: {}\r\n",
+            key(0),
+            caps["engineInstance"].as_str().unwrap()
+        ),
+        r#"{"targetSetId":"syntheticTarget"}"#,
+    );
+    assert_eq!(created.status, 201);
+    let id = &created.body["sessionId"];
+    let path = format!("/v1/sessions/{}", id.as_str().unwrap());
+    let mut client = app_connect_extensions(&f, token, true, true, true, true);
+    assert_eq!(app_read(&mut client)["type"], "hello");
+    let caps = app_call(&mut client, 1, "engine.capabilities", json!({}), 5000);
+    let features = &caps["body"]["features"];
+    assert_eq!(features["sessionCommands"], "available");
+    assert_eq!(features["sessionControl"], "unsupported");
+    assert_eq!(features["seek"], "unsupported");
+    assert!(features.get("sessionPositionStart").is_none());
+    let watch = app_watch(&mut client, 2, json!({"scope":"detail","sessionId":id}));
+    let watch_id = &watch["body"]["watchId"];
+    let rev = &watch["body"]["snapshot"]["revision"];
+    app_send_frame(
+        &mut client,
+        json!({"type":"watchAck","watchId":watch_id,"sequence":0}),
+    );
+    let command = json!({"kind":"enqueue","sourceId":"syntheticSource","beforeEntryId":null});
+    let body = |revision: &Value, n: u64, command: &Value| {
+        json!({"sessionId":id,"ifMatch":revision,
+        "idempotencyKey":format!("00000000-0000-4000-8000-{n:012x}"), "command":command})
+    };
+    let accepted = app_call(
+        &mut client,
+        3,
+        "session.command",
+        body(rev, 1, &command),
+        5000,
+    );
+    assert_eq!(accepted["body"]["outcome"], "accepted");
+    let next = &accepted["body"]["receipt"]["revision"];
+    let event = app_read(&mut client);
+    assert_eq!(event["type"], "watchEvent");
+    assert_eq!(event["watchId"], *watch_id);
+    assert_eq!(event["snapshot"]["revision"], *next);
+    assert_eq!(
+        event["snapshot"]["session"]["queue"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        event["snapshot"]["status"]["presentation"]["state"],
+        "unknown"
+    );
+    app_send_frame(
+        &mut client,
+        json!({"type":"watchAck","watchId":watch_id,"sequence":1}),
+    );
+    let rejected = app_call(
+        &mut client,
+        4,
+        "session.command",
+        body(rev, 2, &command),
+        5000,
+    );
+    assert_eq!(rejected["body"]["code"], "stale_revision");
+    let duplicate = app_call(
+        &mut client,
+        5,
+        "session.command",
+        body(next, 2, &command),
+        5000,
+    );
+    assert_eq!(duplicate["body"]["code"], "idempotency_conflict");
+    let replay = app_call(
+        &mut client,
+        6,
+        "session.command",
+        body(next, 1, &command),
+        5000,
+    );
+    assert_eq!(replay["body"]["code"], "idempotency_conflict");
+    let unsupported = app_call(
+        &mut client,
+        7,
+        "session.command",
+        body(next, 3, &json!({"kind":"play","entryId":"entry"})),
+        5000,
+    );
+    assert_eq!(unsupported["code"], "capability_unsupported");
+    let bridged = request_session(
+        &f,
+        &owner,
+        "POST",
+        &path,
+        &format!("{}If-Match: {}\r\n", key(1), rev.as_str().unwrap()),
+        &command.to_string(),
+    );
+    assert_eq!(bridged.status, 409);
+    let fresh = app_call(&mut client, 8, "engine.capabilities", json!({}), 5000);
+    assert_eq!(fresh["body"]["features"]["queueEditing"], "available");
+    watch_quiet(&mut client);
+    let snapshot = request_session(&f, &owner, "GET", &path, "", "");
+    assert_eq!(snapshot.body["queue"].as_array().unwrap().len(), 1);
+    let entry = &snapshot.body["queue"][0]["id"];
+    // A second real command with a new key/validator changes the same owner.
+    let removed = app_call(
+        &mut client,
+        9,
+        "session.command",
+        body(next, 4, &json!({"kind":"remove","entryId":entry})),
+        5000,
+    );
+    assert_eq!(removed["body"]["outcome"], "accepted");
+    let removed_revision = &removed["body"]["receipt"]["revision"];
+    let event = app_read(&mut client);
+    assert!(event["snapshot"]["session"]["queue"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    app_send_frame(
+        &mut client,
+        json!({"type":"watchAck","watchId":watch_id,"sequence":2}),
+    );
+    // Send the command, but intentionally never consume its terminal receipt.
+    // Observe the accepted state through the separate privileged HTTP test harness.
+    let lost_body = body(removed_revision, 5, &command);
+    app_send(&mut client, 10, "session.command", lost_body.clone(), 5000);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let committed = loop {
+        let r = request_session(&f, &owner, "GET", &path, "", "");
+        if r.body["queue"].as_array().unwrap().len() == 1 {
+            break r;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(50));
+    };
+    let committed_revision = committed
+        .headers
+        .lines()
+        .find_map(|h| h.strip_prefix("ETag: "))
+        .expect("current validator");
+    client.close(None).unwrap();
+    drop(client);
+    // The same key is rejected after reconnect even without the old receipt.
+    thread::sleep(Duration::from_millis(100));
+    let mut client = app_connect_extensions(&f, token, true, true, true, true);
+    assert_eq!(app_read(&mut client)["type"], "hello");
+    let replay = app_call(&mut client, 1, "session.command", lost_body, 5000);
+    assert_eq!(replay["body"]["code"], "idempotency_conflict");
+    {
+        use tokio_tungstenite::tungstenite::{
+            protocol::frame::{
+                coding::{Data, OpCode},
+                Frame,
+            },
+            Message,
+        };
+        let frame = json!({"type":"request","id":2,"op":"session.command","timeoutMs":5,"body":body(&json!(committed_revision),6,&command)}).to_string();
+        client
+            .send(Message::Frame(Frame::message(
+                frame.as_bytes()[..1].to_vec(),
+                OpCode::Data(Data::Text),
+                false,
+            )))
+            .unwrap();
+        client.send(Message::Ping(vec![9].into())).unwrap();
+        assert!(matches!(client.read().unwrap(), Message::Pong(_)));
+        thread::sleep(Duration::from_millis(20));
+        client
+            .send(Message::Frame(Frame::message(
+                frame.as_bytes()[1..].to_vec(),
+                OpCode::Data(Data::Continue),
+                true,
+            )))
+            .unwrap();
+        assert_eq!(app_read(&mut client)["code"], "deadline_exceeded");
+    }
+    let owner_id = ControllerId::parse(owner["controllerId"].as_str().unwrap()).unwrap();
+    let reader = session_pair(&f, session_acl(true));
+    let reader_id = ControllerId::parse(reader["controllerId"].as_str().unwrap()).unwrap();
+    f.service
+        .set_session_read_share(id.as_str().unwrap(), reader_id, true)
+        .unwrap();
+    let shared = request_session(&f, &reader, "GET", &path, "", "");
+    assert_eq!(shared.body["controlAllowed"], false);
+    assert_eq!(shared.body["queue"], committed.body["queue"]);
+    f.service.revoke_controller(owner_id).unwrap();
+    assert!(client.read().is_err());
 }
 
 #[test]
