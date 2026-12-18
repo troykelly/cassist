@@ -8,6 +8,11 @@ and [releases](releases.md) for versioning, deployment and publication rules.
 
 - Standalone Rust server/service on 64-bit Linux and macOS, including Raspberry
   Pi Zero 2 W and Pi 4/5 running 64-bit Linux. Audio first; do not design out video.
+- Require both live **input and output** for each of AES67, native RAVENNA,
+  SMPTE ST 2110-30 (PCM), SMPTE ST 2110-31 (transparent AES3), AVB/TSN and
+  Milan. All twelve [direction gates](broadcast-mvp.md) are Audio MVP blockers.
+  Generic multicast, a compatible subset or one working direction cannot pass
+  another gate. These requirements do not imply support or certification.
 - Synchronised Google Cast and multicast output. Discover, target and manage
   Google Cast Speaker Groups, including status, membership visibility, group
   and individual controls where available. Investigate creation and membership
