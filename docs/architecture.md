@@ -79,14 +79,28 @@ sink block the graph. Prefer measured simplifications over speculative caches.
 
 `register=no` and `telemetry=no` independently by default. Local control, LAN
 Android and Home Assistant work without cassist cloud. Explicit registration
-allows an authenticated outbound-only control connection, never inbound internet
-ports. Entitlement gates remote control only. Revocation, cloud loss or payment
+allows authenticated outbound-only connections, never inbound internet ports.
+Entitlement gates remote features only. Revocation, cloud loss or payment
 failure must not interrupt local playback. Test offline boot and opt-out traffic.
 
-External provider → engine → receiver is the only media route. Cloudflare may
-serve application code but never audio, video, artwork, segments, previews,
-recordings or stream relays, even encrypted or temporary. No fallback via a
-Worker, tunnel, CDN or storage. Use bounded typed control events and opaque IDs;
+External provider → engine → receiver is the only playback route. No playback
+fallback via a Worker, tunnel, CDN or storage, even encrypted or temporary.
+The [owner-approved asset exception](remote-browse.md) supersedes the previous
+blanket prohibition only for protected proxy and caching of engine-derived
+artwork for paid remote browse and bounded previews with future Cast video.
+Keep minimum authorised catalogue display data separate from source files.
+Use bounded typed control events and opaque IDs;
 resolve sources locally. Test network destinations and byte flows with synthetic
 media, including failures. Treat local pairing, URL/file access, redirect policy,
 secret redaction and tenant isolation as design requirements before implementation.
+
+## Artwork is media
+
+The [artwork proxy](artwork.md) terminates provider access inside the engine.
+It resolves opaque references, checks rights and current authority, and delivers
+bounded renditions directly to authenticated local clients or via the separate
+paid remote asset service. Neither is a URL forwarder. Separate image workers
+and budgets from playback: slow or missing
+artwork changes the placeholder, never the programme. If the client cannot
+securely receive an authorised image, omit it rather than relaxing transport,
+exposing credentials or bypassing authorisation on a cache hit.
