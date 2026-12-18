@@ -83,7 +83,7 @@ FIAT_AUTHORS_SHA256 = "ad74c036a6afaedc418fed65f171c877c2f74a4c70938a03930aa11c9
 # blob in the exact ring revision, including files inactive on some targets.
 FIAT_SOURCE_SHA256 = {
     "LICENSE": "9eacbcb81be660840c714a560a9d65ba07913db98dd4baf969f78dd499fdd60f",
-    "asm/fiat_curve25519_adx_mul.S": "98dc96d4d48c8c533cb81456e5e543e1f54cc3523de8dda991da599a9fc6ec",
+    "asm/fiat_curve25519_adx_mul.S": "98dc96d4d48c8c8c533cb81456e5e543e1f54cc3523de8dda991da599a9fc6ec",
     "asm/fiat_curve25519_adx_square.S": "1303960a7bc3af812f039a708a852daf36d5b5f1c1d177f4ddff5d7da22323d1",
     "curve25519_32.h": "7a0cf7a38603186c95a90e5b3a0faa6175b9217f1a06ea1e4040dee6153da68f",
     "curve25519_64.h": "667579239122a91d03f3add822c8b81a08df30212fa5ff86b5de9a77f134096f",
