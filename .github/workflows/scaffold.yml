@@ -23,6 +23,22 @@ jobs:
         with:
           node-version: '26.15.0'
           package-manager-cache: false
+      - name: Select the runner JDK 17 for routing tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          jdk_dir=${JAVA_HOME_17_X64:?GitHub ubuntu-24.04 runner must supply its JDK 17}
+          compiler=$("$jdk_dir/bin/javac" -version)
+          printf '%s\n' "$compiler"
+          [[ $compiler =~ ^javac\ 17\.[0-9]+\.[0-9]+([.][0-9]+)?$ ]]
+          runtime=$("$jdk_dir/bin/java" -XshowSettings:properties -version 2>&1)
+          printf '%s\n' "$runtime" | awk '
+            $1 == "java.specification.version" && $2 == "=" && $3 == 17 { found = 1 }
+            $1 == "java.runtime.version" && $2 == "=" { print }
+            END { exit !found }
+          '
+          printf 'JAVA_HOME=%s\n' "$jdk_dir" >> "$GITHUB_ENV"
+          printf '%s\n' "$jdk_dir/bin" >> "$GITHUB_PATH"
       - name: Install checksum-pinned uv
         shell: bash
         run: |
@@ -103,7 +119,9 @@ jobs:
         run: bin/check
       - name: ShellCheck
         run: |
-          shellcheck -x bin/* .devcontainer/android-sdk .devcontainer/post-*.sh .devcontainer/test-tools.sh api/v1/tests/check
+          shellcheck -x bin/* .devcontainer/android-sdk .devcontainer/post-*.sh \
+            .devcontainer/test-tools.sh api/v1/tests/check api/v2/tests/check \
+            api/app-wire/tests/check android/check-routing
       - name: Build both Linux engine targets
         run: |
           cargo build --locked --offline --workspace --release --target aarch64-unknown-linux-gnu
