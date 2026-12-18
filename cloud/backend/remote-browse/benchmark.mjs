@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-Aperim-Commercial
-// Offline only. Copy alongside gate.mjs and protocol.mjs from either revision.
+// Offline only. Keep the synthetic fixture generator alongside this harness.
 import { createHash } from 'node:crypto';
 import { parseRoute } from './protocol.mjs';
 import { openLookup } from './gate.mjs';
+import { maxRaster, largeBody } from './png-fixtures.mjs';
 
 const wire = obj => new TextEncoder().encode(JSON.stringify(obj));
 const ref = (k, n = 1) => `${k}_${n.toString(16).padStart(32, '0')}`;
@@ -19,7 +20,8 @@ const row = { item, kind: 'book', title: 'T'.repeat(256), subtitle: 'S'.repeat(2
 const rows = Array.from({ length: 32 }, (_, n) => ({ ...row, item: ref('item', n + 1) }));
 for (const [request, body] of [
   [{ v: 1, op: 'list', library, item: null, cursor: null }, wire({ v: 1, rows, next: null })],
-  [{ v: 1, op: 'thumbnail', library, item, art }, new Uint8Array(65536)],
+  [{ v: 1, op: 'thumbnail', library, item, art }, maxRaster()],
+  [{ v: 1, op: 'thumbnail', library, item, art }, largeBody()],
 ]) {
   const state = { ...Object.fromEntries(generations.map(k => [k, ref(k)])),
     ...Object.fromEntries(flags.map(k => [k, true])), validUntil: now + 60000,
@@ -31,7 +33,7 @@ for (const [request, body] of [
   async function run(record) {
     const parsed = parseRoute('POST', target, input);
     if (!parsed) throw new Error('route rejected');
-    const lookup = await openLookup(process.argv.includes('--baseline') ? input : parsed, state, indexKey, now);
+    const lookup = await openLookup(parsed, state, indexKey, now);
     const gate = await lookup.start(record, state, now, descriptorKey);
     let published;
     for (const phase of record ? ['decrypt', 'release'] : ['fill', 'publish', 'release']) {
