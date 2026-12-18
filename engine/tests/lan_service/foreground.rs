@@ -5,16 +5,12 @@ use super::{
 #[cfg(target_os = "linux")]
 use serde_json::{json, Value};
 #[cfg(target_os = "linux")]
-use std::{
-    io::Write,
-    os::fd::AsFd,
-    process::{Command, Stdio},
-};
+use std::{io::Write, os::fd::AsFd, process::Stdio};
 use std::{
     io::{self, Read},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
-    process::{Child, ExitStatus},
-    sync::Arc,
+    process::{Child, Command, ExitStatus},
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 use zeroize::Zeroizing;
@@ -24,6 +20,23 @@ use tokio::{io::AsyncReadExt, net::unix::pipe, time::timeout};
 
 #[path = "foreground_socket.rs"]
 mod unix_socket;
+
+// fork/exec may briefly retain CLOEXEC descriptors from other test threads.
+// Serialize actual spawn with local reservation mutations. This is per test
+// process, not an interprocess lock; Port's UDP socket still coordinates
+// cooperating independent processes. Never hold the guard over child I/O,
+// waits or asynchronous work.
+static FD_HANDOFF: Mutex<()> = Mutex::new(());
+fn handoff_guard() -> MutexGuard<'static, ()> {
+    // There is no guarded mutable state; recover the exclusion lock during
+    // cleanup even if a prior assertion unwound inside the critical section.
+    FD_HANDOFF.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(super) fn spawn_fixture(command: &mut Command) -> io::Result<Child> {
+    let _guard = handoff_guard();
+    command.spawn()
+}
 
 #[derive(Default)]
 struct Lifetime {
@@ -42,11 +55,7 @@ impl Process {
     #[cfg(target_os = "linux")]
     fn new() -> Self {
         Self(
-            command()
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap(),
+            spawn_fixture(command().stdin(Stdio::piped()).stdout(Stdio::piped())).unwrap(),
             Lifetime::default(),
         )
     }
@@ -162,29 +171,53 @@ impl Port {
         self.0.local_addr().unwrap()
     }
     fn bind(self: &Arc<Self>) -> Reservation {
+        let _guard = handoff_guard();
+        self.bind_guarded("reserve pinned restart address")
+    }
+    fn bind_guarded(self: &Arc<Self>, stage: &str) -> Reservation {
         Reservation {
             port: Arc::clone(self),
-            listener: TcpListener::bind(self.address()).expect("reserve pinned restart address"),
+            listener: Some(
+                TcpListener::bind(self.address())
+                    .unwrap_or_else(|error| panic!("{stage}: {:?}", error.kind())),
+            ),
         }
     }
 }
 struct Reservation {
     port: Arc<Port>,
-    listener: TcpListener,
+    listener: Option<TcpListener>,
 }
 impl Reservation {
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.listener.local_addr()
+        self.listener.as_ref().unwrap().local_addr()
     }
-    fn release(self) -> Arc<Port> {
-        drop(self.listener);
-        self.port
+    fn release(mut self) -> Arc<Port> {
+        self.close();
+        Arc::clone(&self.port)
+    }
+    fn rebind(mut self, stage: &str) -> Reservation {
+        let _guard = handoff_guard();
+        drop(self.listener.take());
+        self.port.bind_guarded(stage)
+    }
+    fn close(&mut self) {
+        if self.listener.is_some() {
+            let _guard = handoff_guard();
+            drop(self.listener.take());
+        }
+    }
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 fn reserve() -> Reservation {
     let mut random = [0; 2];
     getrandom::fill(&mut random).expect("fixture port selection entropy");
     let first = u16::from_be_bytes(random) % 16_384;
+    let _guard = handoff_guard();
     for step in 0..128 {
         let port = 12_000 + (first + step) % 16_384;
         let addr = (Ipv4Addr::LOCALHOST, port);
@@ -197,7 +230,7 @@ fn reserve() -> Reservation {
             Ok(listener) => {
                 return Reservation {
                     port: Arc::new(Port(udp)),
-                    listener,
+                    listener: Some(listener),
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
@@ -233,17 +266,51 @@ fn invalid_boot_identity_is_rejected_before_bind() {
 fn fixture_port_claim_outlives_tcp_handoff() {
     let reservation = reserve();
     let addr = reservation.local_addr().unwrap();
-    let claim = reservation.release();
     // TCP is deliberately released for the real child; the cooperating claim
     // must still exclude another fixture in this network namespace.
-    let tcp = TcpListener::bind(addr).unwrap();
+    let tcp = reservation.rebind("first TCP rebind during fixture claim");
     assert_eq!(
         UdpSocket::bind(addr).unwrap_err().kind(),
         io::ErrorKind::AddrInUse
     );
-    drop(tcp);
-    let reservation = claim.bind();
+    let reservation = tcp.rebind("second TCP rebind during fixture claim");
     assert_eq!(reservation.local_addr().unwrap(), addr);
+}
+
+#[test]
+fn fixture_handoff_waits_for_inherited_listener_reference() {
+    use std::sync::mpsc;
+
+    let reservation = reserve();
+    let addr = reservation.local_addr().unwrap();
+    let (enter, entered) = mpsc::sync_channel(0);
+    let (leave, left) = mpsc::sync_channel(1);
+    std::thread::scope(|scope| {
+        // Model the temporary extra reference a concurrent fork can hold.
+        // The same exclusion guard is held until real Command::spawn returns.
+        let spawning = handoff_guard();
+        let inherited = reservation.listener.as_ref().unwrap().try_clone().unwrap();
+        scope.spawn(move || {
+            assert!(matches!(
+                FD_HANDOFF.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            enter.send(()).unwrap();
+            leave
+                .send(reservation.rebind("TCP rebind after inherited reference"))
+                .unwrap();
+        });
+        entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            TcpListener::bind(addr).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        assert!(matches!(left.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        drop(inherited);
+        drop(spawning);
+        let rebound = left.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(rebound.local_addr().unwrap(), addr);
+    });
 }
 fn provisioning(address: SocketAddr, origin: &str, san: &str) -> (Peer, Zeroizing<Vec<u8>>) {
     let (leaf, key) = keypair(san);
@@ -343,11 +410,7 @@ fn child_pins_pairs_reads_wss_revokes_and_joins() {
 #[test]
 fn child_refuses_absent_invalid_or_stalled_authority() {
     let child = Process(
-        command()
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
+        spawn_fixture(command().stdin(Stdio::null()).stdout(Stdio::null())).unwrap(),
         Lifetime::default(),
     );
     assert!(child.0.stdin.is_none());
@@ -375,11 +438,7 @@ fn child_refuses_absent_invalid_or_stalled_authority() {
     }
     let (recv, send) = io::pipe().unwrap();
     let child = Process(
-        command()
-            .stdin(Stdio::from(recv))
-            .stdout(Stdio::from(send))
-            .spawn()
-            .unwrap(),
+        spawn_fixture(command().stdin(Stdio::from(recv)).stdout(Stdio::from(send))).unwrap(),
         Lifetime::default(),
     );
     assert!(!child.wait().success());
@@ -444,11 +503,7 @@ fn child_abandons_undrained_reply() {
     let (recv, send) = io::pipe().unwrap();
     let fill = send.as_fd().try_clone_to_owned().unwrap();
     let mut child = Process(
-        command()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::from(send))
-            .spawn()
-            .unwrap(),
+        spawn_fixture(command().stdin(Stdio::piped()).stdout(Stdio::from(send))).unwrap(),
         Lifetime::default(),
     );
     child.send_boot(&boot, reservation);
