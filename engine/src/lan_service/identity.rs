@@ -41,7 +41,7 @@ impl Identity {
         if port != address.port()
             || !local_interface(address.ip())
             || matches!(host, Host::Ip(ip) if ip != address.ip())
-            || matches!((host, address), (Host::Ip(IpAddr::V6(_)), SocketAddr::V6(v6)) if v6.scope_id() != 0 || v6.ip().is_unicast_link_local())
+            || !valid_ipv6_scope(host, address)
         {
             return Err(bad("listener does not match local origin"));
         }
@@ -132,6 +132,20 @@ fn local_interface(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
         IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+    }
+}
+
+fn valid_ipv6_scope(host: Host<'_>, address: SocketAddr) -> bool {
+    let SocketAddr::V6(v6) = address else {
+        return true;
+    };
+    if v6.ip().is_unicast_link_local() {
+        // The interface index belongs to the local socket, not the v1 origin.
+        // An unscoped link-local literal is ambiguous; even a scoped socket
+        // must use its provisioned DNS SAN as its origin and SNI name.
+        v6.scope_id() != 0 && matches!(host, Host::Dns(_))
+    } else {
+        v6.scope_id() == 0
     }
 }
 
@@ -248,5 +262,30 @@ mod tests {
         ] {
             assert!(local_interface(address.parse().unwrap()), "{address}");
         }
+    }
+
+    #[test]
+    fn scoped_ipv6_link_local_requires_dns_identity() {
+        // Model the exact local socket address without binding any interface.
+        let scoped: SocketAddr = "[fe80::1%7]:8443".parse().unwrap();
+        let unscoped: SocketAddr = "[fe80::1]:8443".parse().unwrap();
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["engine.invalid".into(), "fe80::1".into()])
+                .unwrap();
+        let key = signing_key.serialize_der().try_into().unwrap();
+        let dns = "https://engine.invalid:8443";
+        let (identity, _) = Identity::configure(scoped, dns, cert.der().clone(), &key).unwrap();
+        assert!(identity.accepts_sni(Some("engine.invalid")));
+        assert!(!identity.accepts_sni(None));
+        assert!(identity.accepts_host(b"engine.invalid:8443"));
+        assert!(!identity.accepts_host(b"[fe80::1]:8443"));
+        for origin in [
+            "https://[fe80::1]:8443",
+            "https://[fe80::1%7]:8443",
+            "https://[fe80::1%257]:8443",
+        ] {
+            assert!(Identity::configure(scoped, origin, cert.der().clone(), &key).is_err());
+        }
+        assert!(Identity::configure(unscoped, dns, cert.der().clone(), &key).is_err());
     }
 }

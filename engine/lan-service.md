@@ -12,8 +12,12 @@ account, media, outbound request, multicast discovery, or browser surface.
 The process owner must transfer a dedicated listener, not a descriptor shared
 with a proxy, accept loop, or port-sharing group. `start` rejects wildcard,
 multicast, mapped IPv6, and public interfaces. It accepts explicitly bound
-loopback, private IPv4, unique-local IPv6 and link-local interfaces. Use DNS
-for a scoped link-local IPv6 interface; a zone-qualified IP is not a v1 origin.
+loopback, private IPv4, unique-local IPv6 and link-local interfaces. An IPv6
+link-local listener must include a nonzero interface scope ID in its local
+socket address and use a canonical DNS origin with the matching certificate
+SAN, SNI and Host. Unscoped link-local sockets and all link-local IPv6 literal
+origins (including literals with no zone) are rejected. The local interface
+scope never forms part of the trusted origin or the handoff.
 DNS resolution and firewall rules are deployment responsibilities, not proof of
 identity. Do not forward the listener across a WAN or terminate TLS elsewhere.
 
