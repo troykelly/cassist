@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-Aperim-Commercial
 import { BrowseRelay } from './relay.mjs';
+import { verifyUpgradeProof } from './upgrade-proof.mjs';
 
 const MAX_APPS = 16;
 const STATE_LIMIT = 24576;
@@ -107,9 +108,13 @@ export function verifyRegistrationRows(storage, scopes, now) {
 // port, not an event verifier or an RPC handler. Upstream serializes all
 // verified effects into complete snapshots for this one fixed registration.
 // Nobody else may write this table while the owner is live.
-export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgrade, verifyEngineUpgrade, ...deps}, tenant = null) {
-  if (!shape(scope,keys) || !keys.every(k=>opaque(scope[k])) || typeof verifyAppUpgrade !== 'function' ||
-      typeof verifyEngineUpgrade !== 'function' || typeof deps.wallClock !== 'function' || typeof deps.monotonicClock !== 'function')
+export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgrade, verifyEngineUpgrade, upgradeProof = false, ...deps}, tenant = null) {
+  // Select exactly one trusted installation mode. A failed proof cannot reach
+  // either legacy verifier, and a client cannot choose the mode or scope.
+  if (!shape(scope,keys) || !keys.every(k=>opaque(scope[k])) ||
+      (upgradeProof === true ? !tenant || verifyAppUpgrade !== undefined || verifyEngineUpgrade !== undefined
+        : upgradeProof !== false || typeof verifyAppUpgrade !== 'function' || typeof verifyEngineUpgrade !== 'function') ||
+      typeof deps.wallClock !== 'function' || typeof deps.monotonicClock !== 'function')
     throw new TypeError('invalid private relay authority composition');
   const slot = tenant?.slot ?? 1;
   if (!Number.isInteger(slot) || slot < 1 || slot > 4 || (tenant && typeof tenant.current !== 'function'))
@@ -117,6 +122,7 @@ export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgra
   scope = Object.freeze(canonical(scope,keys));
   let loaded = false, fault = false, locked = false, last = 0, lastMono = 0, revision = 0, observedAt = 0;
   let projection = {engine:null,apps:[]}, encoded = JSON.stringify(projection), grants = new Map(), consumed = new Set();
+  const proofDeadlines = upgradeProof ? new WeakMap() : null;
   const sql = (query,...params) => storage.sql.exec(query,...params).toArray();
   function install(value, rev, at, blob, used) {
     projection = value; revision = rev; observedAt = at; encoded = blob;
@@ -157,7 +163,7 @@ export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgra
       return now !== null && matches(peer,now) && (peer.leg === 'engine' || (engine?.leg === 'engine' && matches(engine,now)));
     } catch { return false; }
   }
-  function withAuthority({stage,peer,engine,op,deadline}, release) {
+  function withAuthority({stage,peer,engine,op,deadline,verified}, release) {
     if (locked || !['upgrade','dispatch','result','error'].includes(stage)) return undefined;
     try {
       const upgrading = stage === 'upgrade';
@@ -165,6 +171,8 @@ export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgra
       const now = clock();
       if (now === null || !matches(peer,now,upgrading) ||
           (peer.leg === 'app' && (engine?.leg !== 'engine' || !matches(engine,now)))) return undefined;
+      const cutoff = upgrading && proofDeadlines ? proofDeadlines.get(verified) : undefined;
+      if (upgrading && proofDeadlines && !(now < cutoff)) return undefined;
       if (!upgrading) {
         const mono = deps.monotonicClock();
         if (!Number.isFinite(mono) || mono < lastMono) return undefined;
@@ -183,6 +191,13 @@ export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgra
            JSON.stringify([...next]),now,slot,revision,JSON.stringify([...consumed])));
           if (rows.length !== 1) throw Error('authority owner changed');
           consumed = next; observedAt = now;
+          // The relay calls this directly before native allocation, after
+          // inventory. An expiry after the write never undoes the burn.
+          if (proofDeadlines) return release(() => {
+            const acceptAt = clock();
+            return acceptAt !== null && acceptAt < cutoff && matches(peer,acceptAt) &&
+              (peer.leg !== 'app' || matches(engine,acceptAt));
+          });
         }
         return release();
       } catch (error) {
@@ -197,6 +212,19 @@ export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgra
     // Trusted routing selects the private verifier, not an HTTP role header.
     const leg = input?.leg;
     if (leg !== 'engine' && leg !== 'app') return null;
+    if (proofDeadlines) {
+      const proof = await verifyUpgradeProof(input.request,scope,leg,deps.wallClock());
+      if (!proof || !load()) return null;
+      const now = clock();
+      const engine = projection.engine;
+      const grant = leg === 'app' ? grants.get(proof.lease) : engine;
+      if (!engine || !grant || now === null || now >= proof.until) return null;
+      const peer = {v:1,leg,route:scope.route,authority:grant.authority,lease:proof.lease,
+        instance:engine.instance,generation:engine.generation,expires:Math.min(engine.expires,grant.expires)};
+      if (!matches(peer,now,true)) return null;
+      proofDeadlines.set(peer,proof.until);
+      return Object.freeze(peer);
+    }
     const claims = await (leg === 'engine' ? verifyEngineUpgrade(input.request) : verifyAppUpgrade(input.request));
     const fields = [...registrations,...(leg === 'app' ? ['device','session'] : ['connection'])];
     if (!shape(claims,fields) || !same(scope,claims) || !load()) return null;

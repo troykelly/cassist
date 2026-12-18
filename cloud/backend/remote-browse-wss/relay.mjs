@@ -48,10 +48,10 @@ export class BrowseRelay {
     this.#authorityCalls++;
     let active = true;
     try {
-      return await this.#deps.withAuthority(input, () => {
+      return await this.#deps.withAuthority(input, accept => {
         if (!active) return undefined;
         active = false;
-        return release();
+        return release(accept);
       });
     } finally {
       active = false;
@@ -154,7 +154,7 @@ export class BrowseRelay {
       const engine = this.#engine;
       const b = engine && this.#attachment(engine);
       if (a.leg === 'app' && (!b || !sameRoute(a, b))) return denied;
-      return await this.#withAuthority({ stage: 'upgrade', peer: a, engine: b }, () => {
+      return await this.#withAuthority({ stage: 'upgrade', peer: a, engine: b, verified: peer }, accept => {
         if (!(a.expires > d.wallClock())) return denied;
         const rolePeers = this.#ctx.getWebSockets(a.leg);
         let livePeers = 0;
@@ -164,6 +164,7 @@ export class BrowseRelay {
         }
         if (a.leg === 'engine' ? livePeers !== 0 : livePeers >= MAX_CLIENTS) return denied;
         if (a.leg === 'app' && (this.#engine !== engine || b.expires <= d.wallClock())) return denied;
+        if (accept !== undefined && accept() !== true) return denied;
         const pair = d.webSocketPair();
         const [client, server] = [pair[0], pair[1]];
         try {

@@ -88,6 +88,53 @@ writes; on cold recovery only registrations with recoverable sockets need
 child reads. All counts are local statements/runtime events, not billed rows.
 There is no public route, provider integration, or protected quota/cache path.
 
+### Private opaque upgrade qualification
+
+The tenant host can select `upgradeProof: true` instead of both injected
+verification ports. The two modes cannot coexist or fall back. Use the native
+app's existing `Authorization: Bearer` header and fixed app subprotocol, not a
+URL or subprotocol secret. Only trusted ingress may select the tenant owner,
+registration and app or engine leg. The bearer cannot locate or select any of
+them. No production host or credential source selects this mode yet.
+
+A fixture-only producer draws a fresh 256-bit random value for each lease. The
+bounded opaque value includes a format version, lease revision, and absolute
+credential cutoff. The stored lease alias is the existing revision prefix plus
+the SHA-256 commitment to the full bearer and exact environment, tenant,
+registration, route and role. It is not a bearer, routing token, signed claim,
+or alternate authentication path. SHA-256 commits to a uniformly random secret;
+this is not a password hash, bespoke signature, or protection for low-entropy
+inputs. A trusted producer must install the exact commitment in the new ordered,
+complete projection before delivery to the bound client. An unchanged grant
+retains its alias and spent bit; replacing a credential or recovering a consumed
+lease needs a fresh random value and a fresh lease in a later projection. Never
+reissue an old alias, extend its cutoff or accept stored aliases at ingress.
+The test helper is not a public mint endpoint or a production producer.
+
+An admissible header has one canonical bearer, no greater than 88 bytes. A
+cutoff in the past or more than 60 seconds ahead is rejected before hashing.
+The cutoff does not extend or shorten the durable grant, session, engine, or
+paid generation lifetime. Resolve the digest against the already installed
+owner state, then recheck live authority and cutoff before the existing
+conditional lease burn and again immediately before native pair allocation.
+The same owner orders revocation and consumption: a revocation that commits
+first denies allocation; a burn that commits first cannot be refunded if
+cutoff passes or native allocation fails. Once accepted, later dispatch, result
+and recovery still recheck current authority, but do not need the bearer.
+No raw proof or cutoff is stored in SQLite or socket attachments; the cutoff
+is runtime metadata only during the upgrade. Avoid logging authorization at
+every layer. Compression, upstream duplicate-header handling, and body and
+TLS/transport limits remain responsibilities of the trusted ingress.
+
+One bounded WebCrypto digest per syntactically valid upgrade adds no SQL
+statement, extra storage row, cross-owner lookup or work on a frame or idle
+socket. It retains the same conditional burn and cold keyed state reads. The
+per-registration in-flight upgrade cap is not aggregate ingress admission.
+Do not activate without reviewed issuer and custody, independent app approval
+and engine attestation, verified routing and aggregate admission before crypto,
+ordered authority ingress, credential delivery and restore fencing. This test
+does not establish provider CPU, billing or launch budgets.
+
 ## Cost and recovery checks
 
 The server uses `ctx.acceptWebSocket` for both legs, no outbound sockets, durable socket records, timers, alarms, heartbeats, polling, or autonomous reconnect/replay. Idle reinitialization rebuilds bounded socket indexes from role tags and socket attachments only on an event. The constructor performs no lookup. Versioned attachments carry routing hints, expiry and replay fences only (app ID high-water, private engine ticket high-water represented by its next value, and an app pending marker); do not store credentials, codec payloads, cursor, or pending request/result correlation. Idle eviction preserves completed sessions without reconnect. Unexpected eviction with lost in-flight work closes the affected app sockets and never reissues a read. Existing unrelated idle sockets can continue only under fresh authority. Engine disconnect fences all app sockets. App in-flight cap is one, further bounded by registration/controller caps. Cancel, timeout and socket loss detach local correlation without replay. No timer is scheduled for late messages; expiry is checked on meaningful events, so clients enforce their own deadline even when no terminal event is possible. Engine operations must obey bounded forwarded deadlines and cancellation by detachment; no long-lived background work.

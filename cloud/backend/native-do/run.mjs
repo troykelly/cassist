@@ -23,7 +23,9 @@ async function validateBinary() {
 }
 await validateBinary();
 const root = fileURLToPath(new URL('../../../',import.meta.url));
-const files = ['cloud/backend/native-do/fixture.mjs', 'cloud/backend/native-do/artwork.mjs', 'cloud/backend/artwork-index/index.mjs', 'cloud/backend/remote-browse-wss/tenant.mjs',
+const files = ['cloud/backend/native-do/fixture.mjs', 'cloud/backend/native-do/artwork.mjs',
+  'cloud/backend/artwork-index/index.mjs', 'cloud/backend/remote-browse-wss/tenant.mjs',
+  'cloud/backend/remote-browse-wss/upgrade-proof.mjs','cloud/backend/remote-browse-wss/synthetic-proof.test-helper.mjs',
   'cloud/backend/remote-browse-wss/authority.mjs','cloud/backend/remote-browse-wss/relay.mjs',
   'cloud/backend/remote-browse-wss/app-wire.mjs','api/app-wire/operations.json'];
 const quote = JSON.stringify;
@@ -176,10 +178,12 @@ try {
   const expires = Date.now()+120_000;
   const allocated = await request(`/allocate?expires=${expires}`,post);
   assert.deepEqual(allocated.result,[true,'applied','applied','applied']);
-  const open = async (slot,leg,proofSlot=slot) => {
-    const socket = new WebSocket(`ws://${local}/upgrade?slot=${slot}&leg=${leg}&expires=${expires}&proof=mock-proof-${leg}-${proofSlot}`,`synthetic-${leg}`);
+  const credential = (slot,leg)=>allocated.proofs[slot][leg==='engine'?0:1];
+  const open = async (slot,leg,{proof=credential(slot,leg),deny=false}={}) => {
+    const socket = new WebSocket(`ws://${local}/upgrade?slot=${slot}&leg=${leg}`,{
+      protocols:[leg==='app'?'cassist.app.v1':'synthetic-engine'],headers:{authorization:`Bearer ${proof}`}});
     sockets.add(socket);
-    if (proofSlot !== slot) {await event(socket,'error');assert.notEqual(socket.readyState,WebSocket.OPEN);return;}
+    if (deny) {await event(socket,'error');assert.notEqual(socket.readyState,WebSocket.OPEN);return;}
     const tasks = [event(socket,'open')];
     if (leg === 'app') tasks.push(message(socket));
     const [,hello] = await Promise.all(tasks);
@@ -187,10 +191,14 @@ try {
     return socket;
   };
   const redEngine = await open(0,'engine'), blueEngine = await open(1,'engine');
-  await request('/observe');
-  await open(0,'app',1);
-  assert.deepEqual((await request('/observe')).sql,[],'wrong synthetic scope must not burn a lease');
+  const burns = (await request('/observe')).sql;
+  assert.equal(burns.length,2);
+  assert.ok(burns.every(row=>row[0]==='UPDATE' && row[1]==='registration' && row[3]===1));
+  await open(0,'app',{proof:credential(1,'app'),deny:true});
+  await open(0,'app',{proof:credential(0,'engine'),deny:true});
+  assert.deepEqual((await request('/observe')).sql,[],'wrong scope and leg do not burn a lease');
   const redApp = await open(0,'app'), blueApp = await open(1,'app');
+  await open(0,'app',{deny:true});
   const roundTrip = async (engine,app,id)=>{
     const dispatch = message(engine);
     app.send(JSON.stringify({type:'request',id,op:'engine.capabilities',timeoutMs:2000,body:{}}));
@@ -230,7 +238,7 @@ try {
   assert.deepEqual(alarm.sql,[['SELECT','tenant',1,0],['UPDATE','tenant',2,1],['SELECT','registration',1,0],['SELECT','registration',1,0]]);
   const replay = await request('/replay',post);
   assert.deepEqual([replay.result,replay.sql],['duplicate',[]]);
-  console.log(`workerd ${process.arch}: indexed SQL, alarm rollback/consumption, native idle socket recovery, and two-registration revocation passed`);
+  console.log(`workerd ${process.arch}: opaque upgrade and lease burn, indexed SQL, alarm rollback/consumption, native idle socket recovery, and two-registration revocation passed`);
 } finally {
   for (const socket of sockets) socket.close();
   if (child && child.exitCode === null && child.signalCode === null) {

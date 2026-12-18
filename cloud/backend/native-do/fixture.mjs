@@ -2,6 +2,7 @@
 // Test-only script. Never include this fixture or its credentials in a release.
 import { DurableObject } from 'cloudflare:workers';
 import { createTenantRelay, provisionTenantRelay } from '../remote-browse-wss/tenant.mjs';
+import { syntheticProof } from '../remote-browse-wss/synthetic-proof.test-helper.mjs';
 export { NativeArtwork } from './artwork.mjs';
 
 const opaque = value => `synthetic_opaque_${value}`;
@@ -9,23 +10,12 @@ const scope = {environment:opaque('environment'), tenant:opaque('tenant'),
   registrations:['red','blue'].map(label=>({registration:opaque(`reg_${label}`),route:opaque(`route_${label}`)}))};
 const {environment,tenant} = scope;
 const instance = 'synthetic_engine';
-const engine = expires => ({authority:opaque('engine'),lease:`1_${opaque('engine')}`,generation:opaque('generation'),
+const engine = (expires,lease) => ({authority:opaque('engine'),lease,generation:opaque('generation'),
   instance,connection:opaque('connection'),registered:true,attested:true,expires});
-const app = expires => ({authority:opaque('person'),lease:`1_${opaque('app')}`,device:opaque('device'),session:opaque('session'),
+const app = (expires,lease) => ({authority:opaque('person'),lease,device:opaque('device'),session:opaque('session'),
   member:true,role:opaque('reader'),deviceApproved:true,sessionLive:true,entitlement:1,optedIn:true,canRead:true,expires});
 const deny = () => new Response(null,{status:403});
-const protocol = leg => `synthetic-${leg}`;
-
-function verify(request, leg) {
-  const url = new URL(request.url);
-  const slot = url.searchParams.get('slot');
-  if (!['0','1'].includes(slot) || url.searchParams.get('proof') !== `mock-proof-${leg}-${slot}` ||
-      request.headers.get('sec-websocket-protocol') !== protocol(leg)) return null;
-  const expires = Number(url.searchParams.get('expires'));
-  const e = engine(expires), g = leg === 'engine' ? e : app(expires);
-  return {environment,tenant,...scope.registrations[slot],authority:g.authority,lease:g.lease,
-    generation:e.generation,instance,expires:g.expires,...(leg === 'engine' ? {connection:g.connection} : {device:g.device,session:g.session})};
-}
+const protocol = leg => leg === 'app' ? 'cassist.app.v1' : 'synthetic-engine';
 
 export class NativeRelay extends DurableObject {
   born = crypto.randomUUID();
@@ -42,7 +32,7 @@ export class NativeRelay extends DurableObject {
       return {toArray() {const rows=cursor.toArray(); record(); return rows;}};
     }},transactionSync:fn=>native.transactionSync(fn)};
     this.owner = createTenantRelay(ctx,{scope,storage:this.counted,
-      verifyAppUpgrade:request=>verify(request,'app'), verifyEngineUpgrade:request=>verify(request,'engine'),
+      upgradeProof:true,
       wallClock:()=>Date.now(),monotonicClock:()=>performance.now(),webSocketPair:()=>Object.values(new WebSocketPair()),
       upgradeResponse:(client,leg)=>new Response(null,{status:101,webSocket:client,
         headers:{'Sec-WebSocket-Protocol':protocol(leg)}}),
@@ -52,14 +42,24 @@ export class NativeRelay extends DurableObject {
   async fetch(request) {
     const url = new URL(request.url);
     const expires = Number(url.searchParams.get('expires'));
-    let result;
+    let result, proofs;
     if (url.pathname === '/allocate' && request.method === 'POST') {
+      // Entirely synthetic. Minted credentials never leave loopback; only
+      // commitments from this known fixture allocation enter owner SQLite.
+      const until = Date.now()+10_000;
+      const pairs = await Promise.all(scope.registrations.map(r=>Promise.all(['engine','app'].map(leg=>
+        syntheticProof({environment,tenant,...r},leg,1,until)))));
       result = [provisionTenantRelay(this.counted,scope,Date.now(),'verified-virgin'),
         this.owner.applyEntitlement({environment,tenant,revision:1,paid:true,expires}),
-        ...scope.registrations.map(r=>this.owner.applyRegistration({environment,tenant,...r,revision:1,engine:engine(expires),apps:[app(expires)]}))];
+        ...scope.registrations.map((r,i)=>this.owner.applyRegistration({environment,tenant,...r,revision:1,
+          engine:engine(expires,pairs[i][0].lease),apps:[app(expires,pairs[i][1].lease)]}))];
+      proofs = pairs.map(pair=>pair.map(p=>p.token));
     } else if (url.pathname === '/upgrade') {
       const slot = url.searchParams.get('slot'), leg = url.searchParams.get('leg');
-      if (request.headers.get('upgrade') !== 'websocket' || !['0','1'].includes(slot) || !['app','engine'].includes(leg)) return deny();
+      // Synthetic harness-only route dispatch. Not an example of trusted
+      // production selection; the proof is bound to the context it receives.
+      if (request.headers.get('upgrade') !== 'websocket' || !['0','1'].includes(slot) || !['app','engine'].includes(leg) ||
+          request.headers.get('sec-websocket-protocol') !== protocol(leg)) return deny();
       return this.owner.upgrade(scope.registrations[slot].registration,{leg,request});
     } else if (url.pathname === '/arm' && request.method === 'POST') {
       const at = Date.now()+17_000;
@@ -69,7 +69,7 @@ export class NativeRelay extends DurableObject {
     else if (url.pathname === '/observe') result = 'observed';
     else return new Response(null,{status:404});
     const sql = this.sql.splice(0), handlers = this.handlers.splice(0);
-    return Response.json({result,born:this.born,sql,handlers,lastAlarm:this.lastAlarm});
+    return Response.json({result,born:this.born,sql,handlers,lastAlarm:this.lastAlarm,proofs});
   }
   webSocketMessage(socket,message) {this.handlers.push('message');return this.owner.webSocketMessage(socket,message);}
   webSocketClose(socket) {this.handlers.push('close');return this.owner.webSocketClose(socket);}

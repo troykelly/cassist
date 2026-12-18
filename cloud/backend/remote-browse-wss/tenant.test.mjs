@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createTenantRelay, provisionTenantRelay } from './tenant.mjs';
+import { syntheticProof } from './synthetic-proof.test-helper.mjs';
 
 const id=x=>`synthetic_opaque_${x}`;
 const scope={environment:id('environment'),tenant:id('tenant'),registrations:['a','b'].map(x=>({registration:id(`reg_${x}`),route:id(`route_${x}`)}))};
@@ -12,16 +13,20 @@ const engine=()=>({authority:id('engine'),lease:`1_${id('engine')}`,generation:i
 const app=(revision=1,key='app',entitlement=1)=>({authority:id(key),lease:`${revision}_${id(key)}`,device:id(`device_${key}`),session:id(`session_${key}`),
   member:true,role:id('reader'),deviceApproved:true,sessionLive:true,entitlement,optedIn:true,canRead:true,expires:4000});
 
-function fixture({allocate=true}={}) {
+function fixture({allocate=true, opaqueProof=false}={}) {
   const db=new DatabaseSync(':memory:');
   const ops=[], sockets=new Map(), reads=[], sends=[];
   const clock={wall:100,mono:100};
-  let rejectUpdate=false, suppressClose=false;
+  let rejectUpdate=false, suppressClose=false, afterBurn;
   const storage={sql:{exec(q,...args){
     const [op]=q.split(' ');
     ops.push(`${op}:${q.includes('browse_tenant')?'tenant':'child'}`);
     if (rejectUpdate && op==='UPDATE' && q.includes('browse_tenant')) throw Error('offline');
-    return {toArray:()=>db.prepare(q).all(...args)};
+    return {toArray:()=>{
+      const rows=db.prepare(q).all(...args);
+      if (q.startsWith('UPDATE browse_authority SET consumed')) afterBurn?.();
+      return rows;
+    }};
   }},transactionSync(fn){
     db.exec('SAVEPOINT fixture');
     try {const x=fn(); db.exec('RELEASE fixture'); return x;}
@@ -35,7 +40,7 @@ function fixture({allocate=true}={}) {
   const tokens=new WeakMap();
   const verify=async (token,leg)=>{const proof=tokens.get(token); return proof?.leg===leg?proof.claims:null;};
   const deps={storage,scope,wallClock:()=>clock.wall,monotonicClock:()=>clock.mono,
-    verifyAppUpgrade:x=>verify(x,'app'),verifyEngineUpgrade:x=>verify(x,'engine'),
+    ...(opaqueProof ? {upgradeProof:true} : {verifyAppUpgrade:x=>verify(x,'app'),verifyEngineUpgrade:x=>verify(x,'engine')}),
     webSocketPair(){
       const s={closed:false,sent:[],send(text){assert.ok(!this.closed); const wire=JSON.parse(text); this.sent.push(wire); sends.push([s,wire]);},
         close(){if (!suppressClose) this.closed=true;}, serializeAttachment(x){this.attachment=structuredClone(x);},
@@ -62,8 +67,52 @@ function fixture({allocate=true}={}) {
     features:{sessionControl:'available',queueEditing:'available',seek:'available',presentationEvidence:'available',graphEditing:'available'},
     targetSetIds:[],maxSessions:1,maxQueueEntries:1,graphIds:[]}});
   return {db,ops,sockets,reads,sends,clock,storage,paid,reg,upgrade,open,read,reply,ctx,deps,
-    restart(){owner=createTenantRelay(ctx,deps);}, fail(){rejectUpdate=true;}, skipClose(x){suppressClose=x;}};
+    restart(){owner=createTenantRelay(ctx,deps);}, fail(){rejectUpdate=true;}, skipClose(x){suppressClose=x;},
+    afterBurn(fn){afterBurn=fn;},
+    proof(i,leg,value){return owner.upgrade(scope.registrations[i].registration,{leg,request:new Request('https://fixture.invalid/',{
+      headers:value===undefined?{}:{authorization:value}})});}};
 }
+
+test('opaque upgrades commit only installed scoped leases, with no alias fallback or socket lifetime coupling',async()=>{
+  const f=fixture({opaqueProof:true});
+  const proof=(i,leg,rev=1,until=110)=>syntheticProof({environment,tenant,...scope.registrations[i]},leg,rev,until);
+  const [e,a,p] = await Promise.all([proof(0,'engine'),proof(0,'app'),proof(0,'app')]);
+  const eGrant={...engine(),lease:e.lease};
+  assert.equal(f.paid(1,true),'applied');
+  assert.equal(f.reg(0,1,eGrant,[{...app(),lease:a.lease},{...app(1,'extra'),lease:p.lease}]),'applied');
+  f.ops.length=0;
+  const connect=(i,leg,token)=>f.proof(i,leg,`Bearer ${token}`);
+  for (const [i,leg,token] of [[1,'engine',e.token],[0,'app',e.token],[0,'engine',e.lease],
+    [0,'engine',e.token+', Bearer '+e.token],[0,'engine',e.token.replace('.110.','.111.')]]) {
+    assert.equal((await connect(i,leg,token)).status,403);
+  }
+  assert.equal(f.ops.filter(x=>x.startsWith('UPDATE')).length,0);
+  const en=await connect(0,'engine',e.token); assert.equal(en.status,101);
+  const race=await Promise.all([connect(0,'app',a.token),connect(0,'app',a.token)]);
+  assert.deepEqual(race.map(x=>x.status).sort(),[101,403]);
+  const client=race.find(x=>x.status===101).server;
+  assert.equal(client.attachment.expires,4000);
+  assert.ok(!JSON.stringify(client.attachment).includes(a.token));
+  assert.equal(f.ops.filter(x=>x.startsWith('UPDATE')).length,2);
+  f.afterBurn(()=>{f.clock.wall=110;});
+  assert.equal((await connect(0,'app',p.token)).status,403); // Expiry during write, no pair. Burn stays spent.
+  f.afterBurn(undefined);
+  assert.ok(JSON.parse(f.db.prepare('SELECT consumed FROM browse_authority WHERE singleton=1').get().consumed).includes(p.lease));
+  assert.equal((await connect(0,'app',p.token)).status,403);
+  f.restart(); f.ops.length=0;
+  await f.read(client,1); await f.reply(en.server,1);
+  assert.equal(client.sent.at(-1).type,'result'); // Grant still live after bearer cutoff and reconstruction.
+  assert.deepEqual(f.ops,['SELECT:child','SELECT:tenant']);
+  assert.equal(f.paid(2,false),'applied');
+  assert.equal(client.closed,true);
+  const fresh = await proof(0,'app',3,120);
+  assert.equal(f.paid(3,true),'applied');
+  assert.equal(f.reg(0,3,eGrant,[{...app(3,'fresh',3),lease:fresh.lease}]),'applied');
+  const pending=connect(0,'app',fresh.token);
+  assert.equal(f.paid(4,false),'applied'); // WebCrypto has not settled; same-owner update wins.
+  assert.equal((await pending).status,403);
+  assert.ok(!JSON.parse(f.db.prepare('SELECT consumed FROM browse_authority WHERE singleton=1').get().consumed).includes(fresh.lease));
+});
 
 async function connected(f) {
   assert.equal(f.paid(1,true),'applied');
