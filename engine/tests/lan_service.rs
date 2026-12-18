@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cassist_engine::{
+    audiobookshelf as abs, emby,
     lan::{AccessList, ControllerId, Permission},
-    lan_service::{LocalService, SessionCatalog},
+    lan_service::{LibraryAccount, LibraryAdapter, LibraryCatalog, LocalService, SessionCatalog},
+    url_source::{HttpsTrust, OriginRule},
 };
 use rustls::{
     client::Resumption,
@@ -14,7 +16,10 @@ use sha2::{Digest, Sha256};
 use std::{
     io::{self, BufRead, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -70,17 +75,22 @@ fn setup(host: &str, bind: &str) -> Fixture {
 }
 
 fn setup_with_catalog(host: &str, bind: &str, catalog: Option<SessionCatalog>) -> Fixture {
+    setup_with_catalogs(host, bind, catalog, None)
+}
+
+fn setup_with_catalogs(
+    host: &str,
+    bind: &str,
+    catalog: Option<SessionCatalog>,
+    library: Option<LibraryCatalog>,
+) -> Fixture {
     let listener = TcpListener::bind(bind).unwrap();
     let address = listener.local_addr().unwrap();
     let (leaf, key) = keypair(host.trim_matches(['[', ']']));
     let origin = format!("https://{host}:{}", address.port());
-    let service = match catalog {
-        Some(catalog) => {
-            LocalService::start_with_sessions(listener, &origin, leaf.clone(), key, catalog)
-        }
-        None => LocalService::start(listener, &origin, leaf.clone(), key),
-    }
-    .unwrap();
+    let service =
+        LocalService::start_with_catalogs(listener, &origin, leaf.clone(), key, catalog, library)
+            .unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(leaf.clone()).unwrap();
     #[allow(deprecated, reason = "match the server's classical provider")]
@@ -531,7 +541,12 @@ fn generated_client_loopback_fixture() {
         Ok("1")
     );
     let sessions = std::env::var_os("CASSIST_SYNTHETIC_SESSIONS").is_some();
-    let fixture = if sessions {
+    let library = std::env::var_os("CASSIST_SYNTHETIC_LIBRARY").is_some();
+    let providers = library.then(provider_fixture);
+    let (upstream, catalog) = providers.unzip();
+    let fixture = if let Some(catalog) = catalog {
+        setup_with_catalogs("127.0.0.1", "127.0.0.1:0", None, Some(catalog))
+    } else if sessions {
         session_fixture()
     } else {
         setup("127.0.0.1", "127.0.0.1:0")
@@ -544,7 +559,13 @@ fn generated_client_loopback_fixture() {
             } else {
                 Permission::Read
             },
-            if sessions { session_acl(true) } else { acl() },
+            if sessions {
+                session_acl(true)
+            } else if library {
+                library_acl()
+            } else {
+                acl()
+            },
         )
         .unwrap();
     // Anonymous inherited pipes, not a file, log, command line or network admin.
@@ -558,6 +579,14 @@ fn generated_client_loopback_fixture() {
     let mut command = String::new();
     let mut input = io::stdin().lock();
     input.read_line(&mut command).unwrap();
+    if command.trim() == "mutate" {
+        let upstream = upstream.as_ref().unwrap();
+        upstream.mode.store(1, Ordering::SeqCst);
+        println!("MUTATED");
+        io::stdout().flush().unwrap();
+        command.clear();
+        input.read_line(&mut command).unwrap();
+    }
     assert_eq!(command.trim(), "revoke");
     assert!(fixture.service.revoke_grant(grant.id).unwrap());
     println!("REVOKED");
@@ -580,6 +609,264 @@ fn session_fixture() -> Fixture {
             .unwrap(),
         ),
     )
+}
+
+struct Upstream {
+    mode: Arc<AtomicUsize>,
+    calls: Arc<AtomicUsize>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+impl Drop for Upstream {
+    fn drop(&mut self) {
+        let _ = self.stop.take().unwrap().send(());
+        self.worker.take().unwrap().join().unwrap();
+    }
+}
+
+fn provider_fixture() -> (Upstream, LibraryCatalog) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let origin = format!(
+        "https://fixture.invalid:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let (leaf, key) = keypair("fixture.invalid");
+    let trust = HttpsTrust::from_der(&[leaf.as_ref()]).unwrap();
+    let rule = OriginRule::new(&origin, "127.0.0.1".parse().unwrap()).unwrap();
+    let abs = abs::Client::authorize(
+        &format!("{origin}/abs/"),
+        rule.clone(),
+        trust.clone(),
+        "synthetic-abs",
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let emby = emby::Client::authorize(
+        &format!("{origin}/emby/"),
+        rule,
+        trust,
+        emby::Id::new("server-1").unwrap(),
+        emby::Id::new("user-1").unwrap(),
+        "synthetic-emby",
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let catalog = LibraryCatalog::new(vec![
+        LibraryAccount::new(
+            "privateAbs",
+            "Books",
+            LibraryAdapter::Audiobookshelf {
+                client: Arc::new(abs),
+                roots: vec![abs::Id::new("abs-root").unwrap()],
+            },
+        )
+        .unwrap(),
+        LibraryAccount::new(
+            "privateEmby",
+            "Music",
+            LibraryAdapter::Emby {
+                client: Arc::new(emby),
+                roots: vec![emby::Id::new("emby-root").unwrap()],
+            },
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    #[allow(deprecated)]
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![leaf], key)
+    .unwrap();
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let mode = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (mode_worker, calls_worker) = (mode.clone(), calls.clone());
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    let worker = thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            loop {
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    accepted = listener.accept() => {
+                        let (socket,_) = accepted.unwrap();
+                        let mode = mode_worker.load(Ordering::SeqCst);
+                        calls_worker.fetch_add(1,Ordering::SeqCst);
+                        tokio::time::timeout(Duration::from_secs(3), answer_provider(tls.clone(), socket, mode)).await.unwrap();
+                    }
+                }
+            }
+        });
+    });
+    (
+        Upstream {
+            mode,
+            calls,
+            stop: Some(stop),
+            worker: Some(worker),
+        },
+        catalog,
+    )
+}
+
+async fn answer_provider(
+    tls: tokio_rustls::TlsAcceptor,
+    socket: tokio::net::TcpStream,
+    mode: usize,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut socket = tls.accept(socket).await.unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        assert!(head.len() < 8192);
+        head.push(socket.read_u8().await.unwrap());
+    }
+    let head = String::from_utf8(head).unwrap();
+    let path = head
+        .lines()
+        .next()
+        .unwrap()
+        .strip_prefix("GET ")
+        .unwrap()
+        .strip_suffix(" HTTP/1.1")
+        .unwrap();
+    let url = url::Url::parse(&format!("https://fixture.invalid{path}")).unwrap();
+    let (is_abs, is_identity) = (
+        path.starts_with("/abs/"),
+        path.ends_with("/System/Info/Public"),
+    );
+    assert_eq!(
+        head.contains("authorization: Bearer synthetic-abs\r\n"),
+        is_abs
+    );
+    assert_eq!(
+        head.contains("x-emby-token: synthetic-emby\r\n"),
+        !is_abs && !is_identity
+    );
+    let body = match url.path() {
+        "/abs/api/libraries" => {
+            json!({"libraries":[{"id":"abs-root","name":"Fiction","mediaType":"book"},{"id":"abs-hidden","name":"Hidden","mediaType":"book"}]})
+        }
+        "/abs/api/libraries/abs-root/items" => {
+            assert_eq!(url.query(), Some("limit=100&page=0&minified=1"));
+            let total = if mode == 2 { 101 } else { 33 };
+            let rows:Vec<_> = (0..total.min(100)).map(|i| json!({"id":format!("abs-item-{i}"),"libraryId":"abs-root","mediaType":"book","media":{"metadata":{"title":if mode==1 && i==0 {"Updated"} else {"Story"}}}})).collect();
+            json!({"results": rows,"total":total,"limit":100,"page":0})
+        }
+        "/emby/emby/System/Info/Public" | "/emby/System/Info/Public" => json!({"Id":"server-1"}),
+        "/emby/emby/Users/user-1/Views" | "/emby/Users/user-1/Views" => {
+            json!({"Items":[{"Id":"emby-root","Name":"Music library","Type":"CollectionFolder","IsFolder":true}],"TotalRecordCount":1})
+        }
+        "/emby/emby/Users/user-1/Items" | "/emby/Users/user-1/Items" => {
+            for (key, value) in [
+                ("ParentId", "emby-root"),
+                ("StartIndex", "0"),
+                ("Limit", "100"),
+                ("Recursive", "false"),
+            ] {
+                assert!(url.query_pairs().any(|(k, v)| k == key && v == value));
+            }
+            json!({"Items":[{"Id":"emby-child","Name":"Song","Type":"Audio","ParentId":"emby-root","RunTimeTicks":33330000},{"Id":"emby-folder","Type":"Folder","IsFolder":true,"Name":"https://discard.invalid","ParentId":"emby-root"}],"TotalRecordCount":2})
+        }
+        _ => panic!("unexpected synthetic provider route"),
+    };
+    let body = serde_json::to_vec(&body).unwrap();
+    socket
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    socket.write_all(&body).await.unwrap();
+    socket.shutdown().await.unwrap();
+}
+
+fn library_acl() -> AccessList {
+    acl()
+        .with_library_accounts(&["privateAbs", "privateEmby"])
+        .unwrap()
+}
+
+fn browse(fixture: &Fixture, pair: &Value, path: &str) -> Reply {
+    fixture.request(
+        &format!(
+            "GET {path} HTTP/1.1\r\nHost: @host\r\nAuthorization: Bearer {}\r\n\r\n",
+            pair["accessToken"].as_str().unwrap()
+        ),
+        b"",
+    )
+}
+
+#[test]
+fn actual_provider_reads_are_scoped_bounded_and_revalidated() {
+    let (upstream, catalog) = provider_fixture();
+    let fixture = setup_with_catalogs("127.0.0.1", "127.0.0.1:0", None, Some(catalog));
+    let pair = session_pair(&fixture, library_acl());
+    let denied = session_pair(&fixture, acl());
+    let other = session_pair(&fixture, library_acl());
+    let providers = browse(&fixture, &pair, "/v1/providers");
+    assert_eq!(providers.status, 200);
+    assert_eq!(
+        browse(&fixture, &denied, "/v1/providers").body,
+        json!({"providers":[]})
+    );
+    let provider = providers.body["providers"][0]["id"].as_str().unwrap();
+    let roots_path = format!("/v1/providers/{provider}/libraries");
+    assert_eq!(browse(&fixture, &denied, &roots_path).status, 404);
+    assert_eq!(browse(&fixture, &other, &roots_path).status, 404);
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+    let roots = browse(&fixture, &pair, &roots_path);
+    assert_eq!(roots.status, 200);
+    assert_eq!(roots.body["items"].as_array().unwrap().len(), 1);
+    let id = roots.body["items"][0]["id"].as_str().unwrap();
+    let path = format!("/v1/library/items/{id}/children");
+    let page = browse(&fixture, &pair, &path);
+    assert_eq!(page.status, 200);
+    assert_eq!(page.body["items"].as_array().unwrap().len(), 32);
+    assert!(page.body["items"][0]["artworkId"].is_null());
+    let cursor = page.body["nextCursor"].as_str().unwrap();
+    let next = format!("{path}?after={cursor}");
+    let second = browse(&fixture, &pair, &next);
+    assert_eq!(second.status, 200);
+    assert_eq!(second.body["items"].as_array().unwrap().len(), 1);
+    assert!(second.body["nextCursor"].is_null());
+    upstream.mode.store(1, Ordering::SeqCst);
+    assert_eq!(browse(&fixture, &pair, &next).status, 410);
+    upstream.mode.store(2, Ordering::SeqCst);
+    assert_eq!(browse(&fixture, &pair, &path).status, 503);
+    let emby_provider = providers.body["providers"][1]["id"].as_str().unwrap();
+    let roots = browse(
+        &fixture,
+        &pair,
+        &format!("/v1/providers/{emby_provider}/libraries"),
+    );
+    assert_eq!(roots.status, 200);
+    let emby_root = roots.body["items"][0]["id"].as_str().unwrap();
+    let page = browse(
+        &fixture,
+        &pair,
+        &format!("/v1/library/items/{emby_root}/children"),
+    );
+    assert_eq!(page.status, 200);
+    assert!(page.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["title"] == "Untitled"));
+    assert!(page.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["children"] == "unsupported"));
 }
 
 fn session_acl(source: bool) -> AccessList {
