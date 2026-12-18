@@ -5,6 +5,49 @@ user credentials, account, Stripe, remote bindings, Cloudflare API, deployment,
 terms acceptance, installed wrapper or telemetry. The synthetic proof tokens
 and the allocation/revocation test endpoints do not implement real identity.
 
+## SQL-authoritative settlement trace
+
+The local settlement fixture uses the index's separate virgin schema and
+never calls `getAlarm()`. A serialized owner phase starts at most one native
+alarm operation inside `transactionSync` and waits for both its promise and
+`storage.sync()` outside the callback. Only then can the test invoke an exact
+synthetic delete. It does not retain that lane across provider I/O. Definitive
+receipts are created internally for claimed handles, rechecked against the
+current test owner grant, and grouped into one refund transaction. Request
+input cannot supply a handle or receipt.
+
+Independent probes exercise an actual one-shot wake, native synchronous
+rollback with no provider dispatch, and an injected ambiguous result after
+settlement. The latter is a synthetic lost-result fault, not an actual workerd
+commit or disk failure. It poisons the test lane until a different trusted
+test grant reconciles the head from SQL. It also checks that a stale completion
+cannot refund and a later exact retry can. None of this qualifies production
+owner recovery or provider quiescence.
+
+For the matched cost trace each case starts in its own virgin owner, reserves
+and publishes the same deterministic expiry offsets, advances only the logical
+cleanup clock, and runs the same number of definitive synthetic deletes. For
+eight items the same total work is split into eight one-item claim/refund pairs,
+or one bounded claim and one grouped refund. Each phase waits for durability,
+including equal-expiry publication which needs no alarm write. Excludes schema
+setup, actual clock delivery, terminal no-work events, verification probes and
+provider operations. Cursor totals come from drained native statements:
+
+| Trace | SQL statements / rows read / rows written | Alarm sets / deletes | Sync waits |
+| --- | ---: | ---: | ---: |
+| One item, either policy | 17 / 27 / 11 | 2 / 1 | 4 |
+| Eight items, one claim and refund per item | 136 / 237 / 88 | 23 / 1 | 32 |
+| Eight items, bounded batch | 101 / 160 / 81 | 9 / 1 | 18 |
+
+In the eight-item comparison both foreground traces cost 64 / 80 / 56 and
+eight alarm sets. A native authoritative reservation costs 5 / 6 / 5 in these
+scenarios, vs 4 / 2 / 5 reported below for the earlier pending-wake probe. The
+authoritative reservation always replaces the SQL-derived head, even if it
+does not move earlier. A truthful pending-wake port can coalesce ascending
+reservations; native `getAlarm()` does not supply that witness. These are not
+equivalent comparators, and the earlier phase sum below is not a contiguous
+first-success trace. These counts do not estimate billing or deployed wake rates.
+
 The mandatory Linux x64 `Scaffold/check` step acquires two exact public npm
 archives over HTTPS, validates SHA-512 integrity before reading any member, and
 extracts only the native `bin/workerd` and official `workerd.capnp` schema.
