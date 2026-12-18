@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Negotiated direct Emby Audio detail children response",
+  "type": "object",
+  "required": ["itemId", "providerId", "items", "nextCursor", "detailItemIds"],
+  "additionalProperties": false,
+  "properties": {
+    "itemId": {"$ref": "https://schemas.cassist.invalid/api/v1/openapi.json#/components/schemas/LibraryRef"},
+    "providerId": {"$ref": "https://schemas.cassist.invalid/api/v1/openapi.json#/components/schemas/LibraryRef"},
+    "items": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {"$ref": "https://schemas.cassist.invalid/api/v1/openapi.json#/components/schemas/LibraryItem"}
+    },
+    "nextCursor": {"$ref": "https://schemas.cassist.invalid/api/v1/openapi.json#/components/schemas/LibraryChildrenPage/properties/nextCursor"},
+    "detailItemIds": {
+      "type": "array",
+      "maxItems": 32,
+      "uniqueItems": true,
+      "items": {"$ref": "https://schemas.cassist.invalid/api/v1/openapi.json#/components/schemas/LibraryRef"}
+    }
+  }
+}
