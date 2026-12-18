@@ -27,6 +27,10 @@ and [releases](releases.md) for versioning, deployment and publication rules.
   against the server API for libraries, search, metadata, collections, playback
   selection, tracks, queues, session reporting, progress, resume and failures.
   Do not call a basic streaming adapter complete.
+- Require [engine-generated artwork](artwork.md) for every provider image on
+  every client, from library thumbnails and covers to queue and now-playing art.
+  Keep LAN delivery local. Only [paid remote browse](remote-browse.md) uses the
+  protected cloud artwork proxy and cache. Never send clients to a provider.
 - Free Android LAN operation without registration, internet entitlement or
   subscription. Full Emby and Audiobookshelf browsing, item selection, enqueue,
   reorder and removal. For Audiobookshelf test chapter/track offsets, seeks,
@@ -53,6 +57,11 @@ and [receipt](https://developers.cloudflare.com/email-service/api/route-emails/e
 at support@cassist.app and payments@cassist.app. Stripe handles payments:
 USD 4/month or USD 40/year for remote fleet visibility and control of speakers,
 sources, mixes and sessions, later screens. No remote listening or media tunnels.
+
+Paid app and web users must also be able to browse explicitly enabled libraries
+off-network with thumbnails. Require server-side proxy and caching of authorised
+engine-generated artwork and minimal catalogue display metadata. When Cast video
+support arrives, permit separately bounded video preview assets, not playback.
 
 Phase 2: AirPlay. Phase 3 candidate: Sonos, not committed. Future: surround,
 video, display fleets. Validate licensing and device support before promises.
