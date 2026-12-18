@@ -19,8 +19,8 @@ Neither one proves presentation or supplies a media clock, SDP or RTCP.
   owner serializes fan-out access. The callback is synchronous and cannot hold
   the ring view. Do not perform networking behind a render-held lock. Use a
   bounded handoff if the transport runs on another thread; cancellation must
-  also discard that handoff. This module does not integrate `SessionOutput`
-  or bypass its evidence/authority rules.
+  also discard that handoff. For a `SessionOutput` use the separate session
+  adapter below instead of joining a second fan-out.
 - One frame advances the timestamp once, and each attempted full packet
   advances its own sequence. A send or handoff failure returns the undelivered
   interval of the consumed block, disconnects this cursor, and never retries or
@@ -35,7 +35,64 @@ Neither one proves presentation or supplies a media clock, SDP or RTCP.
   the discarded interval as delivered/presented. Scope revocation is immediate
   abandonment, not drain.
 
-## Cost and verification
+## Session handoff · issues #17 and #75
+
+[`SessionRtp`](src/rtp/session.rs) claims one existing [session slot](session-output.md)
+before the first publication in its roster generation. The trusted dispatcher
+supplies the exact authorized owner, endpoint, scope, ordered profile, fresh
+SSRC/sequence and [qualified transmit route](aes67-sdp.md). This binding is
+only for stereo 48 kHz L16, 48 frames per packet. Neither raw reads nor a
+second adapter can steal the claimed cursor. Reset requires a new binding.
+Do not retarget the callback to a different transport or destination.
+
+Initial phase comes from the immutable clock anchor and negotiated offset,
+not arrival time. Each poll borrows at most one block. It checks both ends of
+the frame interval including any partial prefix, then checks every full packet
+against the same epoch and domain with a fresh trusted monotonic time before
+handoff. On expiry, lost qualification, overwrite, callback failure or a short
+drain, retire the slot and report loss through the session continuity policy.
+Never retry a consumed block, pad the final partial interval or call `presented`
+on successful handoff. A stale adapter cannot retire a replacement roster.
+Explicitly abandon a live adapter before dropping it. On reset or stop discard
+all adapter and queued transport copies immediately. The dispatcher must fence
+authority and timing again at scheduled egress. This is not a scheduler, an
+authenticated session service, an AES67 endpoint or proof of PTP lock on hardware.
+
+The adapter and standalone `PackedOutput` share a private framer. On ARM64 the
+session adapter uses 400 bytes including a 192-byte partial packet. Aligned
+packets borrow the ring directly: the test compares their addresses against a
+second reader of that exact profile and verifies one encode and no extra
+subscriber. No per-packet heap allocation or render-path network work.
+
+```sh
+cargo test --locked --offline --test session_rtp
+python3 tools/arm-lab/lab.py --memory-mib 512 check --test session_rtp --ignored measure_session_rtp --repeat 3
+python3 tools/arm-lab/lab.py --memory-mib 512 check --test session_rtp --ignored measure_session_loopback --repeat 3
+```
+
+Native ARM64 LinuxKit 7.0.14, Rust 1.100.0 release, CPU 0, 512 MiB address
+space, `bb09fd0`. Median ns per 480-frame block, five alternating 4,000-block
+trials per run, median of three runs. Both paths render and publish one shared
+profile. Raw readers consume the bytes only; qualified readers frame ten RTP
+packets each and check timing. No socket in this comparison.
+
+| Readers | Raw | Qualified |
+| ---: | ---: | ---: |
+| 1 | 745 | 1,282 |
+| 2 | 775 | 1,848 |
+| 16 | 1,020 | 9,449 |
+
+The full matrix consumed a median 0.304 s process CPU per run. The added work
+scales with packet count, not additional encoding. A separate real host-only
+multicast test (loopback interface and source, TTL 0) rendered, sent with
+vectored UDP, received and verified 100,000 packets per run, 20,400,000 RTP
+bytes, median 181,028 µs elapsed, 0.183 s process CPU, peak RSS ≤11,240 KiB.
+At nominal cadence each sink needs 204,000 B/s RTP or 232,000 B/s including
+base IPv4/UDP, excluding L2. Both probes use synthetic fixed clock evidence
+and run unpaced. No external network, Pi timing, physical presentation,
+interoperability or worst-case deadline claim follows from this VM test.
+
+## Standalone cost and verification
 
 A whole packet inside one block borrows the original packed ring bytes. A
 cross-block packet uses one fixed 1220-byte scratch array per sink. There is no
