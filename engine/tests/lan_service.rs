@@ -1032,14 +1032,18 @@ fn configured_listener_and_identity_are_owned() {
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap();
     let (_, key) = keypair("another.invalid");
-    assert!(LocalService::start(
+    let Err(error) = LocalService::start(
         socket,
         &format!("https://engine.invalid:{}", address.port()),
         fixture.leaf.clone(),
-        key
-    )
-    .is_err());
-    assert!(TcpStream::connect(address).is_err());
+        key,
+    ) else {
+        panic!("listener started with a mismatched TLS key");
+    };
+    // Another test or process may now reuse the ephemeral port; connecting to
+    // that address would not establish whether this listener was retained.
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(error.to_string(), "local certificate and key do not match");
 }
 
 #[test]
