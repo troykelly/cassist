@@ -630,14 +630,61 @@ fn supervisor_rejects_absent_mismatched_or_incomplete_provider() {
         provider.write_all(&[0; 16]).await.unwrap();
         assert!(matches!(launch(Some(AuthorizedLaunch::from_trusted_context(profile(expected_pin), reader))).await,
             Err(e) if e.kind() == io::ErrorKind::TimedOut));
-        let (mut provider, reader) = UnixStream::pair().unwrap();
-        // Cancellation disposes of the owned stream even if the provider
-        // stalls after a partial credential.
-        provider.write_all(&[0; 16]).await.unwrap();
-        let result = timeout(Duration::from_millis(25), launch(Some(AuthorizedLaunch::from_trusted_context(profile(expected_pin), reader)))).await;
-        assert!(result.is_err());
-        assert!(matches!(provider.write_all(&[0]).await, Err(e) if e.kind() == io::ErrorKind::BrokenPipe));
     });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn supervisor_cancellation_retires_connection_with_retained_descriptor() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use supervisor_boot::{launch_with_progress, AuthorizedLaunch, Profile};
+    use tokio::{io::AsyncWriteExt, net::UnixStream, sync::oneshot};
+
+    let rt = supervisor_runtime();
+    let reservation = reserve();
+    let address = reservation.local_addr().unwrap();
+    let origin = format!("https://{address}");
+    let (leaf, _) = keypair("127.0.0.1");
+    let expected_pin = URL_SAFE_NO_PAD
+        .decode(leaf_pin(&leaf))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    for poll_partial in [false, true] {
+        rt.block_on(async {
+            let (mut provider, reader) = UnixStream::pair().unwrap();
+            // Model a transient fork/exec descriptor reference: keep the
+            // duplicate alive beyond cancellation and peer proof.
+            let retained = reader.as_fd().try_clone_to_owned().unwrap();
+            let credential = AuthorizedLaunch::from_trusted_context(Profile {
+                executable: std::path::Path::new(env!("CARGO_BIN_EXE_cassist-engine")),
+                address, origin: &origin, leaf: &leaf, expected_pin,
+            }, reader);
+            provider.write_all(&[0; 16]).await.unwrap();
+            let (observed, observation) = oneshot::channel();
+            let mut observed = Some(observed);
+            let mut startup = Box::pin(launch_with_progress(Some(credential),
+                |_| panic!("partial provider spawned child"), std::future::ready(()),
+                move |n| {
+                    if n == 16 { observed.take().unwrap().send(()).unwrap(); }
+                }));
+            if poll_partial {
+                tokio::select! {
+                    observation = observation => observation.unwrap(),
+                    _ = &mut startup => panic!("partial provider did not wait for EOF"),
+                }
+            }
+            // Exercise both an unpolled future and one waiting for EOF after
+            // reading all available input. Neither may leave a usable peer.
+            drop(startup);
+            let mut byte = [0];
+            let terminal = timeout(Duration::from_secs(2), provider.read(&mut byte)).await.unwrap();
+            assert!(matches!(terminal, Ok(0)) || matches!(terminal, Err(ref e) if e.kind() == io::ErrorKind::ConnectionReset));
+            let failed_write = timeout(Duration::from_secs(2), provider.write_all(&[0])).await.unwrap();
+            assert!(matches!(failed_write, Err(e) if matches!(e.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset)));
+            drop(retained);
+        });
+    }
 }
 
 #[cfg(target_os = "linux")]
