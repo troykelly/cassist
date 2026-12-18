@@ -1,4 +1,4 @@
-use super::{sessions, ws, State};
+use super::{library, sessions, ws, State};
 use crate::lan::{AccessError, ClockSample, Permission, Secret};
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -238,6 +238,8 @@ struct Features {
     seek: &'static str,
     presentation_evidence: &'static str,
     graph_editing: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_library: Option<&'static str>,
 }
 
 fn permission(p: Permission) -> &'static str {
@@ -260,6 +262,7 @@ enum Route {
     Capabilities,
     App(ws::Handshake),
     Sessions(sessions::Route),
+    Library(Result<library::Browse, Problem>),
     Other,
 }
 
@@ -288,9 +291,10 @@ impl Head {
             (Some("POST"), "/v1/pairing") => Route::Pair,
             (Some("GET"), "/v1/capabilities") => Route::Capabilities,
             (Some("GET"), "/v1/app") => Route::App(ws::Handshake::parse(request.headers)?),
-            _ => {
-                sessions::Route::parse(request.method, target).map_or(Route::Other, Route::Sessions)
-            }
+            _ => sessions::Route::parse(request.method, target)
+                .map(Route::Sessions)
+                .or_else(|| library::Browse::parse_http(request.method, target).map(Route::Library))
+                .unwrap_or(Route::Other),
         };
         let mut host = None;
         let mut authorization = None;
@@ -573,6 +577,24 @@ async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(
         };
     }
     drop(bytes);
+    if let Route::Library(route) = head.route {
+        return match library::dispatch(state, &bearer, route)
+            .await
+            .and_then(|body| Reply::json("200 OK", String::new(), &body))
+        {
+            Ok(reply) => {
+                send(
+                    stream,
+                    reply.status,
+                    "application/json",
+                    &reply.headers,
+                    &reply.body,
+                )
+                .await
+            }
+            Err(problem) => problem.send(stream).await,
+        };
+    }
     match capabilities(state, &bearer) {
         Ok(reply) if matches!(head.route, Route::Capabilities) => {
             let body = serde_json::to_vec(&reply).expect("fixed capabilities");
@@ -587,12 +609,12 @@ pub(super) fn capabilities<'a>(
     state: &'a State,
     bearer: &Secret,
 ) -> Result<impl Serialize + 'a, Problem> {
-    let (access, target_set_ids) = sessions::capabilities(state, bearer)?;
+    let access = sessions::capabilities(state, bearer)?;
     let features = Features {
         session_control: "unsupported",
         queue_editing: if state.sessions.is_none() {
             "unsupported"
-        } else if access != Permission::Control || target_set_ids.is_empty() {
+        } else if access.permission != Permission::Control || access.targets.is_empty() {
             "unavailable"
         } else {
             "available"
@@ -600,12 +622,13 @@ pub(super) fn capabilities<'a>(
         seek: "unsupported",
         presentation_evidence: "unsupported",
         graph_editing: "unsupported",
+        provider_library: access.provider_library,
     };
     Ok(Capabilities {
         engine_instance: &state.instance,
-        permission: permission(access),
+        permission: permission(access.permission),
         features,
-        target_set_ids,
+        target_set_ids: access.targets,
         graph_ids: [],
         // The schema requires positive limit fields, even when the
         // session capabilities are unsupported. These are v1 maxima.

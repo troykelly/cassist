@@ -13,6 +13,7 @@ from cassist_local_client import AuthenticatedClient, Client
 from cassist_local_client.models.create_session import CreateSession
 from cassist_local_client.models.enqueue import Enqueue
 from cassist_local_client.models.facet_browse_request import FacetBrowseRequest
+from cassist_local_client.models.live_browse_request import LiveBrowseRequest
 from cassist_local_client.models.facet_media_kind import FacetMediaKind
 from cassist_local_client.models.facet_values_request import FacetValuesRequest
 from cassist_local_client.models.graph_edit import GraphEdit
@@ -34,6 +35,7 @@ BODY_MODELS = {
     'replaceGraphInputs': GraphEdit,
     'searchLibrary': LibrarySearchRequest,
     'browseLibraryFacet': FacetBrowseRequest,
+    'liveBrowseLibrary': LiveBrowseRequest,
     'listLibraryFacetValues': FacetValuesRequest,
     'enqueue': Enqueue,
     'stop': Stop,

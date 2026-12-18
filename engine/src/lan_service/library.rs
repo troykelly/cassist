@@ -1,0 +1,691 @@
+//! Internal root-only provider browsing. Provider calls never hold LAN authority.
+use super::{http::Problem, State};
+use crate::{
+    audiobookshelf as abs, emby,
+    lan::{Authenticated, ClockSample, ControllerId, InvalidScope, Operation, Secret},
+    session_control::valid_id,
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use hmac::{Hmac, Mac as _};
+use serde::Serialize;
+use serde_json::json;
+use sha2::{Digest as _, Sha256};
+use std::{
+    io,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use subtle::ConstantTimeEq as _;
+use zeroize::Zeroizing;
+
+const PAGE: usize = 32;
+const UPSTREAM_WINDOW: u32 = 100;
+const CURSOR_AGE: u64 = 300;
+const PROVIDER_DEADLINE: Duration = Duration::from_secs(3);
+const MAX_BROWSES: usize = 2;
+
+pub enum LibraryAdapter {
+    Audiobookshelf {
+        client: Arc<abs::Client>,
+        roots: Vec<abs::Id>,
+    },
+    Emby {
+        client: Arc<emby::Client>,
+        roots: Vec<emby::Id>,
+    },
+}
+
+pub struct LibraryAccount {
+    alias: Box<str>,
+    label: Box<str>,
+    adapter: LibraryAdapter,
+}
+
+impl LibraryAccount {
+    /// The alias names this private account in LAN ACLs; it never goes on the wire.
+    /// Every allowlisted upstream root must be expressly provisioned for this mapping.
+    pub fn new(alias: &str, label: &str, adapter: LibraryAdapter) -> Result<Self, InvalidScope> {
+        let count = match &adapter {
+            LibraryAdapter::Audiobookshelf { roots, .. } => roots.len(),
+            LibraryAdapter::Emby { roots, .. } => roots.len(),
+        };
+        if !(1..=64).contains(&count) {
+            return Err(InvalidScope);
+        }
+        let roots: Vec<&str> = match &adapter {
+            LibraryAdapter::Audiobookshelf { roots, .. } => {
+                roots.iter().map(abs::Id::as_str).collect()
+            }
+            LibraryAdapter::Emby { roots, .. } => roots.iter().map(emby::Id::as_str).collect(),
+        };
+        if !valid_id(alias)
+            || !display(label)
+            || label == alias
+            || roots
+                .iter()
+                .enumerate()
+                .any(|(i, id)| label == *id || roots[..i].contains(id))
+        {
+            return Err(InvalidScope);
+        }
+        Ok(Self {
+            alias: alias.into(),
+            label: label.into(),
+            adapter,
+        })
+    }
+
+    fn kind(&self) -> &'static str {
+        match self.adapter {
+            LibraryAdapter::Audiobookshelf { .. } => "audiobookshelf",
+            LibraryAdapter::Emby { .. } => "emby",
+        }
+    }
+
+    async fn roots(&self) -> Result<Vec<Root>, Problem> {
+        match &self.adapter {
+            LibraryAdapter::Audiobookshelf { client, roots } => Ok(client
+                .libraries()
+                .await
+                .map_err(abs_error)?
+                .into_iter()
+                .filter(|library| roots.contains(&library.id))
+                .map(Root::Abs)
+                .collect()),
+            LibraryAdapter::Emby { client, roots } => Ok(client
+                .libraries()
+                .await
+                .map_err(emby_error)?
+                .into_iter()
+                .filter(|library| roots.contains(library.reference.id()))
+                .map(Root::Emby)
+                .collect()),
+        }
+    }
+
+    async fn children(&self, root: &Root) -> Result<Vec<Row>, Problem> {
+        match (&self.adapter, root) {
+            (LibraryAdapter::Audiobookshelf { client, .. }, Root::Abs(root)) => {
+                if root.media_type == abs::MediaType::Other {
+                    return Err(Problem::CapabilityUnsupported);
+                }
+                let page = client
+                    .items(&root.id, 0, UPSTREAM_WINDOW)
+                    .await
+                    .map_err(abs_error)?;
+                if page.next_page.is_some() || page.total as usize != page.items.len() {
+                    return Err(Problem::Unavailable);
+                }
+                if page
+                    .items
+                    .iter()
+                    .any(|item| item.media_type != root.media_type)
+                {
+                    return Err(Problem::Unavailable);
+                }
+                Ok(page
+                    .items
+                    .into_iter()
+                    .map(|item| Row {
+                        raw: item.id.as_str().into(),
+                        kind: match item.media_type {
+                            abs::MediaType::Book => "audiobook",
+                            abs::MediaType::Podcast => "podcast",
+                            abs::MediaType::Other => "other",
+                        },
+                        title: item.title,
+                        duration: None,
+                        children: "unsupported",
+                    })
+                    .collect())
+            }
+            (LibraryAdapter::Emby { client, .. }, Root::Emby(root)) => {
+                let page = client
+                    .children(
+                        &root.reference,
+                        emby::PageRequest::new(0, UPSTREAM_WINDOW).map_err(emby_error)?,
+                    )
+                    .await
+                    .map_err(emby_error)?;
+                if page.next_offset.is_some()
+                    || page.navigation_limited
+                    || page.reported_total as usize != page.items.len()
+                {
+                    return Err(Problem::Unavailable);
+                }
+                Ok(page
+                    .items
+                    .into_iter()
+                    .map(|item| Row {
+                        raw: item.reference.id().as_str().into(),
+                        kind: emby_kind(item.reference.kind()),
+                        title: item.name,
+                        duration: item
+                            .runtime_ticks
+                            .map(|n| n / 10_000)
+                            .filter(|&n| n <= 9_007_199_254_740_991),
+                        children: "unsupported",
+                    })
+                    .collect())
+            }
+            _ => Err(Problem::Unavailable),
+        }
+    }
+}
+
+pub struct LibraryCatalog(Library);
+impl LibraryCatalog {
+    pub fn new(mut accounts: Vec<LibraryAccount>) -> io::Result<Self> {
+        if !(1..=16).contains(&accounts.len()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid library account count",
+            ));
+        }
+        accounts.sort_unstable_by(|a, b| a.alias.cmp(&b.alias));
+        if accounts
+            .windows(2)
+            .any(|pair| pair[0].alias == pair[1].alias)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid library accounts",
+            ));
+        }
+        let mut key = Zeroizing::new([0; 32]);
+        getrandom::fill(&mut *key).map_err(|_| io::Error::other("local entropy unavailable"))?;
+        Ok(Self(Library {
+            key,
+            accounts,
+            epoch: Instant::now(),
+            active: tokio::sync::Semaphore::new(MAX_BROWSES),
+        }))
+    }
+    pub(super) fn into_inner(self) -> Library {
+        self.0
+    }
+}
+
+pub(super) struct Library {
+    key: Zeroizing<[u8; 32]>,
+    accounts: Vec<LibraryAccount>,
+    epoch: Instant,
+    active: tokio::sync::Semaphore,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct View {
+    controller: ControllerId,
+    revision: u64,
+}
+
+impl View {
+    fn new(user: &Authenticated<'_>) -> Result<Self, Problem> {
+        Ok(Self {
+            controller: user.authorize(Operation::ReadEngine)?.controller_id,
+            revision: user.binding_revision(),
+        })
+    }
+}
+
+impl Library {
+    pub(super) fn capability(&self, user: &Authenticated<'_>) -> &'static str {
+        if self.accounts.iter().any(|a| user.library_account(&a.alias)) {
+            "available"
+        } else {
+            "unavailable"
+        }
+    }
+
+    fn tag(&self, purpose: &[u8], view: View, fields: &[&[u8]]) -> [u8; 32] {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&*self.key).expect("valid key");
+        mac.update(purpose);
+        mac.update(&view.revision.to_be_bytes());
+        mac.update(view.controller.wire().as_bytes());
+        for f in fields {
+            mac.update(&(f.len() as u32).to_be_bytes());
+            mac.update(f);
+        }
+        mac.finalize().into_bytes().into()
+    }
+
+    fn reference(
+        &self,
+        view: View,
+        account: usize,
+        kind: RefKind,
+        parent: &str,
+        raw: &str,
+    ) -> String {
+        // Index is an internal routing hint covered by the MAC, not authority.
+        // It only selects a candidate in the local configuration, never a URL.
+        let mut id = [0u8; 18];
+        id[0] = account as u8;
+        id[1] = kind as u8;
+        let tag = self.tag(b"ref", view, &[&id[..2], parent.as_bytes(), raw.as_bytes()]);
+        id[2..].copy_from_slice(&tag[..16]);
+        URL_SAFE_NO_PAD.encode(id)
+    }
+
+    fn account(&self, user: &Authenticated<'_>, id: &str, kind: RefKind) -> Result<usize, Problem> {
+        let mut bytes = [0; 18];
+        if id.len() != 24
+            || URL_SAFE_NO_PAD.decode_slice(id, &mut bytes).ok() != Some(18)
+            || bytes[1] != kind as u8
+        {
+            return Err(Problem::NotFound);
+        }
+        let index = usize::from(bytes[0]);
+        let account = self
+            .accounts
+            .get(index)
+            .filter(|a| user.library_account(&a.alias))
+            .ok_or(Problem::NotFound)?;
+        let view = View::new(user)?;
+        let matches = |raw: &str| {
+            bool::from(
+                id.as_bytes()
+                    .ct_eq(self.reference(view, index, kind, "", raw).as_bytes()),
+            )
+        };
+        let found = match (&account.adapter, kind) {
+            (_, RefKind::Provider) => matches(&account.alias),
+            (LibraryAdapter::Audiobookshelf { roots, .. }, RefKind::Root) => {
+                roots.iter().any(|r| matches(r.as_str()))
+            }
+            (LibraryAdapter::Emby { roots, .. }, RefKind::Root) => {
+                roots.iter().any(|r| matches(r.as_str()))
+            }
+            (_, RefKind::Child) => false,
+        };
+        if !found {
+            return Err(Problem::NotFound);
+        }
+        Ok(index)
+    }
+
+    fn providers(&self, user: &Authenticated<'_>, view: View) -> serde_json::Value {
+        let rows: Vec<_> = self.accounts.iter().enumerate().filter(|(_, a)| user.library_account(&a.alias)).map(|(i, a)| json!({
+            "id":self.reference(view,i,RefKind::Provider,"",&a.alias),"kind":a.kind(),"label":a.label,
+            "features":{"browse":"unavailable","search":"unsupported","continueListening":"unsupported","artwork":"unsupported","resolve":"unsupported"}
+        })).collect();
+        json!({"providers":rows})
+    }
+
+    fn page(
+        &self,
+        query: PageQuery<'_>,
+        mut rows: Vec<Projected>,
+    ) -> Result<serde_json::Value, Problem> {
+        rows.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        if rows.windows(2).any(|w| w[0].id == w[1].id) {
+            return Err(Problem::Unavailable);
+        }
+        let data = serde_json::to_vec(&rows).map_err(|_| Problem::Unavailable)?;
+        let fingerprint = Sha256::digest(data);
+        let (start, issued) = if let Some(after) = query.after {
+            let mut work = [0; 42];
+            if after.len() != 56 || URL_SAFE_NO_PAD.decode_slice(after, &mut work).ok() != Some(42)
+            {
+                return Err(Problem::CursorExpired);
+            }
+            let issued = u64::from_be_bytes(work[..8].try_into().expect("fixed cursor"));
+            let start = usize::from(u16::from_be_bytes([work[8], work[9]]));
+            if issued > query.now
+                || query.now - issued >= CURSOR_AGE
+                || start == 0
+                || start >= rows.len()
+                || !bool::from(work[10..].ct_eq(&self.tag(
+                    b"page",
+                    query.view,
+                    &[query.scope.as_bytes(), &work[..10], &fingerprint],
+                )))
+            {
+                return Err(Problem::CursorExpired);
+            }
+            (start, issued)
+        } else {
+            (0, query.now)
+        };
+        let end = rows.len().min(start + PAGE);
+        let next = (end < rows.len()).then(|| {
+            let mut raw = [0u8; 42];
+            raw[..8].copy_from_slice(&issued.to_be_bytes());
+            raw[8..10].copy_from_slice(&(end as u16).to_be_bytes());
+            let mac = self.tag(
+                b"page",
+                query.view,
+                &[query.scope.as_bytes(), &raw[..10], &fingerprint],
+            );
+            raw[10..].copy_from_slice(&mac);
+            URL_SAFE_NO_PAD.encode(raw)
+        });
+        let page = &rows[start..end];
+        let mut body = json!({"providerId":query.provider,"items":page,"nextCursor":next});
+        if query.provider != query.scope {
+            body["itemId"] = json!(query.scope);
+        }
+        Ok(body)
+    }
+}
+
+struct PageQuery<'a> {
+    view: View,
+    provider: &'a str,
+    scope: &'a str,
+    after: Option<&'a str>,
+    now: u64,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefKind {
+    Provider = 1,
+    Root,
+    Child,
+}
+
+pub(super) enum Browse {
+    Providers,
+    Roots(String, Option<String>),
+    Children(String, Option<String>),
+}
+impl Browse {
+    pub(super) fn parse_http(method: Option<&str>, path: &str) -> Option<Result<Self, Problem>> {
+        if method != Some("GET") {
+            return None;
+        }
+        let (path, query) = path
+            .split_once('?')
+            .map_or((path, None), |(p, q)| (p, Some(q)));
+        if path == "/v1/providers" {
+            return Some(if query.is_none() {
+                Ok(Self::Providers)
+            } else {
+                Err(Problem::Invalid)
+            });
+        }
+        let (id, ctor): (_, fn(String, Option<String>) -> Self) = if let Some(id) = path
+            .strip_prefix("/v1/providers/")
+            .and_then(|t| t.strip_suffix("/libraries"))
+        {
+            (id, Self::Roots)
+        } else {
+            (
+                path.strip_prefix("/v1/library/items/")?
+                    .strip_suffix("/children")?,
+                Self::Children,
+            )
+        };
+        if !(22..=43).contains(&id.len()) || !valid_id(id) {
+            return Some(Err(Problem::Invalid));
+        }
+        let after = match query {
+            Some(q) => match q.strip_prefix("after=").filter(|c| {
+                (1..=128).contains(&c.len())
+                    && c.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            }) {
+                Some(c) => Some(c.into()),
+                None => return Some(Err(Problem::Invalid)),
+            },
+            None => None,
+        };
+        Some(Ok(ctor(id.into(), after)))
+    }
+}
+
+enum Root {
+    Abs(abs::Library),
+    Emby(emby::Library),
+}
+impl Root {
+    fn raw(&self) -> &str {
+        match self {
+            Self::Abs(r) => r.id.as_str(),
+            Self::Emby(r) => r.reference.id().as_str(),
+        }
+    }
+    fn row(self) -> Row {
+        let raw = self.raw().into();
+        let (title, children) = match self {
+            Self::Abs(r) => (
+                Some(r.name),
+                if r.media_type == abs::MediaType::Other {
+                    "unsupported"
+                } else {
+                    "unavailable"
+                },
+            ),
+            Self::Emby(r) => (
+                r.name,
+                if matches!(
+                    r.reference.kind(),
+                    emby::ItemKind::BoxSet
+                        | emby::ItemKind::Playlist
+                        | emby::ItemKind::MusicArtist
+                        | emby::ItemKind::Season
+                ) {
+                    "unsupported"
+                } else {
+                    "unavailable"
+                },
+            ),
+        };
+        Row {
+            raw,
+            title,
+            kind: "library",
+            duration: None,
+            children,
+        }
+    }
+}
+struct Row {
+    raw: String,
+    title: Option<String>,
+    kind: &'static str,
+    duration: Option<u64>,
+    children: &'static str,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Projected {
+    id: String,
+    provider_id: String,
+    kind: &'static str,
+    title: String,
+    subtitle: Option<()>,
+    duration_ms: Option<u64>,
+    artwork_id: Option<()>,
+    children: &'static str,
+    selection: &'static str,
+}
+impl Row {
+    fn project(self, id: String, provider_id: &str, alias: &str) -> Projected {
+        let title = self
+            .title
+            .filter(|title| display(title) && !title.contains(&self.raw) && !title.contains(alias))
+            .unwrap_or_else(|| "Untitled".into());
+        Projected {
+            id,
+            provider_id: provider_id.into(),
+            kind: self.kind,
+            title,
+            subtitle: None,
+            duration_ms: self.duration,
+            artwork_id: None,
+            children: self.children,
+            selection: "unsupported",
+        }
+    }
+}
+
+// Display allowlist, intentionally conservative: no URL scheme delimiters,
+// filesystem separators, addresses, credentials, markup or control characters.
+fn display(value: &str) -> bool {
+    let mut chars = value.chars();
+    value.trim() == value
+        && !value.is_empty()
+        && chars.by_ref().take(160).all(|c| {
+            c.is_alphanumeric()
+                || matches!(
+                    c,
+                    ' ' | '\'' | '’' | '!' | '?' | ',' | '(' | ')' | '-' | '–' | '—' | '&'
+                )
+        })
+        && chars.next().is_none()
+}
+fn emby_kind(kind: emby::ItemKind) -> &'static str {
+    use emby::ItemKind::*;
+    match kind {
+        Audio => "song",
+        AudioBook => "audiobook",
+        MusicAlbum => "album",
+        MusicArtist => "artist",
+        MusicVideo | Video => "video",
+        Movie => "movie",
+        Series => "series",
+        Season => "season",
+        Episode => "episode",
+        Folder | CollectionFolder => "folder",
+        BoxSet => "collection",
+        Playlist => "playlist",
+        Other => "other",
+    }
+}
+fn abs_error(error: abs::Error) -> Problem {
+    match error {
+        abs::Error::RateLimited | abs::Error::Busy => Problem::RateLimited,
+        _ => Problem::Unavailable,
+    }
+}
+fn emby_error(error: emby::Error) -> Problem {
+    match error {
+        emby::Error::Busy | emby::Error::RateLimited => Problem::RateLimited,
+        emby::Error::Unsupported => Problem::CapabilityUnsupported,
+        _ => Problem::Unavailable,
+    }
+}
+
+pub(super) async fn dispatch(
+    state: &State,
+    bearer: &Secret,
+    request: Result<Browse, Problem>,
+) -> Result<serde_json::Value, Problem> {
+    let (library, view, account, scope, after, children) = {
+        let mut authority = state.authority()?;
+        let now = ClockSample::now()?;
+        if !state.identity.valid_at(now.unix_seconds) {
+            return Err(Problem::Unavailable);
+        }
+        let user = authority.authenticate(now, bearer)?;
+        let view = View::new(&user)?;
+        let request = request?;
+        let library = state
+            .library
+            .as_ref()
+            .ok_or(Problem::CapabilityUnsupported)?;
+        let (id, after, kind) = match request {
+            Browse::Providers => return Ok(library.providers(&user, view)),
+            Browse::Roots(id, after) => (id, after, RefKind::Provider),
+            Browse::Children(id, after) => (id, after, RefKind::Root),
+        };
+        (
+            library,
+            view,
+            library.account(&user, &id, kind)?,
+            id,
+            after,
+            kind == RefKind::Root,
+        )
+    };
+    let _permit = library
+        .active
+        .try_acquire()
+        .map_err(|_| Problem::RateLimited)?;
+    let configured = &library.accounts[account];
+    let provider = library.reference(view, account, RefKind::Provider, "", &configured.alias);
+    let rows = tokio::time::timeout(PROVIDER_DEADLINE, async {
+        let roots = configured.roots().await?;
+        if children {
+            let root = roots
+                .into_iter()
+                .find(|r| {
+                    bool::from(
+                        scope.as_bytes().ct_eq(
+                            library
+                                .reference(view, account, RefKind::Root, "", r.raw())
+                                .as_bytes(),
+                        ),
+                    )
+                })
+                .ok_or(Problem::NotFound)?;
+            // Recheck after root lookup before the second provider operation.
+            recheck(state, bearer, view, configured)?;
+            Ok::<Vec<Projected>, Problem>(
+                configured
+                    .children(&root)
+                    .await?
+                    .into_iter()
+                    .map(|row| {
+                        let id = library.reference(view, account, RefKind::Child, &scope, &row.raw);
+                        row.project(id, &provider, &configured.alias)
+                    })
+                    .collect(),
+            )
+        } else {
+            Ok(roots
+                .into_iter()
+                .map(|root| {
+                    let id = library.reference(view, account, RefKind::Root, "", root.raw());
+                    root.row().project(id, &provider, &configured.alias)
+                })
+                .collect())
+        }
+    })
+    .await
+    .map_err(|_| Problem::Unavailable);
+    let mut authority = state.authority()?;
+    let now = ClockSample::now()?;
+    if !state.identity.valid_at(now.unix_seconds) {
+        return Err(Problem::Unavailable);
+    }
+    let user = authority.authenticate(now, bearer)?;
+    check_view(&user, view, configured)?;
+    library.page(
+        PageQuery {
+            view,
+            provider: &provider,
+            scope: &scope,
+            after: after.as_deref(),
+            now: now
+                .monotonic
+                .saturating_duration_since(library.epoch)
+                .as_secs(),
+        },
+        rows??,
+    )
+}
+
+fn recheck(
+    state: &State,
+    bearer: &Secret,
+    view: View,
+    configured: &LibraryAccount,
+) -> Result<(), Problem> {
+    let mut authority = state.authority()?;
+    let now = ClockSample::now()?;
+    if !state.identity.valid_at(now.unix_seconds) {
+        return Err(Problem::Unavailable);
+    }
+    check_view(&authority.authenticate(now, bearer)?, view, configured)
+}
+fn check_view(
+    user: &Authenticated<'_>,
+    view: View,
+    configured: &LibraryAccount,
+) -> Result<(), Problem> {
+    if View::new(user)? == view && user.library_account(&configured.alias) {
+        Ok(())
+    } else {
+        Err(Problem::NotFound)
+    }
+}

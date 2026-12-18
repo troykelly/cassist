@@ -97,7 +97,13 @@ def _check_library_response(case, body, previous_part_page):
            if key in body and key in path):
         return False
     route = case['path']
-    if route.endswith('/search'):
+    if route == '/v1/library/live-browse':
+        request = case['request']['body']
+        return (all(body[key] == request[key] for key in ('providerId', 'scopeId')) and
+                _library_page(body['items'], body['nextCursor'], request['after']) and
+                all(item['id'] != request['scopeId'] and item['kind'] != 'library' for item in body['items']) and
+                (request['after'] is None or body['items'] or body['outcome'] == 'observed_tail'))
+    elif route.endswith('/search'):
         requested = case['request']['body']['scopes']
         results = body['scopes']
         if len(results) != len(requested):

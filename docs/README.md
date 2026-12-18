@@ -6,6 +6,11 @@ and [releases](releases.md) for versioning, deployment and publication rules.
 
 ## Audio MVP
 
+- **Mandatory [app transport](ws-routing.md): secure WebSockets, local first.**
+  Browse, search, thumbnails, control and live updates go directly to the
+  verified local engine whenever available, even for paid users. Off-network,
+  authorised remote features require Cloudflare Durable Objects with WebSocket
+  Hibernation. No cloud race, mirrored reads, REST or polling fallback.
 - Standalone Rust server/service on 64-bit Linux and macOS, including Raspberry
   Pi Zero 2 W and Pi 4/5 running 64-bit Linux. Audio first; do not design out video.
 - Require both live **input and output** for each of AES67, native RAVENNA,
@@ -50,6 +55,10 @@ and [releases](releases.md) for versioning, deployment and publication rules.
 
 ## Hosted scope
 
+Use [event-driven cloud updates](ws-routing.md#cloud-idle-cost-gate) instead of
+polling wherever applicable. An idle app socket must not trigger periodic wakes,
+database reads or gratuitous heartbeats.
+
 Cloudflare exclusively hosts cassist.app, static Cast code, management, telemetry,
 customer and support interfaces and first-party backend. Use Cloudflare Email
 Service for [sending](https://developers.cloudflare.com/email-service/api/send-emails/workers-api/)
@@ -60,8 +69,14 @@ sources, mixes and sessions, later screens. No remote listening or media tunnels
 
 Paid app and web users must also be able to browse explicitly enabled libraries
 off-network with thumbnails. Require server-side proxy and caching of authorised
-engine-generated artwork and minimal catalogue display metadata. When Cast video
-support arrives, permit separately bounded video preview assets, not playback.
+engine-generated artwork and minimal catalogue display metadata. When video
+launches, require [Cloudflare MoQ Relay](remote-browse.md#future-paid-android-video-source-previews-only)
+for bounded, authorised remote video-source previews in the paid Android app
+only. No web or Cast preview delivery and no fallback transport.
+
+Future [local Cast video playback](architecture.md#future-local-cast-video)
+must use direct engine-to-receiver MoQ on the LAN, never Cloudflare or any cloud
+media path. Neither video path is in the Audio MVP.
 
 Phase 2: AirPlay. Phase 3 candidate: Sonos, not committed. Future: surround,
 video, display fleets. Validate licensing and device support before promises.
