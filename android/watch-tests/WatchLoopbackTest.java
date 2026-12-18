@@ -32,10 +32,66 @@ public final class WatchLoopbackTest {
     public static void main(String[] args) throws Exception {
         var tests = new WatchLoopbackTest(args[0]);
         tests.roundTrip(); tests.unsupported(); tests.detailNegotiation(); tests.badUpgrade(); tests.badFrame(); tests.badIdentity();
+        tests.composedIdleAndRetirement();
         for (String invalid : List.of("{\"x\":1,\"x\":2}", "{\"x\":\"\\uD800\"}", "{\"x\":01}", "{\"x\":true}{}", "{".repeat(100)))
             reject(() -> WatchJson.parse(invalid));
         reject(() -> SessionWatch.validateDetail(WatchJson.parse(DETAIL.replace("\\\"r\\\"", "\\\"x\\\"").replace("\"cursor\":\"c\"", "\"cursor\":\"!\"")), "id", 0));
         System.out.println("Pinned WSS/session watch JVM checks passed");
+    }
+
+    private void composedIdleAndRetirement() throws Exception {
+        var idle = new CountDownLatch(1);
+        var clock = new java.util.concurrent.atomic.AtomicLong(100);
+        String playing = DETAIL.replace("\"stopped\"", "\"playing\"")
+                .replace("\"activeEntryId\":null", "\"activeEntryId\":\"entry\"")
+                .replace("\"contentGeneration\":null", "\"contentGeneration\":\"generation\"")
+                .replace("\"queue\":[]", "\"queue\":[{\"id\":\"entry\",\"sourceId\":\"source\"}]")
+                .replace("{\"state\":\"unknown\"}", "{\"state\":\"observed\",\"contentGeneration\":\"generation\","
+                        + "\"observationAgeMs\":0,\"programme\":{\"timelineId\":\"timeline\",\"sampleRateHz\":48000,"
+                        + "\"fromFrameInclusive\":\"0\",\"throughFrameExclusive\":\"1\"},"
+                        + "\"sourceCheckpoint\":{\"nextSourceFrame\":\"96000\",\"sampleRateHz\":48000}}");
+        exchange((socket, headers) -> {
+            accept(socket, headers, "Cassist-Session-Watch: 1\r\n");
+            send(socket, HELLO); request(socket, 1, "engine.capabilities"); result(socket, 1, CAP);
+            request(socket, 2, "session.watch"); result(socket, 2, initial(A, "{\"scope\":\"list\",\"sessions\":{\"sessionIds\":[\"id\"]}}"));
+            ack(socket, A, 0);
+            request(socket, 3, "session.watch"); result(socket, 3, initial(B, playing)); ack(socket, B, 0);
+            socket.setSoTimeout(300);
+            try { read(socket); throw new AssertionError("Composed owner emitted idle traffic"); }
+            catch (SocketTimeoutException expected) { idle.countDown(); }
+            socket.setSoTimeout(3000);
+            // Physical close, not just a change to the visible route.
+            check(socket.getInputStream().read() == -1);
+        }, (unused, port) -> {
+            try (var owner = new DirectLocalSession(clock::get)) {
+                var binding = new DirectLocalSession.Binding(SocketFactory.getDefault(), InetAddress.getByName("127.0.0.1"),
+                        URI.create("https://localhost:" + port), pin);
+                var view = owner.connect(binding, BEARER, "engine", "id", false).get(3, TimeUnit.SECONDS);
+                check(Long.valueOf(2).equals(owner.observedSeconds(view)));
+                clock.set(2100);
+                check(owner.observedSeconds(view) == null && idle.await(2, TimeUnit.SECONDS));
+                owner.suspend();
+                check(owner.view() == null && owner.observedSeconds(view) == null);
+            }
+        });
+        var blocked = new CountDownLatch(1);
+        exchange((socket, headers) -> {
+            accept(socket, headers, "Cassist-Session-Watch: 1\r\n");
+            send(socket, HELLO); request(socket, 1, "engine.capabilities"); result(socket, 1, CAP);
+            request(socket, 2, "session.watch"); blocked.countDown();
+            check(socket.getInputStream().read() == -1);
+        }, (unused, port) -> {
+            try (var owner = new DirectLocalSession(clock::get)) {
+                var binding = new DirectLocalSession.Binding(SocketFactory.getDefault(), InetAddress.getByName("127.0.0.1"),
+                        URI.create("https://localhost:" + port), pin);
+                var pending = owner.connect(binding, BEARER, "engine", "id", false);
+                check(blocked.await(2, TimeUnit.SECONDS) && owner.view() == null);
+                owner.suspend();
+                try { pending.get(2, TimeUnit.SECONDS); throw new AssertionError("Retired setup published"); }
+                catch (ExecutionException expected) { check(expected.getCause() instanceof IOException); }
+                check(owner.view() == null);
+            }
+        });
     }
 
     private void roundTrip() throws Exception {

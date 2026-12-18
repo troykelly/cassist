@@ -31,6 +31,7 @@ final class SessionWatch {
     interface Consumer {
         String sessions(List<String> visible) throws IOException;
         void detail(Detail snapshot) throws IOException;
+        default void published() throws IOException {}
     }
     static final class End extends IOException {
         private static final long serialVersionUID = 1L;
@@ -378,6 +379,7 @@ final class SessionWatch {
             }
         }
         socket.sendText("{\"type\":\"watchAck\",\"watchId\":\"" + watch.id + "\",\"sequence\":" + watch.seq + "}");
+        consumer.published();
     }
 
     private static List<String> uniqueIds(Object value, int limit) throws IOException {
