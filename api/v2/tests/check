@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+locked="$here/../../v1/tests"
+scratch=$(mktemp -d)
+trap 'test -n "$scratch" && rm -r -- "$scratch"' EXIT
+export UV_PROJECT_ENVIRONMENT="$scratch/.venv"
+uv run --project "$locked" --locked --python 3.13.5 openapi-python-client generate \
+    --path "$here/../openapi.json" --meta none --output-path "$scratch/cassist_position_client"
+PYTHONPATH="$scratch" uv run --project "$locked" --locked --python 3.13.5 \
+    python -B -m unittest discover -s "$here" -v

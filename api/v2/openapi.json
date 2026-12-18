@@ -1,0 +1,1753 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Cassist Local Position Control",
+    "version": "2.0.0",
+    "description": "Supplement to v1 for atomic queued play at a chapter or confirmed resume position. Not a complete v2 replacement for v1."
+  },
+  "paths": {
+    "/v2/capabilities": {
+      "get": {
+        "operationId": "getV2Capabilities",
+        "summary": "Negotiate the atomic position feature",
+        "responses": {
+          "200": {
+            "description": "Current bounded capability hints.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Capabilities"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              },
+              "WWW-Authenticate": {
+                "description": "Bearer challenge.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "Bearer realm=\"cassist-local\""
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem401"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              },
+              "Retry-After": {
+                "description": "Minimum delay in seconds.",
+                "required": true,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 86400
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem429"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              },
+              "Retry-After": {
+                "description": "Minimum delay in seconds.",
+                "required": true,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 86400
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem503"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v2/sessions/{sessionId}": {
+      "parameters": [
+        {
+          "name": "sessionId",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/Id"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getV2Session",
+        "summary": "Read the atomic v2 session representation",
+        "responses": {
+          "200": {
+            "description": "A coherent authorized queue snapshot.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              },
+              "ETag": {
+                "description": "Strong validator for the v2 session representation.",
+                "required": true,
+                "schema": {
+                  "$ref": "#/components/schemas/RevisionTag"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem400"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              },
+              "WWW-Authenticate": {
+                "description": "Bearer challenge.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "Bearer realm=\"cassist-local\""
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem401"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem403"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem404"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              },
+              "Retry-After": {
+                "description": "Minimum delay in seconds.",
+                "required": true,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 86400
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem429"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              },
+              "Retry-After": {
+                "description": "Minimum delay in seconds.",
+                "required": true,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 86400
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem503"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "playAtPosition",
+        "summary": "Accept one conditional queued start at an authorized position",
+        "responses": {
+          "200": {
+            "description": "Accepted intent only; not current presentation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              },
+              "ETag": {
+                "description": "Strong validator for the v2 session representation.",
+                "required": true,
+                "schema": {
+                  "$ref": "#/components/schemas/RevisionTag"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem400"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              },
+              "WWW-Authenticate": {
+                "description": "Bearer challenge.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "Bearer realm=\"cassist-local\""
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem401"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem403"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem404"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem409"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem412"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem413"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem415"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem428"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              },
+              "Retry-After": {
+                "description": "Minimum delay in seconds.",
+                "required": true,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 86400
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem429"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              },
+              "Retry-After": {
+                "description": "Minimum delay in seconds.",
+                "required": true,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 86400
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem503"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RevisionTag"
+            }
+          },
+          {
+            "name": "Engine-Instance",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Id"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/IdempotencyKey"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartCommand"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v2/sessions/{sessionId}/entries/{entryId}/start-options": {
+      "parameters": [
+        {
+          "name": "sessionId",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/Id"
+          }
+        },
+        {
+          "name": "entryId",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/Id"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getStartOptions",
+        "summary": "Read resume and optional chapter options for an exact queue entry",
+        "responses": {
+          "200": {
+            "description": "Short-lived proofs for the requested session entry.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PositionOptions"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem400"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              },
+              "WWW-Authenticate": {
+                "description": "Bearer challenge.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "Bearer realm=\"cassist-local\""
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem401"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem403"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem404"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              },
+              "Retry-After": {
+                "description": "Minimum delay in seconds.",
+                "required": true,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 86400
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem429"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              },
+              "Retry-After": {
+                "description": "Minimum delay in seconds.",
+                "required": true,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 86400
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem503"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Problem response; consult contract for replay and outcome reconciliation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not store the response.",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem409"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "chapterId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Id"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "security": [
+    {
+      "ControllerBearer": []
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "ControllerBearer": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "schemas": {
+      "Id": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])",
+        "maxLength": 64
+      },
+      "Cursor": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{1,128}(?![\\s\\S])",
+        "maxLength": 128
+      },
+      "RevisionTag": {
+        "type": "string",
+        "pattern": "^\"[A-Za-z0-9_-]{1,64}\"(?![\\s\\S])",
+        "maxLength": 66
+      },
+      "IdempotencyKey": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])",
+        "maxLength": 36
+      },
+      "Secret": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048](?![\\s\\S])",
+        "maxLength": 43
+      },
+      "Permission": {
+        "type": "string",
+        "enum": [
+          "read",
+          "control"
+        ]
+      },
+      "FeatureState": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64,
+        "pattern": "^[a-z][a-z0-9_]{0,63}(?![\\s\\S])",
+        "description": "Known: unsupported, unavailable, available. Treat other values as unsupported."
+      },
+      "Capabilities": {
+        "type": "object",
+        "required": [
+          "engineInstance",
+          "permission",
+          "playAtPosition"
+        ],
+        "properties": {
+          "engineInstance": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "permission": {
+            "$ref": "#/components/schemas/Permission"
+          },
+          "playAtPosition": {
+            "$ref": "#/components/schemas/FeatureState"
+          }
+        },
+        "additionalProperties": true
+      },
+      "QueueEntry": {
+        "type": "object",
+        "required": [
+          "id",
+          "sourceId"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "sourceId": {
+            "$ref": "#/components/schemas/Id"
+          }
+        },
+        "additionalProperties": true
+      },
+      "Session": {
+        "type": "object",
+        "required": [
+          "id",
+          "targetSetId",
+          "cursor",
+          "commandedState",
+          "activeEntryId",
+          "contentGeneration",
+          "controlAllowed",
+          "queue"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "targetSetId": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "cursor": {
+            "$ref": "#/components/schemas/Cursor"
+          },
+          "commandedState": {
+            "type": "string",
+            "enum": [
+              "stopped",
+              "playing",
+              "paused"
+            ]
+          },
+          "activeEntryId": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "contentGeneration": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "controlAllowed": {
+            "type": "boolean"
+          },
+          "queue": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QueueEntry"
+            },
+            "maxItems": 128
+          }
+        },
+        "additionalProperties": true,
+        "if": {
+          "properties": {
+            "commandedState": {
+              "const": "stopped"
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "activeEntryId": {
+              "type": "null"
+            },
+            "contentGeneration": {
+              "type": "null"
+            }
+          }
+        },
+        "else": {
+          "properties": {
+            "activeEntryId": {
+              "$ref": "#/components/schemas/Id"
+            },
+            "contentGeneration": {
+              "$ref": "#/components/schemas/Id"
+            }
+          }
+        }
+      },
+      "ChapterOption": {
+        "type": "object",
+        "required": [
+          "kind",
+          "markerId",
+          "positionMs",
+          "positionProof",
+          "expiresInMs"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "const": "chapter"
+          },
+          "markerId": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "positionMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "positionProof": {
+            "$ref": "#/components/schemas/Secret"
+          },
+          "expiresInMs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30000
+          }
+        },
+        "additionalProperties": false
+      },
+      "ResumeOption": {
+        "type": "object",
+        "required": [
+          "kind",
+          "basis",
+          "positionMs",
+          "positionProof",
+          "expiresInMs"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "const": "resume"
+          },
+          "basis": {
+            "type": "string",
+            "enum": [
+              "local_presentation",
+              "provider_checkpoint"
+            ]
+          },
+          "positionMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "positionProof": {
+            "$ref": "#/components/schemas/Secret"
+          },
+          "expiresInMs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30000
+          }
+        },
+        "additionalProperties": false
+      },
+      "PositionOption": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/ChapterOption"
+          },
+          {
+            "$ref": "#/components/schemas/ResumeOption"
+          }
+        ]
+      },
+      "PositionOptions": {
+        "type": "object",
+        "required": [
+          "sessionId",
+          "entryId",
+          "sessionRevision",
+          "engineInstance",
+          "options"
+        ],
+        "properties": {
+          "sessionId": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "entryId": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "sessionRevision": {
+            "$ref": "#/components/schemas/RevisionTag"
+          },
+          "engineInstance": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PositionOption"
+            },
+            "maxItems": 2
+          }
+        },
+        "additionalProperties": true
+      },
+      "StartCommand": {
+        "type": "object",
+        "required": [
+          "kind",
+          "entryId",
+          "positionProof"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "const": "playAtPosition"
+          },
+          "entryId": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "positionProof": {
+            "$ref": "#/components/schemas/Secret"
+          }
+        },
+        "additionalProperties": false
+      },
+      "StartReceipt": {
+        "type": "object",
+        "required": [
+          "sessionId",
+          "revision",
+          "cursor",
+          "entryId",
+          "contentGeneration",
+          "state"
+        ],
+        "properties": {
+          "sessionId": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "revision": {
+            "$ref": "#/components/schemas/RevisionTag"
+          },
+          "cursor": {
+            "$ref": "#/components/schemas/Cursor"
+          },
+          "entryId": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "contentGeneration": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "state": {
+            "type": "string",
+            "const": "accepted"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Problem400": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "title",
+          "status"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "/problems/invalid_request"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "enum": [
+              "Invalid request"
+            ]
+          },
+          "status": {
+            "type": "integer",
+            "enum": [
+              400
+            ]
+          }
+        }
+      },
+      "Problem401": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "title",
+          "status"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "/problems/unauthenticated"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "enum": [
+              "Unauthenticated"
+            ]
+          },
+          "status": {
+            "type": "integer",
+            "enum": [
+              401
+            ]
+          }
+        }
+      },
+      "Problem403": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "title",
+          "status"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "/problems/forbidden"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "enum": [
+              "Forbidden"
+            ]
+          },
+          "status": {
+            "type": "integer",
+            "enum": [
+              403
+            ]
+          }
+        }
+      },
+      "Problem404": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "title",
+          "status"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "/problems/not_found"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "enum": [
+              "Not found"
+            ]
+          },
+          "status": {
+            "type": "integer",
+            "enum": [
+              404
+            ]
+          }
+        }
+      },
+      "Problem409": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "title",
+          "status"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "/problems/idempotency_conflict",
+              "/problems/invalid_state",
+              "/problems/capability_unsupported",
+              "/problems/engine_instance_changed",
+              "/problems/position_proof_invalid",
+              "/problems/selection_changed",
+              "/problems/position_evidence_changed"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "enum": [
+              "Idempotency key conflict",
+              "Invalid state",
+              "Capability unsupported",
+              "Engine instance changed",
+              "Position proof invalid",
+              "Selection changed",
+              "Position evidence changed"
+            ]
+          },
+          "status": {
+            "type": "integer",
+            "enum": [
+              409
+            ]
+          }
+        },
+        "not": {
+          "anyOf": [
+            {
+              "properties": {
+                "type": {
+                  "const": "/problems/idempotency_conflict"
+                },
+                "title": {
+                  "not": {
+                    "const": "Idempotency key conflict"
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": {
+                  "const": "/problems/invalid_state"
+                },
+                "title": {
+                  "not": {
+                    "const": "Invalid state"
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": {
+                  "const": "/problems/capability_unsupported"
+                },
+                "title": {
+                  "not": {
+                    "const": "Capability unsupported"
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": {
+                  "const": "/problems/engine_instance_changed"
+                },
+                "title": {
+                  "not": {
+                    "const": "Engine instance changed"
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": {
+                  "const": "/problems/position_proof_invalid"
+                },
+                "title": {
+                  "not": {
+                    "const": "Position proof invalid"
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": {
+                  "const": "/problems/selection_changed"
+                },
+                "title": {
+                  "not": {
+                    "const": "Selection changed"
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": {
+                  "const": "/problems/position_evidence_changed"
+                },
+                "title": {
+                  "not": {
+                    "const": "Position evidence changed"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "Problem412": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "title",
+          "status"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "/problems/stale_revision"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "enum": [
+              "Stale revision"
+            ]
+          },
+          "status": {
+            "type": "integer",
+            "enum": [
+              412
+            ]
+          }
+        }
+      },
+      "Problem413": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "title",
+          "status"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "/problems/body_too_large"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "enum": [
+              "Body too large"
+            ]
+          },
+          "status": {
+            "type": "integer",
+            "enum": [
+              413
+            ]
+          }
+        }
+      },
+      "Problem415": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "title",
+          "status"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "/problems/unsupported_media_type"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "enum": [
+              "Unsupported media type"
+            ]
+          },
+          "status": {
+            "type": "integer",
+            "enum": [
+              415
+            ]
+          }
+        }
+      },
+      "Problem428": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "title",
+          "status"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "/problems/precondition_required"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "enum": [
+              "Precondition required"
+            ]
+          },
+          "status": {
+            "type": "integer",
+            "enum": [
+              428
+            ]
+          }
+        }
+      },
+      "Problem429": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "title",
+          "status"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "/problems/rate_limited",
+              "/problems/replay_capacity",
+              "/problems/proof_capacity"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "enum": [
+              "Rate limited",
+              "Replay capacity",
+              "Proof capacity"
+            ]
+          },
+          "status": {
+            "type": "integer",
+            "enum": [
+              429
+            ]
+          }
+        },
+        "not": {
+          "anyOf": [
+            {
+              "properties": {
+                "type": {
+                  "const": "/problems/rate_limited"
+                },
+                "title": {
+                  "not": {
+                    "const": "Rate limited"
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": {
+                  "const": "/problems/replay_capacity"
+                },
+                "title": {
+                  "not": {
+                    "const": "Replay capacity"
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": {
+                  "const": "/problems/proof_capacity"
+                },
+                "title": {
+                  "not": {
+                    "const": "Proof capacity"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "Problem503": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "title",
+          "status"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "/problems/unavailable",
+              "/problems/write_in_flight"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "enum": [
+              "Unavailable",
+              "Write in flight"
+            ]
+          },
+          "status": {
+            "type": "integer",
+            "enum": [
+              503
+            ]
+          }
+        },
+        "not": {
+          "anyOf": [
+            {
+              "properties": {
+                "type": {
+                  "const": "/problems/unavailable"
+                },
+                "title": {
+                  "not": {
+                    "const": "Unavailable"
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": {
+                  "const": "/problems/write_in_flight"
+                },
+                "title": {
+                  "not": {
+                    "const": "Write in flight"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}
