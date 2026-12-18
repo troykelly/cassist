@@ -85,8 +85,16 @@ fn read_frame(parent: &mut UnixStream) -> Zeroizing<Vec<u8>> {
     bytes
 }
 
-fn begin(parent: &mut UnixStream, boot: &[u8]) {
-    parent.write_all(boot).unwrap();
+fn send_boot(parent: &mut UnixStream, boot: &[u8], reservation: TcpListener) {
+    let (last, prefix) = boot.split_last().unwrap();
+    parent.write_all(prefix).unwrap();
+    // Match the Linux fixture's narrow reservation handoff window.
+    drop(reservation);
+    parent.write_all(std::slice::from_ref(last)).unwrap();
+}
+
+fn begin(parent: &mut UnixStream, boot: &[u8], reservation: TcpListener) {
+    send_boot(parent, boot, reservation);
     assert!(*read_frame(parent) == [0x80]);
 }
 
@@ -101,17 +109,19 @@ fn issue(parent: &mut UnixStream) -> (Vec<u8>, Value) {
 }
 
 fn launch() -> (Peer, UnixStream, Process) {
-    let (peer, boot) = provision(reserve());
+    let reservation = reserve();
+    let (peer, boot) = provision(reservation.local_addr().unwrap());
     let (mut parent, child) = start();
-    begin(&mut parent, &boot);
+    begin(&mut parent, &boot, reservation);
     (peer, parent, child)
 }
 
 #[test]
 fn socket_child_pins_pairs_reads_wss_revokes_and_restarts() {
-    let (peer, boot) = provision(reserve());
+    let reservation = reserve();
+    let (peer, boot) = provision(reservation.local_addr().unwrap());
     let (mut parent, child) = start();
-    begin(&mut parent, &boot);
+    begin(&mut parent, &boot, reservation);
     let (id, pending) = issue(&mut parent);
     let (_, pending_on_restart) = issue(&mut parent);
     let (_, grant) = issue(&mut parent);
@@ -156,7 +166,7 @@ fn socket_child_pins_pairs_reads_wss_revokes_and_restarts() {
 
     // Fresh instance, same TLS identity: no old credentials recover.
     let (mut parent, child) = start();
-    begin(&mut parent, &boot);
+    begin(&mut parent, &boot, TcpListener::bind(peer.address).unwrap());
     assert_eq!(peer.request(&auth, &[]).status, 401);
     let body = pairing(&pending_on_restart, NONCE);
     assert_eq!(peer.request(&pair_head(body.len()), &body).status, 403);
@@ -194,10 +204,11 @@ fn socket_child_rejects_wrong_descriptors_and_invalid_scope() {
     assert!(!spawn(tcp.into()).wait().success());
     drop(other);
 
-    let addr = reserve();
+    let reservation = reserve();
+    let addr = reservation.local_addr().unwrap();
     let (_, bad_boot) = provisioning(addr, &format!("https://{addr}"), "different.example");
     let (mut parent, child) = start();
-    parent.write_all(&bad_boot).unwrap();
+    send_boot(&mut parent, &bad_boot, reservation);
     assert!(!child.wait().success());
     assert_closed(addr);
 }
@@ -224,7 +235,8 @@ fn socket_child_closes_on_parent_loss_or_partial_input() {
 
 #[test]
 fn socket_child_times_out_on_undrained_reply() {
-    let (peer, boot) = provision(reserve());
+    let reservation = reserve();
+    let (peer, boot) = provision(reservation.local_addr().unwrap());
     let (mut parent, child_endpoint) = UnixStream::pair().unwrap();
     parent
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -234,7 +246,7 @@ fn socket_child_times_out_on_undrained_reply() {
         .unwrap();
     let mut fill = child_endpoint.try_clone().unwrap();
     let child = spawn(child_endpoint.into());
-    begin(&mut parent, &boot);
+    begin(&mut parent, &boot, reservation);
     fill.set_nonblocking(true).unwrap();
     let fill_started = Instant::now();
     for chunk in [&[0; 4096][..], &[0][..]] {

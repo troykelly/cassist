@@ -74,6 +74,11 @@ outrank authenticated local WSS. Remote app sockets must use Durable Object
 hibernation, so correctness must survive loss of every in-memory session map.
 HTTP resource contracts do not authorise an alternate app transport.
 
+The [tenant remote authority ADR](tenant-remote-authority.md) places verified
+tenant entitlement and the actual remote socket release in one physical owner,
+with independently fenced logical registrations. This does not change the
+local-first route or permit a shared engine identity.
+
 ## Reliability and cost gate
 
 Compare identical builds/workloads with one, two and many sinks, shared vs distinct

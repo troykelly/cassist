@@ -16,17 +16,24 @@ The object port exposes `putOnce(path, envelope, {ifAbsent:true,signal}) → com
 ## Optional headless scheduled lifecycle
 
 `ArtworkIndex(storage, alarm)` opts into an owner-local lifecycle. The trusted
-port has `transactionSync(fn)`, `peek()` and `replace(absoluteMsOrNull)`; it
+port has `transactionSync(fn)`, `peekPending()` and `replace(absoluteMsOrNull)`; it
 **must** durably commit or roll back the SQLite statements and alarm intent
 together. The local test uses an actual SQLite alarm row in the same savepoint.
 No Worker `setAlarm` binding or claim about atomic provider alarm semantics is
-made. A non-atomic adapter, stale independently writable projection or detached
+made. `peekPending()` exposes only a durable **unconsumed** wake. Its exact
+delivery consumes that wake in the same serialization order as the SQL/port
+transaction, before the handler starts. A duplicate or replay cannot clear a
+newer wake, even if its timestamp is the same; completion of an older handler
+does not clear or rewrite newer pending intent. A callback's timestamp is not
+pending intent. A non-atomic adapter, stale independently writable projection or detached
 best-effort alarm write would be incorrect and is not supported. The owner
 must prove lifecycle delivery/retry after crash and externally fence the
 namespace on restore. The trusted provisioning path runs `initializeLifecycle`
-once for a verified virgin, empty owner following index initialization; never
-infer virgin status from missing SQL or switch live owners between modes. No
-constructor/wake DDL or automatic repair of lost lifecycle work. Existing
+once for a verified virgin, empty owner **instead of** `initialize`; never
+infer virgin status from missing SQL or switch live owners between modes. The
+scheduled schema uses distinct descriptor/budget names and refuses provisioning
+over any existing artwork schema, including the earlier separate work-table prototype.
+No constructor/wake DDL or automatic repair of lost lifecycle work. Existing
 unscheduled fixtures keep their legacy interface; do not mix scheduled and
 legacy handles over the same database.
 
@@ -50,9 +57,17 @@ committed object is first retired and its next retry deadline durably armed
 before awaiting DELETE; the retry delay starts at six seconds (longer than
 the local wait) and doubles to a five-minute cap. Expected unknown/failed
 deletions don't throw away this deadline or block other candidates. Runtime
-delivery consumes an alarm, and an unexpected failure before a reconciled
+delivery consumes its own alarm; an unexpected failure before a reconciled
 claim must be retried or recovered by the qualified alarm runtime, never
-acknowledged as progress. Cancellation, early/duplicate delivery and concurrent
+acknowledged as progress. A retry of that event does not consume another alarm.
+Claim reconciliation can keep an existing unconsumed wake when both it and the
+next eligible head are already due at the trusted sample. Only relative ordering
+among overdue times is relaxed; a consumed wake, empty queue or future deadline
+still reconciles exactly. No scan, added alarm read or changed wait limit.
+The synthetic test with three distinct deadlines due in one delivery observes
+two versus three claim replacements; equal deadlines or an isolated successful
+claim save none. This is a workload-dependent local port operation count, not
+provider billing or retry qualification. Cancellation, early/duplicate delivery and concurrent
 owner mutations are not deletion receipts. Only exact definitely-absent
 acknowledgement under a fresh owner fence refunds bytes and object count.
 No stale-generation receipt operates on a new attempt. State-0 due/stale
@@ -62,17 +77,25 @@ writer with definitive quiescence evidence may retire that exact row or prove
 no write; a restarted writer cannot assume it. No HEAD, LIST, or PUT retry.
 
 Cost statement model (excludes owner authentication, actual provider metadata
-charges and the alarm port's own transaction operations): reservation adds
-one work-row INSERT and its active partial index entry, one alarm comparison
-and a write only if earlier; equal-expiry publish adds one exact work SELECT,
-not an index rewrite; shorter publish adds one work UPDATE and index-key
-change. Invalidation adds one bounded head query + alarm comparison, not a
-table rewrite. Each delete claim reads budget, the three indexed heads
-(one UNION statement), and exact descriptor, updates work retry (and retires
-state 1 once), then checks the three heads to reconcile the alarm. Exact refund
-deletes work in addition to descriptor/budget writes, then reads budget and
-recomputes the heads only if the removed entry could be earliest. A final
-no-work claim can read budget + heads once, but
+charges and the alarm port's own transaction operations): the descriptor holds
+the active eligibility bit and nullable retry fields, eliminating the separate
+work row. Reservation adds one active partial index entry, one alarm comparison
+and a write only if earlier; equal-expiry publish neither reads a work row nor
+rewrites the deadline indexes (verified by SQLite EXPLAIN's write opcodes);
+shorter publish changes the descriptor's deadline keys. Invalidation adds one
+bounded head query + alarm comparison, not a table rewrite. Each delete claim
+reads budget, the three indexed heads (one UNION statement), and exact descriptor,
+updates retirement and retry in one descriptor mutation, then checks the heads
+to reconcile the alarm. Exact refund removes the descriptor and its index entries,
+then reads budget and recomputes the heads only if the removed entry could be earliest.
+The all-state covering enumeration index stays: existing bounded `cleanupPage`
+and `nextExpiry` retain diagnostic semantics including quarantine/retired rows,
+not alarm eligibility. Per successful equal-TTL fill and eventual successful
+expiry delete the integrated SQLite fixture observes seven descriptor/budget
+mutation statements versus ten in the former separate work-table model (three
+million fewer per million such fills); active/retry index transitions remain
+necessary. No claim of provider billable row savings; no batching in this change.
+A final no-work claim can read budget + heads once, but
 does not write/re-arm an unchanged alarm. No empty sweep or idle cadence:
 when no schedulable rows remain, the alarm is null even if quarantine remains.
 Physical cleanup outage may exceed the strict 15-minute serve deadline;

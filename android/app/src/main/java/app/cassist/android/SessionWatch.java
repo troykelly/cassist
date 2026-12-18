@@ -51,8 +51,9 @@ final class SessionWatch {
     private final LibraryBrowse library = new LibraryBrowse(new LibraryBrowse.Transport() {
         @Override public CompletableFuture<Map<String, Object>> send(LibraryBrowse.Request request) { return browse(request); }
         @Override public void cancel() { cancelBrowse(); }
-    });
-    private boolean libraryReady, retired;
+    }, this::libraryLeaseLive);
+    private boolean libraryReady;
+    private volatile boolean retired;
     private boolean commandsAvailable, commandsReady;
     private Detail currentDetail;
     private String blockedRevision;
@@ -73,6 +74,7 @@ final class SessionWatch {
     }
 
     LibraryBrowse library() { return library; }
+    private boolean libraryLeaseLive() { return !retired && socket.isOpen() && live.getAsBoolean(); }
     CompletableFuture<Boolean> libraryAvailability() { return libraryAvailability.thenApply(available -> available); }
     private static final class Watch {
         final String id, session;
@@ -138,6 +140,7 @@ final class SessionWatch {
         for (Object state : features.values()) string(state, "[a-z][a-z0-9_]{0,63}");
         boolean watch = consumer != null && echo && "available".equals(features.get("sessionWatch"));
         boolean browse = "available".equals(features.get("providerLibrary"));
+        library.admitAudioDetail(browse && socket.audioDetailEcho() && "available".equals(features.get("libraryAudioDetail")));
         commandsAvailable = watch && socket.commandsEcho() && "control".equals(capabilities.get("permission"))
                 && "available".equals(features.get("sessionCommands")) && "available".equals(features.get("queueEditing"));
         if (!watch && !browse) throw new End("capability_unsupported");
@@ -210,7 +213,7 @@ final class SessionWatch {
     // One request credit (even if the peer permits more). No queued provider work; a second intent is refused.
     private CompletableFuture<Map<String, Object>> browse(LibraryBrowse.Request request) {
         synchronized (transmit) {
-            if (!libraryReady || retired || pending != null || requestId == MAX_SEQUENCE) {
+            if (!libraryReady || retired || !socket.isOpen() || !live.getAsBoolean() || pending != null || requestId == MAX_SEQUENCE) {
                 var refused = new CompletableFuture<Map<String, Object>>();
                 refused.completeExceptionally(new End("unavailable")); return refused;
             }
@@ -218,7 +221,10 @@ final class SessionWatch {
             pending = job;
             job.expiry = socket.expireAfter(5_000);
             writer.execute(() -> {
-                synchronized (transmit) { if (retired || pending != job) return; }
+                synchronized (transmit) {
+                    if (retired || pending != job) return;
+                    if (!live.getAsBoolean() || !socket.isOpen()) { socket.close(); return; }
+                }
                 try { sendRequest(job.id, request.op(), request.body()); }
                 catch (IOException failure) { socket.close(); }
             });

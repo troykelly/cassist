@@ -47,6 +47,15 @@ impl Process {
         self.0.stdin.as_mut().unwrap().write_all(data).unwrap();
     }
     #[cfg(target_os = "linux")]
+    fn send_boot(&mut self, frame: &[u8], reservation: TcpListener) {
+        let (last, prefix) = frame.split_last().unwrap();
+        self.send(prefix);
+        // The child cannot bind before the complete frame arrives. Keep the
+        // port through provisioning and spawn; close-to-child-bind can still race.
+        drop(reservation);
+        self.send(std::slice::from_ref(last));
+    }
+    #[cfg(target_os = "linux")]
     fn receive(&mut self) -> Zeroizing<Vec<u8>> {
         let fd = self
             .0
@@ -109,11 +118,8 @@ fn pack(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend(u16::try_from(bytes.len()).unwrap().to_be_bytes());
     out.extend(bytes);
 }
-fn reserve() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
+fn reserve() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").unwrap()
 }
 fn provisioning(address: SocketAddr, origin: &str, san: &str) -> (Peer, Zeroizing<Vec<u8>>) {
     let (leaf, key) = keypair(san);
@@ -135,15 +141,16 @@ fn provision(address: SocketAddr) -> (Peer, Zeroizing<Vec<u8>>) {
 }
 #[cfg(target_os = "linux")]
 fn launch() -> (Peer, Process) {
-    let (peer, boot) = provision(reserve());
-    let child = start(&boot);
+    let reservation = reserve();
+    let (peer, boot) = provision(reservation.local_addr().unwrap());
+    let child = start(&boot, reservation);
     (peer, child)
 }
 
 #[cfg(target_os = "linux")]
-fn start(boot: &[u8]) -> Process {
+fn start(boot: &[u8], reservation: TcpListener) -> Process {
     let mut child = Process::new();
-    child.send(boot);
+    child.send_boot(boot, reservation);
     assert_eq!(*child.receive(), [0x80]);
     child
 }
@@ -224,18 +231,17 @@ fn child_refuses_absent_invalid_or_stalled_authority() {
     let mut child = Process::new();
     child.send(&[0]); // no EOF: deadline, not pipe close, must wake
     assert!(!child.wait().success());
-    let addr = reserve();
-    for (bind, origin, san) in [
-        (addr, format!("https://{addr}"), "different.example"),
-        (
-            SocketAddr::from(([0, 0, 0, 0], addr.port())),
-            format!("https://{addr}"),
-            "127.0.0.1",
-        ),
-    ] {
-        let (_, boot) = provisioning(bind, &origin, san);
+    for wildcard in [false, true] {
+        let reservation = reserve();
+        let addr = reservation.local_addr().unwrap();
+        let (bind, san) = if wildcard {
+            (SocketAddr::from(([0, 0, 0, 0], addr.port())), "127.0.0.1")
+        } else {
+            (addr, "different.example")
+        };
+        let (_, boot) = provisioning(bind, &format!("https://{addr}"), san);
         let mut child = Process::new();
-        child.send(&boot);
+        child.send_boot(&boot, reservation);
         assert!(!child.wait().success());
         assert_closed(addr);
     }
@@ -281,8 +287,9 @@ fn child_stops_on_either_parent_pipe_loss_and_body_stall() {
 #[cfg(target_os = "linux")]
 #[test]
 fn child_restart_invalidates_unrevoked_grants_and_bearers() {
-    let (peer, boot) = provision(reserve());
-    let mut child = start(&boot);
+    let reservation = reserve();
+    let (peer, boot) = provision(reservation.local_addr().unwrap());
+    let mut child = start(&boot, reservation);
     let (_, old) = issue(&mut child);
     let (_, pending) = issue(&mut child);
     let frame = pairing(&old, NONCE);
@@ -293,7 +300,7 @@ fn child_restart_invalidates_unrevoked_grants_and_bearers() {
     drop(child.0.stdin.take());
     assert!(child.wait().success());
     assert_closed(peer.address);
-    let mut child = start(&boot);
+    let mut child = start(&boot, TcpListener::bind(peer.address).unwrap());
     assert_eq!(peer.request(&auth, &[]).status, 401);
     let frame = pairing(&pending, NONCE);
     assert_eq!(peer.request(&pair_head(frame.len()), &frame).status, 403);
@@ -304,7 +311,8 @@ fn child_restart_invalidates_unrevoked_grants_and_bearers() {
 #[cfg(target_os = "linux")]
 #[test]
 fn child_abandons_undrained_reply() {
-    let (peer, boot) = provision(reserve());
+    let reservation = reserve();
+    let (peer, boot) = provision(reservation.local_addr().unwrap());
     let (recv, send) = io::pipe().unwrap();
     let fill = send.as_fd().try_clone_to_owned().unwrap();
     let mut child = Process(
@@ -314,7 +322,7 @@ fn child_abandons_undrained_reply() {
             .spawn()
             .unwrap(),
     );
-    child.send(&boot);
+    child.send_boot(&boot, reservation);
     let fd = recv.as_fd().try_clone_to_owned().unwrap();
     tokio::runtime::Builder::new_current_thread()
         .enable_io()

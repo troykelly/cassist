@@ -5,6 +5,7 @@ Every comparison is a separate account counterfactual, not an additive saving.
 """
 from decimal import Decimal
 from browse import browse_scenarios
+from lifecycle import lifecycle_scenarios
 from model import estimate, RATES, first_penny
 
 
@@ -86,7 +87,7 @@ if __name__ == "__main__":
         delta = None if before.total is None or after.total is None else before.total - after.total
         print(f"{name}: {usd(before.total)} -> {usd(after.total)}; saving {usd(delta)}")
     print("\nLanded operation shape; partial counterfactual projections (not bills):")
-    for case in browse_scenarios():
+    for case in (*browse_scenarios(), *lifecycle_scenarios()):
         if case.comparison is None:
             print(f"{case.name}: {usd(case.before.total)}")
         else:
