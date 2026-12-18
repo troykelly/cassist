@@ -4,6 +4,7 @@ from fractions import Fraction as F
 
 from model import estimate, first_penny
 from scenarios import comparisons
+from browse import accounting, browse_scenarios
 
 
 class PricingTests(unittest.TestCase):
@@ -91,6 +92,42 @@ class PricingTests(unittest.TestCase):
             estimate("free", [{}], [{}, {}])
         with self.assertRaises(ValueError):
             estimate("other", [{}])
+
+    def test_local_counts_are_not_provider_rows(self):
+        usage = accounting(cold=1, warm=1, upgrades=2, cold_authority_loads=1,
+                           authority_updates=1, outbound_frames=7)
+        self.assertEqual((usage.select_statements, usage.search_probes,
+                          usage.write_operations), (13, 18, 11))
+        self.assertEqual(usage.modeled_units, {
+            "worker_requests": 2, "do_http_rpc_alarms": 2,
+            "do_ws_incoming": 7, "do_ws_outgoing": 7, "r2_a": 1, "r2_b": 1,
+        })
+        self.assertNotIn("do_rows_read", usage.modeled_units)
+        self.assertNotIn("do_rows_written", usage.modeled_units)
+        denial = accounting(denied_before_authority=3, outbound_frames=3)
+        self.assertEqual((denial.select_statements, denial.search_probes, denial.write_operations), (0, 0, 0))
+        self.assertEqual(denial.modeled_units["do_ws_incoming"], 3)
+        self.assertEqual(denial.modeled_units["worker_requests"], 0)
+        idle = accounting()
+        self.assertEqual(set(idle.modeled_units.values()), {0})
+        with self.assertRaises(ValueError):
+            accounting(cold=-1)
+
+    def test_actual_shape_projections_and_index_tradeoff(self):
+        cases = {case.name: case for case in browse_scenarios()}
+        session = cases["Stable established browse (partial)"]
+        self.assertEqual(session.before.lines["r2_b"], F("0.72"))
+        self.assertNotIn("r2_a", session.before.lines)
+        self.assertNotIn("worker_requests", session.before.lines)
+        self.assertEqual(session.before.lines["do_requests"], F("0.15"))
+        ledger = cases["Quota mutations at modeled row parity"]
+        self.assertEqual((ledger.before.total, ledger.comparison.total), (10, 5))
+        index = cases["Cleanup index read/write tradeoff"]
+        self.assertEqual(index.before.total - index.comparison.total, F("-0.985"))
+        packed = cases["Packed versus timestamp-indexed quota trace"]
+        self.assertEqual(packed.before.total - packed.comparison.total, F("0.056"))
+        authority = cases["Authority churn at modeled row parity"]
+        self.assertEqual(authority.before.lines["do_rows_written"], F("0.03"))
 
     def test_scenario_witnesses(self):
         cases = {name: (before.total, after.total) for name, before, after in comparisons()}

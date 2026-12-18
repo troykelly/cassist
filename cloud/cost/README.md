@@ -1,10 +1,11 @@
 # Cloudflare cost audit and regression model
 
-**No production savings established.** At audit bases `4704cce` and `571ef45`, the tracked cloud
-code is pure policy, not deployed traffic. The latter also contains the shared
-[app wire contract](../../api/app-wire/README.md) and
-[event-driven routing requirements](../../docs/ws-routing.md), not a runtime. This review counts repository behavior,
-not account resources, invoices or usage. Nothing here provisions or deploys.
+**No production savings established.** The original audit at `4704cce` and
+`571ef45` covered pure policy. At the refreshed base `7707413` (including
+#123 and #126), the repository also has headless WSS authority, real local
+SQLite caching and tenant-quota composition. No Cloudflare Worker entry point,
+binding, deployed service, account resource, or provider billing data is
+established. This review does not provision or deploy.
 
 ## Inventory and decisions
 
@@ -12,24 +13,25 @@ not account resources, invoices or usage. Nothing here provisions or deploys.
 | --- | --- |
 | Landing, static Cast receiver code | [Landing](../landing/README.md) and [receiver instructions](../../receiver/AGENTS.md); no hosted build or configuration at baseline. Serve immutable public assets directly, not through Worker middleware, SSR or Worker Cache. Public static files are distinct from protected assets. No separate paid CDN or image pipeline just to serve these files. Measure route matches and charged invocations. |
 | Customer, management, support, DNS | [Customer](../customer/README.md), [management](../management/README.md), [support](../support/README.md); placeholders, not live backends. Use static shells where possible; keep staff/account actions dynamic and authorised. Do not charge guessed zone plans, domains, seats or subscriptions to the model. |
-| Control and connectivity | [Admission policy](../backend/remote-control/README.md) only: no connector, queue, Worker entry point, DO, alarms or deployed state. Use authenticated outbound WSS, DO hibernation, bounded event-driven handoff and backoff; no idle timers, periodic writes, remote mirror of LAN polling, unfenced replay or catch-up loops. Coalesce only superseded display observations, never commands or security changes. One authoritative transaction for durable admission; preserve a fresh check on dispatch. Service bindings can avoid a public HTTP hop but not CPU, DO or database fees. |
-| LAN | [Architecture](../../docs/architecture.md#trust-boundary) keeps local/offline playback and control independent of registration and billing. Existing LAN polling on the separate Android workstream is real client work, not billed Cloudflare traffic. Do not extrapolate it as existing cloud waste. No cloud playback, including on failure. |
+| Control and connectivity | [Admission policy](../backend/remote-control/README.md) and [headless hibernatable WSS relay with SQLite authority](../backend/remote-browse-wss/README.md); only capabilities are dispatched by that relay. No production connector, Worker entry point, bound DO, alarms or deployed state. Use authenticated outbound WSS, DO hibernation, bounded event-driven handoff and backoff; no idle timers, periodic writes, remote mirror of LAN polling, unfenced replay or catch-up loops. Coalesce only superseded display observations, never commands or security changes. One authoritative transaction for durable admission; preserve a fresh check on dispatch. Service bindings can avoid a public HTTP hop but not CPU, DO or database fees. |
+| LAN | [Architecture](../../docs/architecture.md#trust-boundary) keeps local/offline playback and control independent of registration and billing. The landed [Android route policy](../../android/routing.md) preserves healthy remote WSS across unsuccessful local probes; local-only work is not billed Cloudflare traffic. Do not extrapolate it as existing cloud waste. No cloud playback, including on failure. |
 | Diagnostics | [Telemetry](../telemetry/README.md) is a pure validator and local opt-in gate; no endpoint, cloud writes or retained data. Keep diagnostics opt-in independent; retain no ingress body, request metadata or raw reports. For future non-sensitive service observability, drop benign invocation logs or sample where permitted, preserve required security/release audit evidence, and do not ship identical events twice. |
-| Paid catalogue and artwork | [Protected browse](../../docs/remote-browse.md) is required but not implemented at this baseline. No R2 bucket, storage binding, SQL schema, index or lifecycle job. Admit only visible items, using a bounded private encrypted cache; no preloading, public links, client persistence, or cross-viewer reuse. One conditional **design option** is a single private GET rather than HEAD+GET, with fresh authority/engine checks before decryption and release; cold misses can themselves consume a GET. Cancel or deny on stale authority. Preserve nonce/digest, ownership copies and image validation. Show bounded placeholders on failures, never a relay fallback. |
-| State and quotas | No actual writes, retained objects, scans or quota operations to remove. Test targeted indexed reads and purge keys at realistic cardinality, including extra index writes; avoid no-op writes and per-request bucket LIST or quota scans. A soft abuse filter cannot replace authoritative hard reservations. Logical expiry and revocation fence reads independently of asynchronous purge; verify purge and retry idempotently. [R2 lifecycle](https://developers.cloudflare.com/r2/buckets/object-lifecycles/) is a backstop, not the minute-scale authority check. No extra backup copies of protected objects. |
+| Paid catalogue and artwork | [Protected browse](../../docs/remote-browse.md) is required; [headless composition](../backend/artwork-composition/README.md) implements gate, encrypted storage and tenant metering over real local SQLite and synthetic object/authority ports. No R2 binding or lifecycle job. Admit only visible items, using a bounded private encrypted cache; no preloading, public links, client persistence, or cross-viewer reuse. The composition already uses one exact private GET rather than HEAD+GET on a warm path, and a conditional PUT on successful cold fill. This is observed in synthetic ports, not R2. Preserve fresh authority/engine checks before decryption and release. Cancel or deny on stale authority. Preserve nonce/digest, ownership copies and image validation. Show bounded placeholders on failures, never a relay fallback. |
+| State and quotas | [SQLite index](../backend/artwork-index/README.md) and [packed tenant quota](../backend/browse-quota/README.md) have real local statements, query plans and mutation counts; provider row meters and physical retention are not yet measured. Test targeted indexed reads and purge keys at realistic cardinality, including extra index writes; avoid no-op writes and per-request bucket LIST or quota scans. A soft abuse filter cannot replace authoritative hard reservations. Logical expiry and revocation fence reads independently of asynchronous purge; verify purge and retry idempotently. [R2 lifecycle](https://developers.cloudflare.com/r2/buckets/object-lifecycles/) is a backstop, not the minute-scale authority check. No extra backup copies of protected objects. |
 | Stripe and email | [Hosted scope](../../docs/README.md#hosted-scope) requires both; no handlers, webhook retries or sending adapter present. Verify signatures against the raw body, dedupe verified event IDs durably, write changed entitlement atomically and reconcile out-of-order events. Do not query Stripe per frame or use stale entitlement. Use Email Routing and Email Sending only for necessary mail, with idempotent send tracking where architecture permits; routing-triggered Worker compute is separate. Stripe prices depend on region/contract and are not Cloudflare costs. |
 | Future Android video previews | Required Cloudflare MoQ only when qualified; no deployed relay or retained publisher. [MoQ beta terms](https://developers.cloudflare.com/moq/) do not establish production pricing or usable cache/purge semantics. Exclude from the dollar total, not an assumed zero budget. Local Cast video is direct LAN only. Stream, generic media CDN, Images transformations, external sinks and Containers are not selected in this audit. |
 | Release and environments | Only [scaffold CI](../../.github/workflows/scaffold.yml) is tracked; no deployable target here. Preview and production remain isolated. If they share a billing account, pool usage once; if they use separate accounts, model each, including each applicable fixed plan. Do not consolidate authority or bypass [release policy](../../docs/releases.md) to save money. |
 
-**What was measured:** On this baseline the [control benchmark](../backend/remote-control/policy.bench.mts)
+**Original measured policy baseline:** At `4704cce` the [control benchmark](../backend/remote-control/policy.bench.mts)
 ran 200,000 calls per case after 20,000 warmups, Node 26.15.1 on Linux arm64:
 about 958 ns CPU for a 248-byte canonical command, about 3 ns for the 257-byte
 reject. The [tests](../backend/remote-control/policy.test.mts) verify invalid
 frames do not start storage work and replay does not admit a second command.
 These are real local checks of avoidance already present, not Worker CPU billing,
-network, persistence or savings from a deployed change. No running idle bill,
-query scans or request-logging baseline was available to remove. Do not add a
-runtime just to turn a projection into a code change.
+network, persistence or savings from a deployed change. The refresh also ran all
+84 cloud Node tests; the actual local SQLite probe and composition accounting are
+summarized below. No running idle bill or actual billed query scans were
+available to remove.
 
 ## Run offline
 
@@ -123,16 +125,16 @@ sampling. Do not add up storage byte snapshots to ingestion bytes.
 | --- | ---: | ---: |
 | LAN only (no Worker, storage or telemetry) | $0.00 → $0.00 | $0.00 |
 | 100 idle registered engines, one socket each, pinned DO vs hibernatable DO | $417.50 → $5.00 | $412.50 |
-| Small paid remote, 2k commands/day, assumed event-driven both ways | $5.00 → $5.00 | $0.00 |
+| Small hypothetical HTTP remote, 2k commands/day | $5.00 → $5.00 | $0.00 |
 | Growth sensitivity, 2M commands/day, public extra Worker hop vs service binding | $62.70 → $44.70 | $18.00 |
 | 100 stable off-network app-engine connections; local reprobes no longer trigger remote reconnects | $5.45 → $5.00 | $0.45 |
 | Free burst, 80k real + 40k avoidable requests same UTC day vs 80k alone | exceeds 100k → $0.00 | availability, not USD |
-| High artwork traffic, 400k lookups/day, 10% fills, no extra HEAD | $17.54 → $13.22 | $4.32 |
+| Hypothetical HTTP artwork traffic, 400k lookups/day, 10% fills, no extra HEAD | $17.54 → $13.22 | $4.32 |
 | Independent storage sensitivity: 20 → 12 GB daily peak, same operations | $5.15 → $5.03 | $0.12 |
 | 1M queries/day, 2,000 scanned rows vs 1; include extra index writes | $40.00 → $5.00 | $35.00 |
 | Non-sensitive logs, 75 GB → 15 GB/cycle, seven-day retention | $12.00 → $5.00 | $7.00 |
 
-The [fixture](scenarios.py) exposes the unmeasured assumptions, including CPU,
+The generic architecture [fixture](scenarios.py) exposes the unmeasured assumptions, including CPU,
 IO/DO wall time, mutation counts and data size. These are sensitivity cases, not
 traffic forecasts or additive savings. Each comparison varies one architecture
 choice. In the local reprobe case, 8 hours/day ÷ 22.5 seconds × 30 days gives
@@ -140,7 +142,7 @@ choice. In the local reprobe case, 8 hours/day ÷ 22.5 seconds × 30 days gives
 healthy remote WSS. The scenario charges the Worker and DO upgrades separately,
 not as duplicated Worker requests. It excludes any later refresh, reauthentication
 work beyond the upgrade and rejected retries, so it isolates the reconnect effect.
-A negative local probe must not itself touch the cloud. On verified local return,
+The landed route policy already preserves the remote incumbent on negative or inconclusive local probes. This is a regression witness, not an unresolved defect. A negative local probe must not itself touch the cloud. On verified local return,
 or when route or authority is actually lost, fence before dispatch and delivery;
 never run local and remote app work in parallel or replay an uncertain command. Fleet retry/burst admission and
 local continuity still need real adapter tests. R2 lower daily peaks do not
@@ -158,10 +160,101 @@ nothing. Compare exact before/after pooled totals; display totals to cents,
 not fictitious invoice precision. Free quotas reset at 00:00 UTC, do not roll
 over and are not a monthly allowance or automatic plan upgrade.
 
+## Landed operation shapes and conditional dollar projections
+
+The two APIs are distinct: the relay's SQLite authority is per registration,
+while artwork/tenant quota are tenant-owned. Neither headless composition wires
+protected catalogue operations onto the relay; `engine.capabilities` is the only
+operation it forwards. Tenant-wide serialization and a cross-registration
+revocation barrier remain outstanding. Do not model a remote RPC as a reusable
+fence or claim the two ports are an atomic integration.
+
+Local evidence in the headless suites, on successful paths:
+
+| Path | Local operations | Object-port calls |
+| --- | --- | --- |
+| Constructor / idle | Zero SQL; no periodic work | None |
+| Authority load on needed first event | 1 singleton SELECT | None |
+| New authority snapshot or spent upgrade lease | 1 conditional write; no renewal loop | None |
+| Hot capabilities dispatch/result authority | 0 authority SQL | None |
+| Metered cold browse | 7 SELECT statements, 9 search probes, 6 write operations | 1 conditional PUT |
+| Metered warm browse | 5 SELECT statements, 8 search probes, 2 write operations | 1 GET |
+| Pre-authority browse denial | 0 SQL | None |
+
+The cold and warm counts exclude owner authority, exceptional cleanup,
+initialization and secondary index entries. The added two singleton reads and
+writes for admission and debit are required, not optional overhead. The private
+composition's JOIN reduces statement invocations, not necessarily rows read.
+Pre-authority denial reaches no private work; final denial consumes admission
+already committed and does not debit a release. Real failures, deadlines and
+cleanup require separate event counts. The 84 Node tests use real local SQLite,
+WebCrypto and synthetic ports, not a Cloudflare runtime.
+
+Local index probe (`node cloud/backend/artwork-index/cost.mjs`, SQLite 3.54.1,
+1,024 rows including 8 stale, 5,000 loops): on this refresh the earliest expiry
+lookup fell from about 191 to 0.47 microseconds; the expiry page fell from 200 to
+9.6 microseconds; stale selection fell from 9.5 to 7.4 microseconds. Allocation
+was 483,328 → 626,688 bytes. Plan-derived visit proxies fell from 1,016 to 1
+(next deadline), 1,016 to 16 (expiry page), and 8 to 8 (stale page). Results were
+unchanged. Each reserve and confirmed delete adds one lifecycle index entry
+mutation; the earlier cache-index test also covers no-op transitions. These
+are neither provider row counts nor CPU-ms billing measurements.
+
+[browse.py](browse.py) scales the local counts separately from modeled units:
+
+- Hypothetical 1M completed cold fills and 12M warm hits in established WSS
+  sessions: 67M SELECT statements, 105M search probes, 30M write operations
+  before authority, index-entry and cleanup work. Under the explicit assumed
+  one app request plus three/two engine proof reply frames respectively, the
+  DO receives 40M metered messages (2M DO request equivalents). No Worker
+  request for an established frame; a new upgrade would meter one Worker and
+  one DO request. Outgoing messages do not count as DO requests. Each cold
+  operation assumes one R2 Class A PUT; each warm one Class B GET. With the stated
+  traffic and no other usage, the partial projection is
+  $5.87 = plan $5 + DO requests $0.15 + R2 Class B $0.72; excludes CPU, wall
+  duration, rows, storage, other fees and retries. Not an expected total bill.
+- If every application write operation meters exactly one row, and the account
+  has another 25M DO SQLite writes, the same composition's 30M would incur
+  $5 in extra writes. The hypothetical reference excluding 26M mandatory quota
+  mutations costs $0 extra. This is $5 of attributed expense, not a saving to
+  implement. Do not remove admission/debit. More efficient packing is already
+  implemented; qualify actual cursor statistics before changing it.
+- The existing quota fixture compares 24 packed SELECT/UPDATE pairs with
+  a timestamp-indexed event ledger performing 24 inserts, 16 expired deletes
+  and 40 explicit index mutations. Repeating 1,000 independent copies of that
+  trace with the write allowance already exhausted and one row billed per
+  mutation would reduce $0.080 in writes to $0.024 (conditional $0.056 reduction).
+  This does not include bytes, CPU, WAL, or the alternative ledger's missing
+  watermark and authority fences. The packed implementation is already landed;
+  no observed provider savings follow from this attribution.
+- With both DO row allowances exhausted, 1M cleanup lifecycles with one
+  earliest-deadline query each and two extra explicit lifecycle index mutations
+  have a read/write trade-off: treating every visit as a billed read and each
+  added mutation as a billed write, $1.016 of reads becomes $0.001 of reads
+  plus $2 of writes. Net added marginal cost $0.985 before invoice rounding;
+  the bounded indexed cleanup remains necessary for reliability and latency.
+  This is not a prediction of real index billing or an instruction to remove it.
+- 20k genuine reconnect upgrades and 10k new snapshots would contribute 30k
+  write operations, or $0.03 if those are each one row and the 50M allowance is
+  exhausted. Never skip an effective snapshot or omit a durable lease spend.
+
+These projections are separate account sensitivities, not additive totals or
+forecasts. The generic scenarios above remain counterfactual comparisons and
+none measures a production before/after bill. No account query was made.
+
 Before a hosted release, obtain representative, non-sensitive preview counters
 for request/upgrade/role and status classes, per-object billed active wall time
 and wakes, Worker CPU, row and storage-class operations, daily peaks and
-log volume. Explicitly measure idle, reconnect, revocation, failure/retry,
+log volume. Use the actual [SQLite cursor `rowsRead` and `rowsWritten`](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/)
+from completed SQL operations, not statement count or a query-plan proxy. Measure
+preview Worker CPU and per-object billed wall time separately; no account access
+is needed for the offline regression fixture. Capture new grants, cold loads,
+actual changes, expiry and retry events, not periodic telemetry or private keys.
+Qualify actual R2 exact acknowledgement, ambiguous PUT quarantine and recovery,
+key custody, and the one-shot earliest real expiry/retry alarm with zero empty
+sweeps. Implement tenant-wide hard aggregate admission and revocation barriers
+before binding or releasing the infrastructure. Explicitly measure idle,
+reconnect, revocation, failure/retry,
 queue depth and storage contention; prove retention/purge and do not weaken
 authority checks to reduce spend. Reconcile metered estimates to authorised
 billing evidence including co-tenants, tax, contracted rates and credits. This
