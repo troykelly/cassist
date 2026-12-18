@@ -317,7 +317,7 @@ impl Library {
     fn providers(&self, user: &Authenticated<'_>, view: View) -> serde_json::Value {
         let rows: Vec<_> = self.accounts.iter().enumerate().filter(|(_, a)| user.library_account(&a.alias)).map(|(i, a)| json!({
             "id":self.reference(view,i,RefKind::Provider,"",&a.alias),"kind":a.kind(),"label":a.label,
-            "features":{"browse":"unavailable","search":"unsupported","continueListening":"unsupported","artwork":"unsupported","resolve":"unsupported"}
+            "features":{"browse":"available","search":"unsupported","continueListening":"unsupported","artwork":"unsupported","resolve":"unsupported"}
         })).collect();
         json!({"providers":rows})
     }
@@ -454,31 +454,34 @@ impl Root {
             Self::Emby(r) => r.reference.id().as_str(),
         }
     }
+    fn children_hint(&self) -> &'static str {
+        // This is a support hint from the already verified root record, not
+        // a probe or a promise that the next bounded provider read succeeds.
+        match self {
+            Self::Abs(r) => match r.media_type {
+                abs::MediaType::Book | abs::MediaType::Podcast => "available",
+                abs::MediaType::Other => "unsupported",
+            },
+            Self::Emby(r) => match r.reference.kind() {
+                emby::ItemKind::Folder
+                | emby::ItemKind::CollectionFolder
+                | emby::ItemKind::MusicAlbum
+                | emby::ItemKind::Series => "available",
+                emby::ItemKind::BoxSet
+                | emby::ItemKind::Playlist
+                | emby::ItemKind::MusicArtist
+                | emby::ItemKind::Season => "unsupported",
+                _ => "unavailable",
+            },
+        }
+    }
+
     fn row(self) -> Row {
         let raw = self.raw().into();
-        let (title, children) = match self {
-            Self::Abs(r) => (
-                Some(r.name),
-                if r.media_type == abs::MediaType::Other {
-                    "unsupported"
-                } else {
-                    "unavailable"
-                },
-            ),
-            Self::Emby(r) => (
-                r.name,
-                if matches!(
-                    r.reference.kind(),
-                    emby::ItemKind::BoxSet
-                        | emby::ItemKind::Playlist
-                        | emby::ItemKind::MusicArtist
-                        | emby::ItemKind::Season
-                ) {
-                    "unsupported"
-                } else {
-                    "unavailable"
-                },
-            ),
+        let children = self.children_hint();
+        let title = match self {
+            Self::Abs(r) => Some(r.name),
+            Self::Emby(r) => r.name,
         };
         Row {
             raw,
