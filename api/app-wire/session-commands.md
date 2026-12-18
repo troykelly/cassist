@@ -10,7 +10,7 @@ The Android controller enables controls only after obtaining a fresh detail snap
 
 ## Operations
 
-All use the existing WSS `request` and `result` envelopes, not new message types. The [binding schema](session-commands.schema.json) defines their closed payloads. The op and active correlation select the result schema; an unsolicited/mismatched result is not a receipt.
+All use the existing WSS `request` and `result` envelopes, not new message types. Operation names retain the existing lowercase namespace and verb convention (for example, `library.versiontracks`); the wire names do not change the canonical v1/v2 command kinds or payloads. The [binding schema](session-commands.schema.json) defines their closed payloads. The op and active correlation select the result schema; an unsolicited/mismatched result is not a receipt.
 
 | Operation | Body | Result and canonical meaning |
 | --- | --- | --- |
