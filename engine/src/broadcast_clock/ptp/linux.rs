@@ -1,5 +1,7 @@
-//! Negative-only, synchronous control-path probe. No interface enumeration,
-//! device open, clock read or mutation. Results contain no host identifiers.
+//! Negative-only metadata preflight and separate raw descriptor sampling.
+//! Neither operation opens a clock device, changes settings or grants lock.
+
+pub mod sample;
 
 use super::Source;
 use std::{
