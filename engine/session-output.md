@@ -44,8 +44,16 @@ record. Stop or authority loss closes send admission before acknowledgement;
 if a previously admitted send is in flight, terminal acknowledgement must
 wait outside the locks. A bounded owner reconciliation tick clears the exact
 terminal generation after EOF, error or drop (never reports presentation).
-The production owner loop, route/controller loss supervision and LAN start
-dispatch remain absent. This internal transaction is not a public capability.
+The private worker now drives that publication with a single scoped decoder,
+one loan and one completion slot. It sleeps on a capture, completion, drain
+event or one absolute packet/observation deadline. No repeating render timer,
+catch-up burst, alternate clock, network retry or detached decoder is used.
+The nonblocking loopback fixture checks real RTP bytes and ownership teardown;
+clock captures and budgets in it are synthetic and establish neither physical
+timing nor receiver presentation. Controller-only revocation cannot stop an
+engine-owned committed stream; resource-owner loss closes the exact fence.
+No production clock collector, destination registration, worker activation,
+startup advertisement or LAN start dispatch is installed.
 
 Parse a pre-opened, authorized regular PCM WAVE descriptor on the ingest side.
 The trusted caller must authorize the exact descriptor and existing output
