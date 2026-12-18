@@ -5,6 +5,7 @@
 
 use crate::{
     identity,
+    network_pcm::{self, Encoding as PcmEncoding},
     processing::{Domain, Format, Permission, MAX_BLOCK_FRAMES, MAX_CHANNELS},
 };
 use std::{num::NonZeroU32, ops::Range};
@@ -22,16 +23,25 @@ pub struct Scope {
     pub permission: Permission,
 }
 
-/// Headerless RFC 3551 L16 (signed 16-bit big-endian PCM). The map identifies
+/// Headerless signed big-endian L16 or L24 PCM. The map identifies
 /// input channels in wire order and may repeat a channel. Rate is unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
     map: [u8; MAX_CHANNELS],
     channels: u8,
+    encoding: PcmEncoding,
 }
 
 impl Profile {
+    pub fn l24(map: &[u8]) -> Result<Self, Error> {
+        Self::new(PcmEncoding::L24, map)
+    }
+
     pub fn l16(map: &[u8]) -> Result<Self, Error> {
+        Self::new(PcmEncoding::L16, map)
+    }
+
+    fn new(encoding: PcmEncoding, map: &[u8]) -> Result<Self, Error> {
         if !(1..=MAX_CHANNELS).contains(&map.len())
             || map
                 .iter()
@@ -42,6 +52,7 @@ impl Profile {
         let mut result = Self {
             map: [0; MAX_CHANNELS],
             channels: map.len() as u8,
+            encoding,
         };
         result.map[..map.len()].copy_from_slice(map);
         Ok(result)
@@ -49,6 +60,14 @@ impl Profile {
 
     pub fn channel_map(&self) -> &[u8] {
         &self.map[..usize::from(self.channels)]
+    }
+
+    pub fn encoding(&self) -> PcmEncoding {
+        self.encoding
+    }
+
+    fn frame_bytes(self) -> usize {
+        usize::from(self.channels) * self.encoding.bytes_per_sample()
     }
 }
 
@@ -184,7 +203,7 @@ impl Fanout {
                 return Err(Error::DuplicateProfile);
             }
             // Every term is capped above (including output channels by Profile).
-            let stride = config.max_frames * usize::from(profile.channels) * 2;
+            let stride = config.max_frames * profile.frame_bytes();
             encodings.push(Encoding {
                 profile,
                 stride,
@@ -219,6 +238,9 @@ impl Fanout {
     }
     pub fn head(&self) -> u64 {
         self.head
+    }
+    pub(crate) fn rate(&self) -> NonZeroU32 {
+        self.config.format.rate
     }
     pub fn payload_capacity_bytes(&self) -> usize {
         self.payloads.len()
@@ -308,12 +330,12 @@ impl Fanout {
             let i = active.trailing_zeros() as usize;
             active &= active - 1;
             let enc = &self.profiles[i];
-            let len = frames * usize::from(enc.profile.channels) * 2;
+            let len = frames * enc.profile.frame_bytes();
             let offset = enc.base + enc.stride * slot;
-            pack_l16(
+            pack_pcm(
                 pcm,
                 channels,
-                enc.profile.channel_map(),
+                enc.profile,
                 &mut self.payloads[offset..offset + len],
             );
             stats.encodes += 1;
@@ -348,7 +370,7 @@ impl Fanout {
         let slot = self.slot(reader.next);
         let frames = self.ranges[slot].clone();
         let enc = &self.profiles[reader.profile];
-        let len = (frames.end - frames.start) as usize * usize::from(enc.profile.channels) * 2;
+        let len = (frames.end - frames.start) as usize * enc.profile.frame_bytes();
         let offset = enc.base + enc.stride * slot;
         self.readers[subscription.slot] = Some(Reader {
             next: reader.next + 1,
@@ -448,16 +470,28 @@ fn reserved<T>(capacity: usize) -> Result<Vec<T>, Error> {
     Ok(data)
 }
 
-fn pack_l16(input: &[f32], channels: usize, map: &[u8], out: &mut [u8]) {
-    for (frame, bytes) in input
-        .chunks_exact(channels)
-        .zip(out.chunks_exact_mut(map.len() * 2))
-    {
-        for (&source, dest) in map.iter().zip(bytes.as_chunks_mut::<2>().0) {
-            // The saturating float-to-integer cast maps NaN to zero, clips
-            // overrange and infinities, and preserves the -32768 endpoint.
-            let sample = (frame[usize::from(source)] * 32768.0).round() as i16;
-            dest.copy_from_slice(&sample.to_be_bytes());
+fn pack_pcm(input: &[f32], channels: usize, profile: Profile, out: &mut [u8]) {
+    let map = profile.channel_map();
+    match profile.encoding {
+        PcmEncoding::L16 => {
+            for (frame, bytes) in input
+                .chunks_exact(channels)
+                .zip(out.chunks_exact_mut(map.len() * 2))
+            {
+                for (&source, dest) in map.iter().zip(bytes.as_chunks_mut::<2>().0) {
+                    *dest = network_pcm::encode_l16(frame[usize::from(source)]);
+                }
+            }
+        }
+        PcmEncoding::L24 => {
+            for (frame, bytes) in input
+                .chunks_exact(channels)
+                .zip(out.chunks_exact_mut(map.len() * 3))
+            {
+                for (&source, dest) in map.iter().zip(bytes.as_chunks_mut::<3>().0) {
+                    *dest = network_pcm::encode_l24(frame[usize::from(source)]);
+                }
+            }
         }
     }
 }

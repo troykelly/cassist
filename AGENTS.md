@@ -24,8 +24,10 @@ This scaffold contains no product: do not add demo implementations to fill gaps.
   Explain non-applicability. Never trade correctness or sync for a benchmark.
 - All media runs through the engine. Never route playback through cassist cloud.
   The only [asset exceptions](docs/remote-browse.md) are protected proxy/cache
-  of engine-derived artwork for paid remote browse and, only with future Cast
-  video support, bounded video previews. No generic relay or failure fallback.
+  of engine-derived artwork for paid remote browse and, when video launches,
+  bounded video-source previews via Cloudflare MoQ for paid Android only.
+  Future local Cast video uses direct LAN MoQ from engine to receiver, never
+  Cloudflare. No generic relay or failure fallback.
   Local operation needs no account.
   Registration and telemetry are separate opt-ins, both off by default.
 - This is public. Use synthetic fixtures. Fetch private test settings only from

@@ -2,6 +2,10 @@
 
 This is a contract, not an engine or playground. [OpenAPI](openapi.json) defines the HTTP surface and the out-of-band grant format. [Examples](tests/exchanges.json) contain only synthetic values. The `/v1` protocol major and OpenAPI revision are interface identifiers, not independent product release versions. Ship this contract with the unified release.
 
+For Cassist apps, [mandatory WSS routing](../../docs/ws-routing.md) governs
+the wire. HTTP examples, including artwork reads and bounded polling, remain
+contracts for HTTP integrations and tests, not an app path or fallback.
+
 ## Bootstrap and authority
 
 An engine installed on the LAN issues grants only through a trusted, operator-authorised local administration path. Network discovery is an address hint, never proof of engine identity or an API grant. The trusted handoff sends one UTF-8 JSON `PairingGrantEnvelope` (maximum 1 KiB) containing:
@@ -99,4 +103,5 @@ Run `api/v1/tests/check` from the repository root. The runner uses CPython 3.13.
 | Checked generated Python client | Bearer and conditional write headers, nullable evidence, RFC 9457 errors and unknown fields via in-memory HTTPX. The checked adapter rejects malformed or semantically invalid payloads before exposing decoded data. |
 | Semantic example invariants | Out-of-band envelope syntax, replay versus revoked/mismatched receipts, stale/cyclic/incomplete graph edits, queue/selection, evidence interval and freshness, and change-page rules. |
 | Compiled engine transport | Real loopback TLS with synthetic SAN and SPKI, checked generated client pairing, exact receipt replay, invalid nonce, bearer capability reads and local revocation. |
-| Not yet exercised | Production trust handoff, real LAN or Android TLS, session/graph ACLs, write acceptance/replay or reconnect on the wire, render publication, real presentation evidence, and hardware. |
+| Opt-in stopped sessions | Generated client over loopback TLS: create and replay, list, snapshot, enqueue, changes, unknown now-playing evidence, retire. Rust loopback also exercises read-only sharing, visibility, stale revisions and receipt authorization. |
+| Not yet exercised | Production trust handoff, real LAN or Android TLS, playback-backed transitions, graph ACLs or writes, production client reconnect, render publication, real presentation evidence, and hardware. |

@@ -31,9 +31,33 @@ HEADING = re.compile(r"(?P<indent>(?:\|   |    )*)\[build-dependencies\]")
 CFG_TOKEN = re.compile(r'\s*([A-Za-z_][A-Za-z0-9_]*|"[^"\\]*"|[(),=])')
 NOTICE_MARKERS = ("license", "licence", "copying", "notice", "unlicense", "copyright", "patent", "authors", "credits")
 SELECTABLE = {"MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0"}
+# The other alternatives are preserved in notices, not added to SELECTABLE.
+PNG_MIT_PINS = {
+    "adler2@2.0.1": ("320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa",
+                     "0BSD OR MIT OR Apache-2.0", "LICENSE-MIT"),
+    "miniz_oxide@0.8.9": ("1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316",
+                         "MIT OR Zlib OR Apache-2.0", "LICENSE-MIT.md"),
+    "miniz_oxide@0.9.1": ("b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c",
+                         "MIT OR Zlib OR Apache-2.0", "LICENSE-MIT.md"),
+}
 COMPOUND_SELECTIONS = {
     "Apache-2.0 AND ISC": {("Apache-2.0", "ISC")},
     "(MIT OR Apache-2.0) AND Unicode-3.0": {("MIT", "Unicode-3.0"), ("Apache-2.0", "Unicode-3.0")},
+}
+MEMCHR_MIT = ("memchr@2.8.4", "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36",
+              "Unlicense OR MIT")
+ASN_IMPL = "asn1-rs-impl@0.2.0"
+ASN_IMPL_SHA256 = "7b18050c2cd6fe86c3a76584ef5e0baf286d038cda203eb6223df2cc413565f7"
+ASN_IMPL_VCS = "a20e5f7319c896737ad0f2557037817b91ad854f"
+ASN_IMPL_REPO = "https://github.com/rusticata/asn1-rs.git"
+ASN_IMPL_SOURCE = {
+    "Cargo.toml.orig": "f4d839a0543fac286eb3be3b6c56cb75bb5910f3cb8a98f44a448ff36a8e50ec",
+    "src/lib.rs": "c052170f4c8f719ef07a722a1961c0e52423e28951ddbdf3700d7329bb79a277",
+    "tests/test_oid.rs": "0a4ed684b2c503315955b28d0587cf27ee7ed07e860f598960a99ee0415684d8",
+}
+ASN_IMPL_TEXTS = {
+    "LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+    "LICENSE-MIT": "a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513",
 }
 RING = "ring@0.17.14"
 RING_LINKS = "ring_core_0_17_14_"
@@ -240,6 +264,26 @@ def archive_contents(archive, stem, checksum, extracted, text_paths):
     return manifest, notices, files
 
 
+def asn_upstream_notices(checksum, manifest, notices, files, vcs, read_upstream):
+    """Recover only the exact repository-root texts of this specific archive.
+
+    The original manifest, source and test were matched byte-for-byte to the
+    pinned Git tree. Runtime verification needs no network or inferred text.
+    """
+    require(checksum == ASN_IMPL_SHA256 and manifest.get("repository") == ASN_IMPL_REPO and
+            manifest.get("license") == "MIT/Apache-2.0" and not notices and
+            vcs == {"git": {"sha1": ASN_IMPL_VCS}, "path_in_vcs": "impl"} and
+            set(files) == {*ASN_IMPL_SOURCE, "Cargo.toml", ".cargo_vcs_info.json"} and
+            all(files[name] == digest for name, digest in ASN_IMPL_SOURCE.items()),
+            "ASN upstream evidence applies only to the exact verified archive and source revision")
+    result = {}
+    for name, digest in ASN_IMPL_TEXTS.items():
+        data = read_upstream(f"release/rights/upstream/asn1-rs-impl-0.2.0/{name}")
+        require(sha(data) == digest, f"ASN upstream license checksum mismatch: {name}")
+        result[f"upstream/{name}"] = data
+    return result
+
+
 def selected_notices(key, package, checksum, manifest, notices, files, policy):
     require(key in policy, f"unreviewed crate: {key}")
     row = policy[key]
@@ -270,6 +314,16 @@ def selected_notices(key, package, checksum, manifest, notices, files, policy):
     else:
         require("exception" not in row, f"unsupported exception: {key}")
     valid = COMPOUND_SELECTIONS.get(declared)
+    if key in PNG_MIT_PINS:
+        pin, expression, text = PNG_MIT_PINS[key]
+        require((checksum, declared, row["selected_texts"]) == (pin, expression, {"MIT": text}),
+                f"unsupported PNG dependency license pin: {key}")
+        valid = {("MIT",)}
+    elif (key, checksum, declared) == MEMCHR_MIT:
+        require(row["selected_texts"] == {"MIT": "LICENSE-MIT"} and
+                {"COPYING", "LICENSE-MIT", "UNLICENSE"} <= notices.keys(),
+                "memchr requires the exact MIT selection and packaged alternatives")
+        valid = {("MIT",)}
     if valid is None:
         require(all(a in SELECTABLE for a in alternatives), f"unsupported license expression: {key}")
         valid = {(alternative,) for alternative in alternatives}
@@ -280,6 +334,10 @@ def selected_notices(key, package, checksum, manifest, notices, files, policy):
         require(texts.get("Unicode-3.0") == "LICENSE-UNICODE" and
                 (texts.get("MIT") == "LICENSE-MIT" or texts.get("Apache-2.0") == "LICENSE-APACHE"),
                 "unicode-ident requires separate Rust and Unicode license texts")
+    if key == ASN_IMPL:
+        require(checksum == ASN_IMPL_SHA256 and texts == {"MIT": "upstream/LICENSE-MIT"} and
+                all(sha(notices.get(f"upstream/{name}", b"")) == digest for name, digest in ASN_IMPL_TEXTS.items()),
+                "ASN requires the exact verified upstream MIT selection and alternative")
     require(row["notices"] == sorted(notices) and bool(notices), f"missing or changed notice paths: {key}")
     require(all(isinstance(path, str) and path in notices and notices[path].strip() for path in texts.values()) and
             len(set(texts.values())) == len(texts),
@@ -287,7 +345,7 @@ def selected_notices(key, package, checksum, manifest, notices, files, policy):
     return row
 
 
-def verify_crate(package, locked, policy, cache):
+def verify_crate(package, locked, policy, cache, read_upstream):
     key = identity(package)
     require(package["source"] == SOURCE and locked.get("source") == SOURCE, f"unsupported crate source: {key}")
     checksum = locked.get("checksum", "")
@@ -299,12 +357,20 @@ def verify_crate(package, locked, policy, cache):
     require(key in policy, f"unreviewed crate: {key}")
     manifest, notices, files = archive_contents(archive, stem, checksum, extracted, policy[key]["notices"])
     require(identity(manifest) == key, f"archive identity mismatch: {key}")
+    if key == ASN_IMPL:
+        vcs = (extracted / ".cargo_vcs_info.json").read_bytes()
+        require(files.get(".cargo_vcs_info.json") == sha(vcs), "ASN VCS evidence changed during verification")
+        notices = asn_upstream_notices(checksum, manifest, notices, files, decode(vcs, "ASN crate VCS"), read_upstream)
     row = selected_notices(key, package, checksum, manifest, notices, files, policy)
     component = {"id": key, "source": SOURCE, "archive_sha256": checksum, "license_declared": row["declared"],
                  "license_selected": " AND ".join(sorted(row["selected_texts"])), "selected_texts": row["selected_texts"],
                  "selection_exception": row.get("exception"),
                  "has_build_script": any("custom-build" in t["kind"] for t in package["targets"]),
-                 "notice_sha256": {name: files[name] for name in notices}}
+                 "notice_sha256": {name: sha(data) for name, data in notices.items()}}
+    if key == ASN_IMPL:
+        component["upstream_notices"] = {"repository": ASN_IMPL_REPO, "revision": ASN_IMPL_VCS,
+                                         "crate_path": "impl", "matched_source_sha256": ASN_IMPL_SOURCE,
+                                         "license_sha256": ASN_IMPL_TEXTS}
     if key == RING:
         component["native"] = {"links": RING_LINKS, "status": "unverified", "blockers": NATIVE_BLOCKERS,
                                "candidate_source_sha256": {name: files[name] for name in files
@@ -402,7 +468,8 @@ def generate(root, commit, target, cargo_home):
         require(key in locked, f"package not in lock: {key}")
         if key == root_key:
             continue
-        component, notices = verify_crate(packages[key], locked[key], policy["crates"], cargo_home / "registry")
+        component, notices = verify_crate(packages[key], locked[key], policy["crates"], cargo_home / "registry",
+                                         lambda name: committed_input(root, commit, name))
         components.append(component)
         for name, data in sorted(notices.items()):
             notice_parts.extend([f"\n--- {key}/{name} (selected: {component['license_selected']}) ---\n".encode(), data, b"\n"])

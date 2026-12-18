@@ -5,11 +5,13 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from release.rights.engine import (Invalid, RING, RING_LINKS, RING_NOTICES, RING_SHA256, active_platform,
                                    archive_contents, canonical, corroborate_edges,
                                    manifest_binding, parse_tree, require_exact_selections, selected_notices,
                                    sha, write_outputs)
+from release.rights import engine
 
 
 class TreeTests(unittest.TestCase):
@@ -159,6 +161,74 @@ class ArchiveTests(unittest.TestCase):
             with self.subTest(texts=texts), self.assertRaises(Invalid):
                 selected_notices(key, manifest, row["sha256"], manifest, notices, notices,
                                  {key: dict(row, selected_texts=texts)})
+
+    def test_png_or_alternatives_do_not_expand_selectable_licenses(self):
+        from release.rights.engine import PNG_MIT_PINS
+
+        for key, (digest, declaration, text) in PNG_MIT_PINS.items():
+            other = "0BSD" if key.startswith("adler2") else "Zlib"
+            notices = {text: b"fixture MIT", "LICENSE-OTHER": b"fixture alternative"}
+            package = {"license": declaration}
+            row = {"sha256": digest, "declared": declaration, "notices": sorted(notices),
+                   "selected_texts": {"MIT": text}}
+            selected_notices(key, package, digest, package, notices, notices, {key: row})
+            for candidate, changed in (
+                    ("unknown@1.0.0", row),
+                    (key, dict(row, selected_texts={other: "LICENSE-OTHER"})),
+                    (key, dict(row, selected_texts={"MIT": "LICENSE-OTHER"})),
+                    (key, dict(row, notices=[text]))):
+                with self.assertRaises(Invalid):
+                    selected_notices(candidate, package, digest, package, notices, notices, {candidate: changed})
+            with self.assertRaises(Invalid):
+                wrong = "0" * 64
+                selected_notices(key, package, wrong, package, notices, notices, {key: dict(row, sha256=wrong)})
+
+    def test_lan_alternative_is_scoped_to_exact_memchr_mit_text(self):
+        key, digest, expression = engine.MEMCHR_MIT
+        notices = {name: b"synthetic notice" for name in ("COPYING", "LICENSE-MIT", "UNLICENSE")}
+        row = {"sha256": digest, "declared": expression, "notices": sorted(notices),
+               "selected_texts": {"MIT": "LICENSE-MIT"}}
+
+        def select(k, d, r, n):
+            package = {"license": r["declared"]}
+            return selected_notices(k, package, d, package, n, n, {k: r})
+
+        self.assertIs(select(key, digest, row, notices), row)
+        for k, d, r, n in (("another@2.8.4", digest, row, notices),
+                           (key, "0" * 64, dict(row, sha256="0" * 64), notices),
+                           (key, digest, dict(row, declared="MIT OR Unlicense"), notices),
+                           (key, digest, dict(row, selected_texts={"Unlicense": "UNLICENSE"}), notices),
+                           (key, digest, dict(row, selected_texts={"MIT": "UNLICENSE"}), notices),
+                           (key, digest, dict(row, notices=["LICENSE-MIT"]), {"LICENSE-MIT": b"fixture"})):
+            with self.subTest(key=k, row=r), self.assertRaises(Invalid):
+                select(k, d, r, n)
+
+    def test_asn_upstream_requires_exact_source_vcs_and_both_texts(self):
+        manifest = {"repository": engine.ASN_IMPL_REPO, "license": "MIT/Apache-2.0"}
+        files = dict(engine.ASN_IMPL_SOURCE, **{"Cargo.toml": "fixture", ".cargo_vcs_info.json": "fixture"})
+        vcs = {"git": {"sha1": engine.ASN_IMPL_VCS}, "path_in_vcs": "impl"}
+        texts = {"LICENSE-MIT": b"synthetic MIT", "LICENSE-APACHE": b"synthetic Apache"}
+        pins = {name: sha(data) for name, data in texts.items()}
+        digest = engine.ASN_IMPL_SHA256
+        read = lambda path: texts[Path(path).name]
+        with patch.object(engine, "ASN_IMPL_TEXTS", pins):
+            notices = engine.asn_upstream_notices(digest, manifest, {}, files, vcs, read)
+            self.assertEqual(notices, {f"upstream/{name}": data for name, data in texts.items()})
+            row = {"sha256": digest, "declared": manifest["license"], "notices": sorted(notices),
+                   "selected_texts": {"MIT": "upstream/LICENSE-MIT"}, "exception": "legacy synthetic"}
+            select = lambda r, n: selected_notices(engine.ASN_IMPL, manifest, digest, manifest, n, files,
+                                                   {engine.ASN_IMPL: r})
+            self.assertIs(select(row, notices), row)
+            for alternative, n in (({"Apache-2.0": "upstream/LICENSE-APACHE"}, notices),
+                                   (row["selected_texts"], {"upstream/LICENSE-MIT": texts["LICENSE-MIT"]})):
+                with self.subTest(alternative=alternative), self.assertRaisesRegex(Invalid, "exact verified upstream"):
+                    select(dict(row, selected_texts=alternative), n)
+            for d, f, v, reader in (("0" * 64, files, vcs, read),
+                                     (digest, dict(files, **{"src/lib.rs": "changed"}), vcs, read),
+                                     (digest, files, dict(vcs, git={"sha1": "f" * 40}), read),
+                                     (digest, files, vcs, lambda _: b"tampered")):
+                with self.subTest(digest=d, vcs=v), self.assertRaises(Invalid):
+                    engine.asn_upstream_notices(d, manifest, {}, f, v, reader)
 
     def test_exact_native_pin_is_source_only_and_must_preserve_nested_notices(self):
         manifest = {"license": "Apache-2.0 AND ISC", "links": RING_LINKS}

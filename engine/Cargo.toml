@@ -7,12 +7,14 @@ publish = false
 
 [dependencies]
 base64 = "=0.22.1"
+flate2 = "=1.1.11"
 getrandom = "=0.3.4"
 hmac = "=0.12.1"
 httparse = "=1.10.1"
 hyper = { version = "1.13.1", features = ["client", "http1"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 idna = "=1.1.0"
+png = "=0.18.1"
 rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-webpki = { version = "=0.103.17", default-features = false, features = ["std"] }
 serde = { version = "=1.0.230", features = ["derive"] }

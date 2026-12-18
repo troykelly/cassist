@@ -7,6 +7,34 @@ provisioned TLS identity, and one [process-local authority](lan.md). It serves
 listener, plaintext fallback, HTTP redirect, public grant or revocation route,
 account, media, outbound request, multicast discovery, or browser surface.
 
+## Opt-in stopped sessions
+
+`start_with_sessions` additionally takes immutable, engine-resolved target and
+source IDs. Base `start` still serves only pairing and capabilities. The
+process-local control owner stores actual stopped session intent and a bounded
+queue; it does not instantiate a PCM owner, reserve outputs, or invoke a source.
+List, snapshot, stopped status, change pages, create, retire, and queue edits
+use the existing v1 routes. `queueEditing` can be available; `sessionControl`,
+seek and presentation evidence remain unsupported. Playback commands do not
+commit, and status reports no selection, generation or presentation evidence.
+There is no source discovery or provider resolution in this increment.
+
+Administration can share a session read-only. Operations require complete
+current target and queue-source visibility; edits also check the prospective
+source. Holds the authority lock before the session lock through preparation or
+commit, never across awaits or render work. A change advances the revision and
+bounded event ring together; a scope replacement rotates validators without
+adding an event. Cursors are reader/session-specific, authenticated with an
+instance secret. Retrying a committed write also checks the original ACL
+references. Removal and retirement do not erase these replay checks.
+
+The immutable catalogue has at most 64 targets and 128 sources. At most 32
+sessions hold up to 128 entries each; change pages hold up to 32 invalidations
+from a 128-boundary ring. Replay holds at most 1,024 compact records, 64 per
+controller, for ten minutes. A record retains a typed digest and catalogue
+bitset, not a request body, queue copy or private provider data. No new
+dependencies, render-path work, media buffering or transport connections.
+
 ## Trust and ownership
 
 The process owner must transfer a dedicated listener, not a descriptor shared
@@ -71,8 +99,9 @@ header buffer (12 KiB per connection or 96 KiB over eight, excluding worker,
 request structs, TLS and OS buffers). Responses are fixed small JSON or closed
 RFC 9457 problems, never cached, and never echo input. Unimplemented paths do
 not parse or commit control writes. The capabilities response has no visible
-resource IDs and marks every defined feature `unsupported`. Its required
-session/queue integers are protocol maxima, not available capacity.
+resource IDs and marks every defined feature `unsupported` in the base setup.
+Opt-in capabilities may expose ACL-visible target IDs. The required session and
+queue integers are protocol maxima, not available capacity.
 
 The generated Python contract client exercises the compiled listener via an
 IPv4 loopback fixture, real TLS and a separately provisioned synthetic leaf.
@@ -82,7 +111,7 @@ checks DNS SAN/SNI and IP origins, parser rejection, concurrent idempotent
 pairing, mismatched nonce, bearer checks and revocation, deadlines and teardown.
 Remaining scope: production operator authorization and handoff, deployment and
 local exposure qualification, discovery, client protected storage, complete
-session/graph/queue authorization and replay, event and reconnect/resnapshot,
+playback-backed session lifecycle, graph authorization and replay, client reconnect/resnapshot,
 and real-client/physical-Pi acceptance. No product-wide v1 conformance claim.
 
 ## Third-party review
