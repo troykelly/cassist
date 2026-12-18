@@ -469,13 +469,11 @@ impl Client {
         }
         let mut detail = detail.project(self)?;
         if let Some(series) = &item.verified_series {
-            if detail.item.reference.kind != ItemKind::Season
-                || detail
-                    .item
-                    .series_id
-                    .as_ref()
-                    .is_some_and(|returned| returned != series.as_ref())
-            {
+            if detail.item.reference.kind != ItemKind::Season {
+                return Err(Error::Malformed);
+            }
+            let returned_series = detail.item.series_id.as_ref().ok_or(Error::Unsupported)?;
+            if returned_series != series.as_ref() {
                 return Err(Error::Malformed);
             }
             detail.item.reference.verified_series = Some(series.clone());

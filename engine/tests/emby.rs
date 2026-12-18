@@ -459,8 +459,26 @@ async fn emby_typed_children_validate_logical_relationships() {
         client.detail(season)
     );
     assert!(matches!(contradictory, Err(Error::Malformed)));
-    let ((), detail) = tokio::join!(
+    let ((), missing) = tokio::join!(
         server.json(detail_route, &[], json!({"Id":"season-1","Type":"Season"})),
+        client.detail(season)
+    );
+    assert!(matches!(missing, Err(Error::Unsupported)));
+    let ((), wrong_kind) = tokio::join!(
+        server.json(
+            detail_route,
+            &[],
+            json!({"Id":"season-1","Type":"Series","SeriesId":"series-1"})
+        ),
+        client.detail(season)
+    );
+    assert!(matches!(wrong_kind, Err(Error::Malformed)));
+    let ((), detail) = tokio::join!(
+        server.json(
+            detail_route,
+            &[],
+            json!({"Id":"season-1","Type":"Season","SeriesId":"series-1"})
+        ),
         client.detail(season)
     );
     let detail = detail.unwrap();
