@@ -79,20 +79,25 @@ const quantity = (value, max) => Number.isInteger(value) && value >= 1 && value 
 const newAttempt = () => Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, '0')).join('');
 
 export class ArtworkIndex {
-  #storage; #alarm;
+  #storage; #alarm; #authoritative;
   /** The alarm port is the transaction owner, not an independent side effect.
    * It MUST synchronously commit/roll back the callback's SQL and alarm work
    * together. peekPending must report only a durable unconsumed wake, not
    * the delivered event. Delivery consumes its own wake before the handler,
    * in the same serialization order, and must not clear a newer wake.
    * Only the trusted headless composition may install this port. */
-  constructor(storage, alarm = null) {
-    if (alarm !== null && ['transactionSync','peekPending','replace'].some(k=>typeof alarm[k] !== 'function')) throw TypeError('invalid pending atomic alarm port');
+  constructor(storage, alarm = null, mode = 'pending') {
+    if (!['pending','sql-authoritative'].includes(mode) || (mode !== 'pending' && alarm === null)) throw TypeError('invalid expiry mode');
+    this.#authoritative = mode === 'sql-authoritative';
+    const required = this.#authoritative ? ['transactionSync','replace'] : ['transactionSync','peekPending','replace'];
+    if (alarm !== null && required.some(k=>typeof alarm[k] !== 'function')) throw TypeError('invalid pending atomic alarm port');
     this.#storage = storage; this.#alarm = alarm;
   }
   get scheduledExpiry() { return this.#alarm !== null; }
+  get authoritativeExpiry() { return this.#authoritative; }
   #rows(sql, ...args) {
     if (this.#alarm) sql = sql.replaceAll('art_budget','art_scheduled_budget').replaceAll('art_descriptor','art_scheduled_descriptor');
+    if (this.#authoritative) sql = sql.replaceAll('art_scheduled_','art_authoritative_');
     return this.#storage.sql.exec(sql, ...args).toArray();
   }
   #tx(op) { return (this.#alarm ?? this.#storage).transactionSync(op); }
@@ -102,7 +107,7 @@ export class ArtworkIndex {
   initialize() {
     if (this.#alarm) throw Error('use explicit scheduled virgin provisioning');
     this.#tx(() => {
-      if (this.#rows(`SELECT name FROM sqlite_schema WHERE name GLOB 'art_scheduled_*' OR name='art_work' LIMIT 1`).length)
+      if (this.#rows(`SELECT name FROM sqlite_schema WHERE name GLOB 'art_scheduled_*' OR name GLOB 'art_authoritative_*' OR name='art_work' LIMIT 1`).length)
         throw Error('different lifecycle schema');
       schema.forEach(sql => this.#rows(sql));
     });
@@ -111,12 +116,13 @@ export class ArtworkIndex {
   initializeLifecycle() {
     if (!this.#alarm) throw Error('no lifecycle alarm');
     this.#tx(() => {
-      if (this.#alarm.peekPending() !== null || this.#rows(`SELECT name FROM sqlite_schema WHERE name GLOB 'art_*' LIMIT 1`).length)
+      if ((!this.#authoritative && this.#pending() !== null) || this.#rows(`SELECT name FROM sqlite_schema WHERE name GLOB 'art_*' LIMIT 1`).length)
         throw Error('nonvirgin owner');
       for (const sql of scheduledSchema) this.#rows(sql);
     });
   }
-  #soon(candidate) {
+  #soon(candidate, generation, now) {
+    if (this.#authoritative) { this.#syncAlarm(generation,now); return; }
     const before = this.#pending();
     if (before === null || candidate < before) this.#alarm.replace(candidate);
   }
@@ -147,7 +153,7 @@ export class ArtworkIndex {
   }
   #syncAlarm(generation, now) {
     const next = this.#next(generation,now);
-    if (this.#pending() !== next) this.#alarm.replace(next);
+    if (this.#authoritative || this.#pending() !== next) this.#alarm.replace(next);
   }
 
   #syncClaimAlarm(generation, now) {
@@ -162,6 +168,7 @@ export class ArtworkIndex {
   // Removal cannot introduce earlier work. If the current durable alarm is
   // strictly before the removed item's effective deadline, keep it.
   #afterRemoval(work, generation, now) {
+    if (this.#authoritative) { this.#syncAlarm(generation,now); return; }
     const before = this.#pending();
     const due = work.kind === 0 && work.generation < generation ? Math.min(now,work.due) : work.due;
     if (before === null || before >= due) this.#syncAlarm(generation,now);
@@ -218,7 +225,7 @@ export class ArtworkIndex {
         VALUES (?, ?, ?, 0, ?, ?, ?)`, attempt, generation, index, charge, now, expiresAt);
       this.#rows(`UPDATE art_budget SET objects = objects + 1, bytes = bytes + ?, fills = fills + 1 WHERE singleton = 1`, charge);
       if (this.#alarm) {
-        this.#soon(expiresAt);
+        this.#soon(expiresAt,generation,now);
       }
       return Object.freeze({ attempt, generation, expiresAt, maxStoredBytes });
     });
@@ -243,7 +250,7 @@ export class ArtworkIndex {
       storedBytes + limits.descriptorCharge)[0];
       if (!row) return false;
       this.#rows(`UPDATE art_budget SET fills = fills - 1 WHERE singleton = 1`);
-      if (this.#alarm && !sameExpiry) this.#soon(descriptor.expiresAt);
+      if (this.#alarm && !sameExpiry) this.#soon(descriptor.expiresAt,handle.generation,now);
       return true;
     });
   }
@@ -276,7 +283,7 @@ export class ArtworkIndex {
         WHERE attempt = ?`, handle.attempt);
       if (row.state === 0) this.#rows(`UPDATE art_budget SET fills = fills - 1 WHERE singleton = 1`);
       if (this.#alarm) {
-        this.#soon(now);
+        this.#soon(now,this.#authoritative ? this.usage().generation : null,now);
       }
       return true;
     });
@@ -304,6 +311,7 @@ export class ArtworkIndex {
   // retry time moves BEFORE any object call (also acts as a crash guard).
   claimExpiry(now) {
     if (!this.#alarm || !millis(now)) return null;
+    if (this.#authoritative) throw Error('authoritative expiry requires batch coordinator');
     return this.#tx(() => {
       const {generation} = this.usage();
       const work = this.#rows(expiryHead,generation,generation,now)[0];
@@ -313,24 +321,77 @@ export class ArtworkIndex {
         if (this.#pending() !== next) this.#alarm.replace(next);
         return null;
       }
-      const {attempt,generation:epoch} = work;
-      const row = this.#rows(`SELECT state,expires_at,cleanup_active,retry_due FROM art_descriptor WHERE attempt=? AND generation=?`,attempt,epoch)[0];
-      if (!exact(work) || !millis(work.due) || !row ||
-          (row.state === 2 ? work.kind !== 2 || row.retry_due !== work.due || row.cleanup_active !== 0
-            : work.kind !== 0 || row.expires_at !== work.due || row.cleanup_active !== 1)) throw Error('invalid expiry work');
-      if (row.state === 0) {
-        this.#rows(`UPDATE art_descriptor SET cleanup_active=0 WHERE attempt=? AND generation=? AND state=0`,attempt,epoch);
-        this.#syncClaimAlarm(generation,now);
-        return {kind:'quarantined'};
-      }
-      if (now > Number.MAX_SAFE_INTEGER - limits.ttlMs - 300000) throw Error('expiry clock out of range');
-      if (row.state === 1) this.#rows(`UPDATE art_descriptor SET state=2,created_at=NULL,digest=NULL,tag=NULL,
-        cleanup_active=0,retry_due=?+6000,retries=1 WHERE attempt=? AND generation=? AND state=1`,now,attempt,epoch);
-      else this.#rows(`UPDATE art_descriptor SET retry_due=?+MIN(300000,6000*(1<<retries)),retries=MIN(16,retries+1)
-        WHERE attempt=? AND generation=? AND state=2`,now,attempt,epoch);
+      const result = this.#claimWork(work,now);
       this.#syncClaimAlarm(generation,now);
-      return Object.freeze({kind:'delete',attempt,generation:epoch});
+      return result;
     });
+  }
+
+  #claimWork(work, now) {
+    const {attempt,generation:epoch} = work;
+    const row = this.#rows(`SELECT state,expires_at,cleanup_active,retry_due FROM art_descriptor WHERE attempt=? AND generation=?`,attempt,epoch)[0];
+    if (!exact(work) || !millis(work.due) || !row ||
+        (row.state === 2 ? work.kind !== 2 || row.retry_due !== work.due || row.cleanup_active !== 0
+          : work.kind !== 0 || row.expires_at !== work.due || row.cleanup_active !== 1)) throw Error('invalid expiry work');
+    if (row.state === 0) {
+      this.#rows(`UPDATE art_descriptor SET cleanup_active=0 WHERE attempt=? AND generation=? AND state=0`,attempt,epoch);
+      return {kind:'quarantined'};
+    }
+    if (now > Number.MAX_SAFE_INTEGER - limits.ttlMs - 300000) throw Error('expiry clock out of range');
+    if (row.state === 1) this.#rows(`UPDATE art_descriptor SET state=2,created_at=NULL,digest=NULL,tag=NULL,
+      cleanup_active=0,retry_due=?+6000,retries=1 WHERE attempt=? AND generation=? AND state=1`,now,attempt,epoch);
+    else this.#rows(`UPDATE art_descriptor SET retry_due=?+MIN(300000,6000*(1<<retries)),retries=MIN(16,retries+1)
+      WHERE attempt=? AND generation=? AND state=2`,now,attempt,epoch);
+    return Object.freeze({kind:'delete',attempt,generation:epoch});
+  }
+
+  // SQL-only scheduling: no runtime alarm sample can authorize skipping a
+  // rearm. Coordinator must await native settlement before using any handle.
+  claimExpiryBatch(now, {maxExamined=limits.page,maxDelete=8}={}) {
+    if (!this.#authoritative || !millis(now) || !quantity(maxExamined,limits.page) || !quantity(maxDelete,8)) throw TypeError('invalid authoritative claim');
+    return this.#tx(() => {
+      const {generation} = this.usage(), handles = [];
+      let examined=0, quarantined=0;
+      while (examined<maxExamined && handles.length<maxDelete) {
+        const work=this.#rows(expiryHead,generation,generation,now)[0];
+        if (work && !millis(work.due)) throw Error('invalid work deadline');
+        if (!work || (work.priority!==0 && work.due>now)) {
+          this.#alarm.replace(work?.due ?? null);
+          return {examined,quarantined,handles};
+        }
+        const claim=this.#claimWork(work,now);
+        examined++;
+        if (claim.kind==='quarantined') quarantined++;
+        else handles.push(claim);
+      }
+      this.#syncAlarm(generation,now);
+      return {examined,quarantined,handles};
+    });
+  }
+
+  // Only trusted, freshly fenced exact definitive-absence receipts belong
+  // here. Duplicate/stale handles cannot refund twice; unknowns are omitted.
+  confirmDeletionBatch(handles, now) {
+    if (!this.#authoritative || !millis(now) || !Array.isArray(handles) || handles.length>8 ||
+        [...handles].some(handle=>!exact(handle))) throw TypeError('invalid authoritative receipts');
+    if (!handles.length) return 0;
+    return this.#tx(() => {
+      let objects=0, bytes=0;
+      for (const handle of handles) {
+        const row=this.#rows(`DELETE FROM art_descriptor WHERE attempt=? AND generation=? AND state=2 RETURNING charge`,handle.attempt,handle.generation)[0];
+        if (row) { objects++; bytes+=row.charge; }
+      }
+      if (objects) {
+        this.#rows(`UPDATE art_budget SET objects=objects-?,bytes=bytes-? WHERE singleton=1`,objects,bytes);
+        this.#syncAlarm(this.usage().generation,now);
+      }
+      return objects;
+    });
+  }
+
+  reconcileExpiry(now) {
+    if (!this.#authoritative || !millis(now)) throw TypeError('invalid authoritative reconciliation');
+    this.#tx(() => this.#syncAlarm(this.usage().generation,now));
   }
 
   // Plan a bounded event-driven batch. Results name exact attempts, not

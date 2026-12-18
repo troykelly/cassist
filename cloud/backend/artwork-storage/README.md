@@ -108,6 +108,33 @@ qualified before launch. A charged quarantine is an unresolved launch blocker,
 not evidence the data expired physically; report aggregate state only on existing
 events, not via periodic reporting or exposed identities.
 
+### Unactivated SQL-authoritative index primitive
+
+An explicit `sql-authoritative` index mode has its own virgin-only physical
+schema. Do not adopt, reopen in the alternate mode, or migrate existing owners.
+It does not use `peekPending`, native `getAlarm`, or any overdue-write skip.
+When a mutation can change the eligible head, it derives the wake from bounded
+SQLite indexed heads and replaces it once in that same synchronous transaction.
+Equal-expiry publication does not affect the head and issues no alarm operation.
+Explicit recovery can reconcile the head without changing descriptor state;
+it is an admitted recovery operation, not a periodic scan or warm read.
+
+`claimExpiryBatch` accepts at most 32 examined and eight exact deletes. It
+durably advances each selected retry deadline before exposing any handle,
+retains all unknown-write charges, and reconciles the next wake once. An
+unstarted tail remains due for its bounded retry; claiming is not execution.
+`confirmDeletionBatch` accepts at most eight trusted exact definitive-absence
+receipts. Only matching retired descriptor deletions count toward the grouped
+budget update; duplicates, missing attempts and unretired attempts do not pay
+back capacity. Unknown outcomes must not be supplied as receipts.
+
+The existing storage wrapper deliberately rejects this mode. Any future
+coordinator must use a trusted serialized owner fence, synchronously couple
+SQLite/native alarm operations, await settlement and durability outside the
+callback before contacting the object provider, and fail closed on ambiguous
+settlement. No native adapter, activation, cost saving or provider qualification
+is implied by the primitive.
+
 ## Envelope, custody and cost
 
 Version 1 is a byte of version, 12 bytes of unique IV, and AES-256-GCM ciphertext with a 16-byte tag. The canonical associated data binds domain/version, opaque tenant/environment namespace, key generation, cache epoch, attempt, exact scope-keyed index, and all signed descriptor fields. Max 65,536 B plaintext, 65,565 B stored, and 66,589 B charged including the 1 KiB descriptor budget. The 64 MiB owner quota permits at most 1,007 such full charges, also subject to the 1,024 object limit and two reserved fills. No TTL refresh, optimistic refund or server-side plaintext cache. Per-operation staged/decoded buffers are bounded; crypto implementation scratch/provider chunk allocations and worst-case runtime still need measurement.
