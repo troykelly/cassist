@@ -6,6 +6,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub mod window;
 
 /// Bind to a specific interface and PHC instance. The collector must rotate
 /// generation on namespace, link, device, process or scheduler replacement,

@@ -51,6 +51,69 @@ epoch and roster. [Session RTP](rtp-packed.md) will reject an unqualified
 handoff, including a packet assembled across the loss. It cannot revoke
 bytes already handed to an independent scheduler.
 
+### Advisory opportunity for one packet
+
+[`packet_window`](src/broadcast_clock/ptp/window.rs) computes **when to recheck**
+an exact 48-frame packet, not permission to transmit. It requires a live typed
+PTP epoch and verifies both endpoint frames in the qualified mapping horizon.
+The first programme frame fixes the presentation reference `P` in TAI ns.
+Neither an RTP offset, packet arrival, render head nor a subsequent observation
+changes that phase. The most recent accepted capture `L` estimates current TAI;
+it can move the advice even while the epoch and phase stay fixed.
+
+All absolute monotonic values, including the observation bracket, decision
+sample `M` and any owner deadline, must share one origin and rate (on Linux,
+`CLOCK_MONOTONIC`). Never mix raw, wall, `Instant` or TAI epochs. A collector
+using `CLOCK_MONOTONIC_RAW` needs an independently bounded translation before
+admission. A continuously enforced rate bound and immediate step/loss reporting
+are required; comparisons of periodic samples alone do not prove either.
+
+The trusted route owner supplies strictly positive, measured bounds. Lead is
+from a specified wire boundary to `P`, not the last frame. `Dwire` and `Dmono`
+cover the **same** worst-case interval from sampling through computation,
+permit, queue and that wire boundary, in TAI and monotonic ns respectively.
+Include serialization if the boundary is the last bit. `r` covers read error.
+There are no defaults. Without proven bounds the route is unavailable.
+
+```text
+A = max_age_ns
+R = L.error_ns + ceil(A * max_rate_error_ppb / 1e9) + r
+U = max_error_ns + R
+B = L.monotonic_ns + P - L.network_ns
+wire lead at M lies in [B - M - U - Dwire, B - M + U]
+earliest = max(M, L.monotonic_ns + r, B + U - max_lead_ns)
+latest   = min(L.monotonic_ns + A - r - Dmono, B - U - Dwire - min_lead_ns)
+```
+
+`R` includes full capture uncertainty and outward-rounded worst-age drift.
+The independent presentation bound is the full configured error, **not** the
+smaller admission allowance. Do not assume cancellation. Signed arithmetic
+avoids wrap; the resulting inward-bounded interval includes both endpoints.
+One tick can be usable. An empty intrinsic budget is `Infeasible`; a missed
+wire opportunity is `Late`. `NeedsRefresh` means an otherwise possible window
+is beyond the remaining freshness of a still-qualified observation. Wait for
+new evidence, never extrapolate through expiry. Already expired, stale or
+out-of-horizon requests fail the underlying clock checks.
+
+Discard advice on any observation or route/authority change. At the decision
+recompute and require `earliest_ns() == now_ns`, then independently fence the
+original owner deadline, roster, route, packet order, spacing and send permit.
+Overlapping windows never authorize bursts or retries. Already submitted work
+cannot necessarily be revoked. No timer, queue, network I/O, heap allocation,
+clock read or changes to the session handoff are part of this calculation.
+
+```sh
+cargo test --locked --offline --test ptp_admission window::
+python3 tools/arm-lab/lab.py --memory-mib 512 check --test ptp_admission --ignored window::measure_packet_window --repeat 3
+```
+
+Tests sweep 14,262 frame/delay combinations against independent error corners
+and exercise exact edges, expiry, loss, refresh and integer limits. Native
+LinuxKit ARM64 VM, CPU 0, 512 MiB address space, Rust 1.100.0 release,
+`5396741`: medians across three runs of seven alternating 500,000-call trials
+were 10 ns for both endpoint conversions and 21 ns for the complete advisory
+check. Synthetic fixed time; this is neither scheduling jitter nor wire timing.
+
 ### Linux negative preflight
 
 [`linux::preflight`](src/broadcast_clock/ptp/linux.rs) is a separate blocking
