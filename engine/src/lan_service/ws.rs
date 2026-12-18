@@ -1,7 +1,8 @@
 //! Native app WebSocket over the already authenticated LAN TLS listener.
 use super::{
     http::{self, Problem},
-    State,
+    library::Browse,
+    ws_library, State,
 };
 use crate::lan::{ClockSample, ControllerId, Operation, Secret};
 use base64::{
@@ -11,6 +12,7 @@ use base64::{
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
+    future::Future,
     io,
     pin::Pin,
     sync::{
@@ -38,6 +40,7 @@ const _: () = assert!(matches!(log::STATIC_MAX_LEVEL, log::LevelFilter::Off));
 const SUBPROTOCOL: &str = "cassist.app.v1";
 const MAX_INPUT: usize = 8 * 1024;
 const MAX_OUTPUT: usize = 68 * 1024;
+const MAX_RESULT_BODY: usize = 64 * 1024;
 const FRAME_TIME: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(60);
 const SEND_TIME: Duration = Duration::from_secs(2);
@@ -141,7 +144,7 @@ pub(super) struct Admission<'a> {
     bearer: Secret,
     deadline: Instant,
     wake: std::sync::Arc<Revocation>,
-    connection_id: String,
+    connection_id: [u8; 16],
 }
 impl<'a> Admission<'a> {
     pub(super) fn new(state: &'a State, bearer: Secret) -> Result<Self, Problem> {
@@ -182,7 +185,7 @@ impl<'a> Admission<'a> {
             bearer,
             deadline,
             wake,
-            connection_id: URL_SAFE_NO_PAD.encode(nonce),
+            connection_id: nonce,
         })
     }
     fn check(&self, state: &State) -> Result<(), Problem> {
@@ -318,11 +321,86 @@ fn error(id: u32, code: &'static str) -> String {
     .expect("fixed error")
 }
 
-#[derive(Clone, Copy)]
+enum AppOperation {
+    Capabilities,
+    Library(Browse),
+}
+
 struct Request {
     id: u32,
     deadline: Instant,
-    operation: Result<(), &'static str>,
+    operation: Result<AppOperation, &'static str>,
+}
+
+// One future, polled in the socket task. Dropping it ends the provider request
+// and releases the shared no-wait browse permit without a detached worker.
+type ReadWork<'a> = Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>>;
+struct Pending<'a> {
+    id: u32,
+    deadline: Instant,
+    work: ReadWork<'a>,
+}
+
+async fn execute(state: &State, admission: &Admission<'_>, request: Request) -> Option<String> {
+    if admission.check(state).is_err() {
+        return None;
+    }
+    let id = request.id;
+    if Instant::now() >= request.deadline {
+        return Some(error(id, "deadline_exceeded"));
+    }
+    let problem = match request.operation {
+        Err(code) => return Some(error(id, code)),
+        Ok(AppOperation::Capabilities) => match http::capabilities(state, &admission.bearer) {
+            Ok(body) => {
+                return Some(
+                    serde_json::to_string(&Reply::Result { id, body })
+                        .expect("bounded capabilities"),
+                )
+            }
+            Err(problem) => problem,
+        },
+        Ok(AppOperation::Library(op)) => {
+            match ws_library::dispatch(
+                state,
+                &admission.bearer,
+                (
+                    admission.controller,
+                    admission.revision,
+                    admission.connection_id,
+                ),
+                op,
+                request.deadline,
+            )
+            .await
+            {
+                Ok(body) => {
+                    // The shared projector bounds rows and lengths (e.g. 32
+                    // titles of at most 160 Unicode chars without JSON escapes).
+                    // Bound the entire reply to the body cap without a second buffer.
+                    let reply = serde_json::to_string(&Reply::Result { id, body })
+                        .expect("bounded library response");
+                    return Some(if reply.len() <= MAX_RESULT_BODY {
+                        reply
+                    } else {
+                        error(id, "unavailable")
+                    });
+                }
+                Err(problem) => problem,
+            }
+        }
+    };
+    let code = match problem {
+        Problem::Unauthenticated => return None,
+        Problem::Invalid => "invalid_request",
+        Problem::NotFound => "not_found",
+        Problem::Forbidden => "forbidden",
+        Problem::CursorExpired => "cursor_expired",
+        Problem::RateLimited => "rate_limited",
+        Problem::CapabilityUnsupported => "capability_unsupported",
+        _ => "unavailable",
+    };
+    Some(error(id, code))
 }
 fn request(text: &str, first: Instant, last: &mut u32) -> Result<Result<Request, u32>, CloseCode> {
     use serde::de::DeserializeSeed;
@@ -373,27 +451,10 @@ fn request(text: &str, first: Instant, last: &mut u32) -> Result<Result<Request,
                 Err("invalid_request")
             } else if op == "engine.capabilities" {
                 serde_json::from_str::<Empty>(value)
-                    .map(|_| ())
+                    .map(|_| AppOperation::Capabilities)
                     .map_err(|_| "invalid_request")
-            } else if matches!(
-                op.as_str(),
-                "library.providers"
-                    | "library.roots"
-                    | "library.children"
-                    | "library.search"
-                    | "library.detail"
-                    | "library.continue"
-                    | "library.versions"
-                    | "library.versiontracks"
-                    | "library.chapters"
-                    | "library.tracks"
-                    | "library.browseoptions"
-                    | "library.browse"
-                    | "library.facetvalues"
-            ) {
-                Err("capability_unsupported")
             } else {
-                Err("unsupported_operation")
+                ws_library::parse(op.as_str(), value).map(AppOperation::Library)
             };
             Ok(Ok(Request {
                 id,
@@ -540,7 +601,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         kind: "hello",
         version: 1,
         engine_instance: &state.instance,
-        connection_id: &admission.connection_id,
+        connection_id: &URL_SAFE_NO_PAD.encode(admission.connection_id),
         binding: "direct_tls",
         max_in_flight: 1,
     })
@@ -557,15 +618,25 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         return;
     }
     let mut last = 0;
-    let mut pending: Option<Request> = None;
+    let mut pending: Option<Pending<'_>> = None;
     let mut idle = Instant::now() + IDLE;
     let mut per_second = 0;
     let mut second = Instant::now();
     loop {
+        let deadline = pending.as_ref().map(|job| job.deadline);
         tokio::select! {
             biased;
             _=admission.invalidated()=>break,
             _=time::sleep_until(idle)=>break,
+            _=async {
+                match deadline {
+                    Some(deadline)=>time::sleep_until(deadline).await,
+                    None=>std::future::pending().await,
+                }
+            }=>{
+                let id=pending.take().expect("pending read").id;
+                if !send(&mut ws,state,&admission,error(id,"deadline_exceeded"),Instant::now()+SEND_TIME).await {break;}
+            }
             message=ws.next()=>{
                 let now=Instant::now();
                 if now-second>=Duration::from_secs(1) {second=now;per_second=0;}
@@ -577,7 +648,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                         match request(text.as_str(),first,&mut last) {
                             Err(code)=>code,
                             Ok(Err(id))=>{
-                                if pending.is_some_and(|r|r.id==id) {
+                                if pending.as_ref().is_some_and(|r|r.id==id) {
                                     pending=None;
                                     if !send(&mut ws,state,&admission,error(id,"cancelled"),now+SEND_TIME).await {break;}
                                 }
@@ -586,7 +657,9 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                             Ok(Ok(new))=>{
                                 if pending.is_some() {
                                     if !send(&mut ws,state,&admission,error(new.id,"rate_limited"),now+SEND_TIME).await {break;}
-                                } else { pending=Some(new); }
+                                } else {
+                                    pending=Some(Pending{id:new.id, deadline:new.deadline, work:Box::pin(execute(state,&admission,new))});
+                                }
                                 continue;
                             }
                         }
@@ -594,7 +667,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                     Some(Ok(Message::Ping(_) | Message::Pong(_)))=>{
                         if ws.get_ref().control_started {ws.get_mut().finish();}
                         let deadline = ws.get_ref().started.map_or(now+SEND_TIME, |first| (first+FRAME_TIME).min(now+SEND_TIME));
-                        if !matches!(time::timeout_at(deadline,ws.flush()).await, Ok(Ok(()))) {break;}
+                        if !flush_now(&mut ws, deadline).await {break;}
                         continue;
                     }
                     Some(Ok(Message::Close(_)))=>{let _=time::timeout(SEND_TIME,ws.flush()).await; break;}
@@ -607,21 +680,20 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 let _=time::timeout(SEND_TIME,ws.send(Message::Close(Some(CloseFrame{code,reason:"".into()})))).await;
                 break;
             }
-            _=std::future::ready(()), if pending.is_some()=>{
+            ready=async {
+                let Some(job)=pending.as_mut() else {return std::future::pending().await};
+                job.work.as_mut().await
+            }=>{
                 let request=pending.take().expect("pending read");
-                if admission.check(state).is_err() {break;}
-                let now=Instant::now();
-                let result=if now>=request.deadline {error(request.id,"deadline_exceeded")} else if let Err(code)=request.operation {error(request.id,code)} else {
-                    match http::capabilities(state,&admission.bearer) {
-                        Ok(body)=>serde_json::to_string(&Reply::Result{id:request.id,body}).expect("bounded capabilities"),
-                        Err(Problem::Unavailable)=>error(request.id,"unavailable"),
-                        Err(_)=>break,
-                    }
-                };
                 let now=Instant::now();
                 if now>=request.deadline {
-                    if !send(&mut ws,state,&admission,error(request.id,"deadline_exceeded"),now+SEND_TIME).await {break;}
-                } else if !send(&mut ws,state,&admission,result,request.deadline.min(now+SEND_TIME)).await {break;}
+                    let id=request.id;
+                    drop(request);
+                    if !send(&mut ws,state,&admission,error(id,"deadline_exceeded"),now+SEND_TIME).await {break;}
+                } else {
+                    let Some(result)=ready else {break};
+                    if !send(&mut ws,state,&admission,result,request.deadline.min(now+SEND_TIME)).await {break;}
+                }
             }
         }
     }
@@ -646,6 +718,20 @@ async fn send<S: AsyncRead + AsyncWrite + Unpin>(
     let sent = std::future::poll_fn(|cx| {
         use std::future::Future;
         Poll::Ready(matches!(write.as_mut().poll(cx), Poll::Ready(Ok(()))))
+    })
+    .await;
+    ws.get_mut().write_deadline = None;
+    sent
+}
+
+async fn flush_now<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<Timed<'_, S>>,
+    deadline: Instant,
+) -> bool {
+    ws.get_mut().write_deadline = Some(deadline);
+    let mut flush = std::pin::pin!(ws.flush());
+    let sent = std::future::poll_fn(|cx| {
+        Poll::Ready(matches!(flush.as_mut().poll(cx), Poll::Ready(Ok(()))))
     })
     .await;
     ws.get_mut().write_deadline = None;

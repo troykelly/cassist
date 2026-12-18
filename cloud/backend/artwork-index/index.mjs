@@ -32,6 +32,8 @@ export const queries = Object.freeze({
       created_at AS createdAt, digest, tag FROM art_descriptor
       WHERE generation = ? AND idx = ? AND state = 1 AND expires_at > ?`,
   exists: `SELECT attempt FROM art_descriptor WHERE generation = ? AND idx = ?`,
+  lookupState: `SELECT attempt, generation, idx AS "index", expires_at AS expiresAt,
+      created_at AS createdAt, digest, tag, state FROM art_descriptor WHERE generation = ? AND idx = ?`,
   exact: `SELECT state, charge, reserved_at, expires_at FROM art_descriptor
       WHERE attempt = ? AND generation = ?`,
   due: `SELECT generation, expires_at AS expiresAt, attempt FROM art_descriptor
@@ -72,6 +74,28 @@ export class ArtworkIndex {
     if (!opaque(index) || !generationIsValid(generation) || !millis(now)) return null;
     return this.#tx(() => this.usage().generation === generation
       ? this.#rows(queries.byIndex, generation, index, now)[0] ?? null : null);
+  }
+
+  // Only a current-generation absent row is a cache miss. Incomplete, expired
+  // and retiring descriptors cannot become a replacement opportunity.
+  lookupOutcome(index, generation, now) {
+    if (!opaque(index) || !generationIsValid(generation) || !millis(now)) return { kind: 'blocked' };
+    return this.#tx(() => {
+      if (this.usage().generation !== generation) return { kind: 'blocked' };
+      const row = this.#rows(queries.lookupState, generation, index)[0];
+      if (!row) return { kind: 'confirmedAbsent' };
+      const { state, ...record } = row;
+      if (state !== 1 || row.expiresAt <= now || !opaque(row.attempt) || !opaque(row.digest) ||
+          !opaque(row.tag) || !millis(row.createdAt) || row.createdAt > now || !millis(row.expiresAt) ||
+          row.expiresAt - row.createdAt > limits.ttlMs) return { kind: 'blocked' };
+      return { kind: 'hit', record: Object.freeze(record) };
+    });
+  }
+
+  // Cleanup only: exact state lookup is not a read grant or proof of absence.
+  attemptState(handle) {
+    if (!exact(handle)) return null;
+    return this.#rows(queries.exact, handle.attempt, handle.generation)[0]?.state ?? null;
   }
 
   reserve({ index, generation, now, rightsUntil, maxStoredBytes }) {
