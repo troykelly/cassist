@@ -50,15 +50,16 @@ const SEND_TIME: Duration = Duration::from_secs(2);
 const MAX_SOCKETS: usize = 2;
 const ACK_TIME: Duration = Duration::from_secs(10);
 
-pub(super) struct Handshake([u8; 24], pub(super) bool);
+pub(super) struct Handshake([u8; 24], pub(super) bool, pub(super) bool);
 impl Handshake {
-    const HEADERS: [&'static str; 6] = [
+    const HEADERS: [&'static str; 7] = [
         "Connection",
         "Upgrade",
         "Sec-WebSocket-Key",
         "Sec-WebSocket-Version",
         "Sec-WebSocket-Protocol",
         "Cassist-Session-Watch",
+        "Cassist-Session-Commands",
     ];
     pub(super) fn is_upgrade_header(name: &str) -> bool {
         Self::HEADERS
@@ -66,7 +67,7 @@ impl Handshake {
             .any(|key| name.eq_ignore_ascii_case(key))
     }
     pub(super) fn parse(headers: &[httparse::Header<'_>]) -> Result<Self, Problem> {
-        let mut values = [None; 6];
+        let mut values = [None; 7];
         for field in headers {
             if let Some(index) = Self::HEADERS
                 .iter()
@@ -83,7 +84,7 @@ impl Handshake {
                 return Err(Problem::Invalid);
             }
         }
-        let [Some(connection), Some(upgrade), Some(key), Some(b"13"), Some(protocol), watch] =
+        let [Some(connection), Some(upgrade), Some(key), Some(b"13"), Some(protocol), watch, commands] =
             values
         else {
             return Err(Problem::Invalid);
@@ -100,12 +101,13 @@ impl Handshake {
         if STANDARD.decode_slice(key, &mut nonce).ok() != Some(16) {
             return Err(Problem::Invalid);
         }
-        Ok(Self(key, watch == Some(b"1")))
+        Ok(Self(key, watch == Some(b"1"), commands == Some(b"1")))
     }
     pub(super) async fn accept(
         self,
         stream: &mut (impl AsyncWrite + Unpin),
         watch: bool,
+        commands: bool,
     ) -> io::Result<()> {
         let mut input = [0; 60];
         input[..24].copy_from_slice(&self.0);
@@ -118,7 +120,12 @@ impl Handshake {
         } else {
             ""
         };
-        let reply = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {value}\r\nSec-WebSocket-Protocol: {SUBPROTOCOL}\r\n{watch}\r\n");
+        let commands = if commands {
+            "Cassist-Session-Commands: 1\r\n"
+        } else {
+            ""
+        };
+        let reply = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {value}\r\nSec-WebSocket-Protocol: {SUBPROTOCOL}\r\n{watch}{commands}\r\n");
         stream.write_all(reply.as_bytes()).await?;
         stream.flush().await
     }
@@ -161,9 +168,15 @@ pub(super) struct Admission<'a> {
     wake: std::sync::Arc<Revocation>,
     connection_id: [u8; 16],
     watch: bool,
+    commands: bool,
 }
 impl<'a> Admission<'a> {
-    pub(super) fn new(state: &'a State, bearer: Secret, watch: bool) -> Result<Self, Problem> {
+    pub(super) fn new(
+        state: &'a State,
+        bearer: Secret,
+        watch: bool,
+        commands: bool,
+    ) -> Result<Self, Problem> {
         let mut authority = state.authority()?;
         let now = ClockSample::now()?;
         if !state.identity.valid_at(now.unix_seconds) {
@@ -203,6 +216,7 @@ impl<'a> Admission<'a> {
             wake,
             connection_id: nonce,
             watch,
+            commands,
         })
     }
     fn check(&self, state: &State) -> Result<(), Problem> {
@@ -464,10 +478,30 @@ fn error(id: u32, code: &'static str) -> String {
     .expect("fixed error")
 }
 
+fn command_rejection(id: u32, problem: Problem) -> String {
+    let code = match problem {
+        Problem::StaleRevision => "stale_revision",
+        Problem::InvalidState | Problem::QueueLimit => "invalid_state",
+        Problem::IdempotencyConflict => "idempotency_conflict",
+        Problem::Invalid | Problem::Precondition => return error(id, "invalid_request"),
+        Problem::NotFound => return error(id, "not_found"),
+        Problem::Forbidden => return error(id, "forbidden"),
+        Problem::CapabilityUnsupported => return error(id, "capability_unsupported"),
+        Problem::RateLimited | Problem::ReplayCapacity => return error(id, "rate_limited"),
+        _ => return error(id, "unavailable"),
+    };
+    serde_json::to_string(&Reply::Result {
+        id,
+        body: json!({"outcome":"rejected","code":code}),
+    })
+    .expect("bounded rejection")
+}
+
 enum AppOperation {
     Capabilities,
     Library(Browse),
     Watch(WatchScope),
+    Command(super::sessions::AppCommand),
 }
 
 struct Request {
@@ -481,6 +515,7 @@ struct Request {
 enum Ready {
     Reply(String),
     Watch(WatchScope),
+    Command(super::sessions::AppCommand),
 }
 type ReadWork<'a> = Pin<Box<dyn Future<Output = Option<Ready>> + Send + 'a>>;
 struct Pending<'a> {
@@ -500,11 +535,15 @@ async fn execute(state: &State, admission: &Admission<'_>, request: Request) -> 
     let problem = match request.operation {
         Err(code) => return Some(Ready::Reply(error(id, code))),
         Ok(AppOperation::Watch(scope)) => return Some(Ready::Watch(scope)),
+        Ok(AppOperation::Command(body)) => return Some(Ready::Command(body)),
         Ok(AppOperation::Capabilities) => match http::capabilities(state, &admission.bearer) {
             Ok(body) => {
                 let mut body = serde_json::to_value(body).expect("bounded capabilities");
                 if admission.watch {
                     body["features"]["sessionWatch"] = json!("available");
+                }
+                if admission.commands {
+                    body["features"]["sessionCommands"] = body["features"]["queueEditing"].clone();
                 }
                 return Some(Ready::Reply(
                     serde_json::to_string(&Reply::Result { id, body })
@@ -561,7 +600,13 @@ enum Frame {
     Ack([u8; 16], u32),
     Close([u8; 16]),
 }
-fn request(text: &str, first: Instant, last: &mut u32, watch: bool) -> Result<Frame, CloseCode> {
+fn request(
+    text: &str,
+    first: Instant,
+    last: &mut u32,
+    watch: bool,
+    commands: bool,
+) -> Result<Frame, CloseCode> {
     use serde::de::DeserializeSeed;
     if !text.trim_ascii_start().starts_with('{') {
         return Err(CloseCode::Protocol);
@@ -642,6 +687,14 @@ fn request(text: &str, first: Instant, last: &mut u32, watch: bool) -> Result<Fr
                 } else {
                     Err("capability_unsupported")
                 }
+            } else if op == "session.command" {
+                if commands {
+                    serde_json::from_str(value)
+                        .map(AppOperation::Command)
+                        .map_err(|_| "invalid_request")
+                } else {
+                    Err("capability_unsupported")
+                }
             } else {
                 ws_library::parse(op.as_str(), value).map(AppOperation::Library)
             };
@@ -669,6 +722,7 @@ struct Timed<'a, S> {
     admission: &'a Admission<'a>,
     write_deadline: Option<Instant>,
     watch_fence: Option<ReleaseFence>,
+    command_fence: Option<super::sessions::CommandFence>,
 }
 impl<S: AsyncRead + Unpin> AsyncRead for Timed<'_, S> {
     fn poll_read(
@@ -721,6 +775,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Timed<'_, S> {
             this.admission,
             this.write_deadline,
             this.watch_fence.as_ref(),
+            this.command_fence.as_ref(),
         )?;
         Pin::new(&mut this.inner).poll_write(cx, buf)
     }
@@ -731,6 +786,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Timed<'_, S> {
             this.admission,
             this.write_deadline,
             this.watch_fence.as_ref(),
+            this.command_fence.as_ref(),
         )?;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
@@ -745,6 +801,7 @@ fn write_authority<'a>(
     admission: &Admission<'_>,
     deadline: Option<Instant>,
     watch: Option<&ReleaseFence>,
+    command: Option<&super::sessions::CommandFence>,
 ) -> io::Result<std::sync::MutexGuard<'a, crate::lan::LanAuthority>> {
     let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "app authority ended");
     let mut authority = state.authority().map_err(|_| denied())?;
@@ -758,9 +815,25 @@ fn write_authority<'a>(
     {
         return Err(denied());
     }
-    authority.maintain(now).map_err(|_| denied())?;
-    if !authority.has_binding(admission.controller, admission.revision) {
-        return Err(denied());
+    if let Some(command) = command {
+        let user = authority
+            .authenticate(now, &admission.bearer)
+            .map_err(|_| denied())?;
+        if user.binding_revision() != admission.revision
+            || user
+                .authorize(Operation::ReadEngine)
+                .map_err(|_| denied())?
+                .controller_id
+                != admission.controller
+        {
+            return Err(denied());
+        }
+        command.check(state, &user).map_err(|_| denied())?;
+    } else {
+        authority.maintain(now).map_err(|_| denied())?;
+        if !authority.has_binding(admission.controller, admission.revision) {
+            return Err(denied());
+        }
     }
     Ok(authority)
 }
@@ -795,6 +868,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             admission: &admission,
             write_deadline: None,
             watch_fence: None,
+            command_fence: None,
         },
         Role::Server,
         Some(config),
@@ -855,7 +929,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 let code=match message {
                     Some(Ok(Message::Text(text)))=>{
                         let first=ws.get_mut().finish(); idle.activity(now);
-                        match request(text.as_str(),first,&mut last,admission.watch) {
+                        match request(text.as_str(),first,&mut last,admission.watch,admission.commands) {
                             Err(code)=>code,
                             Ok(Frame::Cancel(id))=>{
                                 if pending.as_ref().is_some_and(|r|r.id==id) {
@@ -918,6 +992,21 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 let result=if now>=request.deadline {error(request.id,"deadline_exceeded")} else { match ready {
                     None=>break,
                     Some(Ready::Reply(reply))=>reply,
+                    Some(Ready::Command(body))=>{
+                        match admission.authorized(state, |user| super::sessions::app_command(
+                            state, user, admission.controller, admission.connection_id, request.deadline.into_std(), body)) {
+                            Ok(receipt)=>{
+                                let result=serde_json::to_string(&Reply::Result{id:request.id,body:receipt.body}).expect("bounded receipt");
+                                ws.get_mut().command_fence=Some(receipt.fence);
+                                // Commit already won. Never emit a timeout or rejection now.
+                                if !send(&mut ws,state,&admission,result,request.deadline.min(Instant::now()+SEND_TIME)).await {break;}
+                                ws.get_mut().command_fence=None;
+                                continue;
+                            },
+                            Err(Problem::Unauthenticated)=>break,
+                            Err(problem)=>command_rejection(request.id, problem),
+                        }
+                    },
                     Some(Ready::Watch(scope))=>{
                         let index=scope.slot();
                         if watches[index].is_some() {error(request.id,"rate_limited")} else {

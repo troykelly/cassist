@@ -509,13 +509,14 @@ pub(super) async fn serve<'a, S: AsyncRead + AsyncWrite + Unpin>(
     if let Route::App(handshake) = head.route {
         drop(bytes);
         let watch = handshake.1 && state.sessions.is_some();
+        let commands = handshake.2 && state.sessions.is_some();
         let admission = head
             .bearer
             .ok_or(Problem::Unauthenticated)
-            .and_then(|bearer| ws::Admission::new(state, bearer, watch));
+            .and_then(|bearer| ws::Admission::new(state, bearer, watch, commands));
         return match admission {
             Ok(admission) => {
-                handshake.accept(stream, watch).await?;
+                handshake.accept(stream, watch, commands).await?;
                 Ok(Some(admission))
             }
             Err(error) => error.send(stream).await.map(|()| None),
