@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Aperim-Commercial
 
 import { confirms, id, indexFor, lookupRequest, MAX_BODY, parsePage } from './protocol.mjs';
+import { validThumbnail } from './png.mjs';
 
 // Supplied only by a trusted authority transaction, never from request JSON.
 // A generation changes on any change to the corresponding effective access.
@@ -98,9 +99,11 @@ export async function openLookup(input, state, key, now) {
     let retained = null;
     let busy = false;
     let failed = false;
+    let decoding = null;
     function abort() {
       failed = true;
       pending = retained = null;
+      decoding?.abort();
       return false;
     }
     function current(snapshot, when) {
@@ -135,7 +138,11 @@ export async function openLookup(input, state, key, now) {
         const owned = incoming ? copyBody(body) : retained;
         if (incoming) {
           if (!owned || (request.op !== 'thumbnail' && !parsePage(owned, request))) return abort();
-          if (await digestOf(owned) !== proof.digest) return abort();
+          if (await digestOf(owned) !== proof.digest || failed) return abort();
+          if (request.op === 'thumbnail') {
+            decoding = new AbortController();
+            if (!await validThumbnail(owned, decoding.signal)) return abort();
+          }
         } else if (phase !== 'decrypt' && !owned) {
           return abort();
         }
@@ -164,10 +171,11 @@ export async function openLookup(input, state, key, now) {
       } catch {
         return abort();
       } finally {
+        decoding = null;
         busy = false;
       }
     }
-    return Object.freeze({ challenge, accept });
+    return Object.freeze({ challenge, accept, cancel: abort });
   }
   return Object.freeze({ index, start });
 }

@@ -45,9 +45,8 @@ never persist search text. A changed revision requires a fresh first page.
   links and markup. Do not expose an art ID without image visibility.
 - `200 image/png`: exactly one [normalised thumbnail](../../../docs/artwork.md#authority-and-rendition-lifecycle),
   ≤65,536 bytes, exact length, `nosniff`. No alternative MIME type, playback,
-  arbitrary size, preview, range or offset. **No PNG validator in this core**;
-  prohibit delivery until strict structural, checksum and bounded decompression
-  checks on admission and consumption are independently verified.
+  arbitrary size, preview, range or offset. Require [PNG validation](png.mjs)
+  on each newly owned body. Revalidate independently on the client.
 - All responses: `Cache-Control: private, no-store`. Empty error body: 400
   malformed, 401 unauthenticated, 404 denied or missing, 413 oversized request,
   429 throttled, 503 authority or service unavailable. Respect `Retry-After`
@@ -110,9 +109,10 @@ queries without storing them. The index alone grants no access.
    engine to confirm the authenticated descriptor digest; supply decrypted
    bytes at `release` only. The gate copies and hashes those exact bytes and
    compares with both descriptor and engine. No digest argument, omitted steps,
-   replay or parallel challenges. **Thumbnail checks bind bytes only**, not
-   valid PNGs. Require the missing PNG checks on the same owned bytes at
-   admission and release before connecting this gate to actual storage or I/O.
+   replay or parallel challenges. Only a matching SHA-256 reaches PNG checks.
+   Validate once at cold fill or decrypted hit release, not again on the same
+   private bytes at publish or cold release. Call `gate.cancel()` on disconnect,
+   timeout or invalidation to fence remaining work and abort active inflation.
 5. After async checks, `read()` returns fresh `{snapshot,when}` synchronously.
    Under the same revocation fence `decide(phase,bytes,snapshot,descriptor)`
    must synchronously perform the single immediate transition and return true.
@@ -121,6 +121,33 @@ queries without storing them. The index alone grants no access.
    the attempt. Never treat the result as a permit for later dispatch.
    Fence async completions by generation, cancel on disconnect and abort partial
    sends. Regrant must not resurrect a descriptor, writer or display lease.
+
+## PNG limits and platform qualification
+
+Accept only the PNG signature, one 13-byte IHDR (1–256 per axis, 8-bit RGB or
+RGBA, standard compression and filtering, no interlace), consecutive IDAT data
+and a final empty IEND. Check each length and CRC-32 before inflation. Reject
+ancillary data, palettes, animation and trailing bytes. Coalesce IDAT into at
+most 65,479 bytes of scratch. Feed at most 256 compressed bytes per pull
+with no source prefetch unless every block is provably stored (uncompressed).
+For that one-write shortcut require a dictionary-free zlib header, byte-aligned
+stored blocks with exact LEN/NLEN complements, exact aggregate output, and a
+final block ending immediately before Adler-32. Never infer this from the first
+block or compression level. Still run the same decoder, checksum and filter
+checks. Enforce exact `(1 + width × channels) × height` bytes
+(≤262,400 including filters), checking each row's filter 0–4 across buffers.
+Discard output as consumed. Cancel on excess or invalid data. Require clean
+stream completion, not just enough rows. No pixel array, image re-encoding or
+content provenance claim. The engine must still generate a fresh rendition.
+
+The standard `DecompressionStream('deflate')` must enforce a single zlib
+stream, Adler-32 and no trailing data. Node tests are **not** Worker evidence.
+Before enabling delivery, qualify the pinned Worker runtime against malformed
+and split streams, cancellation, backpressure, memory and CPU budgets. Input
+slicing limits work per write, not the platform's native buffers or peak RSS;
+the output cap is an acceptance limit, not a native allocation guarantee.
+Disable delivery if strict end-of-stream checks or resource bounds cannot be
+demonstrated. No fallback to unvalidated images.
 
 ## Remaining gates
 
@@ -143,17 +170,21 @@ including real Worker compatibility tests before any availability claim.
 ## Synthetic decision benchmark
 
 Run `node cloud/backend/remote-browse/benchmark.mjs` offline. For comparison,
-copy that script beside the two runtime modules from `580a8f1` in an isolated
-directory and run it there with `--baseline` (route check then raw-byte lookup).
+copy the script and its Node-only fixture generator beside the two runtime
+modules from `9081915` in an isolated directory and run the same benchmark.
 Node 26.15.1, one warm-up batch then median of seven batches of 100 sequential
 decisions each. Values are process CPU / elapsed microseconds per decision.
 
 | Synthetic body | Baseline cold | Current cold | Baseline hit | Current hit |
 | --- | ---: | ---: | ---: | ---: |
-| 32 rows, 20,668 B | 9213 / 9211 | 3347 / 3344 | 3215 / 3244 | 3254 / 3284 |
-| Opaque bytes, 65,536 B | 761 / 811 | 628 / 657 | 623 / 654 | 606 / 636 |
+| 32 rows, 20,668 B | 3213 / 3209 | 3750 / 3756 | 3154 / 3188 | 3722 / 3755 |
+| 256×256 RGBA, 334 B | 178 / 211 | 1058 / 1174 | 158 / 196 | 904 / 1114 |
+| 255×64 RGBA, 65,412 B | 589 / 621 | 1110 / 1194 | 579 / 611 | 1026 / 1116 |
 
-The request is parsed once instead of twice. Cold catalogue validation and
-SHA-256 input each fall from three bodies to one; hit work stays at one body.
-Small timing changes on hits do not establish a speedup. No PNG validation,
-I/O, engine computation, storage, billing or Cloudflare runtime is simulated.
+Both versions parse one request and check one body digest. The baseline lacks
+PNG validation. With fixed 256-byte slicing (`b604909`), the largest fixture
+required 256 writes and measured 7826 / 11246 cold and 7737 / 11211 on hits.
+Proving its stored blocks reduces this to one write. Mixed or compressed
+streams still trade CPU for smaller bursts. The unchanged catalogue path
+also varied between runs, so do not treat timings as isolated codec costs.
+No I/O, engine computation, storage, billing or Cloudflare runtime is simulated.
