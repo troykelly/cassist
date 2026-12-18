@@ -419,15 +419,12 @@ async fn emby_rejects_redirects_and_oversized_responses() {
                 .await
                 .expect("client closes the oversized response")
             {
-                Ok(0) => (),
+                Ok(0) => {}
                 Err(error)
                     if matches!(
                         error.kind(),
                         std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
-                    ) =>
-                {
-                    ()
-                }
+                    ) => {}
                 result => panic!("expected TLS connection teardown, got {result:?}"),
             }
         },
