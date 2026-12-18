@@ -224,28 +224,6 @@
               }
             }
           },
-          "403": {
-            "description": "Problem response; consult contract for replay and outcome reconciliation.",
-            "headers": {
-              "Cache-Control": {
-                "description": "Do not store the response.",
-                "required": true,
-                "schema": {
-                  "type": "string",
-                  "enum": [
-                    "no-store"
-                  ]
-                }
-              }
-            },
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem403"
-                }
-              }
-            }
-          },
           "404": {
             "description": "Problem response; consult contract for replay and outcome reconciliation.",
             "headers": {
@@ -892,7 +870,7 @@
             "content": {
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem409"
+                  "$ref": "#/components/schemas/ProblemOptions409"
                 }
               }
             }
@@ -1087,7 +1065,8 @@
               "$ref": "#/components/schemas/Id"
             }
           }
-        }
+        },
+        "description": "Queue entry IDs must be unique even when source IDs repeat. Any non-null activeEntryId must identify an entry in this queue. The session ID must match the requested path."
       },
       "ChapterOption": {
         "type": "object",
@@ -1196,10 +1175,27 @@
             "items": {
               "$ref": "#/components/schemas/PositionOption"
             },
-            "maxItems": 2
+            "maxItems": 2,
+            "allOf": [
+              {
+                "contains": {
+                  "$ref": "#/components/schemas/ChapterOption"
+                },
+                "minContains": 0,
+                "maxContains": 1
+              },
+              {
+                "contains": {
+                  "$ref": "#/components/schemas/ResumeOption"
+                },
+                "minContains": 0,
+                "maxContains": 1
+              }
+            ]
           }
         },
-        "additionalProperties": true
+        "additionalProperties": false,
+        "description": "At most one chapter and one resume option. An empty list means no eligible start. Match all response IDs and the v2 session ETag before use."
       },
       "StartCommand": {
         "type": "object",
@@ -1220,7 +1216,8 @@
             "$ref": "#/components/schemas/Secret"
           }
         },
-        "additionalProperties": false
+        "additionalProperties": false,
+        "description": "Look up the opaque positionProof. In addition to its engine-side selection/evidence binding, its controller, instance, session ID, entry ID and v2 ETag must match the authenticated request, path, and conditional headers."
       },
       "StartReceipt": {
         "type": "object",
@@ -1746,6 +1743,26 @@
               }
             }
           ]
+        }
+      },
+      "ProblemOptions409": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "title",
+          "status"
+        ],
+        "properties": {
+          "type": {
+            "const": "/problems/capability_unsupported"
+          },
+          "title": {
+            "const": "Capability unsupported"
+          },
+          "status": {
+            "const": 409
+          }
         }
       }
     }

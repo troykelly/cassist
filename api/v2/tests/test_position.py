@@ -5,6 +5,7 @@ import unittest
 
 from jsonschema import Draft202012Validator, ValidationError
 from openapi_spec_validator import validate
+from semantic_rules import valid_snapshot
 
 DOC = json.loads((pathlib.Path(__file__).parents[1] / 'openapi.json').read_text())
 
@@ -12,6 +13,11 @@ DOC = json.loads((pathlib.Path(__file__).parents[1] / 'openapi.json').read_text(
 def check(name, value):
     Draft202012Validator({'$ref': f'#/components/schemas/{name}',
                             'components': DOC['components']}).validate(value)
+
+
+def check_snapshot(path_session, value):
+    check('Session', value)
+    return path_session == value['id'] and valid_snapshot(value)
 
 
 class Wire(unittest.TestCase):
@@ -45,6 +51,28 @@ class Wire(unittest.TestCase):
                     {**resume, 'expiresInMs': 0}, {**resume, 'expiresInMs': 30001}):
             with self.subTest(bad=bad), self.assertRaises(ValidationError):
                 check('PositionOption', bad)
+        wrapper = {'sessionId': 'session', 'entryId': 'entry', 'engineInstance': 'engine',
+                   'sessionRevision': '"v2r1"', 'options': [option, resume]}
+        check('PositionOptions', wrapper)
+        check('PositionOptions', {**wrapper, 'options': []})
+        for bad in ({**wrapper, 'options': [option, {**option, 'markerId': 'another'}]},
+                    {**wrapper, 'options': [resume, {**resume, 'basis': 'local_presentation'}]},
+                    {**wrapper, 'positionProof': 'A' * 43}, {**wrapper, 'sourceId': 'source'},
+                    {**wrapper, 'providerUrl': 'https://provider.invalid'}):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                check('PositionOptions', bad)
+
+    def test_visible_read_only_queue_and_semantic_identity(self):
+        snap = {'id': 'session', 'targetSetId': 'target', 'cursor': 'cursor',
+                'commandedState': 'playing', 'activeEntryId': 'one', 'contentGeneration': 'generation',
+                'controlAllowed': False, 'queue': [{'id': 'one', 'sourceId': 'source'},
+                                                   {'id': 'two', 'sourceId': 'source'}]}
+        self.assertTrue(check_snapshot('session', snap))
+        self.assertFalse(check_snapshot('foreign', snap))
+        self.assertFalse(check_snapshot('session', {**snap, 'activeEntryId': 'missing'}))
+        self.assertFalse(check_snapshot('session', {**snap, 'queue': [snap['queue'][0],
+                                                                     {'id': 'one', 'sourceId': 'another'}]}))
+        self.assertNotIn('403', DOC['paths']['/v2/sessions/{sessionId}']['get']['responses'])
 
     def test_receipt_is_not_presentation(self):
         receipt = {'sessionId': 'session_1', 'revision': '"revision_2"', 'cursor': 'cursor_2',
