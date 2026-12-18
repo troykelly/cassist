@@ -282,7 +282,7 @@ impl SessionAuthority {
     pub fn unshare(&mut self, reader: ControllerId) {
         self.readers.retain(|id| *id != reader);
     }
-    fn visible(&self, id: ControllerId) -> bool {
+    pub(crate) fn visible(&self, id: ControllerId) -> bool {
         id == self.owner || self.readers.contains(&id)
     }
 }
