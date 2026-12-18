@@ -27,7 +27,7 @@ The validation workflow needs none. Never inject credentials into PR builds.
 ## Required change checks
 
 `bin/check` preserves the scaffold checks and runs the CalVer and Android
-version reservation tests, release authority and inventory tests, synthetic
+version reservation tests, release authority, recovery and inventory tests, synthetic
 sync-lab tests, ARM lab Python unit tests, the offline Emby matrix checker and
 its tests, OpenAPI/generated-client contract tests, and remote control and
 telemetry Node tests. The Node tests use built-ins only and require a passing
@@ -54,6 +54,7 @@ For focused checks from the repository root:
 ```sh
 python3 -B -m unittest -v release.test_android release.test_versions
 python3 -B -m unittest -v release.authority.test_policy
+python3 -B -m unittest -v release.recovery.test_state
 python3 -B -m unittest -v release.inventory.test_preflight
 python3 -B -m unittest discover -s tools/sync-lab -v
 python3 -B -m unittest discover -s tools/arm-lab -v
@@ -121,6 +122,10 @@ CI runs release engine builds on Linux for `aarch64-unknown-linux-gnu` and
 `rustup target add <triple>`, fetch dependencies with
 `cargo fetch --locked --target <triple>`, and run
 `cargo build --locked --offline --workspace --release --target <triple>`.
+Linux CI installs the ARM64 cross compiler, binutils and sysroot from a signed,
+dated [Ubuntu archive snapshot](https://snapshot.ubuntu.com/). It sets the ARM64
+C compiler and Cargo linker explicitly, then links and verifies C and Rust ELF
+probes for both Linux targets before the engine builds.
 CI also executes release engine tests on the native macOS runner and links
 standalone executable probes for both Darwin targets with `bin/check-toolchain`.
 

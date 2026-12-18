@@ -12,6 +12,8 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       UV_PYTHON_DOWNLOADS: never
+      CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -42,6 +44,54 @@ jobs:
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal \
             --component rustfmt,clippy --target aarch64-unknown-linux-gnu,x86_64-unknown-linux-gnu
+      - name: Install pinned Ubuntu ARM64 cross toolchain
+        shell: bash
+        run: |
+          apt_dir="$RUNNER_TEMP/cassist-cross-apt"
+          mkdir -p "$apt_dir/lists"
+          # Use only the frozen Noble archive for this installation. APT
+          # verifies the release signature and package hashes with Ubuntu's keyring.
+          for suite in noble noble-updates noble-security; do
+            printf 'deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://snapshot.ubuntu.com/ubuntu/20261217T000000Z/ %s main\n' "$suite"
+          done > "$apt_dir/noble.list"
+          apt_options=(
+            -o Acquire::Retries=3
+            -o "Dir::Etc::sourcelist=$apt_dir/noble.list"
+            -o Dir::Etc::sourceparts=-
+            -o "Dir::State::lists=$apt_dir/lists"
+          )
+          sudo apt-get "${apt_options[@]}" update --error-on=any
+          sudo apt-get "${apt_options[@]}" install --yes --no-install-recommends \
+            gcc-aarch64-linux-gnu=4:13.2.0-7ubuntu1 \
+            gcc-13-aarch64-linux-gnu=13.3.0-6ubuntu2~24.04.2cross1 \
+            binutils-aarch64-linux-gnu=2.42-4ubuntu2.12 \
+            libc6-dev-arm64-cross=2.39-0ubuntu8cross1
+      - name: Verify Linux compilers and linkers
+        shell: bash
+        run: |
+          export LC_ALL=C
+          probe="$RUNNER_TEMP/cassist-cross-probe"
+          mkdir -p "$probe"
+          printf '#include <stdio.h>\nint main(void) { return puts("cassist") < 0; }\n' > "$probe/main.c"
+          printf 'fn main() {}\n' > "$probe/main.rs"
+          for arch in aarch64 x86_64; do
+            if [[ $arch == aarch64 ]]; then
+              compiler=$CC_aarch64_unknown_linux_gnu
+              machine='AArch64'
+            else
+              compiler=gcc
+              machine='Advanced Micro Devices X86-64'
+            fi
+            test "$("$compiler" -dumpmachine)" = "$arch-linux-gnu"
+            "$compiler" -Wall -Wextra -Werror "$probe/main.c" -o "$probe/$arch-c"
+            rustc --target "$arch-unknown-linux-gnu" -C "linker=$compiler" "$probe/main.rs" -o "$probe/$arch-rust"
+            for binary in "$probe/$arch-c" "$probe/$arch-rust"; do
+              readelf -h "$binary" | awk -F: -v machine="$machine" '
+                $1 ~ /^[[:space:]]*Machine$/ { sub(/^[[:space:]]+/, "", $2); found = ($2 == machine) }
+                END { exit !found }
+              '
+            done
+          done
       - name: Fetch locked Cargo dependencies for Linux
         run: cargo fetch --locked --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu
       - name: Check repository and run synthetic tests
