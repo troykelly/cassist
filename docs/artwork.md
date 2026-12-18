@@ -22,9 +22,9 @@ smuggle images or external loads through HTML, CSS, data URIs or links.
 
 | Client | Delivery requirement |
 | --- | --- |
-| Android, touchscreen, TV and other paired LAN controllers | Use only the paired, pinned TLS engine origin and current local bearer. Fetch visible images on demand. Do not hand remote image URLs to system media controls, image loaders or browsers. |
-| Home Assistant | The paired integration may read authorised local art. Display only where equivalent viewer authority, local-only delivery and no persistence are enforced. Never publish a reusable image URL, token or bytes in entity state, history, remote dashboards or notifications. |
-| Cast Web Receiver and other local displays | Require a reviewed, authenticated direct LAN engine path scoped to the receiver, session and current item. Never delegate a controller bearer, publish fetchable Cast metadata URLs or weaken TLS, origin or browser checks. Static receiver hosting conveys no media permission. |
+| Android, touchscreen, TV and other paired LAN controllers | Only the visible library item thumbnail has a v1 handoff. Use placeholders for queue, programme and now playing. No image ID, token, URL or bytes in Android MediaSession, notifications, actions or browser navigation. |
+| Home Assistant | Placeholder only. Integration pairing does not authorise a viewer. No fetch or handoff of image IDs, URLs, credentials or bytes to entity attributes, history, dashboards or notifications. |
+| Cast Web Receiver and secondary displays | Placeholder only. Static hosting grants no media permission. No controller bearer, image ID, image bytes or fetchable URL in Cast metadata or messages. Never relax TLS, origin or browser checks. |
 | Remote controllers, hosted customer, support and fleet views | Use local UI placeholders only. No image or fetch grant through the control channel. A separately paired client back on the LAN must reauthorise locally. |
 
 When a secure path, rights, capability or image is absent, use a bundled
@@ -35,15 +35,52 @@ No cloud fetch, inspection, transformation, relay, upload or cache, even for
 thumbnails, encrypted bytes or temporary previews. Keep artwork out of logs,
 analytics, crash reports, backups and service-worker caches.
 
+## What can bind to what
+
+**v1:** a controller takes a non-null `LibraryItem.artworkId` from an
+authorised library read and requests that visible item's current thumbnail
+with the same local bearer on the same paired, pinned TLS engine origin. This
+opaque `LibraryRef` is neither a URL nor a grant. The binding below lives on
+the server, not in new v1 fields. Rotate the ID when the image or authority
+changes. Drop old pixels on ID change or disappearance. The PNG alone carries
+no revision or revocation information; immediate invalidation of already painted
+art needs a client refresh or invalidation signal, not just a GET handler.
+
+`QueueEntry` identifies an entry and source, not an image. Neither session
+status nor presentation position identifies artwork. Do not reconstruct a
+binding from a title, source ID, queue index, playback offset or a prior browse.
+Require separate reviewed, versioned contracts before these handoffs:
+
+- **Gallery:** the engine returns a bounded page of authorised role, stable
+  image identity, revision and rendition references per item. Bind cursors to
+  viewer, item and gallery revision; restart on change. Never address an image
+  by its mutable index. Invalidate replaced roles and outstanding requests.
+- **Queue and programme:** resolve the entry against the current session and
+  control revision on the engine. Issue a viewer-specific reference for that
+  entry, never a shared queue grant. For now playing additionally match active
+  entry and content generation. For timed art require current presentation
+  evidence in the same generation and the applicable half-open content interval;
+  stale or unknown position, seeks and interval exits clear that binding.
+  Reconcile with a fresh snapshot after changes; art never establishes progress.
+- **Viewer or receiver:** authenticate the individual local viewer or receiver
+  directly to the engine. Mint a distinct opaque ID bound to that identity,
+  purpose, session, selection, rendition, permission generation and expiry.
+  Require that recipient's authenticated local channel for retrieval and
+  revocation; invalidate on disconnect, expiry or lost authority. No delegated
+  controller credential. Without a proven local-only path, invalidation and
+  protection against persistence, retain the placeholder. No remote handoff.
+
 ## Authority and rendition lifecycle
 
-1. Verify provider terms and display, transformation and distribution rights
-   per use before enabling it. Access to a recording grants no artwork rights.
+1. Default deny: no provider artwork fetch or display until an affirmative,
+   recorded decision names the provider, permitted use, audience, rights to
+   transform and distribute, and applicable conditions. This document clears
+   neither Emby nor Audiobookshelf. Recording access grants no artwork rights.
    Do not bundle, mirror or reuse provider art in fixtures. Review decoder
    dependencies and licences under the [release policy](releases.md).
 2. Gate on provider-library and artwork availability, then authenticate each
    request. Hints, opaque IDs, queue membership and playback permission are
-   not artwork grants. Bind lookups to the engine, principal, provider account,
+   not artwork grants. Bind lookups to the engine instance, principal, provider account,
    library, item, image role, content revision and permission generation.
    Check current provider, item and artwork ACLs and rights before fetching
    and again before sending bytes to each recipient.
@@ -66,19 +103,49 @@ analytics, crash reports, backups and service-worker caches.
    deletion, route loss or session end, invalidate affected references, cancel
    outstanding work, stop delivery and clear displayed images and buffers.
    Recheck the active binding before painting; discard late results on scroll,
-   queue reorder or track change. Re-fetch only after fresh authorisation.
+   queue reorder, session generation change or track change. Before headers,
+   return the applicable denial below; after starting a body, abort rather
+   than finish a stale success. Re-fetch only after fresh authorisation.
+
+## v1 failure policy
+
+Use the [existing responses](../api/v1/openapi.json) and `no-store` throughout.
+An image is a separate protected resource. A visible item with a previously
+issued ID can yield an artwork `404`: keep the item row and show a placeholder.
+An invisible item is concealed on both routes. Never probe to distinguish them.
+
+| Status | Meaning for artwork |
+| --- | --- |
+| 400 / 413 | Malformed ID / oversized client request body. GET expects no body. Never use 413 for provider or output size. |
+| 401 | Missing, invalid or revoked bearer. |
+| 404 | Absent, stale, foreign or denied image, including ACL or rights denial. Also conceal permanently unsafe or unrepresentable input: redirects, untrusted destinations, malformed or unsupported formats, bombs and output over budget. No 403. |
+| 409 | `capability_unsupported` only, not denial. |
+| 429 / 503 | `rate_limited` on busy admission / `unavailable` for transient failures only. Honour `Retry-After`; retry only for a still-visible, authorised binding. |
 
 ## Cost and acceptance
 
-Keep fetch, decode and encode off the renderer and independent of playback I/O
-and locks. Prefer bounded provider thumbnails when available; still validate
-and normalise. Cap input bytes while reading, dimensions and total pixels before
-allocation, decompressed bytes, decoder scratch, CPU time, wall time, queue depth
-and concurrency globally and per principal. Downsample during decode where safe.
-A 256×256 RGBA output alone costs 256 KiB before stride and scratch; the wire
-cap does not bound decode RAM. Share only equivalent in-flight work within the
-same authority and revision, release it after the last consumer, and never
-persist responses. Shed image work before audio deadlines are threatened.
+Initial engineering limits, **not measurements**:
+
+- Prefer provider thumbnails. Limit encoded input while reading to 1 MiB;
+  initially accept only static non-interlaced 8-bit RGB/RGBA PNG. Check each
+  axis ≤1,024 and total pixels ≤1,048,576 before allocation. Limit decoded
+  pixels to 4 MiB. Other formats including JPEG need separate qualification.
+- Keep total modelled engine image allocations below 16 MiB including input,
+  decoded pixels, stride, scratch, encoder and output. Reject work without a
+  bounded allocation model. The wire cap does not bound decode RAM: one client
+  RGBA output alone can reach 262,144 bytes before stride and scratch. An
+  initial encoder may cap axes at 120; clients must accept valid 1–256 axes.
+- One active job per engine service across all principals, zero queued. Allow
+  2 s wall time including network and caller wait; cancel on timeout but hold
+  admission until the worker exits. Measure against ≤100 ms CPU per job as a
+  qualification target, not a guarantee of preemption. Never take a render lock,
+  perform image work on the renderer or wait for images in playback I/O. Require
+  zero audio deadline misses attributable to art; shed image work first.
+- If coalescing, match the entire authority and revision binding and recheck
+  each recipient. Release work after the last consumer. Never cache results,
+  including concealed failures, across requests or principals.
+
+Acceptance work:
 
 - Use synthetic loopback providers and generated images. Verify every client
   and role, actual destinations, valid output and headers, null/404, unsupported
