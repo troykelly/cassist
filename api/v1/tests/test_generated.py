@@ -66,6 +66,16 @@ class GeneratedClient(unittest.TestCase):
             ('semantic', 'visible sources', lambda body: body['sources'].append(
                 {**body['sources'][0], 'title': 'Another synthetic reference'})),
             ('semantic', 'search partial failure', lambda body: body['scopes'].reverse()),
+            ('schema', 'search partial failure', lambda body: body.update(q='synthetic query')),
+            ('schema', 'search partial failure', lambda body: body['scopes'][0].update(q='synthetic query')),
+            ('schema', 'search partial failure', lambda body: body['scopes'][0]['items'][0].update(
+                streamUrl='https://provider.invalid/media')),
+            ('schema', 'search partial failure', lambda body: body['scopes'][1].update(
+                results=[{'url': 'https://provider.invalid/media'}])),
+            ('schema', 'search expired scope', lambda body: body['scopes'][0].update(q='synthetic query')),
+            ('semantic', 'audiobook tracks', lambda body: body['parts'][0].update(startMs=1)),
+            ('semantic', 'audiobook chapters', lambda body: body['parts'].append({
+                **body['parts'][0], 'id': 'X' * 22, 'startMs': 1})),
             ('semantic', 'audiobook detail', lambda body: body['resume'].update(positionMs=360000)),
             ('schema', 'audiobook detail', lambda body: body['item'].update(artworkId='https://provider.invalid/art')),
         ]:
@@ -115,7 +125,26 @@ class GeneratedClient(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError, 'integer response header'):
             self.round_trip(case)
 
-    def round_trip(self, case, *, overrides=None, rewrite=None, forbid_transport=False):
+    def test_generated_part_continuation_checks_previous_boundary(self):
+        first = deepcopy(next(case for case in EXCHANGES if case['name'] == 'audiobook tracks'))
+        previous = first['response']['body']
+        previous['nextCursor'] = 'track_cursor'
+        previous['parts'][0]['endMs'] = 180000
+        self.round_trip(first)
+
+        continued = deepcopy(first)
+        continued['request']['query'] = {'after': 'track_cursor'}
+        part = continued['response']['body']['parts'][0]
+        part.update(id='X' * 22, startMs=180000, endMs=360000)
+        continued['response']['body']['nextCursor'] = None
+        self.round_trip(continued, previous_part_page=previous)
+        with self.assertRaises(SemanticValidationError):
+            self.round_trip(continued)
+        part['startMs'] += 1
+        with self.assertRaises(SemanticValidationError):
+            self.round_trip(continued, previous_part_page=previous)
+
+    def round_trip(self, case, *, overrides=None, rewrite=None, forbid_transport=False, previous_part_page=None):
         request, expected = case['request'], case['response']
         operation_spec = SPEC['paths'][case['path']][case['method']]
         operation = operation_spec['operationId']
@@ -187,7 +216,7 @@ class GeneratedClient(unittest.TestCase):
         kwargs.update(overrides or {})
         response = checked_call(case, module.sync_detailed, client_type,
                                 origin=ORIGIN, verified_transport=httpx.MockTransport(transport),
-                                token=None if pairing else TOKEN, **kwargs)
+                                token=None if pairing else TOKEN, previous_part_page=previous_part_page, **kwargs)
         self.assertEqual(response.status_code, expected['status'])
         for name, value in expected['headers'].items():
             self.assertEqual(response.headers[name], str(value))

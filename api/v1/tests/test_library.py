@@ -19,6 +19,58 @@ class LibraryContract(unittest.TestCase):
         self.assertNotIn('parameters', search)  # Query text is never placed in the URL.
         self.assertNotIn('security', search)
 
+    def test_library_reads_cannot_return_unrelated_control_errors(self):
+        for route, methods in SPEC['paths'].items():
+            if not route.startswith(('/v1/providers', '/v1/library')) or route.endswith('/resolve'):
+                continue
+            for method, operation in methods.items():
+                for status, problem, title in ((409, 'graph_cycle', 'Graph cycle'),
+                                               (409, 'queue_limit', 'Queue limit'),
+                                               (409, 'unsupported_command', 'Unsupported command'),
+                                               (429, 'replay_capacity', 'Replay capacity'),
+                                               (503, 'write_in_flight', 'Write in flight')):
+                    with self.subTest(route=route, status=status, problem=problem), self.assertRaises(ValidationError):
+                        check_response({'path': route, 'method': method, 'request': {}}, {
+                            'status': status,
+                            'headers': {'Cache-Control': 'no-store', **({'Retry-After': 1} if status != 409 else {})},
+                            'mediaType': 'application/problem+json',
+                            'body': {'type': f'/problems/{problem}', 'title': title, 'status': status},
+                        })
+                    self.assertIn(str(status), operation['responses'])
+
+    def test_search_query_uses_unicode_scalar_count_and_explicit_whitespace(self):
+        sample = CASES['search partial failure']['request']['body']
+        check_named('LibrarySearchRequest', {**sample, 'q': '🎵' * 128})
+        for q in ('🎵' * 129, '\u0085\u202f', '\ud800', 'music\nnext'):
+            with self.subTest(length=len(q)), self.assertRaises(ValidationError):
+                check_named('LibrarySearchRequest', {**sample, 'q': q})
+
+    def test_parts_continuation_matches_previous_page(self):
+        for label in ('audiobook tracks', 'audiobook chapters'):
+            first = deepcopy(CASES[label])
+            previous = first['response']['body']
+            previous['nextCursor'] = 'part_next'
+            previous['parts'][0]['endMs'] = 1
+            check_response(first, first['response'])
+            continued = deepcopy(first)
+            continued['request']['query'] = {'after': 'part_next'}
+            body = continued['response']['body']
+            body.update(parts=[{'id': 'X' * 22, 'title': 'Synthetic next', 'startMs': 1, 'endMs': 3}],
+                        nextCursor=None)
+            check_response(continued, continued['response'], previous_part_page=previous)
+            with self.assertRaises(SemanticValidationError):
+                check_response(continued, continued['response'])
+            body['parts'][0]['startMs'] = 2
+            if label.endswith('tracks'):
+                with self.assertRaises(SemanticValidationError):
+                    check_response(continued, continued['response'], previous_part_page=previous)
+            else:
+                check_response(continued, continued['response'], previous_part_page=previous)
+            for start in (0, 3):
+                body['parts'][0]['startMs'] = start
+                with self.assertRaises(SemanticValidationError):
+                    check_response(continued, continued['response'], previous_part_page=previous)
+
     def test_only_explicit_variant_selection(self):
         emby = {'kind': 'emby', 'versionId': 'V' * 22}
         check_named('ResolveLibrarySelection', emby)
