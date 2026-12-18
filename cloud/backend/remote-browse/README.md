@@ -7,11 +7,17 @@ store, decrypt or release any content. No production source or artwork rights
 are assumed. Do not connect real providers. The [command policy](../remote-control/README.md)
 and paired LAN API are separate and accept none of these messages.
 
-## Client protocol
+## Internal operation mapping
 
-Require authenticated HTTPS POST to `/remote/1/browse` for `list`, `search`
-and `detail`, or `/remote/1/asset` for `thumbnail`. Require `parseRoute` on
-the exact target before lookup. No query string, ranges, content encoding,
+The app must use [local-first WSS](../../../docs/ws-routing.md). Require
+Cloudflare Durable Object WebSocket Hibernation for remote app operations.
+No public POST, REST fallback or image URL. These HTTP-shaped operations and
+status codes are internal contracts only. A trusted adapter maps typed app
+operations to `POST /remote/1/browse` for `list`, `search` and `detail`, or
+`POST /remote/1/asset` for `thumbnail`. Pass the exact frozen `parseRoute`
+result to `openLookup`; only a successful route check in this isolate carries
+that identity. Raw canonical bytes still undergo validation; never use the
+raw-byte entry point to bypass route checks. No query string, ranges, content encoding,
 redirects or arbitrary forwarding. Request and response JSON is canonical
 UTF-8: `JSON.stringify` in the exact shape and order below, no BOM or extra
 fields. Limit while reading, before buffering or parsing. IDs are the indicated
@@ -96,8 +102,11 @@ queries without storing them. The index alone grants no access.
 4. `await accept(reply,channel,read,body,decide)` consumes the challenge. On
    **miss**, provide the body at `fill` only. The gate copies ≤65,536 bytes,
    validates catalogue shape, hashes the copy and matches the engine digest.
-   It retains that copy, rehashes before `publish` and `release`, and passes
-   separate owned bytes to each handoff. On **hit**, `decrypt` requires the
+   Only the gate can access the unchanged copy until `release`. `publish`
+   receives a separate clone. Reuse the validated shape and hash only within
+   this gate; `publish` and `release` still require independent current engine
+   confirmations matching that hash and fresh authority. Never reuse validation
+   across aliasing, mutation, storage or decryption. On **hit**, `decrypt` requires the
    engine to confirm the authenticated descriptor digest; supply decrypted
    bytes at `release` only. The gate copies and hashes those exact bytes and
    compares with both descriptor and engine. No digest argument, omitted steps,
@@ -130,3 +139,21 @@ Parsing and hashing are bounded by the wire caps;
 no render work, persistent cache or live network cost is measured here. Apply
 [storage, cost and release checks](../../../docs/remote-browse.md#storage-and-cost-gates)
 including real Worker compatibility tests before any availability claim.
+
+## Synthetic decision benchmark
+
+Run `node cloud/backend/remote-browse/benchmark.mjs` offline. For comparison,
+copy that script beside the two runtime modules from `580a8f1` in an isolated
+directory and run it there with `--baseline` (route check then raw-byte lookup).
+Node 26.15.1, one warm-up batch then median of seven batches of 100 sequential
+decisions each. Values are process CPU / elapsed microseconds per decision.
+
+| Synthetic body | Baseline cold | Current cold | Baseline hit | Current hit |
+| --- | ---: | ---: | ---: | ---: |
+| 32 rows, 20,668 B | 9213 / 9211 | 3347 / 3344 | 3215 / 3244 | 3254 / 3284 |
+| Opaque bytes, 65,536 B | 761 / 811 | 628 / 657 | 623 / 654 | 606 / 636 |
+
+The request is parsed once instead of twice. Cold catalogue validation and
+SHA-256 input each fall from three bodies to one; hit work stays at one body.
+Small timing changes on hits do not establish a speedup. No PNG validation,
+I/O, engine computation, storage, billing or Cloudflare runtime is simulated.

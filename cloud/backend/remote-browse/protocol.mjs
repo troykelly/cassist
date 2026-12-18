@@ -48,11 +48,20 @@ export function parseRequest(bytes) {
   });
 }
 
+// Only the exact frozen, scalar-only projection from a successful route check
+// can skip parsing. A copy, proxy or deserialised object has no provenance.
+const routed = new WeakSet();
+export function lookupRequest(input) {
+  return routed.has(input) ? input : parseRequest(input);
+}
+
 export function parseRoute(method, target, bytes) {
   if (method !== 'POST') return null;
   const request = parseRequest(bytes);
   const expected = request?.op === 'thumbnail' ? '/remote/1/asset' : '/remote/1/browse';
-  return target === expected ? request : null;
+  if (!request || target !== expected) return null;
+  routed.add(request);
+  return request;
 }
 
 const kinds = new Set(['folder', 'collection', 'album', 'track', 'book', 'podcast', 'episode', 'artist', 'playlist']);

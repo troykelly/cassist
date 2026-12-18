@@ -244,3 +244,73 @@ test('catalogue fill requires a valid page even when an invalid body has a match
       parsePage(payload, detail) !== null);
   }
 });
+
+test('only exact validated request identities or canonical bytes reach lookup', async () => {
+  const input = wire(thumbnail);
+  const parsed = parseRoute('POST', '/remote/1/asset', input);
+  input.fill(0);
+  assert.equal((await openLookup(parsed, live, indexKey, now)).index, (await lookup()).index);
+  for (const invalid of [input, thumbnail, Object.freeze({ ...parsed }), Object.create(parsed),
+    new Proxy(parsed, {}), { ...parsed, extra: true }, null, wire({ ...parsed, extra: true })]) {
+    assert.equal(await openLookup(invalid, live, indexKey, now), null);
+  }
+});
+
+test('one canonical request parse and one body validation per route, all live proofs retained', async t => {
+  const input = wire(list), original = wire(page), sum = await sha(original);
+  const state = { ...live, operation: 'list', item: null, art: null };
+  const parse = t.mock.method(JSON, 'parse');
+  const hash = t.mock.method(crypto.subtle, 'digest');
+  let record = null;
+  for (const hit of [false, true]) {
+    parse.mock.resetCalls();
+    hash.mock.resetCalls();
+    const request = parseRoute('POST', '/remote/1/browse', input);
+    const lookup = await openLookup(request, state, indexKey, now);
+    const gate = await lookup.start(record, state, now, descriptorKey);
+    const payload = original.slice();
+    const steps = hit ? ['decrypt', 'release'] : ['fill', 'publish', 'release'];
+    let reads = 0;
+    for (const phase of steps) {
+      const proof = reply(gate.challenge(state, now), { digest: sum });
+      const incoming = phase === 'fill' || (hit && phase === 'release');
+      assert.ok(await gate.accept(proof, state.connection, () => { reads++; return read(state)(); },
+        incoming ? payload : undefined, (step, bytes, snapshot, descriptor) => {
+          assert.equal(step, phase);
+          if (step === 'publish') {
+            record = descriptor;
+            assert.deepEqual(bytes, original);
+            bytes.fill(0);
+          }
+          if (step === 'release') assert.deepEqual(bytes, original);
+          return true;
+        }));
+      if (phase === 'fill') payload.fill(0);
+    }
+    assert.equal(reads, steps.length);
+    assert.ok(record);
+    const texts = parse.mock.calls.map(call => call.arguments[0]);
+    assert.equal(texts.length, steps.length + 2);
+    for (const bytes of [input, original]) {
+      assert.deepEqual(texts.filter(text => text === new TextDecoder().decode(bytes)).map(s => encode(s).length), [bytes.length]);
+    }
+    assert.deepEqual(hash.mock.calls.map(c => [c.arguments[0], c.arguments[1].byteLength]), [['SHA-256', original.length]]);
+  }
+});
+
+test('retained cold bytes cannot override a new denial, digest mismatch or stale authority', async () => {
+  for (const phase of ['publish', 'release']) {
+    for (const reason of ['digest', 'denied', 'stale', 'extraBody']) {
+      const gate = await cold();
+      assert.ok(await gate.accept(reply(gate.challenge(live, now)), live.connection, read(), body, decide));
+      if (phase === 'release') assert.ok(await gate.accept(reply(gate.challenge(live, now)), live.connection, read(), undefined, decide));
+      const change = reason === 'digest' ? { digest: '0'.repeat(64) } : reason === 'denied' ? { allowed: false } : {};
+      const state = reason === 'stale' ? { ...live, revision: ref('revision', 2) } : live;
+      let calls = 0;
+      assert.equal(await gate.accept(reply(gate.challenge(live, now), change), live.connection, read(state),
+        reason === 'extraBody' ? body : undefined, () => { calls++; return true; }), false);
+      assert.equal(calls, 0);
+      assert.equal(gate.challenge(live, now), null);
+    }
+  }
+});

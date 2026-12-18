@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-Aperim-Commercial
 
-import { confirms, id, indexFor, MAX_BODY, parsePage, parseRequest } from './protocol.mjs';
+import { confirms, id, indexFor, lookupRequest, MAX_BODY, parsePage } from './protocol.mjs';
 
 // Supplied only by a trusted authority transaction, never from request JSON.
 // A generation changes on any change to the corresponding effective access.
@@ -52,8 +52,8 @@ function binding(state, request, now) {
 
 // A lookup is not permission to decrypt. Re-open on any invalidation. The
 // adapter must supply fresh state under its revocation fence at each step.
-export async function openLookup(bytes, state, key, now) {
-  const request = parseRequest(bytes);
+export async function openLookup(input, state, key, now) {
+  const request = lookupRequest(input);
   if (!request) return null;
   const scope = binding(state, request, now);
   if (!scope) return null;
@@ -133,9 +133,11 @@ export async function openLookup(bytes, state, key, now) {
         const incoming = phase === 'fill' || (hit && phase === 'release');
         if (!incoming && body !== undefined) return abort();
         const owned = incoming ? copyBody(body) : retained;
-        if (phase !== 'decrypt') {
+        if (incoming) {
           if (!owned || (request.op !== 'thumbnail' && !parsePage(owned, request))) return abort();
           if (await digestOf(owned) !== proof.digest) return abort();
+        } else if (phase !== 'decrypt' && !owned) {
+          return abort();
         }
         let descriptor = null;
         if (phase === 'publish') {
@@ -145,9 +147,13 @@ export async function openLookup(bytes, state, key, now) {
         }
         if (incoming && (body.byteLength !== owned.byteLength ||
             owned.some((byte, n) => byte !== body[n]))) return abort();
-        digest = proof.digest;
-        if (phase === 'fill') retained = owned;
-        // Publish cannot mutate the cold body held for the release check.
+        // The only retained copy stays private and unmodified until release.
+        // Each subsequent confirms() independently binds the new proof to
+        // this digest. Never share a view of retained bytes with publish.
+        if (phase === 'fill') {
+          digest = proof.digest;
+          retained = owned;
+        }
         const handoff = phase === 'publish' ? new Uint8Array(owned) : phase === 'release' ? owned : null;
         if (phase === 'release') retained = null;
         const { snapshot, when } = read();
