@@ -162,12 +162,14 @@ over and are not a monthly allowance or automatic plan upgrade.
 
 ## Landed operation shapes and conditional dollar projections
 
-The two APIs are distinct: the relay's SQLite authority is per registration,
-while artwork/tenant quota are tenant-owned. Neither headless composition wires
-protected catalogue operations onto the relay; `engine.capabilities` is the only
-operation it forwards. Tenant-wide serialization and a cross-registration
-revocation barrier remain outstanding. Do not model a remote RPC as a reusable
-fence or claim the two ports are an atomic integration.
+At the earlier operation-count baseline the relay's SQLite authority was per
+registration, while artwork/tenant quota were tenant-owned. The later tenant
+owner retains registration scope inside a shared runtime (see below). Neither
+headless composition wires protected catalogue operations onto the relay;
+`engine.capabilities` is the only operation it forwards. The later local tenant
+owner still needs production wiring, external authority and quota/cache
+integration. Do not model a remote RPC as a reusable fence or claim the two
+ports are an atomic integration.
 
 Local evidence in the headless suites, on successful paths:
 
@@ -249,6 +251,150 @@ provider row or CPU-ms billing measurements.
 These projections are separate account sensitivities, not additive totals or
 forecasts. The generic scenarios above remain counterfactual comparisons and
 none measures a production before/after bill. No account query was made.
+
+## Scheduled expiry and tenant authority regression update
+
+The later headless implementations add real local lifecycle primitives, not a
+hosted service. The [storage lifecycle](../backend/artwork-storage/README.md)
+uses exact immutable object attempts and a private atomic alarm-intent port.
+The [tenant owner](../backend/remote-browse-wss/README.md) puts one paid
+projection and up to four registration projections in a single runtime owner.
+The protected quota/cache is not wired to that relay; issuer, key custody,
+aggregate budget, restore and native alarm delivery are still launch gates.
+
+The distinct [lifecycle fixture](lifecycle.py) keeps three forms of evidence
+separate. It does not quietly populate the tariff engine's missing meters.
+
+### Scheduled descriptor mutation counts
+
+Compare `dbe593f0` (#137, separate work table) and `cb846afd` (#140, sparse descriptor),
+for one successful equal-TTL fill through confirmed expiry deletion. The local
+[storage regression](../backend/artwork-storage/storage.test.mjs) asserts
+7 mutation statements for this path; offline stdin runs of both exact source
+fixtures observed 10 → 7. The all-state diagnostic covering
+index stays; the active eligibility marker and nullable retry fields replace
+the separate mutable scheduling row. Other counters are not provider meters.
+For one million clean lifecycles this is 10M → 7M application mutation
+statements; a schema-level estimate that includes explicit secondary index
+entry operations gives 18M → 15M logical mutations. Its decomposition is:
+
+| Phase | Separate work table | Sparse descriptor |
+| --- | ---: | ---: |
+| Reserve | 6 | 5 |
+| Equal-TTL publish | 2 | 2 |
+| First claim | 4 | 3 |
+| Exact successful confirmation | 6 | 5 |
+
+These include estimated table/index mutations, not measured SQLite physical
+page accesses, actual row-count billing, quota, authority or alarm work. The
+same expiry key is not rewritten at equal publish. One PUT and one exact
+DELETE are common to both versions, no HEAD or LIST. At 1M PUTs the R2 A
+allowance would cover those PUTs in isolation, not necessarily with co-billed
+traffic. R2 DELETE is not a Class A charge. Neither design changes external object retention or egress in this
+trace. No inference about outage, failed refund or retry workloads.
+
+Assuming each estimated logical mutation meters exactly one DO SQLite written
+row and other account traffic has exhausted the 50M allowance, write-only
+projection including plan fee: $23 → $20. If the allowance still covers both
+workloads, the same projection is $5 → $5. This is not a Cloudflare bill, and
+must not replace the separate cache/authority/quota meters with a duplicate
+full lifecycle count. Add only non-overlapping incremental counts when
+constructing a single account scenario.
+
+### Pending overdue wake
+
+A later alarm optimization preserves a still-unconsumed pending wake when
+both it and the next eligible head are overdue at the same trusted sample.
+The integrated fixture with three distinct expiries 300, 301, 302 and unknown
+delete receipts demonstrates claim replacements 3 → 2, not a reduction in
+provider invocation count. One initial foreground arm is common and outside
+that measured claim comparison. At now 302, after consuming the initial wake,
+the old exact-head reconciliation would arm 301, then 302, then the first retry
+(6302). The new path arms 301 then 6302. All three attempts remain charged
+and due for retry; no successful delete/refund or null clear occurs. Equal
+expiries 300/300/300 produce two claim replacements in either implementation;
+an isolated claim produces one in either. The checked-in regression runs the
+new path; an offline extension through stdin compared both exact implementations
+(`cb846afd` and `cef394e`) across 1–8 items, without editing either fixture.
+Run [the offline checker](check_alarm_cohorts.py) with Node 26 and two existing
+clean checkouts (paths are examples):
+
+```sh
+python3 -B cloud/cost/check_alarm_cohorts.py ../cache-write-reduction ../due-alarm
+```
+
+The largest cohort reserves 8 attempts at time 100, same generation, deadlines
+300–307 (or all 300), and publishes at time 100 with unchanged deadlines. One
+simulated delivery consumes the common initial alarm at the last expiry. Each
+exact DELETE returns unknown and advances the fixture clock by 1 ms; no other
+events or later retry deliveries run. The checker measures non-null claim
+replacements and verifies that all charges survive.
+
+For the deliberately idealized one-turn cohort of 1–8 already-due descriptors
+(no unrelated work, no concurrent consumption of the preserved wake, no time
+crossing the next retry deadline, unknown deletes), the offline run observed N →
+min(N,2) distinct-deadline claim sets or equal min(N,2) sets on both sides.
+These are local alarm-port replacements, not an eight-item provider run. The
+bounded loop attempts at most eight deletes and examines at most 32 candidates per
+wake. More than eight or staggered deadlines, interleaved operations and
+unknown retries can have more deliveries; do not multiply a cohort count by
+an unrelated total number of fills. Count actual retry/confirmation after this
+trace separately from the initial attempt.
+
+[DO pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/)
+specifies each `setAlarm()` is billed as one written row, and an alarm
+invocation meters a DO request. A synthetic non-null `replace` is an intent,
+not an observed API call; null clears are not asserted to be `setAlarm`.
+Provider cancellation costs, delivered wake count, active wall time and
+retriable delivery must be measured. For 10k copies of the three-distinct
+fixture with one invocation and one foreground set each, **if** every non-null
+replacement maps to one `setAlarm` and the row allowance is exhausted, partial
+projection $5.04 → $5.03. The common 10k native deliveries would remain within
+the DO request inclusion absent other requests. This does not model subsequent
+retries, deletes, CPU or storage. No-work idle owners have no application
+alarm sets, event deliveries or SQL in the headless design. Both baselines
+already share that property; no idle saving is ascribed to this change.
+
+### Tenant-scoped paid authority
+
+Synthetic SQLite/runtime fixture of one app plus one engine per registration
+on the multi-registration owner, extending the checked-in
+[tenant regressions](../backend/remote-browse-wss/tenant.test.mjs) through
+stdin in three offline runs (no repository modification):
+
+| Active registrations | Cold SELECTs across reads | Hot SELECTs | Cold paid-revoke SELECTs / UPDATEs | Exact cold replay SELECTs / UPDATEs | Tag lookups on each invalidate | App closes on replay |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 2 | 0 | 2 / 1 | 2 / 0 | 4 | 1 |
+| 2 | 3 | 0 | 3 / 1 | 3 / 0 | 8 | 2 |
+| 4 | 5 | 0 | 5 / 1 | 5 / 0 | 16 | 4 |
+
+Cold state is reloaded once per needed parent and child; there is no
+constructor/idle SQL. Each accepted upgrade still spends a child lease by
+conditional write. Replaying the same revision after deliberately losing the
+first close operations completes closure of all affected app sockets. Do not
+skip this work on cold replay or after partial failure. Distinct verified
+revisions with unchanged paid terms still advance the durable revision;
+not every semantically equal projection is a no-op. The table is for one
+app per registration, not all 16 possible app grants or a production load.
+Tag calls, attachment work and closure are native runtime work, not asserted
+SQL or billed requests. Zero hot SQL does not imply zero CPU, zero authority
+checks or zero active DO wall time.
+
+Comparison reference is a *hypothetical* equivalent fanout of one durable
+paid snapshot per registration, not a separately deployed baseline. For 10k
+paid changes covering four registrations and row parity with exhausted write
+allowance, 40k → 10k writes gives partial projection $5.04 → $5.01. No
+conditional dollar saving for redundant tag lookups until actual CPU or
+duration data supports it. Same-owner synchronous authority and fresh fencing
+must be preserved; cross-owner effects are explicitly outside this model.
+
+These three comparisons are distinct synthetic sensitivities, not an additive
+budget or invoices. Compare actual per-event row counters, `setAlarm` calls,
+delivered invocations, co-due owner/deadline histograms, retry outcomes, R2
+operations and authenticated all-phase workload before claiming one-cent
+savings. Local statement and timing data do not establish Worker CPU-ms or DO
+wall-clock GB-s. Do not remove required authority, quota, purge or retry work
+to meet a synthetic dollar goal.
 
 Before a hosted release, obtain representative, non-sensitive preview counters
 for request/upgrade/role and status classes, per-object billed active wall time

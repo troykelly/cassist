@@ -5,6 +5,7 @@ from fractions import Fraction as F
 from model import estimate, first_penny
 from scenarios import comparisons
 from browse import accounting, browse_scenarios
+from lifecycle import cleanup_counts, claim_alarm_counts, owner_counts, lifecycle_scenarios
 
 
 class PricingTests(unittest.TestCase):
@@ -127,6 +128,44 @@ class PricingTests(unittest.TestCase):
         self.assertEqual(packed.before.total - packed.comparison.total, F("0.056"))
         authority = cases["Authority churn at modeled row parity"]
         self.assertEqual(authority.before.lines["do_rows_written"], F("0.03"))
+
+    def test_cleanup_mutation_shape(self):
+        counts = cleanup_counts(1_000_000)
+        self.assertEqual((counts.before_statements, counts.after_statements), (10_000_000, 7_000_000))
+        self.assertEqual((counts.before_logical_mutations, counts.after_logical_mutations),
+                         (18_000_000, 15_000_000))
+        self.assertEqual((counts.puts, counts.deletes), (1_000_000, 1_000_000))
+
+    def test_pending_due_cohorts(self):
+        for size in range(1, 9):
+            with self.subTest(size=size):
+                distinct = claim_alarm_counts(size, distinct=True)
+                equal = claim_alarm_counts(size, distinct=False)
+                self.assertEqual(distinct.before_sets, size)
+                self.assertEqual(distinct.after_sets, min(size, 2))
+                self.assertEqual(equal.before_sets, equal.after_sets)
+                self.assertEqual((distinct.foreground_sets, distinct.deliveries, distinct.clears), (1, 1, 0))
+        self.assertRaises(ValueError, claim_alarm_counts, 9, distinct=True)
+        self.assertRaises(ValueError, claim_alarm_counts, 0, distinct=False)
+
+    def test_owner_operations_and_idle(self):
+        for n in (1, 2, 4):
+            with self.subTest(n=n):
+                counts = owner_counts(n)
+                self.assertEqual((counts.cold_selects, counts.hot_selects, counts.idle_operations), (n+1, 0, 0))
+                self.assertEqual((counts.revoke_selects, counts.revoke_updates, counts.tag_lookups), (n+1, 1, 4*n))
+                self.assertEqual((counts.replay_selects, counts.replay_updates, counts.replay_app_closes), (n+1, 0, n))
+        self.assertRaises(ValueError, owner_counts, 0)
+        self.assertRaises(ValueError, cleanup_counts, -1)
+
+    def test_lifecycle_pooling_and_model_boundaries(self):
+        cases = {case.name: case for case in lifecycle_scenarios()}
+        self.assertEqual(cases["Clean expiry: assumed row parity"].before.total -
+                         cases["Clean expiry: assumed row parity"].comparison.total, F(3))
+        self.assertEqual(cases["Distinct due claim sets"].before.total -
+                         cases["Distinct due claim sets"].comparison.total, F("0.01"))
+        self.assertEqual(cases["Tenant-wide paid update (fanout reference)"].before.total -
+                         cases["Tenant-wide paid update (fanout reference)"].comparison.total, F("0.03"))
 
     def test_scenario_witnesses(self):
         cases = {name: (before.total, after.total) for name, before, after in comparisons()}
