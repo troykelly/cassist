@@ -1,0 +1,148 @@
+use super::*;
+use std::{fs::OpenOptions, io::Write, path::PathBuf};
+
+// Make the fixture once at its final size. The decoder takes ownership without
+// copying it; JUNK can exercise the byte cap independently of the PCM cap.
+fn wave(channels: u16, rate: u32, frames: usize, junk: usize) -> Box<[u8]> {
+    assert!(junk.is_multiple_of(2));
+    let align = channels * 2;
+    let audio = frames * usize::from(align);
+    let mut bytes = vec![0; 52 + junk + audio].into_boxed_slice();
+    let riff = (bytes.len() - 8) as u32;
+    bytes[..4].copy_from_slice(b"RIFF");
+    bytes[4..8].copy_from_slice(&riff.to_le_bytes());
+    bytes[8..16].copy_from_slice(b"WAVEfmt ");
+    bytes[16..20].copy_from_slice(&16u32.to_le_bytes());
+    bytes[20..22].copy_from_slice(&1u16.to_le_bytes());
+    bytes[22..24].copy_from_slice(&channels.to_le_bytes());
+    bytes[24..28].copy_from_slice(&rate.to_le_bytes());
+    bytes[28..32].copy_from_slice(&(rate * u32::from(align)).to_le_bytes());
+    bytes[32..34].copy_from_slice(&align.to_le_bytes());
+    bytes[34..36].copy_from_slice(&16u16.to_le_bytes());
+    bytes[36..40].copy_from_slice(b"JUNK");
+    bytes[40..44].copy_from_slice(&(junk as u32).to_le_bytes());
+    let data = 44 + junk;
+    bytes[data..data + 4].copy_from_slice(b"data");
+    bytes[data + 4..data + 8].copy_from_slice(&(audio as u32).to_le_bytes());
+    bytes
+}
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn file(bytes: &[u8]) -> (Self, File) {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "cassist-synthetic-backing-{:032x}",
+            u128::from_ne_bytes(nonce)
+        ));
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let fixture = Self(path);
+        file.write_all(bytes).unwrap();
+        (fixture, file)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn memory_decode_matches_file_without_copying_the_owned_body() {
+    let mut bytes = wave(2, MEMORY_RATE, 3, 8);
+    bytes[60..].copy_from_slice(&[0, 128, 255, 127, 1, 0, 255, 255, 0, 64, 0, 192]);
+    let (_fixture, file) = Fixture::file(&bytes);
+    let pointer = bytes.as_ptr();
+    let memory = LocalWave::from_authorized_memory(bytes).unwrap();
+    assert!(matches!(&memory.backing, Backing::Memory(body) if body.as_ptr() == pointer));
+    let file = LocalWave::from_authorized_file(file).unwrap();
+    for source in [&memory, &file] {
+        let mut dst = [9.0; 6];
+        assert_eq!(
+            source.decode(1, 3, &mut dst, None).unwrap(),
+            [1.0 / 32768.0, -1.0 / 32768.0, 0.5, -0.5]
+        );
+        assert_eq!(dst[4..], [9.0; 2]);
+        assert!(source.decode(3, 3, &mut dst, None).unwrap().is_empty());
+        let cancel = AtomicBool::new(true);
+        let intact = dst;
+        assert_eq!(
+            source.decode(0, 3, &mut dst, Some(&cancel)),
+            Err(Error::Cancelled)
+        );
+        assert_eq!(dst, intact);
+    }
+}
+
+#[test]
+fn memory_caps_bytes_frames_and_rate_without_restricting_files() {
+    let frames = MAX_MEMORY_FRAMES as usize;
+    let junk = MAX_MEMORY_BYTES - 52 - frames * 4;
+    assert_eq!(
+        LocalWave::from_authorized_memory(wave(2, MEMORY_RATE, frames, junk))
+            .unwrap()
+            .frames(),
+        MAX_MEMORY_FRAMES
+    );
+    for bytes in [
+        wave(2, MEMORY_RATE, frames, junk + 2),
+        wave(1, MEMORY_RATE, frames + 1, 0),
+        wave(1, MEMORY_RATE, 0, 0),
+        wave(1, 44_100, 1, 0),
+    ] {
+        let (_fixture, file) = Fixture::file(&bytes);
+        assert!(LocalWave::from_authorized_file(file).is_ok());
+        assert_eq!(
+            LocalWave::from_authorized_memory(bytes).err(),
+            Some(Error::Unsupported)
+        );
+    }
+}
+
+#[test]
+fn shared_parser_rejects_trailing_and_truncated_bodies() {
+    let wave = wave(1, MEMORY_RATE, 2, 0);
+    for (bytes, error) in [
+        (wave[..wave.len() - 1].to_vec(), Error::Truncated),
+        ([wave.as_ref(), &[0]].concat(), Error::Malformed),
+    ] {
+        let (_fixture, file) = Fixture::file(&bytes);
+        assert_eq!(LocalWave::from_authorized_file(file).err(), Some(error));
+        assert_eq!(
+            LocalWave::from_authorized_memory(bytes.into_boxed_slice()).err(),
+            Some(error)
+        );
+    }
+}
+
+#[test]
+#[ignore = "manual constrained release-mode decode measurement"]
+fn bounded_backing_decode_cost() {
+    const ITERATIONS: u32 = 20_000;
+    const FRAMES: usize = 480;
+    let bytes = wave(2, MEMORY_RATE, 48_000, 0);
+    let (_fixture, file) = Fixture::file(&bytes);
+    let file = LocalWave::from_authorized_file(file).unwrap();
+    let memory = LocalWave::from_authorized_memory(bytes).unwrap();
+    for (label, source) in [("file", &file), ("memory", &memory)] {
+        let mut buffer = [0.0; FRAMES * 2];
+        let start = std::time::Instant::now();
+        for index in 0..ITERATIONS {
+            let frame = u64::from(index % 100) * FRAMES as u64;
+            let result = source.decode(frame, FRAMES, &mut buffer, None).unwrap();
+            assert_eq!(std::hint::black_box(result).len(), FRAMES * 2);
+        }
+        println!(
+            "{label}: {:?} per stereo block",
+            start.elapsed() / ITERATIONS
+        );
+    }
+}

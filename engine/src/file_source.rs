@@ -1,4 +1,4 @@
-//! Engine-local RIFF/WAVE ingestion from an already-authorized file descriptor.
+//! Engine-local RIFF/WAVE ingestion from already-authorized local backing.
 //!
 //! Opening/decoding can block: keep `from_authorized_file` and `read` on the
 //! ingest side of the render boundary. The renderer only consumes decoded PCM.
@@ -15,6 +15,9 @@ const MAX_CHANNELS: usize = 2;
 const SAMPLE_BYTES: usize = 2;
 const MAX_CHUNKS: usize = 1024;
 const MAX_INTERRUPTS: usize = 4;
+const MAX_MEMORY_BYTES: usize = 4 * 1024 * 1024;
+const MEMORY_RATE: u32 = 48_000;
+const MAX_MEMORY_FRAMES: u64 = 20 * MEMORY_RATE as u64;
 
 /// Public failure categories. Errors never carry paths, OS messages or bytes.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -43,13 +46,32 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Engine-owned handle to one regular PCM WAVE file. Not a path, control token
-/// or external identifier. Drop it to release the descriptor.
+/// Engine-owned handle to one PCM WAVE source. Not a path, control token or
+/// external identifier. Drop it to release the backing.
 pub struct LocalWave {
-    file: File,
+    backing: Backing,
     format: Format,
     data_offset: u64,
     frames: u64,
+}
+
+enum Backing {
+    File(File),
+    Memory(Box<[u8]>),
+}
+
+impl Backing {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        match self {
+            Self::File(file) => read_file_exact_at(file, offset, buf),
+            Self::Memory(bytes) => {
+                let start = usize::try_from(offset).map_err(|_| Error::Truncated)?;
+                let end = start.checked_add(buf.len()).ok_or(Error::Truncated)?;
+                buf.copy_from_slice(bytes.get(start..end).ok_or(Error::Truncated)?);
+                Ok(())
+            }
+        }
+    }
 }
 
 struct Format {
@@ -62,12 +84,12 @@ impl Format {
         self.channels * SAMPLE_BYTES
     }
 
-    fn parse(file: &File, offset: u64, size: u64) -> Result<Self, Error> {
+    fn parse(backing: &Backing, offset: u64, size: u64) -> Result<Self, Error> {
         if size < 16 {
             return Err(Error::Malformed);
         }
         let mut bytes = [0; 18];
-        read_exact_at(file, offset, &mut bytes[..16])?;
+        backing.read_exact_at(offset, &mut bytes[..16])?;
         if u16::from_le_bytes([bytes[0], bytes[1]]) != 1
             || u16::from_le_bytes([bytes[14], bytes[15]]) != 16
         {
@@ -76,7 +98,7 @@ impl Format {
         match size {
             16 => (),
             18 => {
-                read_exact_at(file, offset + 16, &mut bytes[16..])?;
+                backing.read_exact_at(offset + 16, &mut bytes[16..])?;
                 if bytes[16..] != [0, 0] {
                     return Err(Error::Malformed);
                 }
@@ -112,16 +134,39 @@ impl LocalWave {
         if !metadata.is_file() {
             return Err(Error::NotRegularFile);
         }
+        Self::parse(Backing::File(file), metadata.len())
+    }
+
+    /// Takes ownership of one complete immutable body already authorized by
+    /// trusted ingest code. The caller must cap the download before allocation;
+    /// this check caps the decoder's retained bytes, not the caller's memory.
+    /// Neither authorization nor transport validation is performed here.
+    #[allow(dead_code)] // Reserved for private, bounded ingest; no provider is wired here.
+    pub(crate) fn from_authorized_memory(bytes: Box<[u8]>) -> Result<Self, Error> {
+        let len = bytes.len();
+        if len > MAX_MEMORY_BYTES {
+            return Err(Error::Unsupported);
+        }
+        let wave = Self::parse(Backing::Memory(bytes), len as u64)?;
+        if wave.sample_rate().get() != MEMORY_RATE
+            || !(1..=MAX_MEMORY_FRAMES).contains(&wave.frames)
+        {
+            return Err(Error::Unsupported);
+        }
+        Ok(wave)
+    }
+
+    fn parse(backing: Backing, len: u64) -> Result<Self, Error> {
         let mut header = [0; 12];
-        read_exact_at(&file, 0, &mut header)?;
+        backing.read_exact_at(0, &mut header)?;
         if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" {
             return Err(Error::Unsupported);
         }
         let end = 8 + u32_at_4(&header);
-        if end > metadata.len() {
+        if end > len {
             return Err(Error::Truncated);
         }
-        if end < 12 || end != metadata.len() {
+        if end < 12 || end != len {
             return Err(Error::Malformed);
         }
 
@@ -135,7 +180,7 @@ impl LocalWave {
             if end - offset < 8 {
                 return Err(Error::Malformed);
             }
-            read_exact_at(&file, offset, &mut chunk)?;
+            backing.read_exact_at(offset, &mut chunk)?;
             let size = u32_at_4(&chunk);
             let payload = offset + 8;
             // All terms fit even when both RIFF and chunk sizes are u32::MAX.
@@ -145,7 +190,7 @@ impl LocalWave {
             }
             match &chunk[..4] {
                 b"fmt " if format.is_none() => {
-                    format = Some(Format::parse(&file, payload, size)?);
+                    format = Some(Format::parse(&backing, payload, size)?);
                 }
                 b"data" if format.is_some() && data.is_none() => data = Some((payload, size)),
                 b"fmt " | b"data" => return Err(Error::Malformed),
@@ -162,7 +207,7 @@ impl LocalWave {
             return Err(Error::Malformed);
         }
         Ok(Self {
-            file,
+            backing,
             format,
             data_offset,
             frames: data_size / align,
@@ -232,8 +277,8 @@ impl LocalWave {
     }
 }
 
-/// Exact descriptor and frame prepared for one live output selection. Drop it
-/// to cancel before commit. It borrows the descriptor and holds no PCM.
+/// Exact source and frame prepared for one live output selection. Drop it to
+/// cancel before commit. It borrows the source and holds no PCM.
 #[must_use = "a prepared source changes nothing until committed"]
 pub struct PreparedWave<'a> {
     source: &'a LocalWave,
@@ -285,7 +330,7 @@ impl<'a> PreparedWave<'a> {
     }
 }
 
-/// One decoded prefix, inseparable from the original descriptor, frame and
+/// One decoded prefix, inseparable from the original source, frame and
 /// prepared selection. Only `commit` can issue PCM for the new output epoch.
 #[must_use]
 pub struct PrerolledWave<'a, 'b> {
@@ -325,7 +370,7 @@ impl<'a, 'b> PrerolledWave<'a, 'b> {
     }
 }
 
-/// Binds reads from one descriptor to the content epoch created at selection.
+/// Binds reads from one source to the content epoch created at selection.
 /// Old in-flight reads retain the old epoch so the renderer will reject them.
 pub struct WaveSelection<'a> {
     source: &'a LocalWave,
@@ -403,7 +448,8 @@ impl LocalWave {
         let mut bytes = [0; MAX_READ_FRAMES * MAX_CHANNELS * SAMPLE_BYTES];
         let pcm = &mut bytes[..frames * align];
         // The parsed data extent bounds frame*align and each read inside RIFF.
-        read_exact_at(&self.file, self.data_offset + frame * align as u64, pcm)?;
+        self.backing
+            .read_exact_at(self.data_offset + frame * align as u64, pcm)?;
         if cancelled() {
             return Err(Error::Cancelled);
         }
@@ -420,7 +466,7 @@ fn u32_at_4(bytes: &[u8]) -> u64 {
     u64::from(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]))
 }
 
-fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> Result<(), Error> {
+fn read_file_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> Result<(), Error> {
     let mut retries = MAX_INTERRUPTS;
     while !buf.is_empty() {
         match file.read_at(buf, offset) {
@@ -435,3 +481,7 @@ fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> Result<(),
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "file_source/tests.rs"]
+mod tests;
