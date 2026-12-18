@@ -542,6 +542,58 @@ pub(crate) async fn provider_json(
     .map_err(|_| Error::Timeout)?
 }
 
+/// A single fixed-route artwork hop. Consume only an explicitly framed PNG
+/// success, never error bodies, redirect locations or provider headers.
+pub(crate) async fn provider_png(
+    url: &Url,
+    rule: &OriginRule,
+    tls: &HttpsTrust,
+    private: &PrivateHeaders,
+    deadline: Instant,
+    limit: u64,
+) -> Result<(StatusCode, Vec<u8>), Error> {
+    if url.scheme() != "https" {
+        return Err(Error::InvalidPolicy);
+    }
+    let address = rule.destination(url).ok_or(Error::Denied)?;
+    let mut request = request_with_body(url, private, hyper::Method::GET, None)?;
+    request
+        .headers_mut()
+        .insert(hyper::header::ACCEPT, HeaderValue::from_static("image/png"));
+    request.headers_mut().insert(
+        hyper::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store"),
+    );
+    timeout_at(deadline, async {
+        let (response, driver) = send(url, address, Some(tls), request).await?;
+        let status = response.status();
+        let mut bytes = Vec::new();
+        if status == StatusCode::OK {
+            let mut types = response
+                .headers()
+                .get_all(hyper::header::CONTENT_TYPE)
+                .iter();
+            if types.next().is_none_or(|v| v.as_bytes() != b"image/png") || types.next().is_some() {
+                return Err(Error::Response);
+            }
+            let mut transfer = Transfer::framed(response, driver, limit)?;
+            if let Some(n) = transfer.body.size_hint().exact() {
+                bytes.reserve_exact(n as usize);
+            }
+            loop {
+                transfer.fill().await?;
+                if transfer.pending.is_empty() {
+                    break;
+                }
+                bytes.extend_from_slice(&std::mem::take(&mut transfer.pending));
+            }
+        }
+        Ok((status, bytes))
+    })
+    .await
+    .map_err(|_| Error::Timeout)?
+}
+
 trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
 
