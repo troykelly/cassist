@@ -126,6 +126,32 @@ jobs:
         run: |
           cargo build --locked --offline --workspace --release --target aarch64-unknown-linux-gnu
           cargo build --locked --offline --workspace --release --target x86_64-unknown-linux-gnu
+  receiver:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '26.15.0'
+          package-manager-cache: false
+      - name: Verify runner browser and Arabic font support
+        shell: bash
+        run: |
+          set -euo pipefail
+          chrome=$(command -v google-chrome)
+          test -x "$chrome"
+          "$chrome" --version
+          test -n "$(fc-list :lang=ar family)"
+          fc-match Arial
+          fc-match 'sans-serif:lang=ar'
+          printf '%s\n' "CHROMIUM=$chrome" >> "$GITHUB_ENV"
+      - name: Run receiver state and full browser matrix
+        run: |
+          node --test receiver/tests/state.test.mjs
+          node receiver/tests/browser.mjs "$RUNNER_TEMP/cassist-receiver-matrix"
   macos:
     runs-on: macos-15
     steps:
