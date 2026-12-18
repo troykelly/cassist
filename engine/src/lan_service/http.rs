@@ -1,4 +1,4 @@
-use super::{library, sessions, State};
+use super::{library, sessions, ws, State};
 use crate::lan::{AccessError, ClockSample, Permission, Secret};
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -82,7 +82,7 @@ impl Reply {
 }
 
 impl Problem {
-    async fn send<S: AsyncWrite + Unpin>(self, stream: &mut S) -> io::Result<()> {
+    pub(super) async fn send<S: AsyncWrite + Unpin>(self, stream: &mut S) -> io::Result<()> {
         let (status, kind, title, headers) = match self {
             Self::Invalid => ("400 Bad Request", "invalid_request", "Invalid request", ""),
             Self::Unauthenticated => (
@@ -260,6 +260,7 @@ struct Head {
 enum Route {
     Pair,
     Capabilities,
+    App(ws::Handshake),
     Sessions(sessions::Route),
     Library(Result<library::Browse, Problem>),
     Other,
@@ -289,6 +290,7 @@ impl Head {
         let route = match (request.method, target) {
             (Some("POST"), "/v1/pairing") => Route::Pair,
             (Some("GET"), "/v1/capabilities") => Route::Capabilities,
+            (Some("GET"), "/v1/app") => Route::App(ws::Handshake::parse(request.headers)?),
             _ => sessions::Route::parse(request.method, target)
                 .map(Route::Sessions)
                 .or_else(|| library::Browse::parse_http(request.method, target).map(Route::Library))
@@ -322,20 +324,26 @@ impl Head {
                 &mut revision
             } else if name("Engine-Instance") {
                 &mut instance
-            } else if [
-                "Cookie",
-                "Origin",
-                "Transfer-Encoding",
-                "Expect",
-                "Upgrade",
-                "Trailer",
-                "Forwarded",
-                "X-Forwarded-Host",
-                "X-Forwarded-Proto",
-                "Proxy-Authorization",
-            ]
-            .iter()
-            .any(|&candidate| name(candidate))
+            } else if matches!(route, Route::App(_))
+                && ws::Handshake::is_upgrade_header(header.name)
+            {
+                continue;
+            } else if (matches!(route, Route::App(_))
+                && header.name.to_ascii_lowercase().starts_with("x-forwarded-"))
+                || [
+                    "Cookie",
+                    "Origin",
+                    "Transfer-Encoding",
+                    "Expect",
+                    "Upgrade",
+                    "Trailer",
+                    "Forwarded",
+                    "X-Forwarded-Host",
+                    "X-Forwarded-Proto",
+                    "Proxy-Authorization",
+                ]
+                .iter()
+                .any(|&candidate| name(candidate))
             {
                 return Err(Problem::Invalid);
             } else {
@@ -389,6 +397,16 @@ impl Head {
             }
             Route::Sessions(_) if length != 0 => return Err(Problem::Invalid),
             Route::Capabilities if length != 0 => return Err(Problem::Invalid),
+            Route::App(_)
+                if content_length.is_some()
+                    || content_type.is_some()
+                    || content_encoding.is_some()
+                    || key.is_some()
+                    || revision.is_some()
+                    || instance.is_some() =>
+            {
+                return Err(Problem::Invalid)
+            }
             _ => (),
         }
         let bearer = if duplicate_authorization {
@@ -445,10 +463,10 @@ fn parse_bearer(value: &[u8]) -> Option<Secret> {
     Secret::parse(credential.trim_start_matches(' ')).ok()
 }
 
-pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+pub(super) async fn serve<'a, S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
-    state: &State,
-) -> io::Result<()> {
+    state: &'a State,
+) -> io::Result<Option<ws::Admission<'a>>> {
     // Initialized fixed-size buffers allow wiping body and credentials whether
     // a request succeeds, fails or is cancelled. Parse the headers only once.
     let mut bytes = Zeroizing::new(vec![0; MAX_HEADER]);
@@ -457,14 +475,14 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         let start = filled.saturating_sub(3);
         let read = stream.read(&mut bytes[filled..]).await?;
         if read == 0 {
-            return Ok(());
+            return Ok(None);
         }
         filled += read;
         if bytes[start..filled].windows(4).any(|w| w == b"\r\n\r\n") {
             break;
         }
         if filled == MAX_HEADER {
-            return Problem::Invalid.send(stream).await;
+            return Problem::Invalid.send(stream).await.map(|()| None);
         }
     }
     // httparse tolerates LF delimiters. This endpoint only accepts CRLF.
@@ -477,17 +495,44 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         .split_inclusive(|&b| b == b'\n')
         .any(|line| !line.ends_with(b"\r\n"))
     {
-        return Problem::Invalid.send(stream).await;
+        return Problem::Invalid.send(stream).await.map(|()| None);
     }
     let head = match Head::parse(&bytes[..delimiter], state) {
         Ok(head) => head,
-        Err(error) => return error.send(stream).await,
+        Err(error) => return error.send(stream).await.map(|()| None),
     };
     let buffered_body = &bytes[head.header_len..filled];
     if buffered_body.len() > head.length {
         // No pipelining. Never interpret trailing data as a second request.
-        return Problem::Invalid.send(stream).await;
+        return Problem::Invalid.send(stream).await.map(|()| None);
     }
+    if let Route::App(handshake) = head.route {
+        drop(bytes);
+        let admission = head
+            .bearer
+            .ok_or(Problem::Unauthenticated)
+            .and_then(|bearer| ws::Admission::new(state, bearer));
+        return match admission {
+            Ok(admission) => {
+                handshake.accept(stream).await?;
+                Ok(Some(admission))
+            }
+            Err(error) => error.send(stream).await.map(|()| None),
+        };
+    }
+    serve_http(stream, state, head, bytes, filled)
+        .await
+        .map(|()| None)
+}
+
+async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: &State,
+    head: Head,
+    bytes: Zeroizing<Vec<u8>>,
+    filled: usize,
+) -> io::Result<()> {
+    let buffered_body = &bytes[head.header_len..filled];
     let bearer = match head.route {
         Route::Pair => {
             let mut body = Zeroizing::new(vec![0; head.length]);
@@ -550,40 +595,46 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             Err(problem) => problem.send(stream).await,
         };
     }
-    let access = sessions::capabilities(state, &bearer);
-    match access {
-        Ok(access) if matches!(head.route, Route::Capabilities) => {
-            let features = Features {
-                session_control: "unsupported",
-                queue_editing: if state.sessions.is_none() {
-                    "unsupported"
-                } else if access.permission != Permission::Control || access.targets.is_empty() {
-                    "unavailable"
-                } else {
-                    "available"
-                },
-                seek: "unsupported",
-                presentation_evidence: "unsupported",
-                graph_editing: "unsupported",
-                provider_library: access.provider_library,
-            };
-            let reply = Capabilities {
-                engine_instance: &state.instance,
-                permission: permission(access.permission),
-                features,
-                target_set_ids: access.targets,
-                graph_ids: [],
-                // The schema requires positive limit fields, even when the
-                // session capabilities are unsupported. These are v1 maxima.
-                max_sessions: 32,
-                max_queue_entries: 128,
-            };
+    match capabilities(state, &bearer) {
+        Ok(reply) if matches!(head.route, Route::Capabilities) => {
             let body = serde_json::to_vec(&reply).expect("fixed capabilities");
             send(stream, "200 OK", "application/json", "", &body).await
         }
         Ok(_) => Problem::NotFound.send(stream).await,
         Err(problem) => problem.send(stream).await,
     }
+}
+
+pub(super) fn capabilities<'a>(
+    state: &'a State,
+    bearer: &Secret,
+) -> Result<impl Serialize + 'a, Problem> {
+    let access = sessions::capabilities(state, bearer)?;
+    let features = Features {
+        session_control: "unsupported",
+        queue_editing: if state.sessions.is_none() {
+            "unsupported"
+        } else if access.permission != Permission::Control || access.targets.is_empty() {
+            "unavailable"
+        } else {
+            "available"
+        },
+        seek: "unsupported",
+        presentation_evidence: "unsupported",
+        graph_editing: "unsupported",
+        provider_library: access.provider_library,
+    };
+    Ok(Capabilities {
+        engine_instance: &state.instance,
+        permission: permission(access.permission),
+        features,
+        target_set_ids: access.targets,
+        graph_ids: [],
+        // The schema requires positive limit fields, even when the
+        // session capabilities are unsupported. These are v1 maxima.
+        max_sessions: 32,
+        max_queue_entries: 128,
+    })
 }
 
 fn pairing_reply(state: &State, request: PairingRequest) -> Result<Zeroizing<Vec<u8>>, Problem> {

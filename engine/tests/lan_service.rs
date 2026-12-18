@@ -262,6 +262,280 @@ fn cap_head(token: &Value) -> String {
     )
 }
 
+const UPGRADE: &str = "GET /v1/app HTTP/1.1\r\nHost: @host\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: cassist.app.v1\r\n";
+type AppClient =
+    tokio_tungstenite::tungstenite::WebSocket<StreamOwned<ClientConnection, CountedSocket>>;
+
+fn app_pair(f: &Fixture) -> (Value, cassist_engine::lan::GrantId) {
+    let handoff = f.service.issue_grant(Permission::Read, acl()).unwrap();
+    let grant = serde_json::from_slice(&handoff.envelope).unwrap();
+    let body = pairing(&grant, NONCE);
+    let receipt = f.request(&pair_head(body.len()), &body);
+    assert_eq!(receipt.status, 201);
+    (receipt.body, handoff.id)
+}
+
+fn app_head(token: &Value) -> String {
+    format!(
+        "{UPGRADE}Authorization: Bearer {}\r\n\r\n",
+        token.as_str().unwrap()
+    )
+}
+
+fn app_connect(f: &Fixture, token: &Value) -> AppClient {
+    use tokio_tungstenite::tungstenite::{protocol::Role, WebSocket};
+    let mut tls = f.peer("127.0.0.1", &leaf_pin(&f.leaf)).unwrap();
+    let head = app_head(token).replace("@host", &f.address.to_string());
+    tls.write_all(head.as_bytes()).unwrap();
+    tls.flush().unwrap();
+    let mut reply = Vec::new();
+    while !reply.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        tls.read_exact(&mut byte).unwrap();
+        reply.push(byte[0]);
+        assert!(reply.len() < 512);
+    }
+    let reply = std::str::from_utf8(&reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 101 "));
+    assert!(reply.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
+    assert!(reply.contains("Sec-WebSocket-Protocol: cassist.app.v1\r\n"));
+    WebSocket::from_raw_socket(tls, Role::Client, None)
+}
+
+fn app_read(client: &mut AppClient) -> Value {
+    serde_json::from_str(client.read().unwrap().to_text().unwrap()).unwrap()
+}
+
+#[test]
+fn app_wss_same_record_cancel_suppresses_pending_result() {
+    use tokio_tungstenite::tungstenite::Message;
+    fn masked_text(buf: &mut Vec<u8>, text: &[u8]) {
+        assert!(text.len() <= 125);
+        let mask = [1, 2, 3, 4];
+        buf.extend([0x81, 0x80 | text.len() as u8]);
+        buf.extend(mask);
+        buf.extend(text.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+    }
+    let f = setup("127.0.0.1", "127.0.0.1:0");
+    let (receipt, _) = app_pair(&f);
+    let mut client = app_connect(&f, &receipt["accessToken"]);
+    app_read(&mut client);
+    let mut record = Vec::new();
+    masked_text(
+        &mut record,
+        br#"{"type":"request","id":1,"op":"engine.capabilities","timeoutMs":5000,"body":{}}"#,
+    );
+    masked_text(&mut record, br#"{"type":"cancel","id":1}"#);
+    client.get_mut().write_all(&record).unwrap();
+    client.get_mut().flush().unwrap();
+    assert_eq!(
+        app_read(&mut client),
+        json!({"type":"error","id":1,"code":"cancelled"})
+    );
+    client
+        .send(Message::Text(
+            r#"{"type":"request","id":2,"op":"engine.capabilities","timeoutMs":5000,"body":{}}"#
+                .into(),
+        ))
+        .unwrap();
+    let result = app_read(&mut client);
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["id"], 2);
+}
+
+#[test]
+fn app_wss_deadline_starts_before_message_reassembly() {
+    use tokio_tungstenite::tungstenite::{
+        protocol::frame::{
+            coding::{Data, OpCode},
+            Frame,
+        },
+        Message,
+    };
+    let f = setup("127.0.0.1", "127.0.0.1:0");
+    let (receipt, _) = app_pair(&f);
+    let mut client = app_connect(&f, &receipt["accessToken"]);
+    app_read(&mut client);
+    client
+        .send(Message::Frame(Frame::message(
+            br#"{"type":"request","id":1,"#.to_vec(),
+            OpCode::Data(Data::Text),
+            false,
+        )))
+        .unwrap();
+    client.send(Message::Ping(vec![9].into())).unwrap();
+    assert!(matches!(client.read().unwrap(), Message::Pong(_)));
+    thread::sleep(Duration::from_millis(20));
+    client
+        .send(Message::Frame(Frame::message(
+            br#""op":"engine.capabilities","timeoutMs":5,"body":{}}"#.to_vec(),
+            OpCode::Data(Data::Continue),
+            true,
+        )))
+        .unwrap();
+    assert_eq!(
+        app_read(&mut client),
+        json!({"type":"error","id":1,"code":"deadline_exceeded"})
+    );
+}
+
+#[test]
+#[ignore = "informational constrained loopback probe"]
+fn measure_app_wss() {
+    use tokio_tungstenite::tungstenite::Message;
+    let f = setup("127.0.0.1", "127.0.0.1:0");
+    let (receipt, _) = app_pair(&f);
+    let mut client = app_connect(&f, &receipt["accessToken"]);
+    app_read(&mut client);
+    let socket = &client.get_ref().sock;
+    let (start_in, start_out) = (socket.bytes_in, socket.bytes_out);
+    let start = Instant::now();
+    let mut payload_sent = 0;
+    let mut payload_received = 0;
+    for id in 1..=24 {
+        let text = format!(
+            r#"{{"type":"request","id":{id},"op":"engine.capabilities","timeoutMs":5000,"body":{{}}}}"#
+        );
+        payload_sent += text.len();
+        client.send(Message::Text(text.into())).unwrap();
+        let result = client.read().unwrap();
+        let text = result.to_text().unwrap();
+        payload_received += text.len();
+        let message: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(message["id"], id);
+        assert_eq!(message["type"], "result");
+    }
+    let socket = &client.get_ref().sock;
+    println!(
+        "24 capability reads: {:?}, {} bytes TLS download / {} upload ({} / {} JSON bytes)",
+        start.elapsed(),
+        socket.bytes_in - start_in,
+        socket.bytes_out - start_out,
+        payload_received,
+        payload_sent
+    );
+}
+
+#[test]
+fn app_wss_real_read_and_authority_invalidation() {
+    use tokio_tungstenite::tungstenite::Message;
+    let f = setup("127.0.0.1", "127.0.0.1:0");
+    let (receipt, grant) = app_pair(&f);
+    let token = &receipt["accessToken"];
+    let caps = f.request(&cap_head(token), &[]).body;
+    let mut client = app_connect(&f, token);
+    let hello = app_read(&mut client);
+    assert_eq!(hello["type"], "hello");
+    assert_eq!(hello["version"], 1);
+    assert_eq!(hello["binding"], "direct_tls");
+    assert_eq!(hello["maxInFlight"], 1);
+    assert_eq!(hello["engineInstance"], caps["engineInstance"]);
+    assert_eq!(
+        URL_SAFE_NO_PAD
+            .decode(hello["connectionId"].as_str().unwrap())
+            .unwrap()
+            .len(),
+        16
+    );
+    assert_eq!(f.request(&app_head(token), &[]).status, 429);
+    client
+        .send(Message::Text(
+            r#"{"id":1,"type":"request","op":"engine.capabilities","timeoutMs":5000,"body":{}}"#
+                .into(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app_read(&mut client),
+        json!({"type":"result","id":1,"body":caps})
+    );
+    let id = ControllerId::parse(receipt["controllerId"].as_str().unwrap()).unwrap();
+    f.service
+        .replace_binding(id, Permission::Control, acl())
+        .unwrap();
+    let started = Instant::now();
+    assert!(client.read().is_err());
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let mut fresh = app_connect(&f, token);
+    let next = app_read(&mut fresh);
+    assert_ne!(next["connectionId"], hello["connectionId"]);
+    assert!(f.service.revoke_grant(grant).unwrap());
+    assert!(fresh.read().is_err());
+    assert_eq!(f.request(&app_head(token), &[]).status, 401);
+}
+
+#[test]
+fn app_wss_rejects_wrong_upgrade_and_wire_data() {
+    use tokio_tungstenite::tungstenite::{
+        protocol::frame::{
+            coding::{CloseCode, Data, OpCode},
+            Frame,
+        },
+        Message,
+    };
+    let f = setup("127.0.0.1", "127.0.0.1:0");
+    let (receipt, _) = app_pair(&f);
+    let token = &receipt["accessToken"];
+    let head = app_head(token);
+    for header in [
+        "Origin: https://127.0.0.1",
+        "Sec-WebSocket-Extensions: permessage-deflate",
+        "Cookie: ignored=1",
+        "Content-Length: 0",
+        "Sec-WebSocket-Protocol: cassist.app.v1",
+    ] {
+        assert_eq!(
+            f.request(
+                &head.replace("\r\n\r\n", &format!("\r\n{header}\r\n\r\n")),
+                &[]
+            )
+            .status,
+            400
+        );
+    }
+    assert_eq!(
+        f.request(&head.replace("cassist.app.v1", "cassist.app.v0"), &[])
+            .status,
+        400
+    );
+    assert_eq!(f.request(&app_head(&json!(NONCE)), &[]).status, 401);
+    assert!(f.peer("127.0.0.1", DIFFERENT_NONCE).is_err());
+    let mut ws = app_connect(&f, token);
+    app_read(&mut ws);
+    // Fragmented request with an interleaved ping and an unknown cancel ID.
+    ws.send(Message::Frame(Frame::message(
+        b"{\"type\":\"request\",\"id\":1,".to_vec(),
+        OpCode::Data(Data::Text),
+        false,
+    )))
+    .unwrap();
+    ws.send(Message::Ping(b"x".to_vec().into())).unwrap();
+    assert!(matches!(ws.read().unwrap(), Message::Pong(_)));
+    ws.send(Message::Frame(Frame::message(
+        b"\"op\":\"library.detail\",\"timeoutMs\":5000,\"body\":{}}".to_vec(),
+        OpCode::Data(Data::Continue),
+        true,
+    )))
+    .unwrap();
+    assert_eq!(
+        app_read(&mut ws),
+        json!({"type":"error","id":1,"code":"capability_unsupported"})
+    );
+    ws.send(Message::Text(r#"{"type":"cancel","id":999}"#.into()))
+        .unwrap();
+    ws.send(Message::Text(r#"{"type":"request","id":2,"op":"engine.capabilities","timeoutMs":5000,"body":{},"unexpected":1}"#.into())).unwrap();
+    assert_eq!(
+        app_read(&mut ws),
+        json!({"type":"error","id":2,"code":"invalid_request"})
+    );
+    ws.send(Message::Text(
+        r#"{"type":"request","id":2,"op":"engine.capabilities","timeoutMs":5000,"body":{}}"#.into(),
+    ))
+    .unwrap();
+    assert!(
+        matches!(ws.read().unwrap(),Message::Close(Some(reason)) if reason.code==CloseCode::Protocol)
+    );
+}
+
 #[test]
 fn tls_pair_bearer_and_revocation_on_loopback() {
     let fixture = setup("127.0.0.1", "127.0.0.1:0");
@@ -867,6 +1141,39 @@ fn actual_provider_reads_are_scoped_bounded_and_revalidated() {
         .unwrap()
         .iter()
         .all(|r| r["children"] == "unsupported"));
+}
+
+#[test]
+fn app_wss_preserves_https_provider_capabilities_without_provider_work() {
+    use tokio_tungstenite::tungstenite::Message;
+    let (upstream, catalog) = provider_fixture();
+    let fixture = setup_with_catalogs("127.0.0.1", "127.0.0.1:0", None, Some(catalog));
+    let pair = session_pair(&fixture, library_acl());
+    let token = &pair["accessToken"];
+    let caps = fixture.request(&cap_head(token), &[]).body;
+    let mut client = app_connect(&fixture, token);
+    app_read(&mut client);
+    client
+        .send(Message::Text(
+            r#"{"type":"request","id":1,"op":"engine.capabilities","timeoutMs":5000,"body":{}}"#
+                .into(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app_read(&mut client),
+        json!({"type":"result","id":1,"body":caps})
+    );
+    client
+        .send(Message::Text(
+            r#"{"type":"request","id":2,"op":"library.providers","timeoutMs":5000,"body":{}}"#
+                .into(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app_read(&mut client),
+        json!({"type":"error","id":2,"code":"capability_unsupported"})
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
 }
 
 fn session_acl(source: bool) -> AccessList {
