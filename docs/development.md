@@ -3,9 +3,9 @@
 Open the repository root with Dev Containers. Use only a trusted checkout:
 the baseline mounts the Docker socket. Never pass private provider settings to
 build contexts, labs or CI. Use `bin/check` from the root (Git, Python 3.13+,
-Bash, Docker Compose v2.30+ with `--no-env-resolution`, uv and Rust with
-rustfmt and Clippy). CI pins Python 3.13.5, Rust 1.100.0 and the uv install
-from the [tool versions](../.devcontainer/tool-versions.sh). Component
+Bash, Docker Compose v2.30+ with `--no-env-resolution`, Node 26, uv and Rust
+with rustfmt and Clippy). CI pins Node 26.15.0, Python 3.13.5, Rust 1.100.0 and
+the uv install from the [tool versions](../.devcontainer/tool-versions.sh). Component
 instructions follow the [scoped AGENTS.md convention](https://developers.openai.com/codex/guides/agents-md);
 keep them short, executable and current.
 
@@ -27,14 +27,20 @@ The validation workflow needs none. Never inject credentials into PR builds.
 ## Required change checks
 
 `bin/check` preserves the scaffold checks and runs the CalVer and Android
-version reservation tests, release authority and inventory tests, synthetic
-sync-lab tests, the offline Emby matrix checker and its tests,
-OpenAPI/generated-client contract tests, and the engine timeline, graph,
-file-source, PCM reuse and integrated session suites. Engine
-formatting, Clippy (warnings denied), debug tests and release tests use the
-workspace; Cargo lint, test and build commands use the committed lockfile offline.
-The root check verifies Cargo discovers each listed engine suite, so an
-accidentally omitted module cannot pass with reduced coverage. Run
+version reservation tests, release authority, recovery and inventory tests, synthetic
+sync-lab tests, ARM lab Python unit tests, the offline Emby matrix checker and
+its tests, OpenAPI/generated-client contract tests, and remote control and
+telemetry Node tests. The Node tests use built-ins only and require a passing
+test in each suite. ARM lab benchmarks and hardware checks are not part of CI.
+
+Engine formatting, Clippy (warnings denied), debug tests and release tests use
+the workspace. Cargo lint, test and build commands use the committed lockfile
+offline. The workspace runs all discovered unit, integration and doc tests,
+including the integrated session and fanout suites. Separately, the root check
+requires five named regression tests to be present and not ignored: timeline
+intersection, graph visibility, file-source PCM seek, PCM reuse and LAN
+restart/revocation. Those five checks do not select or limit the suites Cargo
+runs. Run
 `cargo fetch --locked` before the root check on a cold development machine; CI
 fetches only the targets it will test or build. The Emby checks never fetch the
 upstream reference or contact a service.
@@ -48,16 +54,24 @@ For focused checks from the repository root:
 ```sh
 python3 -B -m unittest -v release.test_android release.test_versions
 python3 -B -m unittest -v release.authority.test_policy
+python3 -B -m unittest -v release.recovery.test_state
 python3 -B -m unittest -v release.inventory.test_preflight
 python3 -B -m unittest discover -s tools/sync-lab -v
+python3 -B -m unittest discover -s tools/arm-lab -v
 python3 -B docs/emby/check_parity.py
 python3 -B docs/emby/test_check_parity.py
 api/v1/tests/check
+node --test --test-forbid-only cloud/backend/remote-control/policy.test.mts cloud/telemetry/policy.test.mjs
 cargo fmt --all -- --check
 cargo clippy --locked --offline --workspace --all-targets -- -D warnings
 cargo test --locked --offline --workspace
 cargo test --locked --offline --workspace --release
 ```
+
+The focused `node --test` command runs the two test files directly. Node can
+report an empty file as a passing file-level test. The root check uses the
+structured Node test runner's summary for each file to require actual passing
+tests. Use the root check for the full CI gate.
 
 The release tests use local fixtures, not live GitHub evidence or release
 preflight. Sync-lab tests use synthetic measurements, not physical devices.
@@ -108,6 +122,11 @@ CI runs release engine builds on Linux for `aarch64-unknown-linux-gnu` and
 `rustup target add <triple>`, fetch dependencies with
 `cargo fetch --locked --target <triple>`, and run
 `cargo build --locked --offline --workspace --release --target <triple>`.
+Linux CI extracts an official [Arm GNU Toolchain](https://developer.arm.com/downloads/-/arm-gnu-toolchain-downloads)
+archive into a temporary directory. The pinned SHA-256 covers the ARM64 GCC,
+binutils and sysroot together. CI does not change host packages or PATH. It
+sets the ARM64 C compiler and Cargo linker explicitly, verifies their toolchain
+paths, and links C and Rust ELF probes for both Linux targets before the builds.
 CI also executes release engine tests on the native macOS runner and links
 standalone executable probes for both Darwin targets with `bin/check-toolchain`.
 
