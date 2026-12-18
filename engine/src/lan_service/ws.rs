@@ -725,7 +725,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         tokio::select! {
             biased;
             _=admission.invalidated()=>break,
-            _=when_due((!admission.watch).then_some(idle))=>break,
+            _=when_due(watches.iter().all(Option::is_none).then_some(idle))=>break,
             _=when_due(deadline)=>{
                 let now = Instant::now();
                 for slot in &mut watches {
