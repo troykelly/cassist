@@ -13,7 +13,7 @@ export function createArtworkComposition(options, {indexKey, descriptorKey}) {
   const { namespace, keyGeneration } = options;
   let slots = 0;
 
-  async function open({input, fence, signal, deliver}) {
+  async function open({input, fence, signal, deliver, deadline, onClose}) {
     if (typeof fence !== 'function' || typeof deliver !== 'function' || slots >= limits.fills || signal?.aborted) return null;
     slots++;
     let binding, gate, cancelled = false, active = false, phase, record, candidate, decoded, sampleInStage;
@@ -21,7 +21,7 @@ export function createArtworkComposition(options, {indexKey, descriptorKey}) {
     const local = new AbortController();
     const timer = setTimeout(() => cancel(), 5000);
     function releaseSlot() {
-      if (!released && cancelled && !active && !opening) { released = true; slots--; }
+      if (!released && cancelled && !active && !opening) { released = true; slots--; onClose?.(); }
     }
     const cancel = () => {
       cancelled = true;
@@ -34,7 +34,7 @@ export function createArtworkComposition(options, {indexKey, descriptorKey}) {
       return false;
     };
     signal?.addEventListener('abort', cancel, {once:true});
-    function under(act) {
+    function under(act, stage = 'phase', bytes = 0, proofCutoff = Infinity) {
       if (cancelled || signal?.aborted) return undefined;
       let open = true, called = false, result;
       try {
@@ -46,7 +46,8 @@ export function createArtworkComposition(options, {indexKey, descriptorKey}) {
               (binding && binding.generation !== sample.generation)) return;
           called = true;
           result = act(sample);
-        });
+        }, {stage, bytes, cutoff: stage === 'release'
+          ? Math.min(requestDeadline, proofCutoff, record?.expiresAt ?? 0) : requestDeadline});
       } finally { open = false; }
       return result;
     }
@@ -63,7 +64,7 @@ export function createArtworkComposition(options, {indexKey, descriptorKey}) {
     try {
       const initial = under(({snapshot, now, generation}) => ({snapshot:{...snapshot}, now, generation}));
       if (!initial) { cancel(); return null; }
-      requestDeadline = initial.now + 5000;
+      requestDeadline = Math.min(initial.now + 5000, deadline ?? Infinity);
       let gatePort;
       const lookup = await openLookup(input, initial.snapshot, indexKey, initial.now, port => { gatePort = port; });
       if (!lookup) { cancel(); return null; }
@@ -80,7 +81,7 @@ export function createArtworkComposition(options, {indexKey, descriptorKey}) {
       // closure. A caller can supply engine proofs but cannot inject a record.
       record = lookupResult.record;
       gate = await gatePort.start(record ?? null, startSample.snapshot, startSample.now, descriptorKey, {
-        fence: act => under(({snapshot,now}) => act(snapshot,now)),
+        fence: (act, stage, bytes, cutoff) => under(({snapshot,now}) => act(snapshot,now), stage, bytes, cutoff),
         prepare(bytes, descriptor) {
           if (candidate) return false;
           candidate = {bytes, descriptor};

@@ -52,7 +52,10 @@ export function parseRequest(bytes) {
 // can skip parsing. A copy, proxy or deserialised object has no provenance.
 const routed = new WeakSet();
 export function lookupRequest(input) {
-  return routed.has(input) ? input : parseRequest(input);
+  if (routed.has(input)) return input;
+  const request = parseRequest(input);
+  if (request) routed.add(request);
+  return request;
 }
 
 export function parseRoute(method, target, bytes) {
