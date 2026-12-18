@@ -1,0 +1,155 @@
+# SPDX-License-Identifier: Apache-2.0
+import hashlib
+import json
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+
+from release.rights.link import CORE, RING, SOURCE, Refused, archive, gnu_build_id, native, outputs
+
+GNU = "aarch64-unknown-linux-gnu"
+DARWIN = "x86_64-apple-darwin"
+
+
+def elf(machine=183, kind=1):
+    header = bytearray(64)
+    header[:7] = b"\x7fELF\x02\x01\x01"
+    struct.pack_into("<HHI", header, 16, kind, machine, 1)
+    return bytes(header)
+
+
+def macho(cpu=0x01000007, kind=1, commands=b"", count=0):
+    return struct.pack("<8I", 0xFEEDFACF, cpu, 0, kind, count, len(commands), 0, 0) + commands
+
+
+def ar_entry(name, data):
+    header = name.ljust(16) + b"0".ljust(12) + b"0".ljust(6) + b"0".ljust(6)
+    header += b"644".ljust(8) + str(len(data)).encode().ljust(10) + b"`\n"
+    return header + data + (b"\n" if len(data) % 2 else b"")
+
+
+def bsd_entry(name, data):
+    aligned = name + b"\0" * ((-len(name)) % 4)
+    return ar_entry(f"#1/{len(aligned)}".encode(), aligned + data)
+
+
+class ArchiveTests(unittest.TestCase):
+    def test_gnu_short_and_long_members(self):
+        one, two = elf(), elf() + b"extra"
+        blob = (b"!<arch>\n" + ar_entry(b"/", b"symbol-index") +
+                ar_entry(b"//", b"long-object-filename.o/\n") +
+                ar_entry(b"a.o/", one) + ar_entry(b"/0", two))
+        expected = hashlib.sha256(hashlib.sha256(one).digest() + hashlib.sha256(two).digest()).hexdigest()
+        self.assertEqual(archive(blob, GNU), (2, expected))
+
+    def test_bsd_extended_members(self):
+        obj = macho()
+        blob = b"!<arch>\n" + bsd_entry(b"__.SYMDEF SORTED", b"index") + bsd_entry(b"really-long-object.o", obj)
+        self.assertEqual(archive(blob, DARWIN), (1, hashlib.sha256(hashlib.sha256(obj).digest()).hexdigest()))
+
+    def test_reject_bad_archive_metadata_and_members(self):
+        magic = b"!<arch>\n"
+        symbol = ar_entry(b"/", b"index")
+        obj = ar_entry(b"a.o/", elf())
+        good = magic + symbol + obj
+        for invalid in (b"!<thin>\n" + good[8:], good[:-1], good + b"junk", magic + obj,
+                        magic + symbol, magic + symbol + symbol + obj, good + obj,
+                        magic + symbol + ar_entry(b"../a.o/", elf()),
+                        magic + symbol + bsd_entry(b"/tmp/a.o", elf()),
+                        magic + symbol + ar_entry(b"/99", elf()),
+                        magic + symbol + ar_entry(b"//", b"../bad.o/\n") + ar_entry(b"/0", elf()),
+                        magic + symbol + ar_entry(b"//", b"good.o/\n") + ar_entry(b"/1", elf()),
+                        magic + symbol + ar_entry(b"//", b"good.o/\n") + ar_entry(b"//", b"b.o/\n") + obj,
+                        magic + symbol + ar_entry(b"a.o/", elf(machine=62)),
+                        magic + symbol + ar_entry(b"a.o/", elf(kind=2)),
+                        magic + symbol + ar_entry(b"a.o/", b"not native"),
+                        magic + symbol + ar_entry(b"a.o/", elf() + b"x")[:-1] + b"X",
+                        magic + symbol + obj[:48] + b"9999999999" + obj[58:]):
+            with self.subTest(blob=invalid[:32]), self.assertRaises(Refused):
+                archive(invalid, GNU)
+
+
+class NativeTests(unittest.TestCase):
+    def test_build_id_note_presence_overlap_and_closed_errors(self):
+        ident = b"abcde"
+        note = struct.pack("<III", 4, len(ident), 3) + b"GNU\0" + ident + b"\0" * 3
+        expected = hashlib.sha256(ident).hexdigest()
+        self.assertIsNone(gnu_build_id(note, []))
+        self.assertEqual(gnu_build_id(note, [(0, len(note))] * 2), expected)
+        with self.assertRaises(Refused):
+            gnu_build_id(note * 2, [(0, len(note) * 2)])
+        with self.assertRaises(Refused):
+            gnu_build_id(note[:-1], [(0, len(note) - 1)])
+
+    def test_elf_dynamic_entries_and_truncation(self):
+        hdr = bytearray(elf(kind=3))
+        struct.pack_into("<Q", hdr, 32, 64)
+        struct.pack_into("<HH", hdr, 54, 56, 2)
+        interp = b"loader\0"
+        dynamic = struct.pack("<qQqQ", 1, 0, 0, 0)
+        first = struct.pack("<II6Q", 3, 0, 176, 0, 0, len(interp), 0, 0)
+        second = struct.pack("<II6Q", 2, 0, 176+len(interp), 0, 0, len(dynamic), 0, 0)
+        blob = bytes(hdr) + first + second + interp + dynamic
+        self.assertEqual(native(blob, GNU), (1, None))
+        for truncated in (blob[:-1], bytes(hdr), blob.replace(interp, b"loaderX")):
+            with self.assertRaises(Refused):
+                native(truncated, GNU)
+
+    def test_macho_thin_executable_and_bounds(self):
+        cmd = struct.pack("<6I", 0xC, 32, 24, 0, 0, 0) + b"lib\0\0\0\0\0"
+        macos = struct.pack("<6I", 0x32, 24, 1, 0, 0, 0)
+        blob = macho(kind=2, commands=cmd+macos, count=2)
+        self.assertEqual(native(blob, DARWIN), (1, None))
+        legacy = struct.pack("<4I", 0x24, 16, 0, 0)
+        self.assertEqual(native(macho(kind=2, commands=cmd+legacy, count=2), DARWIN), (1, None))
+        identity = bytes(range(16))
+        uuid = struct.pack("<II", 0x1B, 24) + identity
+        self.assertEqual(native(macho(kind=2, commands=cmd+macos+uuid, count=3), DARWIN),
+                         (1, hashlib.sha256(identity).hexdigest()))
+        for invalid in (blob[:-1], macho(kind=1), macho(kind=2, commands=cmd+macos, count=1),
+                        macho(cpu=0x0100000C, kind=2, commands=cmd+macos, count=2),
+                        b"\xca\xfe\xba\xbe" + blob[4:], macho(kind=2, commands=cmd.replace(b"lib\0\0\0\0\0", b"libxxxxx")+macos, count=2),
+                        macho(kind=2, commands=cmd, count=1),
+                        macho(kind=2, commands=cmd+macos+legacy, count=3),
+                        macho(kind=2, commands=cmd+macos+uuid*2, count=4),
+                        macho(kind=2, commands=cmd+macos+struct.pack("<II", 0x1B, 8), count=3),
+                        macho(kind=2, commands=cmd+struct.pack("<6I", 0x32, 24, 2, 0, 0, 0), count=2),
+                        macho(kind=2, commands=cmd+struct.pack("<6I", 0x32, 24, 1, 0, 0, 3), count=2),
+                        macho(kind=2, commands=cmd+struct.pack("<4I", 0x25, 16, 0, 0), count=2)):
+            with self.assertRaises(Refused):
+                native(invalid, DARWIN)
+
+
+class ReceiptTests(unittest.TestCase):
+    def test_exact_output_selection_rejects_stale_duplicate_or_wrong_paths(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            base = root / "private"
+            target = base / GNU / "release"
+            out = target / "build/ring/0123/out"
+            out.mkdir(parents=True)
+            exe, ar = target / "cassist-engine", out / f"lib{CORE}.a"
+            exe.write_bytes(b"binary")
+            ar.write_bytes(b"archive")
+            binary = {"reason":"compiler-artifact", "package_id": f"path+{(root/'engine').as_uri()}#cassist-engine@0.0.0",
+                      "target":{"name":"cassist-engine","kind":["bin"],"crate_types":["bin"],"src_path":str(root/"engine/src/main.rs")},
+                      "fresh":False,"profile":{"test":False,"opt_level":"3"},"executable":str(exe),"filenames":[str(exe)]}
+            ring = {"reason":"build-script-executed","package_id":f"{SOURCE}#{RING}","out_dir":str(out),
+                    "linked_paths":[f"native={out}"],"linked_libs":[f"static={CORE}",f"static={CORE}_test"]}
+            end = {"reason":"build-finished","success":True}
+            def encode(*events):
+                return b"\n".join(json.dumps(event).encode() for event in events)
+            self.assertEqual(outputs(encode(binary, ring, end), root, base, GNU), (exe, ar))
+            for events in ((binary, binary, ring, end), (binary, ring, ring, end), (binary, ring),
+                           (binary, ring, dict(end, success=False)), (dict(binary, fresh=True), ring, end),
+                           (dict(binary, executable=str(root/"cassist-engine")), ring, end),
+                           (binary, dict(ring, package_id="untrusted#ring@0.17.14"), end),
+                           (binary, dict(ring, out_dir=str(root)), end),
+                           (binary, dict(ring, linked_libs=[f"static={CORE}_test"]), end)):
+                with self.assertRaises(Refused):
+                    outputs(encode(*events), root, base, GNU)
+            ar.unlink()
+            ar.symlink_to(exe)
+            with self.assertRaises(Refused):
+                outputs(encode(binary, ring, end), root, base, GNU)
