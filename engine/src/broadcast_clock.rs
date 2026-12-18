@@ -5,6 +5,8 @@
 
 use std::num::{NonZeroU32, NonZeroU64};
 
+pub mod ptp;
+
 const BILLION: i128 = 1_000_000_000;
 
 /// Keep profile-specific negotiation in the adapter; equal domain numbers do
@@ -95,6 +97,7 @@ pub struct RtpReference {
 
 struct Binding {
     epoch: Epoch,
+    ptp_only: bool,
     domain: Domain,
     armed_at: u64,
     anchor: Option<Observation>,
@@ -148,10 +151,15 @@ impl BroadcastClock {
     /// Explicitly start a new epoch. Drop buffered/scheduled work from the
     /// previous epoch and re-preroll downstream before using the new mapping.
     pub fn arm(&mut self, domain: Domain, now_ns: u64) -> Result<Epoch, Error> {
+        self.arm_binding(domain, now_ns, false)
+    }
+
+    fn arm_binding(&mut self, domain: Domain, now_ns: u64, ptp_only: bool) -> Result<Epoch, Error> {
         self.tick(now_ns)?;
         let epoch = Epoch(crate::identity().map_err(|_| Error::IdentityExhausted)?);
         self.binding = Some(Binding {
             epoch,
+            ptp_only,
             domain,
             armed_at: now_ns,
             anchor: None,
@@ -212,12 +220,24 @@ impl BroadcastClock {
     }
 
     pub fn observe(&mut self, now_ns: u64, sample: Observation) -> Result<Status, Error> {
+        self.observe_binding(now_ns, sample, false)
+    }
+
+    fn observe_binding(
+        &mut self,
+        now_ns: u64,
+        sample: Observation,
+        ptp: bool,
+    ) -> Result<Status, Error> {
         self.check_epoch(sample.epoch)?;
         self.advance(now_ns)?;
         if matches!(self.status, Status::Suspended(_)) {
             return Err(Error::Unqualified);
         }
         let binding = self.binding.as_ref().expect("checked epoch");
+        if binding.ptp_only != ptp {
+            return Err(self.fail(Error::Unqualified));
+        }
         if sample.monotonic_ns > now_ns {
             return Err(self.fail(Error::Monotonic));
         }

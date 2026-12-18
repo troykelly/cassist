@@ -1,6 +1,10 @@
 use cassist_engine::{
     aes67_sdp::{Origin, Transmit},
-    broadcast_clock::{self as bc, BroadcastClock, Observation},
+    broadcast_clock::{
+        self as bc,
+        ptp::{Admission, Capture, Servo, Source},
+        BroadcastClock,
+    },
     fanout::{Profile, Read, Scope},
     processing::{Domain, Permission},
     rtp::{
@@ -40,6 +44,19 @@ fn pcm() -> Aes67Pcm {
     Aes67Pcm::new(Encoding::L16, 98, 48000, 2, 48).unwrap()
 }
 fn setup(count: usize, port: u16) -> (SessionOutput, ContentEpoch, BroadcastClock, Transmit) {
+    let (output, content, clock, tx, _) = admitted(count, port);
+    (output, content, clock, tx)
+}
+fn admitted(
+    count: usize,
+    port: u16,
+) -> (
+    SessionOutput,
+    ContentEpoch,
+    BroadcastClock,
+    Transmit,
+    Admission,
+) {
     let mut output = SessionOutput::new(
         Limits {
             programme: Config {
@@ -80,21 +97,35 @@ fn setup(count: usize, port: u16) -> (SessionOutput, ContentEpoch, BroadcastCloc
         grandmaster: [2, 0, 0, 255, 254, 0, 0, 1],
         time_base: 7,
     };
-    let epoch = clock.arm(domain, 0).unwrap();
+    let source = Source {
+        ifindex: u(2),
+        phc_index: 0,
+        generation: 1.try_into().unwrap(),
+        domain,
+    };
+    let admission = Admission::arm(&mut clock, source, 0).unwrap();
+    let epoch = admission.epoch();
     for i in 0..2 {
         let now = i * NOW;
-        clock
-            .observe(
+        admission
+            .submit(
+                &mut clock,
                 now,
-                Observation {
+                Capture {
                     epoch,
-                    domain,
-                    monotonic_ns: now,
+                    source,
+                    before_ns: now,
+                    after_ns: now,
                     frame: i * START,
-                    network_ns: 89_478_385_000_000 + now,
-                    error_ns: 0,
-                    locked: true,
-                    traceable: true,
+                    phc_tai_ns: 89_478_385_000_000 + now,
+                    offset_ns: 0,
+                    clock_error_ns: 100.try_into().unwrap(),
+                    latch_error_ns: 50.try_into().unwrap(),
+                    servo: Servo::LockedFollower,
+                    time_traceable: true,
+                    frequency_traceable: true,
+                    ptp_timescale: true,
+                    hardware_timestamping: true,
                 },
             )
             .unwrap();
@@ -113,7 +144,24 @@ fn setup(count: usize, port: u16) -> (SessionOutput, ContentEpoch, BroadcastCloc
         NOW,
     )
     .unwrap();
-    (output, content, clock, route)
+    (output, content, clock, route, admission)
+}
+#[test]
+fn follower_loss_fences_a_buffered_prefix_before_emit() {
+    let (mut out, c, mut clock, tx, admission) = admitted(1, 5004);
+    let mut sink = bind(&mut out, 0, &mut clock, tx);
+    render(&mut out, c, 20);
+    sink.poll(&mut out, &mut clock, || NOW, |_| panic!())
+        .unwrap();
+    render(&mut out, c, 28);
+    admission.lost(&mut clock, NOW).unwrap();
+    let Err(Error::Clock { discarded, .. }) = sink.poll(&mut out, &mut clock, || NOW, |_| panic!())
+    else {
+        panic!()
+    };
+    assert_eq!(discarded, START..START + 48);
+    assert_eq!(out.subscribers(), 0);
+    assert_eq!(out.checkpoint(), None);
 }
 fn binding(out: &SessionOutput, slot: usize, route: Transmit) -> Binding {
     Binding {
