@@ -136,11 +136,11 @@ fn session_output_at(max_block: usize, start: u64) -> SessionOutput {
     )
     .unwrap()
 }
-const START: u64 = 5280;
+const START: u64 = 7680;
 const NOW: u64 = 100_000_100;
 const BUDGET: Budget = Budget {
     min_lead_ns: 1_000_000,
-    max_lead_ns: 3_000_000,
+    max_lead_ns: 58_000_000,
     wire_delay_ns: 50_000,
     monotonic_delay_ns: 51_000,
     read_error_ns: 11,
@@ -152,14 +152,8 @@ const SCOPE: Scope = Scope {
 const SOURCE: NodeId = NodeId(1);
 const TAP: NodeId = NodeId(2);
 
-fn fixture() -> (
-    BroadcastClock,
-    Admission,
-    Owner,
-    ProcessingControl,
-    ProcessingRender,
-) {
-    let source = Source {
+fn clock_source() -> Source {
+    Source {
         ifindex: 10.try_into().unwrap(),
         phc_index: 0,
         generation: 1.try_into().unwrap(),
@@ -169,10 +163,19 @@ fn fixture() -> (
             grandmaster: [1; 8],
             time_base: 7,
         },
-    };
+    }
+}
+fn fixture() -> (
+    BroadcastClock,
+    Admission,
+    Owner,
+    ProcessingControl,
+    ProcessingRender,
+) {
+    let source = clock_source();
     let mut clock = BroadcastClock::new(bc::Config {
         sample_rate: 48000.try_into().unwrap(),
-        min_spacing_ns: 100_000_000.try_into().unwrap(),
+        min_spacing_ns: 1_000_000.try_into().unwrap(),
         max_age_ns: 200_000_000.try_into().unwrap(),
         horizon_frames: 4800.try_into().unwrap(),
         max_rate_error_ppb: 1000,
@@ -272,12 +275,23 @@ enum Forecast {
     SourceDenied,
     TargetDenied,
     BindingChanged,
+    Worker,
+    WorkerStalled,
+    WorkerClockLoss,
+    WorkerExpiry,
 }
 
 fn run(fault: Forecast) {
     let accepted = matches!(
         fault,
-        Forecast::Good | Forecast::LostReceipt | Forecast::OwnerDropped | Forecast::EndOfFile
+        Forecast::Good
+            | Forecast::LostReceipt
+            | Forecast::OwnerDropped
+            | Forecast::EndOfFile
+            | Forecast::Worker
+            | Forecast::WorkerStalled
+            | Forecast::WorkerClockLoss
+            | Forecast::WorkerExpiry
     );
     let raw: Vec<i16> = (-147..147).collect();
     let wave = Fixture::new(&wave(2, &raw)).open().unwrap();
@@ -404,6 +418,11 @@ fn run(fault: Forecast) {
     let fence = pending.fence();
     let mut scratch = [0.; 96];
     let sends = Cell::new(0usize);
+    let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    rx.set_nonblocking(true).unwrap();
+    let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    tx.set_nonblocking(true).unwrap();
+    tx.connect(rx.local_addr().unwrap()).unwrap();
     let gap = 1_100_000;
     let mut staged = selected
         .stage(
@@ -437,6 +456,9 @@ fn run(fault: Forecast) {
                     .iter()
                     .flat_map(|s| s.to_be_bytes());
                 assert!(packet.payload.iter().copied().eq(expected));
+                if tx.send(&bytes)? != bytes.len() {
+                    return Err(io::Error::other("incomplete UDP"));
+                }
                 sends.set(i + 1);
                 Ok(())
             },
@@ -606,6 +628,131 @@ fn run(fault: Forecast) {
         Err(Problem::IdempotencyConflict)
     ));
     assert!(!cancel.cancel());
+    if matches!(
+        fault,
+        Forecast::Worker
+            | Forecast::WorkerStalled
+            | Forecast::WorkerClockLoss
+            | Forecast::WorkerExpiry
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let decoded_count = std::sync::atomic::AtomicUsize::new(0);
+        let (sender, mut captures) = worker::clock_slot(&fence);
+        // Start close to the observation deadline while the next packet's
+        // window still requires refresh. Keep a real time source and socket.
+        let origin_ns = if matches!(fault, Forecast::WorkerExpiry) {
+            300_000_001
+        } else {
+            NOW
+        };
+        let anchor = worker::Monotonic::new(Instant::now(), origin_ns);
+        let (end, cost) = std::thread::scope(|scope| {
+            let t = &fence;
+            let epoch = ptp.epoch();
+            scope.spawn(move || {
+                match fault {
+                    Forecast::Worker => {
+                        // Supply one fresh explicitly synthetic admission
+                        // sample after the initial qualification.
+                        std::thread::sleep(Duration::from_millis(2));
+                        let capture = Capture {
+                            epoch,
+                            source: clock_source(),
+                            servo: Servo::LockedFollower,
+                            ptp_timescale: true,
+                            time_traceable: true,
+                            frequency_traceable: true,
+                            hardware_timestamping: true,
+                            before_ns: 101_000_000,
+                            after_ns: 101_000_100,
+                            frame: 4848,
+                            phc_tai_ns: 1_101_000_000,
+                            offset_ns: -50,
+                            clock_error_ns: 100.try_into().unwrap(),
+                            latch_error_ns: 50.try_into().unwrap(),
+                        };
+                        assert!(sender.submit(capture));
+                    }
+                    Forecast::WorkerClockLoss => {
+                        drop(sender);
+                        return;
+                    }
+                    _ => {}
+                }
+                // Keep the clock sender open until the actual worker closes.
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .unwrap();
+                rt.block_on(t.drained());
+                drop(sender);
+            });
+            if matches!(fault, Forecast::WorkerStalled) {
+                worker::run_with_decoder(
+                    &mut published,
+                    &mut clock,
+                    &ptp,
+                    &anchor,
+                    &mut captures,
+                    &runtime,
+                    |job| {
+                        std::thread::sleep(Duration::from_millis(120));
+                        assert!(fence.is_drained());
+                        decoded_count.fetch_add(1, Ordering::Relaxed);
+                        job.decode()
+                    },
+                )
+            } else {
+                worker::run(published, &mut clock, &ptp, &anchor, captures, &runtime)
+            }
+        });
+        match fault {
+            Forecast::Worker => {
+                assert!(matches!(end, worker::End::Finished), "{end:?}, {cost:?}");
+                assert_eq!(cost.packets, 3);
+                assert_eq!(cost.captures, 1);
+            }
+            Forecast::WorkerClockLoss => assert!(matches!(
+                end,
+                worker::End::Retired | worker::End::CollectorLost
+            )),
+            Forecast::WorkerStalled => assert!(
+                decoded_count.load(Ordering::Relaxed) == 1
+                    && cost.decode_loans == 1
+                    && matches!(
+                        end,
+                        worker::End::Stream(StreamError::DecodeLate | StreamError::Timing(_))
+                    ),
+                "{end:?}, {cost:?}"
+            ),
+            Forecast::WorkerExpiry => {
+                assert!(
+                    matches!(end, worker::End::ClockExpired),
+                    "{end:?}, {cost:?}"
+                );
+                assert_eq!((cost.polls, cost.packets, cost.captures), (0, 0, 0));
+            }
+            _ => unreachable!(),
+        }
+        assert!(cost.polls < 20, "{cost:?}");
+        let mut received = 0;
+        let mut buffer = [0u8; 204];
+        while let Ok(n) = rx.recv(&mut buffer) {
+            assert_eq!(n, 204);
+            let p = Packet::parse(&buffer).unwrap();
+            assert_eq!(p.sequence, 65534u16.wrapping_add(received as u16));
+            received += 1;
+        }
+        assert_eq!(received, sends.get());
+        assert_eq!(received as u64, cost.packets);
+        assert!(fence.is_drained());
+        transaction::reconcile(&mut sessions, now.monotonic);
+        assert_eq!(sessions.control.sessions[0].revision, 3);
+        return;
+    }
     assert_eq!(
         published.stream.poll(&mut clock, || NOW).unwrap(),
         StreamPoll::WaitUntil(win.earliest_ns())
@@ -674,6 +821,29 @@ fn run(fault: Forecast) {
     ));
     assert_eq!(sessions.control.sessions[0].revision, 3);
     assert!(matches!(sessions.receipts[0].kind, Committed::Started(2)));
+}
+
+#[test]
+fn event_worker_uses_real_nonblocking_udp_and_drains() {
+    for fault in [
+        Forecast::Worker,
+        Forecast::WorkerStalled,
+        Forecast::WorkerClockLoss,
+        Forecast::WorkerExpiry,
+    ] {
+        run(fault);
+    }
+}
+
+#[test]
+#[ignore = "single-core synthetic worker timing; no hardware or scheduling claim"]
+fn registered_worker_cost_probe() {
+    let n = 24;
+    let before = Instant::now();
+    for _ in 0..n {
+        run(Forecast::Worker);
+    }
+    println!("mean {:?} over {n} authorized WAV → event worker → real UDP runs (includes production driver timers, synthetic admission, OS loopback and test setup)", before.elapsed()/n);
 }
 
 #[test]

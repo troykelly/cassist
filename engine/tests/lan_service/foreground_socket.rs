@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::{
-    app_call, app_connect, app_read, assert_closed, cap_head, leaf_pin, pair_head, pairing,
-    provision, provisioning, reserve, Peer, Process, NONCE,
+    app_call, app_connect, app_read, cap_head, leaf_pin, pair_head, pairing, provision,
+    provisioning, reserve, Arc, Lifetime, Peer, Process, Reservation, NONCE,
 };
 use serde_json::{json, Value};
 use std::{
@@ -61,7 +61,10 @@ fn command() -> Command {
 }
 
 fn spawn(fd: OwnedFd) -> Process {
-    Process(command().stdin(Stdio::from(fd)).spawn().unwrap())
+    Process(
+        command().stdin(Stdio::from(fd)).spawn().unwrap(),
+        Lifetime::default(),
+    )
 }
 
 fn start() -> (UnixStream, Process) {
@@ -75,32 +78,44 @@ fn start() -> (UnixStream, Process) {
     (parent, spawn(child.into()))
 }
 
-fn read_frame(parent: &mut UnixStream) -> Zeroizing<Vec<u8>> {
+fn read_frame_io(parent: &mut UnixStream) -> io::Result<Zeroizing<Vec<u8>>> {
     let mut len = [0; 2];
-    parent.read_exact(&mut len).unwrap();
+    parent.read_exact(&mut len)?;
     let len = usize::from(u16::from_be_bytes(len));
-    assert!((1..=1047).contains(&len));
+    if !(1..=1047).contains(&len) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let mut bytes = Zeroizing::new(vec![0; len]);
-    parent.read_exact(&mut bytes).unwrap();
-    bytes
+    parent.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
-fn send_boot(parent: &mut UnixStream, boot: &[u8], reservation: TcpListener) {
+fn read_frame(parent: &mut UnixStream, child: &mut Process, stage: &str) -> Zeroizing<Vec<u8>> {
+    child.expect_io(stage, read_frame_io(parent))
+}
+
+fn send(parent: &mut UnixStream, child: &mut Process, bytes: &[u8], stage: &str) {
+    child.expect_io(stage, parent.write_all(bytes));
+}
+
+fn begin(
+    parent: &mut UnixStream,
+    child: &mut Process,
+    boot: &[u8],
+    reservation: Reservation,
+    stage: &str,
+) {
     let (last, prefix) = boot.split_last().unwrap();
-    parent.write_all(prefix).unwrap();
-    // Match the Linux fixture's narrow reservation handoff window.
-    drop(reservation);
-    parent.write_all(std::slice::from_ref(last)).unwrap();
+    send(parent, child, prefix, stage);
+    child.1.port = Some(reservation.release());
+    send(parent, child, std::slice::from_ref(last), stage);
+    assert!(*read_frame(parent, child, stage) == [0x80]);
+    child.watch_listener();
 }
 
-fn begin(parent: &mut UnixStream, boot: &[u8], reservation: TcpListener) {
-    send_boot(parent, boot, reservation);
-    assert!(*read_frame(parent) == [0x80]);
-}
-
-fn issue(parent: &mut UnixStream) -> (Vec<u8>, Value) {
-    parent.write_all(&[0, 1, 1]).unwrap();
-    let reply = read_frame(parent);
+fn issue(parent: &mut UnixStream, child: &mut Process) -> (Vec<u8>, Value) {
+    send(parent, child, &[0, 1, 1], "socket issue-grant request");
+    let reply = read_frame(parent, child, "socket issue-grant reply");
     assert!(reply.len() > 23 && reply[0] == 0x81);
     (
         reply[1..23].to_vec(),
@@ -111,20 +126,33 @@ fn issue(parent: &mut UnixStream) -> (Vec<u8>, Value) {
 fn launch() -> (Peer, UnixStream, Process) {
     let reservation = reserve();
     let (peer, boot) = provision(reservation.local_addr().unwrap());
-    let (mut parent, child) = start();
-    begin(&mut parent, &boot, reservation);
+    let (mut parent, mut child) = start();
+    begin(
+        &mut parent,
+        &mut child,
+        &boot,
+        reservation,
+        "socket initial bootstrap",
+    );
     (peer, parent, child)
 }
 
 #[test]
 fn socket_child_pins_pairs_reads_wss_revokes_and_restarts() {
     let reservation = reserve();
+    let port = Arc::clone(&reservation.port);
     let (peer, boot) = provision(reservation.local_addr().unwrap());
-    let (mut parent, child) = start();
-    begin(&mut parent, &boot, reservation);
-    let (id, pending) = issue(&mut parent);
-    let (_, pending_on_restart) = issue(&mut parent);
-    let (_, grant) = issue(&mut parent);
+    let (mut parent, mut child) = start();
+    begin(
+        &mut parent,
+        &mut child,
+        &boot,
+        reservation,
+        "socket initial bootstrap",
+    );
+    let (id, pending) = issue(&mut parent, &mut child);
+    let (_, pending_on_restart) = issue(&mut parent, &mut child);
+    let (_, grant) = issue(&mut parent, &mut child);
     assert!(grant["spkiSha256"] == leaf_pin(&peer.leaf));
     assert!(peer.peer("127.0.0.1", NONCE).is_err());
     let request = pairing(&grant, NONCE);
@@ -147,10 +175,10 @@ fn socket_child_pins_pairs_reads_wss_revokes_and_restarts() {
     let mut revoke = vec![0, 23, 2];
     revoke.extend(id);
     parent.write_all(&revoke).unwrap();
-    assert!(*read_frame(&mut parent) == [0x82, 1]);
+    assert!(*read_frame(&mut parent, &mut child, "socket revoke-grant reply") == [0x82, 1]);
     let body = pairing(&pending, NONCE);
     assert_eq!(peer.request(&pair_head(body.len()), &body).status, 403);
-    let (_, revoked) = issue(&mut parent);
+    let (_, revoked) = issue(&mut parent, &mut child);
     let body = pairing(&revoked, NONCE);
     let revoked = peer.request(&pair_head(body.len()), &body);
     assert_eq!(revoked.status, 201);
@@ -158,21 +186,25 @@ fn socket_child_pins_pairs_reads_wss_revokes_and_restarts() {
     let mut revoke = vec![0, 23, 3];
     revoke.extend(revoked.body["controllerId"].as_str().unwrap().as_bytes());
     parent.write_all(&revoke).unwrap();
-    assert!(*read_frame(&mut parent) == [0x82, 1]);
+    assert!(*read_frame(&mut parent, &mut child, "socket revoke-controller reply") == [0x82, 1]);
     assert_eq!(peer.request(&revoked_auth, &[]).status, 401);
     parent.write_all(&[0, 1, 4]).unwrap();
     assert!(child.wait().success());
-    assert_closed(peer.address);
 
     // Fresh instance, same TLS identity: no old credentials recover.
-    let (mut parent, child) = start();
-    begin(&mut parent, &boot, TcpListener::bind(peer.address).unwrap());
+    let (mut parent, mut child) = start();
+    begin(
+        &mut parent,
+        &mut child,
+        &boot,
+        port.bind(),
+        "socket restart bootstrap",
+    );
     assert_eq!(peer.request(&auth, &[]).status, 401);
     let body = pairing(&pending_on_restart, NONCE);
     assert_eq!(peer.request(&pair_head(body.len()), &body).status, 403);
     parent.shutdown(Shutdown::Write).unwrap();
     assert!(child.wait().success());
-    assert_closed(peer.address);
 }
 
 #[test]
@@ -207,10 +239,15 @@ fn socket_child_rejects_wrong_descriptors_and_invalid_scope() {
     let reservation = reserve();
     let addr = reservation.local_addr().unwrap();
     let (_, bad_boot) = provisioning(addr, &format!("https://{addr}"), "different.example");
-    let (mut parent, child) = start();
-    send_boot(&mut parent, &bad_boot, reservation);
-    assert!(!child.wait().success());
-    assert_closed(addr);
+    let (mut parent, mut child) = start();
+    send(
+        &mut parent,
+        &mut child,
+        &bad_boot,
+        "socket invalid bootstrap",
+    );
+    assert_eq!(child.wait().code(), Some(1));
+    drop(reservation);
 }
 
 #[test]
@@ -218,8 +255,12 @@ fn socket_child_closes_on_parent_loss_or_partial_input() {
     let (mut parent, child) = start();
     parent.write_all(&[0]).unwrap();
     assert!(!child.wait().success()); // bootstrap deadline with socket open
+    let (mut parent, child) = start();
+    parent.write_all(&[0]).unwrap();
+    drop(parent);
+    assert_eq!(child.wait().code(), Some(1));
     for mode in 0..4 {
-        let (peer, mut parent, child) = launch();
+        let (_peer, mut parent, child) = launch();
         if mode >= 2 {
             parent.write_all(&[0, 23, 2]).unwrap();
         }
@@ -229,14 +270,13 @@ fn socket_child_closes_on_parent_loss_or_partial_input() {
             parent.shutdown(Shutdown::Write).unwrap();
         }
         assert_eq!(child.wait().success(), mode < 2);
-        assert_closed(peer.address);
     }
 }
 
 #[test]
 fn socket_child_times_out_on_undrained_reply() {
     let reservation = reserve();
-    let (peer, boot) = provision(reservation.local_addr().unwrap());
+    let (_, boot) = provision(reservation.local_addr().unwrap());
     let (mut parent, child_endpoint) = UnixStream::pair().unwrap();
     parent
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -245,8 +285,14 @@ fn socket_child_times_out_on_undrained_reply() {
         .set_write_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let mut fill = child_endpoint.try_clone().unwrap();
-    let child = spawn(child_endpoint.into());
-    begin(&mut parent, &boot, reservation);
+    let mut child = spawn(child_endpoint.into());
+    begin(
+        &mut parent,
+        &mut child,
+        &boot,
+        reservation,
+        "socket undrained test bootstrap",
+    );
     fill.set_nonblocking(true).unwrap();
     let fill_started = Instant::now();
     for chunk in [&[0; 4096][..], &[0][..]] {
@@ -262,5 +308,4 @@ fn socket_child_times_out_on_undrained_reply() {
     drop(fill); // Restore exclusive child ownership before issuing a request.
     parent.write_all(&[0, 1, 1]).unwrap();
     assert!(!child.wait().success());
-    assert_closed(peer.address);
 }
