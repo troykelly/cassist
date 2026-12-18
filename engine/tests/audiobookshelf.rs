@@ -458,9 +458,18 @@ async fn cancelled_patch_keeps_uncertain_state_and_only_reads_back() {
             json!(0.3)
         );
         started.send(()).unwrap();
-        // The cancelled client operation must close without a detached driver.
-        let eof = timeout(WAIT, stalled.read_u8()).await.unwrap().unwrap_err();
-        assert_eq!(eof.kind(), std::io::ErrorKind::UnexpectedEof);
+        // Dropping the driver closes the socket without a TLS close-notify.
+        // The peer can see a truncated TLS stream or a TCP reset, depending
+        // on how the OS closes it. A byte, other error or timeout must fail.
+        let closed = timeout(WAIT, stalled.read_u8()).await.unwrap().unwrap_err();
+        assert!(
+            matches!(
+                closed.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            ),
+            "unexpected cancellation error kind: {:?}",
+            closed.kind()
+        );
         server
             .json(ITEM_PATH, snapshot(remote(0.3, 0.1, 1, false)))
             .await;
