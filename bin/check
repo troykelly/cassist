@@ -69,6 +69,7 @@ cargo clippy --locked --offline --workspace --all-targets -- -D warnings
 discovered=$(cargo test --locked --offline --workspace -- --list)
 ignored=$(cargo test --locked --offline --workspace -- --list --ignored)
 for test_name in actual_presentation_is_intersection_not_render_or_fastest_sink \
+  cancelled_patch_keeps_uncertain_state_and_only_reads_back \
   graph::tests::output_as_input_and_complete_boundary_visibility \
   decoded_pcm_seeks_and_switches_without_resetting_programme_time \
   compatible_fanout_reuses_pcm_and_separates_map_format_parameter_and_state \
