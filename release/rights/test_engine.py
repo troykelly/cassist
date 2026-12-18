@@ -14,6 +14,24 @@ from release.rights.engine import (Invalid, RING, RING_LINKS, RING_NOTICES, RING
 from release.rights import engine
 
 
+class TectonicTests(unittest.TestCase):
+    def test_only_exact_supplement_and_archive(self):
+        row = {"selected_texts": {"MIT": "LICENSE"}}
+        vcs = {"git": {"sha1": engine.CFG_VCS}, "path_in_vcs": ""}
+        read = lambda path: (Path(__file__).resolve().parents[2] / path).read_bytes()
+        result = engine.tectonic_notices(engine.CFG_ARCHIVE, row, vcs, read)
+        self.assertIn(b"Copyright 2019 the Tectonic Project", result["upstream/tectonic-cfg-support/COPYRIGHT"])
+        self.assertIn(b"Permission is hereby granted", result["upstream/tectonic-cfg-support/LICENSE"])
+        for name in engine.TECTONIC_TEXTS:
+            with self.assertRaises(Invalid):
+                engine.tectonic_notices(engine.CFG_ARCHIVE, row, vcs,
+                                        lambda path: b"" if path.endswith(name) else read(path))
+        for checksum, policy, evidence in [("0" * 64, row, vcs), (engine.CFG_ARCHIVE, row, {}),
+                                           (engine.CFG_ARCHIVE, {"selected_texts": {"MIT": "NOTICES.md"}}, vcs)]:
+            with self.assertRaises(Invalid):
+                engine.tectonic_notices(checksum, policy, evidence, read)
+
+
 class ProductionTargetsTests(unittest.TestCase):
     def test_only_exact_first_party_lib_and_foreground_binary(self):
         root = Path("/trusted/checkout")
