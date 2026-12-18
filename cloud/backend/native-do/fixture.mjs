@@ -23,6 +23,8 @@ export class NativeRelay extends DurableObject {
   born = crypto.randomUUID();
   sql = [];
   handlers = [];
+  appDispatches = 0;
+  fetches = 0;
   lastAlarm;
   constructor(ctx, env) {
     super(ctx,env);
@@ -42,6 +44,13 @@ export class NativeRelay extends DurableObject {
   }
   revoke() {return this.owner.applyEntitlement({environment,tenant,revision:2,paid:false,expires:0});}
   async fetch(request) {
+    this.fetches++;
+    // Only the separately bound app listener can forward this exact request.
+    // The registration and role are fixed by installation, never by its proof.
+    if (request.url === 'http://fixture.invalid/v1/app') {
+      this.appDispatches++;
+      return this.owner.upgrade(scope.registrations[0].registration,{leg:'app',request});
+    }
     const url = new URL(request.url);
     const expires = Number(url.searchParams.get('expires'));
     let result, proofs;
@@ -61,6 +70,7 @@ export class NativeRelay extends DurableObject {
       // Synthetic harness-only route dispatch. Not an example of trusted
       // production selection; the proof is bound to the context it receives.
       if (request.headers.get('upgrade') !== 'websocket' || !['0','1'].includes(slot) || !['app','engine'].includes(leg) ||
+          (slot === '0' && leg === 'app') ||
           request.headers.get('sec-websocket-protocol') !== protocol(leg)) return deny();
       return this.owner.upgrade(scope.registrations[slot].registration,{leg,request});
     } else if (url.pathname === '/arm' && request.method === 'POST') {
@@ -71,7 +81,7 @@ export class NativeRelay extends DurableObject {
     else if (url.pathname === '/observe') result = 'observed';
     else return new Response(null,{status:404});
     const sql = this.sql.splice(0), handlers = this.handlers.splice(0);
-    return Response.json({result,born:this.born,sql,handlers,lastAlarm:this.lastAlarm,proofs});
+    return Response.json({result,born:this.born,sql,handlers,fetches:this.fetches,appDispatches:this.appDispatches,lastAlarm:this.lastAlarm,proofs});
   }
   webSocketMessage(socket,message) {this.handlers.push('message');return this.owner.webSocketMessage(socket,message);}
   webSocketClose(socket) {this.handlers.push('close');return this.owner.webSocketClose(socket);}
@@ -129,5 +139,7 @@ export default {fetch(request,env) {
     return new Response(null,{status:404});
   }
   if (path === '/sql' || path === '/egress') return env.SQL.getByName('native-sql').fetch(request);
-  return env.RELAY.getByName('native-relay').fetch(request);
+  if (['/allocate','/upgrade','/arm','/replay','/observe'].includes(path))
+    return env.RELAY.getByName('native-relay').fetch(request);
+  return new Response(null,{status:404});
 }};

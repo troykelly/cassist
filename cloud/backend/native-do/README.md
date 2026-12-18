@@ -55,7 +55,7 @@ extracts only the native `bin/workerd` and official `workerd.capnp` schema.
 integrities for both Linux architectures. No package manager, postinstall,
 registry/proxy fallback, version negotiation or cached host executable. The
 runner uses a private temporary directory and a scrubbed environment; the
-fixture listens on a random loopback port and directs all global outbound calls
+fixture listens on two random loopback ports and directs all global outbound calls
 to a denying Worker. Only fixture sources and the original explicit Cassist
 module closure are copied, not local configuration. CI must fail if any step
 or the native evidence is unavailable. Linux ARM64 qualification uses the same
@@ -125,6 +125,31 @@ maintenance), native socket events and alarm consumption are local evidence,
 not provider invoice measurements. No guarantee of cloud scheduler lag,
 retry delivery, platform restore fencing, real issuer/private engine codec,
 cloud output-gate reliability, aggregate load, deployment or feature support.
+
+### Paired app ingress and same-owner qualification
+
+One separate HTTP/1 loopback listener installs the existing private app
+admission composition with a fixed configured app origin and an explicitly
+bound namespace/name. Origin matching is a structural check, not identity or
+routing. The owner uses one fixed registration and app role; no request query,
+header or proof selects them. The other listener cannot directly upgrade this
+registration's app leg. The app listener uses the original native Request for
+the bound owner call and substitutes HTTPS only in the structural check because
+this local test does not implement TLS. Its four-attempt, two-in-flight isolate
+fixture cap is not a production distributed grant. Exhausting it rejects an
+otherwise structurally valid request before the owner fetch.
+
+The raw app test client verifies the 101 nonce response, subprotocol and absence
+of negotiated extensions. Alias, query, duplicate Authorization and offered
+compression cases never dispatch to the owner; wrong scope/role dispatch once
+without a lease burn; canonical successful admission dispatches once and burns
+once (native cursor reports two rows read, one written). The owner then serves the existing capability round trips on that same
+socket through natural hibernation and paid revocation. This connects the
+previous isolated admission/visibility and native owner tests without requiring
+an additional dispatch DO, dependency, public router or identity issuer. The
+second registration and engine legs retain their existing synthetic test
+protocol and fixture-installed leases. No real paid/off-network eligibility,
+peer attestation, transport-bound admission or production routing is qualified.
 
 ### Artwork lifecycle
 
