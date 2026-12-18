@@ -9,6 +9,7 @@ mod identity;
 mod library;
 mod sessions;
 mod ws;
+mod ws_library;
 
 use self::{http::Problem, identity::Identity};
 use crate::lan::{
