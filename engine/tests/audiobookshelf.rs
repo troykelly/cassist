@@ -464,6 +464,9 @@ async fn cancelled_patch_keeps_uncertain_state_and_only_reads_back() {
         server
             .json(ITEM_PATH, snapshot(remote(0.3, 0.1, 1, false)))
             .await;
+        server
+            .json(ITEM_PATH, snapshot(remote(0.3, 0.1, 1, false)))
+            .await;
         server.no_request().await;
     });
     let mut selection = client.select(book(), RATE).await.unwrap();
@@ -491,6 +494,10 @@ async fn cancelled_patch_keeps_uncertain_state_and_only_reads_back() {
         playback.flush().await,
         Ok(Flush::Converged(PatchStatus::OutcomeUnknown))
     );
+    assert_eq!(playback.flush().await, Err(Error::SelectionChanged));
+    drop(playback);
+    let mut second = client.select(book(), RATE).await.unwrap();
+    assert_eq!(second.progress().err(), Some(Error::WriteUncertain));
     worker.await.unwrap();
 }
 

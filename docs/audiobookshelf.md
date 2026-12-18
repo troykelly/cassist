@@ -49,12 +49,16 @@ an absent progress row. This costs one expanded GET on idle flush, or two
 expanded GETs and one typed `PATCH /api/me/progress/:item[/:episode]` on a
 normal dirty flush. A transport failure never becomes an absent row or a retry
 of the pending PATCH; after a cancelled or failed attempt, read back first.
+Even matching read-back cannot prove an uncertain write has stopped executing.
+The client permanently fences new progress publication after a failed or
+cancelled PATCH (including successful read-back); browsing remains possible.
 If progress changed, the observed remote row wins. If the layout changed, or
 if the media disappeared, stop publishing and select again explicitly. A
 read-back matching the requested projection does not prove write attribution.
 ABS provides no conditional-write primitive here: another client can still
-write between preflight and the PATCH. The caller must not start a replacement
-publisher while a timed-out server write could still be outstanding. Offline
+write between preflight and the PATCH. The caller must not construct a
+replacement client while a timed-out server write could still be outstanding.
+Offline
 write durability and same-ID/same-layout media replacement detection are not
 implemented.
 
@@ -81,3 +85,17 @@ media streaming, redirect refusal, expiry/deletion/bad metadata, presentation
 pause/finish, cross-client resume, conflicts and cancellation/read-back. No
 live provider, real credentials, media decoder, WAN traffic, playback UI or
 physical receiver sync was tested.
+
+The constrained ARM lab ran the six loopback fixtures on native Linux AArch64
+(7.0.14-linuxkit, Rust 1.100.0, CPU 3, 512 MiB address space). The ignored
+paired probe compares the pinned HTTPS byte path to parsed selection, using
+the same two-track response, TLS configuration and 100 new connections/cell,
+three alternating pairs/process, repeated three times. At source commit
+`4d7e89e42d04b9ca0debee0be56917e13aece6dd32087782b811bfefaa77ddfb`, the
+three process medians (raw → parsed, ms/request) were 2.324 → 2.360,
+2.355 → 2.353 and 2.375 → 2.326. Whole-process peak RSS was 11,032–11,244 KiB
+(including the lab's pre-exec high-water floor). TLS and the local synthetic
+server dominate this comparison; mode overhead is not separately resolved.
+This is elapsed time, not cycles, allocation counts, wire-byte measurements
+or a Pi hardware budget. The actual network request count and response bound
+above apply independently of the benchmark.

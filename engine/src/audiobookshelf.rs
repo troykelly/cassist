@@ -1,6 +1,11 @@
 //! Engine-local Audiobookshelf control adapter. No work on the render path.
 
-use std::{collections::HashSet, num::NonZeroU32, time::Duration};
+use std::{
+    collections::HashSet,
+    num::NonZeroU32,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use hyper::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -34,6 +39,7 @@ pub enum Error {
     RateLimited,
     Busy,
     SelectionChanged,
+    WriteUncertain,
     Response(u16),
     Transport(crate::url_source::Error),
     Progress(abs_progress::Error),
@@ -242,6 +248,7 @@ pub struct Client {
     wait: Duration,
     active: Semaphore,
     publisher: Semaphore,
+    write_uncertain: AtomicBool,
 }
 
 impl Client {
@@ -291,6 +298,7 @@ impl Client {
             wait,
             active: Semaphore::new(1),
             publisher: Semaphore::new(1),
+            write_uncertain: AtomicBool::new(false),
         })
     }
 
@@ -451,6 +459,9 @@ impl Selection<'_> {
             .publisher
             .try_acquire()
             .map_err(|_| Error::Busy)?;
+        if self.client.write_uncertain.load(Ordering::Acquire) {
+            return Err(Error::WriteUncertain);
+        }
         self.started = true;
         Ok(Playback {
             progress: Progress::new(self.meta.layout(), self.baseline)?,
@@ -587,11 +598,18 @@ impl Playback<'_> {
                         path.push_str(episode.as_str());
                     }
                     self.state = FlushState::AwaitingReadback(PatchStatus::OutcomeUnknown);
+                    // Cancellation or a failure can leave work outstanding on
+                    // the server even when the desired values are read back.
+                    // Keep a client-wide write fence until explicit recovery.
+                    client.write_uncertain.store(true, Ordering::Release);
                     let status = match client
                         .request(client.endpoint(&path, None), Some(payload))
                         .await
                     {
-                        Ok(_) => PatchStatus::Accepted,
+                        Ok(_) => {
+                            client.write_uncertain.store(false, Ordering::Release);
+                            PatchStatus::Accepted
+                        }
                         Err(error) => PatchStatus::Failed(error),
                     };
                     self.state = FlushState::AwaitingReadback(status);
@@ -602,7 +620,11 @@ impl Playback<'_> {
             unreachable!()
         };
         let fresh = self.read_snapshot().await?;
-        self.state = FlushState::Clean;
+        self.state = if client.write_uncertain.load(Ordering::Acquire) {
+            FlushState::Invalidated
+        } else {
+            FlushState::Clean
+        };
         match self.progress.verify(fresh) {
             Ok(_) => Ok(Flush::Converged(status)),
             Err(abs_progress::Error::Conflict) => {
