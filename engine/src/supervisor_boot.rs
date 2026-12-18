@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Internal Linux launch consumer. No installed supervisor calls it yet.
+#![allow(dead_code)] // Deliberately not wired to product startup or an enrollment API.
+
+use sha2::{Digest, Sha256};
+use std::{
+    io,
+    net::SocketAddr,
+    os::fd::OwnedFd,
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{unix::pipe, UnixStream},
+    time::{sleep, timeout},
+};
+use x509_parser::parse_x509_certificate;
+use zeroize::Zeroizing;
+
+const FIELD_LIMIT: usize = 8192;
+const DEADLINE: Duration = Duration::from_secs(2);
+
+/// Coherent immutable input from the independently authorized administrative
+/// launch context. The installed executable, including directory resolution
+/// and any loader, is protected by that context's deployment policy. Checking
+/// path syntax is not an attestation, symlink check, or race-prevention claim.
+pub(crate) struct Profile<'a> {
+    pub(crate) executable: &'a Path,
+    pub(crate) address: SocketAddr,
+    pub(crate) origin: &'a str,
+    pub(crate) leaf: &'a [u8],
+    pub(crate) expected_pin: [u8; 32],
+}
+
+/// A connected, one-shot protected stream already authorized for the exact
+/// profile by the trusted embedding supervisor. This type does not discover
+/// a provider or prove its identity from the stream's shape or peer UID.
+pub(crate) struct AuthorizedLaunch<'a> {
+    profile: Profile<'a>,
+    credential: UnixStream,
+}
+
+impl<'a> AuthorizedLaunch<'a> {
+    /// Only trusted integration code with an independently allowed launch
+    /// and verified provider may assemble this capability. No wire caller
+    /// can select any profile field or inject a provider.
+    pub(crate) fn from_trusted_context(profile: Profile<'a>, credential: UnixStream) -> Self {
+        Self {
+            profile,
+            credential,
+        }
+    }
+}
+
+fn invalid() -> io::Error {
+    io::ErrorKind::InvalidData.into()
+}
+
+fn expired() -> io::Error {
+    io::ErrorKind::TimedOut.into()
+}
+
+/// Holds both private anonymous pipes and owns the exact child process.
+/// There's intentionally no production API for grant issuance or forwarding.
+pub(crate) struct Running {
+    child: Child,
+    input: Option<pipe::Sender>,
+    output: Option<pipe::Receiver>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // Close the inherited capabilities before reaping. A cancelled future
+        // cannot leave a bootstrapped listener or child running in the background.
+        self.input.take();
+        self.output.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub(crate) async fn launch(authorization: Option<AuthorizedLaunch<'_>>) -> io::Result<Running> {
+    let AuthorizedLaunch {
+        profile,
+        mut credential,
+    } = authorization.ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
+    if !profile.executable.is_absolute()
+        || profile.address.port() == 0
+        || !(1..=267).contains(&profile.origin.len())
+        || !(1..=FIELD_LIMIT).contains(&profile.leaf.len())
+    {
+        return Err(invalid());
+    }
+    let ([], leaf) = parse_x509_certificate(profile.leaf).map_err(|_| invalid())? else {
+        return Err(invalid());
+    };
+    if Sha256::digest(leaf.public_key().raw).as_slice() != profile.expected_pin {
+        return Err(invalid());
+    }
+
+    // EOF delimits exactly one PKCS#8 blob. Read one extra byte to distinguish
+    // overflow, without unbounded growth or a provider-dribbled per-read timeout.
+    let mut key = Zeroizing::new(vec![0; FIELD_LIMIT + 1]);
+    let len = timeout(DEADLINE, async {
+        let mut at = 0;
+        while at < key.len() {
+            let n = credential.read(&mut key[at..]).await?;
+            if n == 0 {
+                break;
+            }
+            at += n;
+        }
+        Ok::<_, io::Error>(at)
+    })
+    .await
+    .map_err(|_| expired())??;
+    drop(credential);
+    if !(1..=FIELD_LIMIT).contains(&len) {
+        return Err(invalid());
+    }
+
+    let address = profile.address.to_string();
+    let fields = [
+        address.as_bytes(),
+        profile.origin.as_bytes(),
+        profile.leaf,
+        &key[..len],
+    ];
+    let length = 1 + fields.iter().map(|f| 2 + f.len()).sum::<usize>();
+    // Reserve exactly once, avoiding secret copies in superseded allocations.
+    let mut frame = Zeroizing::new(Vec::with_capacity(length + 2));
+    frame.extend_from_slice(&(length as u16).to_be_bytes());
+    frame.push(1);
+    for field in fields {
+        frame.extend_from_slice(&(field.len() as u16).to_be_bytes());
+        frame.extend_from_slice(field);
+    }
+    drop(key);
+
+    let child = Command::new(profile.executable)
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut running = Running {
+        child,
+        input: None,
+        output: None,
+    };
+    let req: OwnedFd = running.child.stdin.take().ok_or_else(invalid)?.into();
+    let ack: OwnedFd = running.child.stdout.take().ok_or_else(invalid)?.into();
+    running.input = Some(pipe::Sender::from_owned_fd(req)?);
+    running.output = Some(pipe::Receiver::from_owned_fd(ack)?);
+    timeout(DEADLINE, async {
+        running
+            .input
+            .as_mut()
+            .ok_or_else(invalid)?
+            .write_all(&frame)
+            .await?;
+        drop(frame);
+        let mut reply = [0; 3];
+        running
+            .output
+            .as_mut()
+            .ok_or_else(invalid)?
+            .read_exact(&mut reply)
+            .await?;
+        if reply != [0, 1, 0x80] {
+            return Err(invalid());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| expired())??;
+    Ok(running)
+}
+
+impl Running {
+    pub(crate) async fn shutdown(mut self) -> io::Result<()> {
+        // EOF is the existing protocol's graceful stop. Keep the reply pipe
+        // open so the child can distinguish it from concurrent peer loss.
+        self.input.take();
+        timeout(DEADLINE, async {
+            loop {
+                if let Some(status) = self.child.try_wait()? {
+                    return if status.success() {
+                        Ok(())
+                    } else {
+                        Err(invalid())
+                    };
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| expired())?
+    }
+
+    // Existing child commands are used only to establish restart isolation
+    // in the contract fixture; no code returns grant material in production.
+    #[cfg(test)]
+    pub(crate) async fn test_issue_read_grant(&mut self) -> io::Result<Zeroizing<Vec<u8>>> {
+        timeout(DEADLINE, async {
+            self.input
+                .as_mut()
+                .ok_or_else(invalid)?
+                .write_all(&[0, 1, 1])
+                .await?;
+            let output = self.output.as_mut().ok_or_else(invalid)?;
+            let len = usize::from(output.read_u16().await?);
+            if !(1..=1047).contains(&len) {
+                return Err(invalid());
+            }
+            let mut buf = Zeroizing::new(vec![0; len]);
+            output.read_exact(&mut buf).await?;
+            Ok(buf)
+        })
+        .await
+        .map_err(|_| expired())?
+    }
+}
