@@ -1,5 +1,5 @@
-use super::State;
-use crate::lan::{AccessError, ClockSample, Operation, Permission, Secret};
+use super::{sessions, State};
+use crate::lan::{AccessError, ClockSample, Permission, Secret};
 use serde::{Deserialize, Serialize};
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -20,6 +20,65 @@ pub(super) enum Problem {
     UnsupportedMedia,
     RateLimited,
     Unavailable,
+    Forbidden,
+    InvalidState,
+    UnsupportedCommand,
+    CapabilityUnsupported,
+    SessionLimit,
+    QueueLimit,
+    EngineChanged,
+    StaleRevision,
+    Precondition,
+    IdempotencyConflict,
+    ReplayCapacity,
+    CursorExpired,
+}
+
+impl From<AccessError> for Problem {
+    fn from(error: AccessError) -> Self {
+        match error {
+            AccessError::Unauthenticated => Self::Unauthenticated,
+            AccessError::NotFound => Self::NotFound,
+            AccessError::Forbidden => Self::Forbidden,
+            AccessError::Unavailable => Self::Unavailable,
+        }
+    }
+}
+
+impl From<crate::session_control::Error> for Problem {
+    fn from(error: crate::session_control::Error) -> Self {
+        use crate::session_control::Error;
+        match error {
+            Error::SessionLimit => Self::SessionLimit,
+            Error::QueueLimit => Self::QueueLimit,
+            Error::InvalidState => Self::InvalidState,
+            Error::Exhausted => Self::Unavailable,
+        }
+    }
+}
+
+pub(super) struct Reply {
+    pub(super) status: &'static str,
+    pub(super) headers: String,
+    pub(super) body: Vec<u8>,
+}
+
+impl Reply {
+    pub(super) fn json(
+        status: &'static str,
+        headers: String,
+        body: &impl Serialize,
+    ) -> Result<Self, Problem> {
+        let body = serde_json::to_vec(body).map_err(|_| Problem::Unavailable)?;
+        if body.len() > 64 * 1024 {
+            return Err(Problem::Unavailable);
+        }
+        Ok(Self {
+            status,
+            headers,
+            body,
+        })
+    }
 }
 
 impl Problem {
@@ -33,6 +92,53 @@ impl Problem {
                 "WWW-Authenticate: Bearer realm=\"cassist-local\"\r\n",
             ),
             Self::NotFound => ("404 Not Found", "not_found", "Not found", ""),
+            Self::Forbidden => ("403 Forbidden", "forbidden", "Forbidden", ""),
+            Self::InvalidState => ("409 Conflict", "invalid_state", "Invalid state", ""),
+            Self::UnsupportedCommand => (
+                "409 Conflict",
+                "unsupported_command",
+                "Unsupported command",
+                "",
+            ),
+            Self::CapabilityUnsupported => (
+                "409 Conflict",
+                "capability_unsupported",
+                "Capability unsupported",
+                "",
+            ),
+            Self::SessionLimit => ("409 Conflict", "session_limit", "Session limit", ""),
+            Self::QueueLimit => ("409 Conflict", "queue_limit", "Queue limit", ""),
+            Self::EngineChanged => (
+                "409 Conflict",
+                "engine_instance_changed",
+                "Engine instance changed",
+                "",
+            ),
+            Self::StaleRevision => (
+                "412 Precondition Failed",
+                "stale_revision",
+                "Stale revision",
+                "",
+            ),
+            Self::Precondition => (
+                "428 Precondition Required",
+                "precondition_required",
+                "Precondition required",
+                "",
+            ),
+            Self::IdempotencyConflict => (
+                "409 Conflict",
+                "idempotency_conflict",
+                "Idempotency conflict",
+                "",
+            ),
+            Self::ReplayCapacity => (
+                "429 Too Many Requests",
+                "replay_capacity",
+                "Replay capacity",
+                "Retry-After: 1\r\n",
+            ),
+            Self::CursorExpired => ("410 Gone", "cursor_expired", "Cursor expired", ""),
             Self::InvalidGrant => (
                 "403 Forbidden",
                 "invalid_pairing_grant",
@@ -118,7 +224,7 @@ struct Capabilities<'a> {
     engine_instance: &'a str,
     permission: &'static str,
     features: Features,
-    target_set_ids: [&'static str; 0],
+    target_set_ids: Vec<Box<str>>,
     graph_ids: [&'static str; 0],
     max_sessions: u8,
     max_queue_entries: u8,
@@ -146,11 +252,13 @@ struct Head {
     header_len: usize,
     length: usize,
     bearer: Option<Secret>,
+    preconditions: sessions::Preconditions,
 }
 
 enum Route {
     Pair,
     Capabilities,
+    Sessions(sessions::Route),
     Other,
 }
 
@@ -178,7 +286,9 @@ impl Head {
         let route = match (request.method, target) {
             (Some("POST"), "/v1/pairing") => Route::Pair,
             (Some("GET"), "/v1/capabilities") => Route::Capabilities,
-            _ => Route::Other,
+            _ => {
+                sessions::Route::parse(request.method, target).map_or(Route::Other, Route::Sessions)
+            }
         };
         let mut host = None;
         let mut authorization = None;
@@ -186,6 +296,9 @@ impl Head {
         let mut content_length = None;
         let mut content_type = None;
         let mut content_encoding = None;
+        let mut key = None;
+        let mut revision = None;
+        let mut instance = None;
         for header in request.headers {
             let name = |candidate| header.name.eq_ignore_ascii_case(candidate);
             let slot = if name("Host") {
@@ -199,6 +312,12 @@ impl Head {
                 &mut content_type
             } else if name("Content-Encoding") {
                 &mut content_encoding
+            } else if name("Idempotency-Key") {
+                &mut key
+            } else if name("If-Match") {
+                &mut revision
+            } else if name("Engine-Instance") {
+                &mut instance
             } else if [
                 "Cookie",
                 "Origin",
@@ -243,7 +362,7 @@ impl Head {
         if length > max_body {
             return Err(Problem::TooLarge);
         }
-        match route {
+        match &route {
             Route::Pair => {
                 if authorization.is_some() || length == 0 {
                     return Err(Problem::Invalid);
@@ -254,6 +373,17 @@ impl Head {
                     return Err(Problem::UnsupportedMedia);
                 }
             }
+            Route::Sessions(route) if route.has_body() => {
+                if length == 0 {
+                    return Err(Problem::Invalid);
+                }
+                if !content_type.is_some_and(is_json)
+                    || !content_encoding.is_none_or(|value| value.eq_ignore_ascii_case(b"identity"))
+                {
+                    return Err(Problem::UnsupportedMedia);
+                }
+            }
+            Route::Sessions(_) if length != 0 => return Err(Problem::Invalid),
             Route::Capabilities if length != 0 => return Err(Problem::Invalid),
             _ => (),
         }
@@ -267,8 +397,23 @@ impl Head {
             header_len,
             length,
             bearer,
+            preconditions: sessions::Preconditions {
+                key: header_string(key)?,
+                revision: header_string(revision)?,
+                instance: header_string(instance)?,
+            },
         })
     }
+}
+
+fn header_string(header: Option<&[u8]>) -> Result<Option<String>, Problem> {
+    header
+        .map(|value| {
+            std::str::from_utf8(value)
+                .map(str::to_owned)
+                .map_err(|_| Problem::Invalid)
+        })
+        .transpose()
 }
 
 fn is_json(value: &[u8]) -> bool {
@@ -360,26 +505,50 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         }
         _ => head.bearer,
     };
-    drop(bytes);
     let Some(bearer) = bearer else {
         return Problem::Unauthenticated.send(stream).await;
     };
-    let access = authorize(state, &bearer);
-    drop(bearer);
+    if let Route::Sessions(route) = head.route {
+        let mut body = Zeroizing::new(vec![0; head.length]);
+        body[..buffered_body.len()].copy_from_slice(buffered_body);
+        stream.read_exact(&mut body[buffered_body.len()..]).await?;
+        drop(bytes);
+        return match sessions::dispatch(state, &bearer, route, head.preconditions, &body) {
+            Ok(reply) => {
+                send(
+                    stream,
+                    reply.status,
+                    "application/json",
+                    &reply.headers,
+                    &reply.body,
+                )
+                .await
+            }
+            Err(problem) => problem.send(stream).await,
+        };
+    }
+    drop(bytes);
+    let access = sessions::capabilities(state, &bearer);
     match access {
-        Ok(permission) if matches!(head.route, Route::Capabilities) => {
+        Ok((access, target_set_ids)) if matches!(head.route, Route::Capabilities) => {
             let features = Features {
                 session_control: "unsupported",
-                queue_editing: "unsupported",
+                queue_editing: if state.sessions.is_none() {
+                    "unsupported"
+                } else if access != Permission::Control || target_set_ids.is_empty() {
+                    "unavailable"
+                } else {
+                    "available"
+                },
                 seek: "unsupported",
                 presentation_evidence: "unsupported",
                 graph_editing: "unsupported",
             };
             let reply = Capabilities {
                 engine_instance: &state.instance,
-                permission,
+                permission: permission(access),
                 features,
-                target_set_ids: [],
+                target_set_ids,
                 graph_ids: [],
                 // The schema requires positive limit fields, even when the
                 // session capabilities are unsupported. These are v1 maxima.
@@ -392,21 +561,6 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         Ok(_) => Problem::NotFound.send(stream).await,
         Err(problem) => problem.send(stream).await,
     }
-}
-
-fn authorize(state: &State, bearer: &Secret) -> Result<&'static str, Problem> {
-    let mut authority = state.authority()?;
-    let now = ClockSample::now()?;
-    if !state.identity.valid_at(now.unix_seconds) {
-        return Err(Problem::Unavailable);
-    }
-    authority
-        .authorize(now, bearer, Operation::ReadEngine)
-        .map(|result| permission(result.permission))
-        .map_err(|error| match error {
-            AccessError::Unavailable => Problem::Unavailable,
-            _ => Problem::Unauthenticated,
-        })
 }
 
 fn pairing_reply(state: &State, request: PairingRequest) -> Result<Zeroizing<Vec<u8>>, Problem> {

@@ -6,6 +6,7 @@
 
 mod http;
 mod identity;
+mod sessions;
 
 use self::{http::Problem, identity::Identity};
 use crate::lan::{
@@ -14,6 +15,7 @@ use crate::lan::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Serialize;
+pub use sessions::SessionCatalog;
 use std::{
     collections::VecDeque,
     io,
@@ -57,6 +59,7 @@ struct State {
     identity: Identity,
     instance: String,
     authority: Mutex<LanAuthority>,
+    sessions: Option<Mutex<sessions::Sessions>>,
 }
 
 impl State {
@@ -94,6 +97,28 @@ impl LocalService {
         leaf: CertificateDer<'static>,
         key: PrivateKeyDer<'static>,
     ) -> io::Result<Self> {
+        Self::start_inner(listener, origin, leaf, key, None)
+    }
+
+    /// Opt in with an immutable catalogue resolved by the engine owner. Only
+    /// stopped intent and queue commands are available, never playback.
+    pub fn start_with_sessions(
+        listener: TcpListener,
+        origin: &str,
+        leaf: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        catalog: SessionCatalog,
+    ) -> io::Result<Self> {
+        Self::start_inner(listener, origin, leaf, key, Some(catalog))
+    }
+
+    fn start_inner(
+        listener: TcpListener,
+        origin: &str,
+        leaf: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        catalog: Option<SessionCatalog>,
+    ) -> io::Result<Self> {
         let address = listener.local_addr()?;
         // rustls own session key formats may not wipe on Drop. Protect the
         // caller's moved key copy; the provider owns the loaded signing key.
@@ -105,6 +130,9 @@ impl LocalService {
         let state = Arc::new(State {
             identity,
             instance: URL_SAFE_NO_PAD.encode(instance),
+            sessions: catalog
+                .map(|catalog| sessions::Sessions::new(catalog, instance).map(Mutex::new))
+                .transpose()?,
             authority: Mutex::new(
                 ClockSample::now()
                     .and_then(LanAuthority::start)
@@ -193,6 +221,25 @@ impl LocalService {
             .map_err(|_| crate::lan::AccessError::Unavailable)?;
         let now = ClockSample::now().map_err(|_| crate::lan::AccessError::Unavailable)?;
         authority.replace_binding(now, id, permission, acl)
+    }
+
+    /// Trusted engine owner only. Sharing never bypasses current resource ACLs
+    /// and never permits a shared controller to write.
+    pub fn set_session_read_share(
+        &self,
+        session_id: &str,
+        reader: ControllerId,
+        shared: bool,
+    ) -> Result<(), crate::lan::AccessError> {
+        let sessions = self
+            .state
+            .sessions
+            .as_ref()
+            .ok_or(crate::lan::AccessError::NotFound)?;
+        sessions
+            .lock()
+            .map_err(|_| crate::lan::AccessError::Unavailable)?
+            .set_read_share(session_id, reader, shared)
     }
 
     /// Stop accepting, cancel partial handshakes/requests and join the worker.
