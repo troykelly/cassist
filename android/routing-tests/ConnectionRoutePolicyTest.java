@@ -9,6 +9,8 @@ public final class ConnectionRoutePolicyTest {
     public static void main(String[] args) {
         new ConnectionRoutePolicyTest().localWins();
         new ConnectionRoutePolicyTest().remoteChecks();
+        new ConnectionRoutePolicyTest().healthyRemoteSurvivesReprobes();
+        new ConnectionRoutePolicyTest().reprobeDenialFencesRemote();
         new ConnectionRoutePolicyTest().deniedNeverFallsBack();
         new ConnectionRoutePolicyTest().networkSwitchAndUncertainWrite();
         new ConnectionRoutePolicyTest().timeoutsAndLoss();
@@ -50,12 +52,65 @@ public final class ConnectionRoutePolicyTest {
         now = state(Phase.READY, Route.REMOTE).wakeAtMs() - 1;
         check(policy.ready(remote));
         now++;
-        check(!policy.ready(remote));
-        Lease local = state(Phase.PROBE, Route.LOCAL).lease();
+        check(policy.ready(remote));
+        Lease local = state(Phase.READY, Route.REMOTE).localReprobe();
+        check(local != null);
         policy.probeCompleted(local, Probe.VERIFIED);
+        check(!policy.ready(remote));
+        check(state(Phase.CONNECT, Route.LOCAL).lease() == local);
         finish(local);
         policy.failed(remote, Loss.REVOKED);
         check(policy.ready(local));
+    }
+
+    private void healthyRemoteSurvivesReprobes() {
+        long expiry = 1_200_000;
+        policy.remoteAuthorityChanged(expiry);
+        Lease remote = remoteReady(); // The only upgrade and initial snapshot.
+        for (int i = 0; i < 24; i++) {
+            if (i % 4 == 0) policy.discoveryChanged();
+            else now = state(Phase.READY, Route.REMOTE).wakeAtMs();
+            State probing = state(Phase.READY, Route.REMOTE);
+            Lease probe = probing.localReprobe();
+            check(probing.lease() == remote && probe != null && probe.route == Route.LOCAL);
+            policy.discoveryChanged();
+            check(state(Phase.READY, Route.REMOTE).localReprobe() == probe);
+            policy.connected(probe); // Verification alone is the only promotion path.
+            policy.snapshotReady(probe);
+            check(!policy.ready(probe) && policy.beginWrite(probe) == null);
+            if (i % 4 == 2) {
+                now = probing.wakeAtMs(); // Timeout must not promote a late result.
+                policy.probeCompleted(probe, Probe.VERIFIED);
+            } else policy.probeCompleted(probe, i % 4 == 1 ? Probe.INCONCLUSIVE : Probe.ABSENT);
+            State same = state(Phase.READY, Route.REMOTE);
+            check(same.lease() == remote && same.localReprobe() == null && !same.writeUncertain());
+        }
+        policy.discoveryChanged();
+        Lease last = state(Phase.READY, Route.REMOTE).localReprobe();
+        now = expiry;
+        policy.probeCompleted(last, Probe.VERIFIED);
+        check(!policy.ready(remote));
+        State fresh = state(Phase.PROBE, Route.LOCAL);
+        check(fresh.localReprobe() == null && fresh.lease() != last);
+        policy.probeCompleted(fresh.lease(), Probe.ABSENT);
+        state(Phase.RETRY, null); // Reprobes cannot extend remote authority.
+    }
+
+    private void reprobeDenialFencesRemote() {
+        policy.remoteAuthorityChanged(60_000);
+        Lease remote = remoteReady();
+        Write write = policy.beginWrite(remote);
+        policy.discoveryChanged();
+        Lease probe = state(Phase.READY, Route.REMOTE).localReprobe();
+        check(write != null && probe != null && policy.ready(remote));
+        policy.probeCompleted(probe, Probe.ABSENT);
+        check(policy.writeFinished(write, WriteResult.COMMITTED));
+        Write next = policy.beginWrite(remote);
+        check(next != null);
+        policy.discoveryChanged();
+        policy.probeCompleted(state(Phase.READY, Route.REMOTE).localReprobe(), Probe.DENIED);
+        check(!policy.ready(remote) && !policy.writeFinished(next, WriteResult.COMMITTED));
+        check(state(Phase.BLOCKED, null).reconciliationNeeded());
     }
 
     private void deniedNeverFallsBack() {

@@ -17,7 +17,7 @@ lease identity after every event and before every effect. On replacement,
 close/cancel old work and purge cached results, cursors, ETags and validators
 before starting the next effect. `Lease` has no transferable authority.
 
-| Phase | Single permitted effect |
+| Phase | Permitted route effect |
 | --- | --- |
 | PROBE (local) | Credential-free, LAN-bound probe of the paired authority; exact provisioned origin, valid TLS SAN and SPKI pin. Discovery is only a hint. |
 | CONNECT | Upgrade the verified local transport, or the separately authorized remote WSS transport. Authenticate with its own credential only. |
@@ -41,19 +41,33 @@ authentication, trust and scope rejection to DENIED or REVOKED; terminal local
 blocking requires trusted repair, not a timer or network change. Scope-specific
 ACL rejection can remain a route-local operation error; never retry via cloud.
 
-An active remote connection is closed/fenced on discovery/network change,
-resume, authority update or periodic local reprobe. No concurrent local and
-remote application requests, no cloud socket while local is verified. Cloud
-revocation/expiry cannot interrupt an established local route or playback.
-Do not present cached data as currently authorized when the lease is gone.
+When remote is READY, `State.localReprobe()` can identify one separate,
+credential-free local TLS probe. Only `State.lease()` identifies the incumbent
+application connection. Do not send application or upgrade requests on the
+probe, refresh authority, or restart the remote watch because of a probe.
+Absence, inconclusive results and timeout leave the incumbent, watch, snapshot
+and pending writes unchanged. On timeout or replacement cancel only that local
+probe. A verified result promotes the probe to CONNECT and fences the incumbent
+before any local upgrade or application dispatch. Retain the promoted socket
+if available; never promote a late result. A confirmed denial during the probe
+also fences the incumbent, without a fallback.
+
+Actual network binding changes, suspend/resume, and remote authority changes
+still fence the relevant incumbent. Discovery hints do not count as binding
+changes. No concurrent local and remote application requests, and no cloud
+socket while local is verified. Cloud revocation/expiry cannot interrupt an
+established local route or playback. Do not present cached data as currently
+authorized when the lease is gone.
 
 ## Bounds and writes
 
 Local probe: 3 s. Authenticated upgrade and fresh snapshot: 5 s each, capped
 by remote entitlement expiry. Retry backoff: 2–32 s base plus <50% jitter.
-Remote reprobe: 20–25 s, capped by entitlement expiry. Adapter deadlines must
-bound actual network operations too; policy deadlines reject late callbacks.
-Network changes/resume restart immediately. Discovery accelerates a retry;
+Local reprobe while remote is READY: 20–25 s between probes, or on relevant
+local discovery. Each probe is bounded by 3 s and the incumbent's absolute
+entitlement expiry. Adapter deadlines must bound actual network operations too;
+policy deadlines reject late callbacks. Network changes/resume restart
+immediately. Discovery accelerates a retry;
 the adapter should coalesce duplicate discovery notifications. These are
 initial policy budgets, not measured network performance or protocol constants.
 

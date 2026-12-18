@@ -29,7 +29,7 @@ final class ConnectionRoutePolicy {
         final Lease lease;
         private Write(Lease lease) { this.lease = lease; }
     }
-    record State(Phase phase, Lease lease, long wakeAtMs, boolean writeUncertain,
+    record State(Phase phase, Lease lease, Lease localReprobe, long wakeAtMs, boolean writeUncertain,
                  boolean reconciliationNeeded) {}
 
     private final LongSupplier clock;
@@ -37,6 +37,9 @@ final class ConnectionRoutePolicy {
     private Network network = Network.UNKNOWN;
     private Phase phase = Phase.SUSPENDED;
     private Lease lease;
+    private Lease localReprobe;
+    // Next local recheck when idle, or the current recheck's completion deadline.
+    private long recheckAt = Long.MAX_VALUE;
     private long deadline = Long.MAX_VALUE;
     private long lastTime = -1;
     private long remoteExpires = -1;
@@ -57,7 +60,7 @@ final class ConnectionRoutePolicy {
         this.jitter = Objects.requireNonNull(jitter);
     }
 
-    /** Also used on foreground resume. Any previous lease is invalid before this returns. */
+    /** Changed network binding, or foreground resume after suspend, not a discovery hint. */
     void networkChanged(Network next) {
         long now = now();
         network = Objects.requireNonNull(next);
@@ -70,7 +73,8 @@ final class ConnectionRoutePolicy {
     /** A relevant discovery update may accelerate a retry; never replaces a verified local route. */
     void discoveryChanged() {
         long now = advance();
-        if (phase == Phase.RETRY || (lease != null && lease.route == Route.REMOTE)) startProbe(now);
+        if (phase == Phase.RETRY) startProbe(now);
+        else if (remoteReady() && localReprobe == null) startReprobe(now);
     }
 
     /** Deadline for independent, selected-engine remote authority, on this monotonic timebase.
@@ -97,7 +101,7 @@ final class ConnectionRoutePolicy {
 
     State state() {
         advance();
-        return new State(phase, lease, Math.min(deadline, writeDeadline), uncertain,
+        return new State(phase, lease, localReprobe, Math.min(recheckAt, Math.min(deadline, writeDeadline)), uncertain,
                 uncertain && !reconciled);
     }
 
@@ -105,6 +109,14 @@ final class ConnectionRoutePolicy {
      * network binding and TLS SAN/SPKI checks. ABSENT needs positive transport-absence evidence. */
     void probeCompleted(Lease attempt, Probe result) {
         long now = advance();
+        if (attempt != null && attempt == localReprobe) {
+            switch (result) {
+                case VERIFIED -> enter(Phase.CONNECT, attempt, after(now, SETUP_MS));
+                case DENIED -> blockLocal();
+                case ABSENT, INCONCLUSIVE -> scheduleReprobe(now);
+            }
+            return;
+        }
         if (!current(attempt, Phase.PROBE)) return;
         switch (result) {
             case VERIFIED -> transition(Phase.CONNECT, after(now, SETUP_MS));
@@ -130,12 +142,16 @@ final class ConnectionRoutePolicy {
         if (!current(attempt, Phase.SNAPSHOT)) return;
         retryStep = 0;
         if (uncertain) reconciled = true;
-        transition(Phase.READY, lease.route == Route.LOCAL ? Long.MAX_VALUE
-                : untilRemote(now, REMOTE_RECHECK_MS + spread(5_000)));
+        transition(Phase.READY, lease.route == Route.LOCAL ? Long.MAX_VALUE : remoteExpires);
+        if (remoteReady()) scheduleReprobe(now);
     }
 
     void failed(Lease attempt, Loss reason) {
         long now = now();
+        if (attempt != null && attempt == localReprobe) {
+            probeCompleted(attempt, reason == Loss.TRANSPORT ? Probe.INCONCLUSIVE : Probe.DENIED);
+            return;
+        }
         if (lease == null || attempt != lease) return;
         Objects.requireNonNull(reason);
         if (reason != Loss.TRANSPORT && lease.route == Route.LOCAL) blockLocal();
@@ -196,8 +212,23 @@ final class ConnectionRoutePolicy {
                 case PROBE, CONNECT, SNAPSHOT -> retry(now);
                 default -> throw new AssertionError(phase);
             }
+        } else if (remoteReady() && now >= recheckAt) {
+            if (localReprobe == null) startReprobe(now);
+            else scheduleReprobe(now);
         }
         return now;
+    }
+
+    private boolean remoteReady() { return phase == Phase.READY && lease.route == Route.REMOTE; }
+
+    private void startReprobe(long now) {
+        localReprobe = new Lease(Route.LOCAL);
+        recheckAt = after(now, PROBE_MS);
+    }
+
+    private void scheduleReprobe(long now) {
+        localReprobe = null;
+        recheckAt = after(now, REMOTE_RECHECK_MS + spread(5_000));
     }
 
     private void startProbe(long now) {
@@ -221,6 +252,8 @@ final class ConnectionRoutePolicy {
         pending = null;
         writeDeadline = Long.MAX_VALUE;
         reconciled = false;
+        localReprobe = null;
+        recheckAt = Long.MAX_VALUE;
         lease = nextLease;
         transition(next, wakeAt);
     }
