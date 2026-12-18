@@ -17,10 +17,10 @@ use url::Url;
 use crate::url_source::{self, HttpsTrust, OriginRule, PrivateHeaders};
 
 mod wire;
-// Metadata prerequisite, deliberately not wired to LAN selection or playback.
+// Private qualification, deliberately not wired to LAN selection or playback.
 #[allow(
     dead_code,
-    reason = "private original-audio prerequisite until body and owner qualification"
+    reason = "private original-audio qualification has no runtime owner or dispatch"
 )]
 mod original;
 

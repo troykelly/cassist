@@ -7,6 +7,9 @@ use tokio::{
 };
 use tokio_rustls::{rustls, TlsAcceptor};
 
+// Tests sharing process-wide ACTIVE must not race with one another.
+static TEST_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn original() -> Value {
     json!({"Id":"song", "ServerId":"server", "ParentId":"root-id", "Type":"Audio", "MediaType":"Audio", "LocationType":"FileSystem", "IsFolder":false, "Etag":"revision-1", "RunTimeTicks":10000000,
         "MediaSources":[{"Id":"variant", "Container":"wav", "Protocol":"File", "Type":"Default", "Size":192044, "RunTimeTicks":10000000, "IsRemote":false, "SupportsDirectStream":true,"RequiresOpening":false,"RequiresClosing":false,"IsInfiniteStream":false,"DefaultAudioStreamIndex":0,"DefaultSubtitleStreamIndex":-1,"Path":"/synthetic/not-a-grant.wav","DirectStreamUrl":"https://synthetic.invalid/ignored", "MediaStreams":[{"Type":"Audio","Index":0,"Codec":"pcm_s16le","Channels":2,"SampleRate":48000,"IsDefault":true}]}]})
@@ -60,6 +63,11 @@ impl Server {
         .unwrap()
     }
     async fn reply(&self, route: &str, fields: &[(&str, &str)], body: Value) {
+        let mut socket = self.accept(route, fields).await;
+        let body = serde_json::to_vec(&body).unwrap();
+        write_reply(&mut socket, "200 OK", "", body.len(), &body).await;
+    }
+    async fn accept(&self, route: &str, fields: &[(&str, &str)]) -> Socket {
         tokio::time::timeout(Duration::from_secs(3), async {
             let (socket, _) = self.listener.accept().await.unwrap();
             let mut socket = self.tls.accept(socket).await.unwrap();
@@ -87,22 +95,24 @@ impl Server {
                 header.contains("x-emby-token: synthetic-token\r\n"),
                 route != "/emby/System/Info/Public"
             );
-            let body = serde_json::to_vec(&body).unwrap();
+            assert!(!header.contains("\r\nauthorization:"));
+            assert!(!header.contains("\r\ncookie:"));
+            assert!(!header.contains("\r\nrange:"));
             socket
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-            socket.write_all(&body).await.unwrap();
-            socket.shutdown().await.unwrap();
         })
         .await
-        .unwrap();
+        .unwrap()
+    }
+    async fn accept_audio(&self) -> Socket {
+        self.accept(
+            "/emby/Audio/song/stream",
+            &[
+                ("Static", "true"),
+                ("MediaSourceId", "variant"),
+                ("AudioStreamIndex", "0"),
+            ],
+        )
+        .await
     }
     async fn identity(&self) {
         self.reply("/emby/System/Info/Public", &[], json!({"Id":"server"}))
@@ -140,8 +150,23 @@ impl Server {
     }
 }
 
+type Socket = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+
+async fn write_reply(
+    socket: &mut Socket,
+    status: &str,
+    headers: &str,
+    declared: usize,
+    body: &[u8],
+) {
+    socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {declared}\r\nConnection: close\r\n{headers}\r\n").as_bytes()).await.unwrap();
+    socket.write_all(body).await.unwrap();
+    socket.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn original_audio_metadata_three_reads_and_fresh_revalidation() {
+    let _test = TEST_SLOT.lock().await;
     let server = Server::new().await;
     let client = server.client();
     let root = Library {
@@ -334,4 +359,305 @@ async fn original_audio_metadata_rejects_non_original_shapes() {
         .unwrap()
         .push(duplicate);
     assert!(check(body).is_err());
+}
+
+fn target(client: &Client) -> DirectAudio {
+    DirectAudio {
+        root: ItemRef {
+            scope: client.scope.clone(),
+            id: Id::new("root-id").unwrap(),
+            kind: ItemKind::CollectionFolder,
+            container: true,
+            search_root: Some(Arc::new(Id::new("root-id").unwrap())),
+            verified_series: None,
+        },
+        item: ItemRef {
+            scope: client.scope.clone(),
+            id: Id::new("song").unwrap(),
+            kind: ItemKind::Audio,
+            container: false,
+            search_root: None,
+            verified_series: None,
+        },
+    }
+}
+
+fn wave(frames: u32) -> Vec<u8> {
+    let bytes = frames * 4;
+    let mut wave = Vec::with_capacity(44 + bytes as usize);
+    wave.extend(b"RIFF");
+    wave.extend((36 + bytes).to_le_bytes());
+    wave.extend(b"WAVEfmt ");
+    for value in [16_u32, 0x0002_0001, 48_000, 192_000, 0x0010_0004] {
+        wave.extend(value.to_le_bytes());
+    }
+    wave.extend(b"data");
+    wave.extend(bytes.to_le_bytes());
+    wave.extend([16_384_i16, -32_768].into_iter().flat_map(i16::to_le_bytes));
+    wave.resize(40 + bytes as usize, 0);
+    wave.extend([-16_384_i16, 8_192].into_iter().flat_map(i16::to_le_bytes));
+    wave
+}
+
+fn check_pcm(wave: &LocalWave) {
+    use crate::{Config, Programme};
+    use std::num::{NonZeroU32, NonZeroUsize};
+
+    let mut isolated = Programme::new(
+        Config {
+            sample_rate: NonZeroU32::new(48_000).unwrap(),
+            channels: NonZeroUsize::new(2).unwrap(),
+            max_block_frames: NonZeroUsize::new(1).unwrap(),
+            history_blocks: NonZeroUsize::new(2).unwrap(),
+            max_receivers: NonZeroUsize::new(1).unwrap(),
+        },
+        0,
+    )
+    .unwrap();
+    let selected = wave.select(&mut isolated, 0).unwrap();
+    let mut samples = [0.; 2];
+    assert_eq!(
+        selected.read(0, &mut samples).unwrap().unwrap().samples,
+        &[0.5, -1.]
+    );
+    assert_eq!(
+        selected
+            .read(wave.frames() - 1, &mut samples)
+            .unwrap()
+            .unwrap()
+            .samples,
+        &[-0.5, 0.25]
+    );
+    assert!(selected
+        .read(wave.frames(), &mut samples)
+        .unwrap()
+        .is_none());
+}
+
+async fn audio(server: &Server, body: &[u8]) {
+    write_reply(
+        &mut server.accept_audio().await,
+        "200 OK",
+        "Content-Type: audio/wav\r\n",
+        body.len(),
+        body,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn original_transfer_exact_seven_gets_and_pcm() {
+    let _test = TEST_SLOT.lock().await;
+    let server = Server::new().await;
+    let client = server.client();
+    let target = target(&client);
+    let body = wave(960_000);
+    let mut meta = original();
+    meta["RunTimeTicks"] = json!(200_000_000);
+    meta["MediaSources"][0]["RunTimeTicks"] = json!(200_000_000);
+    meta["MediaSources"][0]["Size"] = json!(body.len());
+    let (result, ()) = tokio::join!(
+        client.qualify_original_audio(
+            &target,
+            Instant::now() + BUDGET,
+            std::future::pending(),
+            check_pcm
+        ),
+        async {
+            server.observation(meta.clone()).await;
+            audio(&server, &body).await;
+            server.observation(meta).await;
+        }
+    );
+    assert_eq!(result, Ok(()));
+    server.assert_idle().await;
+}
+
+#[tokio::test]
+async fn original_transfer_rejects_framing_decode_and_post_body_revocation() {
+    let _test = TEST_SLOT.lock().await;
+    let server = Server::new().await;
+    let client = server.client();
+    let target = target(&client);
+    let body = wave(48_000);
+    let mut wrong_frames = body.clone();
+    // Keep same length and a valid RIFF: convert last 16 bytes into one
+    // ancillary chunk, leaving four fewer decoded frames than observed.
+    let short_data = (192_000_u32 - 16).to_le_bytes();
+    wrong_frames[40..44].copy_from_slice(&short_data);
+    let end = wrong_frames.len();
+    wrong_frames[end - 16..end - 8].copy_from_slice(b"JUNK\x08\0\0\0");
+    let mime = "Content-Type: audio/wav\r\n";
+    for (status, headers, length, data, error) in [
+        (
+            "302 Found",
+            "Location: /synthetic-redirect\r\n",
+            0,
+            &[][..],
+            Error::Redirect,
+        ),
+        ("206 Partial Content", mime, 0, &[], Error::Response(206)),
+        (
+            "200 OK",
+            mime,
+            body.len() + 2,
+            &[],
+            Error::Transport(url_source::Error::Response),
+        ),
+        (
+            "200 OK",
+            "Content-Type: audio/wav\r\nContent-Encoding: gzip\r\n",
+            body.len(),
+            &[],
+            Error::Transport(url_source::Error::Response),
+        ),
+        (
+            "200 OK",
+            "Content-Type: audio/wav\r\nContent-Range: bytes 0-1/2\r\n",
+            body.len(),
+            &[],
+            Error::Transport(url_source::Error::Response),
+        ),
+        (
+            "200 OK",
+            "Content-Type: audio/wav\r\nTransfer-Encoding: chunked\r\n",
+            body.len(),
+            &[],
+            Error::Transport(url_source::Error::Response),
+        ),
+        (
+            "200 OK",
+            mime,
+            body.len(),
+            &body[..44],
+            Error::Transport(url_source::Error::Transport),
+        ),
+        ("200 OK", mime, body.len(), &wrong_frames, Error::Malformed),
+    ] {
+        let (result, ()) = tokio::join!(
+            client.qualify_original_audio(
+                &target,
+                Instant::now() + BUDGET,
+                std::future::pending(),
+                |_| panic!("invalid response reached PCM probe")
+            ),
+            async {
+                server.observation(original()).await;
+                write_reply(
+                    &mut server.accept_audio().await,
+                    status,
+                    headers,
+                    length,
+                    data,
+                )
+                .await;
+            }
+        );
+        assert_eq!(result, Err(error), "{status} {headers} {length}");
+        server.assert_idle().await;
+    }
+    let (result, ()) = tokio::join!(
+        client.qualify_original_audio(
+            &target,
+            Instant::now() + BUDGET,
+            std::future::pending(),
+            check_pcm
+        ),
+        async {
+            server.observation(original()).await;
+            audio(&server, &body).await;
+            server.identity().await;
+            server.views(false).await;
+        }
+    );
+    assert_eq!(result, Err(Error::Scope));
+    server.assert_idle().await;
+
+    let (result, ()) = tokio::join!(
+        client.qualify_original_audio(
+            &target,
+            Instant::now() + BUDGET,
+            std::future::pending(),
+            check_pcm
+        ),
+        async {
+            server.observation(original()).await;
+            audio(&server, &body).await;
+            let mut changed = original();
+            changed["Etag"] = json!("revision-2");
+            server.observation(changed).await;
+        }
+    );
+    assert_eq!(result, Err(Error::CatalogChanged));
+    server.assert_idle().await;
+}
+
+#[tokio::test]
+async fn original_transfer_cancels_mid_body_and_uses_absolute_deadline() {
+    let _test = TEST_SLOT.lock().await;
+    let server = Server::new().await;
+    let client = server.client();
+    let other = server.client();
+    let target = target(&client);
+    let (cancel, revoked) = tokio::sync::oneshot::channel();
+    let (result, ()) = tokio::join!(
+        client.qualify_original_audio(
+            &target,
+            Instant::now() + BUDGET,
+            async {
+                let _ = revoked.await;
+            },
+            |_| panic!("cancelled body decoded")
+        ),
+        async {
+            server.observation(original()).await;
+            let mut socket = server.accept_audio().await;
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 192044\r\nContent-Type: audio/wav\r\n\r\nRIF").await.unwrap();
+            let other_target = DirectAudio {
+                root: ItemRef {
+                    scope: other.scope.clone(),
+                    ..target.root.clone()
+                },
+                item: ItemRef {
+                    scope: other.scope.clone(),
+                    ..target.item.clone()
+                },
+            };
+            assert_eq!(
+                other
+                    .qualify_original_audio(
+                        &other_target,
+                        Instant::now() + BUDGET,
+                        std::future::pending(),
+                        |_| {}
+                    )
+                    .await,
+                Err(Error::Busy)
+            );
+            cancel.send(()).unwrap();
+            let eof = tokio::time::timeout(Duration::from_secs(1), socket.read_u8())
+                .await
+                .unwrap();
+            assert!(eof.is_err());
+        }
+    );
+    assert_eq!(result, Err(Error::Transport(url_source::Error::Revoked)));
+    server.assert_idle().await;
+
+    let deadline = Instant::now() + Duration::from_millis(350);
+    let (result, ()) = tokio::join!(
+        client.qualify_original_audio(&target, deadline, std::future::pending(), check_pcm),
+        async {
+            server.observation(original()).await;
+            audio(&server, &wave(48_000)).await;
+            let mut socket = server.accept("/emby/System/Info/Public", &[]).await;
+            let eof = tokio::time::timeout(Duration::from_secs(1), socket.read_u8())
+                .await
+                .unwrap();
+            assert!(eof.is_err());
+        }
+    );
+    assert_eq!(result, Err(Error::Transport(url_source::Error::Timeout)));
+    assert!(Instant::now() >= deadline);
+    server.assert_idle().await;
 }
