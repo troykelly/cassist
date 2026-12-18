@@ -1,0 +1,182 @@
+use super::*;
+use crate::{
+    lan::{PairingReceipt, Secret},
+    session::reservation::HandoffFence,
+};
+use rustls::pki_types::PrivatePkcs8KeyDer;
+
+fn service() -> LocalService {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let origin = format!("https://{}", listener.local_addr().unwrap());
+    let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    LocalService::start(
+        listener,
+        &origin,
+        certificate.cert.into(),
+        PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()).into(),
+    )
+    .unwrap()
+}
+
+fn acl() -> AccessList {
+    AccessList::new(&["target"], &["source"], &["graph"], &[]).unwrap()
+}
+
+fn pair(service: &LocalService, nonce: u8) -> (GrantId, PairingReceipt) {
+    let grant = service.issue_grant(Permission::Control, acl()).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&grant.envelope).unwrap();
+    let secret = Secret::parse(json["grant"].as_str().unwrap()).unwrap();
+    let nonce = Secret::parse(&URL_SAFE_NO_PAD.encode([nonce; 32])).unwrap();
+    let mut authority = service.state.authority().unwrap();
+    let pair = authority
+        .redeem(ClockSample::now().unwrap(), &secret, &nonce)
+        .unwrap();
+    (grant.id, pair)
+}
+
+fn register(
+    service: &LocalService,
+    pair: &PairingReceipt,
+    d: Duration,
+    commit: bool,
+) -> Arc<HandoffFence> {
+    let mut authority = service.state.authority().unwrap();
+    let now = ClockSample::now().unwrap();
+    let user = authority.authenticate(now, &pair.access_token).unwrap();
+    let fence = Arc::new(HandoffFence::default());
+    user.register_output(&fence, now.monotonic + d).unwrap();
+    if commit {
+        user.commit_output(&fence, now.monotonic).unwrap();
+    }
+    fence
+}
+
+#[test]
+fn real_service_mutations_cancel_pending_but_not_resource_owned_playback() {
+    let service = service();
+    let (grant, first) = pair(&service, 4);
+    let (_, second) = pair(&service, 7);
+    let d = Duration::from_secs(20);
+    let pending = register(&service, &first, d, false);
+    let active = register(&service, &first, d, true);
+    let unaffected = register(&service, &second, d, false);
+    service
+        .replace_binding(first.controller_id, Permission::Control, acl())
+        .unwrap();
+    assert!(!pending.revoked(), "no-op replacement must not retire");
+    assert!(service.revoke_grant(grant).unwrap());
+    assert!(pending.is_drained());
+    assert!(!unaffected.revoked());
+    assert!(!active.revoked());
+
+    let (entered, from_sink) = std::sync::mpsc::sync_channel(0);
+    let (resume, until_release) = std::sync::mpsc::sync_channel(0);
+    std::thread::scope(|s| {
+        let borrowed = &active;
+        s.spawn(move || {
+            borrowed
+                .send_in_fixture(|| {
+                    entered.send(()).unwrap();
+                    until_release.recv().unwrap();
+                })
+                .unwrap()
+        });
+        from_sink.recv().unwrap();
+
+        let other = register(&service, &second, d, false);
+        service
+            .replace_binding(second.controller_id, Permission::Read, acl())
+            .unwrap();
+        assert!(other.is_drained());
+        assert!(!active.revoked());
+        assert_eq!(service.state.retire_output(&active).unwrap(), Some(false));
+        assert!(active.revoked());
+        assert!(!active.is_drained());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            assert!(tokio::time::timeout(Duration::ZERO, active.drained())
+                .await
+                .is_err());
+            resume.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(1), active.drained())
+                .await
+                .unwrap();
+        });
+    });
+    assert!(active.send_in_fixture(|| unreachable!()).is_err());
+}
+
+#[test]
+fn actual_service_one_shot_expiry_and_shutdown_fence() {
+    let service = service();
+    let (_, controller) = pair(&service, 9);
+    let expires = register(&service, &controller, Duration::from_millis(20), false);
+    let active = register(&service, &controller, Duration::from_secs(10), true);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_millis(400), expires.drained())
+            .await
+            .unwrap();
+    });
+    assert!(!active.revoked());
+    assert!(service.revoke_controller(controller.controller_id).unwrap());
+    assert!(!active.revoked());
+    service.shutdown().unwrap();
+    assert!(active.is_drained());
+}
+
+#[test]
+fn real_service_revoke_serializes_against_exact_transfer() {
+    for nonce in 10..18u8 {
+        let service = service();
+        let (_, pair) = pair(&service, nonce);
+        let controller = pair.controller_id;
+        let fence = register(&service, &pair, Duration::from_secs(5), false);
+        let rendezvous = std::sync::Barrier::new(2);
+        let committed = std::thread::scope(|scope| {
+            let sink = &fence;
+            let race = &rendezvous;
+            let state = &service.state;
+            let worker = scope.spawn(move || {
+                race.wait();
+                let mut authority = state.authority().unwrap();
+                let now = ClockSample::now().unwrap();
+                authority
+                    .authenticate(now, &pair.access_token)
+                    .is_ok_and(|user| user.commit_output(sink, now.monotonic).is_ok())
+            });
+            rendezvous.wait();
+            assert!(service.revoke_controller(controller).unwrap());
+            worker.join().unwrap()
+        });
+        assert_eq!(fence.revoked(), !committed);
+        service.shutdown().unwrap();
+        assert!(fence.is_drained());
+    }
+}
+
+#[test]
+fn invalid_authority_scope_closes_outputs_and_cannot_reopen() {
+    let service = service();
+    let (_, pair) = pair(&service, 22);
+    let active = register(&service, &pair, Duration::from_secs(5), true);
+    let mut guard = service.state.authority().unwrap();
+    let mut now = ClockSample::now().unwrap();
+    now.unix_seconds = 0;
+    assert!(guard.maintain(now).is_err());
+    assert!(active.is_drained());
+    let now = ClockSample::now().unwrap();
+    let user = guard.authenticate(now, &pair.access_token).unwrap();
+    assert!(user
+        .register_output(
+            &Arc::new(HandoffFence::default()),
+            now.monotonic + Duration::from_secs(2)
+        )
+        .is_err());
+}

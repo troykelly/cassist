@@ -29,7 +29,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::oneshot,
+    sync::{oneshot, Notify},
     task::JoinSet,
     time::{self, Instant},
 };
@@ -63,6 +63,7 @@ struct State {
     identity: Identity,
     instance: String,
     authority: Mutex<LanAuthority>,
+    output_wake: Arc<Notify>,
     sessions: Option<Mutex<sessions::Sessions>>,
     app: ws::Registry,
     library: Option<library::Library>,
@@ -70,9 +71,56 @@ struct State {
 
 impl State {
     fn authority(&self) -> Result<MutexGuard<'_, LanAuthority>, PairingError> {
-        self.authority.lock().map_err(|_| PairingError::Unavailable)
+        self.authority.lock().map_err(|poison| {
+            poison.into_inner().close_outputs();
+            PairingError::Unavailable
+        })
+    }
+
+    fn close_outputs(&self) {
+        self.authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .close_outputs();
+    }
+
+    fn maintain_authority(&self) {
+        let mut authority = self
+            .authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match ClockSample::now() {
+            Ok(now)
+                if !self.authority.is_poisoned() && self.identity.valid_at(now.unix_seconds) =>
+            {
+                let invalid = authority.maintain(now).is_err();
+                self.app
+                    .invalidate(|id, revision| invalid || !authority.has_binding(id, revision));
+            }
+            _ => {
+                authority.close_outputs();
+                self.app.invalidate(|_, _| true);
+            }
+        }
+    }
+
+    fn output_deadline(&self) -> Option<std::time::Instant> {
+        self.authority()
+            .ok()
+            .and_then(|mut a| a.next_output_deadline())
+    }
+
+    #[allow(dead_code)] // private resource-owner hook, never a public endpoint
+    fn retire_output(
+        &self,
+        fence: &Arc<crate::session::reservation::HandoffFence>,
+    ) -> Result<Option<bool>, PairingError> {
+        Ok(self.authority()?.retire_output(fence))
     }
 }
+
+#[cfg(test)]
+mod active_fence_tests;
 
 /// Local revocation ID and one canonical v1 handoff envelope. The envelope
 /// contains the grant secret. Do not log, persist, or send it via this listener.
@@ -137,6 +185,11 @@ impl LocalService {
         let mut instance = [0; 16];
         getrandom::fill(&mut instance)
             .map_err(|_| io::Error::other("local entropy unavailable"))?;
+        let output_wake = Arc::new(Notify::new());
+        let mut authority = ClockSample::now()
+            .and_then(LanAuthority::start)
+            .map_err(|_| io::Error::other("local authority initialization failed"))?;
+        authority.set_output_notify(Arc::clone(&output_wake));
         let state = Arc::new(State {
             identity,
             instance: URL_SAFE_NO_PAD.encode(instance),
@@ -144,11 +197,8 @@ impl LocalService {
                 .map(|catalog| sessions::Sessions::new(catalog, instance).map(Mutex::new))
                 .transpose()?,
             library: library.map(LibraryCatalog::into_inner),
-            authority: Mutex::new(
-                ClockSample::now()
-                    .and_then(LanAuthority::start)
-                    .map_err(|_| io::Error::other("local authority initialization failed"))?,
-            ),
+            authority: Mutex::new(authority),
+            output_wake,
             app: ws::Registry::default(),
         });
         listener.set_nonblocking(true)?;
@@ -278,6 +328,7 @@ impl LocalService {
     }
 
     fn join(&mut self) -> io::Result<()> {
+        self.state.close_outputs();
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -302,10 +353,18 @@ async fn run(
     state: Arc<State>,
     mut stop: oneshot::Receiver<()>,
 ) -> io::Result<()> {
+    struct Close(Arc<State>);
+    impl Drop for Close {
+        fn drop(&mut self) {
+            self.0.close_outputs();
+        }
+    }
+    let _close = Close(Arc::clone(&state));
     let mut tasks = JoinSet::new();
     let mut admissions = VecDeque::with_capacity(ADMISSIONS_PER_SECOND);
     let mut maintenance = time::interval(MAINTENANCE_INTERVAL);
     maintenance.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut expiry = state.output_deadline();
     loop {
         let now = Instant::now();
         while admissions
@@ -322,15 +381,17 @@ async fn run(
             biased;
             _ = &mut stop => break,
             _ = maintenance.tick() => {
-                match (state.authority(), ClockSample::now()) {
-                    (Ok(mut authority), Ok(now))
-                        if state.identity.valid_at(now.unix_seconds) => {
-                            let invalid = authority.maintain(now).is_err();
-                            state.app.invalidate(|id, revision| invalid || !authority.has_binding(id, revision));
-                        }
-                    _ => state.app.invalidate(|_, _| true),
-                };
-            }
+                state.maintain_authority();
+                expiry = state.output_deadline();
+            },
+            _ = async { match expiry {
+                Some(at) => time::sleep_until(at.into()).await,
+                None => std::future::pending::<()>().await,
+            }} => {
+                state.maintain_authority();
+                expiry = state.output_deadline();
+            },
+            _ = state.output_wake.notified() => expiry = state.output_deadline(),
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
                 result.map_err(|_| io::Error::other("local connection task failed"))?;
             }

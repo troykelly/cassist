@@ -75,6 +75,17 @@ state persists or recovers across restart. No body, token, pin, client address o
 request target is logged by the service. Wiping adapter buffers is best-effort;
 TLS and JSON libraries may have internal copies.
 
+For the private engine-owned WAV transaction only, a fixed-size authority
+index holds weak output-fence references. Grant/controller revocation, binding
+replacement and one-shot request expiry retire only eligible precommit work;
+the canonical commit atomically transfers the registered fence out of
+credential ownership. Credential loss still blocks later receipt release, but only
+resource-owner loss, explicit stop or service-wide unsafety retires an active
+output. Shutdown closes all such registrations immediately. Closing send
+admission is synchronous; the single owning worker must await the drain event
+outside the authority lock before acknowledging a terminal transition. No
+worker activation or new LAN command is installed by this integration.
+
 ## Bounds and interoperability
 
 One control thread and one current-thread reactor run off the render path. At
