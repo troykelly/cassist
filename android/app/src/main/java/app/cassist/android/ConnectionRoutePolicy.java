@@ -40,6 +40,7 @@ final class ConnectionRoutePolicy {
     private Lease localReprobe;
     // Next local recheck when idle, or the current recheck's completion deadline.
     private long recheckAt = Long.MAX_VALUE;
+    private long discoveryNotBefore;
     private long deadline = Long.MAX_VALUE;
     private long lastTime = -1;
     private long remoteExpires = -1;
@@ -60,7 +61,8 @@ final class ConnectionRoutePolicy {
         this.jitter = Objects.requireNonNull(jitter);
     }
 
-    /** Changed network binding, or foreground resume after suspend, not a discovery hint. */
+    /** Changed binding or classification, or resume after suspend. The owner filters duplicate
+     * unchanged network callbacks; two different bindings can have the same classification. */
     void networkChanged(Network next) {
         long now = now();
         network = Objects.requireNonNull(next);
@@ -70,11 +72,13 @@ final class ConnectionRoutePolicy {
 
     void suspend() { enter(Phase.SUSPENDED, null, Long.MAX_VALUE); }
 
-    /** A relevant discovery update may accelerate a retry; never replaces a verified local route. */
+    /** An unverified hint may request one local recheck, but cannot shorten a retry backoff. */
     void discoveryChanged() {
         long now = advance();
-        if (phase == Phase.RETRY) startProbe(now);
-        else if (remoteReady() && localReprobe == null) startReprobe(now);
+        if (remoteReady() && localReprobe == null) {
+            if (now >= discoveryNotBefore) startReprobe(now);
+            else recheckAt = Math.min(recheckAt, discoveryNotBefore);
+        }
     }
 
     /** Deadline for independent, selected-engine remote authority, on this monotonic timebase.
@@ -113,7 +117,7 @@ final class ConnectionRoutePolicy {
             switch (result) {
                 case VERIFIED -> enter(Phase.CONNECT, attempt, after(now, SETUP_MS));
                 case DENIED -> blockLocal();
-                case ABSENT, INCONCLUSIVE -> scheduleReprobe(now);
+                case ABSENT, INCONCLUSIVE -> completeReprobe(now);
             }
             return;
         }
@@ -214,7 +218,7 @@ final class ConnectionRoutePolicy {
             }
         } else if (remoteReady() && now >= recheckAt) {
             if (localReprobe == null) startReprobe(now);
-            else scheduleReprobe(now);
+            else completeReprobe(now);
         }
         return now;
     }
@@ -229,6 +233,11 @@ final class ConnectionRoutePolicy {
     private void scheduleReprobe(long now) {
         localReprobe = null;
         recheckAt = after(now, REMOTE_RECHECK_MS + spread(5_000));
+    }
+
+    private void completeReprobe(long now) {
+        discoveryNotBefore = after(now, REMOTE_RECHECK_MS);
+        scheduleReprobe(now);
     }
 
     private void startProbe(long now) {
@@ -254,6 +263,7 @@ final class ConnectionRoutePolicy {
         reconciled = false;
         localReprobe = null;
         recheckAt = Long.MAX_VALUE;
+        discoveryNotBefore = 0;
         lease = nextLease;
         transition(next, wakeAt);
     }

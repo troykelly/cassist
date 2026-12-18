@@ -63,13 +63,19 @@ authorized when the lease is gone.
 
 Local probe: 3 s. Authenticated upgrade and fresh snapshot: 5 s each, capped
 by remote entitlement expiry. Retry backoff: 2–32 s base plus <50% jitter.
-Local reprobe while remote is READY: 20–25 s between probes, or on relevant
-local discovery. Each probe is bounded by 3 s and the incumbent's absolute
-entitlement expiry. Adapter deadlines must bound actual network operations too;
-policy deadlines reject late callbacks. Network changes/resume restart
-immediately. Discovery accelerates a retry;
-the adapter should coalesce duplicate discovery notifications. These are
-initial policy budgets, not measured network performance or protocol constants.
+Local reprobe while remote is READY: 20–25 s after probe completion. A relevant
+discovery hint can accelerate that timer, but not past the 20 s floor. Hints
+while a probe is active are discarded; hints during the floor coalesce into
+one scheduled probe. Discovery does not shorten RETRY backoff. Each probe is
+bounded by 3 s and the incumbent's absolute entitlement expiry. Adapter
+deadlines must bound actual network operations too; policy deadlines reject late
+callbacks. Verified promotion and actual network, trust or authority changes
+do not wait for the discovery floor. The adapter must suppress duplicate
+unchanged platform network callbacks: forward `networkChanged` only when the
+binding or classification changes, or on resume after suspend. A new network
+binding may have the same classification. Repeated notifications without a
+binding or classification change are not route invalidations. These are initial
+policy budgets, not measured network performance or protocol constants.
 
 One pending write at a time, 5 s deadline. `beginWrite` grants a fresh permit;
 the owner must send once inline only after independent authorization. A known

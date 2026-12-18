@@ -10,6 +10,7 @@ public final class ConnectionRoutePolicyTest {
         new ConnectionRoutePolicyTest().localWins();
         new ConnectionRoutePolicyTest().remoteChecks();
         new ConnectionRoutePolicyTest().healthyRemoteSurvivesReprobes();
+        new ConnectionRoutePolicyTest().discoveryStormIsBounded();
         new ConnectionRoutePolicyTest().reprobeDenialFencesRemote();
         new ConnectionRoutePolicyTest().deniedNeverFallsBack();
         new ConnectionRoutePolicyTest().networkSwitchAndUncertainWrite();
@@ -69,7 +70,9 @@ public final class ConnectionRoutePolicyTest {
         Lease remote = remoteReady(); // The only upgrade and initial snapshot.
         for (int i = 0; i < 24; i++) {
             if (i % 4 == 0) policy.discoveryChanged();
-            else now = state(Phase.READY, Route.REMOTE).wakeAtMs();
+            if (state(Phase.READY, Route.REMOTE).localReprobe() == null) {
+                now = state(Phase.READY, Route.REMOTE).wakeAtMs();
+            }
             State probing = state(Phase.READY, Route.REMOTE);
             Lease probe = probing.localReprobe();
             check(probing.lease() == remote && probe != null && probe.route == Route.LOCAL);
@@ -86,7 +89,9 @@ public final class ConnectionRoutePolicyTest {
             check(same.lease() == remote && same.localReprobe() == null && !same.writeUncertain());
         }
         policy.discoveryChanged();
+        now = state(Phase.READY, Route.REMOTE).wakeAtMs();
         Lease last = state(Phase.READY, Route.REMOTE).localReprobe();
+        check(last != null);
         now = expiry;
         policy.probeCompleted(last, Probe.VERIFIED);
         check(!policy.ready(remote));
@@ -94,6 +99,40 @@ public final class ConnectionRoutePolicyTest {
         check(fresh.localReprobe() == null && fresh.lease() != last);
         policy.probeCompleted(fresh.lease(), Probe.ABSENT);
         state(Phase.RETRY, null); // Reprobes cannot extend remote authority.
+    }
+
+    private void discoveryStormIsBounded() {
+        policy.remoteAuthorityChanged(120_000);
+        Lease remote = remoteReady();
+        policy.discoveryChanged();
+        Lease first = state(Phase.READY, Route.REMOTE).localReprobe();
+        check(first != null);
+        policy.probeCompleted(first, Probe.ABSENT);
+        for (now = 0; now < 20_000; now += 10) {
+            policy.discoveryChanged();
+            State same = state(Phase.READY, Route.REMOTE);
+            check(same.localReprobe() == null && same.lease() == remote && same.wakeAtMs() == 20_000);
+        }
+        Lease next = state(Phase.READY, Route.REMOTE).localReprobe();
+        check(next != null && next != first);
+        policy.probeCompleted(first, Probe.VERIFIED);
+        check(policy.ready(remote));
+        policy.probeCompleted(next, Probe.VERIFIED);
+        check(state(Phase.CONNECT, Route.LOCAL).lease() == next && !policy.ready(remote));
+
+        policy.failed(next, Loss.TRANSPORT);
+        for (int i = 0; i < 6; i++) {
+            long deadline = state(Phase.RETRY, null).wakeAtMs();
+            for (; now < deadline; now += Math.min(10, deadline - now)) {
+                policy.discoveryChanged();
+                check(state(Phase.RETRY, null).wakeAtMs() == deadline);
+            }
+            policy.discoveryChanged();
+            Lease attempt = state(Phase.PROBE, Route.LOCAL).lease();
+            policy.probeCompleted(attempt, Probe.INCONCLUSIVE);
+        }
+        policy.networkChanged(Network.LOCAL_POSSIBLE);
+        state(Phase.PROBE, Route.LOCAL); // Real binding changes do not wait for retry.
     }
 
     private void reprobeDenialFencesRemote() {
@@ -105,6 +144,8 @@ public final class ConnectionRoutePolicyTest {
         check(write != null && probe != null && policy.ready(remote));
         policy.probeCompleted(probe, Probe.ABSENT);
         check(policy.writeFinished(write, WriteResult.COMMITTED));
+        policy.discoveryChanged();
+        now = state(Phase.READY, Route.REMOTE).wakeAtMs();
         Write next = policy.beginWrite(remote);
         check(next != null);
         policy.discoveryChanged();
