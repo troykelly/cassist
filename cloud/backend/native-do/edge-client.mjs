@@ -46,6 +46,8 @@ export async function checkPrivateIngress(port) {
   }
   assert.deepEqual((await probe('/v1/app?')).calls,[]);
   const normalized=await probe('/not-app/../v1/app');
-  assert.equal(normalized.path,'/v1/app');
-  assert.deepEqual(normalized.calls,valid.calls); // Request lost the raw path before the gate.
+  assert.equal(normalized.pathCanonical,true);
+  assert.equal(normalized.rawCanonical,false);
+  assert.equal(normalized.rawDotSegment,true);
+  assert.deepEqual(normalized.calls,[]); // Compare Request.url, not normalized URL.pathname.
 }

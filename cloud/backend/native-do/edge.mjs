@@ -11,7 +11,10 @@ export async function observeEdge(request) {
     acquire:()=>{calls.push('admit');return ()=>calls.push('release');},
     resolve:()=>{calls.push('resolve');return ()=>{calls.push('dispatch');return {status:403};};}});
   const result=await run(input);
-  return Response.json({status:result.status,calls,path:new URL(request.url).pathname,
+  return Response.json({status:result.status,calls,pathCanonical:new URL(request.url).pathname==='/v1/app',
+    // Synthetic raw path evidence only; never echo arbitrary URL or headers.
+    rawCanonical:input.url==='https://fixture.invalid/v1/app',
+    rawDotSegment:input.url==='https://fixture.invalid/not-app/../v1/app',
     visible:['connection','upgrade','sec-websocket-key','sec-websocket-version','sec-websocket-protocol','origin','cookie',
       'sec-websocket-extensions','content-length','transfer-encoding'].filter(key=>request.headers.has(key)),
     mergedAuth:request.headers.get('authorization')?.includes(',') ?? false});

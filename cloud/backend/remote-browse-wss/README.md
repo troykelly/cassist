@@ -155,8 +155,10 @@ generic proxy, lookup implementation, mint endpoint or production binding.
 
 This is observable-field validation, **not raw wire validation**. Pinned native
 workerd exposed the required HTTP/1 fields and combined duplicate Authorization
-headers (rejected) but normalized a dot-segment path to `/v1/app` (not detectable
-here). Keep production unavailable until the trusted edge can qualify raw path,
+headers (rejected). Constructing a `URL` normalized a dot-segment path to
+`/v1/app`, but this native `Request.url` retained the dot segment, so the exact
+comparison denied it. Do not derive routing from a normalized pathname. Keep
+production unavailable until the trusted edge can qualify raw path,
 exact headers, TLS, transport and bounds required by the app ADR. This slice
 does not classify HTTP/2 extended CONNECT or HTTP/3; do not infer profile from
 the client's fields or use the HTTP/1 policy as a fallback for either protocol.
