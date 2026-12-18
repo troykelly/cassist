@@ -151,8 +151,8 @@ jobs:
             android/check-watch-engine android/check-library-engine
       - name: Build both Linux engine targets
         run: |
-          cargo build --locked --offline --workspace --release --target aarch64-unknown-linux-gnu
-          cargo build --locked --offline --workspace --release --target x86_64-unknown-linux-gnu
+          python3 -B -m release.rights.link --target aarch64-unknown-linux-gnu
+          python3 -B -m release.rights.link --target x86_64-unknown-linux-gnu
   receiver:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -213,5 +213,5 @@ jobs:
         run: cargo test --locked --offline --workspace --release
       - name: Build both Darwin engine targets
         run: |
-          cargo build --locked --offline --workspace --release --target aarch64-apple-darwin
-          cargo build --locked --offline --workspace --release --target x86_64-apple-darwin
+          python3 -B -m release.rights.link --target aarch64-apple-darwin
+          python3 -B -m release.rights.link --target x86_64-apple-darwin
