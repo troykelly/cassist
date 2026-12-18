@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: LicenseRef-Aperim-Commercial
+// Test-only script. Never include this fixture or its credentials in a release.
+import { DurableObject } from 'cloudflare:workers';
+import { createTenantRelay, provisionTenantRelay } from '../remote-browse-wss/tenant.mjs';
+
+const opaque = value => `synthetic_opaque_${value}`;
+const scope = {environment:opaque('environment'), tenant:opaque('tenant'),
+  registrations:['red','blue'].map(label=>({registration:opaque(`reg_${label}`),route:opaque(`route_${label}`)}))};
+const {environment,tenant} = scope;
+const instance = 'synthetic_engine';
+const engine = expires => ({authority:opaque('engine'),lease:`1_${opaque('engine')}`,generation:opaque('generation'),
+  instance,connection:opaque('connection'),registered:true,attested:true,expires});
+const app = expires => ({authority:opaque('person'),lease:`1_${opaque('app')}`,device:opaque('device'),session:opaque('session'),
+  member:true,role:opaque('reader'),deviceApproved:true,sessionLive:true,entitlement:1,optedIn:true,canRead:true,expires});
+const deny = () => new Response(null,{status:403});
+const protocol = leg => `synthetic-${leg}`;
+
+function verify(request, leg) {
+  const url = new URL(request.url);
+  const slot = url.searchParams.get('slot');
+  if (!['0','1'].includes(slot) || url.searchParams.get('proof') !== `mock-proof-${leg}-${slot}` ||
+      request.headers.get('sec-websocket-protocol') !== protocol(leg)) return null;
+  const expires = Number(url.searchParams.get('expires'));
+  const e = engine(expires), g = leg === 'engine' ? e : app(expires);
+  return {environment,tenant,...scope.registrations[slot],authority:g.authority,lease:g.lease,
+    generation:e.generation,instance,expires:g.expires,...(leg === 'engine' ? {connection:g.connection} : {device:g.device,session:g.session})};
+}
+
+export class NativeRelay extends DurableObject {
+  born = crypto.randomUUID();
+  sql = [];
+  handlers = [];
+  lastAlarm;
+  constructor(ctx, env) {
+    super(ctx,env);
+    const native = ctx.storage;
+    this.counted = {sql:{exec:(text,...values) => {
+      const cursor = native.sql.exec(text,...values);
+      const record = () => this.sql.push([text.trim().split(/\s+/)[0],text.includes('browse_tenant')?'tenant':'registration',cursor.rowsRead,cursor.rowsWritten]);
+      if (!cursor.columnNames.length) { record(); return cursor; }
+      return {toArray() {const rows=cursor.toArray(); record(); return rows;}};
+    }},transactionSync:fn=>native.transactionSync(fn)};
+    this.owner = createTenantRelay(ctx,{scope,storage:this.counted,
+      verifyAppUpgrade:request=>verify(request,'app'), verifyEngineUpgrade:request=>verify(request,'engine'),
+      wallClock:()=>Date.now(),monotonicClock:()=>performance.now(),webSocketPair:()=>Object.values(new WebSocketPair()),
+      upgradeResponse:(client,leg)=>new Response(null,{status:101,webSocket:client,
+        headers:{'Sec-WebSocket-Protocol':protocol(leg)}}),
+      encodeEngineRequest:({id,op})=>JSON.stringify({id,op}),decodeEngine:JSON.parse});
+  }
+  revoke() {return this.owner.applyEntitlement({environment,tenant,revision:2,paid:false,expires:0});}
+  async fetch(request) {
+    const url = new URL(request.url);
+    const expires = Number(url.searchParams.get('expires'));
+    let result;
+    if (url.pathname === '/allocate' && request.method === 'POST') {
+      result = [provisionTenantRelay(this.counted,scope,Date.now(),'verified-virgin'),
+        this.owner.applyEntitlement({environment,tenant,revision:1,paid:true,expires}),
+        ...scope.registrations.map(r=>this.owner.applyRegistration({environment,tenant,...r,revision:1,engine:engine(expires),apps:[app(expires)]}))];
+    } else if (url.pathname === '/upgrade') {
+      const slot = url.searchParams.get('slot'), leg = url.searchParams.get('leg');
+      if (request.headers.get('upgrade') !== 'websocket' || !['0','1'].includes(slot) || !['app','engine'].includes(leg)) return deny();
+      return this.owner.upgrade(scope.registrations[slot].registration,{leg,request});
+    } else if (url.pathname === '/arm' && request.method === 'POST') {
+      const at = Date.now()+17_000;
+      await this.ctx.storage.setAlarm(at);
+      result = at;
+    } else if (url.pathname === '/replay' && request.method === 'POST') result = this.revoke();
+    else if (url.pathname === '/observe') result = 'observed';
+    else return new Response(null,{status:404});
+    const sql = this.sql.splice(0), handlers = this.handlers.splice(0);
+    return Response.json({result,born:this.born,sql,handlers,lastAlarm:this.lastAlarm});
+  }
+  webSocketMessage(socket,message) {this.handlers.push('message');return this.owner.webSocketMessage(socket,message);}
+  webSocketClose(socket) {this.handlers.push('close');return this.owner.webSocketClose(socket);}
+  webSocketError(socket) {this.handlers.push('error');return this.owner.webSocketError(socket);}
+  async alarm() {
+    this.handlers.push('alarm');
+    const pending = await this.ctx.storage.getAlarm();
+    const tags = this.ctx.getWebSockets().flatMap(socket=>this.ctx.getTags(socket)).sort();
+    this.lastAlarm = {pending,tags,result:this.revoke()};
+  }
+}
+
+export class NativeSql extends DurableObject {
+  alarm() {throw Error('SQL test failed to clear its alarm');}
+  async fetch(request) {
+    const storage = this.ctx.storage;
+    if (new URL(request.url).pathname === '/egress') {
+      try {await fetch('http://192.0.2.1/'); return new Response(null,{status:500});}
+      catch (error) {return Response.json({denied:String(error).includes('native fixture outbound denied')});}
+    }
+    storage.sql.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, due INTEGER)');
+    storage.sql.exec('CREATE INDEX items_due ON items(due)');
+    const inserted = storage.sql.exec('INSERT INTO items VALUES (1,10)');
+    const chosen = storage.sql.exec('SELECT due FROM items WHERE due=10');
+    const row = chosen.one();
+    const read = chosen.rowsRead, write = inserted.rowsWritten;
+    const original = Date.now()+60_000;
+    let commit;
+    storage.transactionSync(()=>{storage.sql.exec('INSERT INTO items VALUES (2,20)');commit=storage.setAlarm(original);});
+    await commit;
+    const committed = await storage.getAlarm();
+    try {
+      storage.transactionSync(()=>{storage.sql.exec('INSERT INTO items VALUES (3,30)');void storage.setAlarm(original+1000);throw Error('rollback replace');});
+    } catch(error) {if (error.message !== 'rollback replace') throw error;}
+    const afterReplace = await storage.getAlarm();
+    try {
+      storage.transactionSync(()=>{storage.sql.exec('DELETE FROM items WHERE id=2');void storage.deleteAlarm();throw Error('rollback cancel');});
+    } catch(error) {if (error.message !== 'rollback cancel') throw error;}
+    const afterCancel = await storage.getAlarm();
+    const remaining = storage.sql.exec('SELECT id FROM items ORDER BY id').toArray();
+    await storage.deleteAlarm();
+    return Response.json({row,read,write,original,committed,afterReplace,afterCancel,remaining,cleared:await storage.getAlarm()});
+  }
+}
+
+export default {fetch(request,env) {
+  const path = new URL(request.url).pathname;
+  if (path === '/sql' || path === '/egress') return env.SQL.getByName('native-sql').fetch(request);
+  return env.RELAY.getByName('native-relay').fetch(request);
+}};

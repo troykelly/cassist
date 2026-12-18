@@ -130,6 +130,13 @@ jobs:
           done
       - name: Check repository and run synthetic tests
         run: bin/check
+      - name: Qualify native Durable Object hibernation and SQLite
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          node_path=$(command -v node)
+          env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" "$node_path" cloud/backend/native-do/acquire.mjs
       - name: Check Java transport against the Rust LAN service
         run: |
           android/check-library-engine
