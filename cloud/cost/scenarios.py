@@ -35,16 +35,17 @@ def comparisons():
     remote = {k: v*1000 for k, v in remote.items()}
     yield compare("Paid remote (service binding)", day_series(**dict(remote, worker_requests=4_000_000)),
                   day_series(**remote))
-    # 5k engines reconnect once per day; counterfactual one HTTP health
-    # check/min/engine with a DO request and a durable write per check.
-    common = dict(worker_requests=5_000, worker_cpu_ms=25_000,
-                  do_http_rpc_alarms=5_000, do_active_ms=500_000,
-                  do_rows_written=5_000)
-    poll = 5_000*1_440
-    yield compare("Reconnect and idle polling", day_series(**dict(common,
-                  worker_requests=5_000+poll, worker_cpu_ms=25_000+poll,
-                  do_http_rpc_alarms=5_000+poll, do_active_ms=500_000+poll*5,
-                  do_rows_written=5_000+poll)), day_series(**common))
+    # 100 clients online remotely 8 h/day; one necessary daily open each.
+    # Regression: local reprobes every 22.5 s tear down healthy remote WSS,
+    # causing another Worker/DO upgrade even though local is still absent.
+    # No new app work in after case; genuine path/security transitions remain.
+    # Illustrative 5 ms Worker CPU, 100 ms DO active and 2 SQL rows per upgrade.
+    probes = 100 * (8 * 3_600_000 // 22_500)
+    def upgrades(count):
+        return day_series(worker_requests=count, worker_cpu_ms=count*5,
+                          do_http_rpc_alarms=count, do_active_ms=count*100,
+                          do_rows_read=count*2)
+    yield compare("Local reprobe while stably remote", upgrades(100 + probes), upgrades(100))
     # 1 burst day: 80k genuine requests; 40k unnecessary polling requests.
     yield compare("Free: concentrated burst", [{"worker_requests": 120_000}] + no_usage[1:],
                   [{"worker_requests": 80_000}] + no_usage[1:], "free")

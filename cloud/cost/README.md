@@ -1,7 +1,9 @@
 # Cloudflare cost audit and regression model
 
-**No production savings established.** At baseline `4704cce`, the tracked cloud
-code is pure policy, not deployed traffic. This review counts repository behavior,
+**No production savings established.** At audit bases `4704cce` and `571ef45`, the tracked cloud
+code is pure policy, not deployed traffic. The latter also contains the shared
+[app wire contract](../../api/app-wire/README.md) and
+[event-driven routing requirements](../../docs/ws-routing.md), not a runtime. This review counts repository behavior,
 not account resources, invoices or usage. Nothing here provisions or deploys.
 
 ## Inventory and decisions
@@ -123,7 +125,7 @@ sampling. Do not add up storage byte snapshots to ingestion bytes.
 | 100 idle registered engines, one socket each, pinned DO vs hibernatable DO | $417.50 → $5.00 | $412.50 |
 | Small paid remote, 2k commands/day, assumed event-driven both ways | $5.00 → $5.00 | $0.00 |
 | Growth sensitivity, 2M commands/day, public extra Worker hop vs service binding | $62.70 → $44.70 | $18.00 |
-| 5k engines reconnect once/day; drop counterfactual minutely HTTP/DO polling writes | $269.13 → $5.00 | $264.13 |
+| 100 stable off-network app-engine connections; local reprobes no longer trigger remote reconnects | $5.45 → $5.00 | $0.45 |
 | Free burst, 80k real + 40k avoidable requests same UTC day vs 80k alone | exceeds 100k → $0.00 | availability, not USD |
 | High artwork traffic, 400k lookups/day, 10% fills, no extra HEAD | $17.54 → $13.22 | $4.32 |
 | Independent storage sensitivity: 20 → 12 GB daily peak, same operations | $5.15 → $5.03 | $0.12 |
@@ -132,8 +134,15 @@ sampling. Do not add up storage byte snapshots to ingestion bytes.
 
 The [fixture](scenarios.py) exposes the unmeasured assumptions, including CPU,
 IO/DO wall time, mutation counts and data size. These are sensitivity cases, not
-traffic forecasts or additive savings. The baseline deliberately varies one
-architecture choice within each comparison. Fleet retry/burst admission and
+traffic forecasts or additive savings. Each comparison varies one architecture
+choice. In the local reprobe case, 8 hours/day ÷ 22.5 seconds × 30 days gives
+38,400 unnecessary reconnects per client if every failed local probe tears down
+healthy remote WSS. The scenario charges the Worker and DO upgrades separately,
+not as duplicated Worker requests. It excludes any later refresh, reauthentication
+work beyond the upgrade and rejected retries, so it isolates the reconnect effect.
+A negative local probe must not itself touch the cloud. On verified local return,
+or when route or authority is actually lost, fence before dispatch and delivery;
+never run local and remote app work in parallel or replay an uncertain command. Fleet retry/burst admission and
 local continuity still need real adapter tests. R2 lower daily peaks do not
 save if marginal fills/GETs cost more; capture both. A warm hit only avoids
 engine upload/decode, not live checks, dynamic Worker work or R2 retrieval.

@@ -96,6 +96,7 @@ class PricingTests(unittest.TestCase):
         cases = {name: (before.total, after.total) for name, before, after in comparisons()}
         self.assertEqual(cases["LAN only"], (0, 0))
         self.assertEqual(cases["Paid remote (small)"], (5, 5))
+        self.assertEqual(cases["Local reprobe while stably remote"], (F("5.45"), 5))
         self.assertGreater(cases["Idle registered engines"][0] - cases["Idle registered engines"][1], 0)
         self.assertGreaterEqual(cases["Artwork: one GET"][0] - cases["Artwork: one GET"][1], F("0.36"))
         self.assertGreaterEqual(cases["Queries: targeted index"][0] - cases["Queries: targeted index"][1], F("0.01"))
