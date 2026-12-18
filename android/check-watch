@@ -7,7 +7,7 @@ case "$build" in /tmp/cassist-watch.????????) ;; *) exit 1 ;; esac
 trap 'rm -rf -- "${build:?}"' EXIT
 trap 'exit 1' HUP INT TERM
 src=app/src/main/java/app/cassist/android
-javac --release 17 -Xlint:all -Werror -d "$build" \
+javac --release 17 -encoding UTF-8 -Xlint:all -Werror -d "$build" \
     "$src/WatchSocket.java" "$src/WatchJson.java" "$src/SessionWatch.java" "$src/LibraryBrowse.java" "$src/QueueCommand.java" \
     watch-tests/WatchLoopbackTest.java watch-tests/LibraryBrowseTest.java
 keytool -genkeypair -alias synthetic -dname CN=localhost -ext SAN=dns:localhost \

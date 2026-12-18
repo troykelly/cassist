@@ -12,7 +12,7 @@ case "$build" in /tmp/cassist-watch-engine.????????) ;; *) exit 1 ;; esac
 trap 'rm -rf -- "${build:?}"' EXIT
 trap 'exit 1' HUP INT TERM
 src="$repo/android/app/src/main/java/app/cassist/android"
-javac --release 17 -Xlint:all -Werror -d "$build" \
+javac --release 17 -encoding UTF-8 -Xlint:all -Werror -d "$build" \
     "$src/WatchSocket.java" "$src/WatchJson.java" "$src/SessionWatch.java" "$src/LibraryBrowse.java" "$src/QueueCommand.java" \
     "$repo/android/watch-tests/engine/EngineWatchTest.java"
 # Locate the unique compiled integration-test binary, without exposing fixture stdout.
