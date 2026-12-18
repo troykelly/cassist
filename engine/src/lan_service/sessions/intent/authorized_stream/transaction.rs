@@ -215,6 +215,7 @@ impl<'a> Pending<'a> {
         // checks the fence against physical revocation before removing the
         // credential deadline. From there on, acceptance is infallible.
         user.commit_output(&self.active.fence, now.0)?;
+        let fence = Arc::clone(&self.active.fence);
         let session = &mut sessions.control.sessions[index];
         session.active = Some(self.active);
         session.record(self.next_revision, now.0);
@@ -230,6 +231,7 @@ impl<'a> Pending<'a> {
         Ok((
             Published {
                 stream: staged.stream.take().expect("checked isolated stream"),
+                fence,
                 _lease: lease,
             },
             Release {
