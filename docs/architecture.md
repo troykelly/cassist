@@ -36,7 +36,7 @@ Keep source request headers private and separate from receiver response headers.
 Target sample accuracy. Estimate each sink's presentation offset and drift against
 the engine clock. Schedule common starts, compensate measured latency plus user
 trim and correct drift continuously. Do not infer audible sync from send time.
-Use [RTP/RTCP](https://www.rfc-editor.org/rfc/rfc3550), UDP multicast and
+For generic IP audio use [RTP/RTCP](https://www.rfc-editor.org/rfc/rfc3550), UDP multicast and
 [SDP](https://www.rfc-editor.org/rfc/rfc8866) for send and receive. Evaluate
 [RFC 7273](https://www.rfc-editor.org/rfc/rfc7273) clock signalling. Test IPv4
 and IPv6, interface selection, loss, reordering and multicast scope.
@@ -48,6 +48,22 @@ Separate group-managed timing from independently controlled sinks. Do not double
 address group members. Test channel isolation. Refuse or explicitly suspend a
 stereo pair outside tolerance; never silently degrade. A receiver without a
 measurable timing guarantee is not a verified synchronised endpoint.
+
+## Broadcast input and output boundaries
+
+Apply the [broadcast MVP gates](broadcast-mvp.md) in both directions. AES67,
+RAVENNA and ST 2110-30/-31 need profile-specific RTP, session control and
+PTP timing. AVB/TSN and Milan need Ethernet AVTP, gPTP and admission control,
+not UDP encapsulation. Keep discovery, clock discipline, network I/O and
+reservation off the renderer. Validate capabilities before publishing a route;
+bind it to an authorised interface, peer, format and clock generation.
+
+Map reference time to the monotonic programme separately per clock domain.
+Invalidate stale mappings and queued work on lock loss. Isolate failed routes;
+never reset unrelated timelines. PCM can enter the mix graph. Transparent AES3
+needs a typed, timed bypass **inside** the engine: reject PCM processing and
+asynchronous rate conversion rather than corrupt non-audio data. Keep graph
+validation, bounded buffering, revocation and presentation evidence on both paths.
 
 ## Reliability and cost gate
 
