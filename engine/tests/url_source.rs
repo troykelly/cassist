@@ -2,6 +2,7 @@ use cassist_engine::url_source::{
     Error, HttpSource, HttpsTrust, Limits, OriginRule, PrivateHeaders, MAX_READ_BYTES,
 };
 use std::{
+    io::ErrorKind,
     net::{IpAddr, Ipv4Addr},
     sync::Arc,
     time::Duration,
@@ -363,27 +364,38 @@ async fn open_deadline_and_revocation_cover_stalled_response_headers() {
             },
         )
         .unwrap();
-        let (ready, waiting) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(async move {
+        let open = grant.open();
+        tokio::pin!(open);
+        let request_received = async {
             let (mut socket, _) = listener.accept().await.unwrap();
             head(&mut socket).await;
-            socket.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
-            ready.send(()).unwrap();
-            assert_eq!(socket.read(&mut [0; 1]).await.unwrap(), 0);
-        });
-        let (result, ()) = tokio::join!(grant.open(), async {
-            waiting.await.unwrap();
-            if revoke {
-                grant.revoke();
-            }
-        });
+            socket
+        };
+        let mut server = tokio::select! {
+            socket = request_received => socket,
+            result = &mut open => panic!("open finished before request: {:?}", result.err()),
+        };
+        // Write a partial response without polling open. Revocation can now
+        // discard unread response bytes, even on an otherwise idle runtime.
+        server.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
+        if revoke {
+            grant.revoke();
+        }
+        let result = timeout(Duration::from_secs(2), open).await.unwrap();
         assert!(
             matches!(result, Err(error) if error == if revoke { Error::Revoked } else { Error::Timeout })
         );
-        timeout(Duration::from_secs(2), server)
+        // Peer-visible TCP teardown, not an orderly half-close contract. A
+        // close with unread input may send RST. Still reject bytes, any other
+        // failure, or a socket that remains open until the watchdog expires.
+        match timeout(Duration::from_secs(2), server.read(&mut [0; 1]))
             .await
             .unwrap()
-            .unwrap();
+        {
+            Ok(0) => (),
+            Err(error) if error.kind() == ErrorKind::ConnectionReset => (),
+            unexpected => panic!("expected peer TCP closure, got {unexpected:?}"),
+        }
     }
 }
 
