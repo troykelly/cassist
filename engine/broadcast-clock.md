@@ -1,6 +1,6 @@
 # Shared external broadcast clock
 
-This is the engine correlation increment of [issue #74](https://github.com/troykelly/cassist/issues/74), not a supported network audio endpoint. It does not send packets, open clock devices, read or step host clocks, implement a PTP protocol or control a servo. The same `BroadcastClock` instance and opaque epoch gate RX placement and TX presentation references for one programme. The programme itself is never moved, reseeded or stopped by this component.
+This is the engine correlation increment of [issue #74](https://github.com/troykelly/cassist/issues/74), not a supported network audio endpoint. The correlation core does not send packets, open clock devices, read or step host clocks, implement a PTP protocol or control a servo. The separate Linux sampler below can read clocks. The same `BroadcastClock` instance and opaque epoch gate RX placement and TX presentation references for one programme. The programme itself is never moved, reseeded or stopped by this component.
 
 | Identity family | Intended adapter | Qualification input, not an implementation claim |
 | --- | --- | --- |
@@ -128,6 +128,47 @@ access, active timestamp modes, scheduling capability, profile or servo lock.
 No live collector is wired in. Future work must validate the actual association
 and capabilities using the [Linux PHC](https://docs.kernel.org/driver-api/ptp.html)
 and [timestamping](https://docs.kernel.org/networking/timestamping.html) APIs.
+
+### Linux raw clock sampling
+
+[`linux::sample`](src/broadcast_clock/ptp/linux/sample.rs) takes a borrowed
+file from a trusted collector, never a path, raw descriptor or caller-selected
+clock ID. The collector must already hold a dedicated, read-only PHC file
+with independently verified identity. Keep it open and never replace the
+underlying descriptor during a call. Linux-only `nix` provides the safe
+[clock_gettime](https://man7.org/linux/man-pages/man2/clock_gettime.2.html)
+interface. A checked, ephemeral dynamic clock ID stays inside the call. No
+device configuration, privilege change, automatic probes or fallback clock.
+
+Read `CLOCK_MONOTONIC`, the dynamic clock, then `CLOCK_MONOTONIC` again in
+the same time namespace. Reject malformed or overflowing timestamps, a zero
+device reading, regressing brackets and excessive span. A successful sample
+is **not** a kernel cross-timestamp, TAI proof, programme frame latch or
+`Capture`. Before admission a trusted backend must establish all of those
+correlation requirements, including clock scale, traceability, continuous
+lock, PHC association and the bound on driver/read latency. Charge the full
+bracket plus independent device resolution and latch errors. Invalidate on
+collector failure, suspend/resume, device replacement, time namespace change
+or discontinuity. Never use render position as the latch.
+
+Use an isolated collector, not a render or send callback. The span check
+only rejects a completed read; it cannot interrupt a blocked driver. The
+owner must independently expire stale evidence and fence unsent work. No
+collector or hardware access is activated by the engine. See the [Linux
+dependency evidence](../release/rights/README.md#linux-phc-source-closure).
+
+```sh
+cargo test --locked --offline --lib broadcast_clock::ptp::linux::sample
+python3 tools/arm-lab/lab.py --memory-mib 512 check --lib --ignored broadcast_clock::ptp::linux::sample::tests::measure_linux_clock --repeat 3
+```
+
+Native LinuxKit ARM64 VM, CPU 0, 512 MiB address space, Rust 1.100.0 release,
+`9b8bf55`: medians across three runs of five alternating 200,000-call trials
+were 18 ns for one real monotonic read, 36 ns for a bracket with an injected
+device value and 172 ns for failure on a real non-clock descriptor (anonymous
+Unix socket pair, no traffic). A bracket occupies 24 bytes; no per-sample heap
+or network traffic. These numbers do not measure PHC latency or establish
+driver support. No PHC was opened or read.
 
 ### Regression evidence
 
