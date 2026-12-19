@@ -16,6 +16,7 @@ public final class EngineForegroundTest {
     private static void check(boolean valid, String message) { if (!valid) throw new AssertionError(message); }
 
     private record Pair(URI origin, String pin, String bearer, String instance) {}
+    private record Handoff(byte[] envelope, byte[] wrongPin, String instance) {}
 
     private static final class Fixture implements AutoCloseable {
         final Process process;
@@ -27,7 +28,7 @@ public final class EngineForegroundTest {
             process = builder.start();
             input = process.inputReader(StandardCharsets.UTF_8);
         }
-        private Pair readPair() throws IOException {
+        private Handoff readPair() throws IOException {
             for (int line=0; line<12; line++) {
                 var raw = new StringBuilder();
                 for (int n=0; ;n++) {
@@ -41,15 +42,23 @@ public final class EngineForegroundTest {
                 int start = value.indexOf(MARKER);
                 if (start < 0) continue;
                 var fields = WatchJson.parse(value.substring(start+MARKER.length()));
-                check(fields.keySet().equals(Set.of("origin", "pin", "token", "instance")), "Wrong fixture fields");
-                URI origin = URI.create((String)fields.get("origin"));
+                check(fields.keySet().equals(Set.of("envelope", "instance")), "Wrong fixture fields");
+                var env = WatchJson.obj(fields.get("envelope"));
+                check(env.keySet().equals(Set.of("version", "origin", "spkiSha256", "grant")), "Wrong envelope fields");
+                WatchJson.number(env.get("version"), 1, 1);
+                URI origin = URI.create((String)env.get("origin"));
                 check("https".equals(origin.getScheme()) && "127.0.0.1".equals(origin.getHost()) && origin.getPort()>0,
                         "Expected synthetic loopback origin");
-                return new Pair(origin, (String)fields.get("pin"), (String)fields.get("token"), (String)fields.get("instance"));
+                String pin = (String)env.get("spkiSha256"), grant = (String)env.get("grant");
+                check(pin.matches("[A-Za-z0-9_-]{43}") && grant.matches("[A-Za-z0-9_-]{43}"), "Wrong secret encoding");
+                byte[] wrong = Base64.getUrlDecoder().decode(pin);
+                wrong[0] ^= 1;
+                return new Handoff(envelope(origin, pin, grant), envelope(origin, Base64.getUrlEncoder().withoutPadding().encodeToString(wrong), grant),
+                        (String)fields.get("instance"));
             }
             throw new IOException("Missing foreground fixture reply");
         }
-        Pair pair() throws Exception {
+        Handoff pair() throws Exception {
             var task = new FutureTask<>(this::readPair);
             var reader = new Thread(task, "Synthetic foreground fixture reader");
             reader.setDaemon(true);
@@ -82,6 +91,11 @@ public final class EngineForegroundTest {
         }
     }
 
+    private static byte[] envelope(URI origin, String pin, String grant) {
+        return ("{\"version\":1,\"origin\":\"" + origin + "\",\"spkiSha256\":\"" + pin + "\",\"grant\":\"" + grant + "\"}")
+                .getBytes(StandardCharsets.US_ASCII);
+    }
+
     private static final class Network extends SocketFactory {
         int sockets;
         @Override public Socket createSocket() { sockets++; return new Socket(); }
@@ -109,6 +123,30 @@ public final class EngineForegroundTest {
             } catch (SSLException expected) { check(!socket.isOpen(), "Invalid TLS socket retained"); }
         }
         check(network.sockets==1, "Pin failure opened a fallback socket");
+    }
+
+    private static Pair redeem(Handoff handoff) throws Exception {
+        var network = new Network();
+        var binding = new DirectLocalSession.Binding(network, InetAddress.getByName("127.0.0.1"));
+        try {
+            try (var client = new PairingClient(binding)) {
+                try { client.redeemTrustedEnvelope(handoff.wrongPin()); throw new AssertionError("Wrong pin accepted"); }
+                catch (PairingClient.Failure refused) { check(refused.outcome == PairingClient.Failure.Outcome.UNAVAILABLE, "Pin refusal not proved before send"); }
+            }
+            PairingClient.Credential credential;
+            try (var client = new PairingClient(binding)) {
+                credential = client.redeemTrustedEnvelope(handoff.envelope());
+                try { client.redeemTrustedEnvelope(handoff.envelope()); throw new AssertionError("One-shot pairing client replayed"); }
+                catch (PairingClient.Failure refused) { check(refused.outcome == PairingClient.Failure.Outcome.UNAVAILABLE, "Wrong repeat outcome"); }
+            }
+            check("read".equals(credential.permission), "Unexpected credential permission");
+            try (var client = new PairingClient(binding)) {
+                try { client.redeemTrustedEnvelope(handoff.envelope()); throw new AssertionError("Consumed grant issued twice"); }
+                catch (PairingClient.Failure refused) { check(refused.outcome == PairingClient.Failure.Outcome.DENIED, "Wrong consumed-grant outcome"); }
+            }
+            check(network.sockets == 3, "Pairing refusal retried or used a fallback");
+            return new Pair(credential.origin, credential.pin, credential.bearer, handoff.instance());
+        } finally { Arrays.fill(handoff.envelope(), (byte) 0); Arrays.fill(handoff.wrongPin(), (byte) 0); }
     }
 
     private static void rejectedBearer(Pair pair) throws Exception {
@@ -146,11 +184,11 @@ public final class EngineForegroundTest {
 
     public static void main(String[] command) {
         try (var fixture = new Fixture(command)) {
-            Pair first = fixture.pair();
+            Pair first = redeem(fixture.pair());
             wrongPin(first);
             unsupported(first, first.instance(), "capability_unsupported");
             fixture.restart();
-            Pair fresh = fixture.pair();
+            Pair fresh = redeem(fixture.pair());
             check(first.origin().equals(fresh.origin()) && first.pin().equals(fresh.pin()) &&
                     !first.instance().equals(fresh.instance()), "Unexpected foreground identity after reboot");
             rejectedBearer(first);
@@ -160,6 +198,6 @@ public final class EngineForegroundTest {
             // Do not print exceptions, pipe contents, addresses or credentials.
             throw new AssertionError("Synthetic foreground JVM lifecycle failed ("+failure.getClass().getSimpleName()+")");
         }
-        System.out.println("Real Linux foreground and production JVM WSS startup/restart passed (optional capabilities unavailable).");
+        System.out.println("Real Linux foreground and production JVM pairing, WSS startup/restart passed (optional capabilities unavailable).");
     }
 }

@@ -1,5 +1,8 @@
 # Direct session watch protocol
 
+The [pairing client](pairing.md) is a separately invoked local bootstrap, not an
+app data transport or a shortcut for authenticating an expected engine instance.
+
 This is package-private, SDK-independent Java source, not a runnable Android app or a published library. It implements the [session watch extension](../api/app-wire/session-watch.md) on a single pinned direct socket. The caller supplies a socket factory bound to the selected LAN and a validated address and paired authority. The TLS peer must match the paired leaf SPKI and exact DNS/IP SAN before the upgrade sends the bearer. The fixed HTTP upgrade, uncompressed WebSocket framing and strict JSON parser require no extra Java dependency. There is no app data fallback to HTTP.
 
 List and selected detail are independent watches. A caller selects only from the validated list and accepts a detail snapshot before the protocol ACKs it. The socket closes on terminal or transport failure; the caller must also retire the lease and clear protected projections on route, authority or lifecycle change. It must not carry refs between leases. These sources do not implement Android network selection, credentials, lifecycle or rendering. A quiet watch has no app heartbeat, polling or status fetch. The queue uses source identifiers because the projection has no source titles; no side REST requests recover them.
