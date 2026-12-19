@@ -89,3 +89,21 @@ or production secret is added.
 
 The [private replay claim adapter](login-replay.md) qualifies the prepared
 storage statements offline. It is not installed or used by the portal runtime.
+
+The existing synthetic qualification also runs a separate Node 26 composition
+fixture against the same verified linked dependencies, not as workerd modules.
+Independent initiation and callback bindings hand off only the sealed cookie
+and browser binding. The test executes the actual batch statements in an
+in-memory SQLite transaction and checks one exchange for concurrent claims,
+no spend for malformed, foreign or expired callbacks, and no release after
+a committed write loses its acknowledgment. The synthetic issuer checks the
+actual PKCE challenge and signs the nonce-bearing token. Discovery remains two
+reads per successful flow; there is no route or production policy change.
+
+The trusted Node fixture starts with an empty environment, closed input, and
+only the individually staged read paths. Its preflight requires the pinned
+Node 26.15 line and default network denial before loading protocol code;
+there are no write, network, subprocess, worker or addon grants. This is
+defense in depth for audited test code using normal APIs, not a malicious-code
+OS sandbox. Diagnostics are count-only. SQLite does not qualify hosted D1,
+external clock or restore fencing, real browser cookie behavior, or deployment.
