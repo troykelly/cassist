@@ -37,6 +37,7 @@ public final class WatchLoopbackTest {
         tests.composedUncertainty(false);
         tests.composedUncertainty(true);
         tests.pairingRecovery();
+        tests.localOriginParity();
         tests.pairingReceiptInstance();
         tests.pairingTruncatedStatuses();
         for (String invalid : List.of("{\"x\":1,\"x\":2}", "{\"x\":\"\\uD800\"}", "{\"x\":01}", "{\"x\":true}{}", "{".repeat(100)))
@@ -127,6 +128,10 @@ public final class WatchLoopbackTest {
     }
 
     private static byte[] pairingBody(Socket socket) throws IOException {
+        return pairingBody(socket, "localhost:" + socket.getLocalPort());
+    }
+
+    private static byte[] pairingBody(Socket socket, String authority) throws IOException {
         socket.setSoTimeout(4000);
         var in = socket.getInputStream();
         var head = new StringBuilder();
@@ -135,7 +140,7 @@ public final class WatchLoopbackTest {
             check(octet >= 0 && head.length() < 512);
             head.append((char) octet);
         }
-        check(head.toString().startsWith("POST /v1/pairing HTTP/1.1\r\nHost: localhost:") && !head.toString().contains("Authorization"));
+        check(head.toString().startsWith("POST /v1/pairing HTTP/1.1\r\nHost: " + authority + "\r\n") && !head.toString().contains("Authorization"));
         int length = Integer.parseInt(head.toString().split("Content-Length: ")[1].trim());
         check(length > 0 && length < 256);
         byte[] body = in.readNBytes(length);
@@ -176,6 +181,119 @@ public final class WatchLoopbackTest {
                 peer.get(3, TimeUnit.SECONDS);
             }
         }
+    }
+
+    private void localOriginParity() throws Exception {
+        var loopback = InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
+        var dns = LocalOrigin.parse(URI.create("https://localhost"));
+        check(dns.port() == 443 && "localhost".equals(dns.authority()) && dns.uri().getPort() == -1);
+        for (String invalid : List.of("https://localhost:443", "http://localhost", "https://localhost:0",
+                "https://localhost:00444", "https://localhost:65536", "https://LOCALHOST", "https://localhost.",
+                "https://xn--example", "https://localhost/", "https://localhost?x", "https://localhost#x", "https://u@localhost",
+                "https://127.00.0.1", "https://127.1", "https://0x7f.0.0.1", "https://0x7f000001", "https://8.8.8.8",
+                "https://[0:0:0:0:0:0:0:1]", "https://[::ffff:127.0.0.1]", "https://[fe80::1%1]", "https://[fe80::1]")) {
+            invalidLocal(() -> LocalOrigin.parse(URI.create(invalid)));
+        }
+        var ip = LocalOrigin.parse(URI.create("https://127.0.0.1:8443"));
+        ip.requireAddress(loopback);
+        check(ip.port() == 8443 && ip.authority().equals("127.0.0.1:8443"));
+        for (byte[] local : List.of(new byte[]{10, 0, 0, 1}, new byte[]{(byte)172, 16, 0, 1},
+                new byte[]{(byte)172, 31, 0, 1}, new byte[]{(byte)192, (byte)168, 0, 1},
+                new byte[]{(byte)169, (byte)254, 0, 1})) dns.requireAddress(InetAddress.getByAddress(local));
+        for (byte[] nonlocal : List.of(new byte[]{(byte)172, 15, 0, 1}, new byte[]{(byte)172, 32, 0, 1},
+                new byte[]{8, 8, 8, 8}, new byte[]{0, 0, 0, 0}, new byte[]{(byte)224, 0, 0, 1}))
+            invalidLocal(() -> dns.requireAddress(InetAddress.getByAddress(nonlocal)));
+        byte[] link = new byte[16]; link[0] = (byte)0xfe; link[1] = (byte)0x80; link[15] = 1;
+        dns.requireAddress(Inet6Address.getByAddress(null, link, 3));
+        invalidLocal(() -> dns.requireAddress(Inet6Address.getByAddress(null, link, 0)));
+        byte[] ula = new byte[16]; ula[0] = (byte)0xfd; ula[15] = 1;
+        LocalOrigin.parse(URI.create("https://[fd00::1]")).requireAddress(Inet6Address.getByAddress(null, ula, 0));
+        invalidLocal(() -> dns.requireAddress(Inet6Address.getByAddress(null, ula, 3)));
+
+        var noSocket = new MappingFactory(loopback, -1);
+        try (var owner = new DirectLocalSession(() -> 0L)) {
+            var authority = owner.acceptTrustedPairing(null, ip.uri(), pin, BEARER, "engine");
+            var valid = new DirectLocalSession.Binding(noSocket, loopback);
+            var selection = owner.selectNetwork(authority, null, valid);
+            var mismatch = new DirectLocalSession.Binding(noSocket, InetAddress.getByAddress(new byte[]{127, 0, 0, 2}));
+            invalidLocal(() -> owner.selectNetwork(authority, selection, mismatch));
+            check(owner.selectNetwork(authority, selection, valid) != null && noSocket.created == 0);
+            try (var pairing = new PairingClient(mismatch)) {
+                try { pairing.redeemTrustedEnvelope(envelope(ip.uri().toString())); throw new AssertionError(); }
+                catch (PairingClient.Failure refused) { check(refused.outcome == PairingClient.Failure.Outcome.UNAVAILABLE); }
+            }
+            check(noSocket.created == 0);
+        }
+
+        // Test-only factory confirms the intended destination before mapping 443 to an
+        // unprivileged loopback listener. TLS and raw Host are exercised unchanged.
+        try (var listener = (SSLServerSocket) context.getServerSocketFactory().createServerSocket(0, 1, loopback)) {
+            listener.setSoTimeout(3500);
+            var peer = new FutureTask<Void>(() -> {
+                try (var socket = listener.accept()) {
+                    pairingBody(socket, "localhost");
+                    String response = "{\"controllerId\":\"c\",\"accessToken\":\"" + BEARER +
+                            "\",\"tokenType\":\"Bearer\",\"expiresAtUnixSeconds\":123,\"permission\":\"read\"}";
+                    socket.getOutputStream().write(("HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: " +
+                            response.length() + "\r\n\r\n" + response).getBytes(StandardCharsets.US_ASCII));
+                    socket.getOutputStream().flush();
+                }
+                return null;
+            });
+            var thread = new Thread(peer); thread.setDaemon(true); thread.start();
+            var mapped = new MappingFactory(loopback, listener.getLocalPort());
+            try (var pairing = new PairingClient(new DirectLocalSession.Binding(mapped, loopback))) {
+                check(pairing.redeemTrustedEnvelope(envelope(dns.uri().toString())).origin.toString().equals("https://localhost"));
+                check(mapped.created == 1);
+            }
+            peer.get(5, TimeUnit.SECONDS);
+        }
+        exchange((socket, headers) -> {
+            check("localhost".equals(headers.get("Host")));
+            accept(socket, headers, "Cassist-Session-Watch: 1\r\n");
+            send(socket, HELLO); request(socket, 1, "engine.capabilities"); result(socket, 1, CAP);
+            request(socket, 2, "session.watch"); result(socket, 2, initial(A, "{\"scope\":\"list\",\"sessions\":{\"sessionIds\":[]}}")); ack(socket, A, 0);
+            check(socket.getInputStream().read() == -1);
+        }, (unused, port) -> {
+            var mapped = new MappingFactory(loopback, port);
+            try (var owner = new DirectLocalSession(() -> System.nanoTime()/1_000_000)) {
+                var authority = owner.acceptTrustedPairing(null, dns.uri(), pin, BEARER, "engine");
+                var selection = owner.selectNetwork(authority, null, new DirectLocalSession.Binding(mapped, loopback));
+                check(owner.connect(selection, null).get(3, TimeUnit.SECONDS).sessions().isEmpty());
+                check(mapped.created == 1);
+            }
+        });
+    }
+
+    private byte[] envelope(String origin) {
+        return ("{\"version\":1,\"origin\":\"" + origin + "\",\"spkiSha256\":\"" + pin + "\",\"grant\":\"" + BEARER + "\"}")
+                .getBytes(StandardCharsets.US_ASCII);
+    }
+
+    private static void invalidLocal(Action work) throws Exception {
+        try { work.run(); throw new AssertionError("Invalid local admission accepted"); }
+        catch (IllegalArgumentException expected) { }
+    }
+
+    private static final class MappingFactory extends SocketFactory {
+        final InetAddress expected;
+        final int mapped;
+        volatile int created;
+        MappingFactory(InetAddress expected, int mapped) { this.expected = expected; this.mapped = mapped; }
+        @Override public Socket createSocket() {
+            created++;
+            check(mapped > 0);
+            return new Socket() {
+                @Override public void connect(SocketAddress endpoint, int timeout) throws IOException {
+                    check(endpoint instanceof InetSocketAddress address && address.getPort() == 443 && expected.equals(address.getAddress()));
+                    super.connect(new InetSocketAddress(expected, mapped), timeout);
+                }
+            };
+        }
+        @Override public Socket createSocket(String host, int port) { throw new AssertionError(); }
+        @Override public Socket createSocket(String host, int port, InetAddress local, int localPort) { throw new AssertionError(); }
+        @Override public Socket createSocket(InetAddress host, int port) { throw new AssertionError(); }
+        @Override public Socket createSocket(InetAddress host, int port, InetAddress local, int localPort) { throw new AssertionError(); }
     }
 
     private void composedIdleAndRetirement() throws Exception {
