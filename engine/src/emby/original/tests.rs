@@ -382,6 +382,17 @@ fn target(client: &Client) -> DirectAudio {
     }
 }
 
+fn selection(client: &Client, metadata: Value) -> Selection {
+    let target = target(client);
+    let fields = serde_json::from_value::<OriginalDetail>(metadata)
+        .unwrap()
+        .validate(client, &target)
+        .unwrap();
+    let variant = fields.variant.clone();
+    let stream = fields.stream;
+    Selection::new(Observation { target, fields }, &variant, stream).unwrap()
+}
+
 fn wave(frames: u32) -> Vec<u8> {
     let bytes = frames * 4;
     let mut wave = Vec::with_capacity(44 + bytes as usize);
@@ -450,26 +461,58 @@ async fn original_transfer_exact_seven_gets_and_pcm() {
     let _test = TEST_SLOT.lock().await;
     let server = Server::new().await;
     let client = server.client();
-    let target = target(&client);
     let body = wave(960_000);
     let mut meta = original();
     meta["RunTimeTicks"] = json!(200_000_000);
     meta["MediaSources"][0]["RunTimeTicks"] = json!(200_000_000);
     meta["MediaSources"][0]["Size"] = json!(body.len());
+    let target = target(&client);
+    let (fields, ()) = tokio::join!(
+        client.original_fields(&target),
+        server.observation(meta.clone())
+    );
+    let selected = Selection::new(
+        Observation {
+            target,
+            fields: fields.unwrap(),
+        },
+        &Id::new("variant").unwrap(),
+        0,
+    )
+    .unwrap();
     let (result, ()) = tokio::join!(
-        client.qualify_original_audio(
-            &target,
+        client.prepare_selected_original(selected, Instant::now() + BUDGET, std::future::pending()),
+        async {
+            server.observation(meta.clone()).await;
+            audio(&server, &body).await;
+            server.observation(meta.clone()).await;
+        }
+    );
+    let lease = result.unwrap();
+    let other = server.client();
+    assert_eq!(
+        other
+            .prepare_selected_original(
+                selection(&other, meta.clone()),
+                Instant::now() + BUDGET,
+                std::future::pending()
+            )
+            .await
+            .err(),
+        Some(Error::Busy)
+    );
+    server.assert_idle().await;
+    let (used, ()) = tokio::join!(
+        lease.with_checked_wave(
+            &client,
             Instant::now() + BUDGET,
             std::future::pending(),
             check_pcm
         ),
-        async {
-            server.observation(meta.clone()).await;
-            audio(&server, &body).await;
-            server.observation(meta).await;
-        }
+        server.observation(meta)
     );
-    assert_eq!(result, Ok(()));
+    assert_eq!(used, Ok(()));
+    assert!(ACTIVE.try_acquire().is_ok());
     server.assert_idle().await;
 }
 
@@ -478,7 +521,6 @@ async fn original_transfer_rejects_framing_decode_and_post_body_revocation() {
     let _test = TEST_SLOT.lock().await;
     let server = Server::new().await;
     let client = server.client();
-    let target = target(&client);
     let body = wave(48_000);
     let mut wrong_frames = body.clone();
     // Keep same length and a valid RIFF: convert last 16 bytes into one
@@ -535,11 +577,10 @@ async fn original_transfer_rejects_framing_decode_and_post_body_revocation() {
         ("200 OK", mime, body.len(), &wrong_frames, Error::Malformed),
     ] {
         let (result, ()) = tokio::join!(
-            client.qualify_original_audio(
-                &target,
+            client.prepare_selected_original(
+                selection(&client, original()),
                 Instant::now() + BUDGET,
-                std::future::pending(),
-                |_| panic!("invalid response reached PCM probe")
+                std::future::pending()
             ),
             async {
                 server.observation(original()).await;
@@ -553,15 +594,14 @@ async fn original_transfer_rejects_framing_decode_and_post_body_revocation() {
                 .await;
             }
         );
-        assert_eq!(result, Err(error), "{status} {headers} {length}");
+        assert_eq!(result.err(), Some(error), "{status} {headers} {length}");
         server.assert_idle().await;
     }
     let (result, ()) = tokio::join!(
-        client.qualify_original_audio(
-            &target,
+        client.prepare_selected_original(
+            selection(&client, original()),
             Instant::now() + BUDGET,
-            std::future::pending(),
-            check_pcm
+            std::future::pending()
         ),
         async {
             server.observation(original()).await;
@@ -570,15 +610,14 @@ async fn original_transfer_rejects_framing_decode_and_post_body_revocation() {
             server.views(false).await;
         }
     );
-    assert_eq!(result, Err(Error::Scope));
+    assert_eq!(result.err(), Some(Error::Scope));
     server.assert_idle().await;
 
     let (result, ()) = tokio::join!(
-        client.qualify_original_audio(
-            &target,
+        client.prepare_selected_original(
+            selection(&client, original()),
             Instant::now() + BUDGET,
-            std::future::pending(),
-            check_pcm
+            std::future::pending()
         ),
         async {
             server.observation(original()).await;
@@ -588,7 +627,7 @@ async fn original_transfer_rejects_framing_decode_and_post_body_revocation() {
             server.observation(changed).await;
         }
     );
-    assert_eq!(result, Err(Error::CatalogChanged));
+    assert_eq!(result.err(), Some(Error::CatalogChanged));
     server.assert_idle().await;
 }
 
@@ -598,41 +637,29 @@ async fn original_transfer_cancels_mid_body_and_uses_absolute_deadline() {
     let server = Server::new().await;
     let client = server.client();
     let other = server.client();
-    let target = target(&client);
     let (cancel, revoked) = tokio::sync::oneshot::channel();
     let (result, ()) = tokio::join!(
-        client.qualify_original_audio(
-            &target,
+        client.prepare_selected_original(
+            selection(&client, original()),
             Instant::now() + BUDGET,
             async {
                 let _ = revoked.await;
-            },
-            |_| panic!("cancelled body decoded")
+            }
         ),
         async {
             server.observation(original()).await;
             let mut socket = server.accept_audio().await;
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 192044\r\nContent-Type: audio/wav\r\n\r\nRIF").await.unwrap();
-            let other_target = DirectAudio {
-                root: ItemRef {
-                    scope: other.scope.clone(),
-                    ..target.root.clone()
-                },
-                item: ItemRef {
-                    scope: other.scope.clone(),
-                    ..target.item.clone()
-                },
-            };
             assert_eq!(
                 other
-                    .qualify_original_audio(
-                        &other_target,
+                    .prepare_selected_original(
+                        selection(&other, original()),
                         Instant::now() + BUDGET,
-                        std::future::pending(),
-                        |_| {}
+                        std::future::pending()
                     )
-                    .await,
-                Err(Error::Busy)
+                    .await
+                    .err(),
+                Some(Error::Busy)
             );
             cancel.send(()).unwrap();
             let eof = tokio::time::timeout(Duration::from_secs(1), socket.read_u8())
@@ -641,12 +668,19 @@ async fn original_transfer_cancels_mid_body_and_uses_absolute_deadline() {
             assert!(eof.is_err());
         }
     );
-    assert_eq!(result, Err(Error::Transport(url_source::Error::Revoked)));
+    assert_eq!(
+        result.err(),
+        Some(Error::Transport(url_source::Error::Revoked))
+    );
     server.assert_idle().await;
 
     let deadline = Instant::now() + Duration::from_millis(350);
     let (result, ()) = tokio::join!(
-        client.qualify_original_audio(&target, deadline, std::future::pending(), check_pcm),
+        client.prepare_selected_original(
+            selection(&client, original()),
+            deadline,
+            std::future::pending()
+        ),
         async {
             server.observation(original()).await;
             audio(&server, &wave(48_000)).await;
@@ -657,7 +691,138 @@ async fn original_transfer_cancels_mid_body_and_uses_absolute_deadline() {
             assert!(eof.is_err());
         }
     );
-    assert_eq!(result, Err(Error::Transport(url_source::Error::Timeout)));
+    assert_eq!(
+        result.err(),
+        Some(Error::Transport(url_source::Error::Timeout))
+    );
     assert!(Instant::now() >= deadline);
+    server.assert_idle().await;
+}
+
+#[tokio::test]
+async fn original_selection_rejects_foreign_and_stale_before_body() {
+    let _test = TEST_SLOT.lock().await;
+    let server = Server::new().await;
+    let client = server.client();
+    let other = server.client();
+    let selected = selection(&client, original());
+    assert_eq!(
+        Selection::new(selected.0, &Id::new("different-variant").unwrap(), 1).err(),
+        Some(Error::Scope)
+    );
+    let selected = selection(&client, original());
+    let variant = selected.0.fields.variant.clone();
+    assert_eq!(
+        Selection::new(selected.0, &variant, 42).err(),
+        Some(Error::Scope)
+    );
+    assert_eq!(
+        other
+            .prepare_selected_original(
+                selection(&client, original()),
+                Instant::now() + BUDGET,
+                std::future::pending()
+            )
+            .await
+            .err(),
+        Some(Error::Scope)
+    );
+    server.assert_idle().await;
+    let mut changed = original();
+    changed["Etag"] = json!("revision-2");
+    let (result, ()) = tokio::join!(
+        client.prepare_selected_original(
+            selection(&client, original()),
+            Instant::now() + BUDGET,
+            std::future::pending()
+        ),
+        server.observation(changed)
+    );
+    assert_eq!(result.err(), Some(Error::CatalogChanged));
+    server.assert_idle().await;
+}
+
+#[tokio::test]
+async fn original_lease_retires_on_failure_or_drop_without_refetch() {
+    let _test = TEST_SLOT.lock().await;
+    let server = Server::new().await;
+    let client = server.client();
+    let other = server.client();
+    let timeout = Error::Transport(url_source::Error::Timeout);
+    for failure in [
+        Error::CatalogChanged,
+        Error::Scope,
+        timeout,
+        Error::Unauthorized,
+    ] {
+        let (result, ()) = tokio::join!(
+            client.prepare_selected_original(
+                selection(&client, original()),
+                Instant::now() + BUDGET,
+                std::future::pending()
+            ),
+            async {
+                server.observation(original()).await;
+                audio(&server, &wave(48_000)).await;
+                server.observation(original()).await;
+            }
+        );
+        let lease = result.unwrap();
+        assert!(ACTIVE.try_acquire().is_err());
+        let deadline = if failure == timeout {
+            Instant::now()
+        } else {
+            Instant::now() + BUDGET
+        };
+        let (result, ()) = tokio::join!(
+            lease.with_checked_wave(
+                if failure == Error::Scope {
+                    &other
+                } else {
+                    &client
+                },
+                deadline,
+                std::future::pending(),
+                |_| panic!("failed authorization exposed bytes")
+            ),
+            async {
+                if failure == Error::CatalogChanged {
+                    let mut changed = original();
+                    changed["Etag"] = json!("revision-2");
+                    server.observation(changed).await;
+                } else if failure == Error::Unauthorized {
+                    server.identity().await;
+                    let mut socket = server
+                        .accept(
+                            "/emby/Users/user/Views",
+                            &[("IncludeExternalContent", "false")],
+                        )
+                        .await;
+                    write_reply(&mut socket, "401 Unauthorized", "", 0, &[]).await;
+                }
+            }
+        );
+        assert_eq!(result, Err(failure));
+        assert!(ACTIVE.try_acquire().is_ok());
+        server.assert_idle().await;
+    }
+    assert_eq!(client.enter().err(), Some(Error::Unauthorized));
+
+    let (result, ()) = tokio::join!(
+        other.prepare_selected_original(
+            selection(&other, original()),
+            Instant::now() + BUDGET,
+            std::future::pending()
+        ),
+        async {
+            server.observation(original()).await;
+            audio(&server, &wave(48_000)).await;
+            server.observation(original()).await;
+        }
+    );
+    let lease = result.unwrap();
+    assert!(ACTIVE.try_acquire().is_err());
+    drop(lease);
+    assert!(ACTIVE.try_acquire().is_ok());
     server.assert_idle().await;
 }
