@@ -55,7 +55,9 @@ class Decisions(unittest.TestCase):
 
     @staticmethod
     def observe(turn, operation, result, *, retry_at=None):
-        return turn.reconcile(operation, lambda op: state.Observation(op, result, HEX, retry_at))
+        # These tests exercise the coordinator's state machine in isolation;
+        # test_quarantine covers the public receiver dispatch boundary.
+        return turn._reconcile(operation, lambda op: state.Observation(op, result, HEX, retry_at))
 
     def finish(self, turn, candidate):
         version = candidate[0].version

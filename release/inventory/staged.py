@@ -82,13 +82,24 @@ class Stage:
             gate.require(len(blob) == size, "short stage document")
             return blob
 
-    def payload(self, name, expected, limit, buffer):
+    @contextmanager
+    def payload_reader(self, name, expected, limit):
+        """Yield one pinned descriptor; byte consumers must verify before commit."""
+        gate.require(gate.match(gate.HEX, expected), "invalid stage payload digest")
+        with self.file(name, limit) as source:
+            yield source
+        gate.require(fingerprint(self.stat(name)) == self.files[name], "stage file replaced during read")
+
+    def payload(self, name, expected, limit, buffer, *, write=None):
         digest = hashlib.sha256()
-        with self.file(name, limit) as (stream, size):
+        with self.payload_reader(name, expected, limit) as (stream, size):
             while size:
                 count = stream.readinto(buffer[:size])
                 gate.require(count, "short stage payload")
-                digest.update(buffer[:count])
+                chunk = buffer[:count]
+                digest.update(chunk)
+                if write is not None:
+                    write(chunk)
                 size -= count
         gate.require(digest.hexdigest() == expected, f"stage digest mismatch: {name}")
 

@@ -30,7 +30,7 @@ PY
 
 python3 -B -m unittest -v release.test_android release.test_versions
 python3 -B -m unittest -v release.authority.test_policy
-python3 -B -m unittest -v release.recovery.test_state
+python3 -B -m unittest -v release.recovery.test_state release.recovery.test_quarantine
 python3 -B -m unittest -v release.inventory.test_preflight release.inventory.test_staged
 python3 -B -m unittest -v release.rights.test_engine release.rights.test_link
 python3 -B -m unittest discover -s cloud/cost -v

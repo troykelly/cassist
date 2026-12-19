@@ -19,6 +19,8 @@ from release.authority.policy import VerifiedRelease
 from release.inventory import preflight as gate
 from release.versions import Version
 
+from .quarantine import ReceiverQuarantine, StageDispatch, TARGET, _StageRequest
+
 _APPLICATION_ID = 0x43535244  # CSRD: cassist release decision
 _SCHEMA = 2
 _TERMINAL = ('complete', 'restored', 'superseded')
@@ -351,7 +353,54 @@ class _Delivery:
             _audit(db, seq, 'intent', target, phase)
             return _operation(db, seq, binding, target, phase)
 
+    def dispatch_receiver_stage(self, operation: Operation, source: Path,
+                                quarantine: ReceiverQuarantine) -> StageDispatch:
+        """One lease-bound, local-only action for the admitted receiver stage."""
+        self._live()
+        _check(type(quarantine) is ReceiverQuarantine and isinstance(operation, Operation)
+               and operation.phase == 'stage' and operation.target.name == TARGET,
+               'only the receiver quarantine stage is supported')
+        version = Version.parse(operation.binding.version)
+        with self._store._transaction('ro') as db:
+            _require_no_admission(db)
+            seq, binding, decision, _ = _release(db, version)
+            pending = _pending(db, seq)
+            _check(pending and operation == _operation(db, seq, binding, *pending[:2]),
+                   'operation is not current')
+            manifest, = db.execute('SELECT manifest FROM releases WHERE seq = ?', (seq,)).fetchone()
+        _check(gate.sha(manifest) == binding.manifest_sha256, 'admitted manifest digest changed')
+        row = gate.decode(manifest, 'manifest')['targets'][TARGET]
+        request = _StageRequest(operation, row['artifacts']['receiver-code'],
+                                row['infrastructure_plans']['receiver-registration'])
+        with quarantine._open() as local:
+            # Pin the sink before reconciliation. Using an empty replacement or
+            # a different directory after a crash could otherwise hide an effect.
+            with self._store._transaction() as db:
+                _require_no_admission(db)
+                _check(_release(db, version)[:3] == (seq, binding, decision) and _pending(db, seq) == pending,
+                       'decision changed before receiver inspection')
+                sink = local.identity()
+                row = db.execute("SELECT evidence_sha256 FROM audit WHERE release = ? AND event = 'receiver-sink'",
+                                 (seq,)).fetchone()
+                _check(row in (None, (sink,)), 'receiver quarantine root changed')
+                if row is None:
+                    _audit(db, seq, 'receiver-sink', operation.target.name, operation.phase, sink)
+            permit = self._reconcile(operation, lambda _: local.inspect(
+                request, stopped=decision in ('rollback', 'forward')))
+            if permit is None:
+                return StageDispatch.NO_DISPATCH
+            # Nothing exports this permit or holds it across a lease boundary.
+            # A successful submit is intentionally not a checkpoint.
+            self._read(local.submit, request, source)
+            return StageDispatch.SUBMITTED
+
     def reconcile(self, operation: Operation, inspect: Callable[[Operation], Observation]) -> Permit | None:
+        """Evaluate external observations; receiver staging uses the sealed dispatch path."""
+        _check(not (isinstance(operation, Operation) and operation.phase == 'stage'
+                    and operation.target.name == TARGET), 'use the verified receiver stage dispatcher')
+        return self._reconcile(operation, inspect)
+
+    def _reconcile(self, operation: Operation, inspect: Callable[[Operation], Observation]) -> Permit | None:
         """Read remote state now, then commit its disposition before issuing a permit."""
         self._live()
         _check(isinstance(operation, Operation), 'expected an operation')

@@ -108,6 +108,12 @@ use, under external coordination. Descriptor-relative opens and identity/metadat
 checks detect file changes without following links, but do not lock producers,
 defend against a privileged filesystem writer or attest later reads.
 
+The [local quarantine adapter](../recovery/README.md#receiver-quarantine)
+rehashes its two manifest-pinned receiver inputs using the descriptor actually
+consumed. Its copy sink is unpublished until digest and identity checks finish;
+a callback can receive bytes before verification succeeds. This narrow
+consumption step does not replace the whole-tree gate or the admission decision.
+
 The gate bounds the stage to 2,048 files and 64 GiB total, with 8 GiB per payload,
 64 MiB per report and the document/record limits above. It streams payload and
 report bytes with one reusable 1 MiB buffer; JSON documents are separately size
