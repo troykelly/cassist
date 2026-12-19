@@ -408,11 +408,12 @@ class DebugApk(unittest.TestCase):
 
         def refusal(blob):
             with self.assertRaises(d.Refused) as result:
-                d.dex_classes(bytes(blob), synthetic=True, originals=set(owners))
+                d.dex_classes(bytes(blob), synthetic=True, originals=set(owners),
+                              nest_hosts={owner: owner for owner in owners})
             return str(result.exception)
 
         self.assertEqual(refusal(payload), 'unexpected dex class [DEX_LOCAL_DESCRIPTOR_POLICY=1, '
-                         'DEX_NEST_MARKER_OWNED_PUBLIC_FINAL_SYNTHETIC_EMPTY=2, DEX_NEST_MARKER_UNANCHORED=1]')
+                         'DEX_NEST_MARKER_UNANCHORED=1, DEX_NEST_MARKER_UNPROVEN=3]')
         for offset, value, label in ((4, 0x1001, 'FLAGS_OTHER'), (8, 0, 'SUPER_OTHER'),
                                      (12, 1, 'NOT_EMPTY'), (20, 1, 'NOT_EMPTY'),
                                      (24, 1, 'NOT_EMPTY'), (28, 1, 'NOT_EMPTY')):
@@ -443,14 +444,23 @@ class DebugApk(unittest.TestCase):
         def utf(s):
             return b'\x01' + struct.pack('>H', len(s)) + s.encode('ascii')
 
-        prefix = b'\xca\xfe\xba\xbe' + struct.pack('>HHH', 0, 61, 6)
-        pool = utf(member) + b'\x07\x00\x01' + utf(CORE) + b'\x07\x00\x03' + utf('NestHost')
-        metadata = struct.pack('>7H', 1, 2, 0, 0, 0, 0, 1) + struct.pack('>HIH', 5, 2, 4)
-        self.assertEqual(d.classfile_nest_host(prefix + pool + metadata, member), CORE)
+        prefix = b'\xca\xfe\xba\xbe' + struct.pack('>HHH', 0, 61, 9)
+        pool = (utf(member) + b'\x07\x00\x01' + utf(CORE) + b'\x07\x00\x03' + utf('NestHost')
+                + utf('NestMembers') + utf('<init>') + utf('(I)V'))
+        metadata = struct.pack('>11H', 1, 2, 0, 0, 0, 1, 2, 7, 8, 0, 1) + struct.pack('>HIH', 5, 2, 4)
+        host_metadata = struct.pack('>7H', 1, 4, 0, 0, 0, 0, 1) + struct.pack('>HIHH', 6, 4, 1, 2)
+        parsed_member = d.classfile_nest(prefix + pool + metadata, member)
+        parsed_host = d.classfile_nest(prefix + pool + host_metadata, CORE)
+        self.assertEqual(parsed_member, (CORE, set(), {b'(I)V'}))
+        self.assertEqual(parsed_host, (None, {member}, set()))
+        self.assertEqual(d.validated_nest_hosts({CORE: parsed_host, member: parsed_member}),
+                         {CORE: CORE, member: CORE})
         with self.assertRaises(d.Refused):
-            d.classfile_nest_host(prefix + pool + metadata, CORE)
+            d.validated_nest_hosts({CORE: (None, set(), set()), member: (CORE, set(), set())})
         with self.assertRaises(d.Refused):
-            d.classfile_nest_host((prefix + pool + metadata)[:-1], member)
+            d.classfile_nest(prefix + pool + metadata, CORE)
+        with self.assertRaises(d.Refused):
+            d.classfile_nest((prefix + pool + metadata)[:-1], member)
 
     def test_dex_marker_needs_actual_matching_constructor_definitions(self):
         member = CORE + '$Member'
@@ -490,17 +500,41 @@ class DebugApk(unittest.TestCase):
         struct.pack_into('<I', blob, classes + 32 + 24, class_data)
         struct.pack_into('<I', blob, 32, len(blob))
 
-        def check(expected, hosts):
-            with self.assertRaisesRegex(d.Refused, expected):
-                d.dex_classes(bytes(blob), synthetic=True, originals={CORE, member}, nest_hosts=hosts)
+        def check(hosts, private=None, accepted=False):
+            if private is None:
+                private = {member: {b'(I)V'}}
+            for synthetic in (True, False):
+                kwargs = dict(synthetic=synthetic, originals={CORE, member}, nest_hosts=hosts,
+                              private_ctors=private)
+                if accepted:
+                    self.assertEqual(d.dex_classes(bytes(blob), **kwargs), {CORE, member, CORE + '-IA'})
+                else:
+                    expected = r'\bDEX_NEST_MARKER_UNPROVEN=1\b' if synthetic else '^unexpected dex class$'
+                    with self.assertRaisesRegex(d.Refused, expected):
+                        d.dex_classes(bytes(blob), **kwargs)
 
         hosts = {CORE: CORE, member: CORE}
-        check('DEX_NEST_MARKER_BRIDGE_SIGNATURE_MATCH=1', hosts)
-        check('DEX_NEST_MARKER_BRIDGE_SIGNATURE_MATCH=0', {CORE: CORE})
+        check(hosts, accepted=True)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'fixture.apk'
+            with ZipFile(path, 'w') as apk:
+                apk.writestr('AndroidManifest.xml', b'synthetic placeholder')
+                apk.writestr('classes.dex', bytes(blob))
+            self.assertEqual(d.verify_inventory(path, {CORE, member}, expected_dex=bytes(blob),
+                                                nest_hosts=hosts, private_ctors={member: {b'(I)V'}}), (3, False))
+        check({CORE: CORE})
+        check({CORE: CORE, member: member})
+        check(hosts, private={member: {b'(J)V'}, CORE: {b'(I)V'}})
+        for field, wrong in ((4, 0x1001), (8, 0), (12, 1), (20, 1), (24, 1), (28, 1)):
+            offset = classes + 64 + field
+            before, = struct.unpack_from('<I', blob, offset)
+            struct.pack_into('<I', blob, offset, wrong)
+            check(hosts)
+            struct.pack_into('<I', blob, offset, before)
         struct.pack_into('<H', blob, bridge_args + 4, 3)
-        check('DEX_NEST_MARKER_BRIDGE_SIGNATURE_MATCH=0', hosts)
+        check(hosts)
         struct.pack_into('<I', blob, classes + 32 + 24, 0)
-        check('DEX_NEST_MARKER_BRIDGE_SIGNATURE_MATCH=0', hosts)
+        check(hosts)
 
     def test_signature_requires_the_one_fresh_certificate(self):
         d.verify_signature(S, CERT)

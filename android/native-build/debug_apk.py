@@ -289,8 +289,8 @@ def dex_helper_category(name, originals):
             if _DEX_LOCAL_SYNTHETIC.fullmatch(f'L{name};'.encode('ascii')) else 'DEX_UNANCHORED_HELPER')
 
 
-def classfile_nest_host(data, expected):
-    """Read javac's this_class and NestHost; never infer a nest from '$'."""
+def classfile_nest(data, expected):
+    """Read actual javac class identity, nest metadata and private constructors."""
     at = 0
 
     def read(size):
@@ -338,22 +338,49 @@ def classfile_nest_host(data, expected):
     require(class_name(number(2)) == expected, 'javac class name differs from archive path')
     read(2)
     read(number(2) * 2)
-    for _ in range(2):
+    private = set()
+    for methods in (False, True):
         for _ in range(number(2)):
-            read(6)
+            flags, name, descriptor = number(2), number(2), number(2)
+            if methods and flags & 2 and strings.get(name) == b'<init>':
+                value = strings.get(descriptor)
+                require(value is not None and len(value) <= 4096 and value.startswith(b'(') and value.endswith(b')V'),
+                        'invalid javac constructor metadata')
+                private.add(value)
             for _ in attributes():
                 pass
     host = None
+    members = None
     for tag, value in attributes():
         if tag == b'NestHost':
             require(host is None and len(value) == 2, 'invalid javac nest metadata')
             host = class_name(int.from_bytes(value, 'big'))
             require(host != expected, 'invalid javac nest metadata')
+        elif tag == b'NestMembers':
+            require(members is None and len(value) >= 2, 'invalid javac nest metadata')
+            count = int.from_bytes(value[:2], 'big')
+            require(len(value) == 2 + 2 * count, 'invalid javac nest metadata')
+            members = {class_name(index) for index in struct.unpack_from(f'>{count}H', value, 2)}
+            require(len(members) == count and expected not in members, 'invalid javac nest metadata')
     require(at == len(data), 'invalid javac nest metadata')
-    return host
+    require(host is None or members is None, 'invalid javac nest metadata')
+    return host, members or set(), private
 
 
-def dex_classes(data, *, synthetic=False, originals=(), nest_hosts=None):
+def validated_nest_hosts(metadata):
+    hosts = {}
+    for name, (host, members, _) in metadata.items():
+        if host is not None:
+            require(host in metadata and name in metadata[host][1], 'invalid javac nest ownership')
+            hosts[name] = host
+        if members:
+            require(all(member in metadata and metadata[member][0] == name for member in members),
+                    'invalid javac nest ownership')
+            hosts[name] = name
+    return hosts
+
+
+def dex_classes(data, *, synthetic=False, originals=(), nest_hosts=None, private_ctors=None):
     """Read bounded DEX class definitions, not strings that only look like classes."""
     require(len(data) >= 112 and re.fullmatch(rb'dex\n0[0-9]{2}\0', data[:8]), 'invalid dex header')
     require(struct.unpack_from('<III', data, 32) == (len(data), 112, 0x12345678), 'invalid dex bounds')
@@ -408,6 +435,7 @@ def dex_classes(data, *, synthetic=False, originals=(), nest_hosts=None):
         method_count, method_off = table(88, 8)
         require(proto_off % 4 == 0 and method_off % 4 == 0, 'invalid dex constructor table')
         proto_cache = {}
+        descriptor_cache = {}
 
         def parameters(proto):
             if proto not in proto_cache:
@@ -465,6 +493,8 @@ def dex_classes(data, *, synthetic=False, originals=(), nest_hosts=None):
         result = set()
         total_steps = 0
         for holder, entry in nest_defs.items():
+            if holder not in originals or not private_ctors or not private_ctors.get(holder):
+                continue
             host = nest_hosts[holder]
             marker_idx = marker_types.get(f'L{host}-IA;'.encode('ascii'))
             if marker_idx is None:
@@ -486,7 +516,19 @@ def dex_classes(data, *, synthetic=False, originals=(), nest_hosts=None):
                 require(0 < insns <= (len(data) - code - 16) // 2, 'invalid dex constructor code')
                 args = parameters(proto)
                 if flags == 0x10002:
-                    private.add(args)
+                    if private_ctors is not None:
+                        parts = []
+                        size = 0
+                        for type_idx in args:
+                            if type_idx not in descriptor_cache:
+                                descriptor_cache[type_idx] = type_descriptor(type_idx)
+                            value = descriptor_cache[type_idx]
+                            size += len(value)
+                            if size > 4093:
+                                break
+                            parts.append(value)
+                        if size <= 4093 and b'(' + b''.join(parts) + b')V' in private_ctors.get(holder, ()):
+                            private.add(args)
                 elif args and args[-1] == marker_idx:
                     bridges.append(args[:-1])
             if any(params in private for params in bridges):
@@ -495,13 +537,14 @@ def dex_classes(data, *, synthetic=False, originals=(), nest_hosts=None):
 
     def marker_category(entry, descriptor, defined):
         # Source-reviewed D8 fixed nest-constructor marker. These comparisons
-        # identify shape only: they do not establish producer provenance or
-        # permit the definition. All compared owners came from javac outputs.
+        # identify shape only: acceptance also requires a same-nest pair.
         owner = descriptor[1:-4].decode('ascii')
         if owner not in originals:
             return 'DEX_NEST_MARKER_UNANCHORED'
         if b'L' + descriptor[1:-4] + b';' not in defined:
             return 'DEX_NEST_MARKER_OWNER_MISSING'
+        if not nest_hosts or nest_hosts.get(owner) != owner:
+            return 'DEX_NEST_MARKER_HOST_UNPROVEN'
         flags, super_idx, interfaces, _, annotations, class_data, static_values = struct.unpack_from(
             '<7I', data, entry + 4)
         if flags != 0x1011:
@@ -522,27 +565,39 @@ def dex_classes(data, *, synthetic=False, originals=(), nest_hosts=None):
         type_idx = index(base, tc)
         descriptor = type_descriptor(type_idx)
         if not _DEX_LOCAL_CLASS.fullmatch(descriptor):
-            if not synthetic:
-                dex_refusal('unexpected dex class', 'DEX_DESCRIPTOR_SHAPE', synthetic)
             if re.fullmatch(rb'Lapp/cassist/android/[A-Za-z0-9_$]+-IA;', descriptor):
                 rejected_markers.append((base, descriptor))
                 marker_types[descriptor] = type_idx
             else:
+                if not synthetic:
+                    raise Refused('unexpected dex class')
                 rejected[dex_descriptor_category(descriptor)] += 1
-        elif synthetic and nest_hosts:
+        elif nest_hosts:
             owner = descriptor[1:-1].decode('ascii')
             if owner in nest_hosts:
                 nest_defs[owner] = base
         if descriptor in classes:
             dex_refusal('unexpected dex class', 'DEX_DUPLICATE_DEFINITION', synthetic)
         classes.add(descriptor)
+    proven_shapes = set()
     for entry, descriptor in rejected_markers:
-        rejected[marker_category(entry, descriptor, classes)] += 1
+        category = marker_category(entry, descriptor, classes)
+        if category == 'DEX_NEST_MARKER_OWNED_PUBLIC_FINAL_SYNTHETIC_EMPTY':
+            proven_shapes.add(marker_types[descriptor])
+        else:
+            rejected[category] += 1
+    matched = set()
+    if proven_shapes and private_ctors and any(private_ctors.get(holder) for holder in nest_defs):
+        try:
+            matched = constructor_pairs()
+        except Refused:
+            dex_refusal('unexpected dex class', 'DEX_NEST_CONSTRUCTOR_METADATA_INVALID', synthetic)
+    approved = proven_shapes & matched
+    if approved != set(marker_types.values()):
+        rejected['DEX_NEST_MARKER_UNPROVEN'] = len(marker_types) - len(approved)
     if rejected:
-        if marker_types and nest_hosts is not None:
-            pairs = len(constructor_pairs()) if nest_defs else 0
-            rejected['DEX_NEST_MARKER_BRIDGE_SIGNATURE_MATCH'] = pairs
-            rejected['DEX_NEST_MARKER_BRIDGE_SIGNATURE_UNPROVEN'] = len(marker_types) - pairs
+        if not synthetic:
+            raise Refused('unexpected dex class')
         local = {d[1:-1].decode('ascii') for d in classes if _DEX_LOCAL_CLASS.fullmatch(d)}
         if originals:
             missing = originals - local
@@ -559,7 +614,7 @@ def dex_classes(data, *, synthetic=False, originals=(), nest_hosts=None):
     return {d[1:-1].decode('ascii') for d in classes}
 
 
-def verify_inventory(path, originals, *, synthetic=False, expected_dex=None, nest_hosts=None):
+def verify_inventory(path, originals, *, synthetic=False, expected_dex=None, nest_hosts=None, private_ctors=None):
     with ZipFile(path) as apk:
         infos = apk.infolist()
         names = {i.filename for i in infos}
@@ -569,12 +624,16 @@ def verify_inventory(path, originals, *, synthetic=False, expected_dex=None, nes
         require(all(not i.flag_bits & 1 and 0 < i.file_size <= 16 * 1024**2 for i in infos), 'invalid APK entry size')
         data = apk.read('classes.dex')
         require(expected_dex is None or data == expected_dex, 'DEX bytes changed during APK assembly')
-        classes = dex_classes(data, synthetic=synthetic, originals=originals, nest_hosts=nest_hosts)
+        classes = dex_classes(data, synthetic=synthetic, originals=originals, nest_hosts=nest_hosts,
+                              private_ctors=private_ctors)
     if not originals or not originals <= classes:
         dex_refusal('missing compiled class in dex', 'DEX_MISSING_ORIGINAL', synthetic)
     # The only additional class definitions allowed are D8-generated helpers
     # associated with an original class, not arbitrary implementation classes.
     for name in sorted(classes - originals):
+        # Only dex_classes can return a -IA name, after per-marker validation.
+        if name.endswith('-IA'):
+            continue
         category = dex_helper_category(name, originals)
         if category:
             dex_refusal('unexpected dex helper', category, synthetic)
@@ -771,29 +830,22 @@ def build(args, expected):
                          ('-source', 17, '-target', 17, '--system', image, '-proc:none', '-encoding', 'UTF-8',
                           '-classpath', platform, '-d', classes, *sources), synthetic=args.synthetic)
             originals = set()
-            nest_hosts = {} if args.synthetic and expected == SYNTHETIC else None
+            nest_metadata = {}
             with ZipFile(jar, 'x') as packed:
                 for compiled in sorted(classes.glob('**/*.class')):
                     rel = compiled.relative_to(classes).as_posix()
                     require(rel.startswith(NAMESPACE), 'unexpected compiled namespace')
                     name = rel.removesuffix('.class')
                     originals.add(name)
-                    if nest_hosts is None:
-                        packed.write(compiled, rel)
-                        continue
                     require(compiled.is_file() and not compiled.is_symlink(), 'invalid javac output')
                     with compiled.open('rb') as stream:
                         data = stream.read(1024**2 + 1)
                     require(0 < len(data) <= 1024**2, 'invalid javac output size')
-                    host = classfile_nest_host(data, name)
-                    if host is not None:
-                        nest_hosts[name] = host
+                    nest_metadata[name] = classfile_nest(data, name)
                     packed.writestr(rel, data)
             require(originals, 'no compiled classes')
-            if nest_hosts is not None:
-                for host in set(nest_hosts.values()):
-                    require(host in originals and host not in nest_hosts, 'invalid javac nest ownership')
-                    nest_hosts[host] = host
+            nest_hosts = validated_nest_hosts(nest_metadata)
+            private_ctors = {name: metadata[2] for name, metadata in nest_metadata.items()}
             invoke('d8', '--debug', '--min-api', API, '--lib', platform, '--output', dex, jar, phase='Android dexing')
             require({p.name for p in dex.iterdir()} == {'classes.dex'}, 'unexpected dex output')
             dex_file = dex / 'classes.dex'
@@ -835,7 +887,8 @@ def build(args, expected):
                     sha256(image / 'lib/jrt-fs.jar') == toolchain_digests['jrt-fs.jar'],
                     'Android system image changed during build')
             count, has_resources = verify_inventory(apk, originals, synthetic=args.synthetic and expected == SYNTHETIC,
-                                                    expected_dex=dex_bytes, nest_hosts=nest_hosts)
+                                                    expected_dex=dex_bytes, nest_hosts=nest_hosts,
+                                                    private_ctors=private_ctors)
             if has_resources:
                 resource_dump = invoke('aapt2', 'dump', 'resources', apk, phase='APK resource verification')
                 verify_empty_resources(expected, resource_dump)

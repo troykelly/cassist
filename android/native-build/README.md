@@ -72,14 +72,17 @@ Synthetic DEX refusals may identify a fixed category (for example, descriptor
 encoding, duplicate, or a documented D8 synthetic-name shape). A shape does
 not establish tool origin or allow a class through. No class names, offsets,
 or descriptor bytes appear in the refusal; protected mode omits the category.
-For structurally readable class definitions, the refusal totals all descriptor
-policy failures. The fixed D8 `-IA` candidate is checked against an exact javac
-input owner also present in the DEX, plus the marker's access, superclass and
-empty class definition. In the fixed public lane only, a separate count
-compares actual direct constructor signatures: the javac `NestHost` must
-identify the marker owner and the bridge must have the private constructor's
-parameter list plus that exact marker type. This does not decode bridge
-instructions or establish compiler provenance; the class remains rejected.
+The only dashed class admitted is D8's fixed `-IA` nest-constructor marker.
+Both lanes require the exact javac nest host to be a compiled input and a DEX
+definition. Reciprocal `NestHost`/`NestMembers` attributes in the class files
+packed for D8 establish membership. Each marker must be public, final and
+synthetic, extend `Object`, and have no interfaces, annotations, fields or
+methods. At least one direct constructor pair on a holder in that exact nest
+must match: the original private constructor must have the same parameter
+descriptor as javac emitted, and the synthetic overload must append that
+exact marker type. Extra or unproven definitions still fail closed. This
+check trusts provisioned D8 and does not verify constructor instructions,
+call sites, toolchain authenticity or runtime behaviour.
 See [R8's nest desugaring](https://r8.googlesource.com/r8/+/refs/heads/8.11/src/main/java/com/android/tools/r8/ir/desugar/nest/NestBasedAccessDesugaring.java)
 and [synthetic builder](https://r8.googlesource.com/r8/+/refs/heads/8.11/src/main/java/com/android/tools/r8/synthesis/SyntheticClassBuilder.java).
 The signed APK must contain exactly the
