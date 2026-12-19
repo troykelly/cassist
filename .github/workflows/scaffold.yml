@@ -172,6 +172,7 @@ jobs:
           tools="$sdk/build-tools/36.0.0"
           test -f "$sdk/platforms/android-36/android.jar" || fail 'preinstalled API 36 android.jar missing'
           test -f "$sdk/platforms/android-36/core-for-system-modules.jar" || fail 'preinstalled API 36 core archive missing'
+          test -f "$sdk/platforms/android-36/source.properties" || fail 'preinstalled API 36 metadata missing'
           test -f "$jdk/lib/jrt-fs.jar" || fail 'preinstalled JDK image reader missing'
           if ! test -f "$tools/source.properties" ||
             ! grep -Eq '^Pkg\.Revision[[:space:]]*=[[:space:]]*36\.0\.0[[:space:]]*$' "$tools/source.properties"; then
@@ -194,7 +195,10 @@ jobs:
           cleanup() {
             local rc=$1
             if [[ -e "$scratch/source/.git" ]]; then
-              git worktree remove -- "$scratch/source" || rc=1
+              if ! git worktree remove -- "$scratch/source"; then
+                printf '%s\n' 'Synthetic APK worktree removal failed; retaining scratch for runner disposal.' >&2
+                exit 1
+              fi
             fi
             rm -rf -- "$scratch" || rc=1
             exit "$rc"
@@ -223,6 +227,12 @@ jobs:
                   digest = hashlib.file_digest(apk, 'sha256').hexdigest()
               tool_hashes = receipt['observed_tool_sha256']
               module = receipt['android_system_module']
+              sdk_platform = Path(sys.argv[3]) / 'platforms/android-36'
+              metadata = sdk_platform / 'source.properties'
+              with metadata.open('rb') as stream:
+                  properties = stream.read(16 * 1024 + 1)
+              revisions = [line.partition(b'=')[2].strip() for line in properties.splitlines()
+                           if line.partition(b'=')[0].strip() == b'Pkg.Revision']
               if not (receipt['schema'] == 2 and receipt['commit'] == sys.argv[2]
                       and receipt['purpose'] == 'launcher-free-diagnostic-only' and receipt['api'] == 36
                       and receipt['build_tools'] == '36.0.0' and receipt['apk_sha256'] == digest
@@ -230,18 +240,28 @@ jobs:
                       and receipt['permissions'] == 0 and receipt['components'] == 0
                       and type(receipt['dex_classes']) is int and receipt['dex_classes'] > 0
                       and re.fullmatch(r'javac 17(?:\.[0-9]+)*(?:[-+][a-zA-Z0-9.-]+)?', receipt['jdk'])
-                      and set(module) == {'name', 'classes', 'sha256'} and module['name'] == 'java.base'
+                      and 0 < len(properties) <= 16 * 1024 and len(revisions) == 1
+                      and re.fullmatch(rb'[0-9]{1,6}(?:\.[0-9]{1,6}){0,2}', revisions[0])
+                      and revisions[0].decode('ascii') == receipt['platform_revision']
+                      and set(module) == {'name', 'classes', 'sha256', 'core_archive_bytes', 'image_bytes', 'elapsed_ms'}
+                      and module['name'] == 'java.base'
                       and type(module['classes']) is int and 0 < module['classes'] <= 20_000
+                      and type(module['core_archive_bytes']) is int
+                      and 0 < module['core_archive_bytes'] <= 64 * 1024**2
+                      and module['core_archive_bytes'] == (sdk_platform / 'core-for-system-modules.jar').stat().st_size
+                      and type(module['image_bytes']) is int and 0 < module['image_bytes'] <= 64 * 1024**2
+                      and type(module['elapsed_ms']) is int and 0 <= module['elapsed_ms'] < 300_000
                       and re.fullmatch('[0-9a-f]{64}', module['sha256'])
                       and set(tool_hashes) == {'java', 'javac', 'keytool', 'jmod', 'jlink', 'jimage', 'aapt2', 'd8',
                                                'zipalign', 'apksigner', 'android.jar', 'd8.jar', 'apksigner.jar',
-                                               'core-for-system-modules.jar', 'jrt-fs.jar'}
+                                               'core-for-system-modules.jar', 'jrt-fs.jar', 'platform-source.properties'}
                       and all(re.fullmatch('[0-9a-f]{64}', value)
                               for value in tool_hashes.values())):
                   raise ValueError('unexpected receipt')
               for name, actual in {
-                  'core-for-system-modules.jar': Path(sys.argv[3]) / 'platforms/android-36/core-for-system-modules.jar',
+                  'core-for-system-modules.jar': sdk_platform / 'core-for-system-modules.jar',
                   'jrt-fs.jar': Path(sys.argv[4]) / 'lib/jrt-fs.jar',
+                  'platform-source.properties': metadata,
               }.items():
                   with actual.open('rb') as stream:
                       if hashlib.file_digest(stream, 'sha256').hexdigest() != tool_hashes[name]:
@@ -249,7 +269,8 @@ jobs:
           except (OSError, ValueError, TypeError, KeyError, AttributeError):
               raise SystemExit('Synthetic APK receipt verification failed') from None
           print('Observed preinstalled tools:', json.dumps(tool_hashes, sort_keys=True))
-          print('Verified SDK-derived java.base:', module['classes'], 'classes; SHA-256:', module['sha256'])
+          print('Observed API 36 platform revision:', receipt['platform_revision'])
+          print('Android java.base (class bytes match runner SDK):', json.dumps(module, sort_keys=True))
           print('Synthetic APK SHA-256:', digest, '; compiler:', receipt['jdk'])
           print('Synthetic APK verified: event SHA, API 36, JDK 17, alignment and ephemeral debug signature; no artifact uploaded.')
           PY

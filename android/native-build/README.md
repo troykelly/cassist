@@ -53,7 +53,9 @@ image. Before app compilation, `jimage` verifies the single module, exact
 class inventory and byte equality against the SDK core archive, rejecting
 implicit host JDK fallback. None of these inputs or intermediates is bundled
 or published. Allow at least 512 MiB free in the private output filesystem;
-the intermediate files live only in the normal diagnostic scratch directory.
+this is an admission floor, not a quota. The image disables the OpenJDK
+`generate-jli-classes` plug-in so that host JVM optimization classes are not
+injected. Intermediates live only in the normal diagnostic scratch directory.
 D8 consumes the matching platform and uses min API 36. D8
 syntax transformation does not backport Java library methods; current cores
 use records and library APIs such as `List.copyOf` and
@@ -72,14 +74,19 @@ The first authorized SDK run must qualify this rendering against real tool outpu
 This compares APK contents against the same protected input; it proves assembly
 consistency, not package ownership, release authorization or device behavior.
 The redacted receipt records commit, tool versions, observed hashes of the
-selected tool files and SDK inputs, the verified module digest and class count,
+selected tool files and SDK inputs, platform `Pkg.Revision`, the module digest,
+class count, archive and image sizes, image-build time,
 and APK digest and counts, not
 the package. **The private APK itself contains the package and must not be shared.**
 The script neither reads a prior signing key nor retains the ephemeral key in
 its result; interrupted scratch may remain private and requires owner cleanup.
 Normal verification failure returns nonzero without exposing tool output or a final pair.
 The two files become visible together under `result/` after verification; no
-power-loss durability or reproducible signing claim is made.
+power-loss durability or reproducible signing claim is made. The measurements
+and hashes describe what the runner used, not a known-good SDK allowlist or
+independent authenticity proof. If the hosted worktree cannot be removed, the
+step fails and retains its scratch for ephemeral runner disposal. A hard
+termination may prevent the normal cleanup trap from running.
 
 [agp-system-image]: https://android.googlesource.com/platform/tools/base/+/studio-main/build-system/gradle-core/src/main/java/com/android/build/gradle/internal/dependency/JdkImageTransformDelegate.kt
 

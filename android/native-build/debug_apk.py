@@ -345,6 +345,16 @@ def sdk_core_classes(path):
         return names
 
 
+def platform_revision(path):
+    require(0 < path.stat().st_size <= 16 * 1024, 'Android platform metadata size outside bounds')
+    lines = path.read_bytes().splitlines()
+    revisions = [line.partition(b'=')[2].strip() for line in lines
+                 if line.partition(b'=')[0].strip() == b'Pkg.Revision']
+    require(len(revisions) == 1 and re.fullmatch(rb'[0-9]{1,6}(?:\.[0-9]{1,6}){0,2}', revisions[0]),
+            'invalid Android platform revision')
+    return revisions[0].decode('ascii')
+
+
 def module_descriptor(names):
     packages = sorted({name.rpartition('/')[0].replace('/', '.') for name in names})
     return 'module java.base {\n' + ''.join(f'    exports {p};\n' for p in packages) + '}\n'
@@ -381,6 +391,7 @@ def verify_system_classes(core, extracted, names):
 
 
 def make_system_image(work, core, jrt, jdk_version, invoke):
+    started = time.monotonic()
     require(shutil.disk_usage(work).free >= IMAGE_RESERVE, 'insufficient Android image scratch space')
     names = sdk_core_classes(core)
     descriptor = work / 'module-info.java'
@@ -403,7 +414,8 @@ def make_system_image(work, core, jrt, jdk_version, invoke):
     description = invoke('jmod', 'describe', jmod, phase='Android system jmod verification')
     require(description.splitlines()[:1] == [f'java.base@{major}'], 'unexpected Android jmod descriptor')
     invoke('jlink', '--module-path', jmods, '--add-modules', 'java.base', '--output', image,
-           '--disable-plugin', 'system-modules', phase='Android system image link')
+           '--disable-plugin', 'system-modules', '--disable-plugin', 'generate-jli-classes',
+           phase='Android system image link')
     modules = image / 'lib/modules'
     require(modules.is_file() and 0 < modules.stat().st_size <= CORE_LIMIT, 'unexpected Android image size')
     listing = invoke('jimage', 'list', modules, phase='Android system image inventory')
@@ -414,7 +426,9 @@ def make_system_image(work, core, jrt, jdk_version, invoke):
     # jrt-fs is the compiler's reader for the image, not a platform module.
     shutil.copyfile(jrt, image / 'lib/jrt-fs.jar')
     require(sha256(jrt) == sha256(image / 'lib/jrt-fs.jar'), 'Android system image reader mismatch')
-    return image, sha256(modules), len(names)
+    return image, {'name': 'java.base', 'classes': len(names), 'sha256': sha256(modules),
+                   'core_archive_bytes': core.stat().st_size, 'image_bytes': modules.stat().st_size,
+                   'elapsed_ms': int((time.monotonic() - started) * 1000)}
 
 
 def build(args, expected):
@@ -425,6 +439,7 @@ def build(args, expected):
     require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700, 'private output directory required')
     platform = sdk / 'platforms' / f'android-{API}' / 'android.jar'
     core = platform.with_name('core-for-system-modules.jar')
+    platform_metadata = platform.with_name('source.properties')
     jrt = jdk / 'lib/jrt-fs.jar'
     tools = sdk / 'build-tools' / TOOLS
     executables = {n: parent / n for parent, names in ((jdk / 'bin', ('java', 'javac', 'keytool', 'jmod', 'jlink', 'jimage')),
@@ -434,10 +449,11 @@ def build(args, expected):
             'required preinstalled Android platform, tools or JDK unavailable')
     toolchain_inputs = {**executables, 'android.jar': platform, 'd8.jar': tools / 'lib/d8.jar',
                         'apksigner.jar': tools / 'lib/apksigner.jar', 'core-for-system-modules.jar': core,
-                        'jrt-fs.jar': jrt}
+                        'jrt-fs.jar': jrt, 'platform-source.properties': platform_metadata}
     require(all(p.is_file() for p in toolchain_inputs.values()), 'preinstalled SDK tool inputs unavailable')
     require(0 < core.stat().st_size <= CORE_LIMIT and 0 < jrt.stat().st_size <= CORE_LIMIT,
             'Android system image inputs exceed bounds')
+    revision = platform_revision(platform_metadata)
     toolchain_digests = {name: sha256(path) for name, path in toolchain_inputs.items()}
 
     lock = os.open(output, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
@@ -465,7 +481,7 @@ def build(args, expected):
             jdk_version = invoke('javac', '-version', phase='JDK check').strip()
             require(re.fullmatch(r'javac (?:17|21)(?:\.[0-9]+)*(?:[-+][a-zA-Z0-9.-]+)?', jdk_version),
                     'JDK must be Java 17 or 21')
-            image, image_digest, core_count = make_system_image(work, core, jrt, jdk_version, invoke)
+            image, module = make_system_image(work, core, jrt, jdk_version, invoke)
             sources = sorted(SOURCE.glob('*.java'))
             tracked = invoke('/usr/bin/git', 'ls-files', '--', SOURCE.relative_to(ROOT), phase='source inventory').splitlines()
             require(sources and [str(p.relative_to(ROOT)) for p in sources] == sorted(tracked) and
@@ -519,7 +535,8 @@ def build(args, expected):
             require(candidate() == commit, 'diagnostic source changed during build')
             require({name: sha256(path) for name, path in toolchain_inputs.items()} == toolchain_digests,
                     'diagnostic tool inputs changed during build')
-            require(sha256(image / 'lib/modules') == image_digest and
+            require(platform_revision(platform_metadata) == revision and
+                    sha256(image / 'lib/modules') == module['sha256'] and
                     sha256(image / 'lib/jrt-fs.jar') == toolchain_digests['jrt-fs.jar'],
                     'Android system image changed during build')
             digest = sha256(apk)
@@ -528,7 +545,7 @@ def build(args, expected):
                 'build_tools': TOOLS, 'jdk': jdk_version, 'apk_sha256': digest, 'package_matches_input': True,
                 'signer': 'ephemeral-debug-v2', 'dex_classes': count, 'permissions': 0, 'components': 0,
                 'observed_tool_sha256': toolchain_digests,
-                'android_system_module': {'name': 'java.base', 'classes': core_count, 'sha256': image_digest},
+                'platform_revision': revision, 'android_system_module': module,
             }, sort_keys=True) + '\n', encoding='ascii')
             result.rename(output / 'result')
     finally:

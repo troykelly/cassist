@@ -204,6 +204,66 @@ class DebugApk(unittest.TestCase):
             with self.assertRaises(d.Refused):
                 d.verify_system_inventory(invalid, names)
 
+    def test_platform_revision_is_a_single_bounded_numeric_value(self):
+        with TemporaryDirectory() as directory:
+            metadata = Path(directory) / 'source.properties'
+            for raw, revision in ((b'Pkg.Revision = 2\n', '2'), (b'Pkg.Revision=1.2.3', '1.2.3'),
+                                  (b'Pkg.Revision=1\nPkg.Revision=2', None), (b'Pkg.Revision=private', None),
+                                  (b'Pkg.Revision=1\n' + b'x' * 16384, None)):
+                metadata.write_bytes(raw)
+                if revision is None:
+                    with self.assertRaises(d.Refused):
+                        d.platform_revision(metadata)
+                else:
+                    self.assertEqual(d.platform_revision(metadata), revision)
+
+    def test_system_image_orchestration_and_early_refusal(self):
+        stub = b'\xca\xfe\xba\xbe\x00\x00\x00\x3d'
+        for failure in (None, 'space', 'descriptor', 'size'):
+            with self.subTest(failure=failure), TemporaryDirectory() as directory:
+                work = Path(directory)
+                core, reader = work / 'core.jar', work / 'jrt-fs.jar'
+                with ZipFile(core, 'w') as fixture:
+                    fixture.writestr('java/lang/Object.class', stub)
+                reader.write_bytes(b'fixture reader')
+                calls = []
+
+                def invoke(tool, *argv, phase):
+                    calls.append((tool, argv))
+                    if tool == 'javac':
+                        (work / 'module-info.class').write_bytes(stub)
+                    elif (tool, argv[0]) == ('jmod', 'create'):
+                        argv[-1].write_bytes(b'synthetic jmod')
+                    elif tool == 'jmod':
+                        return 'java.base@17\n' if failure != 'descriptor' else 'java.logging@17\n'
+                    elif tool == 'jlink':
+                        image = argv[argv.index('--output') + 1] / 'lib'
+                        image.mkdir(parents=True)
+                        with (image / 'modules').open('wb') as stream:
+                            stream.truncate(d.CORE_LIMIT + 1 if failure == 'size' else 1)
+                    elif argv[0] == 'list':
+                        return 'jimage: fixture\nModule: java.base\n    java/lang/Object.class\n    module-info.class\n'
+                    else:
+                        target = argv[2] / 'java.base/java/lang/Object.class'
+                        target.parent.mkdir(parents=True)
+                        target.write_bytes(stub)
+
+                with patch.object(d.shutil, 'disk_usage') as disk:
+                    disk.return_value.free = 0 if failure == 'space' else d.IMAGE_RESERVE
+                    if failure:
+                        with self.assertRaises(d.Refused):
+                            d.make_system_image(work, core, reader, 'javac 17.0.1', invoke)
+                        self.assertEqual(len(calls), {'space': 0, 'descriptor': 3, 'size': 4}[failure])
+                        continue
+                    image, receipt = d.make_system_image(work, core, reader, 'javac 17.0.1', invoke)
+                self.assertEqual([tool for tool, _ in calls], ['javac', 'jmod', 'jmod', 'jlink', 'jimage', 'jimage'])
+                self.assertEqual(calls[3][1][-4:], ('--disable-plugin', 'system-modules',
+                                                    '--disable-plugin', 'generate-jli-classes'))
+                self.assertEqual((image / 'lib/jrt-fs.jar').read_bytes(), reader.read_bytes())
+                self.assertEqual(receipt['classes'], 1)
+                self.assertEqual(receipt['core_archive_bytes'], core.stat().st_size)
+                self.assertEqual(receipt['image_bytes'], 1)
+
     def test_readback_requires_both_views_and_strict_debug_policy(self):
         d.verify_manifest(PACKAGE, B, T)
         d.verify_manifest(PACKAGE, B, T.replace(P + ':', 'android:'))
