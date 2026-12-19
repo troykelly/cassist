@@ -1,0 +1,16 @@
+#!/usr/bin/env sh
+set -eu
+cd "$(dirname "$0")"
+build=$(mktemp -d /tmp/cassist-platform.XXXXXXXX)
+case "$build" in /tmp/cassist-platform.????????) ;; *) exit 1 ;; esac
+[ "$(realpath -- "$build")" = "$build" ]
+trap 'rm -rf -- "${build:?}"' EXIT
+trap 'exit 1' HUP INT TERM
+src=../app/src/main/java/app/cassist/android
+javac --release 17 -encoding UTF-8 -Xlint:all -Werror -d "$build" \
+    "$src/ConnectionRoutePolicy.java" "$src/DirectLocalSession.java" "$src/ForegroundLibrary.java" \
+    "$src/LibraryBrowse.java" "$src/LocalOrigin.java" "$src/PairingClient.java" "$src/QueueCommand.java" \
+    "$src/SelectionEvents.java" "$src/SessionWatch.java" "$src/WatchJson.java" "$src/WatchSocket.java" \
+    src/main/java/app/cassist/android/AndroidLanBinding.java \
+    tests/android/net/*.java tests/android/os/*.java tests/app/cassist/android/AndroidLanBindingTest.java
+java -cp "$build" app.cassist.android.AndroidLanBindingTest
