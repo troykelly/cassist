@@ -174,6 +174,20 @@ run instrumented tests from that host. Prefer real devices for discovery and
 Cast. Generate the Gradle wrapper with the first Android project, then use
 `./gradlew lint test connectedCheck` with the appropriate SDK and device.
 
+The separate [diagnostic APK check](../android/native-build/README.md) is an
+packaging probe on a preprovisioned x86-64 runner. It is not an app build, a
+substitute for the Gradle workflow, or release evidence. Local `bin/check` only
+checks synthetic verifier fixtures, without an SDK or package ID. The final
+Linux Scaffold step also packages a synthetic-only diagnostic from a clean
+copy of the tested commit. It requires already-installed API 36 (both the public
+stubs and the core system module archive), build-tools
+36.0.0 and the same preinstalled JDK 17 as the Linux protocol checks; the
+standalone probe also supports JDK 21, but this hosted lane does not qualify
+it. Missing or incompatible tools fail the step. The compiler system image is
+built from and checked against the selected SDK stubs in private scratch; it is
+not reused or distributed. The step installs nothing and uploads no APK, key,
+system image, or worktree files.
+
 ## Home Assistant
 
 `bin/ha-setup` installs isolated environments with uv; the test plugin pins an
