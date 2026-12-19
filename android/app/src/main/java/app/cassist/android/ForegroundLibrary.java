@@ -101,27 +101,29 @@ final class ForegroundLibrary implements AutoCloseable {
         final byte[] copy;
         synchronized (this) {
             if (!available() || stage != Stage.SELECTED || expected == null || expected != selected) return false;
-            if (worker != null && (worker.thread == null || worker.thread.isAlive())) return false;
+            if (!workerRetired()) return false;
             job = new PairTask(selected, binding);
             copy = authenticatedEnvelope.clone();
             worker = pair = job;
             stage = Stage.PAIRING;
         }
         emit();
-        synchronized (this) {
-            if (pair != job) {
-                Arrays.fill(copy, (byte)0);
-                worker = null;
-                return false;
-            }
-        }
         // One physical worker, never an executor queue. Do not recycle a cancelled
         // ticket until its actual thread has terminated (not merely a Future state).
         try {
             var thread = new Thread(() -> redeem(job, copy), "Cassist foreground pairing");
             thread.setDaemon(true);
-            synchronized (this) { job.thread = thread; }
-            thread.start();
+            synchronized (this) {
+                // Retirement and start share this linearization point. A terminal
+                // owner never reports an unstarted Thread as retired and then starts it.
+                if (pair != job) {
+                    Arrays.fill(copy, (byte)0);
+                    worker = null;
+                    return false;
+                }
+                job.thread = thread;
+                thread.start();
+            }
             return true;
         } catch (RuntimeException failure) {
             Arrays.fill(copy, (byte)0);
@@ -246,7 +248,12 @@ final class ForegroundLibrary implements AutoCloseable {
 
     /** Safe reentry check after close: no waiting or cancellation on the presentation lane. */
     synchronized boolean retired() {
-        return stage == Stage.CLOSED && retiring == 0 && (worker == null || worker.thread != null && !worker.thread.isAlive());
+        return stage == Stage.CLOSED && retiring == 0 && workerRetired();
+    }
+
+    // Under the owner monitor; NEW is not retired.
+    private boolean workerRetired() {
+        return worker == null || worker.thread != null && worker.thread.getState() == Thread.State.TERMINATED;
     }
 
     private void clearRead() { if (read != null) { read.clear(); read = null; } }

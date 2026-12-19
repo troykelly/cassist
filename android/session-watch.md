@@ -69,6 +69,9 @@ not just the last delivered event. Callback failure or dispatcher refusal
 retires the owner; refusal invokes no presentation callback off-lane. An
 adapter that loses its presentation dispatcher must independently hide any
 previously rendered protected data; internal retirement cannot update that UI.
+A callback admitted by the final locked lease check is already in flight and
+may finish on the lane even if concurrent off-lane retirement wins before the
+observer call returns. Retirement never starts a callback on the worker.
 A bounded
 four-entry internal signal/continuation queue posts one drain at a time; overflow
 fails closed. The lane adapter must enqueue rather than run inline and must
