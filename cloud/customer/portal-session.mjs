@@ -78,8 +78,11 @@ const browserGuard = `SELECT 1 FROM portal_session INDEXED BY portal_session_bro
 const insertSql = `INSERT INTO portal_session(digest,browser,subject,retire_at,tag,expires_at,purge_at)
  SELECT ?,?,?,?,?,?,? WHERE ${hasSlot} AND ${exists} AND NOT EXISTS(${browserGuard})
  AND ${live} ON CONFLICT DO NOTHING RETURNING 1 AS issued`;
-const statusSql = `SELECT expires_at FROM portal_session WHERE digest=? AND browser=? AND expires_at>${primary}
- AND ${current} AND ${live}`;
+// The profile/time gate returns a row even for a missing or cleared pair.
+// A missing gate row is never evidence that the presented session is invalid.
+const statusSql = `SELECT ${primary} AS observed_at,
+ (SELECT expires_at FROM portal_session WHERE digest=? AND browser=?) AS expires_at
+ FROM portal_session_profile WHERE singleton=1 AND pin=? AND ${live}`;
 const logoutSql = `UPDATE portal_session SET browser=NULL,subject=NULL WHERE digest=? AND browser=?
  AND expires_at>${primary} AND ${current} AND ${live} RETURNING 1 AS revoked`;
 const scrubSql = `UPDATE portal_session SET browser=NULL,subject=NULL WHERE digest IN (
@@ -185,19 +188,52 @@ export function bindLocalPortalSessions(db, input, {clock, prepareCompletion}) {
       return issued && !!after && after.wall+p.skewMs<notAfter;
     } catch { return false; }
   }
+  function observe(session,binding,bounds) {
+    const rows=query(db,statusSql,session,binding,p.pin,...bounds);
+    if (rows.length!==1 || Object.keys(rows[0]).length!==2) throw Error('unconfirmed session observation');
+    const {observed_at:observed,expires_at:expiry}=rows[0];
+    if (!time(observed) || observed<bounds[0] || observed>=bounds[1] ||
+        (expiry!==null && !time(expiry))) throw Error('invalid session observation');
+    return {observed,expiry};
+  }
+  function ineligible({observed,expiry},bounds) {
+    if (expiry===null || expiry<=bounds[0]) return 'invalid';
+    if (expiry<=observed) return 'unavailable'; // Uncertain expiry within the skew band.
+    return null;
+  }
   async function local(action,credentials,context) {
     try {
-      const {browser,sessionId}=credentials;
       const guard=deadline(context);
-      if (!guard || !sample(guard) || !bearer(browser) || !bearer(sessionId)) return false;
+      const before=guard && sample(guard);
+      if (!before || !interval(guard,before)) return 'unavailable';
+      const browser=credentials?.browser,sessionId=credentials?.sessionId;
+      if (!bearer(browser) || !bearer(sessionId)) return sample(guard)?'invalid':'unavailable';
       const [session,binding]=await Promise.all([digest('session',sessionId),digest('browser',browser)]);
       const point=sample(guard), bounds=point && interval(guard,point);
-      if (!bounds) return false;
-      const rows=query(db,action==='status'?statusSql:logoutSql,session,binding,p.pin,...bounds);
+      if (!bounds) return 'unavailable';
+      if (action==='status') {
+        const receipt=observe(session,binding,bounds);
+        const after=sample(guard);
+        if (!after) return 'unavailable';
+        return ineligible(receipt,bounds) ?? (receipt.expiry>after.wall+p.skewMs?'current':'unavailable');
+      }
+      const outcome=transaction(db,()=>{
+        // Observe inside the same write transaction, including time after lock
+        // acquisition. Never interpret a zero-row conditional update as stale.
+        const locked=sample(guard), lockedBounds=locked && interval(guard,locked);
+        if (!lockedBounds) throw Error('expired logout');
+        const receipt=observe(session,binding,lockedBounds);
+        const unavailable=ineligible(receipt,lockedBounds);
+        if (unavailable) return unavailable;
+        const writing=sample(guard), writeBounds=writing && interval(guard,writing);
+        if (!writeBounds || !ack(query(db,logoutSql,session,binding,p.pin,...writeBounds),'revoked'))
+          throw Error('unconfirmed logout');
+        if (!sample(guard)) throw Error('expired logout before commit');
+        return 'revoked';
+      });
       const after=sample(guard);
-      return !!after && (action==='status' ? rows.length===1 && time(rows[0].expires_at) &&
-        rows[0].expires_at>after.wall+p.skewMs : ack(rows,'revoked'));
-    } catch { return false; }
+      return after?outcome:'unavailable';
+    } catch { return 'unavailable'; }
   }
   function retire(action,context) {
     try {
@@ -209,7 +245,11 @@ export function bindLocalPortalSessions(db, input, {clock, prepareCompletion}) {
       return sample(guard) && rows.length<=4 && rows.every(row=>Object.keys(row).length===1 && row[action]===1)?rows.length:null;
     } catch { return null; }
   }
-  return Object.freeze({bindCompletion,issue,localStatus:(input,context)=>local('status',input,context),
-    localLogout:(input,context)=>local('logout',input,context),scrubExpired:context=>retire('scrubbed',context),
+  return Object.freeze({bindCompletion,issue,
+    localStatusOutcome:(input,context)=>local('status',input,context),
+    localLogoutOutcome:(input,context)=>local('logout',input,context),
+    localStatus:async (input,context)=>await local('status',input,context)==='current',
+    localLogout:async (input,context)=>await local('logout',input,context)==='revoked',
+    scrubExpired:context=>retire('scrubbed',context),
     prune:context=>retire('purged',context)});
 }
