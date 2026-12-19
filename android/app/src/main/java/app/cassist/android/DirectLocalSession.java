@@ -28,7 +28,7 @@ final class DirectLocalSession implements AutoCloseable {
     static final class Authority { private Authority() {} }
     static final class Selection { private Selection() {} }
 
-    private record Paired(LocalOrigin origin, String pin, String bearer, String instance) {
+    private record Paired(LocalOrigin origin, String pin, String bearer, String instance, Binding receiptBinding) {
         Paired {
             Objects.requireNonNull(origin);
             Objects.requireNonNull(pin);
@@ -41,11 +41,14 @@ final class DirectLocalSession implements AutoCloseable {
     }
 
     record View(List<String> sessions, SessionWatch.Detail detail, boolean browse) {}
+    static final class LibraryView { private LibraryView() {} }
     enum Stage { IDLE, CONNECTING, LIVE, RETIRING, UNAVAILABLE, DENIED, UNSUPPORTED }
     record Event(Stage stage, View view, QueueCommand.WriteState queueWrites) {}
+    record LibraryEvent(Stage stage, LibraryView view) {}
     private final ConnectionRoutePolicy route;
     private final LongSupplier elapsed;
-    private final QueueCommand.Guard commands = new QueueCommand.Guard();
+    private final QueueCommand.Guard commands;
+    private final boolean libraryOnly;
     private final SelectionEvents events;
     private volatile Attempt current;
     private boolean closed;
@@ -63,20 +66,39 @@ final class DirectLocalSession implements AutoCloseable {
     }
 
     DirectLocalSession(LongSupplier elapsed, SelectionEvents.Dispatcher dispatcher) {
+        this(elapsed, dispatcher, false);
+    }
+
+    static DirectLocalSession libraryOnly(LongSupplier elapsed, SelectionEvents.Dispatcher dispatcher) {
+        return new DirectLocalSession(elapsed, Objects.requireNonNull(dispatcher), true);
+    }
+
+    private DirectLocalSession(LongSupplier elapsed, SelectionEvents.Dispatcher dispatcher, boolean libraryOnly) {
         this.elapsed = Objects.requireNonNull(elapsed);
+        this.libraryOnly = libraryOnly;
+        commands = libraryOnly ? null : new QueueCommand.Guard();
         route = new ConnectionRoutePolicy(elapsed);
         events = dispatcher == null ? null : new SelectionEvents(dispatcher, this::close);
     }
 
     /** One observer. Caller serializes attach/detach/close with delivery on its presentation lane. */
     SelectionEvents.Subscription attach(Consumer<Event> observer) {
-        if (events == null) throw new IllegalStateException("No selection dispatcher");
+        if (libraryOnly || events == null) throw new IllegalStateException("No watch dispatcher");
+        return attachLatest(observer, this::event);
+    }
+
+    SelectionEvents.Subscription attachLibrary(Consumer<LibraryEvent> observer) {
+        if (!libraryOnly) throw new IllegalStateException("Not a library-only owner");
+        return attachLatest(observer, this::libraryEvent);
+    }
+
+    private <T> SelectionEvents.Subscription attachLatest(Consumer<T> observer, java.util.function.Supplier<T> latest) {
         final SelectionEvents.Subscription attached;
         Objects.requireNonNull(observer);
         synchronized (this) {
             attached = events.attach(() -> {
-                final Event delivery;
-                synchronized (this) { delivery = closed ? null : event(); }
+                final T delivery;
+                synchronized (this) { delivery = closed ? null : latest.get(); }
                 if (delivery != null) observer.accept(delivery);
             });
         }
@@ -102,6 +124,12 @@ final class DirectLocalSession implements AutoCloseable {
         return new Event(stage, stage == Stage.LIVE ? current.view : null, sample.queueWrites());
     }
 
+    private LibraryEvent libraryEvent() {
+        if (current == null) return new LibraryEvent(stage, null);
+        if (!current.watch.leaseLive()) return new LibraryEvent(Stage.RETIRING, null);
+        return new LibraryEvent(stage, stage == Stage.LIVE ? current.libraryView : null);
+    }
+
     private void kick() {
         if (events != null) events.kick();
     }
@@ -109,7 +137,18 @@ final class DirectLocalSession implements AutoCloseable {
     /** Trusted pairing handoff only, never from discovery, a network callback or an HTTP reply.
      * The expected identity is the one captured at the start of the handoff; null is initial-only. */
     Authority acceptTrustedPairing(Authority expected, URI origin, String pin, String bearer, String instance) {
-        var result = acceptPairing(expected, origin, pin, bearer, instance);
+        if (libraryOnly) return null;
+        return installPairing(expected, origin, pin, bearer, instance, null);
+    }
+
+    Authority acceptTrustedPairing(Authority expected, PairingClient.Credential credential) {
+        if (!libraryOnly || credential == null || credential.engineInstance == null) return null;
+        return installPairing(expected, credential.origin, credential.pin, credential.bearer,
+                credential.engineInstance, credential.binding);
+    }
+
+    private Authority installPairing(Authority expected, URI origin, String pin, String bearer, String instance, Binding receiptBinding) {
+        var result = acceptPairing(expected, origin, pin, bearer, instance, receiptBinding);
         finishRetirement(result.retired());
         kick();
         return result.value();
@@ -117,15 +156,15 @@ final class DirectLocalSession implements AutoCloseable {
 
     private record Transition<T>(T value, Attempt retired) {}
 
-    private synchronized Transition<Authority> acceptPairing(Authority expected, URI origin, String pin, String bearer, String instance) {
+    private synchronized Transition<Authority> acceptPairing(Authority expected, URI origin, String pin, String bearer, String instance, Binding receiptBinding) {
         if (closed || authority != expected) return new Transition<>(null, null);
-        var next = new Paired(LocalOrigin.parse(origin), pin, bearer, instance);
+        var next = new Paired(LocalOrigin.parse(origin), pin, bearer, instance, receiptBinding);
         if (authority != null && (!authorityOrigin.equals(origin) || !authorityInstance.equals(instance))) return new Transition<>(null, null);
         // An authority change must not transfer reconciliation to another pin.
         boolean newPin = authority != null && !Objects.equals(pin, authorityPin);
         var old = retire();
         publish(Stage.IDLE);
-        if (newPin && commands.uncertain()) {
+        if (newPin && commands != null && commands.uncertain()) {
             return new Transition<>(null, old);
         }
         paired = next;
@@ -149,6 +188,7 @@ final class DirectLocalSession implements AutoCloseable {
     private synchronized Transition<Selection> bind(Authority expected, Selection previous, Binding next) {
         if (closed || expected == null || expected != authority || paired == null || previous != selection) return new Transition<>(null, null);
         Objects.requireNonNull(next);
+        if (libraryOnly && paired.receiptBinding() != next) return new Transition<>(null, null);
         paired.origin().requireAddress(next.address());
         var old = retire();
         publish(Stage.IDLE);
@@ -159,19 +199,31 @@ final class DirectLocalSession implements AutoCloseable {
 
     /** Explicit user intent tied to the exact selected network and pairing revision. */
     CompletableFuture<View> connect(Selection expected, String selectedSession) {
-        try { return start(expected, selectedSession); }
+        if (libraryOnly) return unavailable();
+        try {
+            var attempt = start(expected, selectedSession);
+            return attempt == null ? unavailable() : checkReady(attempt, attempt.ready);
+        }
         finally { kick(); }
     }
 
-    private synchronized CompletableFuture<View> start(Selection expected, String selectedSession) {
+    CompletableFuture<LibraryView> connectLibrary(Selection expected) {
+        if (!libraryOnly) return unavailable();
+        try {
+            var attempt = start(expected, null);
+            return attempt == null ? unavailable() : checkReady(attempt, attempt.libraryReady);
+        } finally { kick(); }
+    }
+
+    private synchronized Attempt start(Selection expected, String selectedSession) {
         if (closed || expected == null || expected != selection || binding == null || paired == null || started)
-            return unavailable();
+            return null;
         started = true;
         route.networkChanged(ConnectionRoutePolicy.Network.LOCAL_POSSIBLE);
         var state = route.state();
         if (state.phase() != ConnectionRoutePolicy.Phase.PROBE || state.lease().route != ConnectionRoutePolicy.Route.LOCAL) {
             publish(Stage.UNAVAILABLE);
-            return unavailable();
+            return null;
         }
         var attempt = new Attempt(state.lease(), selectedSession);
         current = attempt;
@@ -181,7 +233,11 @@ final class DirectLocalSession implements AutoCloseable {
         var reader = new Thread(() -> run(attempt, selectedBinding, pairedAuthority), "Cassist direct connection");
         reader.setDaemon(true);
         reader.start();
-        return attempt.ready.handleAsync((initial, failure) -> {
+        return attempt;
+    }
+
+    private static <T> CompletableFuture<T> checkReady(Attempt attempt, CompletableFuture<T> ready) {
+        return ready.handleAsync((initial, failure) -> {
             if (failure != null || !attempt.watch.leaseLive())
                 throw new java.util.concurrent.CompletionException(new IOException("Direct session unavailable"));
             return initial;
@@ -261,17 +317,20 @@ final class DirectLocalSession implements AutoCloseable {
         if (old == null) return;
         old.watch.shutdown();
         old.ready.completeExceptionally(new IOException("Direct session retired"));
+        old.libraryReady.completeExceptionally(new IOException("Direct session retired"));
     }
 
     private final class Attempt implements SessionWatch.Consumer {
         final ConnectionRoutePolicy.Lease lease;
         final String selected;
         final WatchSocket socket = new WatchSocket();
-        final SessionWatch watch = new SessionWatch(socket, elapsed, this, commands, () -> current == this);
+        final SessionWatch watch = new SessionWatch(socket, elapsed, libraryOnly ? null : this, commands, () -> current == this);
         final CompletableFuture<View> ready = new CompletableFuture<>();
+        final CompletableFuture<LibraryView> libraryReady = new CompletableFuture<>();
         List<String> visible;
         SessionWatch.Detail detail;
         View view;
+        LibraryView libraryView;
         volatile boolean browse;
         boolean unsupported;
         Attempt(ConnectionRoutePolicy.Lease lease, String selected) { this.lease = lease; this.selected = selected; }
@@ -309,7 +368,7 @@ final class DirectLocalSession implements AutoCloseable {
         try {
             LocalOrigin origin = paired.origin();
             boolean echo = attempt.socket.open(binding.network(), binding.address(), origin.host(),
-                    origin.authority(), origin.port(), paired.pin(), paired.bearer(), true, () -> {
+                    origin.authority(), origin.port(), paired.pin(), paired.bearer(), true, !libraryOnly, () -> {
                         synchronized (this) {
                             route.probeCompleted(attempt.lease, ConnectionRoutePolicy.Probe.VERIFIED);
                             requirePhase(attempt, ConnectionRoutePolicy.Phase.CONNECT);
@@ -322,11 +381,10 @@ final class DirectLocalSession implements AutoCloseable {
             var deadline = attempt.socket.expireAfter(ConnectionRoutePolicy.SETUP_MS);
             setup = deadline;
             attempt.watch.libraryAvailability().thenAccept(available -> {
-                final View initial;
                 synchronized (this) {
                     if (current != attempt || !attempt.socket.isOpen()) return;
-                    if (attempt.visible == null) {
-                        // A library-only connection has no authenticated sessions projection.
+                    if (libraryOnly ? !available : attempt.visible == null) {
+                        // Do not substitute another projection for the explicitly selected mode.
                         attempt.unsupported = true;
                         attempt.socket.close();
                         return;
@@ -335,11 +393,12 @@ final class DirectLocalSession implements AutoCloseable {
                     if (!route.ready(attempt.lease)) { attempt.socket.close(); return; }
                     deadline.cancel(false);
                     attempt.browse = available;
-                    initial = new View(attempt.visible, attempt.detail, available);
-                    attempt.view = initial;
+                    if (libraryOnly) attempt.libraryView = new LibraryView();
+                    else attempt.view = new View(attempt.visible, attempt.detail, available);
                     publish(Stage.LIVE);
                 }
-                attempt.ready.complete(initial);
+                if (libraryOnly) attempt.libraryReady.complete(attempt.libraryView);
+                else attempt.ready.complete(attempt.view);
                 kick();
             });
             attempt.watch.run(echo, paired.instance(), ignored -> {});
@@ -367,7 +426,10 @@ final class DirectLocalSession implements AutoCloseable {
                             attempt.unsupported ? Stage.UNSUPPORTED : terminal);
                 }
             }
-            if (owned) attempt.ready.completeExceptionally(new IOException("Direct session unavailable"));
+            if (owned) {
+                attempt.ready.completeExceptionally(new IOException("Direct session unavailable"));
+                attempt.libraryReady.completeExceptionally(new IOException("Direct session unavailable"));
+            }
             kick();
         }
     }
@@ -385,7 +447,16 @@ final class DirectLocalSession implements AutoCloseable {
     }
 
     private <T> CompletableFuture<T> browse(View observed, Function<LibraryBrowse, CompletableFuture<T>> request) {
-        Attempt active = live(observed);
+        return browseAttempt(live(observed), request);
+    }
+
+    private synchronized Attempt liveLibrary(LibraryView observed) {
+        Attempt active = current;
+        return libraryOnly && active != null && observed != null && observed == active.libraryView &&
+                active.watch.leaseLive() && route.ready(active.lease) ? active : null;
+    }
+
+    private <T> CompletableFuture<T> browseAttempt(Attempt active, Function<LibraryBrowse, CompletableFuture<T>> request) {
         if (active == null || !active.browse) return unavailable();
         var library = active.watch.library();
         synchronized (library) {
@@ -403,6 +474,14 @@ final class DirectLocalSession implements AutoCloseable {
     CompletableFuture<LibraryBrowse.Page> refresh(View view) { return browse(view, LibraryBrowse::refresh); }
     CompletableFuture<LibraryBrowse.Page> back(View view) { return browse(view, LibraryBrowse::back); }
     CompletableFuture<LibraryBrowse.AudioDetail> detail(View view, LibraryBrowse.Item item) { return browse(view, lib -> lib.detail(item)); }
+
+    CompletableFuture<List<LibraryBrowse.Provider>> libraryProviders(LibraryView view) { return browseAttempt(liveLibrary(view), LibraryBrowse::providers); }
+    CompletableFuture<LibraryBrowse.Page> libraryRoots(LibraryView view, LibraryBrowse.Provider provider) { return browseAttempt(liveLibrary(view), lib -> lib.roots(provider)); }
+    CompletableFuture<LibraryBrowse.Page> libraryChildren(LibraryView view, LibraryBrowse.Item item) { return browseAttempt(liveLibrary(view), lib -> lib.children(item)); }
+    CompletableFuture<LibraryBrowse.Page> libraryMore(LibraryView view) { return browseAttempt(liveLibrary(view), LibraryBrowse::more); }
+    CompletableFuture<LibraryBrowse.Page> libraryRefresh(LibraryView view) { return browseAttempt(liveLibrary(view), LibraryBrowse::refresh); }
+    CompletableFuture<LibraryBrowse.Page> libraryBack(LibraryView view) { return browseAttempt(liveLibrary(view), LibraryBrowse::back); }
+    CompletableFuture<LibraryBrowse.AudioDetail> libraryDetail(LibraryView view, LibraryBrowse.Item item) { return browseAttempt(liveLibrary(view), lib -> lib.detail(item)); }
 
     CompletableFuture<QueueCommand.Outcome> edit(View observed, String entry, String before, boolean remove) {
         Attempt active = live(observed);
