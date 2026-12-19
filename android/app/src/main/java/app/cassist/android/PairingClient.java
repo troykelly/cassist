@@ -82,8 +82,9 @@ final class PairingClient implements AutoCloseable {
             if (authenticated == null || authenticated.length == 0 || authenticated.length > 1024)
                 throw new Failure(Failure.Outcome.UNAVAILABLE);
             var envelope = decode(authenticated);
-            if (!envelope.keySet().equals(Set.of("version", "origin", "spkiSha256", "grant")) ||
-                    !Long.valueOf(1).equals(envelope.get("version"))) throw new Failure(Failure.Outcome.UNAVAILABLE);
+            if (!envelope.keySet().equals(Set.of("version", "origin", "spkiSha256", "grant")))
+                throw new Failure(Failure.Outcome.UNAVAILABLE);
+            WatchJson.number(envelope.get("version"), 1, 1);
             URI origin = origin(WatchJson.string(envelope.get("origin"), "https://[a-z0-9.\\[\\]:-]+"));
             String pin = WatchJson.string(envelope.get("spkiSha256"), SECRET);
             String grant = WatchJson.string(envelope.get("grant"), SECRET);

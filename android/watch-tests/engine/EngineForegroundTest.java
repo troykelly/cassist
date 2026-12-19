@@ -44,8 +44,8 @@ public final class EngineForegroundTest {
                 var fields = WatchJson.parse(value.substring(start+MARKER.length()));
                 check(fields.keySet().equals(Set.of("envelope", "instance")), "Wrong fixture fields");
                 var env = WatchJson.obj(fields.get("envelope"));
-                check(env.keySet().equals(Set.of("version", "origin", "spkiSha256", "grant")) &&
-                        Long.valueOf(1).equals(env.get("version")), "Wrong envelope fields");
+                check(env.keySet().equals(Set.of("version", "origin", "spkiSha256", "grant")), "Wrong envelope fields");
+                WatchJson.number(env.get("version"), 1, 1);
                 URI origin = URI.create((String)env.get("origin"));
                 check("https".equals(origin.getScheme()) && "127.0.0.1".equals(origin.getHost()) && origin.getPort()>0,
                         "Expected synthetic loopback origin");
