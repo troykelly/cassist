@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-Aperim-Commercial
-const callbackPath='/_auth/callback', loginPath='/_auth/login';
+const callbackPath='/_auth/callback', loginPath='/_auth/login', recoverPath='/_auth/recover';
 const names=Object.freeze({browser:'__Host-cassist-browser',transaction:'__Host-cassist-login',session:'__Host-cassist-session'});
 const ttl=300_000, maxUrl=4096;
 const maxSessionTtlMs=86_400_000, maxRequestTimeoutMs=15_000;
@@ -77,6 +77,15 @@ export function bindPortalRawBrowserBinding(config,ports,install) {
   const handler=createHandler(config,ports,(url,rawTarget)=>typeof rawTarget==='string' &&
     rawTarget.length<=maxUrl && rawTarget.startsWith('/') && url===origin+rawTarget,true);
   install(handler);
+}
+
+// Synthetic-only private composition. Exclusive replacement for ordinary raw
+// installation; the sealed transaction type is chosen by cookie presence only.
+export function bindPortalRawRecovery(config,ports,install) {
+  if (config?.registered!==true || config.localQualification!==true || typeof install!=='function') return;
+  const origin=config.origin;
+  install(createHandler(config,ports,(url,rawTarget)=>typeof rawTarget==='string' &&
+    rawTarget.length<=maxUrl && rawTarget.startsWith('/') && url===origin+rawTarget,true,true));
 }
 
 // Separate private raw-only installation. No route attachment or outcome is
@@ -160,27 +169,32 @@ export function bindPortalEffectiveEdge(config,ports,install) {
   install(request=>handler(request));
 }
 
-function createHandler(config,ports,admit,bootstrap=false) {
+function createHandler(config,ports,admit,bootstrap=false,recovery=false) {
   const {origin,redirect,authorization,sessionTtlMs,requestTimeoutMs}=config;
   const {bind,clock,elapsed,issueSession}=ports;
+  const {bindRecovery,recoveryStatus,issueRecovery}=recovery?ports:{};
   const auth=endpoint(authorization);
   if (endpoint(origin).origin!==origin || auth.href!==authorization || redirect!==origin+callbackPath ||
       !time(sessionTtlMs) || sessionTtlMs<1000 || sessionTtlMs>maxSessionTtlMs ||
       !time(requestTimeoutMs) || requestTimeoutMs>maxRequestTimeoutMs ||
       ![bind,clock,elapsed,issueSession].every(x=>typeof x==='function')) throw TypeError('invalid portal HTTP configuration');
+  if (recovery && ![bindRecovery,recoveryStatus,issueRecovery].every(x=>typeof x==='function')) throw TypeError('invalid recovery ports');
   const done=()=>response(303,origin+'/');
   return async function handle(request,rawTarget) {
     let timer, controller;
     try {
       const url=request.url;
       if (typeof url!=='string' || url.length>maxUrl || /[#\x00-\x20\x7f]/.test(url) || !admit(url,rawTarget)) return response(404);
-      const start=url===origin+loginPath;
+      const recover=recovery && url===origin+recoverPath;
+      const start=url===origin+loginPath || recover;
       const callback=url===redirect || url.startsWith(redirect+'?');
       if (!start && !callback) return response(404);
-      if (request.method!==(start?'POST':'GET')) return response(405);
-      if (start ? request.headers.get('origin')!==origin : request.body!==null) return response(403);
+      if (request.method!==(start?'POST':'GET')) return recover?done():response(405);
+      if (start ? request.headers.get('origin')!==origin : request.body!==null) return recover?done():response(403);
       const incoming=cookies(request.headers.get('cookie'));
-      if (!incoming || incoming[names.session]) return done(); // Never switch an active browser session here.
+      const recoveryMode=!!(recovery && (recover || callback && incoming?.[names.session]));
+      if (!incoming) return done();
+      if (recoveryMode ? !incoming[names.browser] || !incoming[names.session] : !!incoming[names.session]) return done();
       let wall=clock(), tick=elapsed();
       const deadline=wall+requestTimeoutMs, elapsedDeadline=tick+requestTimeoutMs;
       if (!time(wall) || !time(deadline) || !elapsedTime(tick) || !elapsedTime(elapsedDeadline)) return done();
@@ -208,26 +222,29 @@ function createHandler(config,ports,admit,bootstrap=false) {
         return value;
       }
       if (start) {
-        if (!await emptyForm(request,run)) return response(403);
+        if (!await emptyForm(request,run)) return recover?done():response(403);
+        if (recover && await run(()=>recoveryStatus(Object.freeze({browser:incoming[names.browser],sessionId:incoming[names.session]}),context))!=='invalid') return done();
         const browser=incoming[names.browser] ?? crypto.getRandomValues(new Uint8Array(32)).toBase64({alphabet:'base64url',omitPadding:true});
         if (bootstrap && !incoming[names.browser]) {
           check();
           return response(303,origin+'/',[cookie(names.browser,browser,ttl/1000)]);
         }
         let staged;
-        const adapter=await run(()=>bind({stage(value) {
+        const scope={stage(value) {
           check();
           if (staged!==undefined || !seal(value)) return false;
           staged=value; return true;
-        },read:()=>null},context));
+        },read:()=>null};
+        const adapter=await run(()=>recover?bindRecovery(scope,context,incoming[names.session]):bind(scope,context));
         const result=await run(()=>adapter.begin(browser));
         if (!staged || typeof result!=='string' || result.length>maxUrl || !result.startsWith(authorization+'?') ||
             /[#\x00-\x20\x7f]/.test(result)) return done();
-        return response(303,result,[cookie(names.browser,browser,bootstrap?boundAge:ttl/1000),cookie(names.transaction,staged,ttl/1000)]);
+        return response(303,result,[...(recover?[]:[cookie(names.browser,browser,bootstrap?boundAge:ttl/1000)]),cookie(names.transaction,staged,ttl/1000)]);
       }
       const browser=incoming[names.browser], transaction=incoming[names.transaction];
       if (!browser || !transaction || url===redirect) return done();
-      const adapter=await run(()=>bind({stage:()=>false,read(){check();return transaction;}},context));
+      const scope={stage:()=>false,read(){check();return transaction;}};
+      const adapter=await run(()=>recoveryMode?bindRecovery(scope,context,incoming[names.session]):bind(scope,context));
       const identity=await run(()=>adapter.complete(url,browser));
       if (!identity) return done();
       const now=wall, expiresAt=now+sessionTtlMs;
@@ -235,7 +252,8 @@ function createHandler(config,ports,admit,bootstrap=false) {
       const sessionId=crypto.getRandomValues(new Uint8Array(32)).toBase64({alphabet:'base64url',omitPadding:true});
       // No raw cookies or provider response are forwarded. The owner must fence
       // concurrent/superseded sessions independently before confirming issuance.
-      if (await run(()=>issueSession(Object.freeze({identity,browser,sessionId,expiresAt}),context))!==true) return done();
+      if (await run(()=>recoveryMode?issueRecovery(identity,Object.freeze({sessionId,expiresAt}),context):
+        issueSession(Object.freeze({identity,browser,sessionId,expiresAt}),context))!==true) return done();
       if (expiresAt-wall<1000) return done();
       return response(303,origin+'/',[cookie(names.session,sessionId,Math.floor((expiresAt-wall)/1000))]);
     } catch { return done(); }

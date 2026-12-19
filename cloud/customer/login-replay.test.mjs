@@ -2,7 +2,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { bindLoginReplay, replaySchema, reclaimSql, burnSql } from './login-replay.mjs';
+import { bindLoginReplay, bindLoginRecoveryReplay, replaySchema, reclaimSql, burnSql, recoveryBurnSql } from './login-replay.mjs';
+import { provisionLocalPortalSessions } from './portal-session.mjs';
 
 const base = 1_800_000_000_000;
 const profile = Object.freeze({epoch:'fixture',clockSkewMs:10,arrivalMs:100,replyMs:200,
@@ -17,6 +18,7 @@ function fixture() {
   sql.exec(replaySchema);
   let primary=base, wall=base, elapsed=0, epoch=profile.epoch, permit=true;
   let fault=null, batchCount=0, prepared=[], reservations=[];
+  const bindings=[];
   sql.function('unixepoch', mode => {
     assert.equal(mode,'subsec');return primary/1000;
   });
@@ -25,6 +27,7 @@ function fixture() {
     return {bind:(...args)=>({text,args})};
   },async batch(statements) {
     batchCount++;
+    bindings.push(statements.map(s=>s.args));
     sql.exec('BEGIN');
     let results;
     try {
@@ -41,12 +44,12 @@ function fixture() {
     if (fault==='lost') throw Error('synthetic lost acknowledgment');
     return typeof fault==='function'?fault(results):results;
   }};
-  const open=()=>bindLoginReplay(db,profile,{clock:()=>({wall,elapsed,epoch}),reserve:cost=>{
+  const open=(recovery=false)=>(recovery?bindLoginRecoveryReplay:bindLoginReplay)(db,profile,{clock:()=>({wall,elapsed,epoch}),reserve:cost=>{
     reservations.push(cost);return permit;
   }});
   return {sql,open,setPrimary:t=>{primary=t;},setWall:t=>{wall=t;},setElapsed:t=>{elapsed=t;},
     setEpoch:e=>{epoch=e;},deny:()=>{permit=false;},fault:f=>{fault=f;},
-    batches:()=>batchCount,prepared,reservations,
+     batches:()=>batchCount,prepared,reservations,bindings,
     count:()=>sql.prepare('SELECT count(*) AS n FROM login_replay').get().n,
     seed:(at,n)=>sql.prepare('INSERT INTO login_replay VALUES (?,?)').run(at,Buffer.from(marker(n).tag,'base64url'))};
 }
@@ -60,7 +63,51 @@ test('one committed winner, distinct same-expiry states, no repeat on the same p
   assert.equal(f.count(),2);
   assert.equal(f.batches(),3);
   assert.deepEqual(f.prepared,[reclaimSql,burnSql,reclaimSql,burnSql,reclaimSql,burnSql]);
+  const now="CAST(round(unixepoch('subsec') * 1000) AS INTEGER)";
+  assert.equal(burnSql,`INSERT INTO login_replay(retire_at, tag)
+SELECT ?, ? WHERE ${now} BETWEEN ? AND ? AND ${now} < ?
+ON CONFLICT(retire_at, tag) DO NOTHING RETURNING 1 AS burned`);
+  assert.deepEqual(f.bindings.map(batch=>batch.map(args=>args.length)),[[2,5],[2,5],[2,5]]);
   assert.deepEqual(f.reservations[0],{epoch:'fixture',batches:1,statements:2,rowsRead:128,rowsWritten:5,maxBytes:1_048_576});
+});
+
+test('recovery burn atomically rechecks exact pair and primary profile; bounded due reclaim still runs',async()=>{
+  const f=fixture(),s=Buffer.alloc(32,1),b=Buffer.alloc(32,2);
+  assert.ok(provisionLocalPortalSessions(f.sql,{localQualification:true,epoch:profile.epoch,environment:'test',group:'group',
+    issuer:'https://issuer.invalid',clientId:'portal',redirect:'https://portal.invalid/_auth/callback',ttlMs:1000,skewMs:10,issueSlots:2}));
+  const {pin}=f.sql.prepare('SELECT pin FROM portal_session_profile').get(),lo=base-10,hi=base+11;
+  const fence={mode:'recover',low:lo,high:hi,pin,session:s,binding:b};
+  const recoveryMarker={...marker(),mode:'recover'};
+  const other=Buffer.alloc(32,3),seed=f.sql.prepare('INSERT INTO portal_session VALUES (?,?,?,?,?,?,?)');
+  seed.run(s,b,'synthetic',base+200,other,base-1,base+200); // skew-band expiry
+  for(let i=100;i<106;i++) f.seed(base-1,i);
+  f.seed(base,106);f.seed(base+1,107);
+  assert.equal(await f.open()(recoveryMarker,fence),false);
+  assert.equal(await f.open()(recoveryMarker),false); // wrapper discards the fence
+  assert.equal(await f.open(true)(marker(),fence),false);
+  assert.equal(await f.open(true)(recoveryMarker,{signal:new AbortController().signal,deadline:hi,elapsedDeadline:1}),false);
+  assert.equal(await f.open(true)(recoveryMarker,{...fence,mode:undefined}),false);
+  assert.equal(f.count(),8);assert.deepEqual(f.reservations,[]);assert.deepEqual(f.prepared,[]);
+  assert.equal(await f.open(true)(recoveryMarker,fence),false);
+  assert.equal(f.count(),4); // 4 due removed, including no future entry
+  assert.deepEqual(f.prepared,[reclaimSql,recoveryBurnSql]);
+  const args=f.bindings[0][1];
+  assert.deepEqual(args,[marker().retireAt,args[1],
+    base-10,base+110,marker().expiresAt,lo,hi,pin,s,b,lo]);
+  assert.deepEqual(new Uint8Array(args[1]),Uint8Array.from(Buffer.from(marker().tag,'base64url')));
+  assert.equal(f.reservations[0].rowsRead,130);
+  const plan=f.sql.prepare('EXPLAIN QUERY PLAN '+recoveryBurnSql).all(...args.map(a=>a instanceof ArrayBuffer?new Uint8Array(a):a)).map(r=>r.detail).join('\n');
+  assert.match(plan,/SEARCH portal_session_profile(?: EXISTS)? USING INTEGER PRIMARY KEY/);
+  assert.match(plan,/SEARCH portal_session USING PRIMARY KEY/);assert.doesNotMatch(plan,/SCAN (portal_session|login_replay)/);
+  assert.equal(await f.open(true)(recoveryMarker,{...fence,pin:'foreign'}),false);
+  assert.equal(f.count(),1); // future due boundary retained
+  f.sql.prepare('UPDATE portal_session SET expires_at=?').run(lo);
+  f.setPrimary(hi);
+  assert.equal(await f.open(true)(recoveryMarker,fence),false); // profile exclusive boundary
+  f.setPrimary(base);
+  assert.equal(await f.open(true)(recoveryMarker,fence),true);
+  assert.equal(await f.open(true)(recoveryMarker,fence),false);
+  assert.equal(f.sql.prepare('SELECT remaining FROM portal_session_profile').get().remaining,2);
 });
 
 test('rollback vs lost commit are both denied; only uncommitted work can claim anew',async()=>{

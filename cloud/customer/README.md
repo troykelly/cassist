@@ -209,9 +209,80 @@ handler. The trusted raw installer must dispatch the exact original login and
 callback targets, and independently qualify and drain outstanding legacy
 transactions before any separately approved activation. A v1 transaction and
 the presented binding do not reveal which installer issued them or the
-binding's remaining browser lifetime. Browser recovery, stale-session
+binding's remaining browser lifetime. Browser lifecycle closure, stale-session
 clearing, hosted authority and provider/tenant lifecycle work remain separate
 gates. No changes to the existing raw, effective-edge or pair-action contracts.
+
+The separate `bindPortalRawRecovery` installer is an inactive, synthetic-only
+local qualification path, requiring explicit registration, local qualification
+and private installation. It replaces, never co-serves with, the ordinary raw
+sign-in handler; ordinary requests in it use the binding prerequisite above.
+Only the exact original `POST /_auth/recover` with the fixed same HTTPS Origin,
+bounded empty form and canonical B and prior S cookies can initiate recovery.
+The trusted local authority must observe the exact pair definitely invalid:
+absent, cleared, mismatched binding or expired at or before the conservative
+clock lower bound. Missing profile, uncertain clocks, skew-band expiry and a
+current pair do not qualify. This is not proof that S is globally invalid; a
+session owned by a different B remains untouched. A full configured OIDC
+authentication is required and can authenticate a different subject; there is
+no prior-identity continuity or tenant/entitlement/revocation claim.
+
+Recovery stages a distinct authenticated `cassist-portal-tx-v2` envelope, with
+the v1 scope, epoch, real B, state, nonce, verifier, deadlines and replay tag,
+plus literal `recover` and the canonical base64url SHA-256 digest of prior S
+using the existing `cassist:portal-local:v1:session:` storage domain. Raw prior S
+is not stored in the seal or witness. The existing AES and replay HMAC keys,
+rotation bounds and library are used; the replay tag domain is the v2 type.
+The shared exact callback selects solely by cookie presence: canonical B/T
+without S selects v1, with canonical S selects v2. There is no decoder fallback
+or caller-chosen mode. The authenticated pair must match before claim. The
+authority's one-use witness freezes that verified descriptor and binds the mode,
+scope and request context; it cannot cross into ordinary issuance. Only the
+fresh session ID and expiry form the recovery issue proposal.
+
+Both replay and session tables must reside in the same authoritative local
+SQLite database on the same qualified primary clock and pinned profile. The
+inactive composition fixture builds both ports over one physical connection;
+swapping an adapter for one with matching profile metadata is not supported.
+There is no runtime identity discovery across arbitrary injected ports. Any
+later installer must enforce this invariant by construction before activation.
+The status observation and subsequent digest/staging are not atomic;
+only the conditional burn and issue authorize their respective writes.
+The conditional recovery burn repeats the exact-pair invalid fence and intersects
+the replay and request clock/deadline bounds before provider exchange. A
+miswired ordinary claim rejects the recovery marker and fence before reserving
+capacity, even when a wrapper drops its second argument; the recovery claim
+likewise cannot accept an ordinary marker and request guard. A
+valid authenticated recovery attempt may still perform the existing bounded
+indexed replay housekeeping (up to four due markers) even when the burn
+predicate refuses; no new marker, session or slot is created on that refusal.
+Malformed or unauthenticated seals cannot trigger housekeeping. An unburned
+transaction may be deliberately presented again within its lifetime, with every
+predicate checked again; the server never retries. An uncertain burn or issue
+is terminal for the invocation. No acknowledgement means no session cookie.
+The separate recovery INSERT repeats the prior-pair fence and independently
+denies any live or skew-band session for B, even a different S, in the same
+local write transaction as exact-burn proof and finite slot consumption. No
+old session is cleared, rewritten or revoked. No extra status reads, recovery
+digests or altered SQL statements are added to ordinary sign-in. This tests
+local SQLite semantics only, not D1 transaction behavior or hosted authority.
+
+On definite recovery stage only T receives Max-Age 300; B and S are never
+overwritten, renewed or cleared. Same-value B renewal could itself arrive
+after generation replacement and restore stale B. On definite fresh issue
+only the new S is sent; denied outcomes use the ordinary fixed clean response
+with no Set-Cookie. A short-lived legacy/bootstrap B, a near-expiry or lost B,
+and evicted, dropped, removed or reordered cookies can strand recovery or a
+new S. The recovered session can outlive its binding and then block ordinary
+login until S expires. There is no trustworthy remaining-B lifetime to clamp
+against. Neither L2 nor browser lifecycle is closed; public activation is
+blocked pending a separate lifecycle decision and evidence. No public route,
+hosted authority, per-binding start rate limit, activation, cutoff, drain or
+deactivation is supplied. The trusted ingress must redact the recovery route,
+transaction type, digests, cookies, callback queries and provider data; do not
+log or use the binding or digest for tracking. A future disable must not fall
+back to ordinary decoding; activation/deactivation and legacy drainage require
+separate qualification and approval.
 
 The separate `bindPortalRawPairActions` installer attaches only a private
 in-process raw-target handler to its trusted recipient. It is inert without
