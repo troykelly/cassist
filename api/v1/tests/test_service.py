@@ -254,6 +254,7 @@ class GeneratedServiceClient(unittest.TestCase):
             first = pair(request)
             replay = pair(request)
             self.assertEqual(first.status_code, 201)
+            self.assertEqual(replay.status_code, 201)
             self.assertEqual(first.content, replay.content)
             self.assertEqual(first.parsed.permission.value, 'read')
             token = first.parsed.access_token
@@ -265,6 +266,10 @@ class GeneratedServiceClient(unittest.TestCase):
 
             result = capabilities()
             self.assertEqual(result.status_code, 200)
+            instance = json.loads(first.content)['engineInstance']
+            self.assertRegex(instance, r'^[A-Za-z0-9_-]{21}[AQgw]$')
+            self.assertEqual(instance, first.parsed.engine_instance)
+            self.assertEqual(instance, result.parsed.engine_instance)
             self.assertTrue(all(hint == 'unsupported' for hint in result.parsed.features.to_dict().values()))
             child.stdin.write(b'revoke\n')
             read_frame(child, b'REVOKED')

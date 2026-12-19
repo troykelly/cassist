@@ -37,15 +37,16 @@ final class PairingClient implements AutoCloseable {
 
     static final class Credential {
         final URI origin;
-        final String pin, controllerId, bearer, permission;
+        final String pin, controllerId, bearer, permission, engineInstance;
         final long expiresAtUnixSeconds;
-        private Credential(URI origin, String pin, String controllerId, String bearer, String permission, long expiresAtUnixSeconds) {
+        private Credential(URI origin, String pin, String controllerId, String bearer, String permission, long expiresAtUnixSeconds, String engineInstance) {
             this.origin = origin;
             this.pin = pin;
             this.controllerId = controllerId;
             this.bearer = bearer;
             this.permission = permission;
             this.expiresAtUnixSeconds = expiresAtUnixSeconds;
+            this.engineInstance = engineInstance;
         }
     }
 
@@ -109,9 +110,11 @@ final class PairingClient implements AutoCloseable {
                     try {
                         var receipt = decode(response.body);
                         WatchJson.string(receipt.get("tokenType"), "Bearer");
+                        String instance = receipt.containsKey("engineInstance")
+                                ? WatchJson.string(receipt.get("engineInstance"), "[A-Za-z0-9_-]{21}[AQgw]") : null;
                         credential = new Credential(origin, pin, WatchJson.string(receipt.get("controllerId"), "[A-Za-z0-9_-]{1,64}"),
                                 WatchJson.string(receipt.get("accessToken"), SECRET), WatchJson.string(receipt.get("permission"), "read|control"),
-                                WatchJson.number(receipt.get("expiresAtUnixSeconds"), 1, 9_007_199_254_740_991L));
+                                WatchJson.number(receipt.get("expiresAtUnixSeconds"), 1, 9_007_199_254_740_991L), instance);
                     } finally { Arrays.fill(response.body, (byte) 0); }
                     synchronized (this) {
                         if (closed || remaining() <= 0) throw new Failure(Failure.Outcome.UNCERTAIN);

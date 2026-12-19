@@ -16,7 +16,7 @@ public final class EngineForegroundTest {
     private static void check(boolean valid, String message) { if (!valid) throw new AssertionError(message); }
 
     private record Pair(URI origin, String pin, String bearer, String instance) {}
-    private record Handoff(byte[] envelope, byte[] wrongPin, String instance) {}
+    private record Handoff(byte[] envelope, byte[] wrongPin) {}
 
     private static final class Fixture implements AutoCloseable {
         final Process process;
@@ -42,7 +42,7 @@ public final class EngineForegroundTest {
                 int start = value.indexOf(MARKER);
                 if (start < 0) continue;
                 var fields = WatchJson.parse(value.substring(start+MARKER.length()));
-                check(fields.keySet().equals(Set.of("envelope", "instance")), "Wrong fixture fields");
+                check(fields.keySet().equals(Set.of("envelope")), "Wrong fixture fields");
                 var env = WatchJson.obj(fields.get("envelope"));
                 check(env.keySet().equals(Set.of("version", "origin", "spkiSha256", "grant")), "Wrong envelope fields");
                 WatchJson.number(env.get("version"), 1, 1);
@@ -53,8 +53,7 @@ public final class EngineForegroundTest {
                 check(pin.matches("[A-Za-z0-9_-]{43}") && grant.matches("[A-Za-z0-9_-]{43}"), "Wrong secret encoding");
                 byte[] wrong = Base64.getUrlDecoder().decode(pin);
                 wrong[0] ^= 1;
-                return new Handoff(envelope(origin, pin, grant), envelope(origin, Base64.getUrlEncoder().withoutPadding().encodeToString(wrong), grant),
-                        (String)fields.get("instance"));
+                return new Handoff(envelope(origin, pin, grant), envelope(origin, Base64.getUrlEncoder().withoutPadding().encodeToString(wrong), grant));
             }
             throw new IOException("Missing foreground fixture reply");
         }
@@ -145,7 +144,8 @@ public final class EngineForegroundTest {
                 catch (PairingClient.Failure refused) { check(refused.outcome == PairingClient.Failure.Outcome.DENIED, "Wrong consumed-grant outcome"); }
             }
             check(network.sockets == 3, "Pairing refusal retried or used a fallback");
-            return new Pair(credential.origin, credential.pin, credential.bearer, handoff.instance());
+            check(credential.engineInstance != null, "Missing authenticated instance anchor");
+            return new Pair(credential.origin, credential.pin, credential.bearer, credential.engineInstance);
         } finally { Arrays.fill(handoff.envelope(), (byte) 0); Arrays.fill(handoff.wrongPin(), (byte) 0); }
     }
 
@@ -173,7 +173,7 @@ public final class EngineForegroundTest {
                 public void detail(SessionWatch.Detail detail) { throw new AssertionError("Unexpected foreground detail"); }
             });
             try {
-                session.run(echo, instance, ignored -> { throw new AssertionError("Unsupported startup became ready"); });
+                session.run(echo, Objects.requireNonNull(instance), ignored -> { throw new AssertionError("Unsupported startup became ready"); });
                 throw new AssertionError("Expected foreground startup refusal");
             } catch (SessionWatch.End expected) {
                 check(code.equals(expected.code) && !socket.isOpen(), "Unexpected foreground startup outcome");

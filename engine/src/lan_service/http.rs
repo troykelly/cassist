@@ -213,6 +213,7 @@ fn deserialize_secret<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Se
 #[serde(rename_all = "camelCase")]
 struct PairingReply<'a> {
     controller_id: String,
+    engine_instance: &'a str,
     access_token: &'a str,
     token_type: &'static str,
     expires_at_unix_seconds: u64,
@@ -651,6 +652,7 @@ fn pairing_reply(state: &State, request: PairingRequest) -> Result<Zeroizing<Vec
     let receipt = authority.redeem(now, &request.grant, &request.retry_nonce)?;
     let reply = PairingReply {
         controller_id: receipt.controller_id.wire(),
+        engine_instance: &state.instance,
         access_token: receipt.access_token.expose(),
         token_type: "Bearer",
         expires_at_unix_seconds: receipt.expires_at_unix_seconds,

@@ -186,10 +186,20 @@ fn socket_child_pins_pairs_reads_wss_revokes_and_restarts() {
     let request = pairing(&grant, NONCE);
     let pair = peer.request(&pair_head(request.len()), &request);
     assert_eq!(pair.status, 201);
+    let replay = peer.request(&pair_head(request.len()), &request);
+    assert_eq!(replay.status, 201);
+    assert!(
+        pair.body == replay.body,
+        "Recovery changed the pairing receipt"
+    );
     let token = &pair.body["accessToken"];
     let auth = cap_head(token);
     let caps = peer.request(&auth, &[]);
     assert_eq!(caps.status, 200);
+    assert!(pair.body["engineInstance"]
+        .as_str()
+        .is_some_and(|id| id.len() == 22));
+    assert_eq!(pair.body["engineInstance"], caps.body["engineInstance"]);
     assert_eq!(caps.body["permission"], "read");
     assert_eq!(caps.body["targetSetIds"], json!([]));
     assert!(caps.body["features"]
@@ -229,6 +239,10 @@ fn socket_child_pins_pairs_reads_wss_revokes_and_restarts() {
         "socket restart bootstrap",
     );
     assert_eq!(peer.request(&auth, &[]).status, 401);
+    assert_eq!(
+        peer.request(&pair_head(request.len()), &request).status,
+        403
+    );
     let body = pairing(&pending_on_restart, NONCE);
     assert_eq!(peer.request(&pair_head(body.len()), &body).status, 403);
     parent.shutdown(Shutdown::Write).unwrap();

@@ -25,15 +25,19 @@ and must be reconciled through trusted administration, not a fresh nonce.
 The result is a credential receipt, not a session. No grants, nonce or receipts
 are written to disk; this is not a claim of JVM heap zeroization. A future
 platform caller must protect the bearer/pin at rest and discard stale receipts
-after any handoff or selected-network change. The response contains no expected
-instance: there is no automatic instance bootstrap, stored Android credential,
-trusted-handoff UI, or background re-pair on 401. The foreground fixture's
-independent synthetic instance probe is not a production bootstrap.
+after any handoff or selected-network change. A v1 receipt may contain the
+issuing service's canonical `engineInstance`, authenticated by the pairing
+connection. An explicit session startup can use that value to verify both the
+hello and capabilities; the pairing worker never starts a session. Older
+receipts with no instance remain credential-only and may not bind by adopting
+the hello. A present malformed instance is uncertain. There is no stored
+Android credential, trusted-handoff UI, or background re-pair on 401.
 The fixed credential expiry is returned as supplied by the pinned engine; the
 engine enforces expiry. This client does not qualify device wall-clock accuracy.
 
 The JVM pinned TLS fixture checks same-request recovery after loss and physical
-cancellation. The real Linux foreground fixture redeems a distinct unconsumed
-grant in Java, rejects wrong pin and reuse, and exercises the issued bearer
-against the expected synthetic instance and across restart. These checks do not
+cancellation, accepts legacy receipt omission, and rejects malformed anchors.
+The real Linux foreground fixture passes only an unconsumed envelope to Java.
+It rejects wrong pin and reuse, and exercises the issued bearer and anchor
+through WSS startup, then rejects stale identity across restart. These checks do not
 qualify Android Conscrypt, permissions, lifecycle adapters or secure storage.

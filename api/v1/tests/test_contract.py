@@ -94,6 +94,16 @@ class Contract(unittest.TestCase):
                 with self.subTest(exchange=e['name'], field=next(iter(bad))), self.assertRaises(ValidationError):
                     check(schema, {**body, **bad})
 
+    def test_pairing_receipt_instance_additive_and_canonical(self):
+        receipt = {'controllerId': 'c', 'accessToken': 'A' * 43, 'tokenType': 'Bearer',
+                   'expiresAtUnixSeconds': 1, 'permission': 'read'}
+        check_named('PairingResponse', receipt)
+        for tail in 'AQgw':
+            check_named('PairingResponse', {**receipt, 'engineInstance': 'A' * 21 + tail})
+        for invalid in (None, 1, 'short', 'A' * 21 + 'B', 'A' * 22 + '\n', 'A' * 21 + '\n'):
+            with self.subTest(instance=invalid), self.assertRaises(ValidationError):
+                check_named('PairingResponse', {**receipt, 'engineInstance': invalid})
+
     def test_negative_payloads_and_parameters(self):
         event = {'cursor': 'c', 'revision': '"r"'}
         stale = next(e['response']['body']['presentation'] for e in EXCHANGES
