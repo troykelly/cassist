@@ -767,7 +767,11 @@ def make_system_image(work, core, jrt, jdk_version, invoke):
                    'elapsed_ms': int((time.monotonic() - started) * 1000)}
 
 
-def build(args, expected):
+def build(args, expected, *, simulation=None):
+    # The separate fixed simulation entrypoint supplies its reviewed policy.
+    # The ordinary diagnostic CLI cannot select it or alter its manifest.
+    if simulation is not None:
+        simulation.preflight()
     require(os.uname().machine == 'x86_64', 'this diagnostic requires preprovisioned Linux x86-64 tools')
     sdk, jdk, output = map(directory, (args.sdk, args.jdk, args.output))
     require(not output.is_relative_to(ROOT), 'output must be outside the checkout')
@@ -814,21 +818,27 @@ def build(args, expected):
                 return invoke('/usr/bin/git', 'rev-parse', 'HEAD', phase='source check').strip()
 
             commit = candidate()
+            if simulation is not None:
+                simulation.preflight()
             jdk_version = invoke('javac', '-version', phase='JDK check').strip()
             require(re.fullmatch(r'javac (?:17|21)(?:\.[0-9]+)*(?:[-+][a-zA-Z0-9.-]+)?', jdk_version),
                     'JDK must be Java 17 or 21')
             image, module = make_system_image(work, core, jrt, jdk_version, invoke)
-            sources = sorted(SOURCE.glob('*.java'))
-            tracked = invoke('/usr/bin/git', 'ls-files', '--', SOURCE.relative_to(ROOT), phase='source inventory').splitlines()
-            require(sources and [str(p.relative_to(ROOT)) for p in sources] == sorted(tracked) and
-                    all(p.is_file() and p.resolve(strict=True) == p for p in sources), 'unexpected Java source inventory')
             xml, classes, dex, jar = (work / n for n in ('AndroidManifest.xml', 'classes', 'dex', 'classes.jar'))
-            xml.write_text(manifest(expected), encoding='ascii')
+            if simulation is None:
+                sources = sorted(SOURCE.glob('*.java'))
+                tracked = invoke('/usr/bin/git', 'ls-files', '--', SOURCE.relative_to(ROOT), phase='source inventory').splitlines()
+                require(sources and [str(p.relative_to(ROOT)) for p in sources] == sorted(tracked) and
+                        all(p.is_file() and p.resolve(strict=True) == p for p in sources), 'unexpected Java source inventory')
+                xml.write_text(manifest(expected), encoding='ascii')
+            else:
+                sources = simulation.stage(work, xml)
             classes.mkdir()
             dex.mkdir()
+            sourcepath = () if simulation is None else ('-sourcepath', work / 'simulation-sources')
             compile_java(executables['javac'], env,
                          ('-source', 17, '-target', 17, '--system', image, '-proc:none', '-encoding', 'UTF-8',
-                          '-classpath', platform, '-d', classes, *sources), synthetic=args.synthetic)
+                          '-classpath', platform, *sourcepath, '-d', classes, *sources), synthetic=args.synthetic)
             originals = set()
             nest_metadata = {}
             with ZipFile(jar, 'x') as packed:
@@ -844,6 +854,8 @@ def build(args, expected):
                     nest_metadata[name] = classfile_nest(data, name)
                     packed.writestr(rel, data)
             require(originals, 'no compiled classes')
+            if simulation is not None:
+                simulation.verify_originals(originals)
             nest_hosts = validated_nest_hosts(nest_metadata)
             private_ctors = {name: metadata[2] for name, metadata in nest_metadata.items()}
             invoke('d8', '--debug', '--min-api', API, '--lib', platform, '--output', dex, jar, phase='Android dexing')
@@ -856,7 +868,8 @@ def build(args, expected):
             require(0 < len(dex_bytes) <= 16 * 1024**2, 'invalid dex output size')
             unsigned, aligned, result = (work / n for n in ('unsigned.apk', 'aligned.apk', 'result'))
             result.mkdir(mode=0o700)
-            apk, keystore, certificate = result / 'diagnostic.apk', work / 'ephemeral.p12', work / 'certificate.der'
+            apk, keystore, certificate = (result / ('diagnostic.apk' if simulation is None else 'simulation.apk'),
+                                          work / 'ephemeral.p12', work / 'certificate.der')
             invoke('aapt2', 'link', '-I', platform, '--manifest', xml, '-o', unsigned, phase='Android manifest link')
             with ZipFile(unsigned, 'a', compression=ZIP_STORED) as assembled:
                 assembled.writestr('classes.dex', dex_bytes)
@@ -876,9 +889,10 @@ def build(args, expected):
             invoke('zipalign', '-c', '4', apk, phase='signed APK alignment check')
             verify_signature(invoke('apksigner', 'verify', '--min-sdk-version', API, '--verbose', '--print-certs', apk,
                                     phase='APK signature verification'), sha256(certificate))
-            verify_manifest(expected, invoke('aapt2', 'dump', 'badging', apk, phase='APK metadata verification'),
-                            invoke('aapt2', 'dump', 'xmltree', '--file', 'AndroidManifest.xml', apk,
-                                   phase='APK binary manifest verification'))
+            manifest_verifier = verify_manifest if simulation is None else simulation.verify_manifest
+            manifest_verifier(expected, invoke('aapt2', 'dump', 'badging', apk, phase='APK metadata verification'),
+                              invoke('aapt2', 'dump', 'xmltree', '--file', 'AndroidManifest.xml', apk,
+                                     phase='APK binary manifest verification'))
             require(candidate() == commit, 'diagnostic source changed during build')
             require({name: sha256(path) for name, path in toolchain_inputs.items()} == toolchain_digests,
                     'diagnostic tool inputs changed during build')
@@ -886,21 +900,27 @@ def build(args, expected):
                     sha256(image / 'lib/modules') == module['sha256'] and
                     sha256(image / 'lib/jrt-fs.jar') == toolchain_digests['jrt-fs.jar'],
                     'Android system image changed during build')
-            count, has_resources = verify_inventory(apk, originals, synthetic=args.synthetic and expected == SYNTHETIC,
+            count, has_resources = verify_inventory(apk, originals, synthetic=args.synthetic and
+                                                    (expected == SYNTHETIC or simulation is not None),
                                                     expected_dex=dex_bytes, nest_hosts=nest_hosts,
                                                     private_ctors=private_ctors)
             if has_resources:
                 resource_dump = invoke('aapt2', 'dump', 'resources', apk, phase='APK resource verification')
                 verify_empty_resources(expected, resource_dump)
             require(candidate() == commit, 'diagnostic source changed during build')
+            if simulation is not None:
+                simulation.preflight()
             digest = sha256(apk)
-            (result / 'receipt.json').write_text(json.dumps({
+            receipt = {
                 'schema': 2, 'purpose': 'launcher-free-diagnostic-only', 'commit': commit, 'api': API,
                 'build_tools': TOOLS, 'jdk': jdk_version, 'apk_sha256': digest, 'package_matches_input': True,
                 'signer': 'ephemeral-debug-v2', 'dex_classes': count, 'permissions': 0, 'components': 0,
                 'observed_tool_sha256': toolchain_digests,
                 'platform_revision': revision, 'android_system_module': module,
-            }, sort_keys=True) + '\n', encoding='ascii')
+            }
+            if simulation is not None:
+                receipt.update(simulation.receipt())
+            (result / 'receipt.json').write_text(json.dumps(receipt, sort_keys=True) + '\n', encoding='ascii')
             result.rename(output / 'result')
     finally:
         os.close(lock)

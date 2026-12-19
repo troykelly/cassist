@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+set -euo pipefail
+exec python3 -B -E -s "$(dirname -- "$0")/native-build/simulation_apk.py" "$@"
