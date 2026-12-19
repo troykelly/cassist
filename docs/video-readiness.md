@@ -52,7 +52,9 @@ This mapping neither dictates audio buffer sizes nor makes audio wait for video.
 Describe each track's kind, time base, sync offset, format and lifetime. Keep
 codec initialisation, container headers, decode and presentation timestamps,
 duration and random-access dependencies explicit for coded media. Negotiate
-transcoding before admission. Never forward private source headers to sinks.
+transcoding before admission. Qualify the actual receiver's codec profile, level,
+sample format and framing. Preserve decode order (DTS) separately from display
+order (PTS) when frames reorder. Never forward private source headers to sinks.
 
 Validate typed ports across the complete directed acyclic graph. Require explicit
 conversions. Route audio mixes and video composites separately; associate tracks
@@ -61,8 +63,14 @@ overlays, cuts and timed transitions. Share source reads across buses where safe
 
 For a linked edit, prepare all plans and resources off the render path. Commit
 one revision and effective programme time before either renderer queues affected
-work. Choose a video boundary beyond both committed horizons; map it to the audio
-boundary above, accounting for offsets. Split an audio block if necessary. Use
+work. For candidate video time t relative to the audio origin, add the signed
+sync offset (positive delays audio) before multiplying by R, with checked signed
+rational arithmetic throughout. Euclidean floor can place the cut less than 1/R
+seconds early. Use ceiling instead when the cut must not precede the adjusted
+time. Reject overflow or out-of-range coordinates. Require **each mapped index**
+to exceed its track's last irrevocably queued index at commit, not just a future
+nominal time. If a rounded sample is already queued, choose a later video tick
+and remap all tracks or reject. Split an audio block if necessary. Use
 the old revision before each mapped boundary and the new one from that boundary.
 If either plan cannot arm in time, defer both or reject before commitment. Never
 let independent next-block polls choose the cut. After commitment, use the
@@ -92,8 +100,12 @@ tick without a catch-up burst. Fallback preserves time, not proof of source prog
   inputs, transforms, sync domain, format, codec configuration, bitrate, keyframe
   policy and compatible state/lifetime where relevant. Share immutable surfaces
   and packets, not transport headers or sender state. Bound leases, queues and
-  pools. A late or overrun sink needs current initialisation and a decodable
-  random-access point; it must not stall others or manufacture presentation.
+  pools. Share coded data only with compatible configuration, sample format and
+  framing. On join, overrun recovery or reconfiguration supply current initialisation
+  and a verified closed random-access point that decodes without prior frames.
+  For example, AVC could use an IDR with matching SPS/PPS; this is not a codec
+  choice. Fence stale queued pictures and codec references across cuts and
+  authority epochs. Never stall other sinks or manufacture presentation.
 - Prefer one device for decode → composite → encode. First honour hard pins and
   display affinity. Reject incompatible codecs, formats, throughput, surface
   memory, session limits or insufficient headroom. Include transfer costs and
@@ -118,6 +130,8 @@ successes; a correct timestamp sequence alone does not prove on-time delivery.
 | Fake-clock soak at integer and fractional rates, including 30000/1001 and 60000/1001 | Exact tick counts, absolute timestamps, audio boundaries, wrap and clock-jump handling; no cumulative drift |
 | Mixed rates, variable timestamps, resize, signal loss, reconnect, seek and stale work | Stable output format and session; account for every repeat, discard, fallback and missed deadline |
 | Linked cuts, fades, layered buses, conflicting edits and cancellation | One effective revision, bounded quantisation error, no stale frames, cycles or leaked leases |
+| Signed offsets and a future tick at 1601.6 samples with sample 1601 already queued | Defer or reject the floor cut for both tracks; a no-earlier cut maps to 1602 and still checks both horizons |
+| Join or reconfigure with reordered pictures, stale references or mismatched initialisation | Decode independently in DTS order, present in PTS order and exclude prior-authority content |
 | One to many sinks, late joins, slow readers and different rights or renditions | Actual decoder/compositor/encoder counts, queue and pool bounds, isolation and keyframe recovery |
 | Saturation, allocation failure, GPU loss and migration | Admission decisions, transfer bytes, CPU/GPU load, peak memory, deadline tails, recovery time and uninterrupted unrelated audio |
 | Common-clock flash and impulse capture at start, steady state, load and rejoin | Physical A/V and inter-device skew, p50/p95/p99/max, drift and recovery per device and firmware |
