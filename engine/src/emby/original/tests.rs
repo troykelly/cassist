@@ -488,7 +488,7 @@ async fn original_transfer_exact_seven_gets_and_pcm() {
             server.observation(meta.clone()).await;
         }
     );
-    let lease = result.unwrap();
+    let lease = result.unwrap().retain(&client).unwrap();
     let other = server.client();
     assert_eq!(
         other
@@ -502,16 +502,27 @@ async fn original_transfer_exact_seven_gets_and_pcm() {
         Some(Error::Busy)
     );
     server.assert_idle().await;
-    let (used, ()) = tokio::join!(
-        lease.with_checked_wave(
-            &client,
-            Instant::now() + BUDGET,
-            std::future::pending(),
-            check_pcm
-        ),
+    let (first, ()) = tokio::join!(
+        lease.check(&client, Instant::now() + BUDGET, std::future::pending()),
+        server.observation(meta.clone())
+    );
+    let first = first.unwrap();
+    check_pcm(first.wave(&client).unwrap());
+    let (second, ()) = tokio::join!(
+        lease.check(&client, Instant::now() + BUDGET, std::future::pending()),
         server.observation(meta)
     );
-    assert_eq!(used, Ok(()));
+    let second = second.unwrap();
+    assert!(std::ptr::eq(
+        first.wave(&client).unwrap(),
+        second.wave(&client).unwrap()
+    ));
+    check_pcm(second.wave(&client).unwrap());
+    drop(lease);
+    assert!(ACTIVE.try_acquire().is_err());
+    drop(first);
+    assert!(ACTIVE.try_acquire().is_err());
+    drop(second);
     assert!(ACTIVE.try_acquire().is_ok());
     server.assert_idle().await;
 }
@@ -749,10 +760,13 @@ async fn original_lease_retires_on_failure_or_drop_without_refetch() {
     let client = server.client();
     let other = server.client();
     let timeout = Error::Transport(url_source::Error::Timeout);
+    let cancelled = Error::Transport(url_source::Error::Revoked);
     for failure in [
         Error::CatalogChanged,
         Error::Scope,
         timeout,
+        cancelled,
+        Error::Unavailable,
         Error::Unauthorized,
     ] {
         let (result, ()) = tokio::join!(
@@ -767,30 +781,38 @@ async fn original_lease_retires_on_failure_or_drop_without_refetch() {
                 server.observation(original()).await;
             }
         );
-        let lease = result.unwrap();
+        let lease = result.unwrap().retain(&client).unwrap();
         assert!(ACTIVE.try_acquire().is_err());
+        let (previous, ()) = tokio::join!(
+            lease.check(&client, Instant::now() + BUDGET, std::future::pending()),
+            server.observation(original())
+        );
+        let previous = previous.unwrap();
         let deadline = if failure == timeout {
             Instant::now()
         } else {
             Instant::now() + BUDGET
         };
         let (result, ()) = tokio::join!(
-            lease.with_checked_wave(
+            lease.check(
                 if failure == Error::Scope {
                     &other
                 } else {
                     &client
                 },
                 deadline,
-                std::future::pending(),
-                |_| panic!("failed authorization exposed bytes")
+                async {
+                    if failure != cancelled {
+                        std::future::pending::<()>().await;
+                    }
+                }
             ),
             async {
                 if failure == Error::CatalogChanged {
                     let mut changed = original();
                     changed["Etag"] = json!("revision-2");
                     server.observation(changed).await;
-                } else if failure == Error::Unauthorized {
+                } else if matches!(failure, Error::Unauthorized | Error::Unavailable) {
                     server.identity().await;
                     let mut socket = server
                         .accept(
@@ -798,11 +820,36 @@ async fn original_lease_retires_on_failure_or_drop_without_refetch() {
                             &[("IncludeExternalContent", "false")],
                         )
                         .await;
-                    write_reply(&mut socket, "401 Unauthorized", "", 0, &[]).await;
+                    let status = if failure == Error::Unauthorized {
+                        "401 Unauthorized"
+                    } else {
+                        "403 Forbidden"
+                    };
+                    write_reply(&mut socket, status, "", 0, &[]).await;
                 }
             }
         );
-        assert_eq!(result, Err(failure));
+        assert_eq!(result.err(), Some(failure));
+        if matches!(failure, Error::Scope) || failure == timeout || failure == cancelled {
+            // Foreign and failed transient attempts cannot invalidate the legitimate
+            // owner's snapshot; a new attempt needs all three reads again.
+            assert!(previous.check_live(&client).is_ok());
+            let (pin, ()) = tokio::join!(
+                lease.check(&client, Instant::now() + BUDGET, std::future::pending()),
+                server.observation(original())
+            );
+            check_pcm(pin.unwrap().wave(&client).unwrap());
+        } else {
+            assert!(previous.check_live(&client).is_err());
+            assert!(lease
+                .check(&client, Instant::now() + BUDGET, std::future::pending())
+                .await
+                .is_err());
+        }
+        assert!(ACTIVE.try_acquire().is_err());
+        drop(lease);
+        assert!(ACTIVE.try_acquire().is_err());
+        drop(previous);
         assert!(ACTIVE.try_acquire().is_ok());
         server.assert_idle().await;
     }
@@ -820,9 +867,42 @@ async fn original_lease_retires_on_failure_or_drop_without_refetch() {
             server.observation(original()).await;
         }
     );
-    let lease = result.unwrap();
+    let lease = result.unwrap().retain(&other).unwrap();
     assert!(ACTIVE.try_acquire().is_err());
+    let (pin, ()) = tokio::join!(
+        lease.check(&other, Instant::now() + BUDGET, std::future::pending()),
+        server.observation(original())
+    );
+    let pin = pin.unwrap();
+    let (in_flight, ()) = tokio::join!(
+        lease.check(&other, Instant::now() + BUDGET, std::future::pending()),
+        async {
+            server.identity().await;
+            server.views(true).await;
+            let mut socket = server
+                .accept(
+                    "/emby/Users/user/Items/song",
+                    &[("EnableImages", "false"), ("EnableUserData", "false")],
+                )
+                .await;
+            lease.retire();
+            let response = serde_json::to_vec(&original()).unwrap();
+            write_reply(&mut socket, "200 OK", "", response.len(), &response).await;
+        }
+    );
+    assert_eq!(in_flight.err(), Some(Error::CatalogChanged));
+    assert_eq!(pin.check_live(&other), Err(Error::CatalogChanged));
+    assert_eq!(pin.wave(&other).err(), Some(Error::CatalogChanged));
+    assert_eq!(
+        lease
+            .check(&other, Instant::now() + BUDGET, std::future::pending())
+            .await
+            .err(),
+        Some(Error::CatalogChanged)
+    );
     drop(lease);
+    assert!(ACTIVE.try_acquire().is_err());
+    drop(pin);
     assert!(ACTIVE.try_acquire().is_ok());
     server.assert_idle().await;
 }

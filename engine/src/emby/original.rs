@@ -52,32 +52,116 @@ pub(super) struct PendingOriginal {
 }
 
 impl PendingOriginal {
-    /// One attempt only, even on error, within the original absolute budget.
-    /// No route replaces the retained bytes. The caller drops an unused lease;
-    /// expiration alone does not run a timer or relinquish its capacity.
-    /// The synchronous borrow cannot outlive the lease and does not authorize
-    /// LAN publication; any future owner must supply its own commit fence.
-    pub(super) async fn with_checked_wave<T>(
-        self,
+    /// Move into private retention before the preparation deadline. This is
+    /// storage ownership only, not permission to play or register a source.
+    pub(super) fn retain(self, client: &Client) -> Result<RetainedOriginal, Error> {
+        check_deadline(self.deadline)?;
+        client.check_ref(&self.observation.target.root, true)?;
+        client.check_ref(&self.observation.target.item, false)?;
+        if client.revoked.load(Ordering::Relaxed) {
+            return Err(Error::Unauthorized);
+        }
+        Ok(RetainedOriginal(Arc::new(RetainedBody {
+            pending: self,
+            retired: AtomicBool::new(false),
+        })))
+    }
+}
+
+/// Exactly one immutable body and its original capacity permit. A registry
+/// owner may retain this handle, but cannot clone it or replace the media.
+pub(super) struct RetainedOriginal(Arc<RetainedBody>);
+
+struct RetainedBody {
+    pending: PendingOriginal,
+    retired: AtomicBool,
+}
+
+impl RetainedBody {
+    fn check_live(&self, client: &Client, deadline: Instant) -> Result<(), Error> {
+        let target = &self.pending.observation.target;
+        // Foreign attempts must neither cause provider I/O nor retire the
+        // legitimate owner's body, even if that other client was revoked.
+        client.check_ref(&target.root, true)?;
+        client.check_ref(&target.item, false)?;
+        if client.revoked.load(Ordering::Relaxed) {
+            self.retired.store(true, Ordering::Release);
+            return Err(Error::Unauthorized);
+        }
+        if self.retired.load(Ordering::Acquire) {
+            return Err(Error::CatalogChanged);
+        }
+        check_deadline(deadline)
+    }
+}
+
+impl RetainedOriginal {
+    /// Sticky invalidation. Does not stop already-published output; its owner
+    /// must close the actual output fence and drain all outstanding borrows.
+    pub(super) fn retire(&self) {
+        self.0.retired.store(true, Ordering::Release);
+    }
+
+    /// Each new attempt requires fresh provider evidence, with its own bounded
+    /// deadline. No refetch or replacement of the received media is possible.
+    pub(super) async fn check(
+        &self,
         client: &Client,
         deadline: Instant,
         cancelled: impl Future<Output = ()>,
-        use_wave: impl FnOnce(&LocalWave) -> T,
-    ) -> Result<T, Error> {
-        let deadline = deadline.min(self.deadline);
-        check_deadline(deadline)?;
-        let Observation { target, fields } = &self.observation;
-        client.check_ref(&target.root, true)?;
-        client.check_ref(&target.item, false)?;
+    ) -> Result<CheckedOriginal, Error> {
+        let deadline = deadline.min(Instant::now() + client.wait.min(BUDGET));
+        self.0.check_live(client, deadline)?;
         let _client = client.enter()?;
+        let Observation { target, fields } = &self.0.pending.observation;
         let run = async {
-            if client.fetch_original_fields(target).await? != *fields {
-                return Err(Error::CatalogChanged);
+            let result = match client.fetch_original_fields(target).await {
+                Ok(observed) if observed == *fields => Ok(()),
+                Ok(_) => Err(Error::CatalogChanged),
+                Err(error) => Err(error),
+            };
+            // These outcomes invalidate the observed identity, scope or
+            // supported layout. The adapter reports 403/404 as Unavailable.
+            // Transient or unparseable results authorize nothing, but are not
+            // themselves evidence that the binding has changed.
+            if matches!(
+                result,
+                Err(Error::CatalogChanged
+                    | Error::Scope
+                    | Error::Unauthorized
+                    | Error::IdentityChanged
+                    | Error::Unavailable
+                    | Error::Unsupported)
+            ) {
+                self.retire();
             }
-            Ok(())
+            result
         };
         checked(deadline, cancelled, run).await?;
-        Ok(use_wave(&self.wave))
+        self.0.check_live(client, deadline)?;
+        Ok(CheckedOriginal {
+            body: Arc::clone(&self.0),
+            deadline,
+        })
+    }
+}
+
+/// Non-cloneable attempt pin; a future owner keeps it alive through stream
+/// teardown. No provider or controller grant is implied by its possession.
+pub(super) struct CheckedOriginal {
+    body: Arc<RetainedBody>,
+    deadline: Instant,
+}
+
+impl CheckedOriginal {
+    /// For staging and the final authority/owner CAS, not the render loop.
+    pub(super) fn check_live(&self, client: &Client) -> Result<(), Error> {
+        self.body.check_live(client, self.deadline)
+    }
+
+    pub(super) fn wave(&self, client: &Client) -> Result<&LocalWave, Error> {
+        self.check_live(client)?;
+        Ok(&self.body.pending.wave)
     }
 }
 
