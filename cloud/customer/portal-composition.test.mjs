@@ -143,8 +143,20 @@ async function exerciseHttp(t,fixture) {
   assert.deepEqual(f.counts,{discovery:3,token:1,jwks:1,put:0,take:0});
   const credentials={sessionId:sessions[0].split(';')[0].split('=')[1],browser:second.jar.split(';')[0].split('=')[1]};
   assert.equal(await http.sessions.localStatus(credentials,http.context()),true);
-  assert.equal(await http.sessions.localLogout(credentials,http.context()),true);
+  assert.equal(await http.sessions.localStatusOutcome(credentials,http.context()),'current');
+  const wrong={...credentials,browser:crypto.getRandomValues(new Uint8Array(32)).toBase64({alphabet:'base64url',omitPadding:true})};
+  assert.equal(await http.sessions.localLogoutOutcome(wrong,http.context()),'invalid');
+  assert.equal(await http.sessions.localStatusOutcome(credentials,http.context()),'current');
+  const abort=new AbortController();abort.abort();
+  assert.equal(await http.sessions.localLogoutOutcome(credentials,{...http.context(),signal:abort.signal}),'unavailable');
+  assert.equal(await http.sessions.localStatus(credentials,http.context()),true);
+  assert.equal(await http.sessions.localLogoutOutcome(credentials,http.context()),'revoked');
+  assert.equal(await http.sessions.localLogoutOutcome(credentials,http.context()),'invalid');
+  assert.equal(await http.sessions.localStatusOutcome(credentials,http.context()),'invalid');
   assert.equal(await http.sessions.localStatus(credentials,http.context()),false);
+  assert.equal(await http.sessions.localLogout(credentials,http.context()),false);
+  assert.equal(http.remaining(),1);
+  assert.deepEqual(http.counts(),{batches:2,markers:1,issued:1,attempts:1});
 
   const overlapFixture=fixture(), overlap=await httpFlow(t,overlapFixture);
   const a=await overlap.start();
