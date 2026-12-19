@@ -130,8 +130,9 @@ owner commits it before fencing affected grants, sockets and pending delivery.
 This is not a guarantee of instantaneous provider event delivery and must not
 disturb LAN grants or local playback.
 
-This choice does not confirm cassist's registration with Aperim Identity or
-specify an integration protocol, API origin or route, client package, or callback.
+See the [provider contract and activation checks](identity-contract.md).
+The protocol is confirmed; cassist client registration and callback approval
+are still pending.
 
 ## Artwork is media
 
