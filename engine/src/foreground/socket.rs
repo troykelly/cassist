@@ -34,10 +34,10 @@ pub(super) fn run(fd: OwnedFd) -> io::Result<()> {
         .block_on(async move {
             let mut stream = tokio::net::UnixStream::from_std(socket)?;
             let (mut input, mut output) = stream.split();
-            let service = timeout(DEADLINE, bootstrap(&mut input))
+            let foreground = timeout(DEADLINE, bootstrap::<false>(&mut input))
                 .await
                 .map_err(|_| expired())??;
-            let outcome = commands::<false>(&mut input, &mut output, &service).await;
-            outcome.and(service.shutdown())
+            let outcome = commands::<false>(&mut input, &mut output, &foreground).await;
+            outcome.and(foreground.service.shutdown())
         })
 }

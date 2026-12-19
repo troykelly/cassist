@@ -29,6 +29,9 @@ pub(crate) fn run_socket_fixture(fd: std::os::fd::OwnedFd) -> io::Result<()> {
 
 const VERSION: u8 = 1;
 const MAX_BOOTSTRAP: usize = 17 * 1024;
+#[cfg(target_os = "linux")]
+#[path = "foreground/browse.rs"]
+mod browse;
 const MAX_COMMAND: usize = 23;
 const MAX_REPLY: usize = 1047;
 const DEADLINE: Duration = Duration::from_secs(2);
@@ -111,11 +114,21 @@ async fn frame(
     Ok(len)
 }
 
-async fn bootstrap(input: &mut (impl AsyncRead + Unpin)) -> io::Result<LocalService> {
-    let mut bytes = Zeroizing::new(vec![0; MAX_BOOTSTRAP]);
+struct Foreground {
+    service: LocalService,
+    read_scope: AccessList,
+}
+
+async fn bootstrap<const PIPE: bool>(
+    input: &mut (impl AsyncRead + Unpin),
+) -> io::Result<Foreground> {
+    let max = MAX_BOOTSTRAP;
+    #[cfg(target_os = "linux")]
+    let max = if PIPE { browse::MAX_BOOTSTRAP } else { max };
+    let mut bytes = Zeroizing::new(vec![0; max]);
     let first = input.read_u8().await?;
     let len = frame(input, first, &mut bytes).await?;
-    let Some((&VERSION, mut fields)) = bytes[..len].split_first() else {
+    let Some((&version, mut fields)) = bytes[..len].split_first() else {
         return Err(invalid());
     };
     let address = text(field(&mut fields, 128)?)?
@@ -124,15 +137,41 @@ async fn bootstrap(input: &mut (impl AsyncRead + Unpin)) -> io::Result<LocalServ
     let origin = text(field(&mut fields, 267)?)?;
     let leaf = field(&mut fields, 8192)?;
     let key = field(&mut fields, 8192)?;
-    if !fields.is_empty() || address.port() == 0 {
+    if address.port() == 0 {
         return Err(invalid());
     }
-    LocalService::bind(
-        address,
-        origin,
-        CertificateDer::from(leaf.to_vec()),
-        PrivatePkcs8KeyDer::from(key.to_vec()).into(),
-    )
+    let read_scope = AccessList::new(&[], &[], &[], &[]).map_err(|_| invalid())?;
+    let (service, read_scope) = match version {
+        VERSION if len <= MAX_BOOTSTRAP && fields.is_empty() => (
+            LocalService::bind(
+                address,
+                origin,
+                CertificateDer::from(leaf.to_vec()),
+                PrivatePkcs8KeyDer::from(key.to_vec()).into(),
+            )?,
+            read_scope,
+        ),
+        #[cfg(target_os = "linux")]
+        browse::VERSION if PIPE => {
+            let library = browse::catalog(fields)?;
+            let read_scope = read_scope
+                .with_library_accounts(&[browse::ACCOUNT])
+                .map_err(|_| invalid())?;
+            let service = LocalService::bind_with_library(
+                address,
+                origin,
+                CertificateDer::from(leaf.to_vec()),
+                PrivatePkcs8KeyDer::from(key.to_vec()).into(),
+                library,
+            )?;
+            (service, read_scope)
+        }
+        _ => return Err(invalid()),
+    };
+    Ok(Foreground {
+        service,
+        read_scope,
+    })
 }
 
 fn field<'a>(fields: &mut &'a [u8], max: usize) -> io::Result<&'a [u8]> {
@@ -188,26 +227,27 @@ async fn serve_pipes(
     mut output: pipe::Sender,
     closed: pipe::Sender,
 ) -> io::Result<()> {
-    let service = tokio::select! {
+    let foreground = tokio::select! {
         biased;
         gone = reader_gone(&closed) => { gone?; return Err(invalid()); }
-        ready = timeout(DEADLINE, bootstrap(&mut input)) => ready.map_err(|_| expired())??,
+        ready = timeout(DEADLINE, bootstrap::<true>(&mut input)) => ready.map_err(|_| expired())??,
     };
     // All exits, including malformed frames and lost parent, cancel and join
     // the independent LAN worker before returning to main.
     let outcome = tokio::select! {
         biased;
         gone = reader_gone(&closed) => gone,
-        done = commands::<true>(&mut input, &mut output, &service) => done,
+        done = commands::<true>(&mut input, &mut output, &foreground) => done,
     };
-    outcome.and(service.shutdown())
+    outcome.and(foreground.service.shutdown())
 }
 
 async fn commands<const ATOMIC: bool>(
     input: &mut (impl AsyncRead + Unpin),
     output: &mut (impl AsyncWrite + Unpin),
-    service: &LocalService,
+    foreground: &Foreground,
 ) -> io::Result<()> {
+    let service = &foreground.service;
     reply::<ATOMIC>(output, 0x80, &[]).await?;
     let mut bytes = [0; MAX_COMMAND];
     loop {
@@ -221,8 +261,9 @@ async fn commands<const ATOMIC: bool>(
             .map_err(|_| expired())??;
         match &bytes[..len] {
             [1] => {
-                let acl = AccessList::new(&[], &[], &[], &[]).map_err(|_| invalid())?;
-                if let Ok(handoff) = service.issue_grant(Permission::Read, acl) {
+                if let Ok(handoff) =
+                    service.issue_grant(Permission::Read, foreground.read_scope.clone())
+                {
                     let id = handoff.id.wire();
                     reply::<ATOMIC>(output, 0x81, &[id.as_bytes(), &handoff.envelope]).await?;
                 } else {

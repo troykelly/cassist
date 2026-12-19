@@ -194,10 +194,32 @@ impl LocalService {
         leaf: CertificateDer<'static>,
         key: PrivateKeyDer<'static>,
     ) -> io::Result<Self> {
+        Self::bind_configured(address, origin, leaf, key, None)
+    }
+
+    /// Trusted owner only. Install a provisioned browse catalogue, with no
+    /// session catalogue, after validating local TLS identity before bind.
+    pub fn bind_with_library(
+        address: SocketAddr,
+        origin: &str,
+        leaf: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        library: LibraryCatalog,
+    ) -> io::Result<Self> {
+        Self::bind_configured(address, origin, leaf, key, Some(library))
+    }
+
+    fn bind_configured(
+        address: SocketAddr,
+        origin: &str,
+        leaf: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        library: Option<LibraryCatalog>,
+    ) -> io::Result<Self> {
         let key = Zeroizing::new(key);
         let (identity, tls) = Identity::configure(address, origin, leaf, &key)?;
         let listener = TcpListener::bind(address)?;
-        Self::start_configured(listener, identity, tls, None, None)
+        Self::start_configured(listener, identity, tls, None, library)
     }
 
     fn start_configured(

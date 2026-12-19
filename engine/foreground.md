@@ -1,6 +1,6 @@
 # Linux and macOS supervised foreground process
 
-This is a development integration boundary for [#29](https://github.com/troykelly/cassist/issues/29), not an installer or enrollment mechanism. The binary has no interactive mode, argument or environment configuration, default catalogue, discovery, provider registration, telemetry or playback. Outside Linux and macOS it exits unsupported. Both platforms reuse the base [LocalService](lan-service.md) and expose only its base paired capabilities, with no session/catalogue or diagnostics features enabled.
+This is a development integration boundary for [#29](https://github.com/troykelly/cassist/issues/29), not an installer or enrollment mechanism. The binary has no interactive mode, argument or environment configuration, default catalogue, discovery, provider registration, telemetry or playback. Outside Linux and macOS it exits unsupported. Both platforms reuse [LocalService](lan-service.md). The base profile has no catalogue; an explicit Linux-only proof profile adds scoped provider browse, never sessions or diagnostics.
 
 ## Trust and lifetime
 
@@ -14,12 +14,38 @@ Cloned descriptors are RAII owned and nonblocking. Linux procfs must be present 
 
 The child expects no arguments and reads no configuration from the environment or filesystem. All messages use a two-byte unsigned big-endian length, counting the nonempty payload only. Frames are serialized one request at a time. Read and validate the complete reply before sending another request or using an envelope. Linux writes each reply atomically; a macOS stream can deliver a partial reply before shutdown. Never use an incomplete envelope or retry a command automatically on the same stream. The two-second limits cover receipt of the complete startup frame, the remainder of a command after its first byte, and writing each reply, separately. A malformed frame causes an exit without a diagnostic or resynchronization.
 
-1. The boot payload starts with version byte `01` then four nonempty fields, each prefixed by a two-byte big-endian byte count: UTF-8 literal socket address with nonzero port (128 B), canonical HTTPS origin (267 B), leaf DER (8 KiB), PKCS#8 private-key DER (8 KiB). These caps are not available storage; the maximum boot buffer is 17 KiB. No trailing fields. Successful start returns `80`.
-2. `01` issues a `Read` grant with zero resource ACLs, sufficient only for the base capabilities of this instance. No command accepts control scope or resource IDs. On success reply `81`, the 22-byte opaque grant revocation ID, and the unmodified v1 JSON envelope; `ff` means grant unavailable. The response is not an admin API for Android or Home Assistant and must never be persisted or logged.
+1. The v1 boot payload starts with `01` then four nonempty fields, each prefixed by a two-byte big-endian byte count: UTF-8 literal socket address with nonzero port (128 B), canonical HTTPS origin (267 B), leaf DER (8 KiB), PKCS#8 private-key DER (8 KiB). The v1 payload limit is 17 KiB. Linux also accepts the separately scoped v2 profile below. No trailing fields. Successful start returns `80`.
+2. `01` issues a `Read` grant with empty v1 resource ACLs or the single immutable library account in v2. No command accepts control scope or resource IDs. On success reply `81`, the 22-byte opaque grant revocation ID, and the unmodified v1 JSON envelope; `ff` means grant unavailable. The response is not an admin API for Android or Home Assistant and must never be persisted or logged.
 3. `02` plus the 22-byte grant revocation ID or `03` plus the 22-byte controller ID revokes that object through the existing authority. Reply `82` and one byte (`00` absent, `01` revoked).
 4. `04` requests shutdown; no reply. The parent waits for exit. The child exits `0` for clean shutdown or boundary EOF (including Linux reply reader loss), `1` for startup/protocol/I/O failure. If close races a partial request the process can report either transport outcome; no additional command is accepted.
 
 ## Evidence and remaining work
+
+### Private Linux v2 browse proof
+
+A trusted supervisor may explicitly supply version `02` on anonymous pipes.
+In addition to the four v1 fields it must supply exactly these five length-prefixed
+fields: canonical HTTPS Audiobookshelf origin with no path or query (267 B),
+one preapproved literal upstream IP (45 B), one trust anchor DER (8 KiB), a
+provisioned ABS bearer (2041 B), and one ABS root identifier (128 B). The v2
+payload limit is 27 KiB. The child validates and constructs the entire immutable
+scope before bind. Invalid input cannot activate the v1 profile. macOS does
+not accept v2. No credentials or profile fields go through argv, environment,
+configuration files or diagnostics. The inherited pipe is not approval: a
+launch authority must separately authenticate and approve the whole profile,
+credential provenance and recipient of each paired grant.
+
+The proof adds read-only WSS catalogue operations for one account and root.
+There is no session, control, playback, generic proxy, upstream lookup on boot
+or idle refresh. The write-capable provider client is private infrastructure and
+no remote command may invoke it to mutate provider state. ABS library enumeration
+may return other roots to the engine **before** the explicit local scope filters
+them. Local filtering is not an upstream authorization boundary. Before any
+real provider use, qualify an upstream read-only credential with demonstrated
+permissions restricted to the approved root; if unavailable, remain disabled.
+The Rust proof pairs and browses a synthetic pinned TLS upstream through the
+actual Linux child; it does not qualify real provider permissions, Android, a
+v2 supervisor/installer, deployment or enrollment.
 
 ### Private Linux launch consumer
 

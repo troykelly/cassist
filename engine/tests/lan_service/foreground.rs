@@ -22,6 +22,10 @@ use tokio::{io::AsyncReadExt, net::unix::pipe, time::timeout};
 mod unix_socket;
 
 #[cfg(target_os = "linux")]
+#[path = "foreground_browse.rs"]
+mod browse;
+
+#[cfg(target_os = "linux")]
 #[path = "../../src/supervisor_boot.rs"]
 mod supervisor_boot;
 
