@@ -33,6 +33,9 @@ public final class WatchLoopbackTest {
         var tests = new WatchLoopbackTest(args[0]);
         tests.roundTrip(); tests.unsupported(); tests.detailNegotiation(); tests.badUpgrade(); tests.badFrame(); tests.badIdentity();
         tests.composedIdleAndRetirement();
+        tests.composedEvents();
+        tests.composedUncertainty(false);
+        tests.composedUncertainty(true);
         tests.pairingRecovery();
         tests.pairingReceiptInstance();
         tests.pairingTruncatedStatuses();
@@ -235,6 +238,145 @@ public final class WatchLoopbackTest {
                 check(owner.view() == null);
             }
         });
+    }
+
+    private void composedEvents() throws Exception {
+        var lane = new LinkedBlockingQueue<Runnable>(1);
+        var delivered = new ArrayList<DirectLocalSession.Event>();
+        var setup = new CountDownLatch(1);
+        var allowReady = new CountDownLatch(1);
+        var next = new CountDownLatch(1);
+        var terminate = new CountDownLatch(1);
+        exchange((socket, headers) -> {
+            accept(socket, headers, "Cassist-Session-Watch: 1\r\n");
+            send(socket, HELLO); request(socket, 1, "engine.capabilities");
+            setup.countDown();
+            check(allowReady.await(3, TimeUnit.SECONDS));
+            result(socket, 1, CAP);
+            request(socket, 2, "session.watch"); result(socket, 2, initial(A, "{\"scope\":\"list\",\"sessions\":{\"sessionIds\":[\"id\"]}}"));
+            ack(socket, A, 0);
+            request(socket, 3, "session.watch"); result(socket, 3, initial(B, DETAIL)); ack(socket, B, 0);
+            check(next.await(3, TimeUnit.SECONDS));
+            send(socket, event(1)); ack(socket, B, 1);
+            check(terminate.await(3, TimeUnit.SECONDS));
+            send(socket, "{\"type\":\"watchEnd\",\"watchId\":\"" + B + "\",\"code\":\"resync_required\"}");
+            check(socket.getInputStream().read() == -1);
+        }, (unused, port) -> {
+            try (var owner = new DirectLocalSession(() -> System.nanoTime()/1_000_000, lane::offer)) {
+                var subscription = owner.attach(delivered::add);
+                drain(lane);
+                check(delivered.get(0).stage() == DirectLocalSession.Stage.IDLE);
+                var binding = new DirectLocalSession.Binding(SocketFactory.getDefault(), InetAddress.getByName("127.0.0.1"));
+                var authority = owner.acceptTrustedPairing(null, URI.create("https://localhost:" + port), pin, BEARER, "engine");
+                var selection = owner.selectNetwork(authority, null, binding);
+                var ready = owner.connect(selection, "id");
+                check(setup.await(3, TimeUnit.SECONDS));
+                drain(lane);
+                check(delivered.get(delivered.size()-1).stage() == DirectLocalSession.Stage.CONNECTING && owner.view() == null);
+                allowReady.countDown();
+                var initial = ready.get(3, TimeUnit.SECONDS);
+                drain(lane);
+                check(delivered.get(delivered.size()-1).view() == initial);
+                next.countDown();
+                drain(lane);
+                var updated = delivered.get(delivered.size()-1).view();
+                check(updated != null && updated != initial && updated == owner.view());
+                terminate.countDown();
+                drain(lane);
+                var loss = delivered.get(delivered.size()-1);
+                check(loss.stage() == DirectLocalSession.Stage.UNAVAILABLE && loss.view() == null && owner.view() == null);
+                check(owner.edit(updated, "row", null, true).get().equals(QueueCommand.UNSENT));
+                owner.detach(subscription);
+                var replacement = new ArrayList<DirectLocalSession.Event>();
+                owner.attach(replacement::add);
+                drain(lane);
+                check(replacement.size() == 1 && replacement.get(0).view() == null);
+            }
+        });
+        exchange((socket, headers) -> {
+            accept(socket, headers, "");
+            send(socket, HELLO); request(socket, 1, "engine.capabilities");
+            result(socket, 1, CAP.replace("\"sessionWatch\":\"available\"", "\"providerLibrary\":\"available\""));
+            check(socket.getInputStream().read() == -1);
+        }, (unused, port) -> {
+            try (var owner = new DirectLocalSession(() -> System.nanoTime()/1_000_000, lane::offer)) {
+                owner.attach(delivered::add);
+                var binding = new DirectLocalSession.Binding(SocketFactory.getDefault(), InetAddress.getByName("127.0.0.1"));
+                var authority = owner.acceptTrustedPairing(null, URI.create("https://localhost:" + port), pin, BEARER, "engine");
+                var selection = owner.selectNetwork(authority, null, binding);
+                try { owner.connect(selection, null).get(3, TimeUnit.SECONDS); throw new AssertionError("Library-only faked a session snapshot"); }
+                catch (ExecutionException expected) { check(expected.getCause() instanceof IOException); }
+                drain(lane);
+                var loss = delivered.get(delivered.size()-1);
+                check(loss.stage() == DirectLocalSession.Stage.UNSUPPORTED && loss.view() == null);
+            }
+        });
+    }
+
+    private void composedUncertainty(boolean conflict) throws Exception {
+        var lane = new LinkedBlockingQueue<Runnable>(1);
+        var delivered = new ArrayList<DirectLocalSession.Event>();
+        var sent = new CountDownLatch(1);
+        var disconnect = new CountDownLatch(1);
+        var capabilities = CAP.replace("\"permission\":\"read\"", "\"permission\":\"control\"")
+                .replace("\"queueEditing\":\"unsupported\"", "\"queueEditing\":\"available\",\"sessionCommands\":\"available\"");
+        var detail = DETAIL.replace("\"queue\":[]", "\"queue\":[{\"id\":\"row\",\"sourceId\":\"source\"}],\"controlAllowed\":true");
+        exchange((socket, headers) -> {
+            accept(socket, headers, "Cassist-Session-Watch: 1\r\nCassist-Session-Commands: 1\r\n");
+            send(socket, HELLO); request(socket, 1, "engine.capabilities"); result(socket, 1, capabilities);
+            request(socket, 2, "session.watch"); result(socket, 2, initial(A, "{\"scope\":\"list\",\"sessions\":{\"sessionIds\":[\"id\"]}}")); ack(socket, A, 0);
+            request(socket, 3, "session.watch"); result(socket, 3, initial(B, detail)); ack(socket, B, 0);
+            request(socket, 4, "session.command"); sent.countDown();
+            check(disconnect.await(3, TimeUnit.SECONDS));
+            if (conflict) {
+                result(socket, 4, "{\"outcome\":\"rejected\",\"code\":\"idempotency_conflict\"}");
+                check(socket.getInputStream().read() == -1);
+            }
+            // Otherwise exit without a receipt.
+        }, (unused, port) -> {
+            try (var owner = new DirectLocalSession(() -> System.nanoTime()/1_000_000, lane::offer)) {
+                var subscription = owner.attach(delivered::add);
+                var binding = new DirectLocalSession.Binding(SocketFactory.getDefault(), InetAddress.getByName("127.0.0.1"));
+                var authority = owner.acceptTrustedPairing(null, URI.create("https://localhost:" + port), pin, BEARER, "engine");
+                var selection = owner.selectNetwork(authority, null, binding);
+                var view = owner.connect(selection, "id").get(3, TimeUnit.SECONDS);
+                drain(lane);
+                var command = owner.edit(view, "row", null, true);
+                check(sent.await(3, TimeUnit.SECONDS));
+                if (!conflict) {
+                    drain(lane);
+                    check(delivered.get(delivered.size()-1).queueWrites() == QueueCommand.WriteState.PENDING);
+                    owner.detach(subscription);
+                }
+                disconnect.countDown();
+                check(command.get(3, TimeUnit.SECONDS).equals(QueueCommand.UNKNOWN));
+                if (conflict) {
+                    // Work was enqueued when the attempt was still live. Its drain must
+                    // sample the retired attempt, not deliver LIVE with its own warning.
+                    drain(lane);
+                    var warning = delivered.get(delivered.size()-1);
+                    check(warning.view() == null && warning.queueWrites() == QueueCommand.WriteState.UNCERTAIN);
+                    check(warning.stage() == DirectLocalSession.Stage.RETIRING || warning.stage() == DirectLocalSession.Stage.UNAVAILABLE);
+                    owner.detach(subscription);
+                }
+                var recreated = new ArrayList<DirectLocalSession.Event>();
+                owner.attach(recreated::add);
+                // The prior subscription may have one inert wake ahead of the new one.
+                drain(lane);
+                if (recreated.isEmpty()) drain(lane);
+                check(recreated.get(0).view() == null && recreated.get(0).queueWrites() == QueueCommand.WriteState.UNCERTAIN);
+                check(!owner.acknowledgeUncertainty(view));
+                owner.selectNetwork(authority, selection, binding);
+                drain(lane);
+                check(recreated.get(recreated.size()-1).queueWrites() == QueueCommand.WriteState.UNCERTAIN);
+            }
+        });
+    }
+
+    private static void drain(BlockingQueue<Runnable> lane) throws Exception {
+        var work = lane.poll(3, TimeUnit.SECONDS);
+        check(work != null);
+        work.run();
     }
 
     private void roundTrip() throws Exception {

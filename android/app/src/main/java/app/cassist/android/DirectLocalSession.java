@@ -6,6 +6,7 @@ import java.net.URI;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import javax.net.SocketFactory;
@@ -47,9 +48,12 @@ final class DirectLocalSession implements AutoCloseable {
     }
 
     record View(List<String> sessions, SessionWatch.Detail detail, boolean browse) {}
+    enum Stage { IDLE, CONNECTING, LIVE, RETIRING, UNAVAILABLE, DENIED, UNSUPPORTED }
+    record Event(Stage stage, View view, QueueCommand.WriteState queueWrites) {}
     private final ConnectionRoutePolicy route;
     private final LongSupplier elapsed;
     private final QueueCommand.Guard commands = new QueueCommand.Guard();
+    private final SelectionEvents events;
     private volatile Attempt current;
     private boolean closed;
     private Authority authority;
@@ -59,23 +63,77 @@ final class DirectLocalSession implements AutoCloseable {
     private Selection selection;
     private Binding binding;
     private boolean started;
+    private Stage stage = Stage.IDLE;
 
     DirectLocalSession(LongSupplier elapsed) {
+        this(elapsed, null);
+    }
+
+    DirectLocalSession(LongSupplier elapsed, SelectionEvents.Dispatcher dispatcher) {
         this.elapsed = Objects.requireNonNull(elapsed);
         route = new ConnectionRoutePolicy(elapsed);
+        events = dispatcher == null ? null : new SelectionEvents(dispatcher, this::close);
+    }
+
+    /** One observer. Caller serializes attach/detach/close with delivery on its presentation lane. */
+    SelectionEvents.Subscription attach(Consumer<Event> observer) {
+        if (events == null) throw new IllegalStateException("No selection dispatcher");
+        final SelectionEvents.Subscription attached;
+        Objects.requireNonNull(observer);
+        synchronized (this) {
+            attached = events.attach(() -> {
+                final Event delivery;
+                synchronized (this) { delivery = closed ? null : event(); }
+                if (delivery != null) observer.accept(delivery);
+            });
+        }
+        kick();
+        return attached;
+    }
+
+    void detach(SelectionEvents.Subscription observer) {
+        if (events != null) events.detach(observer);
+    }
+
+    // Under the owner lock; no dispatcher or observer calls here.
+    private void publish(Stage next) {
+        stage = next;
+        if (events != null) events.changed();
+    }
+
+    private Event event() {
+        if (current == null) return new Event(stage, null, commands.writeState());
+        // Owner -> watch -> guard. The watch never invokes its consumer under transmit.
+        var sample = current.watch.presentation();
+        if (!sample.live()) return new Event(Stage.RETIRING, null, sample.queueWrites());
+        return new Event(stage, stage == Stage.LIVE ? current.view : null, sample.queueWrites());
+    }
+
+    private void kick() {
+        if (events != null) events.kick();
     }
 
     /** Trusted pairing handoff only, never from discovery, a network callback or an HTTP reply.
      * The expected identity is the one captured at the start of the handoff; null is initial-only. */
-    synchronized Authority acceptTrustedPairing(Authority expected, URI origin, String pin, String bearer, String instance) {
-        if (closed || authority != expected) return null;
+    Authority acceptTrustedPairing(Authority expected, URI origin, String pin, String bearer, String instance) {
+        var result = acceptPairing(expected, origin, pin, bearer, instance);
+        finishRetirement(result.retired());
+        kick();
+        return result.value();
+    }
+
+    private record Transition<T>(T value, Attempt retired) {}
+
+    private synchronized Transition<Authority> acceptPairing(Authority expected, URI origin, String pin, String bearer, String instance) {
+        if (closed || authority != expected) return new Transition<>(null, null);
         var next = new Paired(origin, pin, bearer, instance);
-        if (authority != null && (!authorityOrigin.equals(origin) || !authorityInstance.equals(instance))) return null;
+        if (authority != null && (!authorityOrigin.equals(origin) || !authorityInstance.equals(instance))) return new Transition<>(null, null);
         // An authority change must not transfer reconciliation to another pin.
         boolean newPin = authority != null && !Objects.equals(pin, authorityPin);
-        retire();
+        var old = retire();
+        publish(Stage.IDLE);
         if (newPin && commands.uncertain()) {
-            return null;
+            return new Transition<>(null, old);
         }
         paired = next;
         authorityOrigin = origin;
@@ -84,86 +142,131 @@ final class DirectLocalSession implements AutoCloseable {
         authority = new Authority();
         clearSelection();
         route.localTrustRestored();
-        return authority;
+        return new Transition<>(authority, old);
     }
 
     /** Select a network explicitly. A selection never starts I/O. */
-    synchronized Selection selectNetwork(Authority expected, Selection previous, Binding next) {
-        if (closed || expected == null || expected != authority || paired == null || previous != selection) return null;
+    Selection selectNetwork(Authority expected, Selection previous, Binding next) {
+        var result = bind(expected, previous, next);
+        finishRetirement(result.retired());
+        kick();
+        return result.value();
+    }
+
+    private synchronized Transition<Selection> bind(Authority expected, Selection previous, Binding next) {
+        if (closed || expected == null || expected != authority || paired == null || previous != selection) return new Transition<>(null, null);
         Objects.requireNonNull(next);
-        retire();
+        var old = retire();
+        publish(Stage.IDLE);
         binding = next;
         started = false;
-        return selection = new Selection();
+        return new Transition<>(selection = new Selection(), old);
     }
 
     /** Explicit user intent tied to the exact selected network and pairing revision. */
-    synchronized CompletableFuture<View> connect(Selection expected, String selectedSession) {
+    CompletableFuture<View> connect(Selection expected, String selectedSession) {
+        try { return start(expected, selectedSession); }
+        finally { kick(); }
+    }
+
+    private synchronized CompletableFuture<View> start(Selection expected, String selectedSession) {
         if (closed || expected == null || expected != selection || binding == null || paired == null || started)
             return unavailable();
         started = true;
         route.networkChanged(ConnectionRoutePolicy.Network.LOCAL_POSSIBLE);
         var state = route.state();
-        if (state.phase() != ConnectionRoutePolicy.Phase.PROBE || state.lease().route != ConnectionRoutePolicy.Route.LOCAL)
+        if (state.phase() != ConnectionRoutePolicy.Phase.PROBE || state.lease().route != ConnectionRoutePolicy.Route.LOCAL) {
+            publish(Stage.UNAVAILABLE);
             return unavailable();
+        }
         var attempt = new Attempt(state.lease(), selectedSession);
         current = attempt;
+        publish(Stage.CONNECTING);
         Binding selectedBinding = binding;
         Paired pairedAuthority = paired;
         var reader = new Thread(() -> run(attempt, selectedBinding, pairedAuthority), "Cassist direct connection");
         reader.setDaemon(true);
         reader.start();
         return attempt.ready.handleAsync((initial, failure) -> {
-            if (failure != null || current != attempt || !attempt.socket.isOpen())
+            if (failure != null || !attempt.watch.leaseLive())
                 throw new java.util.concurrent.CompletionException(new IOException("Direct session unavailable"));
             return initial;
         });
     }
 
-    synchronized View view() { return current == null || !current.socket.isOpen() ? null : current.view; }
+    synchronized View view() { return current == null || !current.watch.leaseLive() ? null : current.view; }
 
     Long observedSeconds(View observed) {
         return live(observed) != null && observed.detail() != null && elapsed.getAsLong() < observed.detail().observedUntil()
                 ? observed.detail().seconds() : null;
     }
 
-    synchronized Selection networkLost(Selection expected) {
-        if (expected == null || expected != selection || binding == null) return null;
-        binding = null;
-        selection = new Selection();
-        retire();
-        return selection;
+    Selection networkLost(Selection expected) {
+        var result = loseNetwork(expected);
+        finishRetirement(result.retired());
+        kick();
+        return result.value();
     }
 
-    synchronized Authority revoke(Authority expected) {
-        if (expected == null || expected != authority || paired == null) return null;
+    private synchronized Transition<Selection> loseNetwork(Selection expected) {
+        if (expected == null || expected != selection || binding == null) return new Transition<>(null, null);
+        binding = null;
+        selection = new Selection();
+        var old = retire();
+        publish(Stage.UNAVAILABLE);
+        return new Transition<>(selection, old);
+    }
+
+    Authority revoke(Authority expected) {
+        var result = revokePairing(expected);
+        finishRetirement(result.retired());
+        kick();
+        return result.value();
+    }
+
+    private synchronized Transition<Authority> revokePairing(Authority expected) {
+        if (expected == null || expected != authority || paired == null) return new Transition<>(null, null);
         // Advance even while offline, invalidating already queued trusted handoffs.
         authority = new Authority();
         paired = null;
         clearSelection();
-        retire();
+        var old = retire();
         route.localAuthorityRevoked();
-        return authority;
+        publish(Stage.DENIED);
+        return new Transition<>(authority, old);
     }
 
     private void clearSelection() { selection = null; binding = null; }
 
-    @Override public synchronized void close() {
+    @Override public void close() { finishRetirement(closeOwner()); }
+
+    private synchronized Attempt closeOwner() {
+        if (closed) return null;
         closed = true;
+        if (events != null) events.close();
         paired = null;
+        authority = null;
+        authorityOrigin = null;
+        authorityPin = null;
+        authorityInstance = null;
         clearSelection();
-        retire();
+        return retire();
     }
 
-    private void retire() {
+    private Attempt retire() {
         Attempt old = current;
         current = null;
+        // Drop any queued protected projection before teardown/settlement can block.
+        if (old != null) publish(Stage.IDLE);
         route.suspend();
-        if (old != null) {
-            old.socket.close();
-            old.watch.shutdown();
-            old.ready.completeExceptionally(new IOException("Direct session retired"));
-        }
+        if (old != null) old.watch.fence();
+        return old;
+    }
+
+    private static void finishRetirement(Attempt old) {
+        if (old == null) return;
+        old.watch.shutdown();
+        old.ready.completeExceptionally(new IOException("Direct session retired"));
     }
 
     private final class Attempt implements SessionWatch.Consumer {
@@ -176,6 +279,7 @@ final class DirectLocalSession implements AutoCloseable {
         SessionWatch.Detail detail;
         View view;
         volatile boolean browse;
+        boolean unsupported;
         Attempt(ConnectionRoutePolicy.Lease lease, String selected) { this.lease = lease; this.selected = selected; }
 
         @Override public String sessions(List<String> ids) {
@@ -188,13 +292,25 @@ final class DirectLocalSession implements AutoCloseable {
         @Override public void published() throws IOException {
             synchronized (DirectLocalSession.this) {
                 if (current != this) throw new IOException("Direct session retired");
-                if (view != null) view = new View(visible, detail, browse);
+                if (view == null) return;
+                view = new View(visible, detail, browse);
+                if (socket.isOpen()) publish(Stage.LIVE);
             }
+            kick();
+        }
+
+        @Override public void commandSettled() {
+            synchronized (DirectLocalSession.this) {
+                if (current != this) return;
+                publish(stage);
+            }
+            kick();
         }
     }
 
     private void run(Attempt attempt, Binding binding, Paired paired) {
         var loss = ConnectionRoutePolicy.Loss.TRANSPORT;
+        var terminal = Stage.UNAVAILABLE;
         java.util.concurrent.ScheduledFuture<?> setup = null;
         try {
             URI origin = paired.origin();
@@ -212,15 +328,25 @@ final class DirectLocalSession implements AutoCloseable {
             var deadline = attempt.socket.expireAfter(ConnectionRoutePolicy.SETUP_MS);
             setup = deadline;
             attempt.watch.libraryAvailability().thenAccept(available -> {
+                final View initial;
                 synchronized (this) {
-                    if (current != attempt || !attempt.socket.isOpen() || attempt.visible == null) return;
+                    if (current != attempt || !attempt.socket.isOpen()) return;
+                    if (attempt.visible == null) {
+                        // A library-only connection has no authenticated sessions projection.
+                        attempt.unsupported = true;
+                        attempt.socket.close();
+                        return;
+                    }
                     route.snapshotReady(attempt.lease);
                     if (!route.ready(attempt.lease)) { attempt.socket.close(); return; }
                     deadline.cancel(false);
                     attempt.browse = available;
-                    attempt.view = new View(attempt.visible, attempt.detail, available);
-                    attempt.ready.complete(attempt.view);
+                    initial = new View(attempt.visible, attempt.detail, available);
+                    attempt.view = initial;
+                    publish(Stage.LIVE);
                 }
+                attempt.ready.complete(initial);
+                kick();
             });
             attempt.watch.run(echo, paired.instance(), ignored -> {});
         } catch (SSLException failure) {
@@ -230,19 +356,25 @@ final class DirectLocalSession implements AutoCloseable {
         } catch (SessionWatch.End failure) {
             if (failure.code.equals("forbidden") || failure.code.equals("instance_changed"))
                 loss = ConnectionRoutePolicy.Loss.DENIED;
+            if (failure.code.equals("capability_unsupported")) terminal = Stage.UNSUPPORTED;
         } catch (IOException | java.security.GeneralSecurityException ignored) {
             // No exception text or credentials escape the transport owner.
         } finally {
             if (setup != null) setup.cancel(false);
             attempt.socket.close();
             attempt.watch.shutdown();
+            boolean owned;
             synchronized (this) {
-                if (current == attempt) {
+                owned = current == attempt;
+                if (owned) {
                     route.failed(attempt.lease, loss);
                     current = null;
-                    attempt.ready.completeExceptionally(new IOException("Direct session unavailable"));
+                    publish(loss == ConnectionRoutePolicy.Loss.DENIED ? Stage.DENIED :
+                            attempt.unsupported ? Stage.UNSUPPORTED : terminal);
                 }
             }
+            if (owned) attempt.ready.completeExceptionally(new IOException("Direct session unavailable"));
+            kick();
         }
     }
 
@@ -254,7 +386,7 @@ final class DirectLocalSession implements AutoCloseable {
 
     private synchronized Attempt live(View observed) {
         Attempt active = current;
-        return active != null && observed != null && observed == active.view && active.socket.isOpen() &&
+        return active != null && observed != null && observed == active.view && active.watch.leaseLive() &&
                 route.ready(active.lease) ? active : null;
     }
 
@@ -265,7 +397,7 @@ final class DirectLocalSession implements AutoCloseable {
         synchronized (library) {
             var pending = request.apply(library);
             long generation = library.generation();
-            return pending.thenComposeAsync(result -> library.current(generation) && current == active && active.socket.isOpen() ?
+            return pending.thenComposeAsync(result -> library.current(generation) && active.watch.leaseLive() ?
                     CompletableFuture.completedFuture(result) : unavailable());
         }
     }
@@ -280,13 +412,25 @@ final class DirectLocalSession implements AutoCloseable {
 
     CompletableFuture<QueueCommand.Outcome> edit(View observed, String entry, String before, boolean remove) {
         Attempt active = live(observed);
-        return active == null ? CompletableFuture.completedFuture(QueueCommand.UNSENT) :
-                active.watch.edit(observed.detail(), entry, before, remove).thenApplyAsync(result -> result);
+        if (active == null) return CompletableFuture.completedFuture(QueueCommand.UNSENT);
+        var result = active.watch.edit(observed.detail(), entry, before, remove);
+        publishWrites(active);
+        return result.thenApplyAsync(outcome -> outcome);
     }
 
     boolean acknowledgeUncertainty(View observed) {
         Attempt active = live(observed);
-        return active != null && active.watch.acknowledgeUncertainty();
+        if (active == null || !active.watch.acknowledgeUncertainty()) return false;
+        publishWrites(active);
+        return true;
+    }
+
+    private void publishWrites(Attempt active) {
+        synchronized (this) {
+            if (current != active) return;
+            publish(stage);
+        }
+        kick();
     }
 
     private static <T> CompletableFuture<T> unavailable() {

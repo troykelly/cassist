@@ -10,6 +10,7 @@ final class QueueCommand {
     record Outcome(String state, String code) {}
     static final Outcome UNKNOWN = new Outcome("unknown", null);
     static final Outcome UNSENT = new Outcome("not_sent", null);
+    enum WriteState { CLEAR, PENDING, UNCERTAIN }
 
     // Shared by successive route leases. No credential, session, key or payload retained here.
     static final class Guard {
@@ -31,6 +32,9 @@ final class QueueCommand {
             uncertain = false; fresh = null; return true;
         }
         synchronized boolean uncertain() { return uncertain; }
+        synchronized WriteState writeState() {
+            return uncertain ? WriteState.UNCERTAIN : owner == null ? WriteState.CLEAR : WriteState.PENDING;
+        }
     }
 
     static String body(SessionWatch.Detail detail, String entry, String before, boolean remove) {

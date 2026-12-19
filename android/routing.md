@@ -101,3 +101,55 @@ production policy and runs synthetic JVM behavioral checks without any SDK,
 dependency download, private setting or network access. It does not qualify
 Android integration, actual TLS/WSS, entitlement, UI, physical devices or
 cloud behavior.
+
+## Direct local selection events
+
+One SDK-free `DirectLocalSession` owns the real selection, authenticated watch
+and queue-write guard. Binding selection is not a connect. Explicit connect uses
+that exact selection once. The owner can publish idle, connecting, live or a
+sanitized retiring, unavailable, denied or unsupported state. Only a current, authenticated
+and acknowledged watch can publish a protected view. An authenticated empty list
+is valid; an engine that enables only library access has no sessions projection
+and is unsupported by this owner. This does not change engine capabilities or
+request a separate library connection. Session choice is scoped to an explicit
+attempt, not a request to automatically retarget or reconnect.
+
+The caller supplies a thread-safe **enqueue-only** dispatcher to a single serial
+presentation lane and calls attach, compare-and-detach, explicit close and user
+lifecycle actions on that same lane. There is at most one consumer. Delivery
+samples the current owner's view and queue level under the attempt fence. If
+transport retires concurrently **after** this sample, the next delivery clears
+the view. Fence every rendered action at the owner: a later network or authority
+change invalidates an earlier delivered view. The observer
+must not retain or present protected data after detach, loss or close. Visible
+screens, window protection, clearing a rendered view and Activity integration
+remain platform work. No Android APIs are used here.
+
+The mailbox stores only a dirty bit; a slow consumer can skip intermediate
+updates, including connecting. Every eligible wire frame is still validated and every
+eligible frame acknowledged. Observer and dispatcher are never invoked under
+the owner or watch lock. One pending task uses a weak mailbox reference and an
+identity-only subscription token, never a protected payload. Each drain invokes
+at most one callback. Attach can repaint current state; a queued old task cannot
+deliver to a replacement. Refusal (`false` or a runtime exception) and observer
+runtime failure shut down this protected owner without retry. An accepted task
+that never runs cannot be detected without introducing independent work; detach
+or close explicitly. There is no new timer, thread, polling, network traffic or
+unbounded queue. Publication is constant work and retains no event history.
+
+Queue-write status is level state from the owner guard, not an inferred sequence
+of notifications. A closing socket may temporarily publish **retiring** with no
+protected view while its command is still pending. An unsent intent does not
+become uncertain. Loss after a possible send fences that attempt and settles
+the guard before terminal publication. It blocks further writes, but a fresh
+authorized attempt may publish current detail with the warning for reconciliation.
+Retaining the same owner across an in-process configuration change keeps
+the warning; only a fresh authorized initial stopped detail and explicit user
+acknowledgment can clear it. Receipt success neither changes nor confirms the
+current watched snapshot. Do not save or replay the payload. Process death does
+not retain the owner or its warning; resume from neutral with explicit selection
+and fresh verification. Durable warning recovery (without protected payload or
+command replay) remains outside this change and is not claimed.
+
+`android/check-watch` covers the Java observer and pinned loopback transitions;
+it does not prove Android presentation, lifecycle wiring or physical behavior.
