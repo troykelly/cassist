@@ -149,11 +149,95 @@ jobs:
           shellcheck -x bin/* .devcontainer/android-sdk .devcontainer/post-*.sh \
             .devcontainer/test-tools.sh api/v1/tests/check api/v2/tests/check \
             api/app-wire/tests/check android/check-routing android/check-watch \
-            android/check-watch-engine android/check-library-engine
+            android/check-watch-engine android/check-library-engine android/check-native-debug
       - name: Build both Linux engine targets
         run: |
           python3 -B -m release.rights.link --target aarch64-unknown-linux-gnu
           python3 -B -m release.rights.link --target x86_64-unknown-linux-gnu
+      - name: Qualify launcher-free synthetic APK with preinstalled Android tools
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          umask 077
+          fail() { printf 'Synthetic APK prerequisite failed: %s\n' "$1" >&2; exit 1; }
+          test "$(uname -m)" = x86_64 || fail 'Linux x86-64 runner required'
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA" || fail 'checkout does not match event SHA'
+          sdk=${ANDROID_HOME:-}
+          if [[ -z "$sdk" || "$(realpath -e -- "$sdk")" != "$sdk" ]]; then
+            fail 'canonical preinstalled SDK required'
+          fi
+          test -n "${JAVA_HOME_17_X64:-}" || fail 'preinstalled JDK 17 required'
+          jdk=$(realpath -e -- "$JAVA_HOME_17_X64") || fail 'preinstalled JDK 17 path unavailable'
+          tools="$sdk/build-tools/36.0.0"
+          test -f "$sdk/platforms/android-36/android.jar" || fail 'preinstalled API 36 android.jar missing'
+          if ! test -f "$tools/source.properties" ||
+            ! grep -Eq '^Pkg\.Revision[[:space:]]*=[[:space:]]*36\.0\.0[[:space:]]*$' "$tools/source.properties"; then
+            fail 'preinstalled Android build-tools revision must be 36.0.0'
+          fi
+          for tool in aapt2 d8 zipalign apksigner; do
+            [[ -f "$tools/$tool" && -x "$tools/$tool" ]] || fail "preinstalled $tool missing"
+          done
+          for tool in d8 apksigner; do
+            test -f "$tools/lib/$tool.jar" || fail "preinstalled $tool JAR missing"
+          done
+          for tool in java javac keytool; do
+            [[ -f "$jdk/bin/$tool" && -x "$jdk/bin/$tool" ]] || fail "preinstalled JDK $tool missing"
+          done
+          python3 -IB -c 'import sys; sys.exit(sys.version_info < (3, 11))' || fail 'Python 3.11 or newer required'
+          printf 'Runner image: %s %s; event SHA: %s; Android API: 36; build-tools: 36.0.0\n' \
+            "${ImageOS:-unreported}" "${ImageVersion:-unreported}" "$GITHUB_SHA"
+
+          scratch=$(mktemp -d "${RUNNER_TEMP:?}/cassist-synthetic-apk.XXXXXXXX")
+          cleanup() {
+            local rc=$?
+            if [[ -e "$scratch/source/.git" ]]; then
+              git worktree remove -- "$scratch/source" || rc=1
+            fi
+            rm -rf -- "$scratch" || rc=1
+            return "$rc"
+          }
+          trap cleanup EXIT
+          # Existing checks may leave generated files. Start from the actual
+          # event commit (PR merge SHA on pull_request); materialize the tracked
+          # files only, sharing Git objects and excluding all build outputs.
+          git -c core.hooksPath=/dev/null worktree add --quiet --detach "$scratch/source" "$GITHUB_SHA"
+          test "$(git -C "$scratch/source" rev-parse HEAD)" = "$GITHUB_SHA" || fail 'isolated source SHA mismatch'
+          test -z "$(git -C "$scratch/source" status --porcelain --untracked-files=all)" || fail 'isolated source not clean'
+          mkdir -m 700 "$scratch/output"
+          printf '%s\n' 'example.synthetic.diagnostic' | "$scratch/source/android/check-native-debug" \
+            --sdk "$sdk" --jdk "$jdk" --output "$scratch/output"
+          python3 -IB - "$scratch/output/result" "$GITHUB_SHA" <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import re
+          import sys
+
+          path = Path(sys.argv[1])
+          try:
+              receipt = json.loads((path / 'receipt.json').read_text(encoding='ascii'))
+              with (path / 'diagnostic.apk').open('rb') as apk:
+                  digest = hashlib.file_digest(apk, 'sha256').hexdigest()
+              tool_hashes = receipt['observed_tool_sha256']
+              if not (receipt['schema'] == 1 and receipt['commit'] == sys.argv[2]
+                      and receipt['purpose'] == 'launcher-free-diagnostic-only' and receipt['api'] == 36
+                      and receipt['build_tools'] == '36.0.0' and receipt['apk_sha256'] == digest
+                      and receipt['package_matches_input'] is True and receipt['signer'] == 'ephemeral-debug-v2'
+                      and receipt['permissions'] == 0 and receipt['components'] == 0
+                      and type(receipt['dex_classes']) is int and receipt['dex_classes'] > 0
+                      and re.fullmatch(r'javac 17(?:[.+-][0-9A-Za-z.+-]+)?', receipt['jdk'])
+                      and set(tool_hashes) == {'java', 'javac', 'keytool', 'aapt2', 'd8', 'zipalign',
+                                               'apksigner', 'android.jar', 'd8.jar', 'apksigner.jar'}
+                      and all(re.fullmatch('[0-9a-f]{64}', value)
+                              for value in tool_hashes.values())):
+                  raise ValueError('unexpected receipt')
+          except (OSError, ValueError, TypeError, KeyError, AttributeError):
+              raise SystemExit('Synthetic APK receipt verification failed') from None
+          print('Observed preinstalled tools:', json.dumps(tool_hashes, sort_keys=True))
+          print('Synthetic APK SHA-256:', digest, '; compiler:', receipt['jdk'])
+          print('Synthetic APK verified: event SHA, API 36, JDK 17, alignment and ephemeral debug signature; no artifact retained.')
+          PY
   receiver:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

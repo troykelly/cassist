@@ -175,9 +175,13 @@ Cast. Generate the Gradle wrapper with the first Android project, then use
 `./gradlew lint test connectedCheck` with the appropriate SDK and device.
 
 The separate [diagnostic APK check](../android/native-build/README.md) is an
-opt-in packaging probe on a preprovisioned x86-64 runner. It is not an app
-build, a substitute for the Gradle workflow, or release evidence. Scaffold CI
-checks its verifier with synthetic fixtures only, without an SDK or package ID.
+packaging probe on a preprovisioned x86-64 runner. It is not an app build, a
+substitute for the Gradle workflow, or release evidence. Local `bin/check` only
+checks synthetic verifier fixtures, without an SDK or package ID. The final
+Linux Scaffold step also packages a synthetic-only diagnostic from a clean
+copy of the tested commit. It requires already-installed API 36, build-tools
+36.0.0 and JDK 17 and fails if they are missing or incompatible. It installs
+nothing and uploads no APK, key, or worktree files.
 
 ## Home Assistant
 
