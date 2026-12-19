@@ -2,10 +2,11 @@
 const callbackPath='/_auth/callback', loginPath='/_auth/login';
 const names=Object.freeze({browser:'__Host-cassist-browser',transaction:'__Host-cassist-login',session:'__Host-cassist-session'});
 const ttl=300_000, maxUrl=4096;
+const maxSessionTtlMs=86_400_000, maxRequestTimeoutMs=15_000;
 // Maximum session TTL + transaction TTL + request deadline + two seconds
 // of qualified clock skew + one whole second of rounding. Browser delivery
 // and retention are not guaranteed by this age.
-const boundAge=86_718;
+const boundAge=(maxSessionTtlMs+ttl+maxRequestTimeoutMs)/1000+2+1;
 const opaque=value=>typeof value==='string' && /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(value) && value.length===43;
 const seal=value=>typeof value==='string' && value.length<=3072 && /^[A-Za-z0-9_-]+\.\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(value) && !/[^A-Za-z0-9_.-]/.test(value);
 const time=value=>Number.isSafeInteger(value) && value>0;
@@ -84,7 +85,7 @@ export function bindPortalRawPairActions(config,ports,install) {
   if (config?.registered!==true || typeof install!=='function') return;
   const {origin,requestTimeoutMs}=config;
   const {clock,elapsed,status,logout}=ports;
-  if (endpoint(origin).origin!==origin || !time(requestTimeoutMs) || requestTimeoutMs>15_000 ||
+  if (endpoint(origin).origin!==origin || !time(requestTimeoutMs) || requestTimeoutMs>maxRequestTimeoutMs ||
       ![clock,elapsed,status,logout].every(fn=>typeof fn==='function')) throw TypeError('invalid portal pair configuration');
   const done=()=>response(303,origin+'/');
   install(async (request,rawTarget,report)=>{
@@ -164,8 +165,8 @@ function createHandler(config,ports,admit,bootstrap=false) {
   const {bind,clock,elapsed,issueSession}=ports;
   const auth=endpoint(authorization);
   if (endpoint(origin).origin!==origin || auth.href!==authorization || redirect!==origin+callbackPath ||
-      !time(sessionTtlMs) || sessionTtlMs<1000 || sessionTtlMs>86_400_000 ||
-      !time(requestTimeoutMs) || requestTimeoutMs>15_000 ||
+      !time(sessionTtlMs) || sessionTtlMs<1000 || sessionTtlMs>maxSessionTtlMs ||
+      !time(requestTimeoutMs) || requestTimeoutMs>maxRequestTimeoutMs ||
       ![bind,clock,elapsed,issueSession].every(x=>typeof x==='function')) throw TypeError('invalid portal HTTP configuration');
   const done=()=>response(303,origin+'/');
   return async function handle(request,rawTarget) {

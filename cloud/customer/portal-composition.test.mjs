@@ -177,30 +177,33 @@ async function exerciseBootstrap(t,fixture) {
   const intent=await http.start(b);
   const [binder,transaction]=intent.jar.split('; ');
   assert.equal(binder,b);
+  assert.deepEqual(f.counts,{discovery:1,token:0,jwks:0,put:0,take:0});
   for (const jar of [transaction,`${a}; ${transaction}`,b]) {
     const r=await http.call(intent.target,'GET',jar);
     assert.equal(r.headers.getSetCookie().length,0);
   }
   assert.deepEqual(http.counts(),{batches:0,markers:0,issued:0,attempts:0});
-  assert.equal(f.counts.token,0);
+  assert.deepEqual(f.counts,{discovery:1,token:0,jwks:0,put:0,take:0});
   // Dropping only the renewal preserves the earlier same-value B. If still
   // present it correlates; its remaining life is not visible to the server.
   const newer=await http.start(b);
   assert.equal(newer.jar.split('; ')[0],b);
   assert.equal((await http.call(intent.target,'GET',newer.jar)).headers.getSetCookie().length,0);
   assert.equal((await http.call(newer.target,'GET',intent.jar)).headers.getSetCookie().length,0);
-  assert.equal(f.counts.token,0);
+  assert.deepEqual(f.counts,{discovery:2,token:0,jwks:0,put:0,take:0});
   const competing=await Promise.all([http.call(intent.target,'GET',intent.jar),http.call(newer.target,'GET',newer.jar)]);
   assert.deepEqual(competing.map(r=>r.headers.getSetCookie().length).sort(),[0,1]);
   const [session]=competing.flatMap(r=>r.headers.getSetCookie());
   assert.match(session,/^__Host-cassist-session=[A-Za-z0-9_-]{43}; Max-Age=60; Path=\/; Secure; HttpOnly; SameSite=Lax$/);
   assert.deepEqual(http.counts(),{batches:2,markers:2,issued:1,attempts:2});
+  assert.deepEqual(f.counts,{discovery:4,token:2,jwks:2,put:0,take:0});
   assert.equal(http.remaining(),1);
   for (const jar of [`${b}; ${session.split(';')[0]}`,`${a}; ${session.split(';')[0]}`,session.split(';')[0]]) {
     assert.equal((await http.call('/_auth/login','POST',jar)).headers.getSetCookie().length,0);
     assert.equal((await http.call(intent.target,'GET',jar)).headers.getSetCookie().length,0);
   }
   assert.deepEqual(http.counts(),{batches:2,markers:2,issued:1,attempts:2});
+  assert.deepEqual(f.counts,{discovery:4,token:2,jwks:2,put:0,take:0});
 }
 
 async function exerciseHttp(t,fixture) {

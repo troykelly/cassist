@@ -183,7 +183,12 @@ actual sign-in start for common-case coverage of the transaction and resulting
 session. The fixed bound in seconds covers the maximum session TTL (86400),
 transaction TTL (300), request timeout (15), two qualified one-second skew
 margins and one second for rounding. The existing trusted installer must
-enforce those bounds and the primary's absolute deadlines. An unused first
+enforce those bounds and the primary's absolute deadlines. The maximum is
+intentionally fixed across profiles: shorter configured session TTLs do not
+produce different binding ages, and an already-issued binding does not have
+to be interpreted against a later profile's TTL. This retains the binding
+longer than necessary in shorter profiles; do not extend the cap or add renewal
+outside a deliberate successful start. An unused first
 binding expires after five minutes. Use no identifier for tracking, no analytics,
 no logging, no background renewal and no idle authority work. Cookie delivery
 and retention are not governed by server clocks; Max-Age is not an authenticated
