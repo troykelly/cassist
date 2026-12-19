@@ -47,6 +47,10 @@ oauth4webapi 3.8.9. All are MIT with the upstream archive notices preserved in
 `licenses/`; retain these notices beside any future private bundle. No package
 scripts, Passport entry, open components or other dependencies. The shared
 synthetic exercise uses the actual libraries and independent WebCrypto signature
-fixtures; no live network. Runtime/dependency acquisition and CI qualification
-must be independently reviewed, integrity-pinned and offline in pinned workerd;
-this source change alone is not a qualified packaging or release path.
+fixtures. The required `Scaffold/check` native step verifies and stages the
+three additional pinned public archives alongside the existing workerd pair,
+then verifies the reviewed 14-file ESM closure and matching notices. No npm
+install, dependency resolver, bundler or package hooks run. The separate
+loopback workerd fixture denies outbound traffic and checks bounded synthetic
+outcomes; CI fails if any qualification is missing. Vendor bytes are disposable
+test inputs, not cached, uploaded or bundled into a release.

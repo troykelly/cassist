@@ -48,9 +48,12 @@ reservations; native `getAlarm()` does not supply that witness. These are not
 equivalent comparators, and the earlier phase sum below is not a contiguous
 first-success trace. These counts do not estimate billing or deployed wake rates.
 
-The mandatory Linux x64 `Scaffold/check` step acquires two exact public npm
-archives over HTTPS, validates SHA-512 integrity before reading any member, and
-extracts only the native `bin/workerd` and official `workerd.capnp` schema.
+The mandatory Linux x64 `Scaffold/check` step acquires the two exact public npm
+archives for workerd over HTTPS, validates SHA-512 integrity before reading any
+member, and extracts only the native `bin/workerd` and official `workerd.capnp`
+schema. The same invocation also stages the three pinned [portal test
+archives](../../customer/README.md#dependency-boundary) and reuses that one
+verified runtime and schema for the separate, offline portal fixture.
 `pin.mjs` records the shared version `1.20261201.1` and the reviewed archive
 integrities for both Linux architectures. No package manager, postinstall,
 registry/proxy fallback, version negotiation or cached host executable. The
