@@ -14,8 +14,9 @@ function storage(t,clock,issuedAt,loseAcknowledgment) {
   const sql=new DatabaseSync(':memory:');
   t.after(()=>sql.close());
   sql.exec(replaySchema);
+  let primaryOffset=0;
   sql.function('unixepoch', mode=>{
-    assert.equal(mode,'subsec');return clock()/1000;
+    assert.equal(mode,'subsec');return (clock()+primaryOffset)/1000;
   });
   let batches=0;
   const db={prepare(text){return {bind:(...args)=>({text,args})};},async batch(statements){
@@ -42,7 +43,11 @@ function storage(t,clock,issuedAt,loseAcknowledgment) {
     if (loseAcknowledgment && batches===1) throw Error('synthetic lost acknowledgment');
     return results;
   }};
-  return {db,sql,counts:()=>({batches,markers:sql.prepare('SELECT count(*) AS n FROM login_replay').get().n})};
+  return {db,sql,primarySkew(ms){
+    primaryOffset=ms;
+    const {now}=sql.prepare("SELECT CAST(round(unixepoch('subsec') * 1000) AS INTEGER) AS now").get();
+    assert.ok(now===clock()+ms,'synthetic SQL primary clock offset not applied');
+  },counts:()=>({batches,markers:sql.prepare('SELECT count(*) AS n FROM login_replay').get().n})};
 }
 
 async function browserFlow(t,fixture,loseAcknowledgment=false) {
@@ -133,7 +138,7 @@ async function httpFlow(t,f,loseAcknowledgment=false,denySession=false) {
   }
   const context=()=>({signal:new AbortController().signal,deadline:f.clock()+10_000,
     elapsedDeadline:f.clock()-f.baseline+10_000});
-  return {call,start,pair,origin,sessions,context,primarySkew:ms=>s.sql.function('unixepoch',()=> (f.clock()+ms)/1000),
+  return {call,start,pair,origin,sessions,context,primarySkew:s.primarySkew,
     remaining:()=>s.sql.prepare('SELECT remaining FROM portal_session_profile').get().remaining,
     counts:()=>({...s.counts(),
     issued:denySession?0:s.sql.prepare('SELECT count(*) AS n FROM portal_session').get().n,attempts})};
