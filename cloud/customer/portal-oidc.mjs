@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: LicenseRef-Aperim-Commercial
 import * as oidc from 'openid-client';
+import { portalTransactionTtl as ttl } from './portal-transaction.mjs';
 
-const ttl = 300_000;
 const limits = Object.freeze({ discovery: 16_384, token: 24_576, jwks: 16_384 });
-const entropy = /^[A-Za-z0-9_-]{43}$/;
-const opaque = (s,max) => typeof s === 'string' && s.length > 0 && s.length <= max && /^[!-~]+$/.test(s);
+const entropy = s => typeof s === 'string' && s.length === 43 && !/[^A-Za-z0-9_-]/.test(s);
+const opaque = (s,max) => typeof s === 'string' && s.length > 0 && s.length <= max && !/[^!-~]/.test(s);
+const errorText = (s,max) => s.length>0 && s.length<=max && !/[^\x20-\x21\x23-\x5b\x5d-\x7e]/.test(s);
 const deny = () => null;
 function endpoint(value) {
   const u = new URL(value);
@@ -67,7 +68,7 @@ export function createPortalOidc(config, ports) {
   return Object.freeze({
     async begin(browser) {
       try {
-        if (typeof browser !== 'string' || !entropy.test(browser)) return deny();
+        if (!entropy(browser)) return deny();
         const c=await setup(), now=clock();
         if (!fresh(now)) return deny();
         const state=oidc.randomState(),nonce=oidc.randomNonce(),verifier=oidc.randomPKCECodeVerifier();
@@ -80,22 +81,30 @@ export function createPortalOidc(config, ports) {
     },
     async complete(value,browser) {
       try {
-        if (typeof browser!=='string' || !entropy.test(browser) || typeof value!=='string' || value.length>4096 ||
-            !value.startsWith(`${redirect}?`) || value.includes('#')) return deny();
+        if (!entropy(browser) || typeof value!=='string' || value.length>4096 ||
+            !value.startsWith(`${redirect}?`) || value.includes('#') || /[\x00-\x20\x7f]/.test(value)) return deny();
         const url=new URL(value), args=url.searchParams, state=args.get('state');
-        if (!entropy.test(state ?? '')) return deny();
+        if (!entropy(state)) return deny();
         for (const name of args.keys()) if (!['state','code','iss','error','error_description','error_uri'].includes(name) || args.getAll(name).length!==1) return deny();
         if (args.has('iss') && args.get('iss')!==issuer) return deny();
+        const providerDenial=args.has('error');
+        if (providerDenial) {
+          if (args.has('code') || !errorText(args.get('error'),128) || !args.get('error').trim() ||
+              (args.has('error_description') && !errorText(args.get('error_description'),512)) ||
+              (args.has('error_uri') && !opaque(args.get('error_uri'),1024))) return deny();
+        } else if (args.has('error_description') || args.has('error_uri') || !opaque(args.get('code'),2048)) return deny();
         const now=clock();
         if (!fresh(now)) return deny();
         // Atomic take must match all binding and expiry fields before removing.
         // An ambiguous take is terminal; do not exchange or retry.
         const tx=await take(Object.freeze({scope,browser,state,now}));
         if (!tx || !Number.isSafeInteger(tx.until) || tx.until<=now || tx.until>now+ttl ||
-            typeof tx.nonce!=='string' || !entropy.test(tx.nonce) || typeof tx.verifier!=='string' || !entropy.test(tx.verifier) ||
-            args.has('error') || args.has('error_description') || args.has('error_uri') || !opaque(args.get('code'),2048)) return deny();
+            !entropy(tx.nonce) || !entropy(tx.verifier) ||
+            providerDenial) return deny();
+        const admitted=clock();
+        if (!fresh(admitted) || admitted<now || admitted>=tx.until) return deny();
         const c=await setup(), current=clock();
-        if (!fresh(current) || current<now || current>=tx.until) return deny();
+        if (!fresh(current) || current<admitted || current>=tx.until) return deny();
         const result=await oidc.authorizationCodeGrant(c,url,{pkceCodeVerifier:tx.verifier,expectedState:state,
           expectedNonce:tx.nonce,idTokenExpected:true});
         const claims=result.claims();

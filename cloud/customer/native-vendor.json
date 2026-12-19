@@ -25,6 +25,7 @@
   "imports": {
     "jose/errors": "jose/dist/webapi/util/errors.js",
     "jose/jwe/compact/decrypt": "jose/dist/webapi/jwe/compact/decrypt.js",
+    "jose/jwe/compact/encrypt": "jose/dist/webapi/jwe/compact/encrypt.js",
     "oauth4webapi": "oauth4webapi/build/index.js",
     "openid-client": "openid-client/build/index.js"
   },
@@ -34,6 +35,14 @@
       "c08202f5114caee270bcaa0ed3e119acb241f88d51c6d65a34a1fd6a3353cd2a",
       {
         "../../lib/jwe_decrypt.js": "jose/dist/webapi/lib/jwe_decrypt.js"
+      }
+    ],
+    "jose/dist/webapi/jwe/compact/encrypt.js": [
+      978,
+      "8db8eb9fa34a0187c0ff26e04c37024af421f2f265255d60a01c0edf416f2f85",
+      {
+        "../../lib/validate.js": "jose/dist/webapi/lib/validate.js",
+        "../../lib/jwe_encrypt.js": "jose/dist/webapi/lib/jwe_encrypt.js"
       }
     ],
     "jose/dist/webapi/lib/buffer_utils.js": [
@@ -78,6 +87,21 @@
         "./key.js": "jose/dist/webapi/lib/key.js",
         "./key_management.js": "jose/dist/webapi/lib/key_management.js",
         "./validate.js": "jose/dist/webapi/lib/validate.js"
+      }
+    ],
+    "jose/dist/webapi/lib/jwe_encrypt.js": [
+      6029,
+      "82553744c97743eab641001977d77b45c6a276b665ab6e00636dff522d0a53b9",
+      {
+        "../util/base64url.js": "jose/dist/webapi/util/base64url.js",
+        "./content_encryption.js": "jose/dist/webapi/lib/content_encryption.js",
+        "./key_management.js": "jose/dist/webapi/lib/key_management.js",
+        "../util/errors.js": "jose/dist/webapi/util/errors.js",
+        "./validate.js": "jose/dist/webapi/lib/validate.js",
+        "./buffer_utils.js": "jose/dist/webapi/lib/buffer_utils.js",
+        "./key.js": "jose/dist/webapi/lib/key.js",
+        "./jwe_algorithms.js": "jose/dist/webapi/lib/jwe_algorithms.js",
+        "./deflate.js": "jose/dist/webapi/lib/deflate.js"
       }
     ],
     "jose/dist/webapi/lib/key.js": [
