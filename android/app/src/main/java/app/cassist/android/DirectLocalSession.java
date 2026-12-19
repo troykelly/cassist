@@ -2,10 +2,13 @@ package app.cassist.android;
 
 import java.io.IOException;
 import java.net.InetAddress;
+import java.net.Socket;
 import java.net.URI;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
@@ -15,12 +18,89 @@ import javax.net.ssl.SSLException;
 /** Owns one selected engine's direct application session. No remote transport or implicit retry. */
 final class DirectLocalSession implements AutoCloseable {
     // Only the trusted platform adapter supplies the selected LAN binding.
-    record Binding(SocketFactory network, InetAddress address) {
-        Binding {
-            Objects.requireNonNull(network);
-            Objects.requireNonNull(address);
+    static final class Binding {
+        private final SocketFactory network;
+        private final InetAddress address;
+        private final boolean revocable;
+        private volatile boolean valid = true;
+        private Transport active;
+
+        Binding(SocketFactory network, InetAddress address) { this(network, address, false); }
+        static Binding revocable(SocketFactory network, InetAddress address) { return new Binding(network, address, true); }
+
+        private Binding(SocketFactory network, InetAddress address, boolean revocable) {
+            this.network = Objects.requireNonNull(network);
+            this.address = Objects.requireNonNull(address);
+            this.revocable = revocable;
             if (address.isAnyLocalAddress() || address.isMulticastAddress())
                 throw new IllegalArgumentException("Invalid selected LAN address");
+        }
+
+        SocketFactory network() { return network; }
+        InetAddress address() { return address; }
+        boolean valid() { return valid; }
+        void requireValid() throws IOException { if (!valid) throw new IOException("Network selection invalidated"); }
+
+        synchronized boolean awaitUntil(long next, BooleanSupplier cancelled) {
+            while (valid && !cancelled.getAsBoolean()) {
+                long left = next - System.nanoTime();
+                if (left <= 0) return true;
+                try { TimeUnit.NANOSECONDS.timedWait(this, left); }
+                catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return false; }
+            }
+            return false;
+        }
+
+        synchronized void wakeWaiters() { notifyAll(); }
+
+        /** Off-lane: marks this exact selection permanently invalid before closing its socket. */
+        void invalidate() {
+            Socket socket;
+            synchronized (this) {
+                if (!revocable || !valid) return;
+                valid = false;
+                socket = active == null ? null : active.socket;
+                notifyAll();
+            }
+            closeSocket(socket);
+        }
+
+        Transport acquire() throws IOException {
+            var reservation = new Transport();
+            synchronized (this) {
+                requireValid();
+                if (revocable && active != null) throw new IOException("Network transport already reserved");
+                if (revocable) active = reservation;
+            }
+            boolean accepted = false;
+            try {
+                var socket = Objects.requireNonNull(network.createSocket());
+                synchronized (this) {
+                    reservation.socket = socket;
+                    requireValid();
+                    if (revocable && active != reservation) throw new IOException("Network reservation retired");
+                    accepted = true;
+                }
+                return reservation;
+            } finally { if (!accepted) reservation.close(); }
+        }
+
+        private static void closeSocket(Socket socket) {
+            if (socket != null) try { socket.close(); } catch (IOException ignored) { }
+        }
+
+        final class Transport implements AutoCloseable {
+            private Socket socket;
+            private boolean closing;
+            Socket socket() { return socket; }
+            @Override public void close() {
+                synchronized (Binding.this) {
+                    if (closing) return;
+                    closing = true;
+                }
+                try { closeSocket(socket); }
+                finally { synchronized (Binding.this) { if (active == this) active = null; } }
+            }
         }
     }
 
@@ -142,7 +222,7 @@ final class DirectLocalSession implements AutoCloseable {
     }
 
     Authority acceptTrustedPairing(Authority expected, PairingClient.Credential credential) {
-        if (!libraryOnly || credential == null || credential.engineInstance == null) return null;
+        if (!libraryOnly || credential == null || credential.engineInstance == null || !credential.binding.valid()) return null;
         return installPairing(expected, credential.origin, credential.pin, credential.bearer,
                 credential.engineInstance, credential.binding);
     }
@@ -188,7 +268,7 @@ final class DirectLocalSession implements AutoCloseable {
     private synchronized Transition<Selection> bind(Authority expected, Selection previous, Binding next) {
         if (closed || expected == null || expected != authority || paired == null || previous != selection) return new Transition<>(null, null);
         Objects.requireNonNull(next);
-        if (libraryOnly && paired.receiptBinding() != next) return new Transition<>(null, null);
+        if (!next.valid() || libraryOnly && paired.receiptBinding() != next) return new Transition<>(null, null);
         paired.origin().requireAddress(next.address());
         var old = retire();
         publish(Stage.IDLE);
@@ -216,7 +296,7 @@ final class DirectLocalSession implements AutoCloseable {
     }
 
     private synchronized Attempt start(Selection expected, String selectedSession) {
-        if (closed || expected == null || expected != selection || binding == null || paired == null || started)
+        if (closed || expected == null || expected != selection || binding == null || !binding.valid() || paired == null || started)
             return null;
         started = true;
         route.networkChanged(ConnectionRoutePolicy.Network.LOCAL_POSSIBLE);
@@ -225,7 +305,7 @@ final class DirectLocalSession implements AutoCloseable {
             publish(Stage.UNAVAILABLE);
             return null;
         }
-        var attempt = new Attempt(state.lease(), selectedSession);
+        var attempt = new Attempt(state.lease(), selectedSession, binding);
         current = attempt;
         publish(Stage.CONNECTING);
         Binding selectedBinding = binding;
@@ -323,8 +403,9 @@ final class DirectLocalSession implements AutoCloseable {
     private final class Attempt implements SessionWatch.Consumer {
         final ConnectionRoutePolicy.Lease lease;
         final String selected;
+        final Binding network;
         final WatchSocket socket = new WatchSocket();
-        final SessionWatch watch = new SessionWatch(socket, elapsed, libraryOnly ? null : this, commands, () -> current == this);
+        final SessionWatch watch;
         final CompletableFuture<View> ready = new CompletableFuture<>();
         final CompletableFuture<LibraryView> libraryReady = new CompletableFuture<>();
         List<String> visible;
@@ -333,7 +414,12 @@ final class DirectLocalSession implements AutoCloseable {
         LibraryView libraryView;
         volatile boolean browse;
         boolean unsupported;
-        Attempt(ConnectionRoutePolicy.Lease lease, String selected) { this.lease = lease; this.selected = selected; }
+        Attempt(ConnectionRoutePolicy.Lease lease, String selected, Binding network) {
+            this.lease = lease;
+            this.selected = selected;
+            this.network = network;
+            watch = new SessionWatch(socket, elapsed, libraryOnly ? null : this, commands, () -> current == this && network.valid());
+        }
 
         @Override public String sessions(List<String> ids) {
             visible = ids;
@@ -344,7 +430,7 @@ final class DirectLocalSession implements AutoCloseable {
         @Override public void detail(SessionWatch.Detail snapshot) { detail = snapshot; }
         @Override public void published() throws IOException {
             synchronized (DirectLocalSession.this) {
-                if (current != this) throw new IOException("Direct session retired");
+                if (current != this || !network.valid()) throw new IOException("Direct session retired");
                 if (view == null) return;
                 view = new View(visible, detail, browse);
                 if (socket.isOpen()) publish(Stage.LIVE);
@@ -367,7 +453,7 @@ final class DirectLocalSession implements AutoCloseable {
         java.util.concurrent.ScheduledFuture<?> setup = null;
         try {
             LocalOrigin origin = paired.origin();
-            boolean echo = attempt.socket.open(binding.network(), binding.address(), origin.host(),
+            boolean echo = attempt.socket.open(binding, origin.host(),
                     origin.authority(), origin.port(), paired.pin(), paired.bearer(), true, !libraryOnly, () -> {
                         synchronized (this) {
                             route.probeCompleted(attempt.lease, ConnectionRoutePolicy.Probe.VERIFIED);
@@ -382,7 +468,7 @@ final class DirectLocalSession implements AutoCloseable {
             setup = deadline;
             attempt.watch.libraryAvailability().thenAccept(available -> {
                 synchronized (this) {
-                    if (current != attempt || !attempt.socket.isOpen()) return;
+                    if (current != attempt || !attempt.network.valid() || !attempt.socket.isOpen()) return;
                     if (libraryOnly ? !available : attempt.visible == null) {
                         // Do not substitute another projection for the explicitly selected mode.
                         attempt.unsupported = true;
@@ -422,7 +508,7 @@ final class DirectLocalSession implements AutoCloseable {
                 if (owned) {
                     route.failed(attempt.lease, loss);
                     current = null;
-                    publish(loss == ConnectionRoutePolicy.Loss.DENIED ? Stage.DENIED :
+                    publish(!attempt.network.valid() ? Stage.UNAVAILABLE : loss == ConnectionRoutePolicy.Loss.DENIED ? Stage.DENIED :
                             attempt.unsupported ? Stage.UNSUPPORTED : terminal);
                 }
             }
@@ -436,7 +522,7 @@ final class DirectLocalSession implements AutoCloseable {
 
     private void requirePhase(Attempt attempt, ConnectionRoutePolicy.Phase phase) throws IOException {
         var state = route.state();
-        if (current != attempt || state.lease() != attempt.lease || state.phase() != phase)
+        if (current != attempt || !attempt.network.valid() || state.lease() != attempt.lease || state.phase() != phase)
             throw new IOException("Direct session retired");
     }
 

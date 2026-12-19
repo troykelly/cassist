@@ -123,7 +123,7 @@ public final class EngineForegroundBrowseTest {
 
     public static void main(String[] args) throws Exception {
         var network = new Network();
-        var binding = new DirectLocalSession.Binding(network, InetAddress.getByAddress(new byte[]{127, 0, 0, 1}));
+        var binding = DirectLocalSession.Binding.revocable(network, InetAddress.getByAddress(new byte[]{127, 0, 0, 1}));
         var lane = new ArrayBlockingQueue<Runnable>(1);
         var event = new ForegroundLibrary.State[1];
         try (var fixture = new Fixture(args);
@@ -170,6 +170,8 @@ public final class EngineForegroundBrowseTest {
             check(event[0].view() == null && held.get() == 0, "Revocation retained a browse view or delivered a retired result");
             check(!owner.children(view, root, result -> { throw new AssertionError("Stale read callback"); }), "Stale view accepted");
             check(!owner.connect(selection), "Revocation reused old selection");
+            binding.invalidate();
+            check(owner.choose(binding) == null, "Locally invalidated network generation was reselected");
             // Consume a coalesced final terminal signal without allowing stale data.
             while (!lane.isEmpty()) lane.remove().run();
             check(lane.poll(200, TimeUnit.MILLISECONDS) == null && network.sockets.get() == 2,

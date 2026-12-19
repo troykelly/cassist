@@ -85,14 +85,14 @@ final class ForegroundLibrary implements AutoCloseable {
         final Retired old;
         final Selection result;
         synchronized (this) {
-            if (!available()) return null;
+            if (!available() || !next.valid()) return null;
             old = retire(Stage.SELECTED);
             binding = next;
             selected = result = new Selection();
             retiring++;
         }
         finishRetirement(old);
-        synchronized (this) { return selected == result && stage == Stage.SELECTED ? result : null; }
+        synchronized (this) { return selected == result && stage == Stage.SELECTED && next.valid() ? result : null; }
     }
 
     boolean pair(Selection expected, byte[] authenticatedEnvelope) {
@@ -100,7 +100,7 @@ final class ForegroundLibrary implements AutoCloseable {
         final PairTask job;
         final byte[] copy;
         synchronized (this) {
-            if (!available() || stage != Stage.SELECTED || expected == null || expected != selected) return false;
+            if (!available() || stage != Stage.SELECTED || expected == null || expected != selected || !binding.valid()) return false;
             if (!workerRetired()) return false;
             job = new PairTask(selected, binding);
             copy = authenticatedEnvelope.clone();
@@ -167,12 +167,16 @@ final class ForegroundLibrary implements AutoCloseable {
         final DirectLocalSession.Binding pairedBinding;
         synchronized (this) {
             if (pair != job || selected != job.selection || binding != job.binding || stage != Stage.PAIRING) return;
-            receipt = job.receipt;
             pairedBinding = job.binding;
+            receipt = pairedBinding.valid() ? job.receipt : null;
             job.binding = null;
             job.receipt = null;
             pair = null;
-            if (receipt == null) { selected = null; binding = null; stage = job.failure; }
+            if (receipt == null) {
+                selected = null; binding = null;
+                // A valid receipt may have been queued before the exact binding died.
+                stage = !pairedBinding.valid() && job.failure != Stage.PAIR_UNCERTAIN ? Stage.UNAVAILABLE : job.failure;
+            }
         }
         if (receipt == null) { emit(); return; }
         // Receipt expiry is enforced by the actual engine at authenticated admission and during its lease.
@@ -181,10 +185,14 @@ final class ForegroundLibrary implements AutoCloseable {
         var selection = authority == null ? null : fresh.selectNetwork(authority, null, pairedBinding);
         boolean installed;
         synchronized (this) {
-            installed = selection != null && stage == Stage.PAIRING && selected == job.selection && binding == pairedBinding;
+            installed = selection != null && stage == Stage.PAIRING && selected == job.selection && binding == pairedBinding && pairedBinding.valid();
             if (installed) { owner = fresh; socketSelection = selection; stage = Stage.PAIRED; }
         }
-        if (!installed) { fresh.close(); failClosed(); return; }
+        if (!installed) {
+            fresh.close();
+            if (!pairedBinding.valid()) lost(job.selection); else failClosed();
+            return;
+        }
         if (fresh.attachLibrary(event -> onLibrary(fresh, job.selection, event)) == null) { failClosed(); return; }
         emit();
     }
@@ -193,11 +201,11 @@ final class ForegroundLibrary implements AutoCloseable {
         final DirectLocalSession active;
         final DirectLocalSession.Selection network;
         synchronized (this) {
-            if (!available() || stage != Stage.PAIRED || expected == null || expected != selected) return false;
+            if (!available() || stage != Stage.PAIRED || expected == null || expected != selected || !binding.valid()) return false;
             active = owner; network = socketSelection; stage = Stage.CONNECTING;
         }
         emit();
-        synchronized (this) { if (owner != active || selected != expected) return false; }
+        synchronized (this) { if (owner != active || selected != expected || !binding.valid()) return false; }
         // Socket success is not authority to publish a view. Only the direct owner's mailbox is.
         active.connectLibrary(network).whenComplete((ignored, failure) -> {
             if (failure != null) post(() -> {
@@ -219,7 +227,7 @@ final class ForegroundLibrary implements AutoCloseable {
             switch (event.stage()) {
                 case IDLE, CONNECTING -> { return; }
                 case LIVE -> {
-                    if (!active.isLibraryLive(event.view())) return;
+                    if (!binding.valid() || !active.isLibraryLive(event.view())) return;
                     if (libraryView != event.view()) { libraryView = event.view(); view = new ReadView(); }
                     stage = Stage.LIVE;
                 }
@@ -331,6 +339,7 @@ final class ForegroundLibrary implements AutoCloseable {
         final State state;
         synchronized (this) {
             if (observer == null || delivering) return;
+            if (binding != null && !binding.valid() && stage != Stage.RETIRING) return;
             if (stage == Stage.LIVE && !owner.isLibraryLive(libraryView)) return;
             listener = observer; state = new State(stage, view); delivering = true;
         }
@@ -340,7 +349,7 @@ final class ForegroundLibrary implements AutoCloseable {
     }
 
     private boolean live(ReadView expected) {
-        return stage == Stage.LIVE && expected != null && expected == view && owner.isLibraryLive(libraryView);
+        return stage == Stage.LIVE && expected != null && expected == view && binding.valid() && owner.isLibraryLive(libraryView);
     }
 
     private <T> boolean read(ReadView expected, Function<ReadTask<T>, CompletableFuture<T>> intent, Consumer<Result<T>> callback) {
