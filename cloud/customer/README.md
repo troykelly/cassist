@@ -163,3 +163,50 @@ binding can create independent intents; no cookie ordering is guaranteed
 between those responses. Before release, qualify stable browser intent and
 session fencing, ingress, browser cookie behavior, hosted replay and key
 custody, and the independently approved exact Identity registration.
+
+## Private Stripe event verification
+
+[The verifier](stripe-event.mjs) is an offline boundary, not a webhook route.
+Install it only for an independently configured Stripe **own-account snapshot**
+destination with exact API version `2026-10-28.endive`. The installer supplies
+the destination class, `sandbox` or `live`, its endpoint signing secret (plus
+at most one distinct overlap secret during rotation), and a trusted UTC clock
+in integer milliseconds. There are no defaults or bundled keys. The destination
+and its dedicated secret establish account/sandbox provenance; the signed
+`livemode` flag alone distinguishes live from non-live, not one sandbox from
+another. Connect, organization context, and thin events are not supported.
+The actual destination/version/route configuration is not implied by this code.
+
+The verifier owns a copy of at most 128 KiB of exact UTF-8 body bytes before
+awaiting. It accepts one header string up to 1 KiB with one timestamp and up to
+four `v1` signatures. Well-formed additional fields are ignored, including
+legacy schemes and debug fields; only `v1` can authenticate. It uses WebCrypto HMAC-SHA256 as specified in the [Stripe
+signature protocol](https://docs.stripe.com/webhooks?verify=verify-manually#verify-manually),
+with a five-minute absolute tolerance before and after verification. Only
+authenticated bytes are parsed. Future ingress must enforce bounds while
+reading the body, pass the original bytes before middleware parsing, and never
+log the signature, identifiers or raw snapshots.
+
+The [classic Event](https://docs.stripe.com/api/events/object?api-version=2026-10-28.endive)
+must declare the exact configured API version and mode and omit `account` and
+`context`. The only supported kinds are `customer.subscription.created`,
+`customer.subscription.updated`, `customer.subscription.deleted`,
+`invoice.paid`, and `invoice.payment_failed`. A [subscription snapshot](https://docs.stripe.com/api/subscriptions/object?api-version=2026-10-28.endive)
+must contain unexpanded customer and subscription IDs. An [invoice snapshot](https://docs.stripe.com/api/invoices/object?api-version=2026-10-28.endive)
+must contain an unexpanded customer ID and `parent.subscription_details.subscription`
+under `parent.type = subscription_details`; standalone invoices produce no hint.
+There is no fallback to the historical top-level invoice subscription field,
+price inference, or account linkage by email.
+
+The frozen internal hint contains only `mode`, `eventId`, `kind`, `customerId`
+and `subscriptionId`. A delivery that cannot produce a hint returns `null`;
+this is not an HTTP acknowledgement policy. An authentic retry can produce
+the same hint: Stripe [does not guarantee delivery order or uniqueness](https://docs.stripe.com/webhooks#event-delivery-behaviors).
+A hint proves neither current subscription state nor payment or entitlement;
+`invoice.paid` also covers [out-of-band payment](https://docs.stripe.com/api/events/types#event_types-invoice.paid).
+Before activation, a separate reconciliation path must durably deduplicate,
+resolve the pre-established account/customer/subscription-to-tenant mapping,
+check current payment and revocation policy, and commit any effective change
+through the tenant authority. It must not grant identity, opt-in or browse
+access from a hint. This slice makes no provider, storage, queue, or network
+calls and creates no polling, billing routes or deployment configuration.
