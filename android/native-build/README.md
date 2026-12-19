@@ -1,0 +1,68 @@
+# Diagnostic APK packaging probe
+
+This is not an application or a Play artifact. It has no launcher, components,
+permissions or live routes. It packages the committed Java controller sources
+as a single DEX and signs an API 36-only debug APK with a fresh ephemeral key.
+It does not install or run the APK. It does not replace the first reviewed app
+manifest, verified Gradle wrapper, dependency inventory or on-device testing.
+
+## Preconditions
+
+- An explicitly authorized, preprovisioned Linux x86-64 runner with platform
+  `android-36`, build-tools `36.0.0`, and JDK 17 or 21. Use approved physical SDK
+  and JDK directories and a clean, quiescent checkout of the exact candidate.
+  The probe trusts the provisioned tools and runner, not user- or candidate-supplied
+  SDKs. It performs no downloads, installation or licence acceptance.
+- An empty, owner-only mode `0700` directory outside the checkout on a local
+  filesystem. Do not use a public CI workspace, shared volume or a directory
+  that an artifact uploader scans. The parent path and tools must remain stable
+  and trusted; the advisory lock coordinates only cooperating invocations.
+- The approved package supplied as one ASCII line on standard input from
+  protected automation. Never place its value in command arguments, public CI,
+  shell traces, source, logs or test fixtures. No underlying vault or key is
+  read by the probe. With an unapproved/synthetic input this is only a synthetic
+  test, not a verification of registration. Never guess a private package.
+
+```sh
+android/check-native-debug --sdk "$APPROVED_SDK" --jdk "$APPROVED_JDK" \
+  --output "$PRIVATE_OUTPUT" < "$PROTECTED_PACKAGE_INPUT"
+```
+
+Java 17 syntax is compiled against Android platform classes, not the host Java
+standard library. D8 consumes the matching platform and uses min API 36. D8
+syntax transformation does not backport Java library methods; current cores
+use records and library APIs such as `List.copyOf` and
+`CompletableFuture.failedFuture`. Do not lower the API floor without separate
+linkage and device qualification. Resource linking, DEX packaging, alignment and
+v2 signing use the preinstalled tools, with no Gradle, third-party libraries or
+network clients in the build workflow. The probe invokes no network tools.
+
+An independent readback of the final APK checks the supplied package, diagnostic
+version, SDK bounds, exact debug/backup policy and absence of permissions and
+components. It checks the ZIP allowlist, DEX class definitions derived from the
+compiled sources, alignment and signature against the fresh debug certificate.
+This compares APK contents against the same protected input; it proves assembly
+consistency, not package ownership, release authorization or device behavior.
+The redacted receipt records commit, tool versions, observed hashes of the
+selected tool files and platform JAR, APK digest and counts, not
+the package. **The private APK itself contains the package and must not be shared.**
+The script neither reads a prior signing key nor retains the ephemeral key in
+its result; interrupted scratch may remain private and requires owner cleanup.
+Normal verification failure returns nonzero without exposing tool output or a final pair.
+The two files become visible together under `result/` after verification; no
+power-loss durability or reproducible signing claim is made.
+
+The verifier tests use synthetic, nonexecutable fixtures and no SDK:
+
+```sh
+python3 -B -m unittest discover -s android/native-build -v
+```
+
+The future app launcher agreed with the UI work is fully qualified
+`app.cassist.android.SimulationActivity`; this probe does not add that class or
+register it. Its Java namespace is independent of any injected application ID.
+A reviewed application obtains a separate actual manifest and on-device
+qualification. Release signing, an immutable independently authorized package
+binding, unified versioning, inventory readiness and publication are outside
+this probe. Neither this diagnostic nor a synthetic check qualifies Play Data
+Safety, Android runtime behavior or support below API 36.

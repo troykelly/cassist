@@ -174,6 +174,11 @@ run instrumented tests from that host. Prefer real devices for discovery and
 Cast. Generate the Gradle wrapper with the first Android project, then use
 `./gradlew lint test connectedCheck` with the appropriate SDK and device.
 
+The separate [diagnostic APK check](../android/native-build/README.md) is an
+opt-in packaging probe on a preprovisioned x86-64 runner. It is not an app
+build, a substitute for the Gradle workflow, or release evidence. Scaffold CI
+checks its verifier with synthetic fixtures only, without an SDK or package ID.
+
 ## Home Assistant
 
 `bin/ha-setup` installs isolated environments with uv; the test plugin pins an

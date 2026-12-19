@@ -1,0 +1,314 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Build and read back one diagnostic APK; never install or publish it."""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import struct
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from zipfile import BadZipFile, ZIP_STORED, ZipFile
+
+API = 36
+TOOLS = '36.0.0'
+NAMESPACE = 'app/cassist/android/'
+ROOT = Path(__file__).resolve().parents[2]
+SOURCE = ROOT / 'android/app/src/main/java' / NAMESPACE
+PKG = re.compile(rb'[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+')
+ANDROID = 'http://schemas.android.com/apk/res/android'
+
+
+class Refused(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise Refused(message)
+
+
+def package(data):
+    value = data.removesuffix(b'\n')
+    require(1 <= len(value) <= 255 and PKG.fullmatch(value), 'invalid package input')
+    return value.decode('ascii')
+
+
+def manifest(expected):
+    return (f'<manifest xmlns:android="{ANDROID}" package="{expected}" '
+            'android:versionCode="1" android:versionName="0.0-diagnostic">\n'
+            f'  <uses-sdk android:minSdkVersion="{API}" android:targetSdkVersion="{API}" />\n'
+            '  <application android:debuggable="true" android:allowBackup="false" />\n'
+            '</manifest>\n')
+
+
+def verify_manifest(expected, badging, tree):
+    # The two SDK views inspect the packaged binary XML, not our input text.
+    metadata = [line for line in badging.splitlines() if line.startswith('package:')]
+    require(len(metadata) == 1, 'unexpected APK package metadata')
+    match = re.match(r"package: name='([^']*)' versionCode='1' versionName='0\.0-diagnostic'(?: |$)", metadata[0])
+    require(match and match[1] == expected, 'APK package or diagnostic version mismatch')
+    for field in ('sdkVersion', 'targetSdkVersion'):
+        require([line for line in badging.splitlines() if line.startswith(field + ':')] == [f"{field}:'{API}'"],
+                'APK SDK mismatch')
+    require('application-debuggable' in badging.splitlines(), 'APK is not debug-only')
+
+    nodes = []
+    levels = []
+    android_declared = False
+    for raw in tree.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith('N: '):
+            require(not nodes and not android_declared and re.fullmatch(
+                r'N: android=' + re.escape(ANDROID) + r'(?: \(line=\d+\))?', line),
+                'unexpected APK XML namespace')
+            android_declared = True
+            continue
+        node = re.fullmatch(r'E: ([a-z-]+)(?: \(line=\d+\))?', line)
+        if node:
+            levels.append(len(raw) - len(raw.lstrip()))
+            nodes.append((node[1], {}))
+            continue
+        attr = re.fullmatch(r'A: (.+?)(?:\(0x[0-9a-fA-F]+\))?=(.*)', line)
+        require(attr and nodes and len(raw) - len(raw.lstrip()) > levels[-1], 'unrecognized APK XML tree')
+        name = attr[1]
+        if name.startswith('android:'):
+            require(android_declared, 'undeclared APK XML namespace')
+            name = ANDROID + name[len('android'):]
+        require(name not in nodes[-1][1], 'duplicate APK XML attribute')
+        nodes[-1][1][name] = attr[2]
+    require([name for name, _ in nodes] == ['manifest', 'uses-sdk', 'application'],
+            'APK contains unexpected nodes, permissions or components')
+    require(levels[0] < levels[1] == levels[2], 'unexpected APK manifest nesting')
+    root, sdk, app = (attrs for _, attrs in nodes)
+    require(set(root) <= {'package', 'platformBuildVersionCode', 'platformBuildVersionName',
+                          *(ANDROID + ':' + n for n in ('versionCode', 'versionName', 'compileSdkVersion',
+                                                         'compileSdkVersionCodename'))}
+            and set(sdk) == {ANDROID + ':minSdkVersion', ANDROID + ':targetSdkVersion'}
+            and set(app) == {ANDROID + ':debuggable', ANDROID + ':allowBackup'}, 'unexpected APK attributes')
+    require(root.get('package') in {f'"{expected}"', f'"{expected}" (Raw: "{expected}")'},
+            'APK package mismatch in binary manifest')
+    require(all(value in {str(API), f'(type 0x10)0x{API:x}'} for value in sdk.values()), 'unexpected APK SDK attributes')
+    for name, spellings in (('debuggable', {'true', '(type 0x12)0xffffffff'}),
+                            ('allowBackup', {'false', '(type 0x12)0x0', '(type 0x12)0x00000000'})):
+        require(app[ANDROID + ':' + name] in spellings, 'APK debug or backup policy mismatch')
+
+
+def dex_classes(data):
+    """Read bounded DEX class definitions, not strings that only look like classes."""
+    require(len(data) >= 112 and re.fullmatch(rb'dex\n0[0-9]{2}\0', data[:8]), 'invalid dex header')
+    require(struct.unpack_from('<III', data, 32) == (len(data), 112, 0x12345678), 'invalid dex bounds')
+
+    def table(offset, width):
+        count, start = struct.unpack_from('<II', data, offset)
+        require(0 < count <= 65536 and 112 <= start <= len(data) - count * width, 'invalid dex table')
+        return count, start
+
+    sc, so = table(56, 4)
+    tc, to = table(64, 4)
+    cc, co = table(96, 32)
+
+    def index(at, limit):
+        n, = struct.unpack_from('<I', data, at)
+        require(n < limit, 'invalid dex index')
+        return n
+
+    classes = set()
+    for entry in range(cc):
+        type_idx = index(co + 32 * entry, tc)
+        string_idx = index(to + 4 * type_idx, sc)
+        start, = struct.unpack_from('<I', data, so + 4 * string_idx)
+        require(112 <= start < len(data), 'invalid dex string offset')
+        length = 0
+        for shift in range(0, 35, 7):
+            require(start < len(data), 'invalid dex string size')
+            b = data[start]
+            start += 1
+            length |= (b & 127) << shift
+            if b < 128:
+                break
+        end = start + length
+        descriptor = data[start:end]
+        require(0 < length <= 512 and end < len(data) and data[end] == 0 and
+                re.fullmatch(rb'Lapp/cassist/android/[a-zA-Z0-9_$]+;', descriptor) and descriptor not in classes,
+                'unexpected dex class')
+        classes.add(descriptor)
+    return {d[1:-1].decode('ascii') for d in classes}
+
+
+def verify_inventory(path, originals):
+    with ZipFile(path) as apk:
+        infos = apk.infolist()
+        names = {i.filename for i in infos}
+        require(len(names) == len(infos) and names in ({'AndroidManifest.xml', 'classes.dex'},
+                                                      {'AndroidManifest.xml', 'classes.dex', 'resources.arsc'}),
+                'unexpected APK entries')
+        require(all(not i.flag_bits & 1 and 0 < i.file_size <= 16 * 1024**2 for i in infos), 'invalid APK entry size')
+        classes = dex_classes(apk.read('classes.dex'))
+    require(originals and originals <= classes, 'missing compiled class in dex')
+    # The only additional class definitions allowed are D8-generated helpers
+    # associated with an original class, not arbitrary implementation classes.
+    require(all(any(c.startswith(orig + '$$') for orig in originals) for c in classes - originals),
+            'unexpected dex helper')
+    return len(classes)
+
+
+def verify_signature(text, certificate):
+    lines = text.splitlines()
+    require('Verifies' in lines and 'Number of signers: 1' in lines and
+            'Verified using v2 scheme (APK Signature Scheme v2): true' in lines and
+            [line for line in lines if re.match(r'Signer #\d+ certificate SHA-256 digest:', line)] ==
+            [f'Signer #1 certificate SHA-256 digest: {certificate}'], 'APK debug signature mismatch')
+
+
+def directory(path):
+    require(path.is_absolute() and path.resolve(strict=True) == path and path.is_dir(),
+            'explicit canonical tool and output directories required')
+    return path
+
+
+def sha256(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def build(args, expected):
+    require(os.uname().machine == 'x86_64', 'this diagnostic requires preprovisioned Linux x86-64 tools')
+    sdk, jdk, output = map(directory, (args.sdk, args.jdk, args.output))
+    require(not output.is_relative_to(ROOT), 'output must be outside the checkout')
+    info = output.stat()
+    require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700, 'private output directory required')
+    platform = sdk / 'platforms' / f'android-{API}' / 'android.jar'
+    tools = sdk / 'build-tools' / TOOLS
+    executables = {n: parent / n for parent, names in ((jdk / 'bin', ('java', 'javac', 'keytool')),
+                                                       (tools, ('aapt2', 'd8', 'zipalign', 'apksigner')))
+                   for n in names}
+    require(platform.is_file() and all(p.is_file() and os.access(p, os.X_OK) for p in executables.values()),
+            'required preinstalled Android platform, tools or JDK unavailable')
+    toolchain_inputs = {**executables, 'android.jar': platform, 'd8.jar': tools / 'lib/d8.jar',
+                        'apksigner.jar': tools / 'lib/apksigner.jar'}
+    require(all(p.is_file() for p in toolchain_inputs.values()), 'preinstalled SDK tool inputs unavailable')
+    toolchain_digests = {name: sha256(path) for name, path in toolchain_inputs.items()}
+
+    lock = os.open(output, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(not any(output.iterdir()), 'output directory must be empty')
+        with TemporaryDirectory(prefix='.diagnostic-', dir=output) as tmp:
+            work = Path(tmp)
+            env = {'PATH': f'{jdk}/bin:/usr/bin:/bin', 'JAVA_HOME': str(jdk), 'HOME': tmp,
+                   'TMPDIR': tmp, 'LANG': 'C', 'LC_ALL': 'C', 'GIT_OPTIONAL_LOCKS': '0'}
+
+            def invoke(program, *argv, phase, extra=None):
+                result = subprocess.run((str(executables.get(program, program)), *map(str, argv)), cwd=ROOT,
+                                        env=env | (extra or {}), stdin=subprocess.DEVNULL, capture_output=True,
+                                        timeout=120, check=False)
+                require(result.returncode == 0, f'{phase} failed')
+                return result.stdout.decode('utf-8', 'strict')
+
+            def candidate():
+                require(not invoke('/usr/bin/git', 'status', '--porcelain', '--untracked-files=all', phase='source check'),
+                        'diagnostic requires a clean committed checkout')
+                return invoke('/usr/bin/git', 'rev-parse', 'HEAD', phase='source check').strip()
+
+            commit = candidate()
+            jdk_version = invoke('javac', '-version', phase='JDK check').strip()
+            require(re.fullmatch(r'javac (?:17|21)(?:\.[0-9]+)*(?:[-+][a-zA-Z0-9.-]+)?', jdk_version),
+                    'JDK must be Java 17 or 21')
+            sources = sorted(SOURCE.glob('*.java'))
+            tracked = invoke('/usr/bin/git', 'ls-files', '--', SOURCE.relative_to(ROOT), phase='source inventory').splitlines()
+            require(sources and [str(p.relative_to(ROOT)) for p in sources] == sorted(tracked) and
+                    all(p.is_file() and p.resolve(strict=True) == p for p in sources), 'unexpected Java source inventory')
+            xml, classes, dex, jar = (work / n for n in ('AndroidManifest.xml', 'classes', 'dex', 'classes.jar'))
+            xml.write_text(manifest(expected), encoding='ascii')
+            classes.mkdir()
+            dex.mkdir()
+            invoke('javac', '-source', 17, '-target', 17, '--system', 'none', '-proc:none', '-encoding', 'UTF-8',
+                   '-classpath', platform, '-d', classes, *sources, phase='Android Java compilation')
+            originals = set()
+            with ZipFile(jar, 'x') as packed:
+                for compiled in sorted(classes.glob('**/*.class')):
+                    rel = compiled.relative_to(classes).as_posix()
+                    require(rel.startswith(NAMESPACE), 'unexpected compiled namespace')
+                    originals.add(rel.removesuffix('.class'))
+                    packed.write(compiled, rel)
+            require(originals, 'no compiled classes')
+            invoke('d8', '--debug', '--min-api', API, '--lib', platform, '--output', dex, jar, phase='Android dexing')
+            require({p.name for p in dex.iterdir()} == {'classes.dex'}, 'unexpected dex output')
+            unsigned, aligned, result = (work / n for n in ('unsigned.apk', 'aligned.apk', 'result'))
+            result.mkdir(mode=0o700)
+            apk, keystore, certificate = result / 'diagnostic.apk', work / 'ephemeral.p12', work / 'certificate.der'
+            invoke('aapt2', 'link', '-I', platform, '--manifest', xml, '-o', unsigned, phase='Android manifest link')
+            with ZipFile(unsigned, 'a', compression=ZIP_STORED) as assembled:
+                assembled.write(dex / 'classes.dex', 'classes.dex')
+            invoke('zipalign', '-f', '4', unsigned, aligned, phase='APK alignment')
+
+            # Fresh per-invocation debug key under scratch; never resolve user keys.
+            credential = {'CASSIST_EPHEMERAL_PASS': secrets.token_hex(24)}
+            invoke('keytool', '-genkeypair', '-alias', 'diagnostic', '-keyalg', 'RSA', '-keysize', 2048,
+                   '-validity', 7, '-dname', 'CN=Cassist Diagnostic', '-storetype', 'PKCS12', '-keystore', keystore,
+                   '-storepass:env', 'CASSIST_EPHEMERAL_PASS', phase='ephemeral debug key', extra=credential)
+            invoke('keytool', '-exportcert', '-alias', 'diagnostic', '-keystore', keystore, '-file', certificate,
+                   '-storepass:env', 'CASSIST_EPHEMERAL_PASS', phase='debug certificate extraction', extra=credential)
+            invoke('apksigner', 'sign', '--ks', keystore, '--ks-key-alias', 'diagnostic', '--ks-pass',
+                   'env:CASSIST_EPHEMERAL_PASS', '--min-sdk-version', API, '--v1-signing-enabled', 'false',
+                   '--v2-signing-enabled', 'true', '--v3-signing-enabled', 'false', '--v4-signing-enabled', 'false',
+                   '--out', apk, aligned, phase='APK debug signing', extra=credential)
+            invoke('zipalign', '-c', '4', apk, phase='signed APK alignment check')
+            verify_signature(invoke('apksigner', 'verify', '--min-sdk-version', API, '--verbose', '--print-certs', apk,
+                                    phase='APK signature verification'), sha256(certificate))
+            verify_manifest(expected, invoke('aapt2', 'dump', 'badging', apk, phase='APK metadata verification'),
+                            invoke('aapt2', 'dump', 'xmltree', '--file', 'AndroidManifest.xml', apk,
+                                   phase='APK binary manifest verification'))
+            count = verify_inventory(apk, originals)
+            with ZipFile(apk) as packaged:
+                has_resources = 'resources.arsc' in packaged.namelist()
+            if has_resources:
+                resource_dump = invoke('aapt2', 'dump', 'resources', apk, phase='APK resource verification')
+                require(not re.search(r'^\s*(?:type|resource)\s', resource_dump, re.MULTILINE),
+                        'unexpected APK resources')
+            require(candidate() == commit, 'diagnostic source changed during build')
+            require({name: sha256(path) for name, path in toolchain_inputs.items()} == toolchain_digests,
+                    'diagnostic tool inputs changed during build')
+            digest = sha256(apk)
+            (result / 'receipt.json').write_text(json.dumps({
+                'schema': 1, 'purpose': 'launcher-free-diagnostic-only', 'commit': commit, 'api': API,
+                'build_tools': TOOLS, 'jdk': jdk_version, 'apk_sha256': digest, 'package_matches_input': True,
+                'signer': 'ephemeral-debug-v2', 'dex_classes': count, 'permissions': 0, 'components': 0,
+                'observed_tool_sha256': toolchain_digests,
+            }, sort_keys=True) + '\n', encoding='ascii')
+            result.rename(output / 'result')
+    finally:
+        os.close(lock)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('sdk', 'jdk', 'output'):
+        parser.add_argument('--' + name, type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        os.umask(0o077)
+        # A pipe or protected redirection; never ask for or echo interactive input.
+        require(not sys.stdin.isatty(), 'authorized package input required on stdin')
+        build(args, package(sys.stdin.buffer.read(257)))
+    except Refused as exc:
+        print(f'diagnostic refused: {exc}', file=sys.stderr)
+        return 1
+    except (OSError, ValueError, subprocess.SubprocessError, BadZipFile, EOFError, struct.error):
+        # Exceptions and SDK diagnostics can include the protected package or paths.
+        print('diagnostic refused: tool, filesystem or format failure', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
