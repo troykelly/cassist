@@ -13,15 +13,15 @@ const encode = value => btoa(String.fromCharCode(...new TextEncoder().encode(JSO
 const bytes64 = bytes=>btoa(String.fromCharCode(...new Uint8Array(bytes))).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'');
 const browser='A'.repeat(43), otherBrowser='B'.repeat(43);
 
-export async function exercisePortalOidc() {
+export async function exercisePortalOidc(compose) {
   const key = await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
   const jwk = {...await crypto.subtle.exportKey('jwk',key.publicKey),kid:'synthetic',alg:'ES256',use:'sig'};
   const baseline=Date.now();
   function fixture(mode='valid') {
-    let now=baseline, nonce;
+    let now=baseline, nonce, challenge;
     const records=new Map(), counts={discovery:0,token:0,jwks:0,put:0,take:0};
     const equalScope = (a,b)=>JSON.stringify(a)===JSON.stringify(b);
-    const adapter=createPortalOidc(config,{clock:()=>now,
+    const ports={clock:()=>now,
       put(tx) {counts.put++;if (records.has(tx.state)) return false;records.set(tx.state,tx);return true;},
       take({scope,browser,state,now:checked}) {
         counts.take++;
@@ -55,6 +55,7 @@ export async function exercisePortalOidc() {
         const body=new URLSearchParams(opts.body);
         check(body.get('redirect_uri')===redirect && body.get('grant_type')==='authorization_code' &&
           body.get('code')==='synthetic-code' && body.get('code_verifier')?.length===43);
+        check(bytes64(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(body.get('code_verifier'))))===challenge);
         const claims={iss:issuer,sub:'synthetic-sub',aud:'portal',iat:Math.floor(baseline/1000),exp:Math.floor(baseline/1000)+120,nonce};
         if (mode==='nonce') claims.nonce='wrong';
         if (mode==='aud') claims.aud='other-client';
@@ -67,11 +68,14 @@ export async function exercisePortalOidc() {
         const valid = await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},key.publicKey,signature,new TextEncoder().encode(input));
         check(valid===(mode!=='signature'));
         return Response.json({access_token:'synthetic-access-token',token_type:'Bearer',id_token:`${input}.${bytes64(signature)}`});
-      }});
-    return {adapter,counts,records,advance(){now+=300001;},async initiate(){
-      const url=await adapter.begin(browser);
+      }};
+    const request = overrides => createPortalOidc(config,{...ports,...overrides});
+    const adapter=request();
+    return {adapter,request,counts,records,baseline,advance(ms=300001){now+=ms;},clock:ports.clock,async initiate(client=adapter){
+      const url=await client.begin(browser);
       if (url===null) return null;
       const u=new URL(url);nonce=u.searchParams.get('nonce');
+      challenge=u.searchParams.get('code_challenge');
       check(u.origin+u.pathname===config.authorization && u.searchParams.get('scope')==='openid' &&
         u.searchParams.get('client_id')==='portal' && u.searchParams.get('code_challenge_method')==='S256' &&
         u.searchParams.get('redirect_uri')===redirect && u.searchParams.get('response_type')==='code');
@@ -80,6 +84,7 @@ export async function exercisePortalOidc() {
       return `${redirect}?state=${state}&code=synthetic-code`;
     }};
   }
+  if (compose !== undefined) return compose({fixture,browser,otherBrowser});
   const disabled=createPortalOidc({},new Proxy({}, {get(){throw Error('disabled touched ports');}}));
   check(await disabled.begin(browser)===null && await disabled.complete('',browser)===null);
   const good=fixture(), callback=await good.initiate();

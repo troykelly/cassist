@@ -18,10 +18,12 @@ assert.equal(execFileSync(binary,['--version'],{env,encoding:'utf8',timeout:3000
 const root=join(artifacts,'portal-fixture');
 await mkdir(root,{mode:0o700});
 const embedded=[];
+const staged=[];
 async function put(file,bytes,embed=false) {
   await mkdir(dirname(join(root,file)),{recursive:true});
   await writeFile(join(root,file),bytes,{flag:'wx',mode:0o400});
   if (embed) embedded.push(file);
+  if (file.endsWith('.mjs') || file.endsWith('.js')) staged.push(join(root,file));
 }
 const decoder=new TextDecoder('utf-8',{fatal:true});
 const exact={
@@ -83,6 +85,23 @@ await put(transaction,link(transaction,await readFile(new URL(transaction,import
 await put(transactionExercise,link(transactionExercise,await readFile(new URL(transactionExercise,import.meta.url)),{}),true);
 await put(app,link(app,await readFile(new URL(app,import.meta.url)),{'openid-client':aliases['openid-client']}),true);
 await put(exercise,link(exercise,await readFile(new URL(exercise,import.meta.url)),{}),true);
+// The test-only SQLite composition must not enter the workerd module list.
+const composition='portal-composition.test.mjs';
+for (const file of ['login-replay.mjs',composition]) await put(file,await readFile(new URL(file,import.meta.url)));
+const node=await realpath(process.execPath);
+const preflight=`if (!/^26\\.15\\.[01]$/.test(process.versions.node) || Object.keys(process.env).length ||
+  !process.allowedNodeEnvironmentFlags.has('--allow-net') || !process.permission ||
+  ['net','child','worker','fs.write','addons'].some(scope=>process.permission.has(scope)))
+  throw Error('unqualified offline Node fixture');`;
+let compositionOutput;
+try {
+  compositionOutput=execFileSync(node,['--permission','--test-reporter=tap',...staged.map(path=>`--allow-fs-read=${path}`),
+    `--import=data:text/javascript,${encodeURIComponent(preflight)}`,join(root,composition)],
+  {cwd:root,env:{},stdio:['ignore','pipe','pipe'],encoding:'utf8',timeout:5000,maxBuffer:8192});
+} catch { throw Error('offline Node portal composition failed'); }
+assert.ok(/^# tests 1$/m.test(compositionOutput) && /^# pass 1$/m.test(compositionOutput),
+  'offline Node portal composition missing pass');
+console.log('portal Node SQLite composition: 1/1');
 await put('fixture.mjs',`import {exercisePortalOidc} from './${exercise}';
 export default {async fetch(request) {
   if (request.method!=='POST' || new URL(request.url).pathname!=='/exercise') return new Response(null,{status:404});
