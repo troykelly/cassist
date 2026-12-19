@@ -28,7 +28,7 @@ final class DirectLocalSession implements AutoCloseable {
     static final class Authority { private Authority() {} }
     static final class Selection { private Selection() {} }
 
-    private record Paired(URI origin, String pin, String bearer, String instance) {
+    private record Paired(LocalOrigin origin, String pin, String bearer, String instance) {
         Paired {
             Objects.requireNonNull(origin);
             Objects.requireNonNull(pin);
@@ -37,13 +37,6 @@ final class DirectLocalSession implements AutoCloseable {
                     !Objects.requireNonNull(bearer).matches("[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]") ||
                     !instance.matches("[A-Za-z0-9_-]{1,64}"))
                 throw new IllegalArgumentException("Invalid paired authority");
-            String host = origin.getHost();
-            if (!"https".equals(origin.getScheme()) || host == null || origin.getRawUserInfo() != null ||
-                    origin.getRawQuery() != null || origin.getRawFragment() != null || !origin.getRawPath().isEmpty() ||
-                    origin.getPort() < 1 || origin.getPort() > 65535 ||
-                    !origin.getRawAuthority().equals(host + ":" + origin.getPort()) ||
-                    !host.matches("[A-Za-z0-9.-]+|\\[[0-9a-fA-F:.]+\\]"))
-                throw new IllegalArgumentException("Invalid paired origin");
         }
     }
 
@@ -126,7 +119,7 @@ final class DirectLocalSession implements AutoCloseable {
 
     private synchronized Transition<Authority> acceptPairing(Authority expected, URI origin, String pin, String bearer, String instance) {
         if (closed || authority != expected) return new Transition<>(null, null);
-        var next = new Paired(origin, pin, bearer, instance);
+        var next = new Paired(LocalOrigin.parse(origin), pin, bearer, instance);
         if (authority != null && (!authorityOrigin.equals(origin) || !authorityInstance.equals(instance))) return new Transition<>(null, null);
         // An authority change must not transfer reconciliation to another pin.
         boolean newPin = authority != null && !Objects.equals(pin, authorityPin);
@@ -156,6 +149,7 @@ final class DirectLocalSession implements AutoCloseable {
     private synchronized Transition<Selection> bind(Authority expected, Selection previous, Binding next) {
         if (closed || expected == null || expected != authority || paired == null || previous != selection) return new Transition<>(null, null);
         Objects.requireNonNull(next);
+        paired.origin().requireAddress(next.address());
         var old = retire();
         publish(Stage.IDLE);
         binding = next;
@@ -313,9 +307,9 @@ final class DirectLocalSession implements AutoCloseable {
         var terminal = Stage.UNAVAILABLE;
         java.util.concurrent.ScheduledFuture<?> setup = null;
         try {
-            URI origin = paired.origin();
-            boolean echo = attempt.socket.open(binding.network(), binding.address(), origin.getHost(),
-                    origin.getRawAuthority(), origin.getPort(), paired.pin(), paired.bearer(), true, () -> {
+            LocalOrigin origin = paired.origin();
+            boolean echo = attempt.socket.open(binding.network(), binding.address(), origin.host(),
+                    origin.authority(), origin.port(), paired.pin(), paired.bearer(), true, () -> {
                         synchronized (this) {
                             route.probeCompleted(attempt.lease, ConnectionRoutePolicy.Probe.VERIFIED);
                             requirePhase(attempt, ConnectionRoutePolicy.Phase.CONNECT);
