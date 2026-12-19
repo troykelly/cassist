@@ -154,6 +154,11 @@ is never retried; abort is not evidence of rollback, and any unacknowledged
 committed session remains the authority's responsibility. The offline tests
 do not qualify production cancellation, clock suspension or storage fencing.
 
+The separate [effective-edge admission decision](../../docs/portal-edge-admission.md)
+describes an inactive private composition interface for a platform-visible
+serialized URL. It never substitutes that URL for the raw-target contract;
+no Cloudflare attachment or deployment proof is implemented.
+
 The offline HTTP composition exercises real OIDC, sealed transactions and
 SQLite replay through Fetch requests with a synthetic issuer and the
 [private local SQLite session proof](portal-session.md). It verifies same-envelope
