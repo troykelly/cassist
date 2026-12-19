@@ -89,12 +89,30 @@ const config :Workerd.Config = (
   sockets = [(name = "http", address = "127.0.0.1:0", http = (), service = "fixture")]);`);
 
 const child=spawn(binary,['serve','--experimental','--control-fd','1','fixture.capnp'],{cwd:root,env,stdio:['ignore','pipe','pipe']});
-// Drain stderr without exposing library/transport errors or synthetic payloads.
-child.stderr.resume();
-const exit=new Promise(resolve=>{
-  child.once('error',()=>resolve('spawn error'));
-  child.once('exit',(code,signal)=>resolve(`exit ${code ?? signal}`));
+// Drain all stderr, but keep only a bounded private startup sample. Report
+// allowlisted categories, never raw diagnostics or protocol payloads.
+const stderr=Buffer.alloc(16*1024);
+let sampled=0;
+child.stderr.on('data',chunk=>{
+  const n=Math.min(chunk.length,stderr.length-sampled);
+  if (n>0) {chunk.copy(stderr,sampled,0,n);sampled+=n;}
 });
+const exit=new Promise(resolve=>{
+  child.once('error',()=>resolve({spawnError:true}));
+  child.once('exit',(code,signal)=>resolve({code,signal}));
+});
+const closed=new Promise(resolve=>child.once('close',resolve));
+function startupDiagnostic(status={}) {
+  const text=stderr.toString('utf8',0,sampled);
+  const categories=[
+    ['module-resolution',/module (?:not found|not defined|not registered)|cannot find module|no such module|failed to resolve/i],
+    ['config',/config|capnp|parse error/i],
+    ['compatibility',/compatibility (?:date|flag)|unsupported compatibility/i],
+    ['bind',/address already in use|bind.*fail|listen.*fail/i],
+  ].filter(([,re])=>re.test(text)).map(([category])=>category);
+  const signal=['SIGTERM','SIGKILL','SIGABRT','SIGSEGV','SIGINT'].includes(status.signal)?status.signal:'none';
+  console.error(`portal native startup status=${Number.isInteger(status.code)?status.code:'none'} signal=${signal} category=${status.spawnError?'spawn':categories.join(',')||'unknown'} stderr_sample_bytes=${sampled}`);
+}
 const ready=new Promise((resolve,reject)=>{
   let line='';
   child.stdout.on('data',bytes=>{
@@ -111,7 +129,14 @@ const ready=new Promise((resolve,reject)=>{
 });
 const timeout=(ms,label)=>new Promise((_,reject)=>AbortSignal.timeout(ms).addEventListener('abort',()=>reject(Error(label)),{once:true}));
 try {
-  const port=await Promise.race([ready,timeout(5000,'portal listener readiness timeout'),exit.then(s=>{throw Error(`portal listener ${s}`);})]);
+  let status,port;
+  try {
+    port=await Promise.race([ready,timeout(5000,'portal listener readiness timeout'),exit.then(async result=>{
+      status=result;
+      await Promise.race([closed,timeout(1000,'portal diagnostic close timeout')]);
+      throw Error('portal listener exited before readiness');
+    })]);
+  } catch (error) {startupDiagnostic(status);throw error;}
   const response=await fetch(`http://127.0.0.1:${port}/exercise`,{method:'POST',redirect:'error',signal:AbortSignal.timeout(15000)});
   assert.equal(response.status,200,'portal native exercise');
   const reader=response.body.getReader();
