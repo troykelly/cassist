@@ -120,7 +120,9 @@ export function bindPortalRawPairActions(config,ports,install) {
         const result=await run(()=>action(Object.freeze({browser:incoming[names.browser],sessionId:incoming[names.session]}),context));
         if (result==='invalid' || result===(kind==='status'?'current':'revoked')) outcome=result;
       } catch { /* A timeout or uncertain result is unavailable, not invalid. */ }
-      report(kind,outcome);
+      // Do not await an accidental asynchronous observer, or let its failure
+      // escape as an unhandled rejection. It cannot change the response.
+      void Promise.resolve(report(kind,outcome)).catch(()=>{});
       return done();
     } catch { return done(); }
     finally {clearTimeout(timer);controller?.abort();}

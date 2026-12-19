@@ -110,6 +110,15 @@ test('private outcomes normalize wrong, rejected, late and stalled actions witho
   const throwing=pairSetup();
   await cleanPairResponse(await throwing.handle(request(path,'POST',headers),path,()=>{throw Error('private observer fault');}));
   assert.deepEqual(throwing.calls,['status']);
+  const mistaken=pairSetup();
+  let rejectObserver,observations=0;
+  await cleanPairResponse(await mistaken.handle(request(path,'POST',headers),path,()=>{
+    observations++;
+    return new Promise((_,reject)=>{rejectObserver=reject;});
+  }));
+  rejectObserver(Error('asynchronous observer fault'));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(observations,1);assert.deepEqual(mistaken.calls,['status']);
 });
 
 test('private observers belong to each request despite reversed completion',async()=>{

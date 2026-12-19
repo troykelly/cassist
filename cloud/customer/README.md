@@ -165,10 +165,15 @@ explicit registration and an installer. Only exact `POST /_auth/status` and
 `POST /_auth/logout` with the configured Origin, an empty bounded form and
 canonical browser/session cookies can call their fixed local authority ports.
 No login, callback or effective-edge route recognizes these actions. The raw
-ingress must preserve original target and must not supply request scope from
-HTTP input. The installer supplies a bounded synchronous request-local outcome
-observer (not a shared last-result store); the observer receives only action
-and normalized local outcome, never the pair or raw request. Rejects invoke no
+installer must dispatch only these two exact targets and preserve the original
+target. It must not supply request scope from HTTP input. The browser CSRF
+boundary requires exact Origin and the existing SameSite=Lax cookies. It does
+not distinguish a top-level navigation from same-origin script or defend
+against compromised same-origin code. The installer supplies a bounded
+synchronous request-local outcome observer (not a shared last-result store).
+The observer receives only action and normalized local outcome, never the pair
+or raw request. An accidental promise rejection is discarded without awaiting
+it or retrying the action; asynchronous observers are not supported. Rejects invoke no
 authority or observer. An admitted action invokes exactly one port; late,
 unknown or uncertain results report unavailable, never retry. Outcomes do not
 change response status, headers, body or target: every invocation returns the
