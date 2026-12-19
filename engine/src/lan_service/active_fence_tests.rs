@@ -18,6 +18,60 @@ fn service() -> LocalService {
     .unwrap()
 }
 
+#[test]
+fn stopped_run_closes_its_queued_listener_connection() {
+    use std::{io::Read, net::TcpStream};
+
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let deadline = Duration::from_secs(3);
+    // No worker has started, and we have not duplicated the listener. The
+    // established client belongs to this listener's kernel accept queue.
+    let mut queued = TcpStream::connect_timeout(&address, deadline).unwrap();
+    queued.set_read_timeout(Some(deadline)).unwrap();
+    let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let key = PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()).into();
+    let (identity, tls) = Identity::configure(
+        address,
+        &format!("https://{address}"),
+        certificate.cert.into(),
+        &key,
+    )
+    .unwrap();
+    let output_wake = Arc::new(Notify::new());
+    let mut authority = ClockSample::now().and_then(LanAuthority::start).unwrap();
+    authority.set_output_notify(Arc::clone(&output_wake));
+    let state = Arc::new(State {
+        identity,
+        instance: URL_SAFE_NO_PAD.encode([0; 16]),
+        sessions: None,
+        library: None,
+        authority: Mutex::new(authority),
+        output_wake,
+        app: ws::Registry::default(),
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let listener = {
+        let _entered = runtime.enter();
+        tokio::net::TcpListener::from_std(listener).unwrap()
+    };
+    let (stop, signal) = oneshot::channel();
+    stop.send(()).unwrap();
+    // run's biased select checks stop before accept. Exercise its real
+    // listener release and keep the runtime alive through the observation.
+    runtime.block_on(run(listener, tls, state, signal)).unwrap();
+    match queued.read(&mut [0]) {
+        Ok(0) => (),
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => (),
+        outcome => panic!("stopped run retained its queued connection: {outcome:?}"),
+    }
+}
+
 fn acl() -> AccessList {
     AccessList::new(&["target"], &["source"], &["graph"], &[]).unwrap()
 }
