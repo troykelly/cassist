@@ -165,6 +165,45 @@ class DebugApk(unittest.TestCase):
             self.assertTrue(build.call_args.args[0].synthetic)
             self.assertEqual(build.call_args.args[1], PACKAGE)
 
+    def test_sdk_core_inventory_and_byte_provenance(self):
+        name = 'java/lang/Object.class'
+        obj = b'\xca\xfe\xba\xbe\x00\x00\x00\x3d'
+        with TemporaryDirectory() as prefix:
+            root = Path(prefix)
+            core = root / 'core.jar'
+            with ZipFile(core, 'w') as fixture:
+                fixture.writestr(name, obj)
+                fixture.writestr('javax/net/SocketFactory.class', obj)
+                fixture.writestr('META-INF/MANIFEST.MF', b'ignored nonclass entry')
+            names = d.sdk_core_classes(core)
+            self.assertEqual(names, {name, 'javax/net/SocketFactory.class'})
+            self.assertEqual(d.module_descriptor(names),
+                             'module java.base {\n    exports java.lang;\n    exports javax.net;\n}\n')
+            for entry in names:
+                path = root / 'java.base' / entry
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(obj)
+            d.verify_system_classes(core, root, names)
+            (root / 'java.base' / name).write_bytes(obj[:-1] + b'\x3c')
+            with self.assertRaises(d.Refused):
+                d.verify_system_classes(core, root, names)
+            for invalid_name in ('../outside.class', 'java/lang/s;exports.class', 'module-info.class'):
+                with ZipFile(core, 'w') as fixture:
+                    fixture.writestr(name, obj)
+                    fixture.writestr(invalid_name, obj)
+                with self.assertRaises(d.Refused):
+                    d.sdk_core_classes(core)
+
+    def test_system_inventory_rejects_host_fallback_and_extra_entries(self):
+        names = {'java/lang/Object.class'}
+        listing = 'jimage: /synthetic/location\n\nModule: java.base\n    java/lang/Object.class\n    module-info.class\n'
+        d.verify_system_inventory(listing, names)
+        for invalid in (listing.replace('Object.class', 'Record.class'),
+                        listing + '    java/lang/Object.class\n', listing + 'Module: java.logging\n',
+                        listing + '    META-INF/arbitrary\n', listing.removeprefix('jimage: /synthetic/location\n')):
+            with self.assertRaises(d.Refused):
+                d.verify_system_inventory(invalid, names)
+
     def test_readback_requires_both_views_and_strict_debug_policy(self):
         d.verify_manifest(PACKAGE, B, T)
         d.verify_manifest(PACKAGE, B, T.replace(P + ':', 'android:'))

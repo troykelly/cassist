@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import secrets
 import select
+import shutil
 import stat
 import struct
 import subprocess
@@ -28,6 +29,9 @@ PKG = re.compile(rb'[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+')
 ANDROID = 'http://schemas.android.com/apk/res/android'
 SYNTHETIC = 'example.synthetic.diagnostic'
 DIAGNOSTIC_LIMIT = 64 * 1024
+CORE_LIMIT = 64 * 1024**2
+IMAGE_RESERVE = 512 * 1024**2
+_CORE_CLASS = re.compile(r'(?:[A-Za-z_$][A-Za-z0-9_$]*/)+[A-Za-z0-9_$-]+\.class')
 _JAVAC_DIAGNOSTIC = re.compile(rb'(?:[^:\r\n]+\.java:[1-9][0-9]*:[1-9][0-9]*: )?'
                                rb'(compiler\.err\.[a-z.]+)(?:: (.*))?')
 _JAVAC_CODES = {
@@ -327,6 +331,92 @@ def sha256(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def sdk_core_classes(path):
+    require(0 < path.stat().st_size <= CORE_LIMIT, 'Android core archive size outside bounds')
+    with ZipFile(path) as archive:
+        entries = archive.infolist()
+        require(0 < len(entries) <= 20_000 and sum(e.file_size for e in entries) <= CORE_LIMIT,
+                'Android core archive inventory exceeds bounds')
+        classes = [e for e in entries if e.filename.endswith('.class')]
+        names = {e.filename for e in classes}
+        require(len(names) == len(classes) and 'java/lang/Object.class' in names and
+                all(_CORE_CLASS.fullmatch(e.filename) and not e.flag_bits & 1 and
+                    8 <= e.file_size <= 1024**2 for e in classes), 'unexpected Android core class inventory')
+        return names
+
+
+def module_descriptor(names):
+    packages = sorted({name.rpartition('/')[0].replace('/', '.') for name in names})
+    return 'module java.base {\n' + ''.join(f'    exports {p};\n' for p in packages) + '}\n'
+
+
+def verify_system_inventory(text, expected):
+    modules = []
+    classes = []
+    header = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith('jimage: ') and not header and not modules:
+            header = True
+        elif line.startswith('Module: '):
+            modules.append(line.removeprefix('Module: '))
+            require(modules == ['java.base'], 'unexpected Android system image module')
+        else:
+            require(modules == ['java.base'] and (_CORE_CLASS.fullmatch(line) or line == 'module-info.class'),
+                    'unexpected Android system image entry')
+            classes.append(line)
+    require(header and modules == ['java.base'] and len(classes) == len(expected) + 1 and
+            set(classes) == expected | {'module-info.class'}, 'Android system image class inventory mismatch')
+
+
+def verify_system_classes(core, extracted, names):
+    base = extracted / 'java.base'
+    with ZipFile(core) as source:
+        for name in names:
+            path = base / name
+            require(path.is_file() and path.stat().st_size == source.getinfo(name).file_size and
+                    path.read_bytes() == source.read(name), 'Android system image class differs from SDK input')
+
+
+def make_system_image(work, core, jrt, jdk_version, invoke):
+    require(shutil.disk_usage(work).free >= IMAGE_RESERVE, 'insufficient Android image scratch space')
+    names = sdk_core_classes(core)
+    descriptor = work / 'module-info.java'
+    descriptor.write_text(module_descriptor(names), encoding='ascii')
+    invoke('javac', '--system', 'none', '--patch-module', f'java.base={core}', '-proc:none', '-d', work,
+           descriptor, phase='Android system module descriptor')
+    modular, jmods, image = (work / name for name in ('android-core.jar', 'android-jmods', 'android-system'))
+    with ZipFile(core) as source, ZipFile(modular, 'x', compression=ZIP_STORED) as output:
+        output.write(work / 'module-info.class', 'module-info.class')
+        for name in sorted(names):
+            content = source.read(name)
+            require(content.startswith(b'\xca\xfe\xba\xbe'), 'invalid Android core class bytes')
+            output.writestr(name, content)
+    jmods.mkdir()
+    jmod = jmods / 'java.base.jmod'
+    major = re.match(r'javac (17|21)', jdk_version)[1]
+    invoke('jmod', 'create', '--module-version', major, '--target-platform', 'android', '--class-path', modular,
+           jmod, phase='Android system jmod')
+    require(jmod.is_file() and 0 < jmod.stat().st_size <= CORE_LIMIT, 'unexpected Android jmod output')
+    description = invoke('jmod', 'describe', jmod, phase='Android system jmod verification')
+    require(description.splitlines()[:1] == [f'java.base@{major}'], 'unexpected Android jmod descriptor')
+    invoke('jlink', '--module-path', jmods, '--add-modules', 'java.base', '--output', image,
+           '--disable-plugin', 'system-modules', phase='Android system image link')
+    modules = image / 'lib/modules'
+    require(modules.is_file() and 0 < modules.stat().st_size <= CORE_LIMIT, 'unexpected Android image size')
+    listing = invoke('jimage', 'list', modules, phase='Android system image inventory')
+    verify_system_inventory(listing, names)
+    extracted = work / 'android-image-verification'
+    invoke('jimage', 'extract', '--dir', extracted, modules, phase='Android system image class extraction')
+    verify_system_classes(core, extracted, names)
+    # jrt-fs is the compiler's reader for the image, not a platform module.
+    shutil.copyfile(jrt, image / 'lib/jrt-fs.jar')
+    require(sha256(jrt) == sha256(image / 'lib/jrt-fs.jar'), 'Android system image reader mismatch')
+    return image, sha256(modules), len(names)
+
+
 def build(args, expected):
     require(os.uname().machine == 'x86_64', 'this diagnostic requires preprovisioned Linux x86-64 tools')
     sdk, jdk, output = map(directory, (args.sdk, args.jdk, args.output))
@@ -334,15 +424,20 @@ def build(args, expected):
     info = output.stat()
     require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700, 'private output directory required')
     platform = sdk / 'platforms' / f'android-{API}' / 'android.jar'
+    core = platform.with_name('core-for-system-modules.jar')
+    jrt = jdk / 'lib/jrt-fs.jar'
     tools = sdk / 'build-tools' / TOOLS
-    executables = {n: parent / n for parent, names in ((jdk / 'bin', ('java', 'javac', 'keytool')),
+    executables = {n: parent / n for parent, names in ((jdk / 'bin', ('java', 'javac', 'keytool', 'jmod', 'jlink', 'jimage')),
                                                        (tools, ('aapt2', 'd8', 'zipalign', 'apksigner')))
                    for n in names}
     require(platform.is_file() and all(p.is_file() and os.access(p, os.X_OK) for p in executables.values()),
             'required preinstalled Android platform, tools or JDK unavailable')
     toolchain_inputs = {**executables, 'android.jar': platform, 'd8.jar': tools / 'lib/d8.jar',
-                        'apksigner.jar': tools / 'lib/apksigner.jar'}
+                        'apksigner.jar': tools / 'lib/apksigner.jar', 'core-for-system-modules.jar': core,
+                        'jrt-fs.jar': jrt}
     require(all(p.is_file() for p in toolchain_inputs.values()), 'preinstalled SDK tool inputs unavailable')
+    require(0 < core.stat().st_size <= CORE_LIMIT and 0 < jrt.stat().st_size <= CORE_LIMIT,
+            'Android system image inputs exceed bounds')
     toolchain_digests = {name: sha256(path) for name, path in toolchain_inputs.items()}
 
     lock = os.open(output, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
@@ -370,6 +465,7 @@ def build(args, expected):
             jdk_version = invoke('javac', '-version', phase='JDK check').strip()
             require(re.fullmatch(r'javac (?:17|21)(?:\.[0-9]+)*(?:[-+][a-zA-Z0-9.-]+)?', jdk_version),
                     'JDK must be Java 17 or 21')
+            image, image_digest, core_count = make_system_image(work, core, jrt, jdk_version, invoke)
             sources = sorted(SOURCE.glob('*.java'))
             tracked = invoke('/usr/bin/git', 'ls-files', '--', SOURCE.relative_to(ROOT), phase='source inventory').splitlines()
             require(sources and [str(p.relative_to(ROOT)) for p in sources] == sorted(tracked) and
@@ -379,7 +475,7 @@ def build(args, expected):
             classes.mkdir()
             dex.mkdir()
             compile_java(executables['javac'], env,
-                         ('-source', 17, '-target', 17, '--system', 'none', '-proc:none', '-encoding', 'UTF-8',
+                         ('-source', 17, '-target', 17, '--system', image, '-proc:none', '-encoding', 'UTF-8',
                           '-classpath', platform, '-d', classes, *sources), synthetic=args.synthetic)
             originals = set()
             with ZipFile(jar, 'x') as packed:
@@ -423,12 +519,16 @@ def build(args, expected):
             require(candidate() == commit, 'diagnostic source changed during build')
             require({name: sha256(path) for name, path in toolchain_inputs.items()} == toolchain_digests,
                     'diagnostic tool inputs changed during build')
+            require(sha256(image / 'lib/modules') == image_digest and
+                    sha256(image / 'lib/jrt-fs.jar') == toolchain_digests['jrt-fs.jar'],
+                    'Android system image changed during build')
             digest = sha256(apk)
             (result / 'receipt.json').write_text(json.dumps({
-                'schema': 1, 'purpose': 'launcher-free-diagnostic-only', 'commit': commit, 'api': API,
+                'schema': 2, 'purpose': 'launcher-free-diagnostic-only', 'commit': commit, 'api': API,
                 'build_tools': TOOLS, 'jdk': jdk_version, 'apk_sha256': digest, 'package_matches_input': True,
                 'signer': 'ephemeral-debug-v2', 'dex_classes': count, 'permissions': 0, 'components': 0,
                 'observed_tool_sha256': toolchain_digests,
+                'android_system_module': {'name': 'java.base', 'classes': core_count, 'sha256': image_digest},
             }, sort_keys=True) + '\n', encoding='ascii')
             result.rename(output / 'result')
     finally:

@@ -171,6 +171,8 @@ jobs:
           jdk=$(realpath -e -- "$JAVA_HOME_17_X64") || fail 'preinstalled JDK 17 path unavailable'
           tools="$sdk/build-tools/36.0.0"
           test -f "$sdk/platforms/android-36/android.jar" || fail 'preinstalled API 36 android.jar missing'
+          test -f "$sdk/platforms/android-36/core-for-system-modules.jar" || fail 'preinstalled API 36 core archive missing'
+          test -f "$jdk/lib/jrt-fs.jar" || fail 'preinstalled JDK image reader missing'
           if ! test -f "$tools/source.properties" ||
             ! grep -Eq '^Pkg\.Revision[[:space:]]*=[[:space:]]*36\.0\.0[[:space:]]*$' "$tools/source.properties"; then
             fail 'preinstalled Android build-tools revision must be 36.0.0'
@@ -181,7 +183,7 @@ jobs:
           for tool in d8 apksigner; do
             test -f "$tools/lib/$tool.jar" || fail "preinstalled $tool JAR missing"
           done
-          for tool in java javac keytool; do
+          for tool in java javac keytool jmod jlink jimage; do
             [[ -f "$jdk/bin/$tool" && -x "$jdk/bin/$tool" ]] || fail "preinstalled JDK $tool missing"
           done
           python3 -IB -c 'import sys; sys.exit(sys.version_info < (3, 11))' || fail 'Python 3.11 or newer required'
@@ -207,7 +209,7 @@ jobs:
           mkdir -m 700 "$scratch/output"
           "$scratch/source/android/check-native-debug" --synthetic \
             --sdk "$sdk" --jdk "$jdk" --output "$scratch/output" </dev/null
-          python3 -IB - "$scratch/output/result" "$GITHUB_SHA" <<'PY'
+          python3 -IB - "$scratch/output/result" "$GITHUB_SHA" "$sdk" "$jdk" <<'PY'
           import hashlib
           import json
           from pathlib import Path
@@ -220,21 +222,34 @@ jobs:
               with (path / 'diagnostic.apk').open('rb') as apk:
                   digest = hashlib.file_digest(apk, 'sha256').hexdigest()
               tool_hashes = receipt['observed_tool_sha256']
-              if not (receipt['schema'] == 1 and receipt['commit'] == sys.argv[2]
+              module = receipt['android_system_module']
+              if not (receipt['schema'] == 2 and receipt['commit'] == sys.argv[2]
                       and receipt['purpose'] == 'launcher-free-diagnostic-only' and receipt['api'] == 36
                       and receipt['build_tools'] == '36.0.0' and receipt['apk_sha256'] == digest
                       and receipt['package_matches_input'] is True and receipt['signer'] == 'ephemeral-debug-v2'
                       and receipt['permissions'] == 0 and receipt['components'] == 0
                       and type(receipt['dex_classes']) is int and receipt['dex_classes'] > 0
                       and re.fullmatch(r'javac 17(?:\.[0-9]+)*(?:[-+][a-zA-Z0-9.-]+)?', receipt['jdk'])
-                      and set(tool_hashes) == {'java', 'javac', 'keytool', 'aapt2', 'd8', 'zipalign',
-                                               'apksigner', 'android.jar', 'd8.jar', 'apksigner.jar'}
+                      and set(module) == {'name', 'classes', 'sha256'} and module['name'] == 'java.base'
+                      and type(module['classes']) is int and 0 < module['classes'] <= 20_000
+                      and re.fullmatch('[0-9a-f]{64}', module['sha256'])
+                      and set(tool_hashes) == {'java', 'javac', 'keytool', 'jmod', 'jlink', 'jimage', 'aapt2', 'd8',
+                                               'zipalign', 'apksigner', 'android.jar', 'd8.jar', 'apksigner.jar',
+                                               'core-for-system-modules.jar', 'jrt-fs.jar'}
                       and all(re.fullmatch('[0-9a-f]{64}', value)
                               for value in tool_hashes.values())):
                   raise ValueError('unexpected receipt')
+              for name, actual in {
+                  'core-for-system-modules.jar': Path(sys.argv[3]) / 'platforms/android-36/core-for-system-modules.jar',
+                  'jrt-fs.jar': Path(sys.argv[4]) / 'lib/jrt-fs.jar',
+              }.items():
+                  with actual.open('rb') as stream:
+                      if hashlib.file_digest(stream, 'sha256').hexdigest() != tool_hashes[name]:
+                          raise ValueError('system image input changed')
           except (OSError, ValueError, TypeError, KeyError, AttributeError):
               raise SystemExit('Synthetic APK receipt verification failed') from None
           print('Observed preinstalled tools:', json.dumps(tool_hashes, sort_keys=True))
+          print('Verified SDK-derived java.base:', module['classes'], 'classes; SHA-256:', module['sha256'])
           print('Synthetic APK SHA-256:', digest, '; compiler:', receipt['jdk'])
           print('Synthetic APK verified: event SHA, API 36, JDK 17, alignment and ephemeral debug signature; no artifact uploaded.')
           PY
