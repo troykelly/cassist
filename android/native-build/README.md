@@ -30,6 +30,19 @@ android/check-native-debug --sdk "$APPROVED_SDK" --jdk "$APPROVED_JDK" \
   --output "$PRIVATE_OUTPUT" < "$PROTECTED_PACKAGE_INPUT"
 ```
 
+The hosted check explicitly selects `--synthetic`. That mode does not read a
+package from stdin and always builds for `example.synthetic.diagnostic`.
+In that mode only, a failed javac invocation can report bounded counts of
+fixed diagnostic categories (for example, symbol lookup, platform bootstrap,
+or unclassified). These categories guide triage; they do not establish that a
+particular Android API is unavailable. Two fixed runtime types used by javac
+for records and string concatenation have distinct categories only when the
+compiler identifies the exact type as the primary unresolved/inaccessible
+symbol; diagnostic details and secondary mentions are not interpreted.
+No compiler output, source/line details,
+diagnostic arguments, paths or unknown diagnostic names are printed. Protected
+package invocations still report a failed compiler phase only.
+
 Java 17 syntax is compiled against Android platform classes, not the host Java
 standard library. D8 consumes the matching platform and uses min API 36. D8
 syntax transformation does not backport Java library methods; current cores

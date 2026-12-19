@@ -205,8 +205,8 @@ jobs:
           test "$(git -C "$scratch/source" rev-parse HEAD)" = "$GITHUB_SHA" || fail 'isolated source SHA mismatch'
           test -z "$(git -C "$scratch/source" status --porcelain --untracked-files=all)" || fail 'isolated source not clean'
           mkdir -m 700 "$scratch/output"
-          printf '%s\n' 'example.synthetic.diagnostic' | "$scratch/source/android/check-native-debug" \
-            --sdk "$sdk" --jdk "$jdk" --output "$scratch/output"
+          "$scratch/source/android/check-native-debug" --synthetic \
+            --sdk "$sdk" --jdk "$jdk" --output "$scratch/output" </dev/null
           python3 -IB - "$scratch/output/result" "$GITHUB_SHA" <<'PY'
           import hashlib
           import json

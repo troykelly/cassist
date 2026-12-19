@@ -6,6 +6,7 @@ import os
 import struct
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from contextlib import redirect_stderr
 from io import StringIO
 from xml.etree import ElementTree
@@ -108,6 +109,61 @@ class DebugApk(unittest.TestCase):
                         'Binary APK\n  unknown item\n'):
             with self.subTest(invalid=invalid), self.assertRaises(d.Refused):
                 d.verify_empty_resources(PACKAGE, invalid)
+
+    def test_compiler_categories_are_fixed_and_do_not_infer_root_cause(self):
+        raw = (b'/home/private/Secret.java:20:12: compiler.err.cant.resolve.location: secret.symbol\n'
+               b'Secret.java:4:1: compiler.err.doesnt.exist: secret.package\n'
+               b'Secret.java:7:2: compiler.err.cant.apply.symbol: secret.method\n'
+               b'compiler.err.module.not.found: secret.module\n'
+               b'compiler.err.release.version.not.supported: 99\n'
+               b'compiler.err.feature.not.supported.in.source: secret.syntax\n'
+               b'compiler.err.cant.access: secret.implementation\n')
+        self.assertEqual(d.javac_categories(raw), ', '.join(name + '=1' for name in (
+            'JAVAC_FLAGS_OR_VERSION', 'JAVAC_LANGUAGE_LEVEL', 'JAVAC_MODULE_CONFIG', 'JAVAC_PACKAGE_LOOKUP',
+            'JAVAC_SOURCE_TYPE', 'JAVAC_SYMBOL_ACCESS', 'JAVAC_SYMBOL_LOOKUP')))
+        self.assertEqual(d.javac_categories(
+            b'Fatal Error: Unable to find package java.lang in classpath or bootclasspath\n'),
+            'JAVAC_PLATFORM_BOOTSTRAP=1')
+        self.assertEqual(d.javac_categories(raw * 30).count('=20'), 7)
+
+    def test_compiler_categories_reject_unrecognized_and_embedded_tokens(self):
+        for raw in (b'', b'compiler.err.totally.secret: secret.value\n',
+                    b'error: argument was compiler.err.module.not.found: secret.module\n',
+                    b'\x1b[31mcompiler.err.module.not.found: secret.module\n',
+                    b'Secret.java:0:0: compiler.err.module.not.found: secret.module\n',
+                    b'compiler.err.cant.resolve.location:' + b'x' * 2048):
+            self.assertEqual(d.javac_categories(raw), 'JAVAC_UNCLASSIFIED=1')
+        self.assertEqual(d.javac_categories(b'compiler.err.cant.access: secret.class\n' +
+                                            b'x' * d.DIAGNOSTIC_LIMIT),
+                         'JAVAC_OUTPUT_LIMIT=1, JAVAC_SYMBOL_ACCESS=1')
+
+    def test_runtime_type_labels_require_exact_structured_primary_symbol(self):
+        for api, category in ((b'java.lang.runtime.ObjectMethods', 'JAVAC_RECORD_RUNTIME_TYPE'),
+                              (b'java.lang.invoke.StringConcatFactory', 'JAVAC_CONCAT_RUNTIME_TYPE')):
+            with self.subTest(category=category):
+                self.assertEqual(d.javac_categories(b'compiler.err.cant.access: ' + api +
+                                                     b', (compiler.misc.class.file.not.found: secret.Name)'),
+                                 category + '=1')
+                self.assertEqual(d.javac_categories(b'Test.java:1:1: compiler.err.cant.resolve.location: '
+                                                     b'kindname.class, ' + api + b', , , (secret.Details)'),
+                                 category + '=1')
+                self.assertEqual(d.javac_categories(b'compiler.err.cant.access: secret.Name, ' + api),
+                                 'JAVAC_SYMBOL_ACCESS=1')
+                self.assertEqual(d.javac_categories(b'compiler.err.cant.access: ' + api + b'Other'),
+                                 'JAVAC_SYMBOL_ACCESS=1')
+                self.assertEqual(d.javac_categories(b'compiler.err.cant.resolve: kindname.method, ' + api + b', , '),
+                                 'JAVAC_SYMBOL_LOOKUP=1')
+                self.assertEqual(d.javac_categories(b'compiler.err.prob.found.req: ' + api),
+                                 'JAVAC_SOURCE_TYPE=1')
+
+    def test_explicit_synthetic_cli_uses_only_fixed_package(self):
+        flags = ['probe', '--synthetic', '--sdk', '/sdk', '--jdk', '/jdk', '--output', '/output']
+        with patch.object(d.sys, 'argv', flags), patch.object(d.os, 'umask'), patch.object(d, 'read_package') as read, \
+                patch.object(d, 'build') as build:
+            self.assertEqual(d.main(), 0)
+            read.assert_not_called()
+            self.assertTrue(build.call_args.args[0].synthetic)
+            self.assertEqual(build.call_args.args[1], PACKAGE)
 
     def test_readback_requires_both_views_and_strict_debug_policy(self):
         d.verify_manifest(PACKAGE, B, T)

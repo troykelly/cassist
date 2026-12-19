@@ -2,6 +2,7 @@
 """Build and read back one diagnostic APK; never install or publish it."""
 
 import argparse
+from collections import Counter
 import fcntl
 import hashlib
 import json
@@ -25,6 +26,58 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / 'android/app/src/main/java' / NAMESPACE
 PKG = re.compile(rb'[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+')
 ANDROID = 'http://schemas.android.com/apk/res/android'
+SYNTHETIC = 'example.synthetic.diagnostic'
+DIAGNOSTIC_LIMIT = 64 * 1024
+_JAVAC_DIAGNOSTIC = re.compile(rb'(?:[^:\r\n]+\.java:[1-9][0-9]*:[1-9][0-9]*: )?'
+                               rb'(compiler\.err\.[a-z.]+)(?:: (.*))?')
+_JAVAC_CODES = {
+    b'compiler.err.pkg.not.found': 'JAVAC_PACKAGE_LOOKUP',
+    b'compiler.err.cant.resolve': 'JAVAC_SYMBOL_LOOKUP',
+    b'compiler.err.cant.resolve.location': 'JAVAC_SYMBOL_LOOKUP',
+    b'compiler.err.cant.resolve.location.args': 'JAVAC_SYMBOL_LOOKUP',
+    b'compiler.err.doesnt.exist': 'JAVAC_PACKAGE_LOOKUP',
+    b'compiler.err.cant.access': 'JAVAC_SYMBOL_ACCESS',
+    b'compiler.err.package.not.visible': 'JAVAC_SYMBOL_ACCESS',
+    b'compiler.err.module.not.found': 'JAVAC_MODULE_CONFIG',
+    b'compiler.err.module.not.found.on.module.source.path': 'JAVAC_MODULE_CONFIG',
+    b'compiler.err.not.in.module.on.module.source.path': 'JAVAC_MODULE_CONFIG',
+    b'compiler.err.invalid.flag': 'JAVAC_FLAGS_OR_VERSION',
+    b'compiler.err.invalid.source': 'JAVAC_FLAGS_OR_VERSION',
+    b'compiler.err.invalid.target': 'JAVAC_FLAGS_OR_VERSION',
+    b'compiler.err.release.version.not.supported': 'JAVAC_FLAGS_OR_VERSION',
+    b'compiler.err.prob.found.req': 'JAVAC_SOURCE_TYPE',
+    b'compiler.err.incompatible.types': 'JAVAC_SOURCE_TYPE',
+    b'compiler.err.cant.apply.symbol': 'JAVAC_SOURCE_TYPE',
+    b'compiler.err.cant.apply.symbols': 'JAVAC_SOURCE_TYPE',
+    b'compiler.err.feature.not.supported.in.source': 'JAVAC_LANGUAGE_LEVEL',
+}
+_JAVAC_FIXED = {
+    b'Fatal Error: Unable to find package java.lang in classpath or bootclasspath': 'JAVAC_PLATFORM_BOOTSTRAP',
+    b'Fatal Error: Unable to find package java.lang in classpath or bootclasspath.': 'JAVAC_PLATFORM_BOOTSTRAP',
+    b'error: module not found: java.base': 'JAVAC_PLATFORM_BOOTSTRAP',
+}
+_JAVAC_RUNTIME_TYPES = {
+    b'java.lang.runtime.ObjectMethods': 'JAVAC_RECORD_RUNTIME_TYPE',
+    b'java.lang.invoke.StringConcatFactory': 'JAVAC_CONCAT_RUNTIME_TYPE',
+}
+
+
+def runtime_type_category(key, arguments):
+    # Only inspect the primary structured symbol slot on the specific javac
+    # keys below. In particular, never search secondary diagnostic arguments,
+    # quoted error detail or source text for these names.
+    if not arguments:
+        return None
+    if key == b'compiler.err.cant.access':
+        primary, _, _ = arguments.partition(b', ')
+    elif key in (b'compiler.err.cant.resolve', b'compiler.err.cant.resolve.location'):
+        primary_kind, separator, rest = arguments.partition(b', ')
+        if not separator or primary_kind != b'kindname.class':
+            return None
+        primary, _, _ = rest.partition(b', ')
+    else:
+        return None
+    return _JAVAC_RUNTIME_TYPES.get(primary)
 
 
 class Refused(Exception):
@@ -61,6 +114,69 @@ class PrivateArguments(argparse.ArgumentParser):
     def error(self, _message):
         # argparse's default may echo a positionally supplied private value.
         self.exit(2, 'diagnostic refused: invalid command arguments\n')
+
+
+def javac_categories(data):
+    """Return only fixed labels and bounded counts, never diagnostic arguments."""
+    over_limit = len(data) > DIAGNOSTIC_LIMIT
+    if over_limit:
+        # Exclude the last incomplete line and never interpret a clipped key.
+        data = data[:DIAGNOSTIC_LIMIT].rpartition(b'\n')[0]
+    counts = Counter()
+    for line in data.split(b'\n'):
+        if len(line) > 2048:
+            continue
+        category = _JAVAC_FIXED.get(line)
+        if category is None:
+            header = _JAVAC_DIAGNOSTIC.fullmatch(line)
+            if header:
+                category = (runtime_type_category(header[1], header[2]) or
+                            _JAVAC_CODES.get(header[1], 'JAVAC_UNCLASSIFIED'))
+        if category:
+            counts[category] = min(20, counts[category] + 1)
+    if over_limit:
+        counts['JAVAC_OUTPUT_LIMIT'] = 1
+    if not counts:
+        counts['JAVAC_UNCLASSIFIED'] = 1
+    return ', '.join(f'{name}={counts[name]}' for name in sorted(counts))
+
+
+def compile_java(javac, env, argv, *, synthetic):
+    command = [str(javac), *map(str, argv)]
+    if not synthetic:
+        result = subprocess.run(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=False)
+        require(result.returncode == 0, 'Android Java compilation failed')
+        return
+    command[1:1] = ['-XDrawDiagnostics', '-Xmaxerrs', '20', '-Xmaxwarns', '5']
+    try:
+        # Use a pipe with bounded reads and cancel the process on excessive
+        # output; neither persist compiler output nor let it grow in memory.
+        with subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
+            deadline = time.monotonic() + 120
+            data = bytearray()
+            try:
+                fd = proc.stderr.fileno()
+                while len(data) <= DIAGNOSTIC_LIMIT:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                        raise subprocess.TimeoutExpired('javac', 120)
+                    chunk = os.read(fd, min(4096, DIAGNOSTIC_LIMIT + 1 - len(data)))
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                require(len(data) <= DIAGNOSTIC_LIMIT, 'Android Java compilation failed [JAVAC_OUTPUT_LIMIT=1]')
+                code = proc.wait(timeout=max(0, deadline - time.monotonic()))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+        require(code == 0, f'Android Java compilation failed [{javac_categories(bytes(data))}]')
+    except subprocess.TimeoutExpired:
+        raise Refused('Android Java compilation failed [JAVAC_TIMEOUT=1]') from None
+    except OSError:
+        raise Refused('Android Java compilation failed [JAVAC_IO=1]') from None
 
 
 def manifest(expected):
@@ -262,8 +378,9 @@ def build(args, expected):
             xml.write_text(manifest(expected), encoding='ascii')
             classes.mkdir()
             dex.mkdir()
-            invoke('javac', '-source', 17, '-target', 17, '--system', 'none', '-proc:none', '-encoding', 'UTF-8',
-                   '-classpath', platform, '-d', classes, *sources, phase='Android Java compilation')
+            compile_java(executables['javac'], env,
+                         ('-source', 17, '-target', 17, '--system', 'none', '-proc:none', '-encoding', 'UTF-8',
+                          '-classpath', platform, '-d', classes, *sources), synthetic=args.synthetic)
             originals = set()
             with ZipFile(jar, 'x') as packed:
                 for compiled in sorted(classes.glob('**/*.class')):
@@ -322,12 +439,17 @@ def main():
     parser = PrivateArguments(description=__doc__, allow_abbrev=False)
     for name in ('sdk', 'jdk', 'output'):
         parser.add_argument('--' + name, type=Path, required=True)
+    parser.add_argument('--synthetic', action='store_true', help='use the fixed public fixture; no stdin package is read')
     args = parser.parse_args()
     try:
         os.umask(0o077)
         # A pipe or protected redirection; never ask for or echo interactive input.
-        require(not sys.stdin.isatty(), 'authorized package input required on stdin')
-        build(args, read_package(sys.stdin.fileno()))
+        if args.synthetic:
+            expected = SYNTHETIC
+        else:
+            require(not sys.stdin.isatty(), 'authorized package input required on stdin')
+            expected = read_package(sys.stdin.fileno())
+        build(args, expected)
     except Refused as exc:
         print(f'diagnostic refused: {exc}', file=sys.stderr)
         return 1
