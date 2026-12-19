@@ -1,7 +1,8 @@
 # Customer account and subscription interface
 
-Headless private portal account client; no public handler, session store,
-credential issuer, role or entitlement API, deployment or product availability.
+Headless private portal account client and local SQLite session proof; no public
+handler, hosted session store, credential issuer, role or entitlement API,
+deployment or product availability.
 See the [commercial licence](../LICENSE) and [Identity contract](../../docs/identity-contract.md).
 
 `createPortalOidc` takes independently approved immutable configuration and
@@ -154,11 +155,12 @@ committed session remains the authority's responsibility. The offline tests
 do not qualify production cancellation, clock suspension or storage fencing.
 
 The offline HTTP composition exercises real OIDC, sealed transactions and
-SQLite replay through Fetch requests with a synthetic issuer and a fake
-atomic session port. It verifies same-envelope duplicates, overlapping
-callbacks, invalid tokens, denied issuance and a lost replay acknowledgment.
-It does not implement the session store, account lookup, logout, revocation,
-or provider-session validity. Two concurrent first starts without a stable
+SQLite replay through Fetch requests with a synthetic issuer and the
+[private local SQLite session proof](portal-session.md). It verifies same-envelope
+duplicates, overlapping callbacks, invalid tokens, denied issuance and a lost
+replay acknowledgment. Its exact local status, logout and bounded retirement
+are not hosted routes, account lookup, provider-session validity or tenant
+revocation. Two concurrent first starts without a stable
 binding can create independent intents; no cookie ordering is guaranteed
 between those responses. Before release, qualify stable browser intent and
 session fencing, ingress, browser cookie behavior, hosted replay and key
