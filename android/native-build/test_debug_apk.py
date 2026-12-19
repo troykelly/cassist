@@ -17,7 +17,7 @@ import debug_apk as d
 PACKAGE = 'example.synthetic.diagnostic'
 P = d.ANDROID
 B = f"""package: name='{PACKAGE}' versionCode='1' versionName='0.0-diagnostic' compileSdkVersion='36'
-sdkVersion:'36'
+minSdkVersion:'36'
 targetSdkVersion:'36'
 application-debuggable
 """
@@ -267,6 +267,13 @@ class DebugApk(unittest.TestCase):
     def test_readback_requires_both_views_and_strict_debug_policy(self):
         d.verify_manifest(PACKAGE, B, T)
         d.verify_manifest(PACKAGE, B, T.replace(P + ':', 'android:'))
+        # Source-derived Android 16 AAPT2 rendering: decimal/boolean values,
+        # full attribute namespace URI, with child elements indented twice.
+        pretty = (T.replace('(type 0x10)0x24', '36').replace('(type 0x10)0x1', '1')
+                  .replace('(type 0x12)0xffffffff', 'true').replace('(type 0x12)0x0', 'false'))
+        pretty = '\n'.join('  ' + line if line.startswith(('    E:', '      A:')) else line
+                           for line in pretty.splitlines())
+        d.verify_manifest(PACKAGE, B, pretty)
         for badging, tree in [(B.replace(PACKAGE, 'example.other'), T), (B.replace("'36'", "'35'"), T),
                               (B.replace('application-debuggable', ''), T), (B, T.replace(PACKAGE, 'example.other')),
                               (B, T + '      E: activity (line=4)\n'), (B, T + '    E: uses-permission (line=4)\n'),
@@ -274,6 +281,22 @@ class DebugApk(unittest.TestCase):
                               (B, T.replace('    E: application', '      E: application'))]:
             with self.subTest(badging=badging, tree=tree), self.assertRaises(d.Refused):
                 d.verify_manifest(PACKAGE, badging, tree)
+
+    def test_aapt2_badging_requires_one_exact_minimum_and_target(self):
+        for field in ('minSdkVersion', 'targetSdkVersion'):
+            valid = f"{field}:'36'"
+            for invalid in ('', f"{field}:'35'", f"{field}:'37'", f"{field}:'Baklava'",
+                            f"{field}:36", valid + '\n' + valid, valid + '\n' + f"{field}:'35'"):
+                with self.subTest(field=field, invalid=invalid), self.assertRaises(d.Refused):
+                    d.verify_manifest(PACKAGE, B.replace(valid, invalid), T)
+        for badging in (B.replace('minSdkVersion:', 'sdkVersion:'), B + "sdkVersion:'36'\n",
+                        B + "sdkVersion:'35'\n"):
+            with self.assertRaises(d.Refused):
+                d.verify_manifest(PACKAGE, badging, T)
+        for resource_id in ('0x0101020c', '0x01010270'):
+            with self.assertRaises(d.Refused):
+                d.verify_manifest(PACKAGE, B, T.replace(f'{resource_id})=(type 0x10)0x24',
+                                                        f'{resource_id})=(type 0x10)0x23'))
 
     def test_dex_and_archive_inventory(self):
         with TemporaryDirectory() as directory:

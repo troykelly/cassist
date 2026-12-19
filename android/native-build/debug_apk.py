@@ -193,14 +193,17 @@ def manifest(expected):
 
 def verify_manifest(expected, badging, tree):
     # The two SDK views inspect the packaged binary XML, not our input text.
-    metadata = [line for line in badging.splitlines() if line.startswith('package:')]
+    lines = badging.splitlines()
+    metadata = [line for line in lines if line.startswith('package:')]
     require(len(metadata) == 1, 'unexpected APK package metadata')
     match = re.match(r"package: name='([^']*)' versionCode='1' versionName='0\.0-diagnostic'(?: |$)", metadata[0])
     require(match and match[1] == expected, 'APK package or diagnostic version mismatch')
-    for field in ('sdkVersion', 'targetSdkVersion'):
-        require([line for line in badging.splitlines() if line.startswith(field + ':')] == [f"{field}:'{API}'"],
-                'APK SDK mismatch')
-    require('application-debuggable' in badging.splitlines(), 'APK is not debug-only')
+    # Android 16 AAPT2's UsesSdkBadging emits minSdkVersion, not legacy aapt's sdkVersion.
+    require([line for line in lines if line.startswith(('minSdkVersion:', 'sdkVersion:'))] ==
+            [f"minSdkVersion:'{API}'"], 'APK minimum SDK badging mismatch')
+    require([line for line in lines if line.startswith('targetSdkVersion:')] ==
+            [f"targetSdkVersion:'{API}'"], 'APK target SDK badging mismatch')
+    require('application-debuggable' in lines, 'APK is not debug-only')
 
     nodes = []
     levels = []

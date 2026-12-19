@@ -68,6 +68,10 @@ An independent readback of the final APK checks the supplied package, diagnostic
 version, SDK bounds, exact debug/backup policy and absence of permissions and
 components. It checks the ZIP allowlist, DEX class definitions derived from the
 compiled sources, alignment and signature against the fresh debug certificate.
+The minimum SDK badging field is `minSdkVersion` (Android 16 AAPT2), not the
+legacy `aapt` spelling `sdkVersion`; both minimum and target must be reported
+exactly once as 36 and agree with the binary manifest tree. The renderer
+contract is based on [AOSP's Android 16 badging implementation][aapt2-badging].
 If a resource table is present, its dump must match the recognized empty format
 and exact package (when shown); unknown formats or any resource entries refuse.
 The first authorized SDK run must qualify this rendering against real tool output.
@@ -89,6 +93,7 @@ step fails and retains its scratch for ephemeral runner disposal. A hard
 termination may prevent the normal cleanup trap from running.
 
 [agp-system-image]: https://android.googlesource.com/platform/tools/base/+/studio-main/build-system/gradle-core/src/main/java/com/android/build/gradle/internal/dependency/JdkImageTransformDelegate.kt
+[aapt2-badging]: https://android.googlesource.com/platform/frameworks/base/+/android-16.0.0_r1/tools/aapt2/dump/DumpManifest.cpp
 
 The verifier tests use synthetic, nonexecutable fixtures and no SDK:
 
