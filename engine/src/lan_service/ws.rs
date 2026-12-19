@@ -1061,7 +1061,9 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                                     if let Some((_, expires)) = &locator { new.deadline = new.deadline.min(*expires); }
                                     // The provider proof and successful write/flush share
                                     // this absolute deadline; dispatch cannot restart it.
-                                    if matches!(&new.operation, Ok(AppOperation::Detail(_))) {
+                                    if matches!(&new.operation, Ok(AppOperation::Detail(_)))
+                                         || (matches!(&new.operation, Ok(AppOperation::Library(Browse::Children(_, _))))
+                                             && locator.as_ref().is_some_and(|(loc, _)| loc.is_podcast())) {
                                         new.deadline = detail_deadline(new.deadline, now);
                                     }
                                     pending=Some(Pending{id:new.id, deadline:new.deadline, work:Box::pin(execute(state,&admission,new,locator))});

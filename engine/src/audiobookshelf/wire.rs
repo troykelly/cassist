@@ -55,12 +55,23 @@ pub(super) fn page_value<'de, D: de::Deserializer<'de>>(decoder: D) -> Result<u3
 
 #[derive(Deserialize)]
 struct PageWire {
-    results: Vec<ItemWire<Summary>>,
+    results: Vec<SummaryItem>,
     total: u32,
     #[serde(deserialize_with = "page_value")]
     page: u32,
     #[serde(deserialize_with = "page_value")]
     limit: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SummaryItem {
+    id: Id,
+    library_id: Id,
+    media_type: MediaType,
+    is_missing: Option<bool>,
+    is_invalid: Option<bool>,
+    media: Summary,
 }
 
 pub(super) fn page(body: &[u8], library: &Id, page: u32, limit: u32) -> Result<Page, Error> {
@@ -81,7 +92,9 @@ pub(super) fn page(body: &[u8], library: &Id, page: u32, limit: u32) -> Result<P
             id: entry.id,
             title: entry.media.metadata.title,
             media_type: entry.media_type,
-            unavailable: entry.is_missing || entry.is_invalid,
+            unavailable: entry.is_missing == Some(true) || entry.is_invalid == Some(true),
+            availability_confirmed: entry.is_missing == Some(false)
+                && entry.is_invalid == Some(false),
         });
     }
     Ok(Page {
@@ -95,7 +108,8 @@ pub(super) fn page(body: &[u8], library: &Id, page: u32, limit: u32) -> Result<P
 #[serde(rename_all = "camelCase")]
 struct ItemWire<T> {
     id: Id,
-    library_id: Id,
+    #[serde(rename = "libraryId")]
+    _library_id: Id,
     media_type: MediaType,
     #[serde(default)]
     is_missing: bool,
@@ -143,6 +157,88 @@ pub(super) fn episodes(body: &[u8], item: &Id) -> Result<Vec<Episode>, Error> {
             title: e.title,
         })
         .collect())
+}
+
+pub(super) fn scoped_episodes(body: &[u8], root: &Id, item: &Id) -> Result<Vec<Episode>, Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Podcast {
+        id: Id,
+        library_id: Id,
+        media_type: MediaType,
+        is_missing: Option<bool>,
+        is_invalid: Option<bool>,
+        media: Media,
+    }
+
+    #[derive(Deserialize)]
+    struct Media {
+        #[serde(deserialize_with = "browse_episode_rows")]
+        episodes: Vec<Episode>,
+    }
+
+    let podcast: Podcast = decode(body)?;
+    if &podcast.id != item
+        || &podcast.library_id != root
+        || podcast.media_type != MediaType::Podcast
+        || podcast.is_missing != Some(false)
+        || podcast.is_invalid != Some(false)
+    {
+        return Err(Error::NotFound);
+    }
+    let mut seen = HashSet::with_capacity(podcast.media.episodes.len());
+    for episode in &podcast.media.episodes {
+        if !seen.insert(&episode.id) {
+            return Err(Error::Malformed);
+        }
+        label(episode.title.as_deref())?;
+    }
+    Ok(podcast.media.episodes)
+}
+
+fn browse_episode_rows<'de, D: de::Deserializer<'de>>(
+    decoder: D,
+) -> Result<Vec<Episode>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct BrowseEpisode {
+        id: Id,
+        title: Option<String>,
+        #[serde(default)]
+        is_missing: bool,
+        #[serde(default)]
+        is_invalid: bool,
+    }
+
+    struct Rows;
+    impl<'de> de::Visitor<'de> for Rows {
+        type Value = Vec<Episode>;
+
+        fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            out.write_str("at most 100 episode rows")
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut rows: A) -> Result<Self::Value, A::Error> {
+            let mut episodes = Vec::new();
+            while episodes.len() < MAX_PAGE_SIZE as usize {
+                match rows.next_element::<BrowseEpisode>()? {
+                    Some(episode) if episode.is_missing || episode.is_invalid => {
+                        return Err(de::Error::custom("unavailable episode"));
+                    }
+                    Some(episode) => episodes.push(Episode {
+                        id: episode.id,
+                        title: episode.title,
+                    }),
+                    None => return Ok(episodes),
+                }
+            }
+            if rows.next_element::<de::IgnoredAny>()?.is_some() {
+                return Err(de::Error::custom("episode limit"));
+            }
+            Ok(episodes)
+        }
+    }
+    decoder.deserialize_seq(Rows)
 }
 
 fn validate_episodes(episodes: &[EpisodeWire]) -> Result<(), Error> {

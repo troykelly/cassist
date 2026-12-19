@@ -125,7 +125,7 @@ pub(super) async fn dispatch(
     locator: Option<(Locator, Instant)>,
 ) -> Result<LibraryReply, Problem> {
     if let (Browse::Children(_, after), Some((locator, expires))) = (&request, locator) {
-        return library::music_children(
+        return library::nested_children(
             state,
             bearer,
             binding,

@@ -1268,7 +1268,10 @@ fn provider_fixture() -> (Upstream, LibraryCatalog) {
             "Books",
             LibraryAdapter::Audiobookshelf {
                 client: Arc::new(abs),
-                roots: vec![abs::Id::new("abs-root").unwrap()],
+                roots: ["abs-root", "abs-podcasts", "abs-sibling"]
+                    .into_iter()
+                    .map(|id| abs::Id::new(id).unwrap())
+                    .collect(),
             },
         )
         .unwrap(),
@@ -1376,7 +1379,33 @@ async fn answer_provider(
     }
     let body = match url.path() {
         "/abs/api/libraries" => {
-            json!({"libraries":[{"id":"abs-root","name":"Fiction","mediaType":"book"},{"id":"abs-hidden","name":"Hidden","mediaType":"book"}]})
+            assert!(url.query().is_none());
+            if mode >= 30 {
+                json!({"libraries":[{"id":"abs-podcasts","name":"Synthetic podcasts","mediaType":if mode==37 {"book"} else {"podcast"}},{"id":"abs-sibling","name":"Sibling podcasts","mediaType":"podcast"}]})
+            } else {
+                json!({"libraries":[{"id":"abs-root","name":"Fiction","mediaType":"book"},{"id":"abs-hidden","name":"Hidden","mediaType":"book"}]})
+            }
+        }
+        "/abs/api/libraries/abs-podcasts/items" => {
+            assert_eq!(url.query(), Some("limit=100&page=0&minified=1"));
+            json!({"results":[{"id":"podcast-private","libraryId":"abs-podcasts","mediaType":"podcast","isMissing":false,"isInvalid":false,"media":{"metadata":{"title":"Synthetic podcast"}}},{"id":"missing-podcast","libraryId":"abs-podcasts","mediaType":"podcast","isMissing":true,"media":{"metadata":{"title":"Missing podcast"}}},{"id":"unknown-podcast","libraryId":"abs-podcasts","mediaType":"podcast","media":{"metadata":{"title":"Unknown podcast"}}}],"total":3,"limit":100,"page":0})
+        }
+        "/abs/api/items/podcast-private" => {
+            assert_eq!(url.query(), Some("expanded=1"));
+            if mode == 36 {
+                stalled.fetch_add(1, Ordering::SeqCst);
+                let mut byte = [0];
+                assert!(!matches!(socket.read(&mut byte).await, Ok(1)));
+                abandoned.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
+            let count = if mode == 35 { 101 } else { 33 };
+            let rows: Vec<_> = (0..count).map(|i| json!({"id":format!("episode-{}", if mode == 34 {0} else {i}),"title":if mode == 32 && i == 0 {"Changed episode"} else if i == 1 {"podcast-private abs-podcasts"} else {"Synthetic episode"},"audioTrack":{"path":"/private/synthetic-episode.mp3"},"enclosure":{"url":"https://fixture.invalid/not-used"}})).collect();
+            let mut podcast = json!({"id":if mode == 38 {"other-podcast"} else {"podcast-private"},"libraryId":if mode == 31 {"abs-sibling"} else {"abs-podcasts"},"mediaType":"podcast","isInvalid":mode==33,"media":{"episodes":rows},"userMediaProgress":{"unexpected":"ignored"}});
+            if mode != 39 {
+                podcast["isMissing"] = json!(false);
+            }
+            podcast
         }
         "/abs/api/libraries/abs-root/items" => {
             assert_eq!(url.query(), Some("limit=100&page=0&minified=1"));
@@ -1759,6 +1788,131 @@ fn app_send(client: &mut AppClient, id: u32, op: &str, body: Value, timeout_ms: 
 fn app_call(client: &mut AppClient, id: u32, op: &str, body: Value, timeout_ms: u32) -> Value {
     app_send(client, id, op, body, timeout_ms);
     app_read(client)
+}
+
+#[test]
+fn app_wss_abs_podcast_episodes_revalidate_exact_scope() {
+    let (upstream, catalog) = provider_fixture();
+    upstream.mode.store(30, Ordering::SeqCst);
+    let fixture = setup_with_catalogs("127.0.0.1", "127.0.0.1:0", None, Some(catalog));
+    let pair = session_pair(&fixture, library_acl());
+    let mut client = app_connect_headers(
+        &fixture,
+        &pair["accessToken"],
+        (false, false),
+        (false, false),
+        ("Cassist-Library-Audio-Detail: 1\r\n", true),
+    );
+    app_read(&mut client);
+    let providers = app_call(&mut client, 1, "library.providers", json!({}), 5000);
+    let roots = app_call(
+        &mut client,
+        2,
+        "library.roots",
+        json!({"providerId":providers["body"]["providers"][0]["id"]}),
+        5000,
+    );
+    let root = roots["body"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["title"] == "Synthetic podcasts")
+        .unwrap();
+    let podcasts = app_call(
+        &mut client,
+        3,
+        "library.children",
+        json!({"itemId":root["id"]}),
+        5000,
+    );
+    let podcasts = podcasts["body"]["items"].as_array().unwrap();
+    let available = podcasts
+        .iter()
+        .find(|row| row["children"] == "available")
+        .unwrap();
+    let unavailable = podcasts
+        .iter()
+        .find(|row| row["title"] == "Missing podcast")
+        .unwrap();
+    assert_eq!(unavailable["children"], "unsupported");
+    assert_eq!(
+        podcasts
+            .iter()
+            .find(|row| row["title"] == "Unknown podcast")
+            .unwrap()["children"],
+        "unsupported"
+    );
+    assert_eq!(
+        app_call(
+            &mut client,
+            4,
+            "library.children",
+            json!({"itemId":unavailable["id"]}),
+            5000
+        )["code"],
+        "not_found"
+    );
+    let body = json!({"itemId":available["id"]});
+    let another = session_pair(&fixture, library_acl());
+    let mut other = app_connect_offer(&fixture, &another["accessToken"], false, false);
+    app_read(&mut other);
+    assert_eq!(
+        app_call(&mut other, 1, "library.children", body.clone(), 5000)["code"],
+        "not_found"
+    );
+    assert_eq!(
+        app_call(&mut client, 5, "library.detail", body.clone(), 5000)["code"],
+        "not_found"
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 3);
+    let first = app_call(&mut client, 6, "library.children", body.clone(), 5000);
+    let episodes = first["body"]["items"].as_array().unwrap();
+    assert_eq!(episodes.len(), 32);
+    assert!(episodes.iter().all(|row| row["kind"] == "episode"
+        && row["children"] == "unsupported"
+        && row["selection"] == "unsupported"));
+    assert_eq!(first["body"]["detailItemIds"], json!([]));
+    let after = json!({"itemId":available["id"], "after":first["body"]["nextCursor"]});
+    let last = app_call(&mut client, 7, "library.children", after.clone(), 5000);
+    let tail = last["body"]["items"].as_array().unwrap();
+    assert_eq!(tail.len(), 1);
+    assert!(episodes
+        .iter()
+        .chain(tail)
+        .any(|row| row["title"] == "Untitled"));
+    assert!(last["body"]["nextCursor"].is_null());
+    assert!(!first.to_string().contains("/private/"));
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 7);
+    upstream.mode.store(32, Ordering::SeqCst);
+    assert_eq!(
+        app_call(&mut client, 8, "library.children", after, 5000)["code"],
+        "cursor_expired"
+    );
+    for (index, (mode, code, count)) in [
+        (31, "not_found", 2),
+        (33, "not_found", 2),
+        (34, "unavailable", 2),
+        (35, "unavailable", 2),
+        (37, "not_found", 1),
+        (38, "not_found", 2),
+        (39, "not_found", 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        upstream.mode.store(mode, Ordering::SeqCst);
+        let before = upstream.calls.load(Ordering::SeqCst);
+        let reply = app_call(
+            &mut client,
+            9 + index as u32,
+            "library.children",
+            body.clone(),
+            5000,
+        );
+        assert_eq!(reply["code"], code);
+        assert!(reply.get("body").is_none());
+        assert_eq!(upstream.calls.load(Ordering::SeqCst) - before, count);
+    }
 }
 
 #[test]

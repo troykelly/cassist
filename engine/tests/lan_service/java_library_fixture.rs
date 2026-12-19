@@ -93,6 +93,19 @@ fn java_library_fixture() {
                 upstream.mode.store(0, Ordering::SeqCst);
                 println!("LIBRARY_OK");
             }
+            change @ ("podcasts" | "podcast-moved" | "episodes-changed" | "episode-stall") => {
+                upstream.mode.store(
+                    match change {
+                        "podcasts" => 30,
+                        "podcast-moved" => 31,
+                        "episodes-changed" => 32,
+                        "episode-stall" => 36,
+                        _ => unreachable!(),
+                    },
+                    Ordering::SeqCst,
+                );
+                println!("LIBRARY_OK");
+            }
             change @ ("moved-folder" | "foreign-track" | "removed-root" | "changed-tracks"
             | "stall-album" | "stall-track") => {
                 upstream.mode.store(
