@@ -2,6 +2,9 @@
 //! Internal Linux launch consumer. No installed supervisor calls it yet.
 #![allow(dead_code)] // Deliberately not wired to product startup or an enrollment API.
 
+#[path = "supervisor_boot/activation.rs"]
+pub(crate) mod activation;
+
 use sha2::{Digest, Sha256};
 use std::{
     io,

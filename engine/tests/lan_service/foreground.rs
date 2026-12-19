@@ -535,10 +535,74 @@ fn supervisor_runtime() -> tokio::runtime::Runtime {
 }
 
 #[cfg(target_os = "linux")]
+fn activation_manifest(address: &[u8], origin: &[u8], leaf: &[u8], pin: &[u8]) -> Vec<u8> {
+    let mut manifest = b"CASL\x01".to_vec();
+    for field in [address, origin, leaf] {
+        manifest.extend_from_slice(&u16::try_from(field.len()).unwrap().to_be_bytes());
+        manifest.extend_from_slice(field);
+    }
+    manifest.extend_from_slice(pin);
+    manifest
+}
+
+#[cfg(target_os = "linux")]
 #[test]
-fn supervisor_consumes_protected_stream_and_restart_discards_authority() {
+fn supervisor_activation_rejects_malformed_manifest_and_retires_input() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::UnixStream,
+        time::timeout,
+    };
+
+    let path = std::path::Path::new("/candidate/engine");
+    let make = |address: &[u8], origin: &[u8], leaf: &[u8]| {
+        activation_manifest(address, origin, leaf, &[0; 32])
+    };
+    let address = b"127.0.0.1:8443";
+    let origin = b"https://127.0.0.1:8443";
+    let good = make(address, origin, b"leaf");
+    let mut unknown = good.clone();
+    unknown[4] = 2;
+    let mut trailing = good.clone();
+    trailing.push(0);
+    let cases = [
+        (path, unknown),
+        (path, trailing),
+        (path, good[..good.len() - 1].to_vec()),
+        (path, good[..6].to_vec()),
+        (path, make(b"127.0.0.1:0", origin, b"leaf")),
+        (path, make(&[b'0'; 129], origin, b"leaf")),
+        (path, make(address, &[b'0'; 268], b"leaf")),
+        (path, make(address, b"\xff", b"leaf")),
+        (path, make(address, origin, &[])),
+        (path, make(address, origin, &[0; 8193])),
+        (std::path::Path::new("relative/engine"), good),
+    ];
+    supervisor_runtime().block_on(async {
+        for (path, manifest) in cases {
+            let (mut provider, consumer) = UnixStream::pair().unwrap();
+            let retained = consumer.as_fd().try_clone_to_owned().unwrap();
+            let result =
+                supervisor_boot::activation::from_trusted_context(path, &manifest, consumer);
+            assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+            assert_eq!(
+                timeout(Duration::from_secs(2), provider.read(&mut [0]))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+            assert!(provider.write_all(&[0]).await.is_err());
+            drop(retained);
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn supervisor_activation_boots_matching_child_and_restart_discards_authority() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    use supervisor_boot::{launch_inner, AuthorizedLaunch, Profile};
+    use supervisor_boot::{activation, launch_inner};
     use tokio::{io::AsyncWriteExt, net::UnixStream};
 
     let rt = supervisor_runtime();
@@ -554,6 +618,12 @@ fn supervisor_consumes_protected_stream_and_restart_discards_authority() {
         .try_into()
         .unwrap();
     let peer = Peer::new(address, leaf.clone());
+    let manifest = activation_manifest(
+        address.to_string().as_bytes(),
+        origin.as_bytes(),
+        &leaf,
+        &expected_pin,
+    );
     let boot = |mut reservation: Reservation| {
         let port = Arc::clone(&reservation.port);
         let running = rt.block_on(async {
@@ -561,16 +631,7 @@ fn supervisor_consumes_protected_stream_and_restart_discards_authority() {
             provider.write_all(key.secret_der()).await.unwrap();
             provider.shutdown().await.unwrap();
             launch_inner(
-                Some(AuthorizedLaunch::from_trusted_context(
-                    Profile {
-                        executable,
-                        address,
-                        origin: &origin,
-                        leaf: &leaf,
-                        expected_pin,
-                    },
-                    consumer,
-                )),
+                Some(activation::from_trusted_context(executable, &manifest, consumer).unwrap()),
                 |command| reservation.spawn_handoff(command),
                 std::future::ready(()),
             )
@@ -716,9 +777,9 @@ fn supervisor_cancellation_retires_connection_with_retained_descriptor() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn supervisor_child_rejects_wrong_key_and_releases_listener() {
+fn supervisor_activation_rejects_wrong_key_and_releases_listener() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    use supervisor_boot::{launch_inner, AuthorizedLaunch, Profile};
+    use supervisor_boot::{activation, launch_inner};
     use tokio::{io::AsyncWriteExt, net::UnixStream};
     let rt = supervisor_runtime();
     let mut reservation = reserve();
@@ -728,7 +789,7 @@ fn supervisor_child_rejects_wrong_key_and_releases_listener() {
     let (leaf, _) = keypair("127.0.0.1");
     let (_, wrong_key) = keypair("127.0.0.1");
     let wrong_key = Zeroizing::new(wrong_key);
-    let expected_pin = URL_SAFE_NO_PAD
+    let expected_pin: [u8; 32] = URL_SAFE_NO_PAD
         .decode(leaf_pin(&leaf))
         .unwrap()
         .try_into()
@@ -738,16 +799,19 @@ fn supervisor_child_rejects_wrong_key_and_releases_listener() {
         provider.write_all(wrong_key.secret_der()).await.unwrap();
         provider.shutdown().await.unwrap();
         let result = launch_inner(
-            Some(AuthorizedLaunch::from_trusted_context(
-                Profile {
-                    executable: std::path::Path::new(env!("CARGO_BIN_EXE_cassist-engine")),
-                    address,
-                    origin: &origin,
-                    leaf: &leaf,
-                    expected_pin,
-                },
-                consumer,
-            )),
+            Some(
+                activation::from_trusted_context(
+                    std::path::Path::new(env!("CARGO_BIN_EXE_cassist-engine")),
+                    &activation_manifest(
+                        address.to_string().as_bytes(),
+                        origin.as_bytes(),
+                        &leaf,
+                        &expected_pin,
+                    ),
+                    consumer,
+                )
+                .unwrap(),
+            ),
             |command| reservation.spawn_handoff(command),
             std::future::ready(()),
         )

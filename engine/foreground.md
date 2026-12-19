@@ -23,6 +23,10 @@ The child expects no arguments and reads no configuration from the environment o
 
 ### Private Linux launch consumer
 
+The [private v1 activation manifest](../docs/linux-activation.md) can supply
+the public profile fields to this consumer. It does not select an executable,
+discover credentials, establish provenance, or install a service.
+
 The engine library also contains a private, **uninstalled** supervisor launch
 consumer. An independently authenticated and authorized embedding supervisor
 must provide the entire coherent immutable launch profile (approved installed
