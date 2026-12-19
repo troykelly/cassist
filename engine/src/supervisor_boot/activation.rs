@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Private Linux activation input. This module supplies no source of authority.
+
+use super::{invalid, AuthorizedLaunch, Credential, Profile, FIELD_LIMIT};
+use std::{io, path::Path, str};
+use tokio::net::UnixStream;
+
+const V1: &[u8] = b"CASL\x01";
+const MAX_ADDR: usize = 128;
+const MAX_ORIGIN: usize = 267;
+const MAX_MANIFEST: usize = V1.len() + 6 + MAX_ADDR + MAX_ORIGIN + FIELD_LIMIT + 32;
+
+/// Called only by an independently authorized embedding context. Neither the
+/// descriptor nor the manifest proves who approved this launch.
+pub(crate) fn from_trusted_context<'a>(
+    executable: &'a Path,
+    manifest: &'a [u8],
+    input: UnixStream,
+) -> io::Result<AuthorizedLaunch<'a>> {
+    // Own retirement before the first fallible validation, even if a copy of
+    // this endpoint elsewhere survives closing the local descriptor.
+    let credential = Credential(input);
+    let profile = decode(executable, manifest)?;
+    Ok(AuthorizedLaunch {
+        profile,
+        credential,
+    })
+}
+
+fn decode<'a>(executable: &'a Path, manifest: &'a [u8]) -> io::Result<Profile<'a>> {
+    if manifest.len() > MAX_MANIFEST || !executable.is_absolute() {
+        return Err(invalid());
+    }
+    let mut bytes = manifest.strip_prefix(V1).ok_or_else(invalid)?;
+    let address = str::from_utf8(take(&mut bytes, MAX_ADDR)?)
+        .map_err(|_| invalid())?
+        .parse::<std::net::SocketAddr>()
+        .map_err(|_| invalid())?;
+    if address.port() == 0 {
+        return Err(invalid());
+    }
+    let origin = str::from_utf8(take(&mut bytes, MAX_ORIGIN)?).map_err(|_| invalid())?;
+    let leaf = take(&mut bytes, FIELD_LIMIT)?;
+    let expected_pin = bytes.try_into().map_err(|_| invalid())?;
+    Ok(Profile {
+        executable,
+        address,
+        origin,
+        leaf,
+        expected_pin,
+    })
+}
+
+fn take<'a>(bytes: &mut &'a [u8], limit: usize) -> io::Result<&'a [u8]> {
+    let (len, data) = bytes.split_first_chunk::<2>().ok_or_else(invalid)?;
+    let len = usize::from(u16::from_be_bytes(*len));
+    if !(1..=limit).contains(&len) {
+        return Err(invalid());
+    }
+    let (value, remainder) = data.split_at_checked(len).ok_or_else(invalid)?;
+    *bytes = remainder;
+    Ok(value)
+}
