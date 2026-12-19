@@ -138,6 +138,34 @@ fn launch() -> (Peer, UnixStream, Process) {
 }
 
 #[test]
+fn socket_rejects_linux_browse_version() {
+    let reservation = reserve();
+    let (_, mut frame) = provision(reservation.local_addr().unwrap());
+    // Add a real bounded v2 scope so the failure is transport policy, not an
+    // incomplete v2 payload.
+    let (leaf, _) = super::super::keypair("fixture.invalid");
+    let mut payload = Zeroizing::new(frame[2..].to_vec());
+    payload[0] = 2;
+    for field in [
+        b"https://fixture.invalid".as_slice(),
+        b"127.0.0.1",
+        leaf.as_ref(),
+        b"synthetic-abs",
+        b"abs-root",
+    ] {
+        super::pack(&mut payload, field);
+    }
+    frame.clear();
+    super::pack(&mut frame, &payload);
+    let (mut parent, mut child) = start();
+    let port = reservation.release();
+    send(&mut parent, &mut child, &frame, "socket v2 refusal");
+    assert!(!child.wait().success());
+    assert_eq!(parent.read(&mut [0]).unwrap(), 0);
+    let _released = port.bind();
+}
+
+#[test]
 fn socket_child_pins_pairs_reads_wss_revokes_and_restarts() {
     let reservation = reserve();
     let port = Arc::clone(&reservation.port);

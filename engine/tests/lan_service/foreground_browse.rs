@@ -62,9 +62,18 @@ fn foreground_v2_scoped_browse_through_real_child() {
     assert_eq!(roots[0]["title"], "Fiction");
     assert_eq!(roots[0]["children"], "available");
     assert_eq!(count(), 1);
-    let children = app_call(
+    let forged = app_call(
         &mut app,
         4,
+        "library.children",
+        json!({"itemId":"abs-hidden"}),
+        5000,
+    );
+    assert_eq!(forged["type"], "error");
+    assert_eq!(count(), 1);
+    let children = app_call(
+        &mut app,
+        5,
         "library.children",
         json!({"itemId":roots[0]["id"]}),
         5000,
@@ -80,9 +89,36 @@ fn foreground_v2_scoped_browse_through_real_child() {
         paired.body["controllerId"].as_str().unwrap().as_bytes(),
     );
     assert_eq!(peer.request(&cap_head(token), &[]).status, 401);
+
+    // Retire a real in-flight upstream read, not just an idle connection.
+    let (_, envelope) = issue(&mut child);
+    let body = pairing(&envelope, NONCE);
+    let paired = peer.request(&pair_head(body.len()), &body);
+    assert_eq!(paired.status, 201);
+    let mut inflight = app_connect(&peer, &paired.body["accessToken"]);
+    assert_eq!(app_read(&mut inflight)["type"], "hello");
+    let providers = app_call(&mut inflight, 1, "library.providers", json!({}), 1000);
+    upstream.mode.store(3, Ordering::SeqCst);
+    super::super::app_send(
+        &mut inflight,
+        2,
+        "library.roots",
+        json!({"providerId":providers["body"]["providers"][0]["id"]}),
+        5000,
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while upstream.stalled.load(Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
     child.send(&[0, 1, 4]);
     assert!(child.wait().success());
-    assert_eq!(count(), 3);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while upstream.abandoned.load(Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(count(), 4);
 }
 
 #[test]
@@ -119,6 +155,33 @@ fn foreground_v2_refuses_malformed_bootstrap() {
     let mut trailing = fields.to_vec();
     trailing.push(b"unexpected");
     refused(&boot(&base, &trailing), reservation);
+
+    let reservation = reserve();
+    let (_, base) = provision(reservation.local_addr().unwrap());
+    let oversized_root = [b'x'; 129];
+    let mut oversize = fields.to_vec();
+    oversize[4] = &oversized_root;
+    refused(&boot(&base, &oversize), reservation);
+
+    // A declared frame beyond the aggregate limit refuses even with no body.
+    let mut child = Process::new();
+    child.send(&(27 * 1024u16 + 1).to_be_bytes());
+    let mut pipe = child.0.stdout.take().unwrap();
+    assert!(!child.wait().success());
+    assert_eq!(pipe.read(&mut [0]).unwrap(), 0);
+
+    // EOF before the complete v2 payload cannot result in an acknowledgement.
+    let reservation = reserve();
+    let (_, base) = provision(reservation.local_addr().unwrap());
+    let frame = boot(&base, fields);
+    let mut child = Process::new();
+    let port = reservation.release();
+    child.send(&frame[..frame.len() - 1]);
+    drop(child.0.stdin.take());
+    let mut pipe = child.0.stdout.take().unwrap();
+    assert!(!child.wait().success());
+    assert_eq!(pipe.read(&mut [0]).unwrap(), 0);
+    let _released = port.bind();
 }
 
 fn refused(frame: &[u8], reservation: Reservation) {
