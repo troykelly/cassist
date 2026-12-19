@@ -1076,14 +1076,49 @@ fn closes_slow_peers_by_absolute_deadline_and_cancels_on_shutdown() {
     assert!(data.is_empty());
     assert!(result.is_ok() || result.unwrap_err().kind() == io::ErrorKind::UnexpectedEof);
     assert!(last.elapsed() < Duration::from_secs(4));
+
+    // Complete TLS on a fresh connection to witness an accepted task, not
+    // just a TCP connection sitting in the kernel's accept queue.
+    let cancellation_started = Instant::now();
+    let mut accepted = fixture.peer("127.0.0.1", &pin).unwrap();
+    let read_deadline = Duration::from_secs(2);
+    accepted
+        .sock
+        .tcp
+        .set_read_timeout(Some(read_deadline))
+        .unwrap();
     let mut clients = Vec::new();
-    for _ in 0..8 {
-        clients.push(TcpStream::connect(fixture.address).unwrap());
+    for _ in 0..7 {
+        let client = TcpStream::connect_timeout(&fixture.address, read_deadline).unwrap();
+        client.set_read_timeout(Some(read_deadline)).unwrap();
+        clients.push(client);
     }
     let start = Instant::now();
     fixture.service.shutdown().unwrap();
     assert!(start.elapsed() < Duration::from_secs(2));
-    assert!(TcpStream::connect(fixture.peer.address).is_err());
+    // Observe this service's own connections before their five-second
+    // admission deadlines, rather than probing a port that may be reused.
+    assert!(cancellation_started.elapsed() < Duration::from_secs(5));
+    match accepted.read(&mut [0]) {
+        Ok(0) => (),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            ()
+        }
+        outcome => panic!("shutdown did not close the accepted TLS connection: {outcome:?}"),
+    }
+    for mut client in clients {
+        match client.read(&mut [0]) {
+            Ok(0) => (),
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => (),
+            outcome => panic!("shutdown did not close its TCP connection: {outcome:?}"),
+        }
+    }
+    assert!(cancellation_started.elapsed() < Duration::from_secs(5));
 }
 
 #[test]
