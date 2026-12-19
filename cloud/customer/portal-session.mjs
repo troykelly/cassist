@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: LicenseRef-Aperim-Commercial
+// Private local SQLite proof. No hosted adapter, route, or public issuer.
+const time = n => Number.isSafeInteger(n) && n > 0;
+const tick = n => Number.isSafeInteger(n) && n >= 0;
+const opaque = (s,max) => typeof s === 'string' && s.length > 0 && s.length <= max && !/[^!-~]/.test(s);
+const bearer = s => typeof s === 'string' && s.length === 43 && /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(s);
+const primary = "CAST(round(unixepoch('subsec') * 1000) AS INTEGER)";
+const live = `${primary} >= ? AND ${primary} < ?`;
+const scopeKeys = ['environment','group','issuer','clientId','redirect','epoch'];
+const encoder = new TextEncoder();
+const cap = 1024;
+const window = 300_000;
+const lifetime = 86_400_000;
+
+function profile(input) {
+  const values = scopeKeys.map(key => input[key]);
+  if (input.localQualification !== true || !values.every((value,i) => opaque(value,i===4?1024:128)) ||
+      !tick(input.skewMs) || input.skewMs > 1000 || !time(input.ttlMs) || input.ttlMs < 1000 || input.ttlMs > lifetime ||
+      !time(input.issueSlots) || input.issueSlots > cap) throw TypeError('invalid local session profile');
+  const trusted = Object.fromEntries(scopeKeys.map((key,i)=>[key,values[i]]));
+  const origin = new URL(trusted.redirect).origin;
+  if (!trusted.issuer.startsWith('https://') || new URL(trusted.issuer).origin !== trusted.issuer ||
+      !origin.startsWith('https://') || trusted.redirect !== origin+'/_auth/callback') throw TypeError('invalid local portal scope');
+  return Object.freeze({...trusted, skewMs:input.skewMs, ttlMs:input.ttlMs, issueSlots:input.issueSlots,
+    pin:JSON.stringify([...values,input.skewMs,input.ttlMs,input.issueSlots])});
+}
+
+const schema = `CREATE TABLE portal_session_profile (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1), pin TEXT NOT NULL,
+  remaining INTEGER NOT NULL CHECK(remaining BETWEEN 0 AND ${cap})
+) STRICT;
+CREATE TABLE portal_session (
+  digest BLOB PRIMARY KEY CHECK(length(digest)=32),
+  browser BLOB CHECK(browser IS NULL OR length(browser)=32), subject TEXT,
+  retire_at INTEGER NOT NULL, tag BLOB NOT NULL CHECK(length(tag)=32),
+  expires_at INTEGER NOT NULL CHECK(expires_at>0),
+  purge_at INTEGER NOT NULL CHECK(purge_at=max(expires_at,retire_at)),
+  CHECK((browser IS NULL AND subject IS NULL) OR
+        (browser IS NOT NULL AND subject IS NOT NULL AND length(subject) BETWEEN 1 AND 255)),
+  UNIQUE(retire_at,tag)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX portal_session_due ON portal_session(purge_at,digest);
+CREATE INDEX portal_session_expiry ON portal_session(expires_at,digest) WHERE browser IS NOT NULL;
+CREATE INDEX portal_session_browser ON portal_session(browser,expires_at) WHERE browser IS NOT NULL;`;
+
+const query = (db,sql,...args) => db.prepare(sql).all(...args);
+function transaction(db, action) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const value = action();
+    db.exec('COMMIT');
+    return value;
+  } catch (error) {
+    if (db.isTransaction) db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+// Explicit virgin setup only; not an application migration or a refill.
+export function provisionLocalPortalSessions(db, input) {
+  try {
+    const {pin,issueSlots} = profile(input);
+    return transaction(db,()=>{
+      db.exec(schema);
+      query(db,'INSERT INTO portal_session_profile VALUES (1,?,?)',pin,issueSlots);
+      return true;
+    });
+  } catch { return false; }
+}
+
+const reserveSql = `UPDATE portal_session_profile SET remaining=remaining-1
+ WHERE singleton=1 AND pin=? AND remaining>0 AND ${live} RETURNING 1 AS reserved`;
+const current = 'EXISTS(SELECT 1 FROM portal_session_profile WHERE singleton=1 AND pin=?)';
+const exists = 'EXISTS(SELECT 1 FROM login_replay WHERE retire_at=? AND tag=?)';
+const hasSlot = 'EXISTS(SELECT 1 FROM portal_session_profile WHERE singleton=1 AND pin=? AND remaining>0)';
+const browserGuard = `SELECT 1 FROM portal_session INDEXED BY portal_session_browser
+ WHERE browser IS NOT NULL AND browser=? AND expires_at>${primary}`;
+const insertSql = `INSERT INTO portal_session(digest,browser,subject,retire_at,tag,expires_at,purge_at)
+ SELECT ?,?,?,?,?,?,? WHERE ${hasSlot} AND ${exists} AND NOT EXISTS(${browserGuard})
+ AND ${live} ON CONFLICT DO NOTHING RETURNING 1 AS issued`;
+const statusSql = `SELECT expires_at FROM portal_session WHERE digest=? AND browser=? AND expires_at>${primary}
+ AND ${current} AND ${live}`;
+const logoutSql = `UPDATE portal_session SET browser=NULL,subject=NULL WHERE digest=? AND browser=?
+ AND expires_at>${primary} AND ${current} AND ${live} RETURNING 1 AS revoked`;
+const scrubSql = `UPDATE portal_session SET browser=NULL,subject=NULL WHERE digest IN (
+ SELECT digest FROM portal_session INDEXED BY portal_session_expiry WHERE browser IS NOT NULL AND expires_at<=?
+ ORDER BY expires_at,digest LIMIT 4
+ ) AND ${current} AND ${live} RETURNING 1 AS scrubbed`;
+const pruneSql = `DELETE FROM portal_session WHERE digest IN (
+ SELECT digest FROM portal_session WHERE purge_at<=? ORDER BY purge_at,digest LIMIT 4
+ ) AND ${current} AND ${live} RETURNING 1 AS purged`;
+
+const fromTag = s => Uint8Array.from(atob(s.replaceAll('-','+').replaceAll('_','/')+'='), c=>c.charCodeAt(0));
+const digest = async (purpose, value) => new Uint8Array(await crypto.subtle.digest('SHA-256',encoder.encode(`cassist:portal-local:v1:${purpose}:${value}`)));
+const ack = (rows,key) => rows.length === 1 && Object.keys(rows[0]).length === 1 && rows[0][key] === 1;
+
+// Install the trusted verifier factory once. Its request-local claim and verify
+// ports must compose the same-primary replay, seal and configured OIDC core.
+// Only the private installer may supply the request scope to bindCompletion;
+// the returned single-use callback takes untrusted URL/browser data, not ports.
+export function bindLocalPortalSessions(db, input, {clock, prepareCompletion}) {
+  const p = profile(input);
+  if (![clock,prepareCompletion].every(fn=>typeof fn==='function')) throw TypeError('missing trusted local session ports');
+  const witnesses = new WeakMap();
+  let lastWall=0,lastElapsed=0,fault=false;
+  function sample(context) {
+    if (fault) return null;
+    const v = clock();
+    if (v?.epoch!==p.epoch || !time(v.wall) || !tick(v.elapsed) || v.wall<lastWall || v.elapsed<lastElapsed) {
+      fault=true; return null;
+    }
+    const point={wall:v.wall,elapsed:v.elapsed};
+    lastWall=point.wall; lastElapsed=point.elapsed;
+    if (context.signal.aborted || point.wall>=context.deadline || point.elapsed>=context.elapsedDeadline) return null;
+    return point;
+  }
+  function interval(context, point, cutoff = Number.MAX_SAFE_INTEGER) {
+    const low=point.wall-p.skewMs;
+    const high=Math.min(point.wall+p.skewMs+1,context.deadline,cutoff);
+    return time(low) && time(high) && high>low && point.wall<high ? [low,high] : null;
+  }
+  function deadline(context) {
+    if (!time(context?.deadline) || !tick(context?.elapsedDeadline) || !(context?.signal instanceof AbortSignal)) return null;
+    return Object.freeze({signal:context.signal,deadline:context.deadline,elapsedDeadline:context.elapsedDeadline});
+  }
+  function bindCompletion(context,requestScope) {
+    const {claim,verify}=prepareCompletion(requestScope,context);
+    if (![claim,verify].every(fn=>typeof fn==='function')) throw TypeError('missing trusted completion ports');
+    let used=false;
+    return async (target,browser)=>{
+      if (used) return null;
+      used=true;
+      return complete(target,browser,context,claim,verify);
+    };
+  }
+  async function complete(target,browser,context,claim,verify) {
+    let active=true, attempted=false, admitted;
+    try {
+      const guard = deadline(context), before = guard && sample(guard);
+      if (!before || !bearer(browser) || typeof target!=='string' || target.length>4096 || !target.startsWith(p.redirect+'?')) return null;
+      const identity = await verify(Object.freeze({target,browser,context:guard,async claim(marker){
+        const point = active && !attempted && sample(guard);
+        if (!point) return false;
+        attempted=true;
+        if (!bearer(marker?.tag) || !time(marker.expiresAt) || !time(marker.retireAt) || marker.expiresAt<=point.wall ||
+            marker.expiresAt-point.wall>window || marker.retireAt<marker.expiresAt || marker.retireAt-marker.expiresAt>window) return false;
+        const exact=Object.freeze({tag:marker.tag,expiresAt:marker.expiresAt,retireAt:marker.retireAt});
+        if (await claim(exact,guard)!==true || !active) return false;
+        const after=sample(guard);
+        if (!after || after.wall>=exact.expiresAt) return false;
+        admitted=exact;
+        return true;
+      }}));
+      const after=sample(guard);
+      if (!admitted || !after || after.wall>=admitted.expiresAt || !identity ||
+          identity.environment!==p.environment || identity.group!==p.group || identity.issuer!==p.issuer || !opaque(identity.subject,255)) return null;
+      const witness=Object.freeze(Object.create(null));
+      witnesses.set(witness,Object.freeze({context,guard,browser,admitted,subject:identity.subject}));
+      return witness;
+    } catch { return null; }
+    finally { active=false; }
+  }
+  async function issue(witness,proposal,context) {
+    const receipt=witnesses.get(witness);
+    if (!receipt) return false;
+    witnesses.delete(witness); // Consume even on abort, mismatch or ambiguous work.
+    try {
+      const {browser,sessionId,expiresAt}=proposal;
+      const {guard,admitted,subject}=receipt;
+      const before=sample(guard);
+      if (!before || receipt.context!==context || browser!==receipt.browser || !bearer(sessionId) ||
+          !time(expiresAt) || expiresAt<=before.wall || expiresAt-before.wall>p.ttlMs || before.wall>=admitted.expiresAt) return false;
+      const [session,binding]=await Promise.all([digest('session',sessionId),digest('browser',browser)]);
+      const point=sample(guard);
+      const notAfter=Math.min(expiresAt,admitted.expiresAt), bounds=point && interval(guard,point,notAfter);
+      if (!bounds) return false;
+      const tag=fromTag(admitted.tag);
+      const issued=transaction(db,()=>{
+        if (!ack(query(db,insertSql,session,binding,subject,admitted.retireAt,tag,expiresAt,
+          Math.max(expiresAt,admitted.retireAt),p.pin,admitted.retireAt,tag,binding,...bounds),'issued')) return false;
+        if (!ack(query(db,reserveSql,p.pin,...bounds),'reserved')) throw Error('unconfirmed issue slot');
+        return true;
+      });
+      const after=sample(guard);
+      return issued && !!after && after.wall+p.skewMs<notAfter;
+    } catch { return false; }
+  }
+  async function local(action,credentials,context) {
+    try {
+      const {browser,sessionId}=credentials;
+      const guard=deadline(context);
+      if (!guard || !sample(guard) || !bearer(browser) || !bearer(sessionId)) return false;
+      const [session,binding]=await Promise.all([digest('session',sessionId),digest('browser',browser)]);
+      const point=sample(guard), bounds=point && interval(guard,point);
+      if (!bounds) return false;
+      const rows=query(db,action==='status'?statusSql:logoutSql,session,binding,p.pin,...bounds);
+      const after=sample(guard);
+      return !!after && (action==='status' ? rows.length===1 && time(rows[0].expires_at) &&
+        rows[0].expires_at>after.wall+p.skewMs : ack(rows,'revoked'));
+    } catch { return false; }
+  }
+  function retire(action,context) {
+    try {
+      const guard=deadline(context), point=guard && sample(guard), bounds=point && interval(guard,point);
+      if (!bounds) return null;
+      // Never reclaim on a supplied clock alone. The conservative lower bound
+      // is no later than the primary clock under the verified skew contract.
+      const rows=query(db,action==='scrubbed'?scrubSql:pruneSql,bounds[0],p.pin,...bounds);
+      return sample(guard) && rows.length<=4 && rows.every(row=>Object.keys(row).length===1 && row[action]===1)?rows.length:null;
+    } catch { return null; }
+  }
+  return Object.freeze({bindCompletion,issue,localStatus:(input,context)=>local('status',input,context),
+    localLogout:(input,context)=>local('logout',input,context),scrubExpired:context=>retire('scrubbed',context),
+    prune:context=>retire('purged',context)});
+}

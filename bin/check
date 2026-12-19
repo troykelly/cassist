@@ -57,6 +57,7 @@ node --test-forbid-only - cloud/backend/remote-control/policy.test.mts \
   cloud/backend/service-budget/budget.test.mjs \
   cloud/customer/login-replay.test.mjs \
   cloud/customer/portal-http.test.mjs \
+  cloud/customer/portal-session.test.mjs \
   cloud/customer/stripe-event.test.mjs \
   cloud/backend/remote-browse/protocol.test.mjs \
   cloud/backend/remote-browse-wss/app-admission.test.mjs \

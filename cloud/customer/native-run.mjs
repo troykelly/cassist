@@ -87,7 +87,7 @@ await put(app,link(app,await readFile(new URL(app,import.meta.url)),{'openid-cli
 await put(exercise,link(exercise,await readFile(new URL(exercise,import.meta.url)),{}),true);
 // The test-only SQLite composition must not enter the workerd module list.
 const composition='portal-composition.test.mjs';
-for (const file of ['login-replay.mjs','portal-http.mjs',composition]) await put(file,await readFile(new URL(file,import.meta.url)));
+for (const file of ['login-replay.mjs','portal-http.mjs','portal-session.mjs',composition]) await put(file,await readFile(new URL(file,import.meta.url)));
 const node=await realpath(process.execPath);
 const preflight=`if (!/^26\\.15\\.[01]$/.test(process.versions.node) || Object.keys(process.env).length ||
   !process.allowedNodeEnvironmentFlags.has('--allow-net') || !process.permission ||

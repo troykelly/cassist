@@ -18,8 +18,8 @@ export async function exercisePortalOidc(compose) {
   const jwk = {...await crypto.subtle.exportKey('jwk',key.publicKey),kid:'synthetic',alg:'ES256',use:'sig'};
   const baseline=Date.now();
   function fixture(mode='valid') {
-    let now=baseline, nonce, challenge;
-    const records=new Map(), counts={discovery:0,token:0,jwks:0,put:0,take:0};
+    let now=baseline, nextCode=0;
+    const records=new Map(), issued=new Map(), counts={discovery:0,token:0,jwks:0,put:0,take:0};
     const equalScope = (a,b)=>JSON.stringify(a)===JSON.stringify(b);
     const ports={clock:()=>now,
       put(tx) {counts.put++;if (records.has(tx.state)) return false;records.set(tx.state,tx);return true;},
@@ -53,10 +53,12 @@ export async function exercisePortalOidc(compose) {
         check(String(url)===config.token && opts.method==='POST');
         counts.token++;
         const body=new URLSearchParams(opts.body);
+        const tx=issued.get(body.get('code'));
         check(body.get('redirect_uri')===redirect && body.get('grant_type')==='authorization_code' &&
-          body.get('code')==='synthetic-code' && body.get('code_verifier')?.length===43);
-        check(bytes64(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(body.get('code_verifier'))))===challenge);
-        const claims={iss:issuer,sub:'synthetic-sub',aud:'portal',iat:Math.floor(baseline/1000),exp:Math.floor(baseline/1000)+120,nonce};
+          !!tx && body.get('code_verifier')?.length===43);
+        check(bytes64(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(body.get('code_verifier'))))===tx.challenge);
+        issued.delete(body.get('code'));
+        const claims={iss:issuer,sub:'synthetic-sub',aud:'portal',iat:Math.floor(baseline/1000),exp:Math.floor(baseline/1000)+120,nonce:tx.nonce};
         if (mode==='nonce') claims.nonce='wrong';
         if (mode==='aud') claims.aud='other-client';
         if (mode==='azp') claims.azp='other-client';
@@ -73,14 +75,15 @@ export async function exercisePortalOidc(compose) {
     const adapter=request();
     function authorize(url) {
       if (url===null) return null;
-      const u=new URL(url);nonce=u.searchParams.get('nonce');
-      challenge=u.searchParams.get('code_challenge');
+      const u=new URL(url),nonce=u.searchParams.get('nonce'),challenge=u.searchParams.get('code_challenge');
       check(u.origin+u.pathname===config.authorization && u.searchParams.get('scope')==='openid' &&
         u.searchParams.get('client_id')==='portal' && u.searchParams.get('code_challenge_method')==='S256' &&
         u.searchParams.get('redirect_uri')===redirect && u.searchParams.get('response_type')==='code');
       const state=u.searchParams.get('state');
       check(state?.length===43 && nonce?.length===43 && u.searchParams.get('code_challenge')?.length===43);
-      return `${redirect}?state=${state}&code=synthetic-code`;
+      const code=`synthetic-code-${++nextCode}`;
+      issued.set(code,{nonce,challenge});
+      return `${redirect}?state=${state}&code=${code}`;
     }
     return {adapter,request,counts,records,baseline,advance(ms=300001){now+=ms;},clock:ports.clock,
       authorization:config.authorization,redirect,authorize,async initiate(client=adapter){return authorize(await client.begin(browser));}};
