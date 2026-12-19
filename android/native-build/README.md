@@ -6,6 +6,40 @@ as a single DEX and signs an API 36-only debug APK with a fresh ephemeral key.
 It does not install or run the APK. It does not replace the first reviewed app
 manifest, verified Gradle wrapper, dependency inventory or on-device testing.
 
+## Separate simulation-only checker (dormant until UI inputs land)
+
+`android/check-simulation-debug --sdk <approved-sdk> --jdk <approved-jdk>
+--output <private-empty-directory>` is an explicit internal-test lane. It
+refuses before inspecting SDK locations unless the three exact reviewed public
+inputs are committed in a clean checkout: `SimulationActivity.java`,
+`SimulatedWorkspace.java`, and their real manifest. Their fixed SHA-256
+inventory is recorded in `simulation_apk.py`; update it only with independent
+review of changed UI sources. The two Java units are copied from checked bytes
+into private scratch with an isolated source path, never compiled alongside the
+live controller closure. The manifest derives from the reviewed source, adding
+only fixed package `example.synthetic.cassist.simulation`, versionCode 1,
+versionName `0.0-simulation`, min/target 36 and debuggable=true. No identity
+argument or protected stdin is accepted. No SDK invocation is added to CI by
+this verifier change; the existing Python discovery in `bin/check` covers
+SDK-free tests even while the UI inputs are absent.
+
+The signed APK must contain exactly the captured single D8 output and the
+permitted manifest/empty resource-table entries. Its binary manifest must
+declare exactly one exported fully-qualified `SimulationActivity`, one
+MAIN/LAUNCHER filter, no permissions, backup or cleartext, and the fixed
+framework [`Theme.Material.NoActionBar`](https://developer.android.com/reference/android/R.style#Theme_Material_NoActionBar).
+The compiled roots must be only the two reviewed public Java classes (including
+their nested classes and already qualified D8 helper policy); unexpected
+classes, entries, metadata, tool or source changes refuse. The existing
+ephemeral v2 signature, SDK-only system image checks, and APK byte continuity
+apply. `result/simulation.apk` and its separate-purpose receipt exist only
+after all verification succeeds, in the operator-supplied private directory.
+This is not the component-free diagnostic or a Play/release candidate. No
+installation, launch, device or emulator render, upload, release, provider
+access, or runtime/privacy certification is performed. The simulation path's
+real SDK assembly/readback remains unqualified until a separately authorized
+exact integrated hosted run succeeds; offline fixtures are not that evidence.
+
 ## Preconditions
 
 - An explicitly authorized, preprovisioned Linux x86-64 runner with platform

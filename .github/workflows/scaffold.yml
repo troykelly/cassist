@@ -150,7 +150,7 @@ jobs:
           shellcheck -x bin/* .devcontainer/android-sdk .devcontainer/post-*.sh \
             .devcontainer/test-tools.sh api/v1/tests/check api/v2/tests/check \
             api/app-wire/tests/check android/check-routing android/check-watch \
-            android/check-watch-engine android/check-library-engine android/check-native-debug
+            android/check-watch-engine android/check-library-engine android/check-native-debug android/check-simulation-debug
       - name: Build both Linux engine targets
         run: |
           python3 -B -m release.rights.link --target aarch64-unknown-linux-gnu
