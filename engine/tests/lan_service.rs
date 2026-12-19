@@ -1391,23 +1391,69 @@ async fn answer_provider(
                 5 => "BoxSet",
                 _ => "CollectionFolder",
             };
-            json!({"Items":[{"Id":"emby-root","Name":"Music library","Type":kind,"IsFolder":true}],"TotalRecordCount":1})
+            if mode == 16 {
+                json!({"Items":[],"TotalRecordCount":0})
+            } else {
+                json!({"Items":[{"Id":"emby-root","Name":"Music library","Type":kind,"IsFolder":true}],"TotalRecordCount":1})
+            }
         }
         "/emby/emby/Users/user-1/Items" | "/emby/Users/user-1/Items" => {
             for (key, value) in [
-                ("ParentId", "emby-root"),
                 ("StartIndex", "0"),
                 ("Limit", "100"),
                 ("Recursive", "false"),
             ] {
                 assert!(url.query_pairs().any(|(k, v)| k == key && v == value));
             }
-            if matches!(mode, 9 | 10) {
+            let parent = url.query_pairs().find(|(k, _)| k == "ParentId").unwrap().1;
+            if parent == "emby-folder" {
+                assert!(url
+                    .query_pairs()
+                    .any(|(k, v)| k == "IncludeItemTypes" && v == "MusicAlbum"));
+                json!({"Items":[{"Id":"emby-album","Type":"MusicAlbum","Name":"Synthetic album","ParentId":"emby-folder"}],"TotalRecordCount":1})
+            } else if parent == "emby-album" {
+                assert!(url
+                    .query_pairs()
+                    .any(|(k, v)| k == "IncludeItemTypes" && v == "Audio"));
+                let items: Vec<_> = (0..33).map(|i| {
+                    let mut row = json!({"Id":format!("emby-track-{i}"),"Type":"Audio","MediaType":"Audio","Name":if mode == 17 {"Changed track"} else {"Synthetic track"},"ParentId":if mode==15 {"wrong-parent"} else {"emby-album"}});
+                    // The physically valid page deliberately contains absent,
+                    // different and matching logical album IDs. A foreign
+                    // physical parent still fails with a matching AlbumId.
+                    if mode == 15 || i % 3 == 2 {
+                        row["AlbumId"] = json!("emby-album");
+                    } else if i % 3 == 1 {
+                        row["AlbumId"] = json!("different-logical-album");
+                    }
+                    row
+                }).collect();
+                json!({"Items":items,"TotalRecordCount":33})
+            } else if matches!(mode, 9 | 10) {
+                assert_eq!(parent, "emby-root");
                 let items: Vec<_> = (0..100).map(|i| json!({"Id":format!("emby-test-{mode}-{i}"),"Name":"Song","Type":"Audio","ParentId":"emby-root"})).collect();
                 json!({"Items":items,"TotalRecordCount":100})
             } else {
+                assert_eq!(parent, "emby-root");
                 json!({"Items":[{"Id":"emby-child","Name":"Song","Type":"Audio","ParentId":"emby-root","RunTimeTicks":33330000},{"Id":"emby-folder","Type":"Folder","IsFolder":true,"Name":"https://discard.invalid","ParentId":"emby-root"}],"TotalRecordCount":2})
             }
+        }
+        "/emby/Users/user-1/Items/emby-folder" | "/emby/Users/user-1/Items/emby-album" => {
+            for (key, value) in [
+                ("Fields", "ParentId"),
+                ("EnableImages", "false"),
+                ("EnableUserData", "false"),
+            ] {
+                assert!(url.query_pairs().any(|(k, v)| k == key && v == value));
+            }
+            let folder = url.path().ends_with("emby-folder");
+            if mode == 18 && !folder {
+                stalled.fetch_add(1, Ordering::SeqCst);
+                let mut byte = [0];
+                assert!(!matches!(socket.read(&mut byte).await, Ok(1)));
+                abandoned.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
+            json!({"Id":if folder {"emby-folder"} else {"emby-album"},"Type":if folder {"Folder"} else {"MusicAlbum"},"IsFolder":true,"ParentId":if mode == 14 {"wrong-parent"} else if folder {"emby-root"} else {"emby-folder"},"ServerId":"server-1"})
         }
         "/emby/emby/Users/user-1/Items/emby-child" | "/emby/Users/user-1/Items/emby-child" => {
             if mode == 8 {
@@ -1694,6 +1740,104 @@ fn app_send(client: &mut AppClient, id: u32, op: &str, body: Value, timeout_ms: 
 fn app_call(client: &mut AppClient, id: u32, op: &str, body: Value, timeout_ms: u32) -> Value {
     app_send(client, id, op, body, timeout_ms);
     app_read(client)
+}
+
+#[test]
+fn app_wss_physical_music_rejects_other_socket_and_detail_locators_before_io() {
+    let (upstream, catalog) = provider_fixture();
+    let fixture = setup_with_catalogs("127.0.0.1", "127.0.0.1:0", None, Some(catalog));
+    let pair = session_pair(&fixture, library_acl());
+    let connect = |token: &Value| {
+        app_connect_headers(
+            &fixture,
+            token,
+            (false, false),
+            (false, false),
+            ("Cassist-Library-Audio-Detail: 1\r\n", true),
+        )
+    };
+    let mut first = connect(&pair["accessToken"]);
+    app_read(&mut first);
+    let providers = app_call(&mut first, 1, "library.providers", json!({}), 5000);
+    let roots = app_call(
+        &mut first,
+        2,
+        "library.roots",
+        json!({"providerId": providers["body"]["providers"][1]["id"]}),
+        5000,
+    );
+    let children = app_call(
+        &mut first,
+        3,
+        "library.children",
+        json!({"itemId":roots["body"]["items"][0]["id"]}),
+        5000,
+    );
+    let rows = children["body"]["items"].as_array().unwrap();
+    let folder = rows.iter().find(|row| row["kind"] == "folder").unwrap();
+    let song = rows.iter().find(|row| row["kind"] == "song").unwrap();
+    assert_eq!(folder["children"], "available");
+    let body = json!({"itemId":folder["id"]});
+    assert_eq!(
+        app_call(&mut first, 4, "library.detail", body.clone(), 5000)["code"],
+        "not_found"
+    );
+    assert_eq!(
+        app_call(
+            &mut first,
+            5,
+            "library.children",
+            json!({"itemId":song["id"]}),
+            5000
+        )["code"],
+        "not_found"
+    );
+    assert_eq!(
+        app_call(
+            &mut first,
+            6,
+            "library.children",
+            json!({"itemId":"AAAAAAAAAAAAAAAAAAAAAAAA"}),
+            5000
+        )["code"],
+        "not_found"
+    );
+    let other = session_pair(&fixture, library_acl());
+    let mut second = connect(&other["accessToken"]);
+    app_read(&mut second);
+    assert_eq!(
+        app_call(&mut second, 1, "library.children", body.clone(), 5000)["code"],
+        "not_found"
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 6);
+    let albums = app_call(&mut first, 7, "library.children", body, 5000);
+    assert_eq!(albums["body"]["items"][0]["kind"], "album");
+    assert_eq!(albums["body"]["detailItemIds"], json!([]));
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 10);
+    let body = json!({"itemId":albums["body"]["items"][0]["id"]});
+    let tracks = app_call(&mut first, 8, "library.children", body.clone(), 5000);
+    assert_eq!(tracks["type"], "result");
+    let rows = tracks["body"]["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 32);
+    assert!(rows
+        .iter()
+        .all(|row| row["kind"] == "song" && row["children"] == "unsupported"));
+    assert_eq!(tracks["body"]["detailItemIds"], json!([]));
+    let last = app_call(
+        &mut first,
+        9,
+        "library.children",
+        json!({"itemId":body["itemId"], "after":tracks["body"]["nextCursor"]}),
+        5000,
+    );
+    assert_eq!(last["body"]["items"].as_array().unwrap().len(), 1);
+    assert!(last["body"]["nextCursor"].is_null());
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 20);
+    upstream.mode.store(15, Ordering::SeqCst);
+    let wrong = app_call(&mut first, 10, "library.children", body, 5000);
+    assert_eq!(wrong["code"], "not_found");
+    assert!(wrong.get("body").is_none());
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 25);
 }
 
 #[test]

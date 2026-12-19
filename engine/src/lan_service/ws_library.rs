@@ -21,12 +21,12 @@ impl Locators {
             self.0.pop_front();
         }
     }
-    pub(super) fn get(&mut self, id: &str, now: Instant) -> Option<Locator> {
+    pub(super) fn get(&mut self, id: &str, now: Instant) -> Option<(Locator, Instant)> {
         self.expire(now);
         self.0
             .iter()
             .find(|(_, v)| v.id == id)
-            .map(|(_, v)| v.clone())
+            .map(|(expires, v)| (v.clone(), *expires))
     }
     pub(super) fn publish(&mut self, page: Vec<Locator>, now: Instant) {
         self.expire(now);
@@ -122,7 +122,20 @@ pub(super) async fn dispatch(
     request: Browse,
     deadline: tokio::time::Instant,
     detail: bool,
+    locator: Option<(Locator, Instant)>,
 ) -> Result<LibraryReply, Problem> {
+    if let (Browse::Children(_, after), Some((locator, expires))) = (&request, locator) {
+        return library::music_children(
+            state,
+            bearer,
+            binding,
+            locator,
+            after.as_deref(),
+            deadline.min(expires),
+            detail,
+        )
+        .await;
+    }
     library::dispatch_scoped(
         state,
         bearer,

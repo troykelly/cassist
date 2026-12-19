@@ -16,7 +16,9 @@ use url::Url;
 
 use crate::url_source::{self, HttpsTrust, OriginRule, PrivateHeaders};
 
+mod music;
 mod wire;
+pub(crate) use music::PhysicalMusic;
 // Private qualification, deliberately not wired to LAN selection or playback.
 #[allow(
     dead_code,

@@ -103,7 +103,7 @@ impl LibraryAccount {
         }
     }
 
-    async fn children(&self, root: &Root, detail: bool) -> Result<Vec<Row>, Problem> {
+    async fn children(&self, root: &Root, detail: bool, music: bool) -> Result<Vec<Row>, Problem> {
         match (&self.adapter, root) {
             (LibraryAdapter::Audiobookshelf { client, .. }, Root::Abs(root)) => {
                 if root.media_type == abs::MediaType::Other {
@@ -137,6 +137,7 @@ impl LibraryAccount {
                         duration: None,
                         children: "unsupported",
                         detail: None,
+                        music: None,
                     })
                     .collect())
             }
@@ -157,18 +158,28 @@ impl LibraryAccount {
                 Ok(page
                     .items
                     .into_iter()
-                    .map(|item| Row {
-                        detail: detail
-                            .then(|| emby::DirectAudio::from_child(&root.reference, &item))
-                            .flatten(),
-                        raw: item.reference.id().as_str().into(),
-                        kind: emby_kind(item.reference.kind()),
-                        title: item.name,
-                        duration: item
-                            .runtime_ticks
-                            .map(|n| n / 10_000)
-                            .filter(|&n| n <= 9_007_199_254_740_991),
-                        children: "unsupported",
+                    .map(|item| {
+                        let music = music
+                            .then(|| emby::PhysicalMusic::from_root(&root.reference, &item))
+                            .flatten();
+                        Row {
+                            detail: detail
+                                .then(|| emby::DirectAudio::from_child(&root.reference, &item))
+                                .flatten(),
+                            raw: item.reference.id().as_str().into(),
+                            kind: emby_kind(item.reference.kind()),
+                            title: item.name,
+                            duration: item
+                                .runtime_ticks
+                                .map(|n| n / 10_000)
+                                .filter(|&n| n <= 9_007_199_254_740_991),
+                            children: if music.is_some() {
+                                "available"
+                            } else {
+                                "unsupported"
+                            },
+                            music,
+                        }
                     })
                     .collect())
             }
@@ -401,21 +412,25 @@ impl Library {
                 .filter(|row| row.detail.is_some())
                 .map(|row| &row.id)
                 .collect::<Vec<_>>());
-            for row in rows.drain(start..end) {
-                if let Some(target) = row.detail {
-                    locators.push(Locator {
-                        view: query.view,
-                        account: query.account,
-                        id: row.id,
-                        target,
-                    });
-                }
+        }
+        for row in rows.drain(start..end) {
+            let target = row
+                .music
+                .map(LocatorTarget::Music)
+                .or_else(|| row.detail.map(LocatorTarget::Audio));
+            if let Some(target) = target {
+                locators.push(Locator {
+                    view: query.view,
+                    account: query.account,
+                    id: row.id,
+                    target,
+                });
             }
         }
         Ok(LibraryReply {
             body,
             locators,
-            fence: query.detail.then_some(query.account),
+            fence: query.view.connection.is_some().then_some(query.account),
         })
     }
 }
@@ -441,7 +456,13 @@ pub(super) struct Locator {
     view: View,
     account: usize,
     pub(super) id: String,
-    target: emby::DirectAudio,
+    target: LocatorTarget,
+}
+
+#[derive(Clone)]
+enum LocatorTarget {
+    Audio(emby::DirectAudio),
+    Music(emby::PhysicalMusic),
 }
 
 pub(super) fn check_account(
@@ -474,6 +495,9 @@ pub(super) async fn detail(
     if locator.view != view {
         return Err(Problem::NotFound);
     }
+    let LocatorTarget::Audio(target) = locator.target else {
+        return Err(Problem::NotFound);
+    };
     let configured = library
         .accounts
         .get(locator.account)
@@ -482,7 +506,7 @@ pub(super) async fn detail(
     let LibraryAdapter::Emby { client, roots } = &configured.adapter else {
         return Err(Problem::NotFound);
     };
-    if !roots.contains(locator.target.root_id()) {
+    if !roots.contains(target.root_id()) {
         return Err(Problem::NotFound);
     }
     let _permit = library
@@ -490,8 +514,7 @@ pub(super) async fn detail(
         .try_acquire()
         .map_err(|_| Problem::RateLimited)?;
     let deadline = deadline.min(tokio::time::Instant::now() + PROVIDER_DEADLINE);
-    let result =
-        tokio::time::timeout_at(deadline, client.direct_audio_detail(&locator.target)).await;
+    let result = tokio::time::timeout_at(deadline, client.direct_audio_detail(&target)).await;
     recheck(state, bearer, view, configured)?;
     if tokio::time::Instant::now() >= deadline {
         return Err(Problem::Unavailable);
@@ -509,18 +532,18 @@ pub(super) async fn detail(
         "",
         &configured.alias,
     );
-    let raw = locator.target.item_id().as_str();
+    let raw = target.item_id().as_str();
     let description = detail.overview.filter(|value| {
         display(value)
             && !value.contains(raw)
-            && !value.contains(locator.target.root_id().as_str())
+            && !value.contains(target.root_id().as_str())
             && !value.contains(configured.alias.as_ref())
     });
     let item = Row {
         raw: raw.into(),
         title: detail
             .title
-            .filter(|value| !value.contains(locator.target.root_id().as_str())),
+            .filter(|value| !value.contains(target.root_id().as_str())),
         kind: "song",
         duration: detail
             .runtime_ticks
@@ -528,6 +551,7 @@ pub(super) async fn detail(
             .filter(|&n| n <= 9_007_199_254_740_991),
         children: "unsupported",
         detail: None,
+        music: None,
     }
     .project(locator.id, &provider, &configured.alias);
     Ok(LibraryReply {
@@ -535,6 +559,126 @@ pub(super) async fn detail(
         locators: Vec::new(),
         fence: Some(locator.account),
     })
+}
+
+pub(super) async fn music_children(
+    state: &State,
+    bearer: &Secret,
+    binding: (ControllerId, u64, [u8; 16]),
+    locator: Locator,
+    after: Option<&str>,
+    deadline: tokio::time::Instant,
+    detail: bool,
+) -> Result<LibraryReply, Problem> {
+    let library = state.library.as_ref().ok_or(Problem::NotFound)?;
+    let view = View {
+        controller: binding.0,
+        revision: binding.1,
+        connection: Some(binding.2),
+    };
+    if locator.view != view {
+        return Err(Problem::NotFound);
+    }
+    let LocatorTarget::Music(path) = locator.target else {
+        return Err(Problem::NotFound);
+    };
+    let configured = library
+        .accounts
+        .get(locator.account)
+        .ok_or(Problem::NotFound)?;
+    recheck(state, bearer, view, configured)?;
+    let LibraryAdapter::Emby { client, roots } = &configured.adapter else {
+        return Err(Problem::NotFound);
+    };
+    if !roots.contains(path.root_id()) {
+        return Err(Problem::NotFound);
+    }
+    let _permit = library
+        .active
+        .try_acquire()
+        .map_err(|_| Problem::RateLimited)?;
+    let deadline = deadline.min(tokio::time::Instant::now() + PROVIDER_DEADLINE);
+    if tokio::time::Instant::now() >= deadline {
+        return Err(Problem::Unavailable);
+    }
+    let result = tokio::time::timeout_at(
+        deadline,
+        client.physical_music_children(
+            &path,
+            emby::PageRequest::new(0, UPSTREAM_WINDOW).map_err(emby_error)?,
+        ),
+    )
+    .await;
+    recheck(state, bearer, view, configured)?;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(Problem::Unavailable);
+    }
+    let page = result
+        .map_err(|_| Problem::Unavailable)?
+        .map_err(|error| match error {
+            emby::Error::Scope => Problem::NotFound,
+            _ => emby_error(error),
+        })?;
+    if page.next_offset.is_some()
+        || page.navigation_limited
+        || page.reported_total as usize != page.items.len()
+    {
+        return Err(Problem::Unavailable);
+    }
+    let provider = library.reference(
+        view,
+        locator.account,
+        RefKind::Provider,
+        "",
+        &configured.alias,
+    );
+    let rows = page
+        .items
+        .into_iter()
+        .map(|item| {
+            let music = path.extend(&item);
+            let id = library.reference(
+                view,
+                locator.account,
+                RefKind::Child,
+                &locator.id,
+                item.reference.id().as_str(),
+            );
+            Row {
+                raw: item.reference.id().as_str().into(),
+                title: item.name.filter(|name| !path.contains_reference(name)),
+                kind: emby_kind(item.reference.kind()),
+                duration: item
+                    .runtime_ticks
+                    .map(|n| n / 10_000)
+                    .filter(|&n| n <= 9_007_199_254_740_991),
+                children: if music.is_some() {
+                    "available"
+                } else {
+                    "unsupported"
+                },
+                detail: None,
+                music,
+            }
+            .project(id, &provider, &configured.alias)
+        })
+        .collect();
+    let now = ClockSample::now()?;
+    library.page(
+        PageQuery {
+            view,
+            provider: &provider,
+            scope: &locator.id,
+            after,
+            now: now
+                .monotonic
+                .saturating_duration_since(library.epoch)
+                .as_secs(),
+            detail,
+            account: locator.account,
+        },
+        rows,
+    )
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RefKind {
@@ -640,6 +784,7 @@ impl Root {
             duration: None,
             children,
             detail: None,
+            music: None,
         }
     }
 }
@@ -650,6 +795,7 @@ struct Row {
     duration: Option<u64>,
     children: &'static str,
     detail: Option<emby::DirectAudio>,
+    music: Option<emby::PhysicalMusic>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -665,6 +811,8 @@ struct Projected {
     selection: &'static str,
     #[serde(skip)]
     detail: Option<emby::DirectAudio>,
+    #[serde(skip)]
+    music: Option<emby::PhysicalMusic>,
 }
 impl Row {
     fn project(self, id: String, provider_id: &str, alias: &str) -> Projected {
@@ -683,6 +831,7 @@ impl Row {
             children: self.children,
             selection: "unsupported",
             detail: self.detail,
+            music: self.music,
         }
     }
 }
@@ -824,7 +973,7 @@ pub(super) async fn dispatch_scoped(
             check_deadline()?;
             Ok::<Vec<Projected>, Problem>(
                 configured
-                    .children(&root, detail)
+                    .children(&root, detail, view.connection.is_some())
                     .await?
                     .into_iter()
                     .map(|row| {
