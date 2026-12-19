@@ -4,7 +4,7 @@ import { createPortalOidc } from './portal-oidc.mjs';
 import { exercisePortalTransaction } from './portal-transaction.exercise.mjs';
 
 function check(ok) { if (!ok) throw Error('portal qualification failed'); }
-const issuer='https://issuer.invalid', redirect='https://portal.invalid/callback';
+const issuer='https://issuer.invalid', redirect='https://portal.invalid/_auth/callback';
 const config=Object.freeze({registered:true,issuer,discovery:issuer+'/.well-known/openid-configuration',
   authorization:issuer+'/authorize',token:issuer+'/token',jwks:issuer+'/keys',redirect,
   environment:'test',group:'group',clientId:'portal',clientSecret:'synthetic-secret',algorithm:'ES256',clientAuth:'client_secret_basic'});
@@ -71,8 +71,7 @@ export async function exercisePortalOidc(compose) {
       }};
     const request = overrides => createPortalOidc(config,{...ports,...overrides});
     const adapter=request();
-    return {adapter,request,counts,records,baseline,advance(ms=300001){now+=ms;},clock:ports.clock,async initiate(client=adapter){
-      const url=await client.begin(browser);
+    function authorize(url) {
       if (url===null) return null;
       const u=new URL(url);nonce=u.searchParams.get('nonce');
       challenge=u.searchParams.get('code_challenge');
@@ -82,7 +81,9 @@ export async function exercisePortalOidc(compose) {
       const state=u.searchParams.get('state');
       check(state?.length===43 && nonce?.length===43 && u.searchParams.get('code_challenge')?.length===43);
       return `${redirect}?state=${state}&code=synthetic-code`;
-    }};
+    }
+    return {adapter,request,counts,records,baseline,advance(ms=300001){now+=ms;},clock:ports.clock,
+      authorization:config.authorization,redirect,authorize,async initiate(client=adapter){return authorize(await client.begin(browser));}};
   }
   if (compose !== undefined) return compose({fixture,browser,otherBrowser});
   const disabled=createPortalOidc({},new Proxy({}, {get(){throw Error('disabled touched ports');}}));

@@ -107,3 +107,59 @@ there are no write, network, subprocess, worker or addon grants. This is
 defense in depth for audited test code using normal APIs, not a malicious-code
 OS sandbox. Diagnostics are count-only. SQLite does not qualify hosted D1,
 external clock or restore fencing, real browser cookie behavior, or deployment.
+
+## Private HTTP sign-in boundary
+
+[The adapter](portal-http.mjs) has no deployed origin or route. Its installer
+requires the fixed HTTPS portal origin, approved provider authorization URL and
+registered callback `GET /_auth/callback` on that origin. The portal can start
+sign-in through a top-level same-origin HTML form with no successful controls,
+`POST /_auth/login`. A null body or verified zero-byte URL-encoded form is
+accepted; nonempty bodies are not parsed. A `fetch()` call is not a top-level
+navigation and is not the login mechanism. Neither entry accepts a
+caller-supplied redirect. The trusted ingress must supply the original
+origin-form request target separately from the Fetch `Request` (which can
+normalize URLs). Do not substitute a reconstructed target or use `Host` or
+forwarding headers to choose the origin. If ingress cannot preserve this
+contract, do not bind the adapter. The original bounded callback query is
+passed unchanged to the registered OIDC core, which validates allowed decoded
+form parameter names, values and uniqueness. It does not require canonical
+percent-escape spelling or ordering and does not interpret a query as a
+redirect. Redact callback queries, cookies, identities
+and provider responses at every layer; no analytics on these request paths.
+
+Successful initiation sets distinct short-lived browser-binding and sealed
+transaction cookies. Both use `__Host-`, `Secure`, `HttpOnly`, `SameSite=Lax`,
+`Path=/`, and no `Domain`, so the cross-site top-level GET can return the binding.
+Callback responses never set or clear either cookie; they expire naturally.
+A presented session blocks both entry points until the separate logout path
+ends it. Callbacks redirect to one fixed clean portal URL with no-store and
+no-referrer. Only definite success from the trusted local session authority
+emits a new host-only opaque session cookie. The port receives a validated
+account tuple, the browser binding, a fresh proposed session ID, and absolute
+expiry, not provider tokens, code, or raw cookies. Its `true` receipt must
+mean that exact session is durably current and that competing, superseded or
+ambiguous issuance cannot win. No identity assertion confers other permissions.
+
+The installer explicitly supplies a request timeout of at most 15 seconds,
+trusted UTC wall time and an independently monotonic elapsed clock including
+suspension. The same frozen deadline context (absolute wall and elapsed
+deadlines and an abort signal) goes to the request binding and session issuer.
+Ports must bound their own I/O, propagate cancellation/deadline to the
+underlying authority, and stop starting work when canceled. The caller races
+the operation against cancellation and checks both clocks before/after every
+awaited phase. A late, ambiguous or regressed-time result emits no cookie and
+is never retried; abort is not evidence of rollback, and any unacknowledged
+committed session remains the authority's responsibility. The offline tests
+do not qualify production cancellation, clock suspension or storage fencing.
+
+The offline HTTP composition exercises real OIDC, sealed transactions and
+SQLite replay through Fetch requests with a synthetic issuer and a fake
+atomic session port. It verifies same-envelope duplicates, overlapping
+callbacks, invalid tokens, denied issuance and a lost replay acknowledgment.
+It does not implement the session store, account lookup, logout, revocation,
+or provider-session validity. Two concurrent first starts without a stable
+binding can create independent intents; no cookie ordering is guaranteed
+between those responses. Before release, qualify stable browser intent and
+session fencing, ingress, browser cookie behavior, hosted replay and key
+custody, and the independently approved exact Identity registration.
