@@ -7,9 +7,11 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import stat
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 from zipfile import BadZipFile
 
@@ -22,6 +24,31 @@ CONTROLLER = ('ConnectionRoutePolicy', 'DirectLocalSession', 'ForegroundLibrary'
 INPUTS = (ADAPTER, *(APP + unit + '.java' for unit in CONTROLLER))
 OWNERS = {'AndroidLanBinding', *CONTROLLER}
 LIMIT = 256 * 1024
+OUTPUT_LIMIT = 2 * 1024**2
+
+
+def bounded_output(command, root, env, phase):
+    """Keep fixed tool stdout bounded without retaining stderr or diagnostic paths."""
+    with subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        deadline = time.monotonic() + 120
+        result = bytearray()
+        try:
+            fd = process.stdout.fileno()
+            while True:
+                remaining = deadline - time.monotonic()
+                d.require(remaining > 0 and select.select([fd], [], [], remaining)[0], f'{phase} timed out')
+                chunk = os.read(fd, min(4096, OUTPUT_LIMIT + 1 - len(result)))
+                if not chunk:
+                    break
+                result.extend(chunk)
+                d.require(len(result) <= OUTPUT_LIMIT, f'{phase} exceeded output limit')
+            d.require(process.wait(timeout=max(0, deadline - time.monotonic())) == 0, f'{phase} failed')
+            return bytes(result)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
 
 
 class Arguments(d.PrivateArguments):
@@ -96,11 +123,7 @@ def compile_adapter(args, root=d.ROOT):
                    'LANG': 'C', 'LC_ALL': 'C', 'GIT_OPTIONAL_LOCKS': '0', 'GIT_NO_REPLACE_OBJECTS': '1'}
 
             def run(program, argv, phase):
-                result = subprocess.run((str(program), *map(str, argv)), cwd=root, env=env,
-                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                        stderr=subprocess.DEVNULL, timeout=120, check=False)
-                d.require(result.returncode == 0 and len(result.stdout) <= 2 * 1024**2, f'{phase} failed')
-                return result.stdout
+                return bounded_output((str(program), *map(str, argv)), root, env, phase)
 
             def git(*argv):
                 return run('/usr/bin/git', argv, 'platform source check')

@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """SDK-free checks for the exact platform compiler source/output inventory."""
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import debug_apk as d
 import platform_compile as p
@@ -11,6 +13,16 @@ COMMIT = 'a' * 40
 
 
 class PlatformCompileTests(unittest.TestCase):
+    def test_bounded_tool_output(self):
+        with TemporaryDirectory() as directory, patch.object(p, 'OUTPUT_LIMIT', 32):
+            root = Path(directory)
+            command = (sys.executable, '-IB', '-c')
+            self.assertEqual(p.bounded_output((*command, 'print("x" * 31)'), root, {}, 'fixture'), b'x' * 31 + b'\n')
+            with self.assertRaisesRegex(d.Refused, 'output limit'):
+                p.bounded_output((*command, 'print("x" * 32)'), root, {}, 'fixture')
+            with self.assertRaisesRegex(d.Refused, 'failed'):
+                p.bounded_output((*command, 'raise SystemExit(1)'), root, {}, 'fixture')
+
     def test_exact_commit_and_named_sources(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

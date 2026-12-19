@@ -44,12 +44,14 @@ public final class AndroidLanBindingTest {
         NetworkCallback active;
         int registered, removed;
         Runnable duringRegister;
-        boolean rejectRegistration, rejectRemoval;
+        boolean rejectRegistration, rejectRemoval, failRuntime;
 
         @Override public void registerNetworkCallback(NetworkRequest request, NetworkCallback callback, Handler handler) {
-            check(active == null && request.capabilities().equals(Set.of(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) &&
+            check(active == null && request.capabilities().equals(Set.of(NetworkCapabilities.NET_CAPABILITY_NOT_VPN,
+                    NetworkCapabilities.NET_CAPABILITY_TRUSTED, NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)) &&
                     request.transports().equals(Set.of(NetworkCapabilities.TRANSPORT_WIFI, NetworkCapabilities.TRANSPORT_ETHERNET)));
             if (rejectRegistration) throw new SecurityException();
+            if (failRuntime) throw new IllegalStateException();
             if (duringRegister != null) duringRegister.run();
             active = callback;
             registered++;
@@ -87,11 +89,15 @@ public final class AndroidLanBindingTest {
         final List<AndroidLanBinding.Ready> ready = new ArrayList<>();
         final List<ForegroundLibrary.State> states = new ArrayList<>();
         Runnable onSelect;
+        Runnable onReady;
         final ForegroundLibrary owner = new ForegroundLibrary(() -> 0L, handler::post, state -> {
             states.add(state);
             if (state.stage() == ForegroundLibrary.Stage.SELECTED && onSelect != null) onSelect.run();
         });
-        final AndroidLanBinding adapter = new AndroidLanBinding(manager, handler, owner, ready::add);
+        final AndroidLanBinding adapter = new AndroidLanBinding(manager, handler, owner, event -> {
+            ready.add(event);
+            if (onReady != null) onReady.run();
+        });
 
         ConnectivityManager.NetworkCallback start() {
             check(adapter.select(selected, PEER) != null);
@@ -157,6 +163,8 @@ public final class AndroidLanBindingTest {
         routeRefusal(new LinkProperties("wlan0", List.of(new LinkAddress(PEER, 24)), List.of(DIRECT), null));
         routeRefusal(new LinkProperties("wlan0", List.of(new LinkAddress(LOCAL, 24)), List.of(DIRECT), new IpPrefix(ip(0, 0, 0, 0), 0)));
         for (var invalid : List.of(new NetworkCapabilities(false, NetworkCapabilities.TRANSPORT_WIFI),
+                new NetworkCapabilities(true, false, true, NetworkCapabilities.TRANSPORT_WIFI),
+                new NetworkCapabilities(true, true, false, NetworkCapabilities.TRANSPORT_WIFI),
                 new NetworkCapabilities(true, 0), new NetworkCapabilities(true, 0, NetworkCapabilities.TRANSPORT_WIFI))) {
             try (var f = new Fixture()) {
                 f.lane.run(() -> {
@@ -166,6 +174,15 @@ public final class AndroidLanBindingTest {
                     check(f.ready.isEmpty() && f.manager.removed == 1);
                 });
             }
+        }
+        try (var f = new Fixture()) {
+            f.lane.run(() -> {
+                var callback = f.start();
+                f.snapshots(callback);
+                callback.onCapabilitiesChanged(f.equal, new NetworkCapabilities(true, NetworkCapabilities.TRANSPORT_ETHERNET));
+                check(f.ready.size() == 1 && f.manager.removed == 1);
+                check(!f.owner.pair(f.ready.get(0).selection(), new byte[]{1}));
+            });
         }
         try (var f = new Fixture()) {
             f.lane.run(() -> {
@@ -202,6 +219,9 @@ public final class AndroidLanBindingTest {
                 f.manager.rejectRegistration = true;
                 check(f.adapter.select(f.selected, PEER) == null);
                 f.manager.rejectRegistration = false;
+                f.manager.failRuntime = true;
+                check(f.adapter.select(f.selected, PEER) == null);
+                f.manager.failRuntime = false;
                 // Disposal wins before the simulated system service returns successfully.
                 f.manager.duringRegister = f.adapter::dispose;
                 check(f.adapter.select(f.selected, PEER) == null);
@@ -231,6 +251,44 @@ public final class AndroidLanBindingTest {
                 callback.onBlockedStatusChanged(f.equal, true);
                 check(f.manager.removed == 1 && f.adapter.select(f.selected, PEER) == null && f.ready.isEmpty());
             });
+        }
+    }
+
+    private static void callbackLaneAndUnavailable() {
+        try (var f = new Fixture()) {
+            var callback = new ConnectivityManager.NetworkCallback[1];
+            f.lane.run(() -> callback[0] = f.start());
+            f.snapshots(callback[0]); // Deliberately not on the selected Handler lane.
+            callback[0].onUnavailable();
+            check(f.ready.isEmpty() && f.manager.removed == 0);
+            f.lane.run(() -> {
+                callback[0].onUnavailable();
+                f.snapshots(callback[0]);
+                check(f.ready.isEmpty() && f.manager.removed == 1);
+            });
+        }
+    }
+
+    private static void admittedCallbackAndConcurrentDisposal() throws Exception {
+        try (var f = new Fixture()) {
+            var admitted = new java.util.concurrent.CountDownLatch(1);
+            var disposed = new java.util.concurrent.CountDownLatch(1);
+            f.onReady = () -> {
+                admitted.countDown();
+                try { check(disposed.await(3, java.util.concurrent.TimeUnit.SECONDS)); }
+                catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); throw new AssertionError(interrupted); }
+                check(f.ready.size() == 1 && !f.owner.pair(f.ready.get(0).selection(), new byte[]{1}));
+            };
+            var task = new java.util.concurrent.FutureTask<Void>(() -> {
+                check(admitted.await(3, java.util.concurrent.TimeUnit.SECONDS));
+                f.adapter.dispose();
+                disposed.countDown();
+                return null;
+            });
+            var thread = new Thread(task); thread.setDaemon(true); thread.start();
+            f.lane.run(() -> f.snapshots(f.start()));
+            task.get(3, java.util.concurrent.TimeUnit.SECONDS);
+            check(f.manager.removed == 1 && f.ready.size() == 1 && f.sockets.calls.get() == 0);
         }
     }
 
@@ -268,6 +326,8 @@ public final class AndroidLanBindingTest {
         exactTicketAndLoss();
         routeAndCapabilityPolicy();
         disposalAndRefusals();
+        callbackLaneAndUnavailable();
+        admittedCallbackAndConcurrentDisposal();
         lossFencesBeforeQueuedUserIntent();
         onlyExplicitPairUsesFactory();
         System.out.println("Android selected LAN adapter JVM fixture passed");

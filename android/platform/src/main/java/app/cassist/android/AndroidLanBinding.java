@@ -119,6 +119,8 @@ final class AndroidLanBinding implements AutoCloseable {
         try {
             var request = new NetworkRequest.Builder().clearCapabilities()
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
                     .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                     .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET).build();
             connectivity.registerNetworkCallback(request, next, handler);
@@ -236,7 +238,9 @@ final class AndroidLanBinding implements AutoCloseable {
     }
 
     private static int lanTransport(NetworkCapabilities caps) {
-        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return -1;
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED) ||
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)) return -1;
         int[] transports = caps.getTransportTypes();
         if (transports.length != 1) return -1;
         int transport = transports[0];
