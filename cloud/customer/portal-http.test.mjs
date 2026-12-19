@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Aperim-Commercial
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {createPortalHttp,bindPortalEffectiveEdge,bindPortalRawPairActions} from './portal-http.mjs';
+import {createPortalHttp,bindPortalEffectiveEdge,bindPortalRawPairActions,bindPortalRawBrowserBinding} from './portal-http.mjs';
 
 const origin='https://portal.invalid', start='/_auth/login', callback='/_auth/callback', authorization='https://issuer.invalid/authorize';
 const config={registered:true,origin,redirect:origin+callback,authorization,sessionTtlMs:60_000,requestTimeoutMs:10_000};
@@ -9,7 +9,7 @@ const browser='A'.repeat(43), envelope='abc..def.ghi.jkl';
 const jar=`__Host-cassist-browser=${browser}; __Host-cassist-login=${envelope}`;
 const identity=Object.freeze({environment:'fixture',group:'fixture',issuer:'https://issuer.invalid',subject:'synthetic'});
 
-function setup({grant=true,advance=0,effective=false,query='?code=fixture'}={}) {
+function setup({grant=true,advance=0,effective=false,bootstrap=false,query='?code=fixture'}={}) {
   let now=1_800_000_000_000, binds=0, grants=0;
   const ports={clock:()=>now,elapsed:()=>now-1_800_000_000_000,
     bind({stage,read}) {
@@ -29,6 +29,7 @@ function setup({grant=true,advance=0,effective=false,query='?code=fixture'}={}) 
   };
   let handle;
   if (effective) assert.equal(bindPortalEffectiveEdge(config,ports,fn=>{handle=fn;return fn;}),undefined);
+  else if (bootstrap) assert.equal(bindPortalRawBrowserBinding(config,ports,fn=>{handle=fn;return fn;}),undefined);
   else handle=createPortalHttp(config,ports);
   return {handle,counts:()=>[binds,grants]};
 }
@@ -243,6 +244,88 @@ test('login sets transient host-only cookies; only definite fresh session commit
     assert.equal(denied.headers.get('location'),origin+'/');
     assert.equal(denied.headers.getSetCookie().length,0);
     assert.deepEqual(fixture.counts(),[1,1]);
+  }
+});
+
+test('private raw ordinary bootstrap is opt-in, inert before a bound deliberate start',async()=>{
+  const inert=new Proxy({},{get(){throw Error('unexpected port read');}});
+  assert.equal(bindPortalRawBrowserBinding({},inert,()=>assert.fail('unexpected install')),undefined);
+  assert.equal(bindPortalRawBrowserBinding(config,inert),undefined);
+  assert.throws(()=>bindPortalRawBrowserBinding(config,{},()=>assert.fail('unexpected install')),TypeError);
+  const f=setup({bootstrap:true});
+  const url=callback+'?code=fixture';
+  const login=(cookie)=>f.handle(request(start,'POST',{origin,...(cookie?{cookie}:{})}),start);
+  const initial=await login();
+  assert.equal(initial.status,303);assert.equal(initial.headers.get('location'),origin+'/');
+  assert.equal(initial.headers.get('cache-control'),'no-store');assert.equal(initial.headers.get('referrer-policy'),'no-referrer');
+  const first=initial.headers.getSetCookie();assert.equal(first.length,1);
+  assert.match(first[0],/^__Host-cassist-browser=[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]; Max-Age=300; Path=\/; Secure; HttpOnly; SameSite=Lax$/);
+  assert.deepEqual(f.counts(),[0,0]);
+  const competing=await login(); // another first action, or browser dropped/expired the cookie
+  assert.notEqual(competing.headers.getSetCookie()[0],first[0]);
+  const partial=await login(`__Host-cassist-login=${envelope}`);
+  assert.equal(partial.headers.get('location'),origin+'/');
+  assert.equal(partial.headers.getSetCookie().length,1);
+  assert.match(partial.headers.getSetCookie()[0],/^__Host-cassist-browser=.*; Max-Age=300; Path=\/; Secure; HttpOnly; SameSite=Lax$/);
+  assert.deepEqual(f.counts(),[0,0]);
+  const binder=first[0].split(';')[0];
+  for (const [input,target] of [[request(start),start],[request(start,'POST'),start],
+    [request(start,'POST',{origin},'x'),start],[request('/x/..'+start,'POST',{origin}),'/x/..'+start],
+    [request(start,'POST',{origin}),undefined],[request(url,'GET',{}),url],
+    [request(url,'GET',{cookie:binder}),url],
+    [request(url,'GET',{cookie:`__Host-cassist-login=${envelope}`}),url]]) {
+    assert.equal((await f.handle(input,target)).headers.getSetCookie().length,0);
+  }
+  for(const cookie of [`__Host-cassist-session=${session}`,`${binder}; __Host-cassist-session=${session}`,
+    `${binder}; __Host-cassist-session=malformed`,`${binder}; ${binder}`,'__Host-cassist-browser=malformed']) {
+    await cleanPairResponse(await login(cookie));
+  }
+  assert.deepEqual(f.counts(),[0,0]);
+  for (const cookie of [binder,`${binder}; __Host-cassist-login=${envelope}`]) {
+    const started=await login(cookie);
+    assert.equal(started.headers.get('location'),authorization+'?synthetic=1');
+    assert.deepEqual(started.headers.getSetCookie(),[
+      `${binder}; Max-Age=86718; Path=/; Secure; HttpOnly; SameSite=Lax`,
+      `__Host-cassist-login=${envelope}; Max-Age=300; Path=/; Secure; HttpOnly; SameSite=Lax`]);
+  }
+  assert.deepEqual(f.counts(),[2,0]);
+  assert.equal((await f.handle(request(url,'GET',{cookie:`${jar}; __Host-cassist-session=${session}`}),url)).headers.getSetCookie().length,0);
+  assert.deepEqual(f.counts(),[2,0]);
+  const complete=await f.handle(request(url,'GET',{cookie:jar}),url);
+  assert.equal(complete.headers.getSetCookie().length,1);
+  assert.match(complete.headers.getSetCookie()[0],/^__Host-cassist-session=/);
+  assert.deepEqual(f.counts(),[3,1]);
+});
+
+test('private ordinary bootstrap and bound stage refuse abort, late or invalid initiation',async()=>{
+  for (const mode of ['abort','wall','elapsed','late','invalid','unstaged']) {
+    const abort=new AbortController();let now=1_800_000_000_000,tick=0,calls=0,finish;
+    const pending=new Promise(resolve=>{finish=resolve;});
+    let handle;
+    bindPortalRawBrowserBinding({...config,requestTimeoutMs:20},{clock:()=>now,elapsed:()=>tick,
+      bind({stage}) {calls++;return {begin(){
+        if(mode!=='unstaged') assert.ok(stage(envelope));
+        if(mode==='wall') now--;
+        if(mode==='elapsed') tick+=20;
+        if(mode==='late') return pending;
+        return mode==='invalid'?origin+'/':authorization+'?synthetic=1';
+      }};},issueSession(){assert.fail('unexpected issue');}},fn=>{handle=fn;});
+    if(mode==='abort') abort.abort();
+    const headers={origin,...(mode==='abort'?{}:{cookie:`__Host-cassist-browser=${browser}`})};
+    const response=await handle(new Request(origin+start,{method:'POST',headers,signal:abort.signal}),start);
+    assert.equal(response.headers.getSetCookie().length,0);
+    finish(authorization+'?synthetic=1');
+    assert.equal(calls,mode==='abort'?0:1);
+  }
+  for (const mode of ['wall','elapsed']) {
+    let reads=0,handle;
+    const now=1_800_000_000_000;
+    bindPortalRawBrowserBinding({...config,requestTimeoutMs:20},{
+      clock:()=>now-(mode==='wall'&&reads>0?1:0),
+      elapsed:()=>{reads++;return mode==='elapsed'&&reads>1?20:0;},
+      bind(){assert.fail('unexpected bind');},issueSession(){assert.fail('unexpected issue');},
+    },fn=>{handle=fn;});
+    await cleanPairResponse(await handle(request(start,'POST',{origin}),start));
   }
 });
 
