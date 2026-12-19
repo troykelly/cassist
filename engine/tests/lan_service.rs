@@ -1415,7 +1415,8 @@ async fn answer_provider(
                 assert!(url
                     .query_pairs()
                     .any(|(k, v)| k == "IncludeItemTypes" && v == "Audio"));
-                let items: Vec<_> = (0..33).map(|i| {
+                let total = if mode == 25 { 100 } else { 33 };
+                let items: Vec<_> = (0..total).map(|i| {
                     let mut row = json!({"Id":format!("emby-track-{i}"),"Type":"Audio","MediaType":"Audio","Name":if mode == 17 {"Changed track"} else {"Synthetic track"},"ParentId":if mode==15 {"wrong-parent"} else {"emby-album"}});
                     // The physically valid page deliberately contains absent,
                     // different and matching logical album IDs. A foreign
@@ -1427,7 +1428,7 @@ async fn answer_provider(
                     }
                     row
                 }).collect();
-                json!({"Items":items,"TotalRecordCount":33})
+                json!({"Items":items,"TotalRecordCount":total})
             } else if matches!(mode, 9 | 10) {
                 assert_eq!(parent, "emby-root");
                 let items: Vec<_> = (0..100).map(|i| json!({"Id":format!("emby-test-{mode}-{i}"),"Name":"Song","Type":"Audio","ParentId":"emby-root"})).collect();
@@ -1464,6 +1465,24 @@ async fn answer_provider(
                 return;
             }
             json!({"Id":if mode==7 {"other-item"} else {"emby-child"},"ServerId":if mode==11 {"other-server"} else {"server-1"},"Name":"Song","Type":"Audio","MediaType":"Audio","ParentId":if mode==6 {"other-root"} else {"emby-root"},"RunTimeTicks":33330000,"Overview":if mode==12 {"https://hidden.invalid"} else {"Synthetic song detail"},"Path":"/private/synthetic-only.mp3"})
+        }
+        path if path.starts_with("/emby/Users/user-1/Items/emby-track-") => {
+            for (key, value) in [
+                ("Fields", "ParentId,Overview"),
+                ("EnableImages", "false"),
+                ("EnableUserData", "false"),
+            ] {
+                assert!(url.query_pairs().any(|(k, v)| k == key && v == value));
+            }
+            if mode == 23 {
+                stalled.fetch_add(1, Ordering::SeqCst);
+                let mut byte = [0];
+                assert!(!matches!(socket.read(&mut byte).await, Ok(1)));
+                abandoned.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
+            let id = path.rsplit('/').next().unwrap();
+            json!({"Id":if mode==21 {"wrong-track"} else {id},"ServerId":if mode==22 {"other-server"} else {"server-1"},"Name":if mode==24 {"emby-folder internal"} else {"Synthetic track"},"Type":"Audio","MediaType":"Audio","ParentId":if mode==20 {"other-album"} else {"emby-album"},"AlbumId":"emby-album","Overview":if mode==24 {"emby-album internal"} else {"Synthetic track detail"},"Path":"/private/synthetic-only.mp3"})
         }
         _ => panic!("unexpected synthetic provider route"),
     };
@@ -1822,7 +1841,10 @@ fn app_wss_physical_music_rejects_other_socket_and_detail_locators_before_io() {
     assert!(rows
         .iter()
         .all(|row| row["kind"] == "song" && row["children"] == "unsupported"));
-    assert_eq!(tracks["body"]["detailItemIds"], json!([]));
+    assert_eq!(
+        tracks["body"]["detailItemIds"],
+        json!(rows.iter().map(|row| &row["id"]).collect::<Vec<_>>())
+    );
     let last = app_call(
         &mut first,
         9,
@@ -1831,6 +1853,10 @@ fn app_wss_physical_music_rejects_other_socket_and_detail_locators_before_io() {
         5000,
     );
     assert_eq!(last["body"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        last["body"]["detailItemIds"],
+        json!([last["body"]["items"][0]["id"]])
+    );
     assert!(last["body"]["nextCursor"].is_null());
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 20);
     upstream.mode.store(15, Ordering::SeqCst);
@@ -1838,6 +1864,108 @@ fn app_wss_physical_music_rejects_other_socket_and_detail_locators_before_io() {
     assert_eq!(wrong["code"], "not_found");
     assert!(wrong.get("body").is_none());
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 25);
+    let song = json!({"itemId":rows[0]["id"]});
+    assert_eq!(
+        app_call(&mut second, 2, "library.detail", song.clone(), 5000)["code"],
+        "not_found"
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 25);
+    for (i, (mode, calls, code)) in [
+        (16, 2, "not_found"),
+        (14, 3, "not_found"),
+        (20, 5, "not_found"),
+        (21, 5, "unavailable"),
+        (22, 5, "unavailable"),
+        (0, 5, ""),
+        (24, 5, ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        upstream.mode.store(mode, Ordering::SeqCst);
+        let before = upstream.calls.load(Ordering::SeqCst);
+        let reply = app_call(
+            &mut first,
+            11 + i as u32,
+            "library.detail",
+            song.clone(),
+            5000,
+        );
+        assert_eq!(upstream.calls.load(Ordering::SeqCst) - before, calls);
+        if code.is_empty() {
+            assert_eq!(reply["type"], "result");
+            assert_eq!(reply["body"]["item"]["id"], song["itemId"]);
+            assert_eq!(
+                reply["body"]["item"]["title"],
+                if mode == 24 {
+                    "Untitled"
+                } else {
+                    "Synthetic track"
+                }
+            );
+            assert_eq!(
+                reply["body"]["description"],
+                if mode == 24 {
+                    Value::Null
+                } else {
+                    json!("Synthetic track detail")
+                }
+            );
+            assert!(!reply.to_string().contains("/private/"));
+        } else {
+            assert_eq!(reply["code"], code);
+            assert!(reply.get("body").is_none());
+        }
+    }
+    upstream.mode.store(23, Ordering::SeqCst);
+    let before = upstream.calls.load(Ordering::SeqCst);
+    let held = app_call(&mut first, 18, "library.detail", song.clone(), 1000);
+    assert_eq!(
+        held,
+        json!({"type":"error", "id":18,"code":"deadline_exceeded"})
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst) - before, 5);
+    assert_eq!(upstream.stalled.load(Ordering::SeqCst), 1);
+    let release = Instant::now() + Duration::from_secs(2);
+    while upstream.abandoned.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < release);
+        thread::sleep(Duration::from_millis(5));
+    }
+    upstream.mode.store(25, Ordering::SeqCst);
+    let album = &albums["body"]["items"][0]["id"];
+    let mut ids = std::collections::HashSet::new();
+    let mut request = json!({"itemId":album});
+    let first_track = song["itemId"].clone();
+    for (id, expected) in [(19, 32), (20, 32), (21, 32), (22, 4)] {
+        let reply = app_call(&mut first, id, "library.children", request, 5000);
+        let hints = reply["body"]["detailItemIds"].as_array().unwrap();
+        assert_eq!(hints.len(), expected);
+        for hint in hints {
+            assert!(ids.insert(hint.as_str().unwrap().to_owned()));
+        }
+        request = json!({"itemId":album,"after":reply["body"]["nextCursor"]});
+    }
+    assert_eq!(ids.len(), 100);
+    let old_root = &roots["body"]["items"][0]["id"];
+    // Three pages of other emitted rows exceed the same mixed 128-entry
+    // budget, evicting the two navigation locators and early track hints.
+    upstream.mode.store(9, Ordering::SeqCst);
+    let mut request = json!({"itemId":old_root});
+    for id in 23..=25 {
+        let reply = app_call(&mut first, id, "library.children", request, 5000);
+        assert_eq!(reply["body"]["detailItemIds"].as_array().unwrap().len(), 32);
+        request = json!({"itemId":old_root,"after":reply["body"]["nextCursor"]});
+    }
+    let calls = upstream.calls.load(Ordering::SeqCst);
+    let evicted = app_call(
+        &mut first,
+        26,
+        "library.detail",
+        json!({"itemId":first_track}),
+        5000,
+    );
+    assert_eq!(evicted["code"], "not_found");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), calls);
 }
 
 #[test]

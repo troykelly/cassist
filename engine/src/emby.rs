@@ -18,7 +18,7 @@ use crate::url_source::{self, HttpsTrust, OriginRule, PrivateHeaders};
 
 mod music;
 mod wire;
-pub(crate) use music::PhysicalMusic;
+pub(crate) use music::{NestedAudio, PhysicalMusic};
 // Private qualification, deliberately not wired to LAN selection or playback.
 #[allow(
     dead_code,
@@ -653,16 +653,20 @@ impl Client {
         tokio::time::timeout(self.wait, async {
             self.check_identity().await?;
             self.check_direct_root(target).await?;
-            let mut url = self.user_route(&["Items", target.item.id.as_str()]);
-            url.query_pairs_mut()
-                .append_pair("Fields", "ParentId,Overview")
-                .append_pair("EnableImages", "false")
-                .append_pair("EnableUserData", "false");
-            let detail: wire::AudioDetail = self.get(&url, &self.token, MAX_BODY).await?;
-            detail.project(self, target)
+            self.audio_display(&target.item.id, &target.root.id).await
         })
         .await
         .map_err(|_| Error::Transport(url_source::Error::Timeout))?
+    }
+
+    async fn audio_display(&self, item: &Id, parent: &Id) -> Result<AudioDisplay, Error> {
+        let mut url = self.user_route(&["Items", item.as_str()]);
+        url.query_pairs_mut()
+            .append_pair("Fields", "ParentId,Overview")
+            .append_pair("EnableImages", "false")
+            .append_pair("EnableUserData", "false");
+        let detail: wire::AudioDetail = self.get(&url, &self.token, MAX_BODY).await?;
+        detail.project(self, item, parent)
     }
 
     async fn check_direct_root(&self, target: &DirectAudio) -> Result<(), Error> {

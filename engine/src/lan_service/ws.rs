@@ -50,6 +50,48 @@ const SEND_TIME: Duration = Duration::from_secs(2);
 const MAX_SOCKETS: usize = 2;
 const ACK_TIME: Duration = Duration::from_secs(10);
 
+fn detail_deadline(request: Instant, now: Instant) -> Instant {
+    request.min(now + library::PROVIDER_DEADLINE)
+}
+
+fn release_deadline(request: Instant, now: Instant) -> Instant {
+    request.min(now + SEND_TIME)
+}
+
+// Used by both the write and the flush poll through write_authority.
+fn release_live(deadline: Option<Instant>, at: Instant) -> bool {
+    deadline.is_none_or(|due| at < due)
+}
+
+#[test]
+fn app_detail_deadline_is_not_restarted_for_write_or_flush() {
+    let start = Instant::now();
+    let request = start + Duration::from_secs(5);
+    let deadline = detail_deadline(request, start);
+    assert_eq!(deadline, start + Duration::from_secs(3));
+    let locator = start + Duration::from_millis(750);
+    assert_eq!(detail_deadline(request.min(locator), start), locator);
+    let write = start + Duration::from_millis(2900);
+    let send = release_deadline(deadline, write);
+    assert_eq!(send, deadline);
+    assert!(release_live(Some(send), write));
+    // Simulate a Pending write or flush resuming at and after expiry. Both
+    // Timed polls check this same fence before invoking the underlying sink.
+    assert!(!release_live(Some(send), deadline));
+    assert!(!release_live(
+        Some(send),
+        deadline + Duration::from_millis(1)
+    ));
+    assert!(!release_live(
+        Some(release_deadline(deadline, deadline)),
+        deadline
+    ));
+    assert_eq!(
+        release_deadline(request, start),
+        start + Duration::from_secs(2)
+    );
+}
+
 pub(super) struct Handshake([u8; 24], pub(super) bool, pub(super) bool, pub(super) bool);
 impl Handshake {
     const HEADERS: [&'static str; 8] = [
@@ -874,7 +916,7 @@ fn write_authority<'a>(
     let at = Instant::from_std(now.monotonic);
     if admission.wake.invalid.load(Ordering::Acquire)
         || at >= admission.deadline
-        || deadline.is_some_and(|d| at >= d)
+        || !release_live(deadline, at)
         || watch.is_some_and(|fence| !fence.current())
         || !state.identity.valid_at(now.unix_seconds)
     {
@@ -1017,6 +1059,11 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                                     let locator = match &new.operation { Ok(AppOperation::Detail(id) | AppOperation::Library(Browse::Children(id, _))) => locators.get(id, now), _ => None };
                                     let mut new = new;
                                     if let Some((_, expires)) = &locator { new.deadline = new.deadline.min(*expires); }
+                                    // The provider proof and successful write/flush share
+                                    // this absolute deadline; dispatch cannot restart it.
+                                    if matches!(&new.operation, Ok(AppOperation::Detail(_))) {
+                                        new.deadline = detail_deadline(new.deadline, now);
+                                    }
                                     pending=Some(Pending{id:new.id, deadline:new.deadline, work:Box::pin(execute(state,&admission,new,locator))});
                                 }
                                 continue;
@@ -1071,7 +1118,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                         // Staged locators are not searchable while the result is
                         // flushing. A failed release closes the connection.
                         ws.get_mut().library_fence=Some(account);
-                        if !send(&mut ws,state,&admission,reply,request.deadline.min(Instant::now()+SEND_TIME)).await {break;}
+                        if !send(&mut ws,state,&admission,reply,release_deadline(request.deadline,Instant::now())).await {break;}
                         ws.get_mut().library_fence=None;
                         if admission.authorized(state, |user| library::check_account(state,user,account)).is_err() {break;}
                         locators.publish(staged, Instant::now());

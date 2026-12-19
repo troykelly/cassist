@@ -94,7 +94,7 @@ fn java_library_fixture() {
                 println!("LIBRARY_OK");
             }
             change @ ("moved-folder" | "foreign-track" | "removed-root" | "changed-tracks"
-            | "stall-album") => {
+            | "stall-album" | "stall-track") => {
                 upstream.mode.store(
                     match change {
                         "moved-folder" => 14,
@@ -102,6 +102,7 @@ fn java_library_fixture() {
                         "removed-root" => 16,
                         "changed-tracks" => 17,
                         "stall-album" => 18,
+                        "stall-track" => 23,
                         _ => unreachable!(),
                     },
                     Ordering::SeqCst,
