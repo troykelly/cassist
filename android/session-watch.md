@@ -5,7 +5,22 @@ This is package-private, SDK-independent Java source, not a runnable Android app
 List and selected detail are independent watches. A caller selects only from the validated list and accepts a detail snapshot before the protocol ACKs it. The socket closes on terminal or transport failure; the caller must also retire the lease and clear protected projections on route, authority or lifecycle change. It must not carry refs between leases. These sources do not implement Android network selection, credentials, lifecycle or rendering. A quiet watch has no app heartbeat, polling or status fetch. The queue uses source identifiers because the projection has no source titles; no side REST requests recover them.
 
 `DirectLocalSession` composes those pieces for one selected engine. It accepts
-an already bound LAN socket factory and trusted paired inputs. A credential-free
+trusted paired inputs separately from an already bound LAN socket factory. The
+trusted adapter captures the current `Authority` generation when starting a
+pairing handoff. Installing the result or revoking that authority requires the
+same generation; revocation returns a new generation without a bearer. Discovery
+and network callbacks must never call the pairing entry point. The opaque
+handles contain no credential or network state, and are local to this owner.
+
+Selection compares both current authority and previous selection. It retires
+the old socket but never opens a new one. Start is an explicit user decision
+carrying the exact returned `Selection`, usable once to start; retry requires
+a new selection even for the same binding. Pass the same selection to network
+loss or lifecycle suspension; a matching loss closes and returns an unbound
+generation to use for the next selection. Stale starts, loss, pairing replies
+and revocations cannot disturb the replacement. Serialize actual platform
+selection decisions; these handles do not identify an Android network themselves.
+A credential-free
 TLS verification and authenticated upgrade use the same socket. It exposes a
 view only after the instance and watch snapshot are validated; the caller must
 read `view()` for the current state and drop previously displayed data on
@@ -19,7 +34,7 @@ carry unresolved write uncertainty to a different pin.
 
 ## Checks
 
-- `android/check-watch` runs the production Java socket and projection code over JVM TLS loopback, testing pin and SAN rejection, negotiation, framing, ACKs, idle traffic and validation. It runs in `bin/check` with the route policy check.
+- `android/check-watch` runs the production Java socket and projection code over JVM TLS loopback, testing pin and SAN rejection, negotiation, framing, ACKs, idle traffic, validation and stale versus current loss during a held setup. It runs in `bin/check` with the route policy check.
 - `android/check-library-engine` checks the actual Rust LAN service through the same Java socket. The `engine commands` arguments also exercise the composed owner: pin failure and explicit repair, negotiated Emby browsing and detail, independent stopped queue moves/removes, stale views, revocation and fresh reconnection. Both run in standard Linux CI.
 - `android/check-watch-engine` is the separate long idle check against the actual Rust engine, including over 60 seconds of quiet. Run it when changing session watch or socket lifecycle. See the [fixture notes](watch-tests/engine/README.md).
 

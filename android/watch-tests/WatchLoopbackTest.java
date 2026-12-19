@@ -64,13 +64,14 @@ public final class WatchLoopbackTest {
             check(socket.getInputStream().read() == -1);
         }, (unused, port) -> {
             try (var owner = new DirectLocalSession(clock::get)) {
-                var binding = new DirectLocalSession.Binding(SocketFactory.getDefault(), InetAddress.getByName("127.0.0.1"),
-                        URI.create("https://localhost:" + port), pin);
-                var view = owner.connect(binding, BEARER, "engine", "id", false).get(3, TimeUnit.SECONDS);
+                var binding = new DirectLocalSession.Binding(SocketFactory.getDefault(), InetAddress.getByName("127.0.0.1"));
+                var authority = owner.acceptTrustedPairing(null, URI.create("https://localhost:" + port), pin, BEARER, "engine");
+                var selected = owner.selectNetwork(authority, null, binding);
+                var view = owner.connect(selected, "id").get(3, TimeUnit.SECONDS);
                 check(Long.valueOf(2).equals(owner.observedSeconds(view)));
                 clock.set(2100);
                 check(owner.observedSeconds(view) == null && idle.await(2, TimeUnit.SECONDS));
-                owner.suspend();
+                owner.networkLost(selected);
                 check(owner.view() == null && owner.observedSeconds(view) == null);
             }
         });
@@ -82,11 +83,17 @@ public final class WatchLoopbackTest {
             check(socket.getInputStream().read() == -1);
         }, (unused, port) -> {
             try (var owner = new DirectLocalSession(clock::get)) {
-                var binding = new DirectLocalSession.Binding(SocketFactory.getDefault(), InetAddress.getByName("127.0.0.1"),
-                        URI.create("https://localhost:" + port), pin);
-                var pending = owner.connect(binding, BEARER, "engine", "id", false);
+                var binding = new DirectLocalSession.Binding(SocketFactory.getDefault(), InetAddress.getByName("127.0.0.1"));
+                var authority = owner.acceptTrustedPairing(null, URI.create("https://localhost:" + port), pin, BEARER, "engine");
+                var stale = owner.selectNetwork(authority, null, binding);
+                var selected = owner.selectNetwork(authority, stale, binding);
+                var pending = owner.connect(selected, "id");
                 check(blocked.await(2, TimeUnit.SECONDS) && owner.view() == null);
-                owner.suspend();
+                check(owner.networkLost(stale) == null && owner.selectNetwork(authority, stale, binding) == null);
+                try { owner.connect(stale, "id").get(2, TimeUnit.SECONDS); throw new AssertionError("Stale intent started"); }
+                catch (ExecutionException expected) { check(expected.getCause() instanceof IOException); }
+                check(!pending.isDone());
+                check(owner.networkLost(selected) != null);
                 try { pending.get(2, TimeUnit.SECONDS); throw new AssertionError("Retired setup published"); }
                 catch (ExecutionException expected) { check(expected.getCause() instanceof IOException); }
                 check(owner.view() == null);
