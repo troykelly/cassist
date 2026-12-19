@@ -50,7 +50,11 @@ def dex(*names):
         struct.pack_into('<I', data, so + 4 * i, len(data))
         struct.pack_into('<I', data, to + 4 * i, i)
         struct.pack_into('<I', data, co + 32 * i, i)
-        data.extend(bytes([len(desc)]) + desc + b'\0')
+        size = len(desc)
+        while size >= 128:
+            data.append((size & 127) | 128)
+            size >>= 7
+        data.extend(bytes([size]) + desc + b'\0')
     struct.pack_into('<III', data, 32, len(data), 112, 0x12345678)
     for offset, start in [(56, so), (64, to), (96, co)]:
         struct.pack_into('<II', data, offset, n, start)
@@ -321,6 +325,74 @@ class DebugApk(unittest.TestCase):
                                               (dex(CORE)[:-1], (), (CORE,))]:
                 with self.subTest(extra=extra, originals=originals), self.assertRaises(d.Refused):
                     check(payload, extra, originals)
+
+    def test_dex_descriptor_diagnostics_are_fixed_and_do_not_change_policy(self):
+        def refuse(payload, label):
+            for synthetic in (True, False):
+                with self.assertRaises(d.Refused) as result:
+                    d.dex_classes(payload, synthetic=synthetic)
+                self.assertEqual(str(result.exception), 'unexpected dex class' +
+                                 (f' [{label}]' if synthetic else ''))
+
+        for name, label in (('com/android/tools/r8/RecordTag', 'DEX_RECORD_TAG'),
+                            ('java/lang/Record', 'DEX_PLATFORM_RECORD'),
+                            ('java/lang/invoke/MethodHandles$Lookup', 'DEX_PLATFORM_LOOKUP'),
+                            ('java/lang/invoke/VarHandle', 'DEX_PLATFORM_VAR_HANDLE'),
+                            ('java/lang/RecordOther', 'DEX_FOREIGN_DESCRIPTOR'),
+                            ('secret/private/Sensitive', 'DEX_FOREIGN_DESCRIPTOR'),
+                            (CORE + '-$$ExternalSyntheticLambda0', 'DEX_LOCAL_D8_DASH_SYNTHETIC_SHAPE'),
+                            (CORE + '-$$ExternalSyntheticLambda00', 'DEX_LOCAL_DESCRIPTOR_POLICY'),
+                            (CORE + 'Secret?Text', 'DEX_DESCRIPTOR_SHAPE')):
+            with self.subTest(label=label):
+                refuse(dex(name), label)
+        refuse(dex(CORE, CORE), 'DEX_DUPLICATE_DEFINITION')
+        self.assertEqual(d.dex_classes(dex(CORE + 'X' * 150), synthetic=True), {CORE + 'X' * 150})
+        self.assertEqual(d.dex_classes(dex(CORE + '$$ExternalSyntheticLambda0')),
+                         {CORE + '$$ExternalSyntheticLambda0'})
+
+    def test_dex_descriptor_length_and_ascii_refusals(self):
+        def string_data(value):
+            sample = bytearray(dex(CORE))
+            offset, = struct.unpack_from('<I', sample, 112)
+            sample[offset:] = value
+            struct.pack_into('<I', sample, 32, len(sample))
+            return sample
+
+        prefix = b'Lapp/cassist/android/'
+        for raw, label in ((b'\x80\x00', 'DEX_DESCRIPTOR_LENGTH_ENCODING'),
+                           (b'\x80' * 5 + b'\x00', 'DEX_DESCRIPTOR_LENGTH_ENCODING'),
+                           (b'\x80' * 4 + b'\x10', 'DEX_DESCRIPTOR_LENGTH_ENCODING'),
+                           (b'\xff\xff\xff\xff\x0f', 'DEX_DESCRIPTOR_LENGTH_LIMIT'),
+                           (b'\x81\x04', 'DEX_DESCRIPTOR_LENGTH_LIMIT'),
+                           (b'\x02Lx', 'DEX_DESCRIPTOR_TERMINATOR'),
+                           # A two-byte MUTF-8 character is one UTF-16 unit.
+                           (bytes([len(prefix) + 2]) + prefix + b'\xc3\xa9;\0', 'DEX_DESCRIPTOR_NON_ASCII'),
+                           # Encoded NUL and surrogate pair (two UTF-16 units) are also non-ASCII policy.
+                           (bytes([len(prefix) + 2]) + prefix + b'\xc0\x80;\0', 'DEX_DESCRIPTOR_NON_ASCII'),
+                           (bytes([len(prefix) + 3]) + prefix + b'\xed\xa0\xbd\xed\xb8\x80;\0',
+                            'DEX_DESCRIPTOR_NON_ASCII')):
+            with self.subTest(label=label), self.assertRaisesRegex(d.Refused, rf'\[{label}\]$'):
+                d.dex_classes(string_data(raw), synthetic=True)
+        with self.assertRaisesRegex(d.Refused, r'\[DEX_DESCRIPTOR_LENGTH_ENCODING\]$'):
+            d.dex_classes(string_data(b'\x80'), synthetic=True)
+
+    def test_dex_original_and_helper_refusals_keep_fixed_labels(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'fixture.apk'
+            for names, originals, label in (
+                ((CORE,), {CORE + '$Missing'}, 'DEX_MISSING_ORIGINAL'),
+                ((CORE, d.NAMESPACE + 'Other$$ExternalSyntheticLambda0'), {CORE},
+                 'DEX_UNANCHORED_D8_SYNTHETIC_SHAPE'),
+                ((CORE, d.NAMESPACE + 'Other$$Unreviewed'), {CORE}, 'DEX_UNANCHORED_HELPER'),
+            ):
+                with ZipFile(path, 'w') as apk:
+                    apk.writestr('AndroidManifest.xml', b'synthetic placeholder')
+                    apk.writestr('classes.dex', dex(*names))
+                with self.assertRaisesRegex(d.Refused, rf'\[{label}\]$'):
+                    d.verify_inventory(path, originals, synthetic=True)
+                with self.assertRaises(d.Refused) as result:
+                    d.verify_inventory(path, originals)
+                self.assertNotIn('[DEX_', str(result.exception))
 
     def test_signature_requires_the_one_fresh_certificate(self):
         d.verify_signature(S, CERT)

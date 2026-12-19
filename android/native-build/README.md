@@ -68,6 +68,10 @@ An independent readback of the final APK checks the supplied package, diagnostic
 version, SDK bounds, exact debug/backup policy and absence of permissions and
 components. It checks the ZIP allowlist, DEX class definitions derived from the
 compiled sources, alignment and signature against the fresh debug certificate.
+Synthetic DEX refusals may identify a fixed category (for example, descriptor
+encoding, duplicate, or a documented D8 synthetic-name shape). A shape does
+not establish tool origin or allow a class through. No class names, offsets,
+or descriptor bytes appear in the refusal; protected mode omits the category.
 The minimum SDK badging field is `minSdkVersion` (Android 16 AAPT2), not the
 legacy `aapt` spelling `sdkVersion`; both minimum and target must be reported
 exactly once as 36 and agree with the binary manifest tree. The renderer

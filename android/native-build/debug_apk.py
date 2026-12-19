@@ -248,7 +248,36 @@ def verify_manifest(expected, badging, tree):
         require(app[ANDROID + ':' + name] in spellings, 'APK debug or backup policy mismatch')
 
 
-def dex_classes(data):
+_DEX_LOCAL_CLASS = re.compile(rb'Lapp/cassist/android/[a-zA-Z0-9_$]+;')
+_DEX_CLASS_SHAPE = re.compile(rb'L(?:[a-zA-Z0-9_$-]+/)+[a-zA-Z0-9_$-]+;')
+_DEX_LOCAL_SYNTHETIC = re.compile(
+    rb'Lapp/cassist/android/[a-zA-Z0-9_$]+(-?)\$\$ExternalSynthetic'
+    rb'(Lambda|Record|ApiModelOutline)(?:0|[1-9][0-9]*);')
+_DEX_GLOBAL_TYPES = {
+    b'Lcom/android/tools/r8/RecordTag;': 'DEX_RECORD_TAG',
+    b'Ljava/lang/Record;': 'DEX_PLATFORM_RECORD',
+    b'Ljava/lang/invoke/MethodHandles$Lookup;': 'DEX_PLATFORM_LOOKUP',
+    b'Ljava/lang/invoke/VarHandle;': 'DEX_PLATFORM_VAR_HANDLE',
+}
+
+
+def dex_refusal(message, category, synthetic):
+    raise Refused(f'{message} [{category}]' if synthetic else message)
+
+
+def dex_descriptor_category(descriptor):
+    if descriptor in _DEX_GLOBAL_TYPES:
+        return _DEX_GLOBAL_TYPES[descriptor]
+    match = _DEX_LOCAL_SYNTHETIC.fullmatch(descriptor)
+    if match and match[1] == b'-':
+        return 'DEX_LOCAL_D8_DASH_SYNTHETIC_SHAPE'
+    if not _DEX_CLASS_SHAPE.fullmatch(descriptor):
+        return 'DEX_DESCRIPTOR_SHAPE'
+    return ('DEX_LOCAL_DESCRIPTOR_POLICY' if descriptor.startswith(b'Lapp/cassist/android/')
+            else 'DEX_FOREIGN_DESCRIPTOR')
+
+
+def dex_classes(data, *, synthetic=False):
     """Read bounded DEX class definitions, not strings that only look like classes."""
     require(len(data) >= 112 and re.fullmatch(rb'dex\n0[0-9]{2}\0', data[:8]), 'invalid dex header')
     require(struct.unpack_from('<III', data, 32) == (len(data), 112, 0x12345678), 'invalid dex bounds')
@@ -275,22 +304,36 @@ def dex_classes(data):
         require(112 <= start < len(data), 'invalid dex string offset')
         length = 0
         for shift in range(0, 35, 7):
-            require(start < len(data), 'invalid dex string size')
+            if start >= len(data):
+                dex_refusal('invalid dex string size', 'DEX_DESCRIPTOR_LENGTH_ENCODING', synthetic)
             b = data[start]
             start += 1
+            if (shift == 28 and b > 15) or (shift and b == 0):
+                dex_refusal('unexpected dex class', 'DEX_DESCRIPTOR_LENGTH_ENCODING', synthetic)
             length |= (b & 127) << shift
             if b < 128:
                 break
         end = start + length
+        if not 0 < length <= 512:
+            dex_refusal('unexpected dex class', 'DEX_DESCRIPTOR_LENGTH_LIMIT', synthetic)
+        # DEX stores a UTF-16 code-unit count, not a byte count. The diagnostic
+        # accepts only ASCII class names, so the two must agree on acceptance.
+        # Classify non-ASCII before treating the declared length as byte size.
+        window = data[start:min(end + 1, len(data))].partition(b'\0')[0]
+        if not window.isascii():
+            dex_refusal('unexpected dex class', 'DEX_DESCRIPTOR_NON_ASCII', synthetic)
+        if end >= len(data) or data[end] != 0:
+            dex_refusal('unexpected dex class', 'DEX_DESCRIPTOR_TERMINATOR', synthetic)
         descriptor = data[start:end]
-        require(0 < length <= 512 and end < len(data) and data[end] == 0 and
-                re.fullmatch(rb'Lapp/cassist/android/[a-zA-Z0-9_$]+;', descriptor) and descriptor not in classes,
-                'unexpected dex class')
+        if not _DEX_LOCAL_CLASS.fullmatch(descriptor):
+            dex_refusal('unexpected dex class', dex_descriptor_category(descriptor), synthetic)
+        if descriptor in classes:
+            dex_refusal('unexpected dex class', 'DEX_DUPLICATE_DEFINITION', synthetic)
         classes.add(descriptor)
     return {d[1:-1].decode('ascii') for d in classes}
 
 
-def verify_inventory(path, originals):
+def verify_inventory(path, originals, *, synthetic=False):
     with ZipFile(path) as apk:
         infos = apk.infolist()
         names = {i.filename for i in infos}
@@ -298,12 +341,16 @@ def verify_inventory(path, originals):
                                                       {'AndroidManifest.xml', 'classes.dex', 'resources.arsc'}),
                 'unexpected APK entries')
         require(all(not i.flag_bits & 1 and 0 < i.file_size <= 16 * 1024**2 for i in infos), 'invalid APK entry size')
-        classes = dex_classes(apk.read('classes.dex'))
-    require(originals and originals <= classes, 'missing compiled class in dex')
+        classes = dex_classes(apk.read('classes.dex'), synthetic=synthetic)
+    if not originals or not originals <= classes:
+        dex_refusal('missing compiled class in dex', 'DEX_MISSING_ORIGINAL', synthetic)
     # The only additional class definitions allowed are D8-generated helpers
     # associated with an original class, not arbitrary implementation classes.
-    require(all(any(c.startswith(orig + '$$') for orig in originals) for c in classes - originals),
-            'unexpected dex helper')
+    for name in sorted(classes - originals):
+        if not any(name.startswith(orig + '$$') for orig in originals):
+            match = _DEX_LOCAL_SYNTHETIC.fullmatch(f'L{name};'.encode('ascii'))
+            dex_refusal('unexpected dex helper', 'DEX_UNANCHORED_D8_SYNTHETIC_SHAPE' if match else
+                        'DEX_UNANCHORED_HELPER', synthetic)
     return len(classes), 'resources.arsc' in names
 
 
@@ -531,7 +578,7 @@ def build(args, expected):
             verify_manifest(expected, invoke('aapt2', 'dump', 'badging', apk, phase='APK metadata verification'),
                             invoke('aapt2', 'dump', 'xmltree', '--file', 'AndroidManifest.xml', apk,
                                    phase='APK binary manifest verification'))
-            count, has_resources = verify_inventory(apk, originals)
+            count, has_resources = verify_inventory(apk, originals, synthetic=args.synthetic)
             if has_resources:
                 resource_dump = invoke('aapt2', 'dump', 'resources', apk, phase='APK resource verification')
                 verify_empty_resources(expected, resource_dump)
