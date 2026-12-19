@@ -48,12 +48,31 @@ across RP groups, issuers or environments or infer a tenant or role.
 
 An independently random 32-byte bearer and browser binding are checked by
 canonical representation; store their purpose-separated SHA-256 digests, not
-their raw values. `localStatus` reports only a currently valid local row, not
-provider liveness, paid status or API authorization. It uses one keyed read,
-no cache, refresh, touch, or sliding expiry. `localLogout` touches only the
-exact active row and clears the subject and browser digest. The digest and
-completion witness remain until safe retirement. Repeated logout mutates
-nothing. Neither operation sets, clears or renews a cookie. Actual browser and
+their raw values. `localStatusOutcome` reports `current`, `invalid` or
+`unavailable`. `localLogoutOutcome` reports `revoked`, `invalid` or
+`unavailable`. These are private observation outcomes without identifiers or
+timestamps. Invalid means a malformed presented pair under a healthy request
+clock, a definitively missing or cleared exact pair, or an expiry at or before
+the conservative lower clock bound. Clock, profile, storage, deadline or
+acknowledgment uncertainty is unavailable; expiry inside the uncertainty band
+is not grounds to declare a pair stale. Current requires a fresh conservative
+upper-bound check, and does not establish provider liveness, paid status or API
+authorization. The original boolean methods are true only for current or
+confirmed local revocation, respectively.
+
+Status uses one statement with a pinned singleton gate and exact keyed
+observation, no cache, refresh, touch or sliding expiry. Explicit logout makes
+the same gated observation under an immediate transaction, then conditionally
+updates at most one exact primary-active row. It clears the subject and
+browser digest even if conservative status would have denied use near expiry,
+but never updates another session by browser binding alone. Missing gate or
+ambiguous update evidence is not an invalid pair. The extra keyed observation
+on explicit logout separates invalid from unavailable; no extra work is added
+to issuance or background paths. The digest and completion witness remain
+until safe retirement. Repeated logout mutates nothing. An uncertain or late
+commit may still have revoked the row; there is no automatic retry. None of
+these outcomes authorize cookie clearing, which has independent response-order
+and recovery requirements. Neither operation sets, clears or renews a cookie. Actual browser and
 logout integration remain inactive: independent first starts may mint separate
 bindings, a stale delivered cookie can overwrite a newer cookie, and the
 current five-minute browser binding is shorter than the maximum session TTL.

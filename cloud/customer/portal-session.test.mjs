@@ -77,6 +77,107 @@ test('separate request capability and durable exact completion uniqueness, even 
   assert.equal(f.remaining(),7);
 });
 
+test('typed local outcomes distinguish exact invalid pairs from unavailable authority',async t=>{
+  const f=fixture(t);
+  const status=(pair=credentials,ctx=f.context())=>f.owner.localStatusOutcome(pair,ctx);
+  const logout=(pair=credentials,ctx=f.context())=>f.owner.localLogoutOutcome(pair,ctx);
+  assert.equal(await status(), 'invalid');
+  assert.equal(await logout(), 'invalid');
+  assert.equal(await status(null), 'invalid');
+  assert.equal(await logout({browser,sessionId:'malformed'}), 'invalid');
+  assert.equal(await status(null,null), 'unavailable');
+  const abort=new AbortController();abort.abort();
+  assert.equal(await logout(null,f.context(abort.signal)), 'unavailable');
+  assert.ok(await f.issue(1));
+  const changes=()=>f.db.prepare('SELECT total_changes() AS n').get().n;
+  const prior=changes();
+  for(const pair of [{...credentials,browser:id(99)},{...credentials,sessionId:id(102)}]) {
+    assert.equal(await status(pair), 'invalid');
+    assert.equal(await logout(pair), 'invalid');
+  }
+  const foreign=f.open({...scope,clientId:'foreign'});
+  assert.equal(await foreign.localStatusOutcome(credentials,f.context()), 'unavailable');
+  assert.equal(await foreign.localLogoutOutcome(credentials,f.context()), 'unavailable');
+  f.primary(10);
+  assert.equal(await status(), 'unavailable');
+  assert.equal(await logout(), 'unavailable');
+  f.primary(0);
+  assert.equal(changes(),prior);
+  assert.equal(await status(), 'current');
+  assert.equal(await logout(), 'revoked');
+  const revoked=changes();
+  assert.equal(await status(), 'invalid');
+  assert.equal(await logout(), 'invalid');
+  assert.equal(changes(),revoked);
+  assert.equal(f.remaining(),7);
+  assert.ok(await f.issue(2,{...credentials,sessionId:id(102)}));
+  assert.equal(await logout(), 'invalid');
+  assert.equal(await status({...credentials,sessionId:id(102)}), 'current');
+});
+
+test('typed expiry distinguishes a skew band from definite expiry and preserves active-primary logout',async t=>{
+  const f=fixture(t);
+  const other={browser:id(98),sessionId:id(99)};
+  assert.ok(await f.issue(1));assert.ok(await f.issue(2,other));
+  f.move(997);assert.equal(await f.owner.localStatusOutcome(credentials,f.context()),'current');
+  f.move(998);assert.equal(await f.owner.localStatusOutcome(credentials,f.context()),'unavailable');
+  assert.equal(await f.owner.localLogout(other,f.context()),true);
+  f.move(1000);assert.equal(await f.owner.localStatusOutcome(credentials,f.context()),'unavailable');
+  assert.equal(await f.owner.localLogoutOutcome(credentials,f.context()),'unavailable');
+  f.move(1002);assert.equal(await f.owner.localStatusOutcome(credentials,f.context()),'invalid');
+  assert.equal(await f.owner.localLogoutOutcome(credentials,f.context()),'invalid');
+  f.move(1001);assert.equal(await f.owner.localStatusOutcome(credentials,f.context()),'unavailable');
+  f.move(1003);assert.equal(await f.owner.localStatusOutcome(credentials,f.context()),'unavailable');
+});
+
+test('typed logout denies rollback, ambiguous result and lost commit acknowledgement',async t=>{
+  const f=fixture(t);assert.ok(await f.issue(1));
+  let mode='observe';
+  const db={get isTransaction(){return f.db.isTransaction;},exec(sql){
+    f.db.exec(sql);if(mode==='commit' && sql==='COMMIT') throw Error('lost commit acknowledgement');
+  },prepare(sql){
+    const stmt=f.db.prepare(sql);
+    return {all(...args){
+      if (mode==='observe' && sql.startsWith('SELECT CAST(')) throw Error('storage unavailable');
+      const rows=stmt.all(...args);
+      if (mode==='ack' && sql.startsWith('UPDATE portal_session SET')) return [];
+      return rows;
+    }};
+  }};
+  const owner=bindLocalPortalSessions(db,f.input,{prepareCompletion,clock:()=>({epoch:scope.epoch,wall:baseline,elapsed:0})});
+  assert.equal(await owner.localStatusOutcome(credentials,f.context()),'unavailable');
+  assert.equal(await owner.localLogoutOutcome(credentials,f.context()),'unavailable');
+  mode='ack';assert.equal(await owner.localLogoutOutcome(credentials,f.context()),'unavailable');
+  assert.equal(await f.owner.localStatusOutcome(credentials,f.context()),'current');
+  mode='commit';assert.equal(await owner.localLogoutOutcome(credentials,f.context()),'unavailable');
+  assert.equal(await f.owner.localStatusOutcome(credentials,f.context()),'invalid');
+  assert.equal(f.remaining(),7);
+});
+
+test('late local observations and logout acknowledgements never release an outcome',async t=>{
+  const f=fixture(t);assert.ok(await f.issue(1));
+  let wall=baseline,mode='observe';
+  const db={get isTransaction(){return f.db.isTransaction;},exec(sql){
+    f.db.exec(sql);if(mode==='commit' && sql==='COMMIT') wall=baseline+10;
+  },prepare(sql){
+    const stmt=f.db.prepare(sql);
+    return {all(...args){
+      const rows=stmt.all(...args);
+      if (mode==='observe' && sql.startsWith('SELECT CAST(')) wall=baseline+10;
+      return rows;
+    }};
+  }};
+  const owner=()=>bindLocalPortalSessions(db,f.input,{prepareCompletion,clock:()=>({epoch:scope.epoch,wall,elapsed:wall-baseline})});
+  const context=()=>({...f.context(),deadline:baseline+10,elapsedDeadline:10});
+  assert.equal(await owner().localStatusOutcome(credentials,context()),'unavailable');
+  wall=baseline;
+  assert.equal(await owner().localLogoutOutcome(credentials,context()),'unavailable');
+  assert.equal(await f.owner.localStatusOutcome(credentials,f.context()),'current');
+  mode='commit';wall=baseline;
+  assert.equal(await owner().localLogoutOutcome(credentials,context()),'unavailable');
+  assert.equal(await f.owner.localStatusOutcome(credentials,f.context()),'invalid');
+});
+
 test('missing burn, mismatched context, aborted completion, and exact expiry do not use slots',async t=>{
   const f=fixture(t), m=marker(1), p={...credentials,expiresAt:baseline+1000};
   let c=f.complete(m);assert.equal(await f.owner.issue(await c.run(),p,c.ctx),false);
@@ -156,11 +257,12 @@ test('actual issue plan uses exact burn and expiry range; expired/revoked browse
     legacy.run(Buffer.alloc(32,i),browserDigest,'synthetic',baseline+10,Buffer.alloc(32,i),baseline-1,baseline+10);
     legacy.run(Buffer.alloc(32,i+120),null,null,baseline+10,Buffer.alloc(32,i+120),baseline+1000,baseline+1000);
   }
-  let plan;
+  let plan,observationPlan;
   const db={get isTransaction(){return f.db.isTransaction;},exec:(...args)=>f.db.exec(...args),prepare(text){
     const stmt=f.db.prepare(text);
     return {all(...args){
       if (text.startsWith('INSERT INTO portal_session(')) plan=f.db.prepare('EXPLAIN QUERY PLAN '+text).all(...args);
+      if (text.startsWith('SELECT CAST(')) observationPlan=f.db.prepare('EXPLAIN QUERY PLAN '+text).all(...args);
       return stmt.all(...args);
     }};
   }};
@@ -174,6 +276,9 @@ test('actual issue plan uses exact burn and expiry range; expired/revoked browse
   // A cookie delivered after its local logout does not authenticate, even after
   // another distinct completion signs in with the same stable browser binding.
   assert.ok(await alternate.localLogout(credentials,f.context()));
+  assert.ok(observationPlan.some(row=>/SEARCH portal_session_profile.*INTEGER PRIMARY KEY/.test(row.detail)));
+  assert.ok(observationPlan.some(row=>/SEARCH portal_session USING PRIMARY KEY \(digest=\?\)/.test(row.detail)));
+  assert.ok(!observationPlan.some(row=>/SCAN (portal_session|login_replay)/.test(row.detail)));
   assert.ok(await f.issue(2,{...credentials,sessionId:id(250)}));
   assert.equal(await alternate.localStatus(credentials,f.context()),false);
   assert.ok(await alternate.localStatus({...credentials,sessionId:id(250)},f.context()));
