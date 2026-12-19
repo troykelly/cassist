@@ -1,20 +1,26 @@
-//! Private, bounded original PCM16 WAVE metadata qualification. No stream,
-//! source registration, provider mutation, application capability, or output.
+//! Private, bounded original PCM16 WAVE qualification. No source registration,
+//! provider mutation, application capability, or output.
 //!
 //! The [user item DTO](https://dev.emby.media/reference/RestAPI/UserLibraryService/getUsersByUseridItemsById.html)
 //! describes `MediaSources` and the item `Etag`; the latter is compared only
 //! as metadata and is not used as an HTTP byte validator. This strict slice
 //! has been exercised against synthetic HTTPS only, not deployed Emby versions.
+//! The [Emby audio guide](https://dev.emby.media/doc/restapi/Audio-Streaming.html)
+//! describes variant selection and the static stream route. The
+//! [stream API](https://dev.emby.media/reference/RestAPI/AudioService/getAudioByIdStream.html)
+//! defines `Static=true` as serving the original bytes without encoding.
 use super::*;
+use crate::file_source::{LocalWave, MAX_MEMORY_BYTES};
 use serde::de::IgnoredAny;
+use std::future::Future;
+use tokio::time::{sleep_until, Instant};
 
-const BODY_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_FRAMES: u64 = 960_000;
 const TICKS_PER_SECOND: u64 = 10_000_000;
 const SAMPLE_RATE: u64 = 48_000;
 const BUDGET: Duration = Duration::from_secs(3);
-// One expensive qualification in the process; never wait for a slot. The
-// later body stage must carry this same permit through body and final checks.
+// One qualification in the process; never wait for a slot. The permit covers
+// both metadata passes, transport, decoder validation and body drop.
 static ACTIVE: Semaphore = Semaphore::const_new(1);
 
 /// Retains private provider identity and an exact metadata fingerprint, not a
@@ -35,6 +41,85 @@ struct OriginalFields {
 }
 
 impl Client {
+    /// Re-observe provider membership and metadata on both sides of one
+    /// bounded transfer. This is not an atomic metadata/bytes snapshot, nor
+    /// does cancellation stand in for a future session authority/commit fence.
+    pub(super) async fn qualify_original_audio(
+        &self,
+        target: &DirectAudio,
+        deadline: Instant,
+        cancelled: impl Future<Output = ()>,
+        #[cfg(test)] probe: impl FnOnce(&LocalWave),
+    ) -> Result<(), Error> {
+        let deadline = deadline.min(Instant::now() + self.wait.min(BUDGET));
+        check_deadline(deadline)?;
+        self.check_ref(&target.root, true)?;
+        self.check_ref(&target.item, false)?;
+        let _global = ACTIVE.try_acquire().map_err(|_| Error::Busy)?;
+        let _client = self.enter()?;
+        tokio::pin!(cancelled);
+        let run = async {
+            let fields = self.fetch_original_fields(target).await?;
+            check_deadline(deadline)?;
+            let (status, body) = url_source::provider_original_wave(
+                &self.base,
+                &self.rule,
+                &self.tls,
+                &self.token,
+                url_source::OriginalWave {
+                    item: &target.item.id,
+                    variant: &fields.variant,
+                    audio_index: fields.stream,
+                    bytes: fields.bytes,
+                },
+                deadline,
+            )
+            .await?;
+            let body = match status {
+                StatusCode::OK => body.ok_or(Error::Malformed)?,
+                StatusCode::UNAUTHORIZED => {
+                    self.revoked.store(true, Ordering::Relaxed);
+                    return Err(Error::Unauthorized);
+                }
+                StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => return Err(Error::Unavailable),
+                StatusCode::TOO_MANY_REQUESTS => return Err(Error::RateLimited),
+                status if status.is_redirection() => return Err(Error::Redirect),
+                status => return Err(Error::Response(status.as_u16())),
+            };
+            check_deadline(deadline)?;
+            let wave = LocalWave::from_authorized_memory(body).map_err(|_| Error::Malformed)?;
+            if wave.channels() != fields.channels as usize
+                || u64::from(wave.sample_rate().get()) != SAMPLE_RATE
+                || wave.frames() != frames_for_ticks(fields.ticks)
+            {
+                return Err(Error::Malformed);
+            }
+            #[cfg(test)]
+            probe(&wave);
+            drop(wave);
+            // CPU validation is bounded but does not yield to the async timer.
+            check_deadline(deadline)?;
+            if self.fetch_original_fields(target).await? != fields {
+                return Err(Error::CatalogChanged);
+            }
+            Ok(())
+        };
+        let result = tokio::select! {
+            biased;
+            _ = &mut cancelled => return Err(Error::Transport(url_source::Error::Revoked)),
+            _ = sleep_until(deadline) => Err(Error::Transport(url_source::Error::Timeout)),
+            result = run => result,
+        };
+        result?;
+        // Cancellation may have become ready in the final successful poll of
+        // run. Prefer it over returning a successful private observation.
+        tokio::select! {
+            biased;
+            _ = &mut cancelled => Err(Error::Transport(url_source::Error::Revoked)),
+            result = async { check_deadline(deadline) } => result,
+        }
+    }
+
     pub(super) async fn inspect_original_audio(
         &self,
         root: &Library,
@@ -61,21 +146,34 @@ impl Client {
         self.check_ref(&target.item, false)?;
         let _global = ACTIVE.try_acquire().map_err(|_| Error::Busy)?;
         let _client = self.enter()?;
-        tokio::time::timeout(self.wait.min(BUDGET), async {
-            self.check_identity().await?;
-            self.check_direct_root(target).await?;
-            let mut url = self.user_route(&["Items", target.item.id.as_str()]);
-            // The single-item API returns MediaSources and Etag in the DTO;
-            // don't supply the collection-list Fields enum to this endpoint.
-            url.query_pairs_mut()
-                .append_pair("EnableImages", "false")
-                .append_pair("EnableUserData", "false");
-            let detail: OriginalDetail = self.get(&url, &self.token, MAX_BODY).await?;
-            detail.validate(self, target)
-        })
-        .await
-        .map_err(|_| Error::Transport(url_source::Error::Timeout))?
+        tokio::time::timeout(self.wait.min(BUDGET), self.fetch_original_fields(target))
+            .await
+            .map_err(|_| Error::Transport(url_source::Error::Timeout))?
     }
+
+    async fn fetch_original_fields(&self, target: &DirectAudio) -> Result<OriginalFields, Error> {
+        self.check_identity().await?;
+        self.check_direct_root(target).await?;
+        let mut url = self.user_route(&["Items", target.item.id.as_str()]);
+        // The single-item API returns MediaSources and Etag in the DTO;
+        // don't supply the collection-list Fields enum to this endpoint.
+        url.query_pairs_mut()
+            .append_pair("EnableImages", "false")
+            .append_pair("EnableUserData", "false");
+        let detail: OriginalDetail = self.get(&url, &self.token, MAX_BODY).await?;
+        detail.validate(self, target)
+    }
+}
+
+fn check_deadline(deadline: Instant) -> Result<(), Error> {
+    if Instant::now() >= deadline {
+        return Err(Error::Transport(url_source::Error::Timeout));
+    }
+    Ok(())
+}
+
+fn frames_for_ticks(ticks: u64) -> u64 {
+    (ticks * SAMPLE_RATE + TICKS_PER_SECOND / 2) / TICKS_PER_SECOND
 }
 
 // Read just the bounded fields necessary for this prerequisite. A provider
@@ -199,10 +297,10 @@ impl OriginalDetail {
         // Positive metadata only. No trust in duration/size as byte identity.
         // A fractional 100 ns tick may be rounded by the provider, so admit
         // only a bounded frame ceiling and an internally possible body size.
-        if ticks == 0 || ticks > 20 * TICKS_PER_SECOND || size > BODY_BYTES {
+        if ticks == 0 || ticks > 20 * TICKS_PER_SECOND || size > MAX_MEMORY_BYTES as u64 {
             return Err(Error::Limit);
         }
-        let frames = (ticks * SAMPLE_RATE + TICKS_PER_SECOND / 2) / TICKS_PER_SECOND;
+        let frames = frames_for_ticks(ticks);
         let frame_bytes = u64::from(channels) * 2;
         if frames == 0 || frames > MAX_FRAMES || size < 44 + frames * frame_bytes || size % 2 != 0 {
             return Err(Error::Malformed);

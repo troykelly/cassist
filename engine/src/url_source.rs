@@ -635,6 +635,105 @@ pub(crate) enum ArtworkFormat {
     Jpeg,
 }
 
+/// Exact selectors from the private Emby metadata check, not caller URLs.
+#[allow(
+    dead_code,
+    reason = "only used by undispatched original-audio qualification"
+)]
+pub(crate) struct OriginalWave<'a> {
+    pub item: &'a crate::emby::Id,
+    pub variant: &'a crate::emby::Id,
+    pub audio_index: u32,
+    pub bytes: u64,
+}
+
+/// One static Emby GET. Shares the bounded transport, not the generic URL
+/// grant. Rejects every unapproved response before allocating the full body.
+#[allow(
+    dead_code,
+    reason = "only used by undispatched original-audio qualification"
+)]
+pub(crate) async fn provider_original_wave(
+    base: &Url,
+    rule: &OriginRule,
+    tls: &HttpsTrust,
+    private: &PrivateHeaders,
+    source: OriginalWave<'_>,
+    deadline: Instant,
+) -> Result<(StatusCode, Option<Box<[u8]>>), Error> {
+    if base.scheme() != "https"
+        || base.query().is_some()
+        || base.fragment().is_some()
+        || private.authorization.is_some()
+        || private.cookie.is_some()
+        || !(44..=crate::file_source::MAX_MEMORY_BYTES as u64).contains(&source.bytes)
+    {
+        return Err(Error::InvalidPolicy);
+    }
+    let token = private.emby_token.as_ref().ok_or(Error::InvalidPolicy)?;
+    let mut url = base.clone();
+    url.path_segments_mut()
+        .map_err(|_| Error::InvalidPolicy)?
+        .pop_if_empty()
+        .extend(["Audio", source.item.as_str(), "stream"]);
+    url.query_pairs_mut()
+        .append_pair("Static", "true")
+        .append_pair("MediaSourceId", source.variant.as_str())
+        .append_pair("AudioStreamIndex", &source.audio_index.to_string());
+    let address = rule.destination(&url).ok_or(Error::Denied)?;
+    let mut request = request(&url, private)?;
+    request.headers_mut().insert("x-emby-token", token.clone());
+    request
+        .headers_mut()
+        .insert(hyper::header::ACCEPT, HeaderValue::from_static("audio/wav"));
+    request.headers_mut().insert(
+        hyper::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store"),
+    );
+    timeout_at(deadline, async {
+        let (response, driver) = send(&url, address, Some(tls), request).await?;
+        let status = response.status();
+        if status != StatusCode::OK {
+            return Ok((status, None));
+        }
+        let headers = response.headers();
+        let mut types = headers.get_all(hyper::header::CONTENT_TYPE).iter();
+        if types.next().map(HeaderValue::as_bytes) != Some(b"audio/wav")
+            || types.next().is_some()
+            || headers.contains_key(hyper::header::CONTENT_RANGE)
+            || headers.contains_key(TRANSFER_ENCODING)
+            || response.body().size_hint().exact() != Some(source.bytes)
+        {
+            return Err(Error::Response);
+        }
+        // Transfer::framed checks the normalized Content-Length and encoding.
+        // Do not parse raw headers a second time. Extra bytes outside this
+        // HTTP message can never become media; this connection is never reused.
+        let mut transfer = Transfer::framed(response, driver, source.bytes)?;
+        let mut bytes = vec![0; source.bytes as usize].into_boxed_slice();
+        let mut offset = 0;
+        loop {
+            transfer.fill().await?;
+            let pending = std::mem::take(&mut transfer.pending);
+            if pending.is_empty() {
+                break;
+            }
+            let end = offset + pending.len();
+            bytes
+                .get_mut(offset..end)
+                .ok_or(Error::BodyLimit)?
+                .copy_from_slice(&pending);
+            offset = end;
+        }
+        if offset != bytes.len() {
+            return Err(Error::Response);
+        }
+        Ok((status, Some(bytes)))
+    })
+    .await
+    .map_err(|_| Error::Timeout)?
+}
+
 trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
 

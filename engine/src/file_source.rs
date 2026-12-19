@@ -15,7 +15,7 @@ const MAX_CHANNELS: usize = 2;
 const SAMPLE_BYTES: usize = 2;
 const MAX_CHUNKS: usize = 1024;
 const MAX_INTERRUPTS: usize = 4;
-const MAX_MEMORY_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_MEMORY_BYTES: usize = 4 * 1024 * 1024;
 const MEMORY_RATE: u32 = 48_000;
 const MAX_MEMORY_FRAMES: u64 = 20 * MEMORY_RATE as u64;
 
@@ -141,7 +141,10 @@ impl LocalWave {
     /// trusted ingest code. The caller must cap the download before allocation;
     /// this check caps the decoder's retained bytes, not the caller's memory.
     /// Neither authorization nor transport validation is performed here.
-    #[allow(dead_code)] // Reserved for private, bounded ingest; no provider is wired here.
+    #[allow(
+        dead_code,
+        reason = "only used by undispatched original-audio qualification"
+    )]
     pub(crate) fn from_authorized_memory(bytes: Box<[u8]>) -> Result<Self, Error> {
         let len = bytes.len();
         if len > MAX_MEMORY_BYTES {
