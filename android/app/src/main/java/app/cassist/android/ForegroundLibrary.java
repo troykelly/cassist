@@ -163,11 +163,12 @@ final class ForegroundLibrary implements AutoCloseable {
     }
 
     private void finishPair(PairTask job) {
-        final PairingClient.Credential receipt;
+            final PairingClient.Credential receipt;
         final DirectLocalSession.Binding pairedBinding;
         synchronized (this) {
             if (pair != job || selected != job.selection || binding != job.binding || stage != Stage.PAIRING) return;
             pairedBinding = job.binding;
+            boolean hadReceipt = job.receipt != null;
             receipt = pairedBinding.valid() ? job.receipt : null;
             job.binding = null;
             job.receipt = null;
@@ -175,7 +176,8 @@ final class ForegroundLibrary implements AutoCloseable {
             if (receipt == null) {
                 selected = null; binding = null;
                 // A valid receipt may have been queued before the exact binding died.
-                stage = !pairedBinding.valid() && job.failure != Stage.PAIR_UNCERTAIN ? Stage.UNAVAILABLE : job.failure;
+                stage = hadReceipt || job.failure == Stage.PAIR_UNCERTAIN ? Stage.PAIR_UNCERTAIN
+                        : pairedBinding.valid() ? job.failure : Stage.UNAVAILABLE;
             }
         }
         if (receipt == null) { emit(); return; }
@@ -190,11 +192,21 @@ final class ForegroundLibrary implements AutoCloseable {
         }
         if (!installed) {
             fresh.close();
-            if (!pairedBinding.valid()) lost(job.selection); else failClosed();
+            if (!pairedBinding.valid()) endPairAfterInvalidation(job.selection, pairedBinding); else failClosed();
             return;
         }
         if (fresh.attachLibrary(event -> onLibrary(fresh, job.selection, event)) == null) { failClosed(); return; }
-        emit();
+        if (!emit() && !pairedBinding.valid()) endPairAfterInvalidation(job.selection, pairedBinding);
+    }
+
+    private void endPairAfterInvalidation(Selection expected, DirectLocalSession.Binding network) {
+        Retired old;
+        synchronized (this) {
+            if (selected != expected || binding != network) return;
+            old = retire(Stage.PAIR_UNCERTAIN);
+            retiring++;
+        }
+        finishRetirement(old);
     }
 
     boolean connect(Selection expected) {
@@ -334,18 +346,19 @@ final class ForegroundLibrary implements AutoCloseable {
         if (again) scheduleDrain();
     }
 
-    private void emit() {
+    private boolean emit() {
         final Consumer<State> listener;
         final State state;
         synchronized (this) {
-            if (observer == null || delivering) return;
-            if (binding != null && !binding.valid() && stage != Stage.RETIRING) return;
-            if (stage == Stage.LIVE && !owner.isLibraryLive(libraryView)) return;
+            if (observer == null || delivering) return false;
+            if (binding != null && !binding.valid() && stage != Stage.RETIRING) return false;
+            if (stage == Stage.LIVE && !owner.isLibraryLive(libraryView)) return false;
             listener = observer; state = new State(stage, view); delivering = true;
         }
         try { listener.accept(state); }
         catch (RuntimeException ignored) { failClosed(); }
         finally { synchronized (this) { delivering = false; } }
+        return true;
     }
 
     private boolean live(ReadView expected) {

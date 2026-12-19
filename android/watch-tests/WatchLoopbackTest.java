@@ -40,6 +40,7 @@ public final class WatchLoopbackTest {
         tests.foregroundHandoff();
         tests.foregroundPrestartClose();
         tests.foregroundNetworkFactory();
+        tests.foregroundNetworkCloseRace();
         tests.foregroundNetworkRetryWait();
         tests.foregroundNetworkBeforeUpgrade();
         tests.foregroundNetworkBeforePairPost();
@@ -162,7 +163,8 @@ public final class WatchLoopbackTest {
                 sameAddress.invalidate(); // Network callback wins; deliberately don't enqueue/pump loss.
                 check(!foreground.connect(replacement));
                 late.run();
-                check(states.get(states.size() - 1).stage() == ForegroundLibrary.Stage.UNAVAILABLE);
+                check(states.get(states.size() - 1).stage() == ForegroundLibrary.Stage.PAIR_UNCERTAIN);
+                check(!foreground.lost(replacement) && foreground.choose(sameAddress) == null);
                 check(states.stream().noneMatch(s -> s.stage() == ForegroundLibrary.Stage.PAIRED || s.view() != null));
                 check(!foreground.connect(replacement));
             } finally { Arrays.fill(handoff, (byte)0); }
@@ -265,11 +267,13 @@ public final class WatchLoopbackTest {
     private void foregroundNetworkFactory() throws Exception {
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);
+        var starts = new java.util.concurrent.atomic.AtomicInteger();
         var returned = new Socket() {
             @Override public void connect(SocketAddress target, int timeout) { throw new AssertionError("Invalidated factory connected"); }
         };
         var network = new SocketFactory() {
             @Override public Socket createSocket() throws IOException {
+                check(starts.incrementAndGet() == 1);
                 entered.countDown();
                 try { if (!release.await(3, TimeUnit.SECONDS)) throw new IOException("Factory test deadline"); }
                 catch (InterruptedException failure) { Thread.currentThread().interrupt(); throw new IOException(failure); }
@@ -288,12 +292,58 @@ public final class WatchLoopbackTest {
             check(foreground.pair(selection, envelope("https://localhost")));
             try {
                 check(entered.await(3, TimeUnit.SECONDS));
+                refusedAcquire(binding); // First worker owns STARTING even before createSocket returns.
                 binding.invalidate();
+                refusedAcquire(binding);
                 check(foreground.choose(binding) == null && !foreground.connect(selection));
             } finally { release.countDown(); }
             drain(lane);
             check(returned.isClosed() && states.get(states.size() - 1).stage() == ForegroundLibrary.Stage.UNAVAILABLE);
         }
+    }
+
+    private static void refusedAcquire(DirectLocalSession.Binding binding) throws Exception {
+        try (var unexpected = binding.acquire()) {
+            throw new AssertionError("Selected transport was not refused: " + unexpected.socket().isClosed());
+        } catch (IOException expected) { /* Closed or occupied generation. */ }
+    }
+
+    private static void closeTransport(DirectLocalSession.Binding.Transport held) { held.close(); }
+
+    private void foregroundNetworkCloseRace() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var raw = new Socket() {
+            @Override public void close() throws IOException {
+                calls.incrementAndGet();
+                entered.countDown();
+                try { if (!release.await(3, TimeUnit.SECONDS)) throw new IOException("Close test deadline"); }
+                catch (InterruptedException failure) { Thread.currentThread().interrupt(); throw new IOException(failure); }
+                super.close();
+            }
+        };
+        var network = new SocketFactory() {
+            @Override public Socket createSocket() { return raw; }
+            @Override public Socket createSocket(String host, int port) { throw new AssertionError(); }
+            @Override public Socket createSocket(String host, int port, InetAddress local, int localPort) { throw new AssertionError(); }
+            @Override public Socket createSocket(InetAddress host, int port) { throw new AssertionError(); }
+            @Override public Socket createSocket(InetAddress host, int port, InetAddress local, int localPort) { throw new AssertionError(); }
+        };
+        var binding = DirectLocalSession.Binding.revocable(network, InetAddress.getByName("127.0.0.1"));
+        try (var held = binding.acquire()) {
+            var close = new FutureTask<Void>(() -> { closeTransport(held); return null; });
+            var worker = new Thread(close); worker.setDaemon(true); worker.start();
+            try {
+                check(entered.await(3, TimeUnit.SECONDS));
+                refusedAcquire(binding); // Do not release the reservation during physical close.
+                binding.invalidate();
+                check(!binding.valid() && calls.get() == 1);
+                refusedAcquire(binding);
+            } finally { release.countDown(); }
+            close.get(4, TimeUnit.SECONDS);
+        }
+        check(raw.isClosed() && calls.get() == 1);
     }
 
     private void foregroundNetworkRetryWait() throws Exception {
@@ -514,8 +564,8 @@ public final class WatchLoopbackTest {
                     check(!foreground.providers(view, result -> { throw new AssertionError("Dead binding read delivered"); }));
                     completion.run();
                     check(!foreground.providers(view, result -> { throw new AssertionError("Stale read delivered"); }));
-                    if (states.get(states.size() - 1).stage() != ForegroundLibrary.Stage.UNAVAILABLE)
-                        check(foreground.lost(selection));
+                    check(foreground.lost(selection)); // Clear the existing projection before delivering terminal mailbox work.
+                    check(states.get(states.size() - 1).view() == null);
                 }
                 check(states.get(states.size() - 1).stage() == ForegroundLibrary.Stage.UNAVAILABLE);
                 check(!foreground.connect(selection));

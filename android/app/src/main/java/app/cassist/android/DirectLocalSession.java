@@ -55,14 +55,16 @@ final class DirectLocalSession implements AutoCloseable {
 
         /** Off-lane: marks this exact selection permanently invalid before closing its socket. */
         void invalidate() {
-            Socket socket;
+            Transport held;
             synchronized (this) {
                 if (!revocable || !valid) return;
                 valid = false;
-                socket = active == null ? null : active.socket;
+                // An unpublished factory still owns its reservation and will
+                // dispose its eventual socket itself. An open handle has one closer.
+                held = active == null || active.socket == null ? null : active;
                 notifyAll();
             }
-            closeSocket(socket);
+            if (held != null) held.close();
         }
 
         Transport acquire() throws IOException {
