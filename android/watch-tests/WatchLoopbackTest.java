@@ -38,6 +38,7 @@ public final class WatchLoopbackTest {
         tests.composedUncertainty(true);
         tests.pairingRecovery();
         tests.libraryOnlyOwner();
+        for (var rejection : LibraryRejection.values()) tests.libraryAdmission(rejection);
         tests.localOriginParity();
         tests.pairingReceiptInstance();
         tests.pairingTruncatedStatuses();
@@ -627,6 +628,7 @@ public final class WatchLoopbackTest {
         var quiet = new CountDownLatch(1);
         var firstAction = new CountDownLatch(1);
         var holdingRoots = new CountDownLatch(1);
+        var noReconnect = new CountDownLatch(1);
         var lane = new LinkedBlockingQueue<Runnable>(1);
         var delivered = new ArrayList<DirectLocalSession.LibraryEvent>();
         InetAddress loopback = InetAddress.getByName("127.0.0.1");
@@ -642,20 +644,35 @@ public final class WatchLoopbackTest {
                 try (var socket = listener.accept()) {
                     socket.setSoTimeout(4000);
                     accept(socket, headers(socket, false), "");
-                    send(socket, HELLO.replace("\"engine\"", "\"" + A + "\""));
+                    send(socket, libraryHello(A));
                     request(socket, 1, "engine.capabilities");
-                    result(socket, 1, CAP.replace("\"engine\"", "\"" + A + "\"").replace(
-                            "\"sessionWatch\":\"available\"", "\"sessionWatch\":\"unsupported\",\"providerLibrary\":\"available\""));
+                    result(socket, 1, libraryCapabilities(A, true));
                     socket.setSoTimeout(200);
                     try { socket.getInputStream().read(); throw new AssertionError("Library sent before explicit action"); }
                     catch (SocketTimeoutException expected) { quiet.countDown(); }
                     socket.setSoTimeout(4000);
                     check(firstAction.await(3, TimeUnit.SECONDS));
                     request(socket, 2, "library.providers");
-                    result(socket, 2, "{\"providers\":[{\"id\":\"" + A + "\",\"kind\":\"emby\",\"label\":\"Sample\",\"features\":{" +
+                    send(socket, "{\"type\":\"error\",\"id\":2,\"code\":\"forbidden\"}");
+                    request(socket, 3, "library.providers");
+                    result(socket, 3, "{\"providers\":[{\"id\":\"" + A + "\",\"kind\":\"emby\",\"label\":\"Sample\",\"features\":{" +
                             "\"browse\":\"available\",\"search\":\"unsupported\",\"continueListening\":\"unsupported\",\"artwork\":\"unsupported\",\"resolve\":\"unsupported\"}}]}");
-                    request(socket, 3, "library.roots");
+                    request(socket, 4, "library.roots");
                     holdingRoots.countDown();
+                    check(socket.getInputStream().read() == -1);
+                }
+                listener.setSoTimeout(250);
+                try (var unexpected = listener.accept()) { throw new AssertionError("Implicit library reconnect"); }
+                catch (SocketTimeoutException expected) { noReconnect.countDown(); }
+                listener.setSoTimeout(4000);
+                try (var socket = listener.accept()) {
+                    socket.setSoTimeout(4000);
+                    accept(socket, headers(socket, false), "");
+                    send(socket, libraryHello(A));
+                    request(socket, 1, "engine.capabilities");
+                    result(socket, 1, libraryCapabilities(A, true));
+                    request(socket, 2, "library.providers");
+                    result(socket, 2, "{\"providers\":[]}");
                     check(socket.getInputStream().read() == -1);
                 }
                 listener.setSoTimeout(250);
@@ -682,16 +699,130 @@ public final class WatchLoopbackTest {
                 check(live.stage() == DirectLocalSession.Stage.LIVE && live.view() == view && owner.view() == null);
                 check(quiet.await(3, TimeUnit.SECONDS));
                 firstAction.countDown();
+                try {
+                    owner.libraryProviders(view).get(3, TimeUnit.SECONDS);
+                    throw new AssertionError("Forbidden library operation succeeded");
+                } catch (ExecutionException expected) {
+                    check(expected.getCause() instanceof SessionWatch.End denied && "forbidden".equals(denied.code));
+                }
                 var provider = owner.libraryProviders(view).get(3, TimeUnit.SECONDS).get(0);
                 var pending = owner.libraryRoots(view, provider);
                 check(holdingRoots.await(3, TimeUnit.SECONDS));
-                check(owner.networkLost(selection) != null);
+                var lostSelection = owner.networkLost(selection);
+                check(lostSelection != null);
                 drain(lane);
                 var lost = delivered.get(delivered.size() - 1);
                 check(lost.stage() == DirectLocalSession.Stage.UNAVAILABLE && lost.view() == null);
                 futureRejected(pending);
                 futureRejected(owner.libraryRoots(view, provider));
                 futureRejected(owner.connectLibrary(selection));
+                check(noReconnect.await(3, TimeUnit.SECONDS));
+                // Same authenticated binding can be explicitly reselected; the old view cannot send on it.
+                var replacement = owner.selectNetwork(authority, lostSelection, binding);
+                var fresh = owner.connectLibrary(replacement).get(3, TimeUnit.SECONDS);
+                check(fresh != view);
+                futureRejected(owner.libraryProviders(view));
+                check(owner.libraryProviders(fresh).get(3, TimeUnit.SECONDS).isEmpty());
+            }
+            peer.get(4, TimeUnit.SECONDS);
+        }
+    }
+
+    private enum LibraryRejection {
+        NO_LIBRARY, WRONG_HELLO, WRONG_CAPABILITIES, WATCH_ECHO, COMMAND_ECHO, UNSOLICITED_EVENT,
+        LOCAL_REVOKE, OWNER_CLOSE
+    }
+
+    private static String libraryHello(String instance) { return HELLO.replace("\"engine\"", "\"" + instance + "\""); }
+
+    private static String libraryCapabilities(String instance, boolean browse) {
+        return CAP.replace("\"engine\"", "\"" + instance + "\"").replace("\"sessionWatch\":\"available\"",
+                "\"sessionWatch\":\"unsupported\"" + (browse ? ",\"providerLibrary\":\"available\"" : ""));
+    }
+
+    private void libraryAdmission(LibraryRejection rejection) throws Exception {
+        var lane = new LinkedBlockingQueue<Runnable>(1);
+        var delivered = new ArrayList<DirectLocalSession.LibraryEvent>();
+        var ready = new CountDownLatch(1);
+        var held = new CountDownLatch(1);
+        boolean pendingRead = rejection == LibraryRejection.LOCAL_REVOKE || rejection == LibraryRejection.OWNER_CLOSE;
+        InetAddress loopback = InetAddress.getByName("127.0.0.1");
+        try (var listener = (SSLServerSocket) context.getServerSocketFactory().createServerSocket(0, 2, loopback)) {
+            listener.setSoTimeout(4000);
+            String origin = "https://localhost:" + listener.getLocalPort();
+            var peer = new FutureTask<Void>(() -> {
+                try (var socket = listener.accept()) {
+                    pairingBody(socket);
+                    pairingReceipt(socket, ",\"engineInstance\":\"" + A + "\"");
+                }
+                try (var socket = listener.accept()) {
+                    socket.setSoTimeout(4000);
+                    String echo = switch (rejection) {
+                        case WATCH_ECHO -> "Cassist-Session-Watch: 1\r\n";
+                        case COMMAND_ECHO -> "Cassist-Session-Commands: 1\r\n";
+                        default -> "";
+                    };
+                    accept(socket, headers(socket, false), echo);
+                    if (echo.isEmpty()) {
+                        send(socket, libraryHello(rejection == LibraryRejection.WRONG_HELLO ? B : A));
+                        if (rejection != LibraryRejection.WRONG_HELLO) {
+                            request(socket, 1, "engine.capabilities");
+                            result(socket, 1, libraryCapabilities(rejection == LibraryRejection.WRONG_CAPABILITIES ? B : A,
+                                    rejection != LibraryRejection.NO_LIBRARY));
+                            if (rejection == LibraryRejection.UNSOLICITED_EVENT) {
+                                check(ready.await(3, TimeUnit.SECONDS));
+                                send(socket, "{\"type\":\"watchEvent\"}");
+                            }
+                            if (pendingRead) {
+                                request(socket, 2, "library.providers");
+                                held.countDown();
+                            }
+                        }
+                    }
+                    check(socket.getInputStream().read() == -1);
+                }
+                return null;
+            });
+            var thread = new Thread(peer); thread.setDaemon(true); thread.start();
+            var binding = new DirectLocalSession.Binding(SocketFactory.getDefault(), loopback);
+            try (var pairing = new PairingClient(binding);
+                 var owner = DirectLocalSession.libraryOnly(() -> System.nanoTime() / 1_000_000, lane::add)) {
+                var receipt = pairing.redeemTrustedEnvelope(envelope(origin));
+                owner.attachLibrary(delivered::add);
+                drain(lane);
+                var authority = owner.acceptTrustedPairing(null, receipt);
+                var selection = owner.selectNetwork(authority, null, binding);
+                var pending = owner.connectLibrary(selection);
+                var terminal = switch (rejection) {
+                    case NO_LIBRARY -> DirectLocalSession.Stage.UNSUPPORTED;
+                    case WRONG_HELLO, WRONG_CAPABILITIES, LOCAL_REVOKE -> DirectLocalSession.Stage.DENIED;
+                    default -> DirectLocalSession.Stage.UNAVAILABLE;
+                };
+                DirectLocalSession.LibraryView view = null;
+                if (pendingRead) {
+                    view = pending.get(3, TimeUnit.SECONDS);
+                    drain(lane);
+                    check(delivered.get(delivered.size() - 1).view() == view);
+                    var read = owner.libraryProviders(view);
+                    check(held.await(3, TimeUnit.SECONDS));
+                    if (rejection == LibraryRejection.OWNER_CLOSE) owner.close();
+                    else check(owner.revoke(authority) != null);
+                    futureRejected(read);
+                    futureRejected(owner.libraryProviders(view));
+                    if (rejection == LibraryRejection.OWNER_CLOSE) {
+                        check(lane.isEmpty());
+                        peer.get(4, TimeUnit.SECONDS);
+                        return;
+                    }
+                } else if (rejection == LibraryRejection.UNSOLICITED_EVENT) {
+                    view = pending.get(3, TimeUnit.SECONDS);
+                    ready.countDown();
+                } else futureRejected(pending);
+                // A delivery racing with teardown may sample RETIRING before the terminal stage.
+                for (int i = 0; i < 3 && delivered.get(delivered.size() - 1).stage() != terminal; i++) drain(lane);
+                var lost = delivered.get(delivered.size() - 1);
+                check(lost.stage() == terminal && lost.view() == null);
+                if (view != null) futureRejected(owner.libraryProviders(view));
             }
             peer.get(4, TimeUnit.SECONDS);
         }

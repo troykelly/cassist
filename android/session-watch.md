@@ -38,9 +38,14 @@ guard, and performs no catalogue request until an explicit action. Only provider
 root, child, back, refresh, pagination and negotiated detail reads are available.
 Network loss, revoke or owner close fences the lease and clears its mailbox
 projection; a stale view, row or delayed result cannot authorize another read.
+After loss, the trusted adapter may explicitly reselect the original `Binding`
+only if it is still valid, with a new selection and view. A replacement binding
+(even for the same address) requires a new trusted pairing with a fresh one-time
+grant; a receipt cannot be transferred to another binding.
 There is no discovery, polling, reconnect, or transport fallback. Provider ACLs
 and per-operation decisions remain at the engine. The SDK-free TLS transcript
-does not qualify live provider integration, Android or device behavior.
+does not qualify live provider integration, Android or device behavior; local
+owner revocation is distinct from real engine revocation while upstream is held.
 A credential-free
 TLS verification and authenticated upgrade use the same socket. It exposes a
 view only after the instance and watch snapshot are validated; the caller must
