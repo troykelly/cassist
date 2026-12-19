@@ -21,8 +21,11 @@ new intents, not reenter. No `Network` operation resolves a name or acquires a
 different network. Only the selected network's zero-argument socket factory
 operation is used, through one sticky revocable binding per ticket.
 
-Initial scope is a pure Wi-Fi or Ethernet transport with `NOT_VPN`, `TRUSTED`
-and `NOT_RESTRICTED`, and a sole
+Initial scope requires exactly one of Wi-Fi and Ethernet, none of the other
+named public API 36 transports, and `NOT_VPN`, `TRUSTED` and `NOT_RESTRICTED`.
+The public SDK exposes named predicates, not exhaustive enumeration for
+`NetworkCapabilities`; this does not exclude private or future transport
+types that are not checked. The route check requires a sole
 primary RFC1918 IPv4 source and peer on the same connected subnet (not own,
 network or broadcast address; `/31` and `/32` excluded). The unique longest
 matching route in the app-visible table must be that subnet's nondefault,

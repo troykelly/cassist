@@ -241,11 +241,19 @@ final class AndroidLanBinding implements AutoCloseable {
         if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
                 !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED) ||
                 !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)) return -1;
-        int[] transports = caps.getTransportTypes();
-        if (transports.length != 1) return -1;
-        int transport = transports[0];
-        return transport == NetworkCapabilities.TRANSPORT_WIFI || transport == NetworkCapabilities.TRANSPORT_ETHERNET
-                ? transport : -1;
+        boolean wifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+        boolean ethernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET);
+        // Only the named API 36 public transports can be checked here. In
+        // particular, NetworkCapabilities has no public transport enumerator.
+        if (wifi == ethernet || caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI_AWARE) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_LOWPAN) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_USB) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_THREAD) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_SATELLITE)) return -1;
+        return wifi ? NetworkCapabilities.TRANSPORT_WIFI : NetworkCapabilities.TRANSPORT_ETHERNET;
     }
 
     private static Egress route(LinkProperties link, Inet4Address peer) {

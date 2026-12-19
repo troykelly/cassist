@@ -162,10 +162,20 @@ public final class AndroidLanBindingTest {
         routeRefusal(link(DIRECT, DIRECT));
         routeRefusal(new LinkProperties("wlan0", List.of(new LinkAddress(PEER, 24)), List.of(DIRECT), null));
         routeRefusal(new LinkProperties("wlan0", List.of(new LinkAddress(LOCAL, 24)), List.of(DIRECT), new IpPrefix(ip(0, 0, 0, 0), 0)));
-        for (var invalid : List.of(new NetworkCapabilities(false, NetworkCapabilities.TRANSPORT_WIFI),
+        var invalidCapabilities = new ArrayList<>(List.of(new NetworkCapabilities(false, NetworkCapabilities.TRANSPORT_WIFI),
                 new NetworkCapabilities(true, false, true, NetworkCapabilities.TRANSPORT_WIFI),
                 new NetworkCapabilities(true, true, false, NetworkCapabilities.TRANSPORT_WIFI),
-                new NetworkCapabilities(true, 0), new NetworkCapabilities(true, 0, NetworkCapabilities.TRANSPORT_WIFI))) {
+                new NetworkCapabilities(true),
+                new NetworkCapabilities(true, NetworkCapabilities.TRANSPORT_WIFI, NetworkCapabilities.TRANSPORT_ETHERNET)));
+        for (int other : new int[]{NetworkCapabilities.TRANSPORT_CELLULAR, NetworkCapabilities.TRANSPORT_BLUETOOTH,
+                NetworkCapabilities.TRANSPORT_VPN, NetworkCapabilities.TRANSPORT_WIFI_AWARE,
+                NetworkCapabilities.TRANSPORT_LOWPAN, NetworkCapabilities.TRANSPORT_USB,
+                NetworkCapabilities.TRANSPORT_THREAD, NetworkCapabilities.TRANSPORT_SATELLITE}) {
+            invalidCapabilities.add(new NetworkCapabilities(true, other));
+            invalidCapabilities.add(new NetworkCapabilities(true, NetworkCapabilities.TRANSPORT_WIFI, other));
+            invalidCapabilities.add(new NetworkCapabilities(true, NetworkCapabilities.TRANSPORT_ETHERNET, other));
+        }
+        for (var invalid : invalidCapabilities) {
             try (var f = new Fixture()) {
                 f.lane.run(() -> {
                     var callback = f.start();
@@ -174,6 +184,15 @@ public final class AndroidLanBindingTest {
                     check(f.ready.isEmpty() && f.manager.removed == 1);
                 });
             }
+        }
+        try (var f = new Fixture()) {
+            f.lane.run(() -> {
+                var callback = f.start();
+                f.snapshots(callback);
+                callback.onCapabilitiesChanged(f.equal, new NetworkCapabilities(true,
+                        NetworkCapabilities.TRANSPORT_WIFI, NetworkCapabilities.TRANSPORT_VPN));
+                check(f.ready.size() == 1 && f.manager.removed == 1);
+            });
         }
         try (var f = new Fixture()) {
             f.lane.run(() -> {
