@@ -111,8 +111,9 @@ Audio rows require the physical album as `ParentId`; logical `AlbumId` is
 neither necessary nor sufficient for this scope. A complete bounded provider listing is
 required before projecting a page. Nested container references are short-lived
 and belong to the connection that received them. After expiry or reconnect,
-open a fresh path from the root. This is browse only: no nested audio detail,
-selection, logical collections, or new HTTP navigation support is implied.
+open a fresh path from the root. Nested Audio detail requires the separate
+[negotiated app binding](../app-wire/library-audio-detail.md). Neither browse
+nor detail grants selection, logical collection access, or new HTTP navigation.
 
 Use `POST /v1/library/search` with `{q, scopes:[{providerId, scopeId, after?}]}`
 for search. It is a read operation: `read` suffices, no idempotency receipt or

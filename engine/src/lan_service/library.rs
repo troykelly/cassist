@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 const PAGE: usize = 32;
 const UPSTREAM_WINDOW: u32 = 100;
 const CURSOR_AGE: u64 = 300;
-const PROVIDER_DEADLINE: Duration = Duration::from_secs(3);
+pub(super) const PROVIDER_DEADLINE: Duration = Duration::from_secs(3);
 const MAX_BROWSES: usize = 2;
 
 pub enum LibraryAdapter {
@@ -165,7 +165,8 @@ impl LibraryAccount {
                         Row {
                             detail: detail
                                 .then(|| emby::DirectAudio::from_child(&root.reference, &item))
-                                .flatten(),
+                                .flatten()
+                                .map(DetailTarget::Direct),
                             raw: item.reference.id().as_str().into(),
                             kind: emby_kind(item.reference.kind()),
                             title: item.name,
@@ -461,8 +462,37 @@ pub(super) struct Locator {
 
 #[derive(Clone)]
 enum LocatorTarget {
-    Audio(emby::DirectAudio),
+    Audio(DetailTarget),
     Music(emby::PhysicalMusic),
+}
+
+#[derive(Clone)]
+enum DetailTarget {
+    Direct(emby::DirectAudio),
+    Nested(emby::NestedAudio),
+}
+
+impl DetailTarget {
+    fn root_id(&self) -> &emby::Id {
+        match self {
+            Self::Direct(item) => item.root_id(),
+            Self::Nested(item) => item.root_id(),
+        }
+    }
+
+    fn item_id(&self) -> &emby::Id {
+        match self {
+            Self::Direct(item) => item.item_id(),
+            Self::Nested(item) => item.item_id(),
+        }
+    }
+
+    fn contains_ancestor(&self, value: &str) -> bool {
+        match self {
+            Self::Direct(item) => value.contains(item.root_id().as_str()),
+            Self::Nested(item) => item.contains_reference(value),
+        }
+    }
 }
 
 pub(super) fn check_account(
@@ -513,8 +543,13 @@ pub(super) async fn detail(
         .active
         .try_acquire()
         .map_err(|_| Problem::RateLimited)?;
-    let deadline = deadline.min(tokio::time::Instant::now() + PROVIDER_DEADLINE);
-    let result = tokio::time::timeout_at(deadline, client.direct_audio_detail(&target)).await;
+    let result = tokio::time::timeout_at(deadline, async {
+        match &target {
+            DetailTarget::Direct(item) => client.direct_audio_detail(item).await,
+            DetailTarget::Nested(item) => client.nested_audio_detail(item).await,
+        }
+    })
+    .await;
     recheck(state, bearer, view, configured)?;
     if tokio::time::Instant::now() >= deadline {
         return Err(Problem::Unavailable);
@@ -536,14 +571,14 @@ pub(super) async fn detail(
     let description = detail.overview.filter(|value| {
         display(value)
             && !value.contains(raw)
-            && !value.contains(target.root_id().as_str())
+            && !target.contains_ancestor(value)
             && !value.contains(configured.alias.as_ref())
     });
     let item = Row {
         raw: raw.into(),
         title: detail
             .title
-            .filter(|value| !value.contains(target.root_id().as_str())),
+            .filter(|value| !target.contains_ancestor(value)),
         kind: "song",
         duration: detail
             .runtime_ticks
@@ -632,11 +667,17 @@ pub(super) async fn music_children(
         "",
         &configured.alias,
     );
+    let path = std::sync::Arc::new(path);
     let rows = page
         .items
         .into_iter()
         .map(|item| {
             let music = path.extend(&item);
+            let hint = if detail {
+                emby::NestedAudio::from_child(&path, &item).map(DetailTarget::Nested)
+            } else {
+                None
+            };
             let id = library.reference(
                 view,
                 locator.account,
@@ -657,7 +698,7 @@ pub(super) async fn music_children(
                 } else {
                     "unsupported"
                 },
-                detail: None,
+                detail: hint,
                 music,
             }
             .project(id, &provider, &configured.alias)
@@ -794,7 +835,7 @@ struct Row {
     kind: &'static str,
     duration: Option<u64>,
     children: &'static str,
-    detail: Option<emby::DirectAudio>,
+    detail: Option<DetailTarget>,
     music: Option<emby::PhysicalMusic>,
 }
 #[derive(Serialize)]
@@ -810,7 +851,7 @@ struct Projected {
     children: &'static str,
     selection: &'static str,
     #[serde(skip)]
-    detail: Option<emby::DirectAudio>,
+    detail: Option<DetailTarget>,
     #[serde(skip)]
     music: Option<emby::PhysicalMusic>,
 }

@@ -6,8 +6,8 @@ use serde::{
 };
 
 use super::{
-    AudioTrack, Chapter, Client, DirectAudio, Error, Id, Item, ItemKind, ItemRef, MediaType,
-    Resume, Variant, MAX_VIEWS,
+    AudioTrack, Chapter, Client, Error, Id, Item, ItemKind, ItemRef, MediaType, Resume, Variant,
+    MAX_VIEWS,
 };
 
 #[derive(Deserialize)]
@@ -121,7 +121,7 @@ macro_rules! dto {
         #[serde(rename_all = "PascalCase")]
         pub(super) struct $name {
             pub id: Id,
-            server_id: Option<Id>,
+            pub server_id: Option<Id>,
             pub name: Option<String>,
             #[serde(rename = "Type")]
             pub kind: Option<ItemKind>,
@@ -279,9 +279,10 @@ impl AudioDetail {
     pub(super) fn project(
         self,
         client: &Client,
-        target: &DirectAudio,
+        item: &Id,
+        parent: &Id,
     ) -> Result<super::AudioDisplay, Error> {
-        if self.id != target.item.id || self.server_id.as_ref() != Some(&client.server) {
+        if &self.id != item || self.server_id.as_ref() != Some(&client.server) {
             return Err(Error::Malformed);
         }
         if self.parent_id.is_none() {
@@ -290,7 +291,7 @@ impl AudioDetail {
         if self.kind != Some(ItemKind::Audio)
             || self.is_folder == Some(true)
             || !matches!(self.media_type, None | Some(MediaType::Audio))
-            || self.parent_id.as_ref() != Some(&target.root.id)
+            || self.parent_id.as_ref() != Some(parent)
         {
             return Err(Error::Scope);
         }
