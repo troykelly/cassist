@@ -138,6 +138,10 @@ See the [provider contract and activation checks](identity-contract.md).
 The protocol is confirmed; cassist client registration and callback approval
 are still pending.
 
+The [proposed portal binding lease](portal-binding-lease.md) records the
+authority and delivery requirements for a future leased browser cohort. It
+does not activate portal recovery or change the provider contract.
+
 ## Artwork is media
 
 The [artwork proxy](artwork.md) terminates provider access inside the engine.
