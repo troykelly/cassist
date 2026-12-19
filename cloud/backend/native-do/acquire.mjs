@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: LicenseRef-Aperim-Commercial
-// Explicit developer/CI step: acquire two fixed public archives, not npm packages
-// installed into the workspace. Never execute an installer or JS wrapper.
+// Explicit developer/CI step: acquire fixed public archives, not npm packages
+// installed into the workspace. Never execute an installer or npm wrapper.
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {mkdtemp, readFile, writeFile, rm} from 'node:fs/promises';
-import {join} from 'node:path';
+import {mkdir, mkdtemp, readFile, writeFile, rm} from 'node:fs/promises';
+import {dirname, join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {execFileSync} from 'node:child_process';
 import {gunzipSync} from 'node:zlib';
 import {fileURLToPath} from 'node:url';
 import {archives, archiveUrl, schemaHash, version} from './pin.mjs';
+import {portalArchives} from '../../customer/native-pins.mjs';
 
 assert.equal(process.platform,'linux');
 assert.equal(process.argv.length,2,'acquire.mjs takes no arguments');
@@ -19,8 +20,9 @@ const minimalEnv = {HOME:temp,TMPDIR:temp,LANG:'C',PATH:'/usr/bin:/bin'};
 
 // Read the literal ustar header fields in the integrity-verified archives.
 // Never extract a tree or interpret extension or link metadata.
-function member(source, wanted) {
-  let match, n=0;
+function members(source, wanted) {
+  const found=new Map();
+  let n=0;
   const text = (offset,length)=>source.subarray(offset,offset+length).toString('utf8').split('\0')[0];
   while (n+512<=source.length) {
     const header = source.subarray(n,n+512);
@@ -31,33 +33,39 @@ function member(source, wanted) {
     assert.ok(Number.isSafeInteger(extent) && extent<=source.length);
     const full = prefix?`${prefix}/${name}`:name;
     // Only the exact literal name can select bytes for a fixed output path.
-    if (full===wanted) {
-      assert.ok(match===undefined && (header[156]===0 || header[156]===48),'duplicate or nonregular archive member');
-      match = source.subarray(n+512,extent);
+    if (wanted.has(full)) {
+      assert.ok(!found.has(full) && size>0 && (header[156]===0 || header[156]===48),'duplicate or nonregular archive member');
+      found.set(full,source.subarray(n+512,extent));
     }
     n += 512+Math.ceil(size/512)*512;
   }
-  assert.ok(match?.length,`missing ${wanted}`);
-  return match;
+  assert.equal(found.size,wanted.size,'missing exact fixture members');
+  return found;
 }
 
 try {
-  for (const spec of archives(process.arch)) {
+  for (const spec of [...archives(process.arch).map(spec=>({...spec,url:archiveUrl(spec.name),raw:maximum,
+    files:[[spec.member,spec.file,undefined,spec.sha256 ?? schemaHash]]})),...portalArchives()]) {
     const file = join(temp,`${spec.file}.tgz`);
     execFileSync('/usr/bin/curl',['--disable','--fail','--silent','--show-error','--proto','=https','--max-redirs','0','--max-time','90',
-      '--max-filesize',String(spec.size),'--output',file,archiveUrl(spec.name)],{env:minimalEnv,timeout:95_000,stdio:'inherit'});
+      '--max-filesize',String(spec.size),'--output',file,spec.url],{env:minimalEnv,timeout:95_000,stdio:'inherit'});
     const data = await readFile(file);
     assert.equal(data.length,spec.size,`archive size ${spec.name}@${version}`);
     assert.equal(createHash('sha512').update(data).digest('base64'),spec.integrity,`integrity ${spec.name}@${version}`);
-    const raw = gunzipSync(data,{maxOutputLength:maximum});
-    const content=member(raw,spec.member);
-    const hash=createHash('sha256').update(content).digest('hex');
-    if (spec.file==='workerd.capnp') assert.equal(hash,schemaHash);
-    // Only verified exact bytes are executed/copied. No package tree, scripts,
-    // npm config, dependency resolution or install hooks are used.
-    await writeFile(join(temp,spec.file),content,{flag:'wx',mode:spec.file==='workerd'?0o700:0o600});
-    console.log(`${spec.name}@${version} ${spec.member} SHA256 ${hash}`);
+    const raw = gunzipSync(data,{maxOutputLength:spec.raw});
+    const extracted=members(raw,new Set(spec.files.map(([source])=>source)));
+    for (const [source,target,size,expected] of spec.files) {
+      const content=extracted.get(source), hash=createHash('sha256').update(content).digest('hex');
+      if (size!==undefined) assert.equal(content.length,size);
+      assert.equal(hash,expected);
+      const dest=join(temp,target);
+      await mkdir(dirname(dest),{recursive:true});
+      await writeFile(dest,content,{flag:'wx',mode:target==='workerd'?0o700:0o600});
+    }
+    console.log(`verified fixture archive ${spec.name}@${spec.version ?? version}`);
   }
   execFileSync(process.execPath,[fileURLToPath(new URL('run.mjs',import.meta.url)),join(temp,'workerd'),join(temp,'workerd.capnp')],
     {env:minimalEnv,stdio:'inherit'});
+  execFileSync(process.execPath,[fileURLToPath(new URL('../../customer/native-run.mjs',import.meta.url)),temp],
+    {env:minimalEnv,stdio:'inherit',timeout:60_000});
 } finally {await rm(temp,{recursive:true,force:true});}
