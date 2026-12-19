@@ -277,7 +277,83 @@ def dex_descriptor_category(descriptor):
             else 'DEX_FOREIGN_DESCRIPTOR')
 
 
-def dex_classes(data, *, synthetic=False):
+def dex_helper_category(name, originals):
+    # Every '$$' boundary is a possible complete input owner. Do not loop over
+    # all input names per class or confuse a mere textual prefix with an owner.
+    start = name.find('$$')
+    while start >= 0:
+        if name[:start] in originals:
+            return None
+        start = name.find('$$', start + 1)
+    return ('DEX_UNANCHORED_D8_SYNTHETIC_SHAPE'
+            if _DEX_LOCAL_SYNTHETIC.fullmatch(f'L{name};'.encode('ascii')) else 'DEX_UNANCHORED_HELPER')
+
+
+def classfile_nest_host(data, expected):
+    """Read javac's this_class and NestHost; never infer a nest from '$'."""
+    at = 0
+
+    def read(size):
+        nonlocal at
+        require(size <= len(data) - at, 'invalid javac nest metadata')
+        value = data[at:at + size]
+        at += size
+        return value
+
+    def number(size):
+        return int.from_bytes(read(size), 'big')
+
+    require(read(4) == b'\xca\xfe\xba\xbe', 'invalid javac nest metadata')
+    read(4)
+    count = number(2)
+    strings, types = {}, {}
+    widths = {3: 4, 4: 4, 5: 8, 6: 8, 8: 2, 9: 4, 10: 4, 11: 4,
+              12: 4, 15: 3, 16: 2, 17: 4, 18: 4, 19: 2, 20: 2}
+    slot = 1
+    while slot < count:
+        tag = number(1)
+        if tag == 1:
+            strings[slot] = read(number(2))
+        elif tag == 7:
+            types[slot] = number(2)
+        else:
+            require(tag in widths, 'invalid javac nest metadata')
+            read(widths[tag])
+        slot += 2 if tag in (5, 6) else 1
+    require(slot == count, 'invalid javac nest metadata')
+
+    def class_name(index):
+        name = strings.get(types.get(index))
+        require(name is not None and _DEX_LOCAL_CLASS.fullmatch(b'L' + name + b';'),
+                'invalid javac nest metadata')
+        return name.decode('ascii')
+
+    def attributes():
+        for _ in range(number(2)):
+            tag = strings.get(number(2))
+            require(tag is not None, 'invalid javac nest metadata')
+            yield tag, read(number(4))
+
+    read(2)
+    require(class_name(number(2)) == expected, 'javac class name differs from archive path')
+    read(2)
+    read(number(2) * 2)
+    for _ in range(2):
+        for _ in range(number(2)):
+            read(6)
+            for _ in attributes():
+                pass
+    host = None
+    for tag, value in attributes():
+        if tag == b'NestHost':
+            require(host is None and len(value) == 2, 'invalid javac nest metadata')
+            host = class_name(int.from_bytes(value, 'big'))
+            require(host != expected, 'invalid javac nest metadata')
+    require(at == len(data), 'invalid javac nest metadata')
+    return host
+
+
+def dex_classes(data, *, synthetic=False, originals=(), nest_hosts=None):
     """Read bounded DEX class definitions, not strings that only look like classes."""
     require(len(data) >= 112 and re.fullmatch(rb'dex\n0[0-9]{2}\0', data[:8]), 'invalid dex header')
     require(struct.unpack_from('<III', data, 32) == (len(data), 112, 0x12345678), 'invalid dex bounds')
@@ -296,10 +372,7 @@ def dex_classes(data, *, synthetic=False):
         require(n < limit, 'invalid dex index')
         return n
 
-    classes = set()
-    for entry in range(cc):
-        type_idx = index(co + 32 * entry, tc)
-        string_idx = index(to + 4 * type_idx, sc)
+    def ascii_string(string_idx):
         start, = struct.unpack_from('<I', data, so + 4 * string_idx)
         require(112 <= start < len(data), 'invalid dex string offset')
         length = 0
@@ -324,16 +397,169 @@ def dex_classes(data, *, synthetic=False):
             dex_refusal('unexpected dex class', 'DEX_DESCRIPTOR_NON_ASCII', synthetic)
         if end >= len(data) or data[end] != 0:
             dex_refusal('unexpected dex class', 'DEX_DESCRIPTOR_TERMINATOR', synthetic)
-        descriptor = data[start:end]
+        return data[start:end]
+
+    def type_descriptor(type_idx):
+        return ascii_string(index(to + 4 * type_idx, sc))
+
+    def constructor_pairs():
+        """Check actual direct definitions, not mere DEX method references."""
+        proto_count, proto_off = table(72, 12)
+        method_count, method_off = table(88, 8)
+        require(proto_off % 4 == 0 and method_off % 4 == 0, 'invalid dex constructor table')
+        proto_cache = {}
+
+        def parameters(proto):
+            if proto not in proto_cache:
+                entry = proto_off + 12 * proto
+                return_idx, = struct.unpack_from('<I', data, entry + 4)
+                require(return_idx < tc, 'invalid dex constructor return')
+                require(type_descriptor(return_idx) == b'V', 'invalid dex constructor return')
+                offset, = struct.unpack_from('<I', data, entry + 8)
+                if offset:
+                    require(offset % 4 == 0 and 112 <= offset <= len(data) - 4,
+                            'invalid dex constructor parameters')
+                    count, = struct.unpack_from('<I', data, offset)
+                    require(0 < count <= 256 and offset + 4 + 2 * count <= len(data),
+                            'invalid dex constructor parameters')
+                    params = struct.unpack_from(f'<{count}H', data, offset + 4)
+                    require(all(i < tc for i in params), 'invalid dex constructor parameters')
+                else:
+                    params = ()
+                proto_cache[proto] = params
+            return proto_cache[proto]
+
+        remaining_items = 262144
+
+        def class_data(offset):
+            nonlocal remaining_items
+            require(112 <= offset < len(data), 'invalid dex constructor class data')
+
+            def uleb():
+                nonlocal offset
+                value = 0
+                for shift in range(0, 35, 7):
+                    require(offset < len(data), 'invalid dex constructor class data')
+                    b = data[offset]
+                    offset += 1
+                    require(not ((shift == 28 and b > 15) or (shift and b == 0)),
+                            'invalid dex constructor class data')
+                    value |= (b & 127) << shift
+                    if b < 128:
+                        return value
+                raise Refused('invalid dex constructor class data')
+
+            sf, inf, direct, virtual = (uleb() for _ in range(4))
+            remaining_items -= sf + inf + direct + virtual
+            require(remaining_items >= 0 and sf + inf <= 65536 and direct + virtual <= method_count,
+                    'invalid dex constructor class data')
+            for _ in range((sf + inf) * 2):
+                uleb()
+            method = 0
+            for i in range(direct):
+                delta, flags, code = uleb(), uleb(), uleb()
+                method += delta
+                require(method < method_count and (not i or delta), 'invalid dex constructor index')
+                yield method, flags, code
+
+        result = set()
+        total_steps = 0
+        for holder, entry in nest_defs.items():
+            host = nest_hosts[holder]
+            marker_idx = marker_types.get(f'L{host}-IA;'.encode('ascii'))
+            if marker_idx is None:
+                continue
+            class_idx = index(entry, tc)
+            offset, = struct.unpack_from('<I', data, entry + 24)
+            if not offset:
+                continue
+            private, bridges = set(), []
+            for method, flags, code in class_data(offset):
+                total_steps += 1
+                require(total_steps <= method_count, 'invalid dex constructor class data')
+                owner, proto, name = struct.unpack_from('<HHI', data, method_off + 8 * method)
+                require(owner == class_idx and proto < proto_count and name < sc, 'invalid dex constructor index')
+                if flags not in (0x10002, 0x11000) or ascii_string(name) != b'<init>':
+                    continue
+                require(code % 4 == 0 and 112 <= code <= len(data) - 16, 'invalid dex constructor code')
+                insns, = struct.unpack_from('<I', data, code + 12)
+                require(0 < insns <= (len(data) - code - 16) // 2, 'invalid dex constructor code')
+                args = parameters(proto)
+                if flags == 0x10002:
+                    private.add(args)
+                elif args and args[-1] == marker_idx:
+                    bridges.append(args[:-1])
+            if any(params in private for params in bridges):
+                result.add(marker_idx)
+        return result
+
+    def marker_category(entry, descriptor, defined):
+        # Source-reviewed D8 fixed nest-constructor marker. These comparisons
+        # identify shape only: they do not establish producer provenance or
+        # permit the definition. All compared owners came from javac outputs.
+        owner = descriptor[1:-4].decode('ascii')
+        if owner not in originals:
+            return 'DEX_NEST_MARKER_UNANCHORED'
+        if b'L' + descriptor[1:-4] + b';' not in defined:
+            return 'DEX_NEST_MARKER_OWNER_MISSING'
+        flags, super_idx, interfaces, _, annotations, class_data, static_values = struct.unpack_from(
+            '<7I', data, entry + 4)
+        if flags != 0x1011:
+            return 'DEX_NEST_MARKER_FLAGS_OTHER'
+        if super_idx >= tc or type_descriptor(super_idx) != b'Ljava/lang/Object;':
+            return 'DEX_NEST_MARKER_SUPER_OTHER'
+        if interfaces or annotations or class_data or static_values:
+            return 'DEX_NEST_MARKER_NOT_EMPTY'
+        return 'DEX_NEST_MARKER_OWNED_PUBLIC_FINAL_SYNTHETIC_EMPTY'
+
+    classes = set()
+    rejected = Counter()
+    rejected_markers = []
+    marker_types = {}
+    nest_defs = {}
+    for entry in range(cc):
+        base = co + 32 * entry
+        type_idx = index(base, tc)
+        descriptor = type_descriptor(type_idx)
         if not _DEX_LOCAL_CLASS.fullmatch(descriptor):
-            dex_refusal('unexpected dex class', dex_descriptor_category(descriptor), synthetic)
+            if not synthetic:
+                dex_refusal('unexpected dex class', 'DEX_DESCRIPTOR_SHAPE', synthetic)
+            if re.fullmatch(rb'Lapp/cassist/android/[A-Za-z0-9_$]+-IA;', descriptor):
+                rejected_markers.append((base, descriptor))
+                marker_types[descriptor] = type_idx
+            else:
+                rejected[dex_descriptor_category(descriptor)] += 1
+        elif synthetic and nest_hosts:
+            owner = descriptor[1:-1].decode('ascii')
+            if owner in nest_hosts:
+                nest_defs[owner] = base
         if descriptor in classes:
             dex_refusal('unexpected dex class', 'DEX_DUPLICATE_DEFINITION', synthetic)
         classes.add(descriptor)
+    for entry, descriptor in rejected_markers:
+        rejected[marker_category(entry, descriptor, classes)] += 1
+    if rejected:
+        if marker_types and nest_hosts is not None:
+            pairs = len(constructor_pairs()) if nest_defs else 0
+            rejected['DEX_NEST_MARKER_BRIDGE_SIGNATURE_MATCH'] = pairs
+            rejected['DEX_NEST_MARKER_BRIDGE_SIGNATURE_UNPROVEN'] = len(marker_types) - pairs
+        local = {d[1:-1].decode('ascii') for d in classes if _DEX_LOCAL_CLASS.fullmatch(d)}
+        if originals:
+            missing = originals - local
+            if missing:
+                rejected['DEX_MISSING_ORIGINAL'] = len(missing)
+            for name in local - originals:
+                category = dex_helper_category(name, originals)
+                if category:
+                    rejected[category] += 1
+        # Only fixed category keys and bounded counts (class_def count capped
+        # at 65536). No names, indices, tokens or descriptor digest.
+        summary = ', '.join(f'{key}={rejected[key]}' for key in sorted(rejected))
+        require(False, f'unexpected dex class [{summary}]')
     return {d[1:-1].decode('ascii') for d in classes}
 
 
-def verify_inventory(path, originals, *, synthetic=False):
+def verify_inventory(path, originals, *, synthetic=False, expected_dex=None, nest_hosts=None):
     with ZipFile(path) as apk:
         infos = apk.infolist()
         names = {i.filename for i in infos}
@@ -341,16 +567,17 @@ def verify_inventory(path, originals, *, synthetic=False):
                                                       {'AndroidManifest.xml', 'classes.dex', 'resources.arsc'}),
                 'unexpected APK entries')
         require(all(not i.flag_bits & 1 and 0 < i.file_size <= 16 * 1024**2 for i in infos), 'invalid APK entry size')
-        classes = dex_classes(apk.read('classes.dex'), synthetic=synthetic)
+        data = apk.read('classes.dex')
+        require(expected_dex is None or data == expected_dex, 'DEX bytes changed during APK assembly')
+        classes = dex_classes(data, synthetic=synthetic, originals=originals, nest_hosts=nest_hosts)
     if not originals or not originals <= classes:
         dex_refusal('missing compiled class in dex', 'DEX_MISSING_ORIGINAL', synthetic)
     # The only additional class definitions allowed are D8-generated helpers
     # associated with an original class, not arbitrary implementation classes.
     for name in sorted(classes - originals):
-        if not any(name.startswith(orig + '$$') for orig in originals):
-            match = _DEX_LOCAL_SYNTHETIC.fullmatch(f'L{name};'.encode('ascii'))
-            dex_refusal('unexpected dex helper', 'DEX_UNANCHORED_D8_SYNTHETIC_SHAPE' if match else
-                        'DEX_UNANCHORED_HELPER', synthetic)
+        category = dex_helper_category(name, originals)
+        if category:
+            dex_refusal('unexpected dex helper', category, synthetic)
     return len(classes), 'resources.arsc' in names
 
 
@@ -544,21 +771,43 @@ def build(args, expected):
                          ('-source', 17, '-target', 17, '--system', image, '-proc:none', '-encoding', 'UTF-8',
                           '-classpath', platform, '-d', classes, *sources), synthetic=args.synthetic)
             originals = set()
+            nest_hosts = {} if args.synthetic and expected == SYNTHETIC else None
             with ZipFile(jar, 'x') as packed:
                 for compiled in sorted(classes.glob('**/*.class')):
                     rel = compiled.relative_to(classes).as_posix()
                     require(rel.startswith(NAMESPACE), 'unexpected compiled namespace')
-                    originals.add(rel.removesuffix('.class'))
-                    packed.write(compiled, rel)
+                    name = rel.removesuffix('.class')
+                    originals.add(name)
+                    if nest_hosts is None:
+                        packed.write(compiled, rel)
+                        continue
+                    require(compiled.is_file() and not compiled.is_symlink(), 'invalid javac output')
+                    with compiled.open('rb') as stream:
+                        data = stream.read(1024**2 + 1)
+                    require(0 < len(data) <= 1024**2, 'invalid javac output size')
+                    host = classfile_nest_host(data, name)
+                    if host is not None:
+                        nest_hosts[name] = host
+                    packed.writestr(rel, data)
             require(originals, 'no compiled classes')
+            if nest_hosts is not None:
+                for host in set(nest_hosts.values()):
+                    require(host in originals and host not in nest_hosts, 'invalid javac nest ownership')
+                    nest_hosts[host] = host
             invoke('d8', '--debug', '--min-api', API, '--lib', platform, '--output', dex, jar, phase='Android dexing')
             require({p.name for p in dex.iterdir()} == {'classes.dex'}, 'unexpected dex output')
+            dex_file = dex / 'classes.dex'
+            require(dex_file.is_file() and not dex_file.is_symlink() and
+                    0 < dex_file.stat().st_size <= 16 * 1024**2, 'invalid dex output size')
+            with dex_file.open('rb') as stream:
+                dex_bytes = stream.read(16 * 1024**2 + 1)
+            require(0 < len(dex_bytes) <= 16 * 1024**2, 'invalid dex output size')
             unsigned, aligned, result = (work / n for n in ('unsigned.apk', 'aligned.apk', 'result'))
             result.mkdir(mode=0o700)
             apk, keystore, certificate = result / 'diagnostic.apk', work / 'ephemeral.p12', work / 'certificate.der'
             invoke('aapt2', 'link', '-I', platform, '--manifest', xml, '-o', unsigned, phase='Android manifest link')
             with ZipFile(unsigned, 'a', compression=ZIP_STORED) as assembled:
-                assembled.write(dex / 'classes.dex', 'classes.dex')
+                assembled.writestr('classes.dex', dex_bytes)
             invoke('zipalign', '-f', '4', unsigned, aligned, phase='APK alignment')
 
             # Fresh per-invocation debug key under scratch; never resolve user keys.
@@ -578,10 +827,6 @@ def build(args, expected):
             verify_manifest(expected, invoke('aapt2', 'dump', 'badging', apk, phase='APK metadata verification'),
                             invoke('aapt2', 'dump', 'xmltree', '--file', 'AndroidManifest.xml', apk,
                                    phase='APK binary manifest verification'))
-            count, has_resources = verify_inventory(apk, originals, synthetic=args.synthetic)
-            if has_resources:
-                resource_dump = invoke('aapt2', 'dump', 'resources', apk, phase='APK resource verification')
-                verify_empty_resources(expected, resource_dump)
             require(candidate() == commit, 'diagnostic source changed during build')
             require({name: sha256(path) for name, path in toolchain_inputs.items()} == toolchain_digests,
                     'diagnostic tool inputs changed during build')
@@ -589,6 +834,12 @@ def build(args, expected):
                     sha256(image / 'lib/modules') == module['sha256'] and
                     sha256(image / 'lib/jrt-fs.jar') == toolchain_digests['jrt-fs.jar'],
                     'Android system image changed during build')
+            count, has_resources = verify_inventory(apk, originals, synthetic=args.synthetic and expected == SYNTHETIC,
+                                                    expected_dex=dex_bytes, nest_hosts=nest_hosts)
+            if has_resources:
+                resource_dump = invoke('aapt2', 'dump', 'resources', apk, phase='APK resource verification')
+                verify_empty_resources(expected, resource_dump)
+            require(candidate() == commit, 'diagnostic source changed during build')
             digest = sha256(apk)
             (result / 'receipt.json').write_text(json.dumps({
                 'schema': 2, 'purpose': 'launcher-free-diagnostic-only', 'commit': commit, 'api': API,
