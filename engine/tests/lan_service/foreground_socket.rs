@@ -193,6 +193,9 @@ fn socket_child_pins_pairs_reads_wss_revokes_and_restarts() {
     let auth = cap_head(token);
     let caps = peer.request(&auth, &[]);
     assert_eq!(caps.status, 200);
+    assert!(pair.body["engineInstance"]
+        .as_str()
+        .is_some_and(|id| id.len() == 22));
     assert_eq!(pair.body["engineInstance"], caps.body["engineInstance"]);
     assert_eq!(caps.body["permission"], "read");
     assert_eq!(caps.body["targetSetIds"], json!([]));
