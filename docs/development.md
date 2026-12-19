@@ -180,8 +180,10 @@ substitute for the Gradle workflow, or release evidence. Local `bin/check` only
 checks synthetic verifier fixtures, without an SDK or package ID. The final
 Linux Scaffold step also packages a synthetic-only diagnostic from a clean
 copy of the tested commit. It requires already-installed API 36, build-tools
-36.0.0 and JDK 17 and fails if they are missing or incompatible. It installs
-nothing and uploads no APK, key, or worktree files.
+36.0.0 and the same preinstalled JDK 17 as the Linux protocol checks; the
+standalone probe also supports JDK 21, but this hosted lane does not qualify
+it. Missing or incompatible tools fail the step. It installs nothing and
+uploads no APK, key, or worktree files.
 
 ## Home Assistant
 
