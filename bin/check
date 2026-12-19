@@ -47,6 +47,7 @@ api/app-wire/tests/check
 android/check-routing
 android/check-watch
 android/check-simulation
+android/platform/check
 python3 -B -m unittest discover -s android/native-build -v
 
 # Node treats a file with no registered tests as a passing file-level test.

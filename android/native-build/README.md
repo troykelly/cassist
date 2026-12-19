@@ -6,6 +6,26 @@ as a single DEX and signs an API 36-only debug APK with a fresh ephemeral key.
 It does not install or run the APK. It does not replace the first reviewed app
 manifest, verified Gradle wrapper, dependency inventory or on-device testing.
 
+## Separate Android platform compile check
+
+`android/check-platform-adapter --commit <exact-sha> --sdk <approved-sdk>
+--jdk <approved-jdk> --output <private-empty-directory>` compiles the single
+`AndroidLanBinding.java` platform source and its eleven explicitly named
+controller source units. It verifies the committed bytes in a clean checkout
+and stages those bytes on an isolated source path. The real API 36 `android.jar`
+and SDK-only `java.base` image are used with preinstalled JDK 17; the SDK-free
+adapter fixture's framework doubles are never inputs. The mandatory hosted
+check reuses the exact event checkout, not the diagnostic APK output or its
+generated image. `bin/check` runs the SDK-free fixtures without needing tools
+from the Android SDK.
+
+The check requires the expected class families, deletes compiler scratch, and
+leaves only a private `receipt.json` containing exact commit, source/tool hashes,
+platform revision, SDK system-image inventory, and the compiled-class count.
+No class files, manifest, DEX, APK, signer, identity stdin, permission changes,
+downloads or published artifacts are involved. This proves compilation against
+public SDK stubs, not on-device routing, permission behavior, or launchability.
+
 ## Separate simulation-only checker (dormant until UI inputs land)
 
 `android/check-simulation-debug --sdk <approved-sdk> --jdk <approved-jdk>

@@ -150,7 +150,8 @@ jobs:
           shellcheck -x bin/* .devcontainer/android-sdk .devcontainer/post-*.sh \
             .devcontainer/test-tools.sh api/v1/tests/check api/v2/tests/check \
             api/app-wire/tests/check android/check-routing android/check-watch \
-            android/check-watch-engine android/check-library-engine android/check-native-debug android/check-simulation-debug
+            android/check-watch-engine android/check-library-engine android/check-native-debug android/check-simulation-debug \
+            android/check-platform-adapter android/platform/check
       - name: Build both Linux engine targets
         run: |
           python3 -B -m release.rights.link --target aarch64-unknown-linux-gnu
@@ -274,6 +275,80 @@ jobs:
           print('Android java.base (class bytes match runner SDK):', json.dumps(module, sort_keys=True))
           print('Synthetic APK SHA-256:', digest, '; compiler:', receipt['jdk'])
           print('Synthetic APK verified: event SHA, API 36, JDK 17, alignment and ephemeral debug signature; no artifact uploaded.')
+          PY
+          mkdir -m 700 "$scratch/platform-output"
+          "$scratch/source/android/check-platform-adapter" --commit "$GITHUB_SHA" \
+            --sdk "$sdk" --jdk "$jdk" --output "$scratch/platform-output" </dev/null
+          python3 -IB - "$scratch/platform-output" "$GITHUB_SHA" "$sdk" "$scratch/source" "$jdk" <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import re
+          import sys
+
+          output = Path(sys.argv[1])
+          try:
+              if {x.name for x in output.iterdir()} != {'receipt.json'}:
+                  raise ValueError('unexpected output')
+              with (output / 'receipt.json').open('rb') as stream:
+                  raw = stream.read(16_385)
+              if not 0 < len(raw) <= 16_384:
+                  raise ValueError('unexpected receipt size')
+              receipt = json.loads(raw)
+              sources = receipt['source_sha256']
+              adapter = 'android/platform/src/main/java/app/cassist/android/AndroidLanBinding.java'
+              prefix = 'android/app/src/main/java/app/cassist/android/'
+              core = {'ConnectionRoutePolicy', 'DirectLocalSession', 'ForegroundLibrary', 'LibraryBrowse', 'LocalOrigin',
+                      'PairingClient', 'QueueCommand', 'SelectionEvents', 'SessionWatch', 'WatchJson', 'WatchSocket'}
+              platform = Path(sys.argv[3]) / 'platforms/android-36'
+              jdk = Path(sys.argv[5])
+              tools = {name: jdk / 'bin' / name for name in ('java', 'javac', 'jmod', 'jlink', 'jimage')}
+              metadata = platform / 'source.properties'
+              core_archive = platform / 'core-for-system-modules.jar'
+              tools.update({'android.jar': platform / 'android.jar', 'core-for-system-modules.jar': core_archive,
+                            'jrt-fs.jar': jdk / 'lib/jrt-fs.jar', 'platform-source.properties': metadata})
+              with metadata.open('rb') as stream:
+                  properties = stream.read(16 * 1024 + 1)
+              revisions = [line.partition(b'=')[2].strip() for line in properties.splitlines()
+                           if line.partition(b'=')[0].strip() == b'Pkg.Revision']
+              tool_hashes = receipt['observed_tool_sha256']
+              module = receipt['android_system_module']
+              if not (set(receipt) == {'schema', 'purpose', 'commit', 'api', 'jdk', 'platform_revision', 'compiled_classes',
+                                      'android_system_module', 'observed_tool_sha256', 'source_sha256'}
+                      and receipt['schema'] == 1 and receipt['commit'] == sys.argv[2] and receipt['api'] == 36
+                      and receipt['purpose'] == 'android-platform-compile-only'
+                      and re.fullmatch(r'javac 17(?:\.[0-9]+)*(?:[-+][a-zA-Z0-9.-]+)?', receipt['jdk'])
+                      and type(receipt['compiled_classes']) is int and 12 <= receipt['compiled_classes'] <= 1024
+                      and set(sources) == {adapter, *(prefix + name + '.java' for name in core)}
+                      and all(re.fullmatch('[0-9a-f]{64}', value) for value in sources.values())
+                      and set(tool_hashes) == set(tools)
+                      and all(re.fullmatch('[0-9a-f]{64}', value) for value in tool_hashes.values())
+                      and 0 < len(properties) <= 16 * 1024 and len(revisions) == 1
+                      and re.fullmatch(rb'[0-9]{1,6}(?:\.[0-9]{1,6}){0,2}', revisions[0])
+                      and revisions[0].decode('ascii') == receipt['platform_revision']
+                      and set(module) == {'name', 'classes', 'sha256', 'core_archive_bytes', 'image_bytes', 'elapsed_ms'}
+                      and module['name'] == 'java.base'
+                      and type(module['classes']) is int and 0 < module['classes'] <= 20_000
+                      and type(module['core_archive_bytes']) is int
+                      and 0 < module['core_archive_bytes'] <= 64 * 1024**2
+                      and module['core_archive_bytes'] == core_archive.stat().st_size
+                      and type(module['image_bytes']) is int and 0 < module['image_bytes'] <= 64 * 1024**2
+                      and type(module['elapsed_ms']) is int and 0 <= module['elapsed_ms'] < 300_000
+                      and re.fullmatch('[0-9a-f]{64}', module['sha256'])):
+                  raise ValueError('unexpected compile receipt')
+              for name, actual in tools.items():
+                  with actual.open('rb') as stream:
+                      if hashlib.file_digest(stream, 'sha256').hexdigest() != tool_hashes[name]:
+                          raise ValueError('compile tool mismatch')
+              for name, digest in sources.items():
+                  with (Path(sys.argv[4]) / name).open('rb') as stream:
+                      data = stream.read(256 * 1024 + 1)
+                  if not 0 < len(data) <= 256 * 1024 or hashlib.sha256(data).hexdigest() != digest:
+                      raise ValueError('compile source mismatch')
+          except (OSError, ValueError, TypeError, KeyError, AttributeError):
+              raise SystemExit('Android platform compile receipt verification failed') from None
+          print('Android platform compile verified: event SHA, API 36, JDK 17, exact source closure; no APK or classes retained.')
+          print('Observed platform compile receipt:', json.dumps(receipt, sort_keys=True))
           PY
   receiver:
     runs-on: ubuntu-24.04
