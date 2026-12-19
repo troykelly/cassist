@@ -86,3 +86,6 @@ margin, hard aggregate admission, bounded reclamation, transport and cookie
 delivery. The synthetic map demonstrates behavior, not hosted durability,
 billing, or physical deletion. No D1 binding, alarm, tenant authority, endpoint,
 or production secret is added.
+
+The [private replay claim adapter](login-replay.md) qualifies the prepared
+storage statements offline. It is not installed or used by the portal runtime.

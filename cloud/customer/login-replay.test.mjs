@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: LicenseRef-Aperim-Commercial
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { bindLoginReplay, replaySchema, reclaimSql, burnSql } from './login-replay.mjs';
+
+const base = 1_800_000_000_000;
+const profile = Object.freeze({epoch:'fixture',clockSkewMs:10,arrivalMs:100,replyMs:200,
+  minRetentionMs:120,maxRowsRead:64,maxBytes:1_048_576});
+const marker = (n=1,expiresAt=base+1000,retireAt=expiresAt+120) => {
+  const tag = Buffer.alloc(32); tag.writeUInt32BE(n);
+  return {tag:tag.toString('base64url'),expiresAt,retireAt};
+};
+
+function fixture() {
+  const sql = new DatabaseSync(':memory:');
+  sql.exec(replaySchema);
+  let primary=base, wall=base, elapsed=0, epoch=profile.epoch, permit=true;
+  let fault=null, batchCount=0, prepared=[], reservations=[];
+  sql.function('unixepoch', mode => {
+    assert.equal(mode,'subsec');return primary/1000;
+  });
+  const db = {prepare(text) {
+    prepared.push(text);
+    return {bind:(...args)=>({text,args})};
+  },async batch(statements) {
+    batchCount++;
+    sql.exec('BEGIN');
+    let results;
+    try {
+      results=statements.map(({text,args})=>{
+        // D1 binds ArrayBuffer as BLOB; Node SQLite expects a view.
+        const records=sql.prepare(text).all(...args.map(a=>a instanceof ArrayBuffer?new Uint8Array(a):a));
+        const changes=sql.prepare('SELECT changes() AS n').get().n;
+        return {success:true,meta:{served_by_primary:true,total_attempts:1,changes,
+          rows_read:8,rows_written:changes,size_after:4096},results:records};
+      });
+      if (fault==='rollback') throw Error('synthetic rollback');
+      sql.exec('COMMIT');
+    } catch(e) {sql.exec('ROLLBACK');throw e;}
+    if (fault==='lost') throw Error('synthetic lost acknowledgment');
+    return typeof fault==='function'?fault(results):results;
+  }};
+  const open=()=>bindLoginReplay(db,profile,{clock:()=>({wall,elapsed,epoch}),reserve:cost=>{
+    reservations.push(cost);return permit;
+  }});
+  return {sql,open,setPrimary:t=>{primary=t;},setWall:t=>{wall=t;},setElapsed:t=>{elapsed=t;},
+    setEpoch:e=>{epoch=e;},deny:()=>{permit=false;},fault:f=>{fault=f;},
+    batches:()=>batchCount,prepared,reservations,
+    count:()=>sql.prepare('SELECT count(*) AS n FROM login_replay').get().n,
+    seed:(at,n)=>sql.prepare('INSERT INTO login_replay VALUES (?,?)').run(at,Buffer.from(marker(n).tag,'base64url'))};
+}
+
+test('one committed winner, distinct same-expiry states, no repeat on the same port',async()=>{
+  const f=fixture(), claim=f.open();
+  assert.equal(await claim(marker()),true);
+  assert.equal(await claim(marker(2)),false);
+  assert.equal(await f.open()(marker()),false);
+  assert.equal(await f.open()(marker(2)),true);
+  assert.equal(f.count(),2);
+  assert.equal(f.batches(),3);
+  assert.deepEqual(f.prepared,[reclaimSql,burnSql,reclaimSql,burnSql,reclaimSql,burnSql]);
+  assert.deepEqual(f.reservations[0],{epoch:'fixture',batches:1,statements:2,rowsRead:128,rowsWritten:5,maxBytes:1_048_576});
+});
+
+test('rollback vs lost commit are both denied; only uncommitted work can claim anew',async()=>{
+  for (const fault of ['rollback','lost']) {
+    const f=fixture(); f.fault(fault);
+    assert.equal(await f.open()(marker()),false);
+    assert.equal(f.count(),fault==='lost'?1:0);
+    f.fault(null);
+    assert.equal(await f.open()(marker()),fault==='rollback');
+    assert.equal(f.count(),1);
+  }
+});
+
+test('primary clock applies expiry and arrival limits inside the transaction',async()=>{
+  for (const [offset,wins,cleaned] of [[-11,false,false],[-10,true,true],
+    [99,true,true],[100,false,true],[101,false,true],[110,false,true],[111,false,false]]) {
+    const f=fixture();f.setPrimary(base+offset);f.seed(base-20,100);
+    assert.equal(await f.open()(marker(1,base+100)),wins,`at ${offset}ms`);
+    assert.equal(f.count(),Number(wins)+Number(!cleaned),`at ${offset}ms`);
+  }
+});
+
+test('cleanup removes at most four due rows and preserves the live tail',async()=>{
+  const f=fixture();
+  for(let n=100;n<110;n++) f.seed(base-1,n);
+  f.seed(base,110);f.seed(base+1,111);
+  assert.equal(await f.open()(marker()),true);
+  assert.equal(f.count(),9);
+  assert.equal(await f.open()(marker()),false);
+  assert.equal(f.count(),5);
+  assert.equal(await f.open()(marker()),false);
+  assert.equal(f.count(),2);
+  assert.equal(f.sql.prepare('SELECT count(*) AS n FROM login_replay WHERE retire_at <= ?').get(base).n,0);
+});
+
+test('invalid input, epoch or admission denies before any SQL',async()=>{
+  for (const m of [{...marker(),tag:'x'}, {...marker(),tag:'A'.repeat(42)+'B'},
+    marker(1,base),marker(1,base+300001),marker(1,base+100,base+219),marker(1,base+100,base+300101)]) {
+    const f=fixture();assert.equal(await f.open()(m),false);assert.equal(f.batches(),0);
+  }
+  const f=fixture();f.deny();assert.equal(await f.open()(marker()),false);assert.equal(f.batches(),0);
+  const other=fixture();other.setEpoch('restored');assert.equal(await other.open()(marker()),false);assert.equal(other.batches(),0);
+});
+
+test('a committed marker never releases a stale, rolled-back or paused caller',async()=>{
+  for (const mutate of [f=>f.setEpoch('replaced'),f=>f.setWall(base-1),f=>f.setElapsed(-1),
+    f=>f.setElapsed(201),f=>f.setWall(base+1000),f=>f.setWall(base+50)]) {
+    const f=fixture();f.fault(r=>{mutate(f);return r;});
+    assert.equal(await f.open()(marker()),false);
+    assert.equal(f.count(),1);
+  }
+});
+
+test('strict batch evidence rejects uncertain results including implicit retries',async()=>{
+  for (const mutate of [r=>[],r=>[r[0]],r=>[...r,r[1]],r=>{r[0].success=1;return r;},
+    r=>{r[0].meta.served_by_primary=false;return r;},r=>{r[1].meta.total_attempts=2;return r;},
+    r=>{delete r[1].meta.total_attempts;return r;},r=>{r[0].meta.changes=5;return r;},
+    r=>{r[1].meta.changes=0;return r;},r=>{r[1].results=[];return r;},
+    r=>{r[1].results=[{burned:'1'}];return r;},r=>{r[1].results=[{burned:1,extra:0}];return r;},
+    r=>{r[0].meta.rows_read=65;return r;},r=>{r[1].meta.rows_written=2;return r;},
+    r=>{r[1].meta.size_after=1_048_577;return r;}]) {
+    const f=fixture();f.fault(mutate);
+    assert.equal(await f.open()(marker()),false);
+    assert.equal(f.count(),1);
+  }
+});
+
+test('SQLite schema rejects malformed stored keys; actual plan uses retirement range',t=>{
+  const f=fixture();
+  assert.throws(()=>f.sql.prepare('INSERT INTO login_replay VALUES (?,?)').run(1,'not a blob'));
+  assert.throws(()=>f.sql.prepare('INSERT INTO login_replay VALUES (?,?)').run(1,Buffer.alloc(31)));
+  assert.throws(()=>f.sql.prepare('INSERT INTO login_replay VALUES (?,?)').run(1.5,Buffer.alloc(32)));
+  f.sql.exec('BEGIN');
+  for (let i=0;i<10_000;i++) f.seed(base+(i<10?-1:1000),i+100);
+  f.sql.exec('COMMIT');
+  const details=f.sql.prepare(`EXPLAIN QUERY PLAN ${reclaimSql}`).all(base-10,base+110).map(r=>r.detail);
+  t.diagnostic(details.join('; '));
+  assert.ok(details.some(s=>/SEARCH login_replay USING PRIMARY KEY \(retire_at<\?\)/.test(s)),details.join('\n'));
+  assert.ok(details.some(s=>/SEARCH login_replay USING PRIMARY KEY \(retire_at=\? AND tag=\?\)/.test(s)),details.join('\n'));
+  assert.ok(!details.some(s=>/SCAN login_replay|USE TEMP B-TREE/i.test(s)),details.join('\n'));
+});
