@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: LicenseRef-Aperim-Commercial
+const callbackPath='/_auth/callback', loginPath='/_auth/login';
+const names=Object.freeze({browser:'__Host-cassist-browser',transaction:'__Host-cassist-login',session:'__Host-cassist-session'});
+const ttl=300_000, maxUrl=4096;
+const opaque=value=>typeof value==='string' && /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(value) && value.length===43;
+const seal=value=>typeof value==='string' && value.length<=3072 && /^[A-Za-z0-9_-]+\.\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(value) && !/[^A-Za-z0-9_.-]/.test(value);
+const time=value=>Number.isSafeInteger(value) && value>0;
+const elapsedTime=value=>Number.isSafeInteger(value) && value>=0;
+
+function response(status,location,cookies=[]) {
+  const headers=new Headers({'cache-control':'no-store','referrer-policy':'no-referrer'});
+  if (location) headers.set('location',location);
+  for (const cookie of cookies) headers.append('set-cookie',cookie);
+  return new Response(null,{status,headers});
+}
+const cookie=(name,value,age)=>`${name}=${value}; Max-Age=${age}; Path=/; Secure; HttpOnly; SameSite=Lax`;
+function cookies(header) {
+  const result=Object.create(null);
+  if (header===null) return result;
+  if (header.length>8192 || /[^\x20-\x7e]|,/.test(header)) return null;
+  for (const part of header.split(';')) {
+    const match=/^ *([^= ]+)=([^ ]*) *$/.exec(part);
+    if (!match) return null;
+    const [,name,value]=match;
+    if (!Object.values(names).includes(name)) continue;
+    if (Object.hasOwn(result,name) || !(name===names.transaction?seal(value):opaque(value))) return null;
+    result[name]=value;
+  }
+  return result;
+}
+function endpoint(value) {
+  if (typeof value!=='string' || value.length>1024) throw TypeError('invalid portal HTTP configuration');
+  const url=new URL(value);
+  if (url.protocol!=='https:' || url.username || url.password || url.search || url.hash)
+    throw TypeError('invalid portal HTTP configuration');
+  return url;
+}
+
+async function emptyForm(request,run) {
+  const size=request.headers.get('content-length');
+  if (size!==null && size!=='0') return false;
+  if (request.body===null) return true;
+  if (request.headers.get('content-type')!=='application/x-www-form-urlencoded') return false;
+  const reader=request.body.getReader();
+  try {
+    // A browser may represent an empty submission as a zero-byte stream.
+    // Bound empty chunks as well as time; never collect or parse a body.
+    for (let i=0;i<8;i++) {
+      const chunk=await run(()=>reader.read());
+      if (chunk.done) return true;
+      if (!(chunk.value instanceof Uint8Array) || chunk.value.byteLength!==0) return false;
+    }
+    return false;
+  } finally { void reader.cancel().catch(()=>{}); }
+}
+
+// Private installer ports. bind makes freshly scoped OIDC/transaction/replay
+// ports; issueSession commits exactly the proposed local session or denies.
+// The trusted ingress must preserve exact route spelling and redact all queries.
+export function createPortalHttp(config,ports) {
+  if (config?.registered!==true) return async()=>response(404);
+  const {origin,redirect,authorization,sessionTtlMs,requestTimeoutMs}=config;
+  const {bind,clock,elapsed,issueSession}=ports;
+  const auth=endpoint(authorization);
+  if (endpoint(origin).origin!==origin || auth.href!==authorization || redirect!==origin+callbackPath ||
+      !time(sessionTtlMs) || sessionTtlMs<1000 || sessionTtlMs>86_400_000 ||
+      !time(requestTimeoutMs) || requestTimeoutMs>15_000 ||
+      ![bind,clock,elapsed,issueSession].every(x=>typeof x==='function')) throw TypeError('invalid portal HTTP configuration');
+  const done=()=>response(303,origin+'/');
+  return async function handle(request,rawTarget) {
+    let timer, controller;
+    try {
+      const url=request.url;
+      if (typeof rawTarget!=='string' || rawTarget.length>maxUrl || url.length>maxUrl || !rawTarget.startsWith('/') ||
+          url!==origin+rawTarget || /[#\x00-\x20\x7f]/.test(url)) return response(404);
+      const start=url===origin+loginPath;
+      const callback=url===redirect || url.startsWith(redirect+'?');
+      if (!start && !callback) return response(404);
+      if (request.method!==(start?'POST':'GET')) return response(405);
+      if (start ? request.headers.get('origin')!==origin : request.body!==null) return response(403);
+      const incoming=cookies(request.headers.get('cookie'));
+      if (!incoming || incoming[names.session]) return done(); // Never switch an active browser session here.
+      let wall=clock(), tick=elapsed();
+      const deadline=wall+requestTimeoutMs, elapsedDeadline=tick+requestTimeoutMs;
+      if (!time(wall) || !time(deadline) || !elapsedTime(tick) || !elapsedTime(elapsedDeadline)) return done();
+      controller=new AbortController();
+      const signal=AbortSignal.any([controller.signal,request.signal]);
+      const context=Object.freeze({signal,deadline,elapsedDeadline});
+      const stopped=Symbol();
+      const canceled=new Promise(resolve=>{
+        if (signal.aborted) resolve(stopped);
+        else signal.addEventListener('abort',()=>resolve(stopped),{once:true});
+      });
+      timer=setTimeout(()=>controller.abort(),requestTimeoutMs);
+      function check() {
+        const now=clock(), next=elapsed();
+        if (signal.aborted || !time(now) || now<wall || now>=deadline || !elapsedTime(next) || next<tick || next>=elapsedDeadline) {
+          controller.abort(); throw Error('expired portal operation');
+        }
+        wall=now;tick=next;
+      }
+      async function run(action) {
+        check();
+        const value=await Promise.race([canceled,action()]);
+        if (value===stopped) throw Error('expired portal operation');
+        check();
+        return value;
+      }
+      if (start) {
+        if (!await emptyForm(request,run)) return response(403);
+        const browser=incoming[names.browser] ?? crypto.getRandomValues(new Uint8Array(32)).toBase64({alphabet:'base64url',omitPadding:true});
+        let staged;
+        const adapter=await run(()=>bind({stage(value) {
+          check();
+          if (staged!==undefined || !seal(value)) return false;
+          staged=value; return true;
+        },read:()=>null},context));
+        const result=await run(()=>adapter.begin(browser));
+        if (!staged || typeof result!=='string' || result.length>maxUrl || !result.startsWith(authorization+'?') ||
+            /[#\x00-\x20\x7f]/.test(result)) return done();
+        return response(303,result,[cookie(names.browser,browser,ttl/1000),cookie(names.transaction,staged,ttl/1000)]);
+      }
+      const browser=incoming[names.browser], transaction=incoming[names.transaction];
+      if (!browser || !transaction || url===redirect) return done();
+      const adapter=await run(()=>bind({stage:()=>false,read(){check();return transaction;}},context));
+      const identity=await run(()=>adapter.complete(url,browser));
+      if (!identity) return done();
+      const now=wall, expiresAt=now+sessionTtlMs;
+      if (!time(expiresAt)) return done();
+      const sessionId=crypto.getRandomValues(new Uint8Array(32)).toBase64({alphabet:'base64url',omitPadding:true});
+      // No raw cookies or provider response are forwarded. The owner must fence
+      // concurrent/superseded sessions independently before confirming issuance.
+      if (await run(()=>issueSession(Object.freeze({identity,browser,sessionId,expiresAt}),context))!==true) return done();
+      if (expiresAt-wall<1000) return done();
+      return response(303,origin+'/',[cookie(names.session,sessionId,Math.floor((expiresAt-wall)/1000))]);
+    } catch { return done(); }
+    finally { clearTimeout(timer);controller?.abort(); }
+  };
+}

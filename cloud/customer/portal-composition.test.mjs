@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import test from 'node:test';
 import {bindLoginReplay,replaySchema} from './login-replay.mjs';
+import {createPortalHttp} from './portal-http.mjs';
 import {exercisePortalOidc} from './portal-oidc.exercise.mjs';
 import {bindPortalTransaction,portalTransactionTtl} from './portal-transaction.mjs';
 
 // The private D1 port shape is simulated; the schema, SQL, transaction and
-// protocol adapters are real. No socket, public handler or cookie parser.
+// protocol adapters are real. No socket or public registration.
 function storage(t,clock,issuedAt,loseAcknowledgment) {
   const sql=new DatabaseSync(':memory:');
   t.after(()=>sql.close());
@@ -73,6 +74,79 @@ async function browserFlow(t,fixture,loseAcknowledgment=false) {
     state:()=>({...s.counts(),reservations})};
 }
 
+async function httpFlow(t,f,loseAcknowledgment=false,denySession=false) {
+  const origin=new URL(f.redirect).origin, s=storage(t,f.clock,f.baseline,loseAcknowledgment);
+  const epoch='fixture',retentionMs=120;
+  const key=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+  const replayKey=await crypto.subtle.generateKey({name:'HMAC',hash:'SHA-256',length:256},false,['sign']);
+  const profile={epoch,current:{id:'fixture',key,from:f.baseline-1,until:f.baseline+portalTransactionTtl},replayKey,retentionMs};
+  let issued=0, attempts=0;
+  const active=new Set();
+  const handle=createPortalHttp({registered:true,origin,redirect:f.redirect,authorization:f.authorization,sessionTtlMs:60_000,requestTimeoutMs:10_000},{
+    clock:f.clock,elapsed:()=>f.clock()-f.baseline,
+    bind({stage,read}) {
+      const claim=bindLoginReplay(s.db,{epoch,clockSkewMs:10,arrivalMs:100,replyMs:200,
+        minRetentionMs:retentionMs,maxRowsRead:64,maxBytes:1_048_576}, {
+        clock:()=>({epoch,wall:f.clock(),elapsed:f.clock()-f.baseline}),reserve:()=>true,
+      });
+      return f.request(bindPortalTransaction(profile,{clock:f.clock,claim,stage,read}));
+    },
+    issueSession({identity,browser,sessionId,expiresAt}) {
+      attempts++;
+      assert.ok(identity.subject==='synthetic-sub' && identity.group==='group' && identity.environment==='test');
+      assert.ok(browser.length===43 && sessionId.length===43 && expiresAt===f.clock()+60_000);
+      if (denySession || active.has(browser)) return false;
+      active.add(browser);issued++;return true;
+    },
+  });
+  function call(target,method='GET',jar='') {
+    return handle(new Request(origin+target,{method,headers:{origin,...(method==='POST'?{'content-type':'application/x-www-form-urlencoded'}:{}),...(jar?{cookie:jar}:{})},
+      ...(method==='POST'?{body:''}:{})}),target);
+  }
+  async function start(jar) {
+    const r=await call('/_auth/login','POST',jar);
+    assert.equal(r.status,303);
+    const set=r.headers.getSetCookie();
+    assert.ok(set.length===2 && set.every(x=>x.endsWith('Max-Age=300; Path=/; Secure; HttpOnly; SameSite=Lax')));
+    const url=f.authorize(r.headers.get('location'));
+    return {target:url.slice(origin.length),jar:set.map(x=>x.split(';')[0]).join('; ')};
+  }
+  return {call,start,origin,counts:()=>({...s.counts(),issued,attempts})};
+}
+
+async function exerciseHttp(t,fixture) {
+  const f=fixture(), http=await httpFlow(t,f), first=await http.start();
+  assert.deepEqual(http.counts(),{batches:0,markers:0,issued:0,attempts:0});
+  const second=await http.start(first.jar);
+  // An old callback with newer cookies may not erase or rewrite any cookie.
+  assert.equal((await http.call(first.target,'GET',second.jar)).headers.getSetCookie().length,0);
+  assert.equal((await http.call(second.target+'&state=duplicate','GET',second.jar)).headers.getSetCookie().length,0);
+  assert.deepEqual(http.counts(),{batches:0,markers:0,issued:0,attempts:0});
+  const responses=await Promise.all([http.call(second.target,'GET',second.jar),http.call(second.target,'GET',second.jar)]);
+  assert.ok(responses.every(r=>r.status===303 && r.headers.get('location')===http.origin+'/' &&
+    r.headers.get('cache-control')==='no-store' && r.headers.get('referrer-policy')==='no-referrer'));
+  const sessions=responses.flatMap(r=>r.headers.getSetCookie());
+  assert.ok(sessions.length===1 && /^__Host-cassist-session=[A-Za-z0-9_-]{43}; Max-Age=60; Path=\/; Secure; HttpOnly; SameSite=Lax$/.test(sessions[0]));
+  assert.equal((await http.call(first.target,'GET',`${first.jar}; ${sessions[0].split(';')[0]}`)).headers.getSetCookie().length,0);
+  assert.deepEqual(http.counts(),{batches:2,markers:1,issued:1,attempts:1});
+  assert.deepEqual(f.counts,{discovery:3,token:1,jwks:1,put:0,take:0});
+
+  const overlapFixture=fixture(), overlap=await httpFlow(t,overlapFixture);
+  const a=await overlap.start();
+  assert.equal((await overlap.call(a.target,'GET',a.jar)).headers.getSetCookie().length,1);
+  const b=await overlap.start(a.jar);
+  assert.equal((await overlap.call(b.target,'GET',b.jar)).headers.getSetCookie().length,0);
+  assert.deepEqual(overlap.counts(),{batches:2,markers:2,issued:1,attempts:2});
+
+  for (const [mode,lost,deny,expected] of [['valid',true,false,0],['nonce',false,false,0],['valid',false,true,1]]) {
+    const ff=fixture(mode), h=await httpFlow(t,ff,lost,deny), login=await h.start();
+    assert.equal((await h.call(login.target,'GET',login.jar)).headers.getSetCookie().length,0);
+    assert.equal((await h.call(login.target,'GET',login.jar)).headers.getSetCookie().length,0);
+    assert.deepEqual(h.counts(),{batches:2,markers:1,issued:0,attempts:expected});
+    assert.equal(ff.counts.token,lost?0:1);
+  }
+}
+
 test('fresh browser request bindings compose sealed transaction, actual SQLite and synthetic OIDC',async t=>{
   await exercisePortalOidc(async ({fixture,browser,otherBrowser})=>{
     const f=await browserFlow(t,fixture);
@@ -100,5 +174,6 @@ test('fresh browser request bindings compose sealed transaction, actual SQLite a
     assert.equal(await lost.complete(lost.callback,browser),null);
     assert.deepEqual(lost.state(),{batches:2,markers:1,reservations:2});
     assert.deepEqual(lost.counts,{discovery:1,token:0,jwks:0,put:0,take:0});
+    await exerciseHttp(t,fixture);
   });
 });
