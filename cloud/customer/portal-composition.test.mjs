@@ -6,6 +6,7 @@ import {bindLoginReplay,replaySchema} from './login-replay.mjs';
 import {createPortalHttp} from './portal-http.mjs';
 import {exercisePortalOidc} from './portal-oidc.exercise.mjs';
 import {bindPortalTransaction,portalTransactionTtl} from './portal-transaction.mjs';
+import {bindLocalPortalSessions,provisionLocalPortalSessions} from './portal-session.mjs';
 
 // The private D1 port shape is simulated; the schema, SQL, transaction and
 // protocol adapters are real. No socket or public registration.
@@ -41,7 +42,7 @@ function storage(t,clock,issuedAt,loseAcknowledgment) {
     if (loseAcknowledgment && batches===1) throw Error('synthetic lost acknowledgment');
     return results;
   }};
-  return {db,counts:()=>({batches,markers:sql.prepare('SELECT count(*) AS n FROM login_replay').get().n})};
+  return {db,sql,counts:()=>({batches,markers:sql.prepare('SELECT count(*) AS n FROM login_replay').get().n})};
 }
 
 async function browserFlow(t,fixture,loseAcknowledgment=false) {
@@ -80,23 +81,29 @@ async function httpFlow(t,f,loseAcknowledgment=false,denySession=false) {
   const key=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']);
   const replayKey=await crypto.subtle.generateKey({name:'HMAC',hash:'SHA-256',length:256},false,['sign']);
   const profile={epoch,current:{id:'fixture',key,from:f.baseline-1,until:f.baseline+portalTransactionTtl},replayKey,retentionMs};
-  let issued=0, attempts=0;
-  const active=new Set();
+  let attempts=0;
+  const clock=()=>({epoch,wall:f.clock(),elapsed:f.clock()-f.baseline});
+  const local={localQualification:true,epoch,environment:'test',group:'group',issuer:'https://issuer.invalid',
+    clientId:'portal',redirect:f.redirect,ttlMs:60_000,skewMs:10,issueSlots:1};
+  if (!denySession) assert.ok(provisionLocalPortalSessions(s.sql,local));
+  const sessions=bindLocalPortalSessions(s.sql,local,{clock});
   const handle=createPortalHttp({registered:true,origin,redirect:f.redirect,authorization:f.authorization,sessionTtlMs:60_000,requestTimeoutMs:10_000},{
     clock:f.clock,elapsed:()=>f.clock()-f.baseline,
-    bind({stage,read}) {
+    bind({stage,read},context) {
       const claim=bindLoginReplay(s.db,{epoch,clockSkewMs:10,arrivalMs:100,replyMs:200,
         minRetentionMs:retentionMs,maxRowsRead:64,maxBytes:1_048_576}, {
-        clock:()=>({epoch,wall:f.clock(),elapsed:f.clock()-f.baseline}),reserve:()=>true,
+        clock,reserve:()=>true,
       });
-      return f.request(bindPortalTransaction(profile,{clock:f.clock,claim,stage,read}));
+      return {
+        begin:f.request(bindPortalTransaction(profile,{clock:f.clock,claim,stage,read})).begin,
+        complete:sessions.bindCompletion(context,{claim,verify({target,browser,claim}) {
+          return f.request(bindPortalTransaction(profile,{clock:f.clock,claim,stage,read})).complete(target,browser);
+        }}),
+      };
     },
-    issueSession({identity,browser,sessionId,expiresAt}) {
+    issueSession({identity,...proposal},context) {
       attempts++;
-      assert.ok(identity.subject==='synthetic-sub' && identity.group==='group' && identity.environment==='test');
-      assert.ok(browser.length===43 && sessionId.length===43 && expiresAt===f.clock()+60_000);
-      if (denySession || active.has(browser)) return false;
-      active.add(browser);issued++;return true;
+      return sessions.issue(identity,proposal,context);
     },
   });
   function call(target,method='GET',jar='') {
@@ -111,7 +118,10 @@ async function httpFlow(t,f,loseAcknowledgment=false,denySession=false) {
     const url=f.authorize(r.headers.get('location'));
     return {target:url.slice(origin.length),jar:set.map(x=>x.split(';')[0]).join('; ')};
   }
-  return {call,start,origin,counts:()=>({...s.counts(),issued,attempts})};
+  const context=()=>({signal:new AbortController().signal,deadline:f.clock()+10_000,
+    elapsedDeadline:f.clock()-f.baseline+10_000});
+  return {call,start,origin,sessions,context,counts:()=>({...s.counts(),
+    issued:denySession?0:s.sql.prepare('SELECT count(*) AS n FROM portal_session').get().n,attempts})};
 }
 
 async function exerciseHttp(t,fixture) {
@@ -130,6 +140,10 @@ async function exerciseHttp(t,fixture) {
   assert.equal((await http.call(first.target,'GET',`${first.jar}; ${sessions[0].split(';')[0]}`)).headers.getSetCookie().length,0);
   assert.deepEqual(http.counts(),{batches:2,markers:1,issued:1,attempts:1});
   assert.deepEqual(f.counts,{discovery:3,token:1,jwks:1,put:0,take:0});
+  const credentials={sessionId:sessions[0].split(';')[0].split('=')[1],browser:second.jar.split(';')[0].split('=')[1]};
+  assert.equal(await http.sessions.localStatus(credentials,http.context()),true);
+  assert.equal(await http.sessions.localLogout(credentials,http.context()),true);
+  assert.equal(await http.sessions.localStatus(credentials,http.context()),false);
 
   const overlapFixture=fixture(), overlap=await httpFlow(t,overlapFixture);
   const a=await overlap.start();
