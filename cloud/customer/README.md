@@ -133,8 +133,8 @@ Successful initiation sets distinct short-lived browser-binding and sealed
 transaction cookies. Both use `__Host-`, `Secure`, `HttpOnly`, `SameSite=Lax`,
 `Path=/`, and no `Domain`, so the cross-site top-level GET can return the binding.
 Callback responses never set or clear either cookie; they expire naturally.
-A presented session blocks both entry points until the separate logout path
-ends it. Callbacks redirect to one fixed clean portal URL with no-store and
+A presented session cookie blocks both entry points, even after local revocation;
+browser recovery is not implemented. Callbacks redirect to one fixed clean portal URL with no-store and
 no-referrer. Only definite success from the trusted local session authority
 emits a new host-only opaque session cookie. The port receives a validated
 account tuple, the browser binding, a fresh proposed session ID, and absolute
@@ -158,6 +158,29 @@ The separate [effective-edge admission decision](../../docs/portal-edge-admissio
 describes an inactive private composition interface for a platform-visible
 serialized URL. It never substitutes that URL for the raw-target contract;
 no Cloudflare attachment or deployment proof is implemented.
+
+The separate `bindPortalRawPairActions` installer attaches only a private
+in-process raw-target handler to its trusted recipient. It is inert without
+explicit registration and an installer. Only exact `POST /_auth/status` and
+`POST /_auth/logout` with the configured Origin, an empty bounded form and
+canonical browser/session cookies can call their fixed local authority ports.
+No login, callback or effective-edge route recognizes these actions. The raw
+installer must dispatch only these two exact targets and preserve the original
+target. It must not supply request scope from HTTP input. The browser CSRF
+boundary requires exact Origin and the existing SameSite=Lax cookies. It does
+not distinguish a top-level navigation from same-origin script or defend
+against compromised same-origin code. The installer supplies a bounded
+synchronous request-local outcome observer (not a shared last-result store).
+The observer receives only action and normalized local outcome, never the pair
+or raw request. An accidental promise rejection is discarded without awaiting
+it or retrying the action; asynchronous observers are not supported. Rejects invoke no
+authority or observer. An admitted action invokes exactly one port; late,
+unknown or uncertain results report unavailable, never retry. Outcomes do not
+change response status, headers, body or target: every invocation returns the
+same clean no-store/no-referrer 303 with no Set-Cookie. Timing is not a
+constant-time proof. This is not an externally mounted status or logout API,
+an authorization to clear cookies, or a provider or tenant revocation. Public
+logout requires independent affected-grant and remote-work fencing.
 
 The offline HTTP composition exercises real OIDC, sealed transactions and
 SQLite replay through Fetch requests with a synthetic issuer and the

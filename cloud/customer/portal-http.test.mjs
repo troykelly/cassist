@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Aperim-Commercial
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {createPortalHttp,bindPortalEffectiveEdge} from './portal-http.mjs';
+import {createPortalHttp,bindPortalEffectiveEdge,bindPortalRawPairActions} from './portal-http.mjs';
 
 const origin='https://portal.invalid', start='/_auth/login', callback='/_auth/callback', authorization='https://issuer.invalid/authorize';
 const config={registered:true,origin,redirect:origin+callback,authorization,sessionTtlMs:60_000,requestTimeoutMs:10_000};
@@ -33,6 +33,106 @@ function setup({grant=true,advance=0,effective=false,query='?code=fixture'}={}) 
   return {handle,counts:()=>[binds,grants]};
 }
 const request=(target,method='GET',headers={},body)=>new Request(origin+target,{method,headers,body});
+
+const session='B'.repeat(42)+'A', pairJar=`${jar}; __Host-cassist-session=${session}`;
+function pairSetup(options={}) {
+  let handle,now=1_800_000_000_000;
+  const calls=[],outcomes=[];
+  const port=kind=>async (input,context)=>{
+    assert.deepEqual(input,{browser,sessionId:session});assert.ok(Object.isFrozen(input));
+    assert.ok(Object.isFrozen(context));assert.ok(!context.signal.aborted);
+    calls.push(kind);
+    if(options.port) return options.port(kind,context,()=>{now+=10_000;});
+    return kind==='status'?'current':'revoked';
+  };
+  assert.equal(bindPortalRawPairActions({...config,...options.config},{clock:()=>now,elapsed:()=>now-1_800_000_000_000,
+    status:port('status'),logout:port('logout')},fn=>{handle=fn;return fn;}),undefined);
+  return {handle:(r,target,report=(...args)=>outcomes.push(args))=>handle(r,target,report),calls,outcomes};
+}
+async function cleanPairResponse(r) {
+  assert.equal(r.status,303);assert.deepEqual([...r.headers],[['cache-control','no-store'],['location',origin+'/'],['referrer-policy','no-referrer']]);
+  assert.equal(await r.text(),'');
+}
+
+test('raw pair installer is private, fixed and inert by default',async()=>{
+  const inert=new Proxy({},{get(){throw Error('unexpected port read');}});
+  assert.equal(bindPortalRawPairActions({},inert,()=>assert.fail('unexpected install')),undefined);
+  assert.equal(bindPortalRawPairActions(config,inert),undefined);
+  assert.throws(()=>bindPortalRawPairActions(config,{},()=>assert.fail('unexpected install')),TypeError);
+  const f=pairSetup();
+  const ordinary=setup(),effective=setup({effective:true});
+  for(const path of ['/_auth/status','/_auth/logout']) {
+    const r=request(path,'POST',{origin,cookie:pairJar});
+    assert.equal((await ordinary.handle(r,path)).status,404);
+    assert.equal((await effective.handle(r,path)).status,404);
+    await cleanPairResponse(await f.handle(request(path,'POST',{origin,cookie:pairJar,'content-type':'application/x-www-form-urlencoded'},''),path));
+  }
+  assert.deepEqual(f.calls,['status','logout']);assert.deepEqual(f.outcomes,[['status','current'],['logout','revoked']]);
+});
+
+test('raw pair actions reject aliases, absent or malformed pair and nonempty form before ports',async()=>{
+  const f=pairSetup(),path='/_auth/logout',headers={origin,cookie:pairJar};
+  for(const [r,target] of [
+    [request(path,'GET',headers),path], [request(path,'POST',{...headers,origin:'https://other.invalid'}),path],
+    [request(path,'POST',{cookie:pairJar}),path], [request(path+'?x=1','POST',headers),path+'?x=1'],
+    [request(path+'#x','POST',headers),path], [request(path,'POST',headers),undefined],
+    [request('/x/..'+path,'POST',headers),'/x/..'+path], [request('/_auth/%6cogout','POST',headers),'/_auth/%6cogout'],
+    [request(path,'POST',{...headers,cookie:jar}),path], [request(path,'POST',{...headers,cookie:`__Host-cassist-session=${session}`}),path],
+    [request(path,'POST',{...headers,cookie:pairJar+'; '+pairJar}),path],
+    [request(path,'POST',{...headers,cookie:pairJar.replace(session,'malformed')}),path],
+    [request(path,'POST',{...headers,'content-type':'application/x-www-form-urlencoded','content-length':'0'},'x=1'),path],
+    [request(path,'POST',{...headers,'content-type':'text/plain'},''),path],
+  ]) await cleanPairResponse(await f.handle(r,target));
+  const abort=new AbortController();abort.abort();
+  await cleanPairResponse(await f.handle(new Request(origin+path,{method:'POST',headers,signal:abort.signal}),path));
+  assert.deepEqual(f.calls,[]);assert.deepEqual(f.outcomes,[]);
+});
+
+test('private outcomes normalize wrong, rejected, late and stalled actions without wire distinction or retry',async()=>{
+  const path='/_auth/status',headers={origin,cookie:pairJar};
+  for (const [port,expected] of [[()=> 'invalid','invalid'],[()=> 'unavailable','unavailable'],[()=> 'revoked','unavailable'],
+    [()=> {throw Error('uncertain');},'unavailable'],[(_kind,_ctx,advance)=>{advance();return 'current';},'unavailable'],
+    [()=>new Promise(()=>{}),'unavailable']]) {
+    const f=pairSetup({port,config:{requestTimeoutMs:20}});
+    await cleanPairResponse(await f.handle(request(path,'POST',headers),path));
+    assert.deepEqual(f.calls,['status']);assert.deepEqual(f.outcomes,[['status',expected]]);
+  }
+  const f=pairSetup({config:{requestTimeoutMs:20}});
+  const stalled=new Request(origin+path,{method:'POST',headers:{...headers,'content-type':'application/x-www-form-urlencoded'},
+    body:new ReadableStream({pull(){}}),duplex:'half'});
+  await cleanPairResponse(await f.handle(stalled,path));
+  assert.deepEqual(f.calls,[]);assert.deepEqual(f.outcomes,[]);
+  let release;
+  const late=pairSetup({port:()=>new Promise(resolve=>{release=resolve;}),config:{requestTimeoutMs:20}});
+  await cleanPairResponse(await late.handle(request(path,'POST',headers),path));
+  release('current');await Promise.resolve();
+  assert.deepEqual(late.calls,['status']);assert.deepEqual(late.outcomes,[['status','unavailable']]);
+  const throwing=pairSetup();
+  await cleanPairResponse(await throwing.handle(request(path,'POST',headers),path,()=>{throw Error('private observer fault');}));
+  assert.deepEqual(throwing.calls,['status']);
+  const mistaken=pairSetup();
+  let rejectObserver,observations=0;
+  await cleanPairResponse(await mistaken.handle(request(path,'POST',headers),path,()=>{
+    observations++;
+    return new Promise((_,reject)=>{rejectObserver=reject;});
+  }));
+  rejectObserver(Error('asynchronous observer fault'));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(observations,1);assert.deepEqual(mistaken.calls,['status']);
+});
+
+test('private observers belong to each request despite reversed completion',async()=>{
+  let release,entered;
+  const started=new Promise(resolve=>{entered=resolve;});
+  const f=pairSetup({port:kind=>kind==='status'?new Promise(resolve=>{release=resolve;entered();}):'revoked'});
+  const seenA=[],seenB=[],headers={origin,cookie:pairJar};
+  const pending=f.handle(request('/_auth/status','POST',headers),'/_auth/status',(...args)=>seenA.push(args));
+  await started;
+  await cleanPairResponse(await f.handle(request('/_auth/logout','POST',headers),'/_auth/logout',(...args)=>seenB.push(args)));
+  assert.deepEqual(seenA,[]);assert.deepEqual(seenB,[['logout','revoked']]);
+  release('invalid');await cleanPairResponse(await pending);
+  assert.deepEqual(seenA,[['status','invalid']]);assert.deepEqual(f.outcomes,[]);
+});
 
 test('missing registration is inert and OIDC callback registration is exact',async()=>{
   const disabled=createPortalHttp({},new Proxy({},{get(){throw Error('unexpected port read');}}));

@@ -64,6 +64,71 @@ export function createPortalHttp(config,ports) {
     rawTarget.length<=maxUrl && rawTarget.startsWith('/') && url===origin+rawTarget);
 }
 
+// Separate private raw-only installation. No route attachment or outcome is
+// returned to the caller; the response never discloses the local result.
+export function bindPortalRawPairActions(config,ports,install) {
+  if (config?.registered!==true || typeof install!=='function') return;
+  const {origin,requestTimeoutMs}=config;
+  const {clock,elapsed,status,logout}=ports;
+  if (endpoint(origin).origin!==origin || !time(requestTimeoutMs) || requestTimeoutMs>15_000 ||
+      ![clock,elapsed,status,logout].every(fn=>typeof fn==='function')) throw TypeError('invalid portal pair configuration');
+  const done=()=>response(303,origin+'/');
+  install(async (request,rawTarget,report)=>{
+    let controller,timer;
+    try {
+      const kind=rawTarget==='/_auth/status'?'status':rawTarget==='/_auth/logout'?'logout':null;
+      if (!kind || request.url!==origin+rawTarget || request.method!=='POST' || request.headers.get('origin')!==origin) return done();
+      const action=kind==='status'?status:logout;
+      // Only the trusted raw installer calls this capability. Its request-local
+      // scope cannot be supplied by HTTP fields or reused as a global result.
+      if (typeof report!=='function') return done();
+      const incoming=cookies(request.headers.get('cookie'));
+      if (!incoming?.[names.browser] || !incoming[names.session]) return done();
+      let wall=clock(),tick=elapsed();
+      const deadline=wall+requestTimeoutMs,elapsedDeadline=tick+requestTimeoutMs;
+      if (!time(wall) || !time(deadline) || !elapsedTime(tick) || !elapsedTime(elapsedDeadline)) return done();
+      controller=new AbortController();
+      const signal=AbortSignal.any([controller.signal,request.signal]);
+      const context=Object.freeze({signal,deadline,elapsedDeadline});
+      const stopped=Symbol();
+      const canceled=new Promise(resolve=>{
+        if (signal.aborted) resolve(stopped);
+        else signal.addEventListener('abort',()=>resolve(stopped),{once:true});
+      });
+      timer=setTimeout(()=>controller.abort(),requestTimeoutMs);
+      function check() {
+        const now=clock(),next=elapsed();
+        if (signal.aborted || !time(now) || now<wall || now>=deadline || !elapsedTime(next) || next<tick || next>=elapsedDeadline) {
+          controller.abort(); throw Error('expired portal pair action');
+        }
+        wall=now;tick=next;
+      }
+      async function run(action) {
+        check();
+        const value=await Promise.race([canceled,action()]);
+        if (value===stopped) throw Error('expired portal pair action');
+        check();
+        return value;
+      }
+      if (!await emptyForm(request,run)) return done();
+      // An admitted action has one attempt, one normalized private outcome,
+      // and no cookie or response distinction. The observer is a trusted
+      // synchronous bounded consumer; it does not receive credentials.
+      check();
+      let outcome='unavailable';
+      try {
+        const result=await run(()=>action(Object.freeze({browser:incoming[names.browser],sessionId:incoming[names.session]}),context));
+        if (result==='invalid' || result===(kind==='status'?'current':'revoked')) outcome=result;
+      } catch { /* A timeout or uncertain result is unavailable, not invalid. */ }
+      // Do not await an accidental asynchronous observer, or let its failure
+      // escape as an unhandled rejection. It cannot change the response.
+      void Promise.resolve(report(kind,outcome)).catch(()=>{});
+      return done();
+    } catch { return done(); }
+    finally {clearTimeout(timer);controller?.abort();}
+  });
+}
+
 // This is a different admission contract, not an alternative raw target.
 // Only a trusted, already-qualified private installer may receive the handler.
 // No production installer, routing binding or deployment attestation exists here.
