@@ -111,6 +111,28 @@ resolve sources locally. Test network destinations and byte flows with synthetic
 media, including failures. Treat local pairing, URL/file access, redirect policy,
 secret redaction and tenant isolation as design requirements before implementation.
 
+### Cloud account authentication
+
+Aperim Identity (`aperim/identity`) is the sole authority for cassist cloud
+account authentication and account-session validity. Signing in does not grant
+tenant membership or roles, staff or administrator privileges, device approval,
+paid entitlement, or remote feature opt-in. Cassist checks these independently
+on the server; billing remains separate. Signing in also does not enable engine
+registration or telemetry. Neither local pairing nor local operation depends on
+an account.
+
+Never accept an Identity token as a LAN grant or as a [native WebSocket upgrade
+credential](../api/app-wire/README.md). Only a separately issued, scoped lease
+can admit an authorised app to its [tenant owner](tenant-remote-authority.md).
+On logout, the client stops account-bound remote work and closes its remote
+connections. Once cassist observes verified session revocation, the tenant
+owner commits it before fencing affected grants, sockets and pending delivery.
+This is not a guarantee of instantaneous provider event delivery and must not
+disturb LAN grants or local playback.
+
+This choice does not confirm cassist's registration with Aperim Identity or
+specify an integration protocol, API origin or route, client package, or callback.
+
 ## Artwork is media
 
 The [artwork proxy](artwork.md) terminates provider access inside the engine.
