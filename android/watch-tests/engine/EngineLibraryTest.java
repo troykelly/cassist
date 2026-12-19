@@ -132,6 +132,48 @@ public final class EngineLibraryTest {
         }
         replaceDuringRefresh(command);
         music(command);
+        podcasts(command);
+    }
+
+    private static void podcasts(String[] command) throws Exception {
+        try (var fixture = new Fixture(command); var app = new DirectLocalSession(() -> System.nanoTime()/1_000_000)) {
+            fixture.command("podcasts");
+            var binding = new DirectLocalSession.Binding(SocketFactory.getDefault(), InetAddress.getByName("127.0.0.1"));
+            var authority = app.acceptTrustedPairing(null, fixture.origin, fixture.pin, fixture.token, fixture.instance);
+            var selected = app.selectNetwork(authority, null, binding);
+            var view = get(app.connect(selected, null));
+            var abs = get(app.providers(view)).stream().filter(p -> p.kind().equals("audiobookshelf")).findFirst().orElseThrow();
+            var root = get(app.roots(view, abs)).items().stream().filter(row -> row.title().equals("Synthetic podcasts")).findFirst().orElseThrow();
+            var shows = get(app.children(view, root)).items();
+            var podcast = shows.stream().filter(LibraryBrowse.Item::children).findFirst().orElseThrow();
+            check(shows.size()==3 && shows.stream().filter(LibraryBrowse.Item::children).count()==1 && fixture.count()==3,
+                    "Unavailable podcast advertised or hidden provider read");
+            var first = get(app.children(view, podcast));
+            check(first.items().size()==32 && first.more() && fixture.count()==5,"Bad first episode page/cost");
+            var episode = first.items().get(0);
+            check(episode.kind().equals("episode") && !episode.children(),"Wrong episode row");
+            reject(app.detail(view, episode),null);
+            reject(app.children(view, podcast),null);
+            check(fixture.count()==5,"Stale/unsupported row retried upstream");
+            fixture.command("episodes-changed");
+            reject(app.more(view),"cursor_expired");
+            check(fixture.count()==7,"Continuation not checked in two reads");
+            fixture.command("podcast-moved");
+            reject(app.refresh(view),"not_found");
+            check(fixture.count()==9,"Moved podcast not checked against exact root");
+            fixture.command("podcasts");
+            check(get(app.refresh(view)).items().size()==32 && get(app.more(view)).items().size()==1 && fixture.count()==13,
+                    "Expected complete 32 + 1 episode chain");
+            var fresh = get(app.back(view)).items().stream().filter(LibraryBrowse.Item::children).findFirst().orElseThrow();
+            check(fresh.equals(podcast) && fresh!=podcast,"Back reused stale podcast object");
+            fixture.command("episode-stall");
+            var pending = app.children(view, fresh);
+            fixture.command("await-stall");
+            check(app.selectNetwork(authority, selected, binding)!=null,"Route replacement did not retire browse");
+            reject(pending,null);
+            fixture.command("await-abandoned");
+            System.out.println("Real Rust/JVM ABS podcast episodes passed: explicit pages, cursor drift, sibling move and route cancellation.");
+        }
     }
 
     private static void music(String[] command) throws Exception {

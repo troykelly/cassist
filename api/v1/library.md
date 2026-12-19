@@ -115,6 +115,16 @@ open a fresh path from the root. Nested Audio detail requires the separate
 [negotiated app binding](../app-wire/library-audio-detail.md). Neither browse
 nor detail grants selection, logical collection access, or new HTTP navigation.
 
+The direct app WSS also supports Audiobookshelf podcast → episode browsing via
+`library.children`. Only a podcast with explicit nonmissing and valid status
+freshly emitted under an allowed
+podcast library gets the child hint and a short-lived socket-local locator.
+Each page rechecks the current library and exact podcast, including its library
+membership, then projects at most 32 rows from a complete, unique list of no
+more than 100 episodes. The reads share one deadline and require at most two
+provider GETs. Unknown or expired locators fail without provider access. This
+does not enable episode detail, selection, progress, provider media or HTTP.
+
 Use `POST /v1/library/search` with `{q, scopes:[{providerId, scopeId, after?}]}`
 for search. It is a read operation: `read` suffices, no idempotency receipt or
 instance header, no source or queue allocation. Keep search text in the UTF-8

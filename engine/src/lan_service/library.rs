@@ -103,7 +103,7 @@ impl LibraryAccount {
         }
     }
 
-    async fn children(&self, root: &Root, detail: bool, music: bool) -> Result<Vec<Row>, Problem> {
+    async fn children(&self, root: &Root, detail: bool, nested: bool) -> Result<Vec<Row>, Problem> {
         match (&self.adapter, root) {
             (LibraryAdapter::Audiobookshelf { client, .. }, Root::Abs(root)) => {
                 if root.media_type == abs::MediaType::Other {
@@ -126,18 +126,37 @@ impl LibraryAccount {
                 Ok(page
                     .items
                     .into_iter()
-                    .map(|item| Row {
-                        raw: item.id.as_str().into(),
-                        kind: match item.media_type {
-                            abs::MediaType::Book => "audiobook",
-                            abs::MediaType::Podcast => "podcast",
-                            abs::MediaType::Other => "other",
-                        },
-                        title: item.title,
-                        duration: None,
-                        children: "unsupported",
-                        detail: None,
-                        music: None,
+                    .map(|item| {
+                        let navigation = (nested
+                            && item.media_type == abs::MediaType::Podcast
+                            && item.availability_confirmed
+                            && item.id.as_str() != "batch"
+                            && item.id != root.id)
+                            .then(|| Navigation::Podcast {
+                                root: root.id.clone(),
+                                item: item.id.clone(),
+                            });
+                        Row {
+                            raw: item.id.as_str().into(),
+                            kind: match item.media_type {
+                                abs::MediaType::Book => "audiobook",
+                                abs::MediaType::Podcast => "podcast",
+                                abs::MediaType::Other => "other",
+                            },
+                            title: item.title.filter(|title| {
+                                !nested
+                                    || item.media_type != abs::MediaType::Podcast
+                                    || !title.contains(root.id.as_str())
+                            }),
+                            duration: None,
+                            children: if navigation.is_some() {
+                                "available"
+                            } else {
+                                "unsupported"
+                            },
+                            detail: None,
+                            navigation,
+                        }
                     })
                     .collect())
             }
@@ -159,7 +178,7 @@ impl LibraryAccount {
                     .items
                     .into_iter()
                     .map(|item| {
-                        let music = music
+                        let music = nested
                             .then(|| emby::PhysicalMusic::from_root(&root.reference, &item))
                             .flatten();
                         Row {
@@ -179,7 +198,7 @@ impl LibraryAccount {
                             } else {
                                 "unsupported"
                             },
-                            music,
+                            navigation: music.map(Navigation::Music),
                         }
                     })
                     .collect())
@@ -416,8 +435,8 @@ impl Library {
         }
         for row in rows.drain(start..end) {
             let target = row
-                .music
-                .map(LocatorTarget::Music)
+                .navigation
+                .map(LocatorTarget::Navigation)
                 .or_else(|| row.detail.map(LocatorTarget::Audio));
             if let Some(target) = target {
                 locators.push(Locator {
@@ -460,10 +479,55 @@ pub(super) struct Locator {
     target: LocatorTarget,
 }
 
+impl Locator {
+    pub(super) fn is_podcast(&self) -> bool {
+        matches!(
+            self.target,
+            LocatorTarget::Navigation(Navigation::Podcast { .. })
+        )
+    }
+}
+
+#[test]
+fn abs_podcast_locator_expires_without_renewal_on_read() {
+    let mut locators = super::ws_library::Locators::default();
+    let start = tokio::time::Instant::now();
+    let controller = ControllerId::parse("AAAAAAAAAAAAAAAAAAAAAA").expect("valid fixture ID");
+    let locator = Locator {
+        view: View {
+            controller,
+            revision: 1,
+            connection: Some([7; 16]),
+        },
+        account: 0,
+        id: "synthetic-locator".into(),
+        target: LocatorTarget::Navigation(Navigation::Podcast {
+            root: abs::Id::new("podcast-root").unwrap(),
+            item: abs::Id::new("podcast-item").unwrap(),
+        }),
+    };
+    locators.publish(vec![locator], start);
+    let expiry = start + std::time::Duration::from_secs(300);
+    let (_, deadline) = locators
+        .get(
+            "synthetic-locator",
+            expiry - std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+    assert_eq!(deadline, expiry);
+    assert!(locators.get("synthetic-locator", expiry).is_none());
+}
+
 #[derive(Clone)]
 enum LocatorTarget {
     Audio(DetailTarget),
+    Navigation(Navigation),
+}
+
+#[derive(Clone)]
+enum Navigation {
     Music(emby::PhysicalMusic),
+    Podcast { root: abs::Id, item: abs::Id },
 }
 
 #[derive(Clone)]
@@ -586,7 +650,7 @@ pub(super) async fn detail(
             .filter(|&n| n <= 9_007_199_254_740_991),
         children: "unsupported",
         detail: None,
-        music: None,
+        navigation: None,
     }
     .project(locator.id, &provider, &configured.alias);
     Ok(LibraryReply {
@@ -596,7 +660,7 @@ pub(super) async fn detail(
     })
 }
 
-pub(super) async fn music_children(
+pub(super) async fn nested_children(
     state: &State,
     bearer: &Secret,
     binding: (ControllerId, u64, [u8; 16]),
@@ -614,14 +678,23 @@ pub(super) async fn music_children(
     if locator.view != view {
         return Err(Problem::NotFound);
     }
-    let LocatorTarget::Music(path) = locator.target else {
-        return Err(Problem::NotFound);
-    };
     let configured = library
         .accounts
         .get(locator.account)
         .ok_or(Problem::NotFound)?;
     recheck(state, bearer, view, configured)?;
+    let LocatorTarget::Navigation(navigation) = &locator.target else {
+        return Err(Problem::NotFound);
+    };
+    let Navigation::Music(path) = navigation else {
+        let Navigation::Podcast { root, item } = navigation else {
+            unreachable!()
+        };
+        return podcast_page(
+            state, bearer, view, library, configured, &locator, root, item, after, deadline, detail,
+        )
+        .await;
+    };
     let LibraryAdapter::Emby { client, roots } = &configured.adapter else {
         return Err(Problem::NotFound);
     };
@@ -639,7 +712,7 @@ pub(super) async fn music_children(
     let result = tokio::time::timeout_at(
         deadline,
         client.physical_music_children(
-            &path,
+            path,
             emby::PageRequest::new(0, UPSTREAM_WINDOW).map_err(emby_error)?,
         ),
     )
@@ -667,7 +740,7 @@ pub(super) async fn music_children(
         "",
         &configured.alias,
     );
-    let path = std::sync::Arc::new(path);
+    let path = std::sync::Arc::new(path.clone());
     let rows = page
         .items
         .into_iter()
@@ -699,7 +772,87 @@ pub(super) async fn music_children(
                     "unsupported"
                 },
                 detail: hint,
-                music,
+                navigation: music.map(Navigation::Music),
+            }
+            .project(id, &provider, &configured.alias)
+        })
+        .collect();
+    let now = ClockSample::now()?;
+    library.page(
+        PageQuery {
+            view,
+            provider: &provider,
+            scope: &locator.id,
+            after,
+            now: now
+                .monotonic
+                .saturating_duration_since(library.epoch)
+                .as_secs(),
+            detail,
+            account: locator.account,
+        },
+        rows,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn podcast_page(
+    state: &State,
+    bearer: &Secret,
+    view: View,
+    library: &Library,
+    configured: &LibraryAccount,
+    locator: &Locator,
+    root: &abs::Id,
+    item: &abs::Id,
+    after: Option<&str>,
+    deadline: tokio::time::Instant,
+    detail: bool,
+) -> Result<LibraryReply, Problem> {
+    let LibraryAdapter::Audiobookshelf { client, roots } = &configured.adapter else {
+        return Err(Problem::NotFound);
+    };
+    if !roots.contains(root) {
+        return Err(Problem::NotFound);
+    }
+    let _permit = library
+        .active
+        .try_acquire()
+        .map_err(|_| Problem::RateLimited)?;
+    let check = || -> Result<(), Problem> {
+        recheck(state, bearer, view, configured)?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Problem::Unavailable);
+        }
+        Ok(())
+    };
+    check()?;
+    let result =
+        tokio::time::timeout_at(deadline, client.scoped_podcast_episodes(root, item, check)).await;
+    check()?;
+    let episodes = result.map_err(|_| Problem::Unavailable)??;
+    let provider = library.reference(
+        view,
+        locator.account,
+        RefKind::Provider,
+        "",
+        &configured.alias,
+    );
+    let rows = episodes
+        .into_iter()
+        .map(|episode| {
+            let raw = episode.id.as_str();
+            let id = library.reference(view, locator.account, RefKind::Child, &locator.id, raw);
+            Row {
+                raw: raw.into(),
+                title: episode.title.filter(|title| {
+                    !title.contains(root.as_str()) && !title.contains(item.as_str())
+                }),
+                kind: "episode",
+                duration: None,
+                children: "unsupported",
+                detail: None,
+                navigation: None,
             }
             .project(id, &provider, &configured.alias)
         })
@@ -825,7 +978,7 @@ impl Root {
             duration: None,
             children,
             detail: None,
-            music: None,
+            navigation: None,
         }
     }
 }
@@ -836,7 +989,7 @@ struct Row {
     duration: Option<u64>,
     children: &'static str,
     detail: Option<DetailTarget>,
-    music: Option<emby::PhysicalMusic>,
+    navigation: Option<Navigation>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -853,7 +1006,7 @@ struct Projected {
     #[serde(skip)]
     detail: Option<DetailTarget>,
     #[serde(skip)]
-    music: Option<emby::PhysicalMusic>,
+    navigation: Option<Navigation>,
 }
 impl Row {
     fn project(self, id: String, provider_id: &str, alias: &str) -> Projected {
@@ -872,7 +1025,7 @@ impl Row {
             children: self.children,
             selection: "unsupported",
             detail: self.detail,
-            music: self.music,
+            navigation: self.navigation,
         }
     }
 }
@@ -914,6 +1067,14 @@ fn abs_error(error: abs::Error) -> Problem {
     match error {
         abs::Error::RateLimited | abs::Error::Busy => Problem::RateLimited,
         _ => Problem::Unavailable,
+    }
+}
+impl From<abs::Error> for Problem {
+    fn from(error: abs::Error) -> Self {
+        match error {
+            abs::Error::NotFound => Self::NotFound,
+            error => abs_error(error),
+        }
     }
 }
 fn emby_error(error: emby::Error) -> Problem {

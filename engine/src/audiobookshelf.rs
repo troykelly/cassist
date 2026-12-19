@@ -150,6 +150,7 @@ pub struct Item {
     pub title: Option<String>,
     pub media_type: MediaType,
     pub unavailable: bool,
+    pub(crate) availability_confirmed: bool,
 }
 
 pub struct Page {
@@ -346,6 +347,37 @@ impl Client {
         let _permit = self.acquire()?;
         let bytes = self.request(self.endpoint("libraries", None), None).await?;
         wire::libraries(&bytes)
+    }
+
+    /// Bounded read-only navigation; this does not construct a playback target.
+    pub(crate) async fn scoped_podcast_episodes<E: From<Error>>(
+        &self,
+        root: &Id,
+        podcast: &Id,
+        check_authority: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Vec<Episode>, E> {
+        if podcast.as_str() == "batch" || podcast == root {
+            return Err(Error::NotFound.into());
+        }
+        let _permit = self.acquire()?;
+        tokio::time::timeout(self.wait, async {
+            let bytes = self.request(self.endpoint("libraries", None), None).await?;
+            let roots = wire::libraries(&bytes)?;
+            if !roots
+                .iter()
+                .any(|library| &library.id == root && library.media_type == MediaType::Podcast)
+            {
+                return Err(Error::NotFound.into());
+            }
+            check_authority()?;
+            let path = format!("items/{}", podcast.as_str());
+            let bytes = self
+                .request(self.endpoint(&path, Some("expanded=1")), None)
+                .await?;
+            Ok(wire::scoped_episodes(&bytes, root, podcast)?)
+        })
+        .await
+        .map_err(|_| E::from(Error::Transport(url_source::Error::Timeout)))?
     }
 
     /// Fetch exactly one upstream page, never an implicit multi-page traversal.
