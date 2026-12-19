@@ -93,6 +93,21 @@ fn java_library_fixture() {
                 upstream.mode.store(0, Ordering::SeqCst);
                 println!("LIBRARY_OK");
             }
+            change @ ("moved-folder" | "foreign-track" | "removed-root" | "changed-tracks"
+            | "stall-album") => {
+                upstream.mode.store(
+                    match change {
+                        "moved-folder" => 14,
+                        "foreign-track" => 15,
+                        "removed-root" => 16,
+                        "changed-tracks" => 17,
+                        "stall-album" => 18,
+                        _ => unreachable!(),
+                    },
+                    Ordering::SeqCst,
+                );
+                println!("LIBRARY_OK");
+            }
             "await-stall" => {
                 let deadline = Instant::now() + Duration::from_secs(2);
                 while upstream.stalled.load(Ordering::SeqCst) == 0 {

@@ -103,6 +103,17 @@ boundary or bounded page context; discard it and restart when the cursor or
 view changes. Check against the item's current duration when known. A file-track
 success never has an empty page; unsupported or unknowable layout is a failure.
 
+The local app WSS can navigate Emby root → physical folder → physical album →
+audio tracks with the existing `library.children` operation and row hint. A
+folder page in this slice lists physical albums only. Each nested read checks
+the current allowed root, exact physical parent chain, and direct row parent.
+Audio rows require the physical album as `ParentId`; logical `AlbumId` is
+neither necessary nor sufficient for this scope. A complete bounded provider listing is
+required before projecting a page. Nested container references are short-lived
+and belong to the connection that received them. After expiry or reconnect,
+open a fresh path from the root. This is browse only: no nested audio detail,
+selection, logical collections, or new HTTP navigation support is implied.
+
 Use `POST /v1/library/search` with `{q, scopes:[{providerId, scopeId, after?}]}`
 for search. It is a read operation: `read` suffices, no idempotency receipt or
 instance header, no source or queue allocation. Keep search text in the UTF-8

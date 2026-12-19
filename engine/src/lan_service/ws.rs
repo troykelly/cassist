@@ -555,7 +555,7 @@ async fn execute(
     state: &State,
     admission: &Admission<'_>,
     request: Request,
-    locator: Option<Locator>,
+    locator: Option<(Locator, Instant)>,
 ) -> Option<Ready> {
     if admission.check(state).is_err() {
         return None;
@@ -599,6 +599,7 @@ async fn execute(
             op,
             request.deadline,
             admission.detail,
+            locator,
         )
         .await
         {
@@ -607,9 +608,15 @@ async fn execute(
         },
         Ok(AppOperation::Detail(_)) => match locator {
             None => Problem::NotFound,
-            Some(locator) => {
-                match library::detail(state, &admission.bearer, binding, locator, request.deadline)
-                    .await
+            Some((locator, expires)) => {
+                match library::detail(
+                    state,
+                    &admission.bearer,
+                    binding,
+                    locator,
+                    request.deadline.min(expires),
+                )
+                .await
                 {
                     Ok(reply) => return Some(library_reply(id, reply)),
                     Err(problem) => problem,
@@ -1007,7 +1014,9 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                                 if pending.is_some() {
                                     if !send(&mut ws,state,&admission,error(new.id,"rate_limited"),now+SEND_TIME).await {break;}
                                 } else {
-                                    let locator = match &new.operation { Ok(AppOperation::Detail(id)) => locators.get(id, now), _ => None };
+                                    let locator = match &new.operation { Ok(AppOperation::Detail(id) | AppOperation::Library(Browse::Children(id, _))) => locators.get(id, now), _ => None };
+                                    let mut new = new;
+                                    if let Some((_, expires)) = &locator { new.deadline = new.deadline.min(*expires); }
                                     pending=Some(Pending{id:new.id, deadline:new.deadline, work:Box::pin(execute(state,&admission,new,locator))});
                                 }
                                 continue;

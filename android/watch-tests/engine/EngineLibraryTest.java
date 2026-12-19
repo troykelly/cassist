@@ -131,6 +131,50 @@ public final class EngineLibraryTest {
             } finally { session.shutdown(); thread.join(6000); check(!thread.isAlive(),"Reader leaked"); }
         }
         replaceDuringRefresh(command);
+        music(command);
+    }
+
+    private static void music(String[] command) throws Exception {
+        try (var fixture = new Fixture(command); var app = new DirectLocalSession(() -> System.nanoTime()/1_000_000)) {
+            var binding = new DirectLocalSession.Binding(SocketFactory.getDefault(), InetAddress.getByName("127.0.0.1"));
+            var authority = app.acceptTrustedPairing(null, fixture.origin, fixture.pin, fixture.token, fixture.instance);
+            var selected = app.selectNetwork(authority, null, binding);
+            var view = get(app.connect(selected, null));
+            var emby = get(app.providers(view)).stream().filter(p -> p.kind().equals("emby")).findFirst().orElseThrow();
+            var root = get(app.roots(view, emby)).items().get(0);
+            var folder = get(app.children(view, root)).items().stream().filter(i -> i.kind().equals("folder")).findFirst().orElseThrow();
+            check(folder.children() && fixture.count() == 6,"Physical folder not advertised");
+            var album = get(app.children(view, folder)).items().get(0);
+            check(album.kind().equals("album") && album.children() && fixture.count() == 10,"Wrong physical album projection/cost");
+            reject(app.children(view, root),null);
+            var tracks = get(app.children(view, album));
+            check(tracks.items().size() == 32 && tracks.more() && fixture.count() == 15,"Wrong track page/cost");
+            var track = tracks.items().get(0);
+            check(track.kind().equals("song") && !track.children(),"Track projected as a container");
+            reject(app.detail(view, track),null);
+            reject(app.children(view, album),null);
+            check(fixture.count()==15,"Local stale row or unsupported detail contacted provider");
+            fixture.command("changed-tracks"); reject(app.more(view),"cursor_expired");
+            check(fixture.count()==20,"Changed cursor did not freshly validate one bounded page");
+            fixture.command("moved-folder"); reject(app.refresh(view),"not_found");
+            check(fixture.count()==23,"Moved folder did not fail before listing");
+            fixture.command("removed-root"); reject(app.refresh(view),"not_found");
+            check(fixture.count()==25,"Removed root did not fail before item reads");
+            fixture.command("foreign-track"); reject(app.refresh(view),"not_found");
+            check(fixture.count()==30,"Invalid physical track page did not stay bounded");
+            fixture.command("normal");
+            check(get(app.refresh(view)).items().size()==32,"Clean head not recoverable");
+            check(get(app.more(view)).items().size()==1,"Clean continuation not navigable");
+            var returned = get(app.back(view)).items().get(0);
+            check(returned.equals(album) && returned != album,"Back reused stale album object");
+            reject(app.children(view, album),null);
+            fixture.command("stall-album");
+            var slow = app.children(view, returned);
+            fixture.command("await-stall");
+            app.selectNetwork(authority, selected, binding);
+            reject(slow,null);
+            fixture.command("await-abandoned");
+        }
     }
 
     private static void replaceDuringRefresh(String[] command) throws Exception {
