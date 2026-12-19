@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-Aperim-Commercial
-import { bindPortalTransaction, portalTransactionTtl } from './portal-transaction.mjs';
+import { bindPortalTransaction, bindPortalRecoveryTransaction, portalTransactionTtl } from './portal-transaction.mjs';
 
 function check(ok) {if (!ok) throw Error('sealed portal transaction qualification failed');}
 const base=1_800_000_000_000;
@@ -64,5 +64,27 @@ export async function exercisePortalTransaction() {
   await bind(profile,{claim(m){uncertain++;check(claim(m));throw Error('synthetic lost acknowledgement');}})
     .take({...options,state:other.state}).then(()=>check(false),()=>{});
   check(uncertain===1 && await bind().take({...options,state:other.state})===null && markers.size===2);
+  // Separate synthetic counters: preserve the ordinary exercise's receipt.
+  const ordinary=cookie, b='A'.repeat(43), prior='B'.repeat(42)+'A';
+  const recoveryRecord={...record,browser:b};
+  let burns=0;
+  const recover=(config=profile,digest=prior,overrides={})=>bindPortalRecoveryTransaction(config,{...ports,claim(m,descriptor){
+    burns++;check(Object.keys(m).join(',')==='tag,expiresAt,retireAt');
+    check(descriptor.browser===b && descriptor.priorDigest===prior);return true;
+  },...overrides},digest);
+  check(await recover().put(recoveryRecord));
+  const recovered=cookie;
+  const recoveryArgs={...options,browser:b};
+  check(!recovered.includes(prior) && !recovered.includes(b));
+  check(await bind().take(recoveryArgs)===null);
+  check(await recover(profile,prior,{read:()=>ordinary}).take(recoveryArgs)===null);
+  check(await recover(profile,'C'.repeat(42)+'A').take(recoveryArgs)===null);
+  check(await recover().take({...recoveryArgs,browser:'D'.repeat(42)+'A'})===null);
+  check(await recover(profile,prior,{read:()=>replaceTag(recovered.split('.'))}).take(recoveryArgs)===null);
+  check(await recover({...profile,epoch:'other'}).take(recoveryArgs)===null && burns===0);
+  clock=base+2;
+  check((await recover(rotated).take({...recoveryArgs,now:clock}))?.until===until && burns===1);
+  clock=until;
+  check(await recover(rotated).take({...recoveryArgs,now:clock})===null && burns===1);
   return {winners:winners.length,markers:markers.size,claimCalls:claims};
 }

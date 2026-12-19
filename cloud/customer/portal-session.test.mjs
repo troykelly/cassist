@@ -257,11 +257,13 @@ test('actual issue plan uses exact burn and expiry range; expired/revoked browse
     legacy.run(Buffer.alloc(32,i),browserDigest,'synthetic',baseline+10,Buffer.alloc(32,i),baseline-1,baseline+10);
     legacy.run(Buffer.alloc(32,i+120),null,null,baseline+10,Buffer.alloc(32,i+120),baseline+1000,baseline+1000);
   }
-  let plan,observationPlan;
+  let plan,observationPlan,ordinaryIssue;
   const db={get isTransaction(){return f.db.isTransaction;},exec:(...args)=>f.db.exec(...args),prepare(text){
     const stmt=f.db.prepare(text);
     return {all(...args){
-      if (text.startsWith('INSERT INTO portal_session(')) plan=f.db.prepare('EXPLAIN QUERY PLAN '+text).all(...args);
+       if (text.startsWith('INSERT INTO portal_session(')) {
+         ordinaryIssue={text,arity:args.length};plan=f.db.prepare('EXPLAIN QUERY PLAN '+text).all(...args);
+       }
       if (text.startsWith('SELECT CAST(')) observationPlan=f.db.prepare('EXPLAIN QUERY PLAN '+text).all(...args);
       return stmt.all(...args);
     }};
@@ -270,6 +272,12 @@ test('actual issue plan uses exact burn and expiry range; expired/revoked browse
   const m=marker(1);f.burn(m);
   const c=f.complete(m,{authority:alternate}), witness=await c.run();
   assert.ok(await alternate.issue(witness,{...credentials,expiresAt:baseline+1000},c.ctx));
+  // Preserve the ordinary write SQL, not just its observable outcome.
+  const primary="CAST(round(unixepoch('subsec') * 1000) AS INTEGER)";
+  assert.deepEqual(ordinaryIssue,{arity:13,text:`INSERT INTO portal_session(digest,browser,subject,retire_at,tag,expires_at,purge_at)
+ SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM portal_session_profile WHERE singleton=1 AND pin=? AND remaining>0) AND EXISTS(SELECT 1 FROM login_replay WHERE retire_at=? AND tag=?) AND NOT EXISTS(SELECT 1 FROM portal_session INDEXED BY portal_session_browser
+ WHERE browser IS NOT NULL AND browser=? AND expires_at>${primary})
+ AND ${primary} >= ? AND ${primary} < ? ON CONFLICT DO NOTHING RETURNING 1 AS issued`});
   assert.ok(plan.some(row=>/SEARCH login_replay.*PRIMARY KEY.*retire_at=\? AND tag=\?/.test(row.detail)));
   assert.ok(plan.some(row=>/SEARCH portal_session.*COVERING INDEX portal_session_browser \(browser=\? AND expires_at>\?\)/.test(row.detail)));
   assert.ok(!plan.some(row=>/SCAN (portal_session|login_replay)/.test(row.detail)));
@@ -282,6 +290,95 @@ test('actual issue plan uses exact burn and expiry range; expired/revoked browse
   assert.ok(await f.issue(2,{...credentials,sessionId:id(250)}));
   assert.equal(await alternate.localStatus(credentials,f.context()),false);
   assert.ok(await alternate.localStatus({...credentials,sessionId:id(250)},f.context()));
+});
+
+test('recovery witness is mode- and context-bound; atomic issue preserves prior pair and conservatively fences live B',async t=>{
+  const f=fixture(t),seen=[];
+  const db={get isTransaction(){return f.db.isTransaction;},exec:(...args)=>f.db.exec(...args),prepare(text){
+    const stmt=f.db.prepare(text);
+    return {all(...args){if(text.startsWith('INSERT INTO portal_session(')) seen.push({text,args,
+      plan:f.db.prepare('EXPLAIN QUERY PLAN '+text).all(...args).map(row=>row.detail).join('\n')});return stmt.all(...args);}};
+  }};
+  const localDigest=async(p,v)=>new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(`cassist:portal-local:v1:${p}:${v}`)));
+  const bd=await localDigest('browser',browser),sd=await localDigest('session',sessionId),newId=id(201),nd=await localDigest('session',newId);
+  const other=id(99),otherDigest=await localDigest('browser',other);
+  // Present S owned by another browser: exact pair is invalid, not global S.
+  f.db.prepare('INSERT INTO portal_session VALUES (?,?,?,?,?,?,?)').run(sd,otherDigest,'synthetic',baseline+100,
+    Buffer.alloc(32,90),baseline+1000,baseline+1000);
+  const old=()=>f.db.prepare('SELECT * FROM portal_session WHERE digest=?').get(sd),original=old();
+  let calls=0;
+  const owner=bindLocalPortalSessions(db,f.input,{clock:()=>({epoch:scope.epoch,wall:baseline,elapsed:0}),prepareCompletion,
+    prepareRecovery({m,descriptor},context,priorDigest){return {claim(exact,fence){
+      calls++;assert.deepEqual(exact,{...m,mode:'recover'});assert.equal(fence.mode,'recover');assert.equal(fence.low,baseline-2);assert.equal(fence.high,baseline+3);
+      assert.deepEqual(fence.session,sd);assert.deepEqual(fence.binding,bd);return true;
+    },verify:async ({claim})=>await claim(m,descriptor??{browser,priorDigest})?identity:null};}});
+  async function witness(n,descriptor){const ctx=f.context(),priorDigest=await owner.recoveryDigest(sessionId,ctx),m=marker(n);f.burn(m);
+    assert.equal(priorDigest,sd.toBase64({alphabet:'base64url',omitPadding:true}));
+    const run=owner.bindRecoveryCompletion(ctx,{m,descriptor},sessionId),w=await run(scope.redirect+'?synthetic',browser);
+    assert.equal(await run(scope.redirect+'?synthetic',browser),null);return {w,ctx,m};}
+  const proposal={sessionId:newId,expiresAt:baseline+1000};
+  assert.equal((await witness(1,{browser:other,priorDigest:'A'.repeat(43)})).w,null);assert.equal(calls,0);
+  for(const kind of ['ordinary','context','proposal']) {
+    const {w,ctx}=await witness(calls+2);assert.ok(w);
+    if(kind==='ordinary') assert.equal(await owner.issue(w,{browser,...proposal},ctx),false);
+    if(kind==='context') assert.equal(await owner.issueRecovery(w,proposal,f.context()),false);
+    if(kind==='proposal') assert.equal(await owner.issueRecovery(w,{...proposal,browser},ctx),false);
+    assert.equal(await owner.issueRecovery(w,proposal,ctx),false);
+  }
+  const ordinary=marker(20);f.burn(ordinary);
+  const c=f.complete(ordinary,{authority:owner}),ordinaryWitness=await c.run();
+  assert.ok(ordinaryWitness);assert.equal(await owner.issueRecovery(ordinaryWitness,proposal,c.ctx),false);
+  assert.equal(await owner.issue(ordinaryWitness,{browser,...proposal},c.ctx),false);
+  assert.equal(await owner.issueRecovery({},proposal,f.context()),false);
+  // A different live session on B, even in the skew band, forbids replacement.
+  const competing=Buffer.alloc(32,91);
+  f.db.prepare('INSERT INTO portal_session VALUES (?,?,?,?,?,?,?)').run(competing,bd,'synthetic',baseline+100,
+    Buffer.alloc(32,91),baseline-1,baseline+100);
+  const denied=await witness(30);assert.equal(await owner.issueRecovery(denied.w,proposal,denied.ctx),false);
+  f.db.prepare('UPDATE portal_session SET expires_at=? WHERE digest=?').run(baseline+1,competing);
+  const live=await witness(32);assert.equal(await owner.issueRecovery(live.w,proposal,live.ctx),false);
+  f.db.prepare('UPDATE portal_session SET expires_at=? WHERE digest=?').run(baseline-2,competing);
+  const moved=await witness(33);
+  f.db.prepare('UPDATE portal_session SET browser=?,expires_at=?,purge_at=? WHERE digest=?').run(bd,baseline-1,baseline+100,sd);
+  assert.equal(await owner.issueRecovery(moved.w,proposal,moved.ctx),false);
+  f.db.prepare('UPDATE portal_session SET browser=?,expires_at=?,purge_at=? WHERE digest=?').run(otherDigest,baseline+1000,baseline+1000,sd);
+  const allowed=await witness(31);assert.ok(await owner.issueRecovery(allowed.w,proposal,allowed.ctx));
+  assert.equal(await owner.issueRecovery(allowed.w,proposal,allowed.ctx),false);
+  assert.deepEqual(old(),original);assert.equal(await owner.localStatusOutcome({browser:other,sessionId},f.context()),'current');
+  assert.equal(f.remaining(),7);
+  const {args,plan}=seen.at(-1),lo=baseline-2,hi=baseline+3,{pin}=f.db.prepare('SELECT pin FROM portal_session_profile').get();
+  assert.deepEqual(args,[nd,bd,identity.subject,allowed.m.retireAt,Uint8Array.from(Buffer.from(allowed.m.tag,'base64url')),
+    proposal.expiresAt,proposal.expiresAt,pin,allowed.m.retireAt,Uint8Array.from(Buffer.from(allowed.m.tag,'base64url')),
+    bd,lo,lo,hi,pin,sd,bd,lo]);
+  assert.match(plan,/SEARCH login_replay.*PRIMARY KEY.*retire_at=\? AND tag=\?/);
+  assert.match(plan,/SEARCH portal_session.*COVERING INDEX portal_session_browser \(browser=\? AND expires_at>\?\)/);
+  assert.match(plan,/SEARCH portal_session USING PRIMARY KEY/);assert.match(plan,/SEARCH portal_session_profile.*INTEGER PRIMARY KEY/);
+  assert.doesNotMatch(plan,/SCAN (portal_session|login_replay)/);
+});
+
+test('recovery issue rolls back known-late slot reservation and never releases ambiguous commit',async t=>{
+  for(const fault of ['late','lost']) {
+    const f=fixture(t),m=marker(200),ctx=f.context();f.burn(m);
+    let wall=baseline;
+    const db={get isTransaction(){return f.db.isTransaction;},exec(text){
+      f.db.exec(text);
+      if(text==='COMMIT' && fault==='lost') throw Error('synthetic unknown acknowledgement');
+    },prepare(text){const stmt=f.db.prepare(text);return {all(...args){
+      const rows=stmt.all(...args);
+      if(text.startsWith('UPDATE portal_session_profile') && fault==='late') wall=m.expiresAt;
+      return rows;
+    }};}};
+    const owner=bindLocalPortalSessions(db,f.input,{clock:()=>({epoch:scope.epoch,wall,elapsed:wall-baseline}),prepareCompletion,
+      prepareRecovery(_scope,_ctx,priorDigest){return {claim:()=>true,
+        verify:async({claim})=>await claim(m,{browser,priorDigest})?identity:null};}});
+    const witness=await owner.bindRecoveryCompletion(ctx,{},sessionId)(scope.redirect+'?synthetic',browser);
+    assert.ok(witness);
+    const proposal={sessionId:id(202),expiresAt:baseline+1000};
+    assert.equal(await owner.issueRecovery(witness,proposal,ctx),false);
+    assert.equal(await owner.issueRecovery(witness,proposal,ctx),false);
+    assert.equal(f.remaining(),fault==='late'?8:7);
+    assert.equal(f.db.prepare('SELECT count(*) AS n FROM portal_session').get().n,fault==='late'?0:1);
+  }
 });
 
 test('expiry scrubs four active rows without removing later completion witnesses',async t=>{

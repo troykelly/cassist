@@ -11,6 +11,8 @@ const entropy = s => typeof s === 'string' && s.length === 43 && !forbidden.test
 const label = s => typeof s === 'string' && s.length > 0 && s.length <= 32 && !forbidden.test(s);
 const time = n => Number.isSafeInteger(n) && n > 0;
 const cipher = {alg:'dir',enc:'A256GCM',typ:'cassist-portal-tx-v1'};
+const recoveryCipher = {...cipher,typ:'cassist-portal-tx-v2'};
+const canonical = s=>entropy(s) && /[AEIMQUYcgkosw048]$/.test(s);
 const algs = {keyManagementAlgorithms:[cipher.alg],contentEncryptionAlgorithms:[cipher.enc]};
 const encode = new TextEncoder();
 const decode = new TextDecoder('utf-8',{fatal:true});
@@ -33,7 +35,19 @@ function keyRecord({id,key,from,until}) {
 // claim must conditionally commit a new immutable marker on authoritative time,
 // returning true only for this definite winner, never for an existing marker.
 // Unknown commit is terminal for this invocation; never retry an uncertain claim.
-export function bindPortalTransaction({epoch,current,previous,replayKey,retentionMs},{stage,read,clock,claim}) {
+export function bindPortalTransaction(profile,ports) {
+  return bindTransaction(profile,ports,null);
+}
+
+// The private recovery authority supplies the existing session-store digest,
+// never the raw prior session cookie. No decoder probes or fallback.
+export function bindPortalRecoveryTransaction(profile,ports,priorDigest) {
+  if (!canonical(priorDigest)) throw TypeError('invalid recovery binding');
+  return bindTransaction(profile,ports,priorDigest);
+}
+
+function bindTransaction({epoch,current,previous,replayKey,retentionMs},{stage,read,clock,claim},priorDigest) {
+  const type=priorDigest===null?cipher:recoveryCipher;
   const active=keyRecord(current), old=previous===undefined?null:keyRecord(previous);
   if (!label(epoch) || !active.key.usages.includes('encrypt') ||
       (old && (active.id===old.id || old.until>active.from)) ||
@@ -46,13 +60,15 @@ export function bindPortalTransaction({epoch,current,previous,replayKey,retentio
   return Object.freeze({
     async put({scope,browser,state,nonce,verifier,until}) {
       const issued=until-portalTransactionTtl, now=clock(), retireAt=until+retentionMs;
-      if (![browser,state,nonce,verifier].every(entropy) || !time(until) || !time(retireAt) || !issuedWith(active,issued) ||
+      if (![browser,state,nonce,verifier].every(entropy) || priorDigest!==null && !canonical(browser) || !time(until) || !time(retireAt) || !issuedWith(active,issued) ||
           !time(now) || now<issued || now>=until) return false;
       const tuple=boundedScope(scope);
-      const tag=base64url(await crypto.subtle.sign('HMAC',replayKey,encode.encode(JSON.stringify([cipher.typ,epoch,tuple,state]))));
-      const payload=encode.encode(JSON.stringify([epoch,tuple,browser,state,nonce,verifier,issued,until,retireAt,tag]));
+      const tag=base64url(await crypto.subtle.sign('HMAC',replayKey,encode.encode(JSON.stringify([type.typ,epoch,tuple,state]))));
+      const fields=[epoch,tuple,browser,state,nonce,verifier,issued,until,retireAt,tag];
+      if (priorDigest!==null) fields.push('recover',priorDigest);
+      const payload=encode.encode(JSON.stringify(fields));
       if (payload.length>maxPlaintext) return false;
-      const seal=await new CompactEncrypt(payload).setProtectedHeader({...cipher,kid:active.id}).encrypt(active.key);
+      const seal=await new CompactEncrypt(payload).setProtectedHeader({...type,kid:active.id}).encrypt(active.key);
       const end=clock();
       if (seal.length>maxSeal || !time(end) || end<now || end>=until) return false;
       return await stage(seal)===true;
@@ -68,7 +84,7 @@ export function bindPortalTransaction({epoch,current,previous,replayKey,retentio
       let fields;
       try {
         const {plaintext}=await compactDecrypt(seal,header=>{
-          if (Object.keys(header).length!==4 || header.alg!==cipher.alg || header.enc!==cipher.enc || header.typ!==cipher.typ)
+          if (Object.keys(header).length!==4 || header.alg!==type.alg || header.enc!==type.enc || header.typ!==type.typ)
             throw Error('invalid transaction envelope');
           selected=header.kid===active.id?active:header.kid===old?.id?old:null;
           if (!selected) throw Error('unknown transaction key');
@@ -77,8 +93,9 @@ export function bindPortalTransaction({epoch,current,previous,replayKey,retentio
         if (plaintext.length>maxPlaintext) return null;
         fields=JSON.parse(decode.decode(plaintext));
       } catch {return null;}
-      if (!Array.isArray(fields) || fields.length!==10) return null;
+      if (!Array.isArray(fields) || fields.length!==(priorDigest===null?10:12)) return null;
       const [generation,asScope,asBrowser,asState,nonce,verifier,issued,until,retireAt,tag]=fields;
+      if (priorDigest!==null && (fields[10]!=='recover' || fields[11]!==priorDigest || !canonical(asBrowser))) return null;
       const checked=clock();
       if (generation!==epoch || !Array.isArray(asScope) || asScope.length!==tuple.length ||
           !tuple.every((value,i)=>value===asScope[i]) || asBrowser!==browser || asState!==state ||
@@ -87,7 +104,8 @@ export function bindPortalTransaction({epoch,current,previous,replayKey,retentio
           now<issued || checked>=until) return null;
       // The authenticated tag and retirement deadline survive key rollovers;
       // do not derive them again from the callback's current configuration.
-      if (await claim(Object.freeze({tag,expiresAt:until,retireAt}))!==true) return null;
+      const marker=Object.freeze({tag,expiresAt:until,retireAt});
+      if ((priorDigest===null?await claim(marker):await claim(marker,Object.freeze({browser:asBrowser,priorDigest:fields[11]})))!==true) return null;
       return Object.freeze({nonce,verifier,until});
     },
   });

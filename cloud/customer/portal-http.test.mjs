@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Aperim-Commercial
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {createPortalHttp,bindPortalEffectiveEdge,bindPortalRawPairActions,bindPortalRawBrowserBinding} from './portal-http.mjs';
+import {createPortalHttp,bindPortalEffectiveEdge,bindPortalRawPairActions,bindPortalRawBrowserBinding,bindPortalRawRecovery} from './portal-http.mjs';
 
 const origin='https://portal.invalid', start='/_auth/login', callback='/_auth/callback', authorization='https://issuer.invalid/authorize';
 const config={registered:true,origin,redirect:origin+callback,authorization,sessionTtlMs:60_000,requestTimeoutMs:10_000};
@@ -36,6 +36,50 @@ function setup({grant=true,advance=0,effective=false,bootstrap=false,query='?cod
 const request=(target,method='GET',headers={},body)=>new Request(origin+target,{method,headers,body});
 
 const session='B'.repeat(42)+'A', pairJar=`${jar}; __Host-cassist-session=${session}`;
+
+test('explicit recovery is local opt-in; cookie presence selects only one private mode',async()=>{
+  const path='/_auth/recover',target=callback+'?code=fixture';
+  const inert=new Proxy({},{get(){assert.fail('inert port');}});
+  bindPortalRawRecovery(config,inert,()=>assert.fail('not installed'));
+  for(const f of [setup(),setup({bootstrap:true}),setup({effective:true})])
+    assert.equal((await f.handle(request(path,'POST',{origin,cookie:pairJar}),path)).status,404);
+  await cleanPairResponse(await pairSetup().handle(request(path,'POST',{origin,cookie:pairJar}),path));
+  let handle,status='invalid',grant=false;
+  const calls=[];
+  bindPortalRawRecovery({...config,localQualification:true},{clock:()=>1_800_000_000_000,elapsed:()=>0,
+    recoveryStatus(pair){calls.push('status');assert.deepEqual(pair,{browser,sessionId:session});return status;},
+    bind(){calls.push('ordinary');return {complete(){return null;}};},
+    issueSession(){assert.fail('ordinary issue');},
+    bindRecovery(scope,context,prior){calls.push('recovery');assert.equal(prior,session);return {
+      begin(b){assert.equal(b,browser);assert.ok(scope.stage(envelope));return authorization+'?synthetic=1';},
+      complete(url,b){assert.equal(url,origin+target);assert.equal(b,browser);assert.equal(scope.read(),envelope);return identity;}};},
+    issueRecovery(witness,proposal){calls.push('issue');assert.equal(witness,identity);assert.deepEqual(Object.keys(proposal),['sessionId','expiresAt']);return grant;},
+  },fn=>{handle=fn;});
+  for (const [url,raw,method,source,code] of [[path+'?x=1',path+'?x=1','POST',origin,404],
+    [path,undefined,'POST',origin,404],[path,'/_auth/%72ecover','POST',origin,404],
+    [path,path,'GET',origin,303],[path,path,'POST','https://other.invalid',303]])
+    assert.equal((await handle(request(url,method,{origin:source,cookie:pairJar}),raw)).status,code);
+  assert.equal((await handle(request(path,'POST',{origin,cookie:pairJar,
+    'content-type':'application/x-www-form-urlencoded','content-length':'0'},'nonempty'),path)).status,303);
+  for(const cookie of [jar,`__Host-cassist-session=${session}`,pairJar+'; '+pairJar,pairJar.replace(session,'bad')])
+    await cleanPairResponse(await handle(request(path,'POST',{origin,cookie}),path));
+  await cleanPairResponse(await handle(request(start,'POST',{origin,cookie:pairJar}),start));
+  assert.deepEqual(calls,[]);
+  for(const value of ['current','unavailable',true]) {
+    status=value;await cleanPairResponse(await handle(request(path,'POST',{origin,cookie:pairJar}),path));
+  }
+  assert.deepEqual(calls.splice(0),['status','status','status']);status='invalid';
+  const response=await handle(request(path,'POST',{origin,cookie:pairJar}),path);
+  assert.equal(response.headers.get('location'),authorization+'?synthetic=1');
+  assert.deepEqual(response.headers.getSetCookie(),[`__Host-cassist-login=${envelope}; Max-Age=300; Path=/; Secure; HttpOnly; SameSite=Lax`]);
+  assert.deepEqual(calls.splice(0),['status','recovery']);
+  await cleanPairResponse(await handle(request(target,'GET',{cookie:jar}),target));
+  await cleanPairResponse(await handle(request(target,'GET',{cookie:pairJar}),target));
+  assert.deepEqual(calls.splice(0),['ordinary','recovery','issue']);
+  grant=true;
+  const done=await handle(request(target,'GET',{cookie:pairJar}),target);
+  assert.equal(done.headers.getSetCookie().length,1);assert.match(done.headers.getSetCookie()[0],/^__Host-cassist-session=/);
+});
 function pairSetup(options={}) {
   let handle,now=1_800_000_000_000;
   const calls=[],outcomes=[];

@@ -78,6 +78,13 @@ const browserGuard = `SELECT 1 FROM portal_session INDEXED BY portal_session_bro
 const insertSql = `INSERT INTO portal_session(digest,browser,subject,retire_at,tag,expires_at,purge_at)
  SELECT ?,?,?,?,?,?,? WHERE ${hasSlot} AND ${exists} AND NOT EXISTS(${browserGuard})
  AND ${live} ON CONFLICT DO NOTHING RETURNING 1 AS issued`;
+const recoveryBrowserGuard = `SELECT 1 FROM portal_session INDEXED BY portal_session_browser
+ WHERE browser IS NOT NULL AND browser=? AND expires_at>?`;
+const recoveryInsertSql = `INSERT INTO portal_session(digest,browser,subject,retire_at,tag,expires_at,purge_at)
+ SELECT ?,?,?,?,?,?,? WHERE ${hasSlot} AND ${exists} AND NOT EXISTS(${recoveryBrowserGuard})
+ AND ${live} AND ${current}
+ AND NOT EXISTS(SELECT 1 FROM portal_session WHERE digest=? AND browser=? AND expires_at>?)
+ ON CONFLICT DO NOTHING RETURNING 1 AS issued`;
 // The profile/time gate returns a row even for a missing or cleared pair.
 // A missing gate row is never evidence that the presented session is invalid.
 const statusSql = `SELECT ${primary} AS observed_at,
@@ -101,7 +108,7 @@ const ack = (rows,key) => rows.length === 1 && Object.keys(rows[0]).length === 1
 // ports must compose the same-primary replay, seal and configured OIDC core.
 // Only the private installer may supply the request scope to bindCompletion;
 // the returned single-use callback takes untrusted URL/browser data, not ports.
-export function bindLocalPortalSessions(db, input, {clock, prepareCompletion}) {
+export function bindLocalPortalSessions(db, input, {clock, prepareCompletion, prepareRecovery}) {
   const p = profile(input);
   if (![clock,prepareCompletion].every(fn=>typeof fn==='function')) throw TypeError('missing trusted local session ports');
   const witnesses = new WeakMap();
@@ -133,22 +140,52 @@ export function bindLocalPortalSessions(db, input, {clock, prepareCompletion}) {
     return async (target,browser)=>{
       if (used) return null;
       used=true;
-      return complete(target,browser,context,claim,verify);
+      return complete(target,browser,context,claim,verify,null);
     };
   }
-  async function complete(target,browser,context,claim,verify) {
-    let active=true, attempted=false, admitted;
+  async function recoveryDigest(sessionId,context) {
+    try {
+      const guard=deadline(context);
+      if (typeof prepareRecovery!=='function' || !guard || !bearer(sessionId) || !sample(guard)) return null;
+      const result=await digest('session',sessionId);
+      return sample(guard)?result.toBase64({alphabet:'base64url',omitPadding:true}):null;
+    } catch { return null; }
+  }
+  function bindRecoveryCompletion(context,requestScope,sessionId) {
+    let used=false;
+    return async(target,browser)=>{
+      if (used) return null;
+      used=true;
+      const priorDigest=await recoveryDigest(sessionId,context);
+      sessionId=null;
+      if (!priorDigest) return null;
+      try {
+        const {claim,verify}=prepareRecovery(requestScope,context,priorDigest);
+        if (![claim,verify].every(fn=>typeof fn==='function')) return null;
+        return complete(target,browser,context,claim,verify,priorDigest);
+      } catch { return null; }
+    };
+  }
+  async function complete(target,browser,context,claim,verify,priorDigest) {
+    let active=true, attempted=false, admitted, recovery;
     try {
       const guard = deadline(context), before = guard && sample(guard);
       if (!before || !bearer(browser) || typeof target!=='string' || target.length>4096 || !target.startsWith(p.redirect+'?')) return null;
-      const identity = await verify(Object.freeze({target,browser,context:guard,async claim(marker){
+      const identity = await verify(Object.freeze({target,browser,context:guard,async claim(marker,descriptor){
         const point = active && !attempted && sample(guard);
         if (!point) return false;
         attempted=true;
         if (!bearer(marker?.tag) || !time(marker.expiresAt) || !time(marker.retireAt) || marker.expiresAt<=point.wall ||
             marker.expiresAt-point.wall>window || marker.retireAt<marker.expiresAt || marker.retireAt-marker.expiresAt>window) return false;
         const exact=Object.freeze({tag:marker.tag,expiresAt:marker.expiresAt,retireAt:marker.retireAt});
-        if (await claim(exact,guard)!==true || !active) return false;
+        if (priorDigest!==null) {
+          if (descriptor?.browser!==browser || descriptor?.priorDigest!==priorDigest) return false;
+          recovery=Object.freeze({browser,priorDigest}); // Equals the authenticated descriptor above.
+          const binding=await digest('browser',recovery.browser);
+          const fresh=active && sample(guard), bounds=fresh && interval(guard,fresh,exact.expiresAt);
+          if (!bounds || await claim(Object.freeze({...exact,mode:'recover'}),Object.freeze({mode:'recover',low:bounds[0],high:bounds[1],pin:p.pin,
+              session:fromTag(recovery.priorDigest),binding}))!==true || !active) return false;
+        } else if (descriptor!==undefined || await claim(exact,guard)!==true || !active) return false;
         const after=sample(guard);
         if (!after || after.wall>=exact.expiresAt) return false;
         admitted=exact;
@@ -158,17 +195,21 @@ export function bindLocalPortalSessions(db, input, {clock, prepareCompletion}) {
       if (!admitted || !after || after.wall>=admitted.expiresAt || !identity ||
           identity.environment!==p.environment || identity.group!==p.group || identity.issuer!==p.issuer || !opaque(identity.subject,255)) return null;
       const witness=Object.freeze(Object.create(null));
-      witnesses.set(witness,Object.freeze({context,guard,browser,admitted,subject:identity.subject}));
+      witnesses.set(witness,Object.freeze({context,guard,browser,admitted,subject:identity.subject,
+        ...(recovery?{mode:'recover',recovery}:{})}));
       return witness;
     } catch { return null; }
     finally { active=false; }
   }
-  async function issue(witness,proposal,context) {
+  async function issue(witness,proposal,context,recover=false) {
     const receipt=witnesses.get(witness);
     if (!receipt) return false;
     witnesses.delete(witness); // Consume even on abort, mismatch or ambiguous work.
     try {
-      const {browser,sessionId,expiresAt}=proposal;
+      if ((receipt.mode==='recover')!==recover) return false;
+      const {sessionId,expiresAt}=proposal;
+      const browser=recover?receipt.recovery.browser:proposal.browser;
+      if (recover && (Object.keys(proposal).length!==2 || !Object.hasOwn(proposal,'sessionId') || !Object.hasOwn(proposal,'expiresAt'))) return false;
       const {guard,admitted,subject}=receipt;
       const before=sample(guard);
       if (!before || receipt.context!==context || browser!==receipt.browser || !bearer(sessionId) ||
@@ -179,9 +220,22 @@ export function bindLocalPortalSessions(db, input, {clock, prepareCompletion}) {
       if (!bounds) return false;
       const tag=fromTag(admitted.tag);
       const issued=transaction(db,()=>{
-        if (!ack(query(db,insertSql,session,binding,subject,admitted.retireAt,tag,expiresAt,
+        let writing=bounds;
+        if (recover) {
+          const locked=sample(guard);
+          writing=locked && interval(guard,locked,notAfter);
+          if (!writing) throw Error('expired recovery');
+          const [lo,hi]=writing;
+          if (!ack(query(db,recoveryInsertSql,session,binding,subject,admitted.retireAt,tag,expiresAt,
+              Math.max(expiresAt,admitted.retireAt),p.pin,admitted.retireAt,tag,binding,lo,lo,hi,
+              p.pin,fromTag(receipt.recovery.priorDigest),binding,lo),'issued')) return false;
+        } else if (!ack(query(db,insertSql,session,binding,subject,admitted.retireAt,tag,expiresAt,
           Math.max(expiresAt,admitted.retireAt),p.pin,admitted.retireAt,tag,binding,...bounds),'issued')) return false;
-        if (!ack(query(db,reserveSql,p.pin,...bounds),'reserved')) throw Error('unconfirmed issue slot');
+        if (!ack(query(db,reserveSql,p.pin,...writing),'reserved')) throw Error('unconfirmed issue slot');
+        if (recover) {
+          const commit=sample(guard);
+          if (!commit || commit.wall+p.skewMs>=notAfter) throw Error('expired recovery before commit');
+        }
         return true;
       });
       const after=sample(guard);
@@ -245,7 +299,9 @@ export function bindLocalPortalSessions(db, input, {clock, prepareCompletion}) {
       return sample(guard) && rows.length<=4 && rows.every(row=>Object.keys(row).length===1 && row[action]===1)?rows.length:null;
     } catch { return null; }
   }
-  return Object.freeze({bindCompletion,issue,
+  return Object.freeze({bindCompletion,issue:(witness,proposal,context)=>issue(witness,proposal,context),
+    ...(typeof prepareRecovery==='function'?{recoveryDigest,bindRecoveryCompletion,
+      issueRecovery:(witness,proposal,context)=>issue(witness,proposal,context,true)}:{}),
     localStatusOutcome:(input,context)=>local('status',input,context),
     localLogoutOutcome:(input,context)=>local('logout',input,context),
     localStatus:async (input,context)=>await local('status',input,context)==='current',
