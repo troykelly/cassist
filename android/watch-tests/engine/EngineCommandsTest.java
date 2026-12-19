@@ -137,15 +137,26 @@ public final class EngineCommandsTest {
              var app = new DirectLocalSession(() -> System.nanoTime()/1_000_000)) {
             var address = InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
             var network = SocketFactory.getDefault();
-            var binding = new DirectLocalSession.Binding(network, address, fixture.origin, fixture.pin);
-            var wrong = new DirectLocalSession.Binding(network, address, fixture.origin, "A".repeat(43));
-            reject(app.connect(wrong, fixture.token, fixture.instance, fixture.selected, false), null);
-            reject(app.connect(binding, fixture.token, fixture.instance, fixture.selected, false), null);
+            var binding = new DirectLocalSession.Binding(network, address);
+            var wrong = app.acceptTrustedPairing(null, fixture.origin, "A".repeat(43), fixture.token, fixture.instance);
+            var wrongNetwork = app.selectNetwork(wrong, null, binding);
+            reject(app.connect(wrongNetwork, fixture.selected), null);
+            reject(app.connect(wrongNetwork, fixture.selected), null);
             check(app.view() == null, "Bad pin retained protected state");
-            reject(app.connect(binding, "A".repeat(43), fixture.instance, fixture.selected, true), null);
-            reject(app.connect(binding, fixture.token, fixture.instance, fixture.selected, false), null);
+            var denied = app.acceptTrustedPairing(wrong, fixture.origin, fixture.pin, "A".repeat(43), fixture.instance);
+            var deniedNetwork = app.selectNetwork(denied, null, binding);
+            reject(app.connect(deniedNetwork, fixture.selected), null);
+            reject(app.connect(deniedNetwork, fixture.selected), null);
             check(app.view() == null, "Rejected bearer retained protected state");
-            var initial = get(app.connect(binding, fixture.token, fixture.instance, fixture.selected, true));
+            var authority = app.acceptTrustedPairing(denied, fixture.origin, fixture.pin, fixture.token, fixture.instance);
+            var a = app.selectNetwork(authority, null, binding);
+            var b = app.selectNetwork(authority, a, binding);
+            check(a != null && b != null && app.view() == null, "Selection implicitly opened a connection");
+            reject(app.connect(a, fixture.selected), null);
+            var initial = get(app.connect(b, fixture.selected));
+            check(app.networkLost(a) == null && app.revoke(denied) == null &&
+                    app.acceptTrustedPairing(denied, fixture.origin, fixture.pin, fixture.token, fixture.instance) == null &&
+                    app.view() == initial, "Stale network or authority disturbed current view");
             check(initial.browse() && initial.detail().controlAllowed() && initial.detail().queue().size() == 2,
                     "Fresh joint projection missing");
             var emby = get(app.providers(initial)).stream().filter(p -> p.kind().equals("emby")).findFirst().orElseThrow();
@@ -156,18 +167,24 @@ public final class EngineCommandsTest {
             var first = initial.detail().queue().get(0).id();
             var second = initial.detail().queue().get(1).id();
             check(get(app.edit(initial, second, first, false)).state().equals("accepted"), "Move not accepted");
-            app.suspend();
+            var absent = app.networkLost(b);
             check(app.view() == null && get(app.edit(initial, second, null, true)).equals(QueueCommand.UNSENT),
                     "Retired projection retained control");
             reject(app.providers(initial), null);
-            var fresh = get(app.connect(binding, fixture.token, fixture.instance, fixture.selected, false));
+            check(app.selectNetwork(authority, null, binding) == null, "Unfenced selection after loss");
+            var c = app.selectNetwork(authority, absent, binding);
+            var fresh = get(app.connect(c, fixture.selected));
             check(fresh.detail().queue().get(0).id().equals(second), "Fresh snapshot did not confirm move");
             reject(app.detail(fresh, song), null);
             check(get(app.edit(fresh, first, null, true)).state().equals("accepted"), "Remove was not accepted");
-            app.revoke();
+            var revoked = app.revoke(authority);
             check(app.view() == null, "Revocation retained a projection");
-            reject(app.connect(binding, fixture.token, fixture.instance, fixture.selected, false), null);
-            var repaired = get(app.connect(binding, fixture.token, fixture.instance, fixture.selected, true));
+            reject(app.connect(c, fixture.selected), null);
+            check(app.acceptTrustedPairing(authority, fixture.origin, fixture.pin, fixture.token, fixture.instance) == null,
+                    "Retired authority renewed the connection");
+            var renewed = app.acceptTrustedPairing(revoked, fixture.origin, fixture.pin, fixture.token, fixture.instance);
+            var d = app.selectNetwork(renewed, null, binding);
+            var repaired = get(app.connect(d, fixture.selected));
             check(repaired.detail().queue().stream().map(SessionWatch.Entry::id).toList().equals(List.of(second)),
                     "Reauthentication replayed or lost an acknowledged mutation");
         }

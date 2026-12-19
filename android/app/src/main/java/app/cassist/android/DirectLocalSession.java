@@ -13,22 +13,36 @@ import javax.net.ssl.SSLException;
 
 /** Owns one selected engine's direct application session. No remote transport or implicit retry. */
 final class DirectLocalSession implements AutoCloseable {
-    // The platform supplies the selected LAN binding and independently paired origin and pin.
-    // Discovery cannot provide authority, nor may the adapter substitute a fallback socket factory.
-    record Binding(SocketFactory network, InetAddress address, URI origin, String pin) {
+    // Only the trusted platform adapter supplies the selected LAN binding.
+    record Binding(SocketFactory network, InetAddress address) {
         Binding {
             Objects.requireNonNull(network);
             Objects.requireNonNull(address);
+            if (address.isAnyLocalAddress() || address.isMulticastAddress())
+                throw new IllegalArgumentException("Invalid selected LAN address");
+        }
+    }
+
+    // Separate identity-only handles. Stale callbacks need not carry credentials or sockets.
+    static final class Authority { private Authority() {} }
+    static final class Selection { private Selection() {} }
+
+    private record Paired(URI origin, String pin, String bearer, String instance) {
+        Paired {
             Objects.requireNonNull(origin);
             Objects.requireNonNull(pin);
+            Objects.requireNonNull(instance);
+            if (!pin.matches("[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]") ||
+                    !Objects.requireNonNull(bearer).matches("[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]") ||
+                    !instance.matches("[A-Za-z0-9_-]{1,64}"))
+                throw new IllegalArgumentException("Invalid paired authority");
             String host = origin.getHost();
             if (!"https".equals(origin.getScheme()) || host == null || origin.getRawUserInfo() != null ||
                     origin.getRawQuery() != null || origin.getRawFragment() != null || !origin.getRawPath().isEmpty() ||
                     origin.getPort() < 1 || origin.getPort() > 65535 ||
                     !origin.getRawAuthority().equals(host + ":" + origin.getPort()) ||
-                    !host.matches("[A-Za-z0-9.-]+|\\[[0-9a-fA-F:.]+\\]") ||
-                    address.isAnyLocalAddress() || address.isMulticastAddress())
-                throw new IllegalArgumentException("Invalid paired LAN binding");
+                    !host.matches("[A-Za-z0-9.-]+|\\[[0-9a-fA-F:.]+\\]"))
+                throw new IllegalArgumentException("Invalid paired origin");
         }
     }
 
@@ -38,41 +52,65 @@ final class DirectLocalSession implements AutoCloseable {
     private final QueueCommand.Guard commands = new QueueCommand.Guard();
     private volatile Attempt current;
     private boolean closed;
-    private URI pairedOrigin;
-    private String pairedPin, pairedInstance;
+    private Authority authority;
+    private Paired paired;
+    private URI authorityOrigin;
+    private String authorityPin, authorityInstance;
+    private Selection selection;
+    private Binding binding;
+    private boolean started;
 
     DirectLocalSession(LongSupplier elapsed) {
         this.elapsed = Objects.requireNonNull(elapsed);
         route = new ConnectionRoutePolicy(elapsed);
     }
 
-    /** Explicit connection or rebind. The previous attempt is fenced and physically closed first.
-     * Only a trusted adapter may set repaired after an explicit pairing/authority decision. */
-    synchronized CompletableFuture<View> connect(Binding binding, String bearer, String expectedInstance,
-                                                  String selectedSession, boolean repaired) {
-        Objects.requireNonNull(binding);
-        Objects.requireNonNull(bearer);
-        Objects.requireNonNull(expectedInstance);
-        if (closed) return unavailable();
+    /** Trusted pairing handoff only, never from discovery, a network callback or an HTTP reply.
+     * The expected identity is the one captured at the start of the handoff; null is initial-only. */
+    synchronized Authority acceptTrustedPairing(Authority expected, URI origin, String pin, String bearer, String instance) {
+        if (closed || authority != expected) return null;
+        var next = new Paired(origin, pin, bearer, instance);
+        if (authority != null && (!authorityOrigin.equals(origin) || !authorityInstance.equals(instance))) return null;
+        // An authority change must not transfer reconciliation to another pin.
+        boolean newPin = authority != null && !Objects.equals(pin, authorityPin);
         retire();
-        if (pairedOrigin == null) {
-            pairedOrigin = binding.origin();
-            pairedPin = binding.pin();
-            pairedInstance = expectedInstance;
-        } else if (!pairedOrigin.equals(binding.origin()) || !pairedInstance.equals(expectedInstance) ||
-                (!pairedPin.equals(binding.pin()) && (!repaired || commands.uncertain()))) {
-            return unavailable();
-        } else {
-            pairedPin = binding.pin();
+        if (newPin && commands.uncertain()) {
+            return null;
         }
-        if (repaired) route.localTrustRestored();
+        paired = next;
+        authorityOrigin = origin;
+        authorityPin = pin;
+        authorityInstance = instance;
+        authority = new Authority();
+        clearSelection();
+        route.localTrustRestored();
+        return authority;
+    }
+
+    /** Select a network explicitly. A selection never starts I/O. */
+    synchronized Selection selectNetwork(Authority expected, Selection previous, Binding next) {
+        if (closed || expected == null || expected != authority || paired == null || previous != selection) return null;
+        Objects.requireNonNull(next);
+        retire();
+        binding = next;
+        started = false;
+        return selection = new Selection();
+    }
+
+    /** Explicit user intent tied to the exact selected network and pairing revision. */
+    synchronized CompletableFuture<View> connect(Selection expected, String selectedSession) {
+        if (closed || expected == null || expected != selection || binding == null || paired == null || started)
+            return unavailable();
+        started = true;
         route.networkChanged(ConnectionRoutePolicy.Network.LOCAL_POSSIBLE);
         var state = route.state();
         if (state.phase() != ConnectionRoutePolicy.Phase.PROBE || state.lease().route != ConnectionRoutePolicy.Route.LOCAL)
             return unavailable();
         var attempt = new Attempt(state.lease(), selectedSession);
         current = attempt;
-        var reader = new Thread(() -> run(attempt, binding, bearer, expectedInstance), "Cassist direct connection");
+        Binding selectedBinding = binding;
+        Paired pairedAuthority = paired;
+        var reader = new Thread(() -> run(attempt, selectedBinding, pairedAuthority), "Cassist direct connection");
         reader.setDaemon(true);
         reader.start();
         return attempt.ready.handleAsync((initial, failure) -> {
@@ -89,15 +127,31 @@ final class DirectLocalSession implements AutoCloseable {
                 ? observed.detail().seconds() : null;
     }
 
-    synchronized void suspend() { retire(); }
+    synchronized Selection networkLost(Selection expected) {
+        if (expected == null || expected != selection || binding == null) return null;
+        binding = null;
+        selection = new Selection();
+        retire();
+        return selection;
+    }
 
-    synchronized void revoke() {
+    synchronized Authority revoke(Authority expected) {
+        if (expected == null || expected != authority || paired == null) return null;
+        // Advance even while offline, invalidating already queued trusted handoffs.
+        authority = new Authority();
+        paired = null;
+        clearSelection();
         retire();
         route.localAuthorityRevoked();
+        return authority;
     }
+
+    private void clearSelection() { selection = null; binding = null; }
 
     @Override public synchronized void close() {
         closed = true;
+        paired = null;
+        clearSelection();
         retire();
     }
 
@@ -139,13 +193,13 @@ final class DirectLocalSession implements AutoCloseable {
         }
     }
 
-    private void run(Attempt attempt, Binding binding, String bearer, String expectedInstance) {
+    private void run(Attempt attempt, Binding binding, Paired paired) {
         var loss = ConnectionRoutePolicy.Loss.TRANSPORT;
         java.util.concurrent.ScheduledFuture<?> setup = null;
         try {
-            URI origin = binding.origin();
+            URI origin = paired.origin();
             boolean echo = attempt.socket.open(binding.network(), binding.address(), origin.getHost(),
-                    origin.getRawAuthority(), origin.getPort(), binding.pin(), bearer, true, () -> {
+                    origin.getRawAuthority(), origin.getPort(), paired.pin(), paired.bearer(), true, () -> {
                         synchronized (this) {
                             route.probeCompleted(attempt.lease, ConnectionRoutePolicy.Probe.VERIFIED);
                             requirePhase(attempt, ConnectionRoutePolicy.Phase.CONNECT);
@@ -168,7 +222,7 @@ final class DirectLocalSession implements AutoCloseable {
                     attempt.ready.complete(attempt.view);
                 }
             });
-            attempt.watch.run(echo, expectedInstance, ignored -> {});
+            attempt.watch.run(echo, paired.instance(), ignored -> {});
         } catch (SSLException failure) {
             loss = ConnectionRoutePolicy.Loss.DENIED;
         } catch (WatchSocket.Rejected failure) {
