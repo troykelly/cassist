@@ -132,6 +132,9 @@ and provider responses at every layer; no analytics on these request paths.
 Successful initiation sets distinct short-lived browser-binding and sealed
 transaction cookies. Both use `__Host-`, `Secure`, `HttpOnly`, `SameSite=Lax`,
 `Path=/`, and no `Domain`, so the cross-site top-level GET can return the binding.
+The legacy raw and effective-edge fixtures use a five-minute age for both;
+the separate ordinary browser-binding policy below extends binding age only
+on definite initiation.
 Callback responses never set or clear either cookie; they expire naturally.
 A presented session cookie blocks both entry points, even after local revocation;
 browser recovery is not implemented. Callbacks redirect to one fixed clean portal URL with no-store and
@@ -158,6 +161,52 @@ The separate [effective-edge admission decision](../../docs/portal-edge-admissio
 describes an inactive private composition interface for a platform-visible
 serialized URL. It never substitutes that URL for the raw-target contract;
 no Cloudflare attachment or deployment proof is implemented.
+
+### Private ordinary browser-binding prerequisite
+
+`bindPortalRawBrowserBinding` is a separate opt-in in-process installer for
+ordinary sign-in, not an active route. An exact admitted same-origin empty
+`POST /_auth/login` without either browser or session cookie emits only a
+random 32-byte browser binding with `Max-Age=300` and a clean 303 to `/`.
+It calls no OIDC, transaction, replay, or session port. This first action does
+not start provider sign-in. A second deliberate POST must present the binding
+and no session bearer. Only a definite timely successful ordinary v1 initiation
+renews that exact binding value (`Max-Age=86718`) together with a 300-second
+sealed transaction. Do not automatically submit the second POST. GETs and
+callbacks do not mint or renew the binding; callbacks still emit only a
+session cookie after definite commit. A presented session, even if stale,
+blocks both paths. Malformed or duplicate recognized cookies never count as
+absence. There is no recovery mode or automatic clearing.
+
+This policy trades longer retention of a random host identifier after an
+actual sign-in start for common-case coverage of the transaction and resulting
+session. The fixed bound in seconds covers the maximum session TTL (86400),
+transaction TTL (300), request timeout (15), two qualified one-second skew
+margins and one second for rounding. The existing trusted installer must
+enforce those bounds and the primary's absolute deadlines. An unused first
+binding expires after five minutes. Use no identifier for tracking, no analytics,
+no logging, no background renewal and no idle authority work. Cookie delivery
+and retention are not governed by server clocks; Max-Age is not an authenticated
+issuance time or proof of continuity.
+
+Two first actions without a binding can still mint distinct values. A delayed
+response can overwrite a newer binding, including after successful sign-in.
+Same-value renewals avoid changing the current binding but can alter its age;
+the transaction cookie can arrive out of order or be lost. If only the renewal
+is dropped, an earlier still-present matching binding can complete the valid
+transaction, but may expire long before the session. The local owner still
+fences one live session per exact binding. Tests model missing/expired cookies,
+partial delivery and tab response reversal; they do not prove browser ordering,
+retention, latest gesture or protection from compromised same-origin code.
+
+Do not co-serve this policy with the legacy raw or effective-edge sign-in
+handler. The trusted raw installer must dispatch the exact original login and
+callback targets, and independently qualify and drain outstanding legacy
+transactions before any separately approved activation. A v1 transaction and
+the presented binding do not reveal which installer issued them or the
+binding's remaining browser lifetime. Browser recovery, stale-session
+clearing, hosted authority and provider/tenant lifecycle work remain separate
+gates. No changes to the existing raw, effective-edge or pair-action contracts.
 
 The separate `bindPortalRawPairActions` installer attaches only a private
 in-process raw-target handler to its trusted recipient. It is inert without

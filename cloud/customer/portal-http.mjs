@@ -2,6 +2,10 @@
 const callbackPath='/_auth/callback', loginPath='/_auth/login';
 const names=Object.freeze({browser:'__Host-cassist-browser',transaction:'__Host-cassist-login',session:'__Host-cassist-session'});
 const ttl=300_000, maxUrl=4096;
+// Maximum session TTL + transaction TTL + request deadline + two seconds
+// of qualified clock skew + one whole second of rounding. Browser delivery
+// and retention are not guaranteed by this age.
+const boundAge=86_718;
 const opaque=value=>typeof value==='string' && /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(value) && value.length===43;
 const seal=value=>typeof value==='string' && value.length<=3072 && /^[A-Za-z0-9_-]+\.\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(value) && !/[^A-Za-z0-9_.-]/.test(value);
 const time=value=>Number.isSafeInteger(value) && value>0;
@@ -62,6 +66,16 @@ export function createPortalHttp(config,ports) {
   const origin=config.origin;
   return createHandler(config,ports,(url,rawTarget)=>typeof rawTarget==='string' &&
     rawTarget.length<=maxUrl && rawTarget.startsWith('/') && url===origin+rawTarget);
+}
+
+// Separate private ordinary sign-in policy; never co-serve with the legacy
+// raw or effective-edge handler. The installer, not HTTP input, chooses it.
+export function bindPortalRawBrowserBinding(config,ports,install) {
+  if (config?.registered!==true || typeof install!=='function') return;
+  const origin=config.origin;
+  const handler=createHandler(config,ports,(url,rawTarget)=>typeof rawTarget==='string' &&
+    rawTarget.length<=maxUrl && rawTarget.startsWith('/') && url===origin+rawTarget,true);
+  install(handler);
 }
 
 // Separate private raw-only installation. No route attachment or outcome is
@@ -145,7 +159,7 @@ export function bindPortalEffectiveEdge(config,ports,install) {
   install(request=>handler(request));
 }
 
-function createHandler(config,ports,admit) {
+function createHandler(config,ports,admit,bootstrap=false) {
   const {origin,redirect,authorization,sessionTtlMs,requestTimeoutMs}=config;
   const {bind,clock,elapsed,issueSession}=ports;
   const auth=endpoint(authorization);
@@ -195,6 +209,10 @@ function createHandler(config,ports,admit) {
       if (start) {
         if (!await emptyForm(request,run)) return response(403);
         const browser=incoming[names.browser] ?? crypto.getRandomValues(new Uint8Array(32)).toBase64({alphabet:'base64url',omitPadding:true});
+        if (bootstrap && !incoming[names.browser]) {
+          check();
+          return response(303,origin+'/',[cookie(names.browser,browser,ttl/1000)]);
+        }
         let staged;
         const adapter=await run(()=>bind({stage(value) {
           check();
@@ -204,7 +222,7 @@ function createHandler(config,ports,admit) {
         const result=await run(()=>adapter.begin(browser));
         if (!staged || typeof result!=='string' || result.length>maxUrl || !result.startsWith(authorization+'?') ||
             /[#\x00-\x20\x7f]/.test(result)) return done();
-        return response(303,result,[cookie(names.browser,browser,ttl/1000),cookie(names.transaction,staged,ttl/1000)]);
+        return response(303,result,[cookie(names.browser,browser,bootstrap?boundAge:ttl/1000),cookie(names.transaction,staged,ttl/1000)]);
       }
       const browser=incoming[names.browser], transaction=incoming[names.transaction];
       if (!browser || !transaction || url===redirect) return done();
