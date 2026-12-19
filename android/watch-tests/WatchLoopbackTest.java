@@ -34,6 +34,7 @@ public final class WatchLoopbackTest {
         tests.roundTrip(); tests.unsupported(); tests.detailNegotiation(); tests.badUpgrade(); tests.badFrame(); tests.badIdentity();
         tests.composedIdleAndRetirement();
         tests.pairingRecovery();
+        tests.pairingTruncatedStatuses();
         for (String invalid : List.of("{\"x\":1,\"x\":2}", "{\"x\":\"\\uD800\"}", "{\"x\":01}", "{\"x\":true}{}", "{".repeat(100)))
             reject(() -> WatchJson.parse(invalid));
         reject(() -> SessionWatch.validateDetail(WatchJson.parse(DETAIL.replace("\\\"r\\\"", "\\\"x\\\"").replace("\"cursor\":\"c\"", "\"cursor\":\"!\"")), "id", 0));
@@ -103,6 +104,36 @@ public final class WatchLoopbackTest {
         check(json.keySet().equals(Set.of("grant", "retryNonce")) && BEARER.equals(json.get("grant")) &&
                 WatchJson.string(json.get("retryNonce"), "[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]").length() == 43);
         return body;
+    }
+
+    private void pairingTruncatedStatuses() throws Exception {
+        for (String status : List.of("403 Forbidden", "429 Too Many Requests", "503 Unavailable", "302 Found")) {
+            try (var listener = (SSLServerSocket) context.getServerSocketFactory().createServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))) {
+                listener.setSoTimeout(4000);
+                var peer = new FutureTask<Void>(() -> {
+                    try (var socket = listener.accept()) {
+                        pairingBody(socket);
+                        var response = ("HTTP/1.1 " + status + "\r\nRetry-After: 600");
+                        socket.getOutputStream().write(response.getBytes(StandardCharsets.US_ASCII));
+                        socket.getOutputStream().flush();
+                    }
+                    listener.setSoTimeout(1600);
+                    try (var unexpected = listener.accept()) { throw new AssertionError("Retry after truncated status: " + unexpected.isConnected()); }
+                    catch (SocketTimeoutException expected) { return null; }
+                });
+                var thread = new Thread(peer); thread.setDaemon(true); thread.start();
+                byte[] envelope = ("{\"version\":1,\"origin\":\"https://localhost:" + listener.getLocalPort() +
+                        "\",\"spkiSha256\":\"" + pin + "\",\"grant\":\"" + BEARER + "\"}").getBytes(StandardCharsets.US_ASCII);
+                var binding = new DirectLocalSession.Binding(SocketFactory.getDefault(), InetAddress.getByName("127.0.0.1"));
+                try (var client = new PairingClient(binding)) {
+                    try { client.redeemTrustedEnvelope(envelope); throw new AssertionError("Truncated response accepted"); }
+                    catch (PairingClient.Failure refused) {
+                        check(refused.outcome == (status.startsWith("403") ? PairingClient.Failure.Outcome.DENIED : PairingClient.Failure.Outcome.UNCERTAIN));
+                    }
+                }
+                peer.get(3, TimeUnit.SECONDS);
+            }
+        }
     }
 
     private void composedIdleAndRetirement() throws Exception {

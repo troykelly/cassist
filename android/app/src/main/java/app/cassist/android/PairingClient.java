@@ -102,7 +102,7 @@ final class PairingClient implements AutoCloseable {
                         notBefore = System.nanoTime() + TimeUnit.SECONDS.toNanos(response.delay);
                         continue;
                     }
-                    if (response.status != 201) throw new Failure(response.status < 400 || ambiguous
+                    if (response.status != 201) throw new Failure(response.status < 400 || response.status >= 500 || ambiguous
                             ? Failure.Outcome.UNCERTAIN : Failure.Outcome.UNAVAILABLE);
                     Credential credential;
                     try {
@@ -171,6 +171,18 @@ final class PairingClient implements AutoCloseable {
         String status = line(in, budget);
         if (!status.matches("HTTP/1\\.1 [1-5][0-9]{2}( [ -~]*)?")) throw new IOException("Invalid pairing response");
         int code = Integer.parseInt(status.substring(9, 12));
+        // Do not reclassify an explicit status as lost transport if its
+        // diagnostics are truncated. Retry statuses must supply a complete
+        // header block so the retry hint cannot be hidden by truncation.
+        if (code != 201 && code != 429 && code != 503) return new Response(code, null, 0);
+        try { return responseHeaders(in, budget, code); }
+        catch (EOFException | java.net.SocketException | java.net.SocketTimeoutException interrupted) {
+            if (code == 201) throw interrupted;
+            throw new IOException("Incomplete pairing retry response");
+        }
+    }
+
+    private static Response responseHeaders(InputStream in, int[] budget, int code) throws IOException {
         Map<String, String> headers = new HashMap<>();
         for (String h; !(h = line(in, budget)).isEmpty();) {
             int i = h.indexOf(':');
