@@ -6,4 +6,19 @@ The runner compiles the production Java socket, JSON decoder and session protoco
 
 The check requires an authenticated list and detail with ACKs, over 60 seconds of quiet without reconnect, no emission for a hidden session, detail replacement after a queue edit, a list replacement when a hidden session becomes visible, a fresh registration after closing, and both live and upgrade-time revocation. A test-only wrapper on the already-upgraded Java TLS output stream classifies outgoing application frames; a loopback socket factory counts connections opened by the production Java watch transport. The counters never see the HTTP upgrade credential and exclude fixture-owner traffic. Exactly one capability read and one list/detail registration each are allowed per healthy socket; extra operations (including hypothetical status requests) fail. The test adds no production instrumentation or dependencies.
 
+The separate Linux selector `android/check-library-engine engine foreground-browse`
+spawns the foreground executable with its private v2 profile and an entirely
+synthetic, pinned TLS Audiobookshelf listener. It does not use the v1 restart
+fixture or qualify provider installation. The Java driver receives only a pairing
+envelope over the private fixture pipe; a pinned pairing call supplies the read
+bearer and instance anchor. The JVM admits a library-only view, sees only the
+granted root, rejects a forged sibling row, and reads one 32-item child page.
+The synthetic provider counts requests (none during setup or provider summary,
+one for roots, and two more for children). The actual engine then revokes the
+redeemed grant while a refresh is held upstream. Both the abandoned upstream
+transport and the retired Java view are observed; stale actions do not reconnect.
+The separate SDK-free TLS transcript in `android/check-watch` witnesses the
+absence of unrequested WSS operations, including locally answered provider
+summaries that an upstream counter cannot see.
+
 This is JVM↔engine integration, not Android device qualification. It does not run an Android controller, observe Android Network or lifecycle callbacks, prove the absence of requests by other Android components, or qualify playback mutations. See the [session-watch notes](../../session-watch.md) for the platform integration boundary.
