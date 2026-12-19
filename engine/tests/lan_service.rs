@@ -1235,6 +1235,11 @@ impl Drop for Upstream {
 }
 
 fn provider_fixture() -> (Upstream, LibraryCatalog) {
+    let (upstream, catalog, _, _) = provider_fixture_parts();
+    (upstream, catalog)
+}
+
+fn provider_fixture_parts() -> (Upstream, LibraryCatalog, String, CertificateDer<'static>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let origin = format!(
@@ -1242,6 +1247,7 @@ fn provider_fixture() -> (Upstream, LibraryCatalog) {
         listener.local_addr().unwrap().port()
     );
     let (leaf, key) = keypair("fixture.invalid");
+    let trust_der = leaf.clone();
     let trust = HttpsTrust::from_der(&[leaf.as_ref()]).unwrap();
     let rule = OriginRule::new(&origin, "127.0.0.1".parse().unwrap()).unwrap();
     let abs = abs::Client::authorize(
@@ -1330,6 +1336,8 @@ fn provider_fixture() -> (Upstream, LibraryCatalog) {
             worker: Some(worker),
         },
         catalog,
+        origin,
+        trust_der,
     )
 }
 
@@ -1358,7 +1366,7 @@ async fn answer_provider(
         .unwrap();
     let url = url::Url::parse(&format!("https://fixture.invalid{path}")).unwrap();
     let (is_abs, is_identity) = (
-        path.starts_with("/abs/"),
+        path.starts_with("/abs/") || path.starts_with("/api/"),
         path.ends_with("/System/Info/Public"),
     );
     assert_eq!(
@@ -1378,7 +1386,7 @@ async fn answer_provider(
         return;
     }
     let body = match url.path() {
-        "/abs/api/libraries" => {
+        "/abs/api/libraries" | "/api/libraries" => {
             assert!(url.query().is_none());
             if mode >= 30 {
                 json!({"libraries":[{"id":"abs-podcasts","name":"Synthetic podcasts","mediaType":if mode==37 {"book"} else {"podcast"}},{"id":"abs-sibling","name":"Sibling podcasts","mediaType":"podcast"}]})
@@ -1407,7 +1415,7 @@ async fn answer_provider(
             }
             podcast
         }
-        "/abs/api/libraries/abs-root/items" => {
+        "/abs/api/libraries/abs-root/items" | "/api/libraries/abs-root/items" => {
             assert_eq!(url.query(), Some("limit=100&page=0&minified=1"));
             let total = if mode == 2 { 101 } else { 33 };
             let rows:Vec<_> = (0..total.min(100)).map(|i| json!({"id":format!("abs-item-{i}"),"libraryId":"abs-root","mediaType":"book","media":{"metadata":{"title":if mode==1 && i==0 {"Updated"} else {"Story"}}}})).collect();
