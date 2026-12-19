@@ -123,6 +123,38 @@ class ReceiverQuarantine:
             yield _LocalStage(root)
 
 
+@contextmanager
+def _open_source(path: Path):
+    with staged.open_stage(path) as fd:
+        info = os.fstat(fd)
+        mode = stat.S_IMODE(info.st_mode)
+        gate.require(mode in (0o500, 0o700), 'receiver source permissions invalid')
+        _private(info, mode)
+        yield _Source(path, fd)
+
+
+class _Source:
+    def __init__(self, path: Path, fd: int):
+        self.path = path
+        self.stage = staged.Stage(fd)
+        info = os.fstat(fd)
+        self.identity = gate.sha(f'local-receiver-source:{info.st_dev}:{info.st_ino}'.encode('ascii'))
+
+    def verify(self, request: _StageRequest, buffer, *, write=None):
+        # Verify the exact descriptors whenever we assert MATCH, not merely
+        # the digest embedded in the receipt. Never copy or interpret the plan.
+        self.stage.payload(_PLAN, request.plan_sha256, _MAX_PLAN, buffer)
+        self.stage.payload(_CODE, request.code_sha256, _MAX_CODE, buffer, write=write)
+
+    def check_current(self):
+        stage = self.stage
+        gate.require(stage.root == staged.fingerprint(os.fstat(stage.fd)), 'source stage changed during dispatch')
+        for name, identity in stage.files.items():
+            gate.require(staged.fingerprint(stage.stat(name)) == identity, 'source payload changed before commit')
+        with staged.open_stage(self.path) as current:
+            gate.require(stage.root == staged.fingerprint(os.fstat(current)), 'source stage replaced')
+
+
 class _LocalStage:
     def __init__(self, root):
         self._root = root
@@ -135,13 +167,14 @@ class _LocalStage:
     def _work(request):
         return '.work-' + request.operation.key
 
-    def inspect(self, request: _StageRequest, *, stopped: bool):
-        """Read the exact receipt and staged code independently of dispatch."""
+    def inspect(self, request: _StageRequest, source: _Source | None, *, stopped: bool):
+        """Read the receipt, retained code and exact source independently of submit."""
         from .state import Observation, Result
 
         op = request.operation
         receipt = request.receipt()
         key = op.key
+        buffer = memoryview(bytearray(staged.CHUNK_BYTES))
         try:
             if not _present(self._root, key):
                 # This local adapter cannot write after returning, dying, or
@@ -156,36 +189,35 @@ class _LocalStage:
                 for name in (_CODE, _RECEIPT):
                     _private(stage.stat(name), 0o400)
                 gate.require(stage.document(_RECEIPT, len(receipt)) == receipt, 'quarantine receipt mismatch')
-                stage.payload(_CODE, request.code_sha256, _MAX_CODE, memoryview(bytearray(staged.CHUNK_BYTES)))
+                stage.payload(_CODE, request.code_sha256, _MAX_CODE, buffer)
                 stage.finish()
                 # A process could have died after rename but before syncing the
                 # root. Reconfirm durability before the coordinator checkpoints.
                 os.fsync(self._root)
         except (gate.Invalid, FileNotFoundError, NotADirectoryError):
             return Observation(op, Result.CONFLICT, gate.sha(b'conflict:' + receipt))
+        # Bad or unavailable source is independently retryable with the same
+        # binding. It is not proof that the immutable committed copy conflicts.
+        if not stopped:
+            gate.require(source is not None, 'running stage requires exact source')
+            source.verify(request, buffer)
+            source.check_current()
         return Observation(op, Result.MATCH, gate.sha(receipt))
 
-    def submit(self, request: _StageRequest, source: Path):
+    def submit(self, request: _StageRequest, source: _Source):
         key = request.operation.key
         work = self._work(request)
         gate.require(not _present(self._root, key), 'quarantine already has a committed entry')
         if _present(self._root, work):
             _remove_interrupted(self._root, work)
         os.mkdir(work, mode=0o700, dir_fd=self._root)
-        with _directory(self._root, work, 0o700) as dest, staged.open_stage(source) as origin:
-            stage = staged.Stage(origin)
+        with _directory(self._root, work, 0o700) as dest:
             buffer = memoryview(bytearray(staged.CHUNK_BYTES))
-            # The plan is pinned but never interpreted, executed, or retained.
-            stage.payload(_PLAN, request.plan_sha256, _MAX_PLAN, buffer)
             with _output(dest, _CODE) as write:
-                stage.payload(_CODE, request.code_sha256, _MAX_CODE, buffer, write=write)
+                source.verify(request, buffer, write=write)
             with _output(dest, _RECEIPT) as write:
                 write(request.receipt())
-            gate.require(stage.root == staged.fingerprint(os.fstat(origin)), 'source stage changed during dispatch')
-            for name, identity in stage.files.items():
-                gate.require(staged.fingerprint(stage.stat(name)) == identity, 'source payload changed before commit')
-            with staged.open_stage(source) as current:
-                gate.require(stage.root == staged.fingerprint(os.fstat(current)), 'source stage replaced')
+            source.check_current()
             os.fchmod(dest, 0o500)
             os.fsync(dest)
         # Destination is absent under the cooperating-writer root lock. Rename

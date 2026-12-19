@@ -120,13 +120,25 @@ Trusted automation can call `dispatch_receiver_stage(operation, source,
 ReceiverQuarantine(root))` only for the current admitted receiver `stage`
 intent inside `Store.delivery()`. Generic `reconcile()` refuses that particular
 intent; caller-constructed observations cannot satisfy it through that API.
-The dispatcher pins the owner-only local root's filesystem identity in the
-release audit before mutation. It acquires the root's advisory lock, independently
+The dispatcher pins both owner-only source and local quarantine directory
+filesystem identities in the release audit before mutation. It acquires the quarantine root's advisory lock, independently
 inspects exact committed state, persists a permit and consumes it synchronously.
-`SUBMITTED` leaves intent open. A later invocation accepts the exact matching
-receipt and freshly hashed payload without writing the payload again. No new
-timer, wake or retry loop is introduced. A missing receipt in a stopped release
-can prove no local committed effect while the lock excludes a late writer.
+`SUBMITTED` leaves intent open. A later invocation requires the conjunction of
+the exact matching receipt, freshly hashed quarantined code, and freshly hashed
+source code **and** source registration plan descriptors against the original
+admitted manifest. A historical plan digest in a receipt is not sufficient
+evidence of current plan availability. Missing or changed source bytes leave
+the intent pending without submitting; exact restored bytes under the original
+source directory identity allow recovery without rewriting the committed copy.
+No new
+timer, wake or retry loop is introduced. A stopped release uses a separate
+read-only accounting path (`source=None` is permitted): a missing receipt can
+prove no local committed effect while the lock excludes a late writer. A
+matching receipt and retained code prove only an already-committed private
+effect, recorded as `receiver-retained` in the audit. This leaves the target
+`new`, not `staged`, and resolves the stopped intent without any payload write
+or advancement. If forward continuation is later authorized, the original
+source must pass the full running-stage conjunction again.
 
 The source is a privately produced, quiescent stage. Both receiver code and
 the registration plan are bounded and hashed against the admitted manifest
@@ -178,7 +190,8 @@ transactions; it does not add commits or per-mutation retained history.
 
 Quarantine streams at most 16 MiB code and 1 MiB plan per dispatch with one
 reusable 1 MiB buffer and no network calls. It retains one copy of the staged
-code and a small receipt, and rehashes code once per committed-state inspection.
+code and a small receipt. Each committed-state inspection rehashes both the
+quarantined code and both source inputs (at most 33 MiB total).
 There is no native artifact copying or production storage benchmark. Process
 death around rename is tested; power-loss durability still relies on the
 qualified local filesystem and storage honoring sync.

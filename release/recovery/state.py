@@ -2,7 +2,7 @@
 """Single-host release coordinator. All external observations are caller supplied."""
 
 from collections.abc import Callable, Sequence
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum
 import fcntl
@@ -19,7 +19,7 @@ from release.authority.policy import VerifiedRelease
 from release.inventory import preflight as gate
 from release.versions import Version
 
-from .quarantine import ReceiverQuarantine, StageDispatch, TARGET, _StageRequest
+from .quarantine import ReceiverQuarantine, StageDispatch, TARGET, _StageRequest, _open_source
 
 _APPLICATION_ID = 0x43535244  # CSRD: cassist release decision
 _SCHEMA = 2
@@ -353,7 +353,7 @@ class _Delivery:
             _audit(db, seq, 'intent', target, phase)
             return _operation(db, seq, binding, target, phase)
 
-    def dispatch_receiver_stage(self, operation: Operation, source: Path,
+    def dispatch_receiver_stage(self, operation: Operation, source: Path | None,
                                 quarantine: ReceiverQuarantine) -> StageDispatch:
         """One lease-bound, local-only action for the admitted receiver stage."""
         self._live()
@@ -372,26 +372,32 @@ class _Delivery:
         row = gate.decode(manifest, 'manifest')['targets'][TARGET]
         request = _StageRequest(operation, row['artifacts']['receiver-code'],
                                 row['infrastructure_plans']['receiver-registration'])
-        with quarantine._open() as local:
+        stopped = decision in ('rollback', 'forward')
+        _check(stopped or source is not None, 'running stage requires its source')
+        with quarantine._open() as local, (nullcontext(None) if stopped else _open_source(source)) as origin:
             # Pin the sink before reconciliation. Using an empty replacement or
             # a different directory after a crash could otherwise hide an effect.
             with self._store._transaction() as db:
                 _require_no_admission(db)
                 _check(_release(db, version)[:3] == (seq, binding, decision) and _pending(db, seq) == pending,
                        'decision changed before receiver inspection')
-                sink = local.identity()
-                row = db.execute("SELECT evidence_sha256 FROM audit WHERE release = ? AND event = 'receiver-sink'",
-                                 (seq,)).fetchone()
-                _check(row in (None, (sink,)), 'receiver quarantine root changed')
-                if row is None:
-                    _audit(db, seq, 'receiver-sink', operation.target.name, operation.phase, sink)
+                roots = [('receiver-sink', local.identity(), 'quarantine')]
+                if origin is not None:
+                    roots.append(('receiver-source', origin.identity, 'source'))
+                for event, pin, label in roots:
+                    row = db.execute('SELECT evidence_sha256 FROM audit WHERE release = ? AND event = ?',
+                                     (seq, event)).fetchone()
+                    _check(row in (None, (pin,)), f'receiver {label} root changed')
+                    if row is None:
+                        _audit(db, seq, event, operation.target.name, operation.phase, pin)
             permit = self._reconcile(operation, lambda _: local.inspect(
-                request, stopped=decision in ('rollback', 'forward')))
+                request, origin, stopped=stopped), stopped_receiver=stopped)
             if permit is None:
                 return StageDispatch.NO_DISPATCH
             # Nothing exports this permit or holds it across a lease boundary.
             # A successful submit is intentionally not a checkpoint.
-            self._read(local.submit, request, source)
+            _check(not stopped, 'stopped receiver stage cannot dispatch')
+            self._read(local.submit, request, origin)
             return StageDispatch.SUBMITTED
 
     def reconcile(self, operation: Operation, inspect: Callable[[Operation], Observation]) -> Permit | None:
@@ -400,7 +406,8 @@ class _Delivery:
                     and operation.target.name == TARGET), 'use the verified receiver stage dispatcher')
         return self._reconcile(operation, inspect)
 
-    def _reconcile(self, operation: Operation, inspect: Callable[[Operation], Observation]) -> Permit | None:
+    def _reconcile(self, operation: Operation, inspect: Callable[[Operation], Observation], *,
+                   stopped_receiver=False) -> Permit | None:
         """Read remote state now, then commit its disposition before issuing a permit."""
         self._live()
         _check(isinstance(operation, Operation), 'expected an operation')
@@ -438,6 +445,13 @@ class _Delivery:
                 return None
             if result in (Result.MATCH, Result.UNHEALTHY):
                 state = {'stage': 'staged', 'activate': 'active', 'restore': 'restored'}[phase]
+                if stopped_receiver:
+                    _check(decision in ('forward', 'rollback') and phase == 'stage' and target == TARGET,
+                           'invalid stopped receiver accounting')
+                    # The receipt proves a committed private effect but absent
+                    # source proof cannot satisfy the running stage checkpoint.
+                    _audit(db, seq, 'receiver-retained', target, phase, digest)
+                    state = 'new'
                 if phase == 'activate' and operation.target.irreversible:
                     db.execute('UPDATE releases SET forward_only = 1 WHERE seq = ?', (seq,))
                     if decision == 'rollback':
