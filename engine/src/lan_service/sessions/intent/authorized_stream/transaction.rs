@@ -42,7 +42,8 @@ pub(super) fn begin<'a>(
         .iter()
         .find(|e| e.id == request.entry)
         .ok_or(Problem::InvalidState)?
-        .source;
+        .source
+        .scope();
     registry.authorize_selection(source, session.target, sessions, user)?;
     while sessions
         .receipts

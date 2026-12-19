@@ -67,12 +67,12 @@ impl<'a> Registered<'a> {
 
     fn authorize_selection(
         &self,
-        source: usize,
+        source: SourceScope,
         target: usize,
         sessions: &Sessions,
         user: &Authenticated<'_>,
     ) -> Result<(), Problem> {
-        if sessions.catalog.sources.get(source).map(AsRef::as_ref) != Some(self.source_alias)
+        if sessions.catalog.source_for_scope(source).map(SourceRef::id) != Some(self.source_alias)
             || sessions.catalog.targets.get(target).map(AsRef::as_ref) != Some(self.target_alias)
         {
             return Err(Problem::NotFound);

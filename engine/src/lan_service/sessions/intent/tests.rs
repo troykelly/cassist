@@ -56,7 +56,7 @@ impl Fixture {
             .edit(
                 0,
                 core::Edit::Enqueue {
-                    source: 0,
+                    source: sessions.catalog.source("source").unwrap(),
                     before: None,
                 },
                 now.monotonic,
@@ -115,6 +115,24 @@ fn gens() -> Generations {
 }
 
 #[test]
+fn claim_rejects_a_foreign_source_pin_at_the_same_scope_and_revision() {
+    let mut f = Fixture::new();
+    let slot = Slot::default();
+    let (work, _) = f.admit(&slot);
+    let ready = work.ready(f.now.monotonic).unwrap();
+    let foreign = SessionCatalog::new(&["target"], &["source"]).unwrap();
+    f.sessions.control.sessions[0].queue[0].source = foreign.source("source").unwrap().clone();
+    let user = f
+        .authority
+        .authenticate(f.now, &f.pair.access_token)
+        .unwrap();
+    assert!(matches!(
+        ready.claim(&f.sessions, &user, f.binding, gens(), f.now.monotonic),
+        Err(Problem::InvalidState)
+    ));
+}
+
+#[test]
 fn real_queue_cas_and_generation_fences() {
     let mut f = Fixture::new();
     let slot = Slot::default();
@@ -125,7 +143,7 @@ fn real_queue_cas_and_generation_fences() {
         .edit(
             0,
             core::Edit::Enqueue {
-                source: 0,
+                source: f.sessions.catalog.source("source").unwrap(),
                 before: None,
             },
             f.now.monotonic,
@@ -278,12 +296,13 @@ fn concurrent_canonical_edit_and_claim_follow_the_same_lock_order() {
                 .authorize(&user, Sessions::refs(live), Some(&live.authority), true)
                 .unwrap();
             barrier.wait();
+            let sessions = &mut *sessions;
             sessions
                 .control
                 .edit(
                     0,
                     core::Edit::Enqueue {
-                        source: 0,
+                        source: sessions.catalog.source("source").unwrap(),
                         before: None,
                     },
                     f.now.monotonic,

@@ -3,7 +3,7 @@
 //! A session is always created stopped. The optional active record covers
 //! commanded intent only; it says nothing about receiver presentation.
 
-use crate::{lan::SessionAuthority, session::reservation::HandoffFence};
+use crate::{lan::SessionAuthority, lan_service::SourceRef, session::reservation::HandoffFence};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use std::{
     collections::VecDeque,
@@ -31,10 +31,9 @@ pub(crate) enum Error {
     Exhausted,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Edit<'a> {
     Enqueue {
-        source: usize,
+        source: &'a SourceRef,
         before: Option<&'a str>,
     },
     Move {
@@ -55,7 +54,7 @@ pub(crate) struct Control {
 #[derive(Debug)]
 pub(crate) struct Entry {
     pub(crate) id: String,
-    pub(crate) source: usize,
+    pub(crate) source: SourceRef,
 }
 
 pub(crate) struct Session {
@@ -158,9 +157,13 @@ impl Control {
                     return Err(Error::QueueLimit);
                 }
                 let id = self.allocate_id()?;
-                self.sessions[index]
-                    .queue
-                    .insert(position, Entry { id, source });
+                self.sessions[index].queue.insert(
+                    position,
+                    Entry {
+                        id,
+                        source: source.clone(),
+                    },
+                );
             }
             Edit::Move { entry, before } => {
                 let old = lookup(entry)?;

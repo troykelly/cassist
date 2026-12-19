@@ -373,7 +373,7 @@ fn run(fault: Forecast) {
         .edit(
             0,
             Edit::Enqueue {
-                source: 0,
+                source: sessions.catalog.source("source").unwrap(),
                 before: None,
             },
             now.monotonic,
@@ -477,7 +477,7 @@ fn run(fault: Forecast) {
             .edit(
                 0,
                 Edit::Enqueue {
-                    source: 0,
+                    source: sessions.catalog.source("source").unwrap(),
                     before: None,
                 },
                 now.monotonic,

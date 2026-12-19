@@ -2318,6 +2318,10 @@ fn authenticated_session_reads_share_replay_and_retirement() {
     assert_eq!(status.body["presentation"], json!({"state":"unknown"}));
     assert_eq!(status.body["controlRevision"], revision);
     let entry = snapshot.body["queue"][0]["id"].as_str().unwrap();
+    assert_eq!(
+        snapshot.body["queue"],
+        json!([{"id":entry,"sourceId":"syntheticSource"}])
+    );
     let removed = command(
         &owner,
         2,
@@ -2325,6 +2329,10 @@ fn authenticated_session_reads_share_replay_and_retirement() {
         &format!(r#"{{"kind":"remove","entryId":"{entry}"}}"#),
     );
     assert_eq!(removed.status, 200);
+    assert_eq!(
+        request_session(&f, &owner, "GET", path, "", "").body["queue"],
+        json!([])
+    );
     let removed_rev = removed.body["revision"].as_str().unwrap();
     f.service
         .replace_binding(owner_id, Permission::Control, session_acl(false))

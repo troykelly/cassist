@@ -13,14 +13,68 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{collections::VecDeque, time::Instant};
+use std::{collections::VecDeque, sync::Arc, time::Instant};
+
+const MAX_SOURCE_SCOPES: usize = u128::BITS as usize;
+
+/// An immutable ACL index, never a queue object or renderer identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SourceScope(u8);
+
+#[derive(Clone, Copy, Default)]
+struct SourceScopes(u128);
+
+impl SourceScopes {
+    fn insert(&mut self, scope: SourceScope) {
+        self.0 |= 1 << scope.0;
+    }
+
+    fn includes(self, requested: Self) -> bool {
+        (self.0 & requested.0) == requested.0
+    }
+
+    fn indices(self) -> impl Iterator<Item = usize> {
+        let mut bits = self.0;
+        std::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let index = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            Some(index)
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SourceRef(Arc<SourceIdentity>);
+
+#[derive(Debug)]
+struct SourceIdentity {
+    id: Box<str>,
+    scope: SourceScope,
+}
+
+impl SourceRef {
+    fn id(&self) -> &str {
+        &self.0.id
+    }
+
+    fn scope(&self) -> SourceScope {
+        self.0.scope
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 
 /// Instance-local stable references supplied by trusted engine composition.
 /// These are opaque IDs, not paths or provider URLs. No target is opened and
 /// no source is resolved on the LAN control thread. Replace by restarting.
 pub struct SessionCatalog {
     targets: Vec<Box<str>>,
-    sources: Vec<Box<str>>,
+    sources: Vec<SourceRef>,
 }
 
 impl SessionCatalog {
@@ -47,8 +101,28 @@ impl SessionCatalog {
         }
         Ok(Self {
             targets: collect(targets, 64)?,
-            sources: collect(sources, 128)?,
+            sources: collect(sources, MAX_SOURCE_SCOPES)?
+                .into_iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    SourceRef(Arc::new(SourceIdentity {
+                        id,
+                        scope: SourceScope(i as u8),
+                    }))
+                })
+                .collect(),
         })
+    }
+
+    fn source(&self, id: &str) -> Option<&SourceRef> {
+        self.sources
+            .binary_search_by(|source| source.id().cmp(id))
+            .ok()
+            .map(|i| &self.sources[i])
+    }
+
+    fn source_for_scope(&self, scope: SourceScope) -> Option<&SourceRef> {
+        self.sources.get(usize::from(scope.0))
     }
 }
 
@@ -172,7 +246,9 @@ fn parse_command(body: &[u8]) -> Result<Command, Problem> {
 #[derive(Clone, Copy)]
 struct References {
     target: usize,
-    sources: u128,
+    // Receipts and watches retain authorization provenance, not queue objects.
+    // These provisioned scope indices must never be reassigned in this instance.
+    sources: SourceScopes,
 }
 
 struct Receipt {
@@ -299,14 +375,11 @@ impl Sessions {
         write: bool,
     ) -> Result<(), Problem> {
         let target = [&*self.catalog.targets[refs.target]];
-        let mut sources = [""; 128];
+        let mut sources = [""; MAX_SOURCE_SCOPES];
         let mut n = 0;
-        let mut bits = refs.sources;
-        while bits != 0 {
-            let i = bits.trailing_zeros() as usize;
-            sources[n] = &self.catalog.sources[i];
+        for (dst, index) in sources.iter_mut().zip(refs.sources.indices()) {
+            *dst = self.catalog.sources[index].id();
             n += 1;
-            bits &= bits - 1;
         }
         let scope = Scope {
             targets: &target,
@@ -361,7 +434,10 @@ impl Sessions {
             sources: session
                 .queue
                 .iter()
-                .fold(0, |bits, e| bits | (1 << e.source)),
+                .fold(SourceScopes::default(), |mut scopes, e| {
+                    scopes.insert(e.source.scope());
+                    scopes
+                }),
         }
     }
     fn receipt(&self, controller: ControllerId, key: [u8; 16]) -> Option<&Receipt> {
@@ -380,14 +456,14 @@ impl Sessions {
         user: &Authenticated<'_>,
         controller: ControllerId,
         id: &str,
-        extra: Option<usize>,
+        extra: Option<SourceScope>,
         replay: bool,
     ) -> Result<(Option<usize>, References), Problem> {
         if let Some(i) = self.index(id) {
             let s = &self.control.sessions[i];
             let mut refs = Self::refs(s);
             if let Some(extra) = extra {
-                refs.sources |= 1 << extra;
+                refs.sources.insert(extra);
             }
             self.authorize(user, refs, Some(&s.authority), true)?;
             Ok((Some(i), refs))
@@ -398,7 +474,7 @@ impl Sessions {
                 .ok_or(Problem::NotFound)?;
             let mut refs = tombstone.refs;
             if let Some(extra) = extra {
-                refs.sources |= 1 << extra;
+                refs.sources.insert(extra);
             }
             self.authorize(user, refs, None, true)?;
             Ok((None, refs))
@@ -507,7 +583,7 @@ impl Sessions {
         let entries: Vec<_> = s
             .queue
             .iter()
-            .map(|e| json!({"id":e.id,"sourceId":self.catalog.sources[e.source]}))
+            .map(|e| json!({"id":e.id,"sourceId":e.source.id()}))
             .collect();
         let (state, entry, generation) = Self::commanded(s);
         json!({"id":s.id,"targetSetId":self.catalog.targets[s.target],"commandedState":state,"activeEntryId":entry,"contentGeneration":generation,"controlAllowed":hint && s.active.is_none(),"queue":entries,"cursor":cursor(&self.cursor_key, &s.id, controller, s.revision)})
@@ -551,7 +627,10 @@ impl Sessions {
                     .targets
                     .binary_search_by(|id| id.as_ref().cmp(&create.target_set_id))
                     .map_err(|_| Problem::NotFound)?;
-                let refs = References { target, sources: 0 };
+                let refs = References {
+                    target,
+                    sources: SourceScopes::default(),
+                };
                 self.authorize(user, refs, None, true)?;
                 let supplied = pre
                     .instance
@@ -571,12 +650,7 @@ impl Sessions {
                     if !core::valid_id(source_id) {
                         return Err(Problem::Invalid);
                     }
-                    Some(
-                        self.catalog
-                            .sources
-                            .binary_search_by(|id| id.as_ref().cmp(source_id))
-                            .map_err(|_| Problem::NotFound)?,
-                    )
+                    Some(self.catalog.source(source_id).ok_or(Problem::NotFound)?)
                 } else {
                     None
                 };
@@ -584,7 +658,7 @@ impl Sessions {
                     user,
                     controller,
                     id,
-                    extra,
+                    extra.map(SourceRef::scope),
                     self.receipt(controller, key).is_some(),
                 )?;
                 let revision = pre.revision.as_deref().ok_or(Problem::Precondition)?;
@@ -751,7 +825,7 @@ impl Sessions {
 }
 
 impl Command {
-    fn edit(&self, source: Option<usize>) -> Result<Option<Edit<'_>>, Problem> {
+    fn edit<'a>(&'a self, source: Option<&'a SourceRef>) -> Result<Option<Edit<'a>>, Problem> {
         fn id(value: &str) -> Result<&str, Problem> {
             if core::valid_id(value) {
                 Ok(value)
@@ -1038,7 +1112,7 @@ pub(super) fn capabilities(state: &State, bearer: &Secret) -> Result<CapabilityS
                     &user,
                     References {
                         target: index,
-                        sources: 0,
+                        sources: SourceScopes::default(),
                     },
                     None,
                     false,
@@ -1057,4 +1131,109 @@ pub(super) fn capabilities(state: &State, bearer: &Secret) -> Result<CapabilityS
             .as_ref()
             .map(|library| library.capability(&user)),
     })
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    #[test]
+    fn catalog_order_pins_instance_identity_and_last_acl_bit() {
+        let ids: Vec<_> = (0..MAX_SOURCE_SCOPES)
+            .rev()
+            .map(|i| format!("source{i:03}"))
+            .collect();
+        let names: Vec<_> = ids.iter().map(String::as_str).collect();
+        let catalog = SessionCatalog::new(&[], &names).unwrap();
+        let other = SessionCatalog::new(&[], &names).unwrap();
+        let source = catalog.source("source127").unwrap();
+        assert_eq!(source.scope(), SourceScope(127));
+        assert!(source.same(catalog.source_for_scope(source.scope()).unwrap()));
+        assert!(!source.same(other.source_for_scope(source.scope()).unwrap()));
+        let mut scopes = SourceScopes::default();
+        scopes.insert(source.scope());
+        assert_eq!(scopes.indices().collect::<Vec<_>>(), [127]);
+        assert!(scopes.includes(scopes));
+        assert!(!SourceScopes::default().includes(scopes));
+    }
+
+    #[test]
+    fn queue_pins_do_not_grow_rows_or_retain_removed_entries() {
+        use std::mem::size_of;
+
+        assert_eq!(size_of::<SourceRef>(), size_of::<usize>());
+        assert_eq!(size_of::<core::Entry>(), size_of::<(String, usize)>());
+        assert_eq!(size_of::<SourceScopes>(), size_of::<u128>());
+        let catalog = SessionCatalog::new(&[], &["synthetic-source"]).unwrap();
+        let source = catalog.source("synthetic-source").unwrap();
+        let mut queue = Vec::with_capacity(core::MAX_QUEUE * core::MAX_SESSIONS);
+        for _ in 0..core::MAX_QUEUE * core::MAX_SESSIONS {
+            queue.push(core::Entry {
+                id: String::new(),
+                source: source.clone(),
+            });
+        }
+        assert_eq!(Arc::strong_count(&source.0), 1 + queue.len());
+        let mut scopes = SourceScopes::default();
+        scopes.insert(source.scope());
+        drop(queue);
+        assert_eq!(Arc::strong_count(&source.0), 1);
+        assert!(scopes.includes(scopes));
+        println!(
+            "entry={} B identity={} B queue cap={} B scope mask={} B",
+            size_of::<core::Entry>(),
+            size_of::<SourceIdentity>(),
+            core::MAX_QUEUE * core::MAX_SESSIONS * size_of::<core::Entry>(),
+            size_of::<SourceScopes>()
+        );
+    }
+
+    #[test]
+    #[ignore = "manual constrained release-mode queue lock measurement"]
+    fn full_queue_scope_and_pin_lock_cost() {
+        use std::{hint::black_box, sync::Mutex};
+
+        const ITERATIONS: u32 = 200_000;
+        let catalog = SessionCatalog::new(&[], &["synthetic-source"]).unwrap();
+        let source = catalog.source("synthetic-source").unwrap();
+        let rows = Mutex::new(
+            (0..core::MAX_QUEUE)
+                .map(|_| core::Entry {
+                    id: String::new(),
+                    source: source.clone(),
+                })
+                .collect::<Vec<_>>(),
+        );
+        let old_rows = Mutex::new(
+            (0..core::MAX_QUEUE)
+                .map(|_| (String::new(), 0usize))
+                .collect::<Vec<_>>(),
+        );
+        let start = Instant::now();
+        for _ in 0..ITERATIONS {
+            let queue = old_rows.lock().unwrap();
+            let bits = queue
+                .iter()
+                .fold(0u128, |bits, entry| bits | (1 << entry.1));
+            black_box(bits);
+            black_box(queue[0].1);
+        }
+        let old = start.elapsed() / ITERATIONS;
+        let start = Instant::now();
+        for _ in 0..ITERATIONS {
+            let queue = rows.lock().unwrap();
+            let scopes = queue
+                .iter()
+                .fold(SourceScopes::default(), |mut scopes, entry| {
+                    scopes.insert(entry.source.scope());
+                    scopes
+                });
+            black_box(scopes);
+            black_box(queue[0].source.clone());
+        }
+        let pinned = start.elapsed() / ITERATIONS;
+        println!(
+            "128-row mask + one copy/clone/drop, uncontended lock: index={old:?} pin={pinned:?}"
+        );
+    }
 }
