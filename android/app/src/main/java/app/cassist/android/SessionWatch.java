@@ -28,10 +28,12 @@ final class SessionWatch {
     record Entry(String id, String source) {}
     record Detail(String state, String active, List<Entry> queue, Long seconds, long observedUntil,
                   String sessionId, String revision, boolean controlAllowed) {}
+    record Presentation(boolean live, QueueCommand.WriteState queueWrites) {}
     interface Consumer {
         String sessions(List<String> visible) throws IOException;
         void detail(Detail snapshot) throws IOException;
         default void published() throws IOException {}
+        default void commandSettled() {}
     }
     static final class End extends IOException {
         private static final long serialVersionUID = 1L;
@@ -52,7 +54,7 @@ final class SessionWatch {
     private final LibraryBrowse library = new LibraryBrowse(new LibraryBrowse.Transport() {
         @Override public CompletableFuture<Map<String, Object>> send(LibraryBrowse.Request request) { return browse(request); }
         @Override public void cancel() { cancelBrowse(); }
-    }, this::libraryLeaseLive);
+    }, this::leaseLive);
     private boolean libraryReady;
     private volatile boolean retired;
     private boolean commandsAvailable, commandsReady;
@@ -75,7 +77,12 @@ final class SessionWatch {
     }
 
     LibraryBrowse library() { return library; }
-    private boolean libraryLeaseLive() { return !retired && socket.isOpen() && live.getAsBoolean(); }
+    boolean leaseLive() { return !retired && socket.isOpen() && live.getAsBoolean(); }
+    Presentation presentation() {
+        synchronized (transmit) {
+            return new Presentation(leaseLive(), commandGuard.writeState());
+        }
+    }
     CompletableFuture<Boolean> libraryAvailability() { return libraryAvailability.thenApply(available -> available); }
     private static final class Watch {
         final String id, session;
@@ -101,12 +108,20 @@ final class SessionWatch {
         finally { shutdown(); }
     }
 
+    /** Commit retirement and the possible-send outcome without calling external code. */
+    void fence() {
+        synchronized (transmit) {
+            retired = true;
+            if (pending != null && pending.command != null) commandGuard.settle(commandLease, pending.sent);
+            commandGuard.retire(commandLease);
+        }
+    }
+
     void shutdown() {
         Pending old;
         synchronized (transmit) {
-            retired = true; old = pending; pending = null; currentDetail = null;
-            if (old != null && old.command != null) commandGuard.settle(commandLease, old.sent);
-            commandGuard.retire(commandLease);
+            fence();
+            old = pending; pending = null; currentDetail = null;
         }
         socket.close();
         library.close();
@@ -203,7 +218,11 @@ final class SessionWatch {
                         pending = null; job.expiry.cancel(false); commandGuard.settle(commandLease, false);
                     } else job.sent = true;
                 }
-                if (!job.sent) { job.outcome.complete(QueueCommand.UNSENT); return; }
+                if (!job.sent) {
+                    if (consumer != null) consumer.commandSettled();
+                    job.outcome.complete(QueueCommand.UNSENT);
+                    return;
+                }
                 try { sendRequest(job.id, "session.command", body); }
                 catch (IOException failure) { socket.close(); }
             });
@@ -263,14 +282,18 @@ final class SessionWatch {
                 outcome = error == null ? QueueCommand.receipt(body, job.command.sessionId()) : new QueueCommand.Outcome("rejected", error.code);
                 // Historical receipt never changes the snapshot. Require a changed detail or explicit refresh.
                 if (currentDetail != null && currentDetail.revision().equals(job.command.revision())) blockedRevision = currentDetail.revision();
-                commandGuard.settle(commandLease, outcome.equals(QueueCommand.UNKNOWN));
+                boolean uncertain = outcome.equals(QueueCommand.UNKNOWN);
+                // Socket close happens outside transmit. Fence presentation before settling.
+                if (uncertain) retired = true;
+                commandGuard.settle(commandLease, uncertain);
             }
             pending = null;
             job.expiry.cancel(false);
         }
         if (outcome != null) {
-            job.outcome.complete(outcome);
             if (outcome.equals(QueueCommand.UNKNOWN)) socket.close();
+            if (consumer != null) consumer.commandSettled();
+            job.outcome.complete(outcome);
             return;
         }
         if (job.cancelled) return;
