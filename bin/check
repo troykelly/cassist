@@ -46,6 +46,7 @@ bash -n api/app-wire/tests/check
 api/app-wire/tests/check
 android/check-routing
 android/check-watch
+android/check-simulation
 
 # Node treats a file with no registered tests as a passing file-level test.
 # Require a successful per-file test summary with real passes from each suite.

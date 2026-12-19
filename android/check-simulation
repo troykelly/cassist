@@ -1,0 +1,27 @@
+#!/usr/bin/env sh
+set -eu
+cd "$(dirname "$0")"
+build=$(mktemp -d /tmp/cassist-simulation.XXXXXXXX)
+case "$build" in /tmp/cassist-simulation.????????) ;; *) exit 1 ;; esac
+[ "$(realpath -- "$build")" = "$build" ]
+trap 'rm -rf -- "${build:?}"' EXIT
+trap 'exit 1' HUP INT TERM
+mkdir "$build/domain" "$build/tests"
+javac --release 17 -encoding UTF-8 -Xlint:all -Werror -d "$build/domain" \
+    app/src/main/java/app/cassist/android/SimulatedWorkspace.java
+# Audit production bytecode dependencies independently of the test classes.
+# This is a regression fence, not a sandbox: no reflection, I/O, platform,
+# networking, security, live controller, transport or credential API links.
+jdeps -verbose:class -filter:none "$build/domain" > "$build/dependencies"
+python3 - "$build/dependencies" <<'PY'
+import re, sys
+from pathlib import Path
+allowed = re.compile(r"(?:app\.cassist\.android\.SimulatedWorkspace(?:\$[\w]+)?|java\.lang\.(?:Object|AutoCloseable|String|Record|Enum|IllegalArgumentException|IllegalStateException|Class|RuntimeException|Throwable|invoke\.(?:MethodHandles(?:\$Lookup)?|TypeDescriptor|MethodHandle)|runtime\.ObjectMethods)|java\.util\.(?:List|ArrayList|Collection|Collections))\Z")
+edges = [line.split()[2] for line in Path(sys.argv[1]).read_text().splitlines()
+         if line.startswith("   ") and " -> " in line]
+if not edges or any(not allowed.fullmatch(edge) for edge in edges):
+    raise SystemExit("Unexpected simulation bytecode dependencies: " + repr(sorted(set(edge for edge in edges if not allowed.fullmatch(edge)))))
+PY
+javac --release 17 -encoding UTF-8 -Xlint:all -Werror -cp "$build/domain" -d "$build/tests" \
+    simulation-tests/SimulatedWorkspaceTest.java
+java -cp "$build/domain:$build/tests" app.cassist.android.SimulatedWorkspaceTest
