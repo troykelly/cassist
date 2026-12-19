@@ -11,17 +11,23 @@ See the [identity contract](../../docs/identity-contract.md) and the existing
 
 ## Proof and ownership
 
-Use the same authoritative SQLite database for replay and sessions. Each HTTP
-callback gets a separate, single-use `bindCompletion` adapter. It wraps the
-existing sealed transaction's private replay claim and captures the exact
+Use the same authoritative SQLite database for replay and sessions. The trusted
+installer fixes the verifier factory at authority construction. Only that
+installer calls `bindCompletion` with its private request context and staging
+ports. The resulting single-use callback takes only a target and browser
+binding; neither HTTP request data nor callback results can select or supply
+the verifier, replay port or identity. The factory creates the request-local
+ports using the same fixed OIDC client and private replay primary. The adapter
+wraps the sealed transaction's replay claim and captures the exact
 immutable `(retireAt, tag)` only after definite acknowledgment. It must invoke
 the trusted OIDC verifier with that exact wrapped claim. A replay burn alone is
 not identity proof. Only the verified identity returned by that invocation,
 with the approved installer scope, can produce an opaque module-private witness.
 The witness is not a serializable receipt; the originating authority alone can
 issue from it, with the same context and browser. It is consumed before any
-await, even on invalid credentials, expiry or a storage fault. Do not allow an
-alternate caller to supply the trusted verifier, replay port or identity.
+await, even on invalid credentials, expiry or a storage fault. This is a
+trusted composition boundary, not isolation from code with installer or direct
+SQLite access.
 
 The final transaction checks the pinned profile, finite issuance capacity,
 exact replay burn, absolute deadline on the SQLite clock, and absence of a
@@ -34,8 +40,10 @@ not spend a slot. A write may have committed when acknowledgment is uncertain;
 that session still consumes its slot. Never retry or recover an identifier from
 the row. The HTTP composition passes the private witness through `issueSession`
 and emits a cookie only after definite commit and fresh clocks. It persists no
-provider code, token or raw cookie, only the matching opaque subject while
-locally active. The scope tuple is pinned separately; it does not link accounts
+provider code, token or raw cookie. It stores the matching opaque subject and
+browser digest until exact logout or explicit expiry scrub clears them, or an
+explicit prune deletes the due row. Expiry only denies use; it does not erase data, and an idle
+database can retain expired rows indefinitely. The scope tuple is pinned separately; it does not link accounts
 across RP groups, issuers or environments or infer a tenant or role.
 
 An independently random 32-byte bearer and browser binding are checked by
@@ -66,12 +74,19 @@ expired history, `EXISTS` stops at the first live row, and revoked rows are not
 in this partial index. Uniqueness conflicts use keyed lookups rather than a
 history scan. The fixture checks the actual insert plan with retained expired
 and revoked rows. This bounds candidate examination, not SQLite page reads or
-virtual machine steps. An explicit owner prune selects at most four due rows by a covering
+virtual machine steps. Explicit `scrubExpired` selects at most four active
+expired rows through a partial covering `(expires_at,digest)` index and clears
+their subject and browser fields; it preserves the completion witness. An
+explicit owner prune selects at most four due rows by a covering
 `(purge_at,digest)` range, then deletes by key. It retains completed rows until
 both the replay retirement time and session expiry have passed. SQL reads and
 writes here describe local statement behavior, not hosted billable row meters;
-index mutations and physical page retention are separate. A bound on rows is
-not a bound on SQLite allocated file bytes. No timers, periodic cleanup, idle
+index mutations and physical page retention are separate. Scrub updates at
+most four rows and removes their active index entries; repeated scrub does not
+mutate already scrubbed rows. A bound on rows is
+not a bound on SQLite allocated file bytes. An eventual qualified adapter can
+call bounded scrub and prune after an admitted event with separately reserved
+capacity; that cannot guarantee erasure in inactivity. No timers, periodic cleanup, idle
 queries, tenant RPC, account API or new network calls.
 
 The trusted epoch/clock must not roll back across restore, suspension or
@@ -81,7 +96,8 @@ that an uncertain operation did not commit. Keep reserve, retention and
 emergency shutdown independent; the local proof is not a production budget.
 Before activation, qualify installer capability ownership and ingress, exact
 Identity registration, a hosted primary/cancellation/settling and restore
-fence, bounded physical retention and operation reservations, browser behavior,
+fence, a proven retention deadline and physical erasure policy including idle
+storage, SQLite pages and backups, operation reservations, browser behavior,
 and provider/tenant revocation. No hosted D1/DO claims are made by this fixture.
 
 Run the fast offline `node --test --test-forbid-only cloud/customer/portal-session.test.mjs`.

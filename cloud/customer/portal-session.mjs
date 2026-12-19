@@ -40,6 +40,7 @@ CREATE TABLE portal_session (
   UNIQUE(retire_at,tag)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX portal_session_due ON portal_session(purge_at,digest);
+CREATE INDEX portal_session_expiry ON portal_session(expires_at,digest) WHERE browser IS NOT NULL;
 CREATE INDEX portal_session_browser ON portal_session(browser,expires_at) WHERE browser IS NOT NULL;`;
 
 const query = (db,sql,...args) => db.prepare(sql).all(...args);
@@ -81,6 +82,10 @@ const statusSql = `SELECT expires_at FROM portal_session WHERE digest=? AND brow
  AND ${current} AND ${live}`;
 const logoutSql = `UPDATE portal_session SET browser=NULL,subject=NULL WHERE digest=? AND browser=?
  AND expires_at>${primary} AND ${current} AND ${live} RETURNING 1 AS revoked`;
+const scrubSql = `UPDATE portal_session SET browser=NULL,subject=NULL WHERE digest IN (
+ SELECT digest FROM portal_session INDEXED BY portal_session_expiry WHERE browser IS NOT NULL AND expires_at<=?
+ ORDER BY expires_at,digest LIMIT 4
+ ) AND ${current} AND ${live} RETURNING 1 AS scrubbed`;
 const pruneSql = `DELETE FROM portal_session WHERE digest IN (
  SELECT digest FROM portal_session WHERE purge_at<=? ORDER BY purge_at,digest LIMIT 4
  ) AND ${current} AND ${live} RETURNING 1 AS purged`;
@@ -89,13 +94,13 @@ const fromTag = s => Uint8Array.from(atob(s.replaceAll('-','+').replaceAll('_','
 const digest = async (purpose, value) => new Uint8Array(await crypto.subtle.digest('SHA-256',encoder.encode(`cassist:portal-local:v1:${purpose}:${value}`)));
 const ack = (rows,key) => rows.length === 1 && Object.keys(rows[0]).length === 1 && rows[0][key] === 1;
 
-// claim and verify are trusted installer ports, fixed at bind time. The real
-// verifier must compose sealed transaction take with OIDC completion and only
-// return the verified identity. claim is the existing one-use replay authority
-// on this SAME primary. Neither callback nor witness claims are public inputs.
-export function bindLocalPortalSessions(db, input, {clock}) {
+// Install the trusted verifier factory once. Its request-local claim and verify
+// ports must compose the same-primary replay, seal and configured OIDC core.
+// Only the private installer may supply the request scope to bindCompletion;
+// the returned single-use callback takes untrusted URL/browser data, not ports.
+export function bindLocalPortalSessions(db, input, {clock, prepareCompletion}) {
   const p = profile(input);
-  if (typeof clock!=='function') throw TypeError('missing trusted local session clock');
+  if (![clock,prepareCompletion].every(fn=>typeof fn==='function')) throw TypeError('missing trusted local session ports');
   const witnesses = new WeakMap();
   let lastWall=0,lastElapsed=0,fault=false;
   function sample(context) {
@@ -118,7 +123,8 @@ export function bindLocalPortalSessions(db, input, {clock}) {
     if (!time(context?.deadline) || !tick(context?.elapsedDeadline) || !(context?.signal instanceof AbortSignal)) return null;
     return Object.freeze({signal:context.signal,deadline:context.deadline,elapsedDeadline:context.elapsedDeadline});
   }
-  function bindCompletion(context,{claim,verify}) {
+  function bindCompletion(context,requestScope) {
+    const {claim,verify}=prepareCompletion(requestScope,context);
     if (![claim,verify].every(fn=>typeof fn==='function')) throw TypeError('missing trusted completion ports');
     let used=false;
     return async (target,browser)=>{
@@ -193,16 +199,17 @@ export function bindLocalPortalSessions(db, input, {clock}) {
         rows[0].expires_at>after.wall+p.skewMs : ack(rows,'revoked'));
     } catch { return false; }
   }
-  function prune(context) {
+  function retire(action,context) {
     try {
       const guard=deadline(context), point=guard && sample(guard), bounds=point && interval(guard,point);
       if (!bounds) return null;
       // Never reclaim on a supplied clock alone. The conservative lower bound
       // is no later than the primary clock under the verified skew contract.
-      const rows=query(db,pruneSql,bounds[0],p.pin,...bounds);
-      return sample(guard) && rows.length<=4 && rows.every(row=>row.purged===1)?rows.length:null;
+      const rows=query(db,action==='scrubbed'?scrubSql:pruneSql,bounds[0],p.pin,...bounds);
+      return sample(guard) && rows.length<=4 && rows.every(row=>Object.keys(row).length===1 && row[action]===1)?rows.length:null;
     } catch { return null; }
   }
   return Object.freeze({bindCompletion,issue,localStatus:(input,context)=>local('status',input,context),
-    localLogout:(input,context)=>local('logout',input,context),prune});
+    localLogout:(input,context)=>local('logout',input,context),scrubExpired:context=>retire('scrubbed',context),
+    prune:context=>retire('purged',context)});
 }

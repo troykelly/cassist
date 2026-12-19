@@ -12,6 +12,7 @@ const scope={localQualification:true,epoch:'fixture',environment:'test',group:'p
   clientId:'portal',redirect:'https://portal.invalid/_auth/callback',ttlMs:1000,skewMs:2,issueSlots:8};
 const identity={environment:scope.environment,group:scope.group,issuer:scope.issuer,subject:'synthetic'};
 const marker=n=>({tag:id(n),expiresAt:baseline+100,retireAt:baseline+200});
+const prepareCompletion=({m,accepted,claim,skip})=>({claim,verify:async ({claim})=>skip||await claim(m)?accepted:null});
 function fixture(t,options={}) {
   const db=new DatabaseSync(':memory:');t.after(()=>db.close());
   db.exec(replaySchema);
@@ -20,13 +21,13 @@ function fixture(t,options={}) {
   const input={...scope,...options};
   assert.ok(provisionLocalPortalSessions(db,input));
   const clock=()=>({epoch,wall:ms,elapsed:Math.max(0,ms-baseline)});
-  const open=(config=input,port=clock)=>bindLocalPortalSessions(db,config,{clock:port});
+  const open=(config=input,port=clock)=>bindLocalPortalSessions(db,config,{clock:port,prepareCompletion});
   const owner=open();
   function context(signal=new AbortController().signal){return {signal,deadline:ms+1000,elapsedDeadline:ms-baseline+1000};}
   function burn(m){db.prepare('INSERT INTO login_replay VALUES (?,?)').run(m.retireAt,Buffer.from(m.tag,'base64url'));}
   function complete(m,opts={}) {
     const {accepted=identity, claim=async()=>true, ctx=context(), binding=browser, authority=owner, skip=false}=opts;
-    const run=authority.bindCompletion(ctx,{claim,verify:async ({claim})=>skip||await claim(m)?accepted:null});
+    const run=authority.bindCompletion(ctx,{m,accepted,claim,skip});
     return {run:()=>run(scope.redirect+'?synthetic',binding),ctx};
   }
   async function issue(n, creds=credentials, opts={}) {
@@ -98,7 +99,7 @@ test('primary skew, epoch movement and ambiguous commit fail closed without retr
   const db={get isTransaction(){return f.db.isTransaction;},prepare:(...args)=>f.db.prepare(...args),exec(sql){
     f.db.exec(sql);if(sql==='COMMIT') throw Error('synthetic lost acknowledgment');
   }};
-  const alternate=bindLocalPortalSessions(db,f.input,{clock:()=>({epoch:scope.epoch,wall:baseline,elapsed:0})});
+  const alternate=bindLocalPortalSessions(db,f.input,{prepareCompletion,clock:()=>({epoch:scope.epoch,wall:baseline,elapsed:0})});
   const pending=f.complete(m,{authority:alternate});
   const owned=await pending.run();assert.equal(await alternate.issue(owned,p,pending.ctx),false);
   assert.equal(await alternate.issue(owned,p,pending.ctx),false);assert.equal(f.remaining(),7);
@@ -136,7 +137,7 @@ test('slot update failure rolls back the inserted session and a late commit ackn
   const db={get isTransaction(){return f.db.isTransaction;},prepare:(...args)=>f.db.prepare(...args),exec(sql){
     f.db.exec(sql);if(sql==='COMMIT') f.move(100);
   }};
-  const alternate=bindLocalPortalSessions(db,f.input,{clock:()=>({epoch:scope.epoch,
+  const alternate=bindLocalPortalSessions(db,f.input,{prepareCompletion,clock:()=>({epoch:scope.epoch,
     wall:Math.round(f.db.prepare("SELECT unixepoch('subsec') AS t").get().t*1000), elapsed:0})});
   const m=marker(2);f.burn(m);
   const c=f.complete(m,{authority:alternate}), witness=await c.run();
@@ -163,7 +164,7 @@ test('actual issue plan uses exact burn and expiry range; expired/revoked browse
       return stmt.all(...args);
     }};
   }};
-  const alternate=bindLocalPortalSessions(db,f.input,{clock:()=>({epoch:scope.epoch,wall:baseline,elapsed:0})});
+  const alternate=bindLocalPortalSessions(db,f.input,{prepareCompletion,clock:()=>({epoch:scope.epoch,wall:baseline,elapsed:0})});
   const m=marker(1);f.burn(m);
   const c=f.complete(m,{authority:alternate}), witness=await c.run();
   assert.ok(await alternate.issue(witness,{...credentials,expiresAt:baseline+1000},c.ctx));
@@ -176,4 +177,33 @@ test('actual issue plan uses exact burn and expiry range; expired/revoked browse
   assert.ok(await f.issue(2,{...credentials,sessionId:id(250)}));
   assert.equal(await alternate.localStatus(credentials,f.context()),false);
   assert.ok(await alternate.localStatus({...credentials,sessionId:id(250)},f.context()));
+});
+
+test('expiry scrubs four active rows without removing later completion witnesses',async t=>{
+  const f=fixture(t);
+  assert.equal(f.owner.scrubExpired(f.context()),0);
+  for(let i=1;i<=5;i++) {
+    // Retention outlives the synthetic short session. Use the actual durable
+    // issuance path with a fresh authenticated marker for each browser.
+    const m={...marker(i),expiresAt:baseline+1500,retireAt:baseline+2000}, creds={browser:id(150+i),sessionId:id(160+i)};
+    f.burn(m);const c=f.complete(m,{binding:creds.browser});
+    assert.ok(await f.owner.issue(await c.run(),{...creds,expiresAt:baseline+1000},c.ctx));
+  }
+  assert.equal(f.owner.scrubExpired(f.context()),0);
+  f.move(1002);
+  assert.equal(f.owner.scrubExpired(f.context()),4);
+  assert.equal(f.owner.scrubExpired(f.context()),1);
+  assert.equal(f.owner.scrubExpired(f.context()),0);
+  assert.equal(f.owner.prune(f.context()),0);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM portal_session WHERE browser IS NULL AND subject IS NULL').get().n,5);
+  const replay=f.complete({...marker(1),expiresAt:baseline+1500,retireAt:baseline+2000});
+  assert.equal(await f.owner.issue(await replay.run(),{...credentials,expiresAt:baseline+1900},replay.ctx),false);
+  assert.equal(f.remaining(),3);
+  const plan=f.db.prepare(`EXPLAIN QUERY PLAN SELECT digest FROM portal_session INDEXED BY portal_session_expiry
+    WHERE browser IS NOT NULL AND expires_at<=? ORDER BY expires_at,digest LIMIT 4`).all(baseline);
+  assert.ok(plan.some(row=>row.detail.includes('INDEX portal_session_expiry')),JSON.stringify(plan));
+  f.move(2002);
+  assert.equal(f.owner.prune(f.context()),4);
+  assert.equal(f.owner.prune(f.context()),1);
+  assert.equal(f.remaining(),3);
 });
