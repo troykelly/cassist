@@ -31,6 +31,10 @@ Keep media descriptors extensible for audio/video tracks, time bases, A/V sync,
 codec initialization, keyframes, container headers and negotiated transcoding.
 Keep source request headers private and separate from receiver response headers.
 
+Apply the [programme and track decision](video-readiness.md) to audio changes
+now. Preserve sample accuracy without making an audio block the clock for every
+track. Video execution and device qualification remain outside the Audio MVP.
+
 ## Synchronisation is a release requirement
 
 Target sample accuracy. Estimate each sink's presentation offset and drift against

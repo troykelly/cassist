@@ -22,6 +22,9 @@ This scaffold contains no product: do not add demo implementations to fill gaps.
 - Prefer applicable RFCs, platform APIs and measured evidence. Review every change
   for reliability, CPU cycles, allocations, retained bytes and network overhead.
   Explain non-applicability. Never trade correctness or sync for a benchmark.
+- Apply the [Audio MVP review gate](docs/video-readiness.md#audio-mvp-review-gate)
+  to media changes. Record evidence or exclusions in the PR. Preserve future
+  video support without adding a video runtime to audio-only paths.
 - All media runs through the engine. Never route playback through cassist cloud.
   The only [asset exceptions](docs/remote-browse.md) are protected proxy/cache
   of engine-derived artwork for paid remote browse and, when video launches,
