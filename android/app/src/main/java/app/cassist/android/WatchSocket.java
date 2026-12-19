@@ -110,9 +110,36 @@ final class WatchSocket implements AutoCloseable {
         ScheduledFuture<?> timeout = expireAfter(ConnectionRoutePolicy.PROBE_MS);
         try {
             bound.connect(new InetSocketAddress(address, port), 3_000);
-            SSLContext context = SSLContext.getInstance("TLS");
-            context.init(null, new X509TrustManager[]{new Pin(pin)}, RANDOM);
-            tls = (SSLSocket) context.getSocketFactory().createSocket(bound, host, port, true);
+            tls = verifiedTls(bound, host, port, pin);
+            timeout.cancel(false);
+            verified.accept();
+            if (closed) throw new IOException("Socket cancelled");
+            timeout = expireAfter(ConnectionRoutePolicy.SETUP_MS);
+            input = new BufferedInputStream(tls.getInputStream(), 4096);
+            output = tls.getOutputStream();
+            byte[] nonce = new byte[16];
+            RANDOM.nextBytes(nonce);
+            String key = Base64.getEncoder().encodeToString(nonce);
+            output.write(("GET /v1/app HTTP/1.1\r\nHost: " + authority + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                    + "Sec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: " + SUBPROTOCOL
+                     + "\r\nCassist-Session-Watch: 1\r\nCassist-Session-Commands: 1\r\n"
+                     + (offerAudioDetail ? "Cassist-Library-Audio-Detail: 1\r\n" : "")
+                     + "Authorization: Bearer " + bearer + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+            output.flush();
+            return accept(key, offerAudioDetail);
+        } catch (IOException | GeneralSecurityException | RuntimeException bad) {
+            close();
+            throw bad;
+        } finally { timeout.cancel(false); }
+    }
+
+    /** Fresh handshake on an already connected, caller-owned socket. No application bytes. */
+    static SSLSocket verifiedTls(Socket bound, String host, int port, String pin)
+            throws IOException, GeneralSecurityException {
+        SSLContext context = SSLContext.getInstance("TLS");
+        context.init(null, new X509TrustManager[]{new Pin(pin)}, RANDOM);
+        SSLSocket tls = (SSLSocket) context.getSocketFactory().createSocket(bound, host, port, true);
+        try {
             SSLParameters params = tls.getSSLParameters();
             params.setEndpointIdentificationAlgorithm("HTTPS");
             List<String> protocols = new ArrayList<>();
@@ -136,26 +163,11 @@ final class WatchSocket implements AutoCloseable {
                         && InetAddress.getByName(host).equals(InetAddress.getByName(name))) matched = true;
             }
             if (!matched) throw new javax.net.ssl.SSLPeerUnverifiedException("Engine SAN mismatch");
-            timeout.cancel(false);
-            verified.accept();
-            if (closed) throw new IOException("Socket cancelled");
-            timeout = expireAfter(ConnectionRoutePolicy.SETUP_MS);
-            input = new BufferedInputStream(tls.getInputStream(), 4096);
-            output = tls.getOutputStream();
-            byte[] nonce = new byte[16];
-            RANDOM.nextBytes(nonce);
-            String key = Base64.getEncoder().encodeToString(nonce);
-            output.write(("GET /v1/app HTTP/1.1\r\nHost: " + authority + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                    + "Sec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: " + SUBPROTOCOL
-                     + "\r\nCassist-Session-Watch: 1\r\nCassist-Session-Commands: 1\r\n"
-                     + (offerAudioDetail ? "Cassist-Library-Audio-Detail: 1\r\n" : "")
-                     + "Authorization: Bearer " + bearer + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
-            output.flush();
-             return accept(key, offerAudioDetail);
+            return tls;
         } catch (IOException | GeneralSecurityException | RuntimeException bad) {
-            close();
+            try { tls.close(); } catch (IOException ignored) {}
             throw bad;
-        } finally { timeout.cancel(false); }
+        }
     }
 
     private boolean accept(String key, boolean offerAudioDetail) throws IOException, GeneralSecurityException {
