@@ -456,6 +456,11 @@ final class DirectLocalSession implements AutoCloseable {
                 active.watch.leaseLive() && route.ready(active.lease) ? active : null;
     }
 
+    /** Presentation-lane fence: the terminal mailbox may not yet have drained. */
+    boolean isLibraryLive(LibraryView observed) { return liveLibrary(observed) != null; }
+
+    synchronized LibraryEvent libraryStatus() { return libraryOnly ? libraryEvent() : null; }
+
     private <T> CompletableFuture<T> browseAttempt(Attempt active, Function<LibraryBrowse, CompletableFuture<T>> request) {
         if (active == null || !active.browse) return unavailable();
         var library = active.watch.library();

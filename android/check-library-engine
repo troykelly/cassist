@@ -16,7 +16,7 @@ trap 'exit 1' HUP INT TERM
 src="$repo/android/app/src/main/java/app/cassist/android"
 javac --release 17 -encoding UTF-8 -Xlint:all -Werror -d "$build" \
     "$src/WatchSocket.java" "$src/WatchJson.java" "$src/SessionWatch.java" "$src/LibraryBrowse.java" "$src/QueueCommand.java" \
-    "$src/ConnectionRoutePolicy.java" "$src/DirectLocalSession.java" "$src/SelectionEvents.java" "$src/PairingClient.java" "$src/LocalOrigin.java" \
+    "$src/ConnectionRoutePolicy.java" "$src/DirectLocalSession.java" "$src/SelectionEvents.java" "$src/PairingClient.java" "$src/LocalOrigin.java" "$src/ForegroundLibrary.java" \
     "$repo/android/watch-tests/engine/EngineLibraryTest.java" "$repo/android/watch-tests/engine/EngineCommandsTest.java" \
     "$repo/android/watch-tests/engine/EngineDetailTest.java" "$repo/android/watch-tests/engine/EngineForegroundTest.java" \
     "$repo/android/watch-tests/engine/EngineForegroundBrowseTest.java"
