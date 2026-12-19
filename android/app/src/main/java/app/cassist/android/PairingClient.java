@@ -199,7 +199,7 @@ final class PairingClient implements AutoCloseable {
         if (code == 201 && !"application/json".equalsIgnoreCase(headers.get("content-type"))) throw new IOException("Invalid pairing type");
         int delay = 1;
         if (code == 429 || code == 503) {
-            String after = headers.getOrDefault("retry-after", "1");
+            String after = headers.getOrDefault("retry-after", "");
             if (!after.matches("[0-9]{1,6}")) throw new IOException("Invalid pairing retry hint");
             delay = Math.max(1, Math.min(60, Integer.parseInt(after)));
         }

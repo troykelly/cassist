@@ -107,13 +107,16 @@ public final class WatchLoopbackTest {
     }
 
     private void pairingTruncatedStatuses() throws Exception {
-        for (String status : List.of("403 Forbidden", "429 Too Many Requests", "503 Unavailable", "302 Found")) {
+        for (String status : List.of("403 Forbidden", "429 Too Many Requests", "503 Unavailable", "302 Found", "429 Missing Hint", "503 Malformed Hint")) {
             try (var listener = (SSLServerSocket) context.getServerSocketFactory().createServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))) {
                 listener.setSoTimeout(4000);
                 var peer = new FutureTask<Void>(() -> {
                     try (var socket = listener.accept()) {
                         pairingBody(socket);
-                        var response = ("HTTP/1.1 " + status + "\r\nRetry-After: 600");
+                        String response = "HTTP/1.1 " + status + "\r\n" +
+                                (status.endsWith("Missing Hint") ? "Content-Length: 0\r\n\r\n" :
+                                status.endsWith("Malformed Hint") ? "Retry-After: bad\r\nContent-Length: 0\r\n\r\n" :
+                                "Retry-After: 600");
                         socket.getOutputStream().write(response.getBytes(StandardCharsets.US_ASCII));
                         socket.getOutputStream().flush();
                     }
