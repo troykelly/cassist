@@ -609,10 +609,19 @@ fn supervisor_activation_boots_matching_child_and_restart_discards_authority() {
     use supervisor_boot::{activation, launch_inner};
     use tokio::{io::AsyncWriteExt, net::UnixStream};
 
+    // The post-link checker validates the exact release/deps harness and its
+    // sibling engine. Tie the existing Cargo spawn path to that layout without
+    // accepting any runtime executable override.
+    let harness = std::env::current_exe().unwrap().canonicalize().unwrap();
+    let deps = harness.parent().unwrap();
+    assert_eq!(deps.file_name().unwrap(), "deps");
+    let executable = std::path::Path::new(env!("CARGO_BIN_EXE_cassist-engine"));
+    let sibling = deps.parent().unwrap().join("cassist-engine");
+    assert!(executable.canonicalize().unwrap() == sibling);
+
     let rt = supervisor_runtime();
     let reservation = reserve();
     let address = reservation.local_addr().unwrap();
-    let executable = std::path::Path::new(env!("CARGO_BIN_EXE_cassist-engine"));
     let origin = format!("https://{address}");
     let (leaf, key) = keypair("127.0.0.1");
     let key = Zeroizing::new(key);

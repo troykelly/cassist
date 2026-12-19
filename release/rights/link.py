@@ -2,15 +2,20 @@
 """Run the existing CI release link once and inspect its private output."""
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import selectors
+import signal
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
+import time
 
 from release.rights.engine import RING, SOURCE, TARGETS
 
@@ -20,6 +25,9 @@ MAX_ARCHIVE = 64 * 1024 * 1024
 MAX_RECEIPT = 16 * 1024 * 1024
 MAX_MEMBERS = 512
 MEMBER = re.compile(rb"[A-Za-z0-9_][A-Za-z0-9_.+-]*\.o")
+ACTIVATION_TEST = "foreground::supervisor_activation_boots_matching_child_and_restart_discards_authority"
+RUNTIME_LIMIT = 8192
+RUNTIME_TIMEOUT = 120
 
 
 class Refused(ValueError):
@@ -75,6 +83,104 @@ def outputs(receipt, root, base, target):
     require(ring["linked_paths"] == [f"native={out}"] and
             ring["linked_libs"] == [f"static={CORE}", f"static={CORE}_test"])
     return executable, safe_path(out / f"lib{CORE}.a", out, (f"lib{CORE}.a",))
+
+
+def activation_harness(receipt, root, base, target, engine):
+    require(0 < len(receipt) <= MAX_RECEIPT)
+    engine_id = f"{(root / 'engine').as_uri().replace('file:', 'path+file:', 1)}#cassist-engine@0.0.0"
+    events = [json.loads(line) for line in receipt.splitlines()]
+    require([e.get("success") for e in events if e.get("reason") == "build-finished"] == [True])
+    executables = [e for e in events if e.get("reason") == "compiler-artifact" and
+                   (e.get("executable") is not None or e.get("package_id") == engine_id and
+                    e.get("target", {}).get("kind") in (["bin"], ["test"]))]
+    require(len(executables) == 2 and all(e.get("package_id") == engine_id for e in executables))
+    for kind in ("bin", "test"):
+        matches = [e for e in executables if e["target"]["kind"] == [kind]]
+        require(len(matches) == 1)
+        event = matches[0]
+        spec = event["target"]
+        require(spec["crate_types"] == ["bin"] and event["profile"]["opt_level"] == "3")
+        require(event["profile"]["test"] is (kind == "test") and event["fresh"] is (kind == "bin"))
+        if kind == "bin":
+            require(spec["name"] == "cassist-engine" and spec["src_path"] == str(root / "engine/src/main.rs") and
+                    event["executable"] == str(engine) and event["filenames"] == [str(engine)])
+        else:
+            require(spec["name"] == "lan_service" and spec["src_path"] == str(root / "engine/tests/lan_service.rs"))
+            name = Path(event["executable"]).name
+            require(re.fullmatch(r"lan_service-[0-9a-f]+", name) is not None)
+            harness = safe_path(event["executable"], base, (target, "release", "deps", name))
+            require(event["filenames"] == [str(harness)])
+    return harness
+
+
+def executable_snapshot(stream, path):
+    def identity(info):
+        require(stat.S_ISREG(info.st_mode) and bool(info.st_mode & stat.S_IXUSR) and
+                0 < info.st_size <= MAX_BINARY)
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    require(path.resolve(strict=True) == path)
+    initial = identity(os.fstat(stream.fileno()))
+    require(identity(path.lstat()) == initial)
+    stream.seek(0)
+    data = stream.read(MAX_BINARY + 1)
+    require(len(data) == initial[3] and identity(os.fstat(stream.fileno())) == initial and
+            identity(path.lstat()) == initial)
+    return initial, hashlib.sha256(data).hexdigest()
+
+
+def open_executable(path):
+    return os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+
+
+def runtime_pass(output):
+    require(re.fullmatch(rb"\s*running 1 test\n\.\n+test result: ok\. 1 passed; 0 failed; 0 ignored; "
+                         rb"0 measured; [0-9]+ filtered out; finished in [0-9]+\.[0-9]+s\s*", output) is not None)
+
+
+def process_group_exists(pid):
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def run_activation(harness, private):
+    start = time.monotonic()
+    deadline = start + RUNTIME_TIMEOUT
+    with subprocess.Popen([str(harness), "--exact", ACTIVATION_TEST, "--test-threads=1", "--format=terse"],
+                          cwd=private, env={"PATH": "/usr/bin:/bin", "HOME": str(private),
+                                            "TMPDIR": str(private), "LANG": "C", "LC_ALL": "C"},
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          start_new_session=True) as proc:
+        try:
+            output, errors = bytearray(), bytearray()
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ, output)
+                selector.register(proc.stderr, selectors.EVENT_READ, errors)
+                while selector.get_map():
+                    remaining = deadline - time.monotonic()
+                    require(remaining > 0)
+                    ready = selector.select(remaining)
+                    require(bool(ready))
+                    for key, _ in ready:
+                        data = os.read(key.fd, min(4096, RUNTIME_LIMIT + 1 - len(key.data)))
+                        if not data:
+                            selector.unregister(key.fileobj)
+                        else:
+                            key.data.extend(data)
+                            require(len(key.data) <= RUNTIME_LIMIT)
+            require(proc.wait(timeout=max(0, deadline - time.monotonic())) == 0 and not errors and
+                    not process_group_exists(proc.pid))
+            runtime_pass(output)
+        finally:
+            if process_group_exists(proc.pid):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+    return int((time.monotonic() - start) * 1000)
 
 
 def gnu_build_id(data, notes):
@@ -236,7 +342,10 @@ def ring_symbols(path, target):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", required=True, choices=TARGETS)
-    target = parser.parse_args().target
+    parser.add_argument("--native-activation", action="store_true")
+    parser.add_argument("--commit")
+    args = parser.parse_args()
+    target = args.target
     stage = "private build directory"
     try:
         root = Path.cwd().resolve()
@@ -246,18 +355,28 @@ def main():
         commit = git("rev-parse", "HEAD")
         require(re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", commit) is not None and
                 not git("status", "--porcelain"))
+        if args.native_activation:
+            stage = "exact native Linux activation inputs"
+            require(native_inputs(target, args.commit, commit, sys.platform, os.uname().machine))
+        else:
+            require(args.commit is None)
         stage = "private build directory"
-        with tempfile.TemporaryDirectory(prefix="cassist-link-", dir=os.environ["RUNNER_TEMP"]) as temp:
+        with tempfile.TemporaryDirectory(prefix="cassist-link-", dir=os.environ["RUNNER_TEMP"]) as temp, ExitStack() as held:
             base = Path(temp).resolve()
+            cargo_env = {**os.environ, "CARGO_TARGET_DIR": str(base)}
             stage = "locked Cargo release build"
             receipt = base / "cargo.jsonl"
             with receipt.open("xb") as stream:
                 subprocess.run(["cargo", "build", "--locked", "--offline", "--workspace", "--release",
                                 "--target", target, "--message-format=json"], stdout=stream,
                                stderr=subprocess.DEVNULL, check=True,
-                               env={**os.environ, "CARGO_TARGET_DIR": str(base)})
+                                env=cargo_env)
             stage = "Cargo output selection"
             exe, ar = outputs(read_bytes(receipt, MAX_RECEIPT), root, base, target)
+            if args.native_activation:
+                stage = "original release executable identity"
+                original = held.enter_context(open_executable(exe))
+                expected = executable_snapshot(original, exe)
             stage = "native executable header and dependencies"
             binary = read_bytes(exe, MAX_BINARY)
             needed, identifier = native(binary, target)
@@ -276,10 +395,44 @@ def main():
                         "ring_archive_sha256": hashlib.sha256(archived).hexdigest(), "ring_object_count": members,
                         "ring_ordered_object_hashes_sha256": digest, "ring_defined_symbol_count": symbols,
                         "declared_dynamic_library_count": needed}
+            if args.native_activation:
+                stage = "original release executable identity"
+                require(expected[1] == evidence["binary_sha256"] and executable_snapshot(original, exe) == expected)
+                stage = "locked Cargo activation harness compile"
+                test_receipt = base / "cargo-test.jsonl"
+                with test_receipt.open("xb") as stream:
+                    subprocess.run(["cargo", "test", "--locked", "--offline", "--release", "--target", target,
+                                    "--test", "lan_service", "--no-run", "--message-format=json"],
+                                   stdout=stream, stderr=subprocess.DEVNULL, check=True, env=cargo_env,
+                                   stdin=subprocess.DEVNULL)
+                stage = "fresh harness and unchanged release executable"
+                harness = activation_harness(read_bytes(test_receipt, MAX_RECEIPT), root, base, target, exe)
+                require(executable_snapshot(original, exe) == expected)
+                with open_executable(harness) as test:
+                    expected_test = executable_snapshot(test, harness)
+                    private = base / "runtime"
+                    private.mkdir(mode=0o700)
+                    stage = "exact checkout and executable continuity before activation"
+                    require(git("rev-parse", "HEAD") == commit and not git("status", "--porcelain"))
+                    require(executable_snapshot(original, exe) == expected and
+                            executable_snapshot(test, harness) == expected_test)
+                    stage = "bounded synthetic activation"
+                    elapsed = run_activation(harness, private)
+                    stage = "executable and checkout continuity after activation"
+                    require(executable_snapshot(original, exe) == expected and
+                            executable_snapshot(test, harness) == expected_test and
+                            git("rev-parse", "HEAD") == commit and not git("status", "--porcelain"))
+                evidence.update(scope="post-link-observation+synthetic-runtime", runtime_test=ACTIVATION_TEST,
+                                runtime_result="pass", runtime_exit_code=0, runtime_elapsed_ms=elapsed)
             stage = "private build cleanup"
         print(json.dumps(evidence, sort_keys=True))
     except (AttributeError, KeyError, TypeError, ValueError, OSError, struct.error, subprocess.SubprocessError):
         parser.exit(1, f"Post-link evidence refused for {target}: {stage}\n")
+
+
+def native_inputs(target, expected, commit, system, machine):
+    return (system == "linux" and machine == "x86_64" and target == "x86_64-unknown-linux-gnu" and
+            expected is not None and expected == commit.decode("ascii"))
 
 
 if __name__ == "__main__":

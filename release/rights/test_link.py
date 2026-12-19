@@ -6,7 +6,8 @@ import struct
 import tempfile
 import unittest
 
-from release.rights.link import CORE, RING, SOURCE, Refused, archive, gnu_build_id, native, outputs
+from release.rights.link import (CORE, RING, SOURCE, Refused, activation_harness, archive, executable_snapshot,
+                                 gnu_build_id, native, native_inputs, open_executable, outputs, runtime_pass)
 
 GNU = "aarch64-unknown-linux-gnu"
 DARWIN = "x86_64-apple-darwin"
@@ -153,3 +154,74 @@ class ReceiptTests(unittest.TestCase):
             ar.symlink_to(exe)
             with self.assertRaises(Refused):
                 outputs(encode(binary, ring, end), root, base, GNU)
+
+    def test_activation_selects_one_fresh_engine_and_new_exact_harness(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            base = root / "private"
+            release = base / GNU / "release"
+            harness = release / "deps/lan_service-abc123"
+            harness.parent.mkdir(parents=True)
+            harness.touch()
+            engine = release / "cassist-engine"
+            engine.touch()
+            package = f"path+{(root / 'engine').as_uri()}#cassist-engine@0.0.0"
+
+            def artifact(kind, name, source, path):
+                return {"reason": "compiler-artifact", "package_id": package,
+                        "target": {"name": name, "kind": [kind], "crate_types": ["bin"],
+                                   "src_path": str(root / source)},
+                        "fresh": kind == "bin", "profile": {"test": kind == "test", "opt_level": "3"},
+                        "executable": str(path), "filenames": [str(path)]}
+
+            binary = artifact("bin", "cassist-engine", "engine/src/main.rs", engine)
+            test = artifact("test", "lan_service", "engine/tests/lan_service.rs", harness)
+            passed = {"reason": "build-finished", "success": True}
+
+            def select(*events):
+                return activation_harness(b"\n".join(json.dumps(e).encode() for e in events), root, base, GNU, engine)
+
+            self.assertEqual(select(binary, test, passed), harness)
+            for records in ((binary, binary, test, passed), (binary, test, test, passed), (binary, test),
+                            (dict(binary, fresh=False), test, passed), (binary, dict(test, fresh=True), passed),
+                            (dict(binary, executable=str(harness)), test, passed),
+                            (binary, dict(test, executable=str(engine)), passed),
+                            (binary, dict(test, package_id="unrelated"), passed),
+                            (binary, dict(test, profile={"test": False, "opt_level": "3"}), passed),
+                            (binary, dict(test, filenames=[str(engine)]), passed)):
+                with self.assertRaises(Refused):
+                    select(*records)
+
+    def test_activation_snapshot_detects_changed_bytes_and_identical_replacement(self):
+        with tempfile.TemporaryDirectory() as temp:
+            exe = Path(temp).resolve() / "cassist-engine"
+            exe.write_bytes(b"original")
+            exe.chmod(0o700)
+            with open_executable(exe) as original:
+                expected = executable_snapshot(original, exe)
+                exe.write_bytes(b"modified")
+                self.assertNotEqual(executable_snapshot(original, exe), expected)
+                replacement = exe.with_suffix(".new")
+                replacement.write_bytes(b"original")
+                replacement.chmod(0o700)
+                replacement.replace(exe)
+                with self.assertRaises(Refused):
+                    executable_snapshot(original, exe)
+
+    def test_activation_requires_native_linux_x64_and_expected_pin(self):
+        target, pin = "x86_64-unknown-linux-gnu", "a" * 64
+        self.assertTrue(native_inputs(target, pin, pin.encode(), "linux", "x86_64"))
+        for args in ((GNU, pin, pin.encode(), "linux", "x86_64"), (target, pin, pin.encode(), "linux", "aarch64"),
+                     (target, pin, pin.encode(), "darwin", "x86_64"), (target, None, pin.encode(), "linux", "x86_64"),
+                     (target, "b" * 64, pin.encode(), "linux", "x86_64")):
+            self.assertFalse(native_inputs(*args))
+
+    def test_activation_accepts_only_one_exact_success(self):
+        output = (b"\nrunning 1 test\n.\ntest result: ok. 1 passed; 0 failed; 0 ignored; "
+                  b"0 measured; 47 filtered out; finished in 0.18s\n\n")
+        runtime_pass(output)
+        for invalid in (output.replace(b"running 1", b"running 0"), output.replace(b"0 ignored", b"1 ignored"),
+                        output.replace(b"1 passed", b"2 passed"), output.replace(b"\n.\n", b"\ni\n"),
+                        b"unexpected data\n" + output):
+            with self.assertRaises(Refused):
+                runtime_pass(invalid)
