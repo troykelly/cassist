@@ -95,7 +95,10 @@ a time, including a socket factory call that has not yet returned; a socket
 returned after cancellation is closed without connecting. Invalidation wakes
 pairing recovery waits and stops any further exchange; an already ambiguous
 redemption stays uncertain, never retries on another binding, and does not
-expose a receipt. TCP, protected writes, direct lease operations and presentation
+expose a receipt. Loss may supersede a pending outcome or discard an already
+successful receipt: an unavailable presentation does not prove the grant was
+unused. Reconcile independently or obtain a new trusted handoff. TCP, protected
+writes, direct lease operations and presentation
 each recheck validity at admission. Bytes admitted before the fence can race
 physical close, and lane callbacks already admitted can finish on-lane. No
 socket factory, I/O or presentation callback runs under the binding monitor.

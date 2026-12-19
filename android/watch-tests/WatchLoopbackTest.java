@@ -125,7 +125,7 @@ public final class WatchLoopbackTest {
                 try (var first = listener.accept()) {
                     pairingBody(first);
                     held.countDown();
-                    check(first.getInputStream().read() == -1); // Retire a physically blocked redemption.
+                    noApplicationAfterClose(first.getInputStream()); // Retire a physically blocked redemption.
                     released.countDown();
                 }
                 try (var second = listener.accept()) {
@@ -245,6 +245,23 @@ public final class WatchLoopbackTest {
 
     private static void closeForeground(ForegroundLibrary foreground) { foreground.close(); }
 
+    private static boolean connectionReset(SocketException failure) {
+        String message = failure.getMessage();
+        return message != null && message.toLowerCase(Locale.ROOT).contains("connection reset");
+    }
+
+    private static void noApplicationAfterClose(InputStream input) throws IOException {
+        try { check(input.read() == -1); }
+        catch (EOFException closed) { /* Abrupt raw close can truncate a TLS read. */ }
+        catch (SocketException closed) { if (!connectionReset(closed)) throw closed; }
+        catch (SSLException closed) {
+            if (closed.getCause() instanceof EOFException ||
+                    closed.getCause() instanceof SocketException reset && connectionReset(reset)) return;
+            String message = closed.getMessage();
+            if (message == null || !(message.contains("Remote host terminated") || message.contains("Unexpected end of file"))) throw closed;
+        }
+    }
+
     private void foregroundNetworkFactory() throws Exception {
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);
@@ -292,7 +309,7 @@ public final class WatchLoopbackTest {
                     pairingBody(socket);
                     socket.getOutputStream().write("HTTP/1.1 503 Unavailable\r\nRetry-After: 30\r\nContent-Length: 0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
                     socket.getOutputStream().flush();
-                    check(socket.getInputStream().read() == -1); // Reply accepted and the transport retired before invalidation.
+                    noApplicationAfterClose(socket.getInputStream()); // pairingBody sets bounded read timeout.
                     sent.countDown();
                 }
                 listener.setSoTimeout(250);
@@ -323,7 +340,7 @@ public final class WatchLoopbackTest {
                 try (var socket = (SSLSocket) listener.accept()) {
                     socket.setSoTimeout(4000);
                     socket.startHandshake();
-                    check(socket.getInputStream().read() == -1); // No authenticated HTTP header.
+                    noApplicationAfterClose(socket.getInputStream()); // No authenticated HTTP header.
                 }
                 return null;
             });
@@ -357,14 +374,26 @@ public final class WatchLoopbackTest {
                 try (var socket = listener.accept()) {
                     socket.setSoTimeout(4000);
                     var in = new DataInputStream(socket.getInputStream());
-                    // Read the client TLS handshake record but never authenticate
-                    // the peer: there must be no application-data record after loss.
+                    // Witness the initial TLS handshake record without assuming
+                    // a whole ClientHello fits one record. Never authenticate.
                     check(in.readUnsignedByte() == 22);
                     in.readUnsignedShort();
                     int count = in.readUnsignedShort();
                     check(count > 0 && count < 16384 && in.readNBytes(count).length == count);
                     hello.countDown();
-                    check(in.read() == -1);
+                    try {
+                        for (int record = 0; record < 8; record++) {
+                            int kind = in.read();
+                            if (kind == -1) return null;
+                            check(kind == 22); // Any protected application record is a failure.
+                            in.readUnsignedShort();
+                            count = in.readUnsignedShort();
+                            check(count > 0 && count < 16384);
+                            in.skipNBytes(count);
+                        }
+                        throw new AssertionError("Unauthenticated transport did not close");
+                    } catch (EOFException closed) { return null; }
+                    catch (SocketException closed) { if (!connectionReset(closed)) throw closed; }
                 }
                 return null;
             });
@@ -403,7 +432,7 @@ public final class WatchLoopbackTest {
                     requestHeld.countDown();
                     check(release.await(3, TimeUnit.SECONDS));
                     result(socket, 1, libraryCapabilities(A, true));
-                    check(socket.getInputStream().read() == -1);
+                    noApplicationAfterClose(socket.getInputStream());
                 }
                 return null;
             });
@@ -453,7 +482,7 @@ public final class WatchLoopbackTest {
                         check(reply.await(3, TimeUnit.SECONDS));
                         result(socket, 2, "{\"providers\":[]}");
                     }
-                    check(socket.getInputStream().read() == -1);
+                    noApplicationAfterClose(socket.getInputStream());
                 }
                 return null;
             });
