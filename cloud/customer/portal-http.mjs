@@ -84,23 +84,32 @@ export function bindPortalRawBrowserBinding(config,ports,install) {
 export function bindPortalRawRecovery(config,ports,install) {
   if (config?.registered!==true || config.localQualification!==true || typeof install!=='function') return;
   const origin=config.origin;
-  install(createHandler(config,ports,(url,rawTarget)=>typeof rawTarget==='string' &&
-    rawTarget.length<=maxUrl && rawTarget.startsWith('/') && url===origin+rawTarget,true,true));
+  const auth=createHandler(config,ports,(url,rawTarget)=>typeof rawTarget==='string' &&
+    rawTarget.length<=maxUrl && rawTarget.startsWith('/') && url===origin+rawTarget,true,true);
+  if (config.pairActions!==true) { install(auth); return; }
+  const pair=createPairActionHandler(config,ports);
+  install((request,rawTarget,report)=>pairKind(rawTarget)?pair(request,rawTarget,report):auth(request,rawTarget));
 }
 
 // Separate private raw-only installation. No route attachment or outcome is
 // returned to the caller; the response never discloses the local result.
 export function bindPortalRawPairActions(config,ports,install) {
   if (config?.registered!==true || typeof install!=='function') return;
+  install(createPairActionHandler(config,ports));
+}
+
+const pairKind=rawTarget=>rawTarget==='/_auth/status'?'status':rawTarget==='/_auth/logout'?'logout':null;
+
+function createPairActionHandler(config,ports) {
   const {origin,requestTimeoutMs}=config;
   const {clock,elapsed,status,logout}=ports;
   if (endpoint(origin).origin!==origin || !time(requestTimeoutMs) || requestTimeoutMs>maxRequestTimeoutMs ||
       ![clock,elapsed,status,logout].every(fn=>typeof fn==='function')) throw TypeError('invalid portal pair configuration');
   const done=()=>response(303,origin+'/');
-  install(async (request,rawTarget,report)=>{
+  return async (request,rawTarget,report)=>{
     let controller,timer;
     try {
-      const kind=rawTarget==='/_auth/status'?'status':rawTarget==='/_auth/logout'?'logout':null;
+      const kind=pairKind(rawTarget);
       if (!kind || request.url!==origin+rawTarget || request.method!=='POST' || request.headers.get('origin')!==origin) return done();
       const action=kind==='status'?status:logout;
       // Only the trusted raw installer calls this capability. Its request-local
@@ -150,7 +159,7 @@ export function bindPortalRawPairActions(config,ports,install) {
       return done();
     } catch { return done(); }
     finally {clearTimeout(timer);controller?.abort();}
-  });
+  };
 }
 
 // This is a different admission contract, not an alternative raw target.
