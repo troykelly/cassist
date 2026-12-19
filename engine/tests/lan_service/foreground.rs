@@ -687,7 +687,9 @@ fn supervisor_activation_boots_matching_child_and_restart_discards_authority() {
         // A fixed stdout witness bypasses libtest's print-macro capture and
         // does not create a file even if the assertion flag is set elsewhere.
         let mut output = io::stdout().lock();
-        output.write_all(b"CASSIST_POST_LINK_ACTIVATION_OK\n").unwrap();
+        output
+            .write_all(b"CASSIST_POST_LINK_ACTIVATION_OK\n")
+            .unwrap();
         output.flush().unwrap();
     }
 }
