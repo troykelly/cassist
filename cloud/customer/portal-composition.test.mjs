@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import test from 'node:test';
 import {bindLoginReplay,replaySchema} from './login-replay.mjs';
-import {createPortalHttp} from './portal-http.mjs';
+import {createPortalHttp,bindPortalRawPairActions} from './portal-http.mjs';
 import {exercisePortalOidc} from './portal-oidc.exercise.mjs';
 import {bindPortalTransaction,portalTransactionTtl} from './portal-transaction.mjs';
 import {bindLocalPortalSessions,provisionLocalPortalSessions} from './portal-session.mjs';
@@ -106,6 +106,19 @@ async function httpFlow(t,f,loseAcknowledgment=false,denySession=false) {
       return sessions.issue(identity,proposal,context);
     },
   });
+  let pairHandle;
+  assert.equal(bindPortalRawPairActions({registered:true,origin,requestTimeoutMs:10_000},{
+    clock:f.clock,elapsed:()=>f.clock()-f.baseline,status:sessions.localStatusOutcome,logout:sessions.localLogoutOutcome,
+  },fn=>{pairHandle=fn;}),undefined);
+  async function pair(kind,jar,signal) {
+    const target='/_auth/'+kind,outcomes=[];
+    const response=await pairHandle(new Request(origin+target,{method:'POST',headers:{origin,cookie:jar},signal}),target,
+      (...args)=>outcomes.push(args));
+    assert.equal(response.status,303);
+    assert.deepEqual([...response.headers],[['cache-control','no-store'],['location',origin+'/'],['referrer-policy','no-referrer']]);
+    assert.equal(await response.text(),'');
+    return outcomes;
+  }
   function call(target,method='GET',jar='') {
     return handle(new Request(origin+target,{method,headers:{origin,...(method==='POST'?{'content-type':'application/x-www-form-urlencoded'}:{}),...(jar?{cookie:jar}:{})},
       ...(method==='POST'?{body:''}:{})}),target);
@@ -120,7 +133,8 @@ async function httpFlow(t,f,loseAcknowledgment=false,denySession=false) {
   }
   const context=()=>({signal:new AbortController().signal,deadline:f.clock()+10_000,
     elapsedDeadline:f.clock()-f.baseline+10_000});
-  return {call,start,origin,sessions,context,remaining:()=>s.sql.prepare('SELECT remaining FROM portal_session_profile').get().remaining,
+  return {call,start,pair,origin,sessions,context,primarySkew:ms=>s.sql.function('unixepoch',()=> (f.clock()+ms)/1000),
+    remaining:()=>s.sql.prepare('SELECT remaining FROM portal_session_profile').get().remaining,
     counts:()=>({...s.counts(),
     issued:denySession?0:s.sql.prepare('SELECT count(*) AS n FROM portal_session').get().n,attempts})};
 }
@@ -142,17 +156,22 @@ async function exerciseHttp(t,fixture) {
   assert.deepEqual(http.counts(),{batches:2,markers:1,issued:1,attempts:1});
   assert.deepEqual(f.counts,{discovery:3,token:1,jwks:1,put:0,take:0});
   const credentials={sessionId:sessions[0].split(';')[0].split('=')[1],browser:second.jar.split(';')[0].split('=')[1]};
+  const activeJar=`${second.jar}; ${sessions[0].split(';')[0]}`;
   assert.equal(await http.sessions.localStatus(credentials,http.context()),true);
-  assert.equal(await http.sessions.localStatusOutcome(credentials,http.context()),'current');
+  assert.deepEqual(await http.pair('status',activeJar),[['status','current']]);
   const wrong={...credentials,browser:crypto.getRandomValues(new Uint8Array(32)).toBase64({alphabet:'base64url',omitPadding:true})};
-  assert.equal(await http.sessions.localLogoutOutcome(wrong,http.context()),'invalid');
+  assert.deepEqual(await http.pair('logout',activeJar.replace(credentials.browser,wrong.browser)),[['logout','invalid']]);
   assert.equal(await http.sessions.localStatusOutcome(credentials,http.context()),'current');
+  http.primarySkew(100);
+  assert.deepEqual(await http.pair('status',activeJar),[['status','unavailable']]);
+  assert.deepEqual(await http.pair('logout',activeJar),[['logout','unavailable']]);
+  http.primarySkew(0);
   const abort=new AbortController();abort.abort();
-  assert.equal(await http.sessions.localLogoutOutcome(credentials,{...http.context(),signal:abort.signal}),'unavailable');
+  assert.deepEqual(await http.pair('logout',activeJar,abort.signal),[]);
   assert.equal(await http.sessions.localStatus(credentials,http.context()),true);
-  assert.equal(await http.sessions.localLogoutOutcome(credentials,http.context()),'revoked');
-  assert.equal(await http.sessions.localLogoutOutcome(credentials,http.context()),'invalid');
-  assert.equal(await http.sessions.localStatusOutcome(credentials,http.context()),'invalid');
+  assert.deepEqual(await http.pair('logout',activeJar),[['logout','revoked']]);
+  assert.deepEqual(await http.pair('logout',activeJar),[['logout','invalid']]);
+  assert.deepEqual(await http.pair('status',activeJar),[['status','invalid']]);
   assert.equal(await http.sessions.localStatus(credentials,http.context()),false);
   assert.equal(await http.sessions.localLogout(credentials,http.context()),false);
   assert.equal(http.remaining(),1);
