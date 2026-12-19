@@ -59,6 +59,9 @@ Use [event-driven cloud updates](ws-routing.md#cloud-idle-cost-gate) instead of
 polling wherever applicable. An idle app socket must not trigger periodic wakes,
 database reads or gratuitous heartbeats.
 
+Use [Aperim Identity for cloud account sign-in](architecture.md#cloud-account-authentication).
+Local operation remains account-free.
+
 Cloudflare exclusively hosts cassist.app, static Cast code, management, telemetry,
 customer and support interfaces and first-party backend. Use Cloudflare Email
 Service for [sending](https://developers.cloudflare.com/email-service/api/send-emails/workers-api/)
