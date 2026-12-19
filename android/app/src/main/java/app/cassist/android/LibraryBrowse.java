@@ -105,6 +105,16 @@ final class LibraryBrowse {
         return page(cursor);
     }
 
+    /** Explicitly replace the current scope from its head, including after a page error. */
+    synchronized CompletableFuture<Page> refresh() {
+        if (closed || busy || provider == null || !leaseLive.getAsBoolean()) return refused();
+        clearPage();
+        return page(null);
+    }
+
+    synchronized long generation() { return generation; }
+    synchronized boolean current(long own) { return !closed && leaseLive.getAsBoolean() && own == generation; }
+
     // A pane switch must call reset before using the same connection for new navigation.
     synchronized void reset() { generation++; clear(); transport.cancel(); }
     synchronized void close() { closed = true; audioDetail = false; generation++; clear(); }
@@ -218,7 +228,7 @@ final class LibraryBrowse {
         return s.replaceAll("[\\p{Cc}\\p{Cf}]", "�");
     }
     private void requireCurrent(long own) {
-        if (closed || !leaseLive.getAsBoolean() || own != generation) throw new java.util.concurrent.CancellationException();
+        if (!current(own)) throw new java.util.concurrent.CancellationException();
     }
     private static <T> CompletableFuture<T> refused() {
         var result = new CompletableFuture<T>(); result.completeExceptionally(new IOException("Browse unavailable")); return result;

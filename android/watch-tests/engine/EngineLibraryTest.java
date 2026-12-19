@@ -103,10 +103,18 @@ public final class EngineLibraryTest {
                 check(root.children(), "Engine advertises root children unavailable; client will not override it");
                 var page=get(library.children(root)); check(page.items().size()==32 && page.more() && fixture.count()==3,"Wrong first page");
                 var stable=trace.snapshot(); Thread.sleep(1200); check(stable.equals(trace.snapshot()) && fixture.count()==3,"Implicit paging or polling");
-                fixture.command("changed"); reject(library.more(),"cursor_expired"); reject(library.more(),null);
-                fixture.command("normal"); root=get(library.back()).items().get(0);
-                page=get(library.children(root)); check(page.more(),"Expected pagination");
-                var last=get(library.more()); check(last.items().size()==1 && !last.more(),"Wrong last page"); reject(library.more(),null);
+                 fixture.command("changed"); reject(library.more(),"cursor_expired");
+                 var expired = trace.snapshot(); reject(library.more(),null);
+                 check(expired.equals(trace.snapshot()),"Expiry implicitly restarted the page");
+                 fixture.command("normal");
+                 var restarted=get(library.refresh());
+                 check(restarted.items().equals(page.items()) && restarted.items().get(0) != page.items().get(0)
+                         && restarted.more(),"Refresh did not replace the expired child view from its head");
+                 var last=get(library.more()); check(last.items().size()==1 && !last.more(),"Wrong last page"); reject(library.more(),null);
+                 root=get(library.back()).items().get(0);
+                 var rootRestart=get(library.refresh());
+                 check(rootRestart.items().get(0).equals(root) && rootRestart.items().get(0) != root,"Root refresh reused an old row");
+                 reject(library.children(root),null);
                 fixture.command("stall"); var slow=library.roots(books); fixture.command("await-stall");
                 fixture.command("enqueue"); check(Integer.valueOf(1).equals(queues.poll(3,TimeUnit.SECONDS)),"Watch update missing during provider work"); trace.await("watchAck",3);
                 check(!slow.isDone(),"Provider completed before cancellation"); library.reset(); reject(slow,null); trace.await("cancel",1);
@@ -117,10 +125,38 @@ public final class EngineLibraryTest {
                 reject(library.providers(),null);
                 var sent=trace.snapshot(); check(sent.stream().allMatch(Set.of("engine.capabilities","session.watch","watchAck","library.providers","library.roots","library.children","cancel")::contains),"Unexpected app operation");
                 check(Collections.frequency(sent,"engine.capabilities")==1 && Collections.frequency(sent,"session.watch")==2
-                        && Collections.frequency(sent,"library.providers")==1 && Collections.frequency(sent,"library.roots")==3
+                         && Collections.frequency(sent,"library.providers")==1 && Collections.frequency(sent,"library.roots")==4
                         && Collections.frequency(sent,"library.children")==4 && Collections.frequency(sent,"cancel")==1,"Repeated or stale operations");
                 System.out.println("Real Rust/JVM library+watch passed: explicit pages, zero inactive work, cursor expiry, concurrent watch ACK, cancel and revoke.");
             } finally { session.shutdown(); thread.join(6000); check(!thread.isAlive(),"Reader leaked"); }
+        }
+        replaceDuringRefresh(command);
+    }
+
+    private static void replaceDuringRefresh(String[] command) throws Exception {
+        try (var fixture = new Fixture(command); var app = new DirectLocalSession(() -> System.nanoTime()/1_000_000)) {
+            var binding = new DirectLocalSession.Binding(SocketFactory.getDefault(), InetAddress.getByName("127.0.0.1"));
+            var authority = app.acceptTrustedPairing(null, fixture.origin, fixture.pin, fixture.token, fixture.instance);
+            var selected = app.selectNetwork(authority, null, binding);
+            var view = get(app.connect(selected, null));
+            var books = get(app.providers(view)).stream().filter(p -> p.kind().equals("audiobookshelf")).findFirst().orElseThrow();
+            var root = get(app.roots(view, books)).items().get(0);
+            fixture.command("stall");
+            var pending = app.refresh(view);
+            fixture.command("await-stall");
+            check(!pending.isDone(), "Refresh did not reach held provider work");
+            reject(app.children(view, root), null);
+            reject(app.refresh(view), null);
+            var replacement = app.selectNetwork(authority, selected, binding);
+            check(replacement != null && app.view() == null, "Replacement implicitly connected or retained a view");
+            reject(pending, null);
+            fixture.command("normal");
+            var fresh = get(app.connect(replacement, null));
+            reject(app.refresh(view), null);
+            reject(app.refresh(fresh), null);
+            reject(app.children(fresh, root), null);
+            var currentBooks = get(app.providers(fresh)).stream().filter(p -> p.kind().equals("audiobookshelf")).findFirst().orElseThrow();
+            check(get(app.roots(fresh, currentBooks)).items().size() == 1, "Replacement could not browse its own scope");
         }
     }
 }

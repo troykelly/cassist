@@ -261,14 +261,20 @@ final class DirectLocalSession implements AutoCloseable {
     private <T> CompletableFuture<T> browse(View observed, Function<LibraryBrowse, CompletableFuture<T>> request) {
         Attempt active = live(observed);
         if (active == null || !active.browse) return unavailable();
-        return request.apply(active.watch.library()).thenComposeAsync(result -> current == active && active.socket.isOpen() ?
-                CompletableFuture.completedFuture(result) : unavailable());
+        var library = active.watch.library();
+        synchronized (library) {
+            var pending = request.apply(library);
+            long generation = library.generation();
+            return pending.thenComposeAsync(result -> library.current(generation) && current == active && active.socket.isOpen() ?
+                    CompletableFuture.completedFuture(result) : unavailable());
+        }
     }
 
     CompletableFuture<List<LibraryBrowse.Provider>> providers(View view) { return browse(view, LibraryBrowse::providers); }
     CompletableFuture<LibraryBrowse.Page> roots(View view, LibraryBrowse.Provider provider) { return browse(view, lib -> lib.roots(provider)); }
     CompletableFuture<LibraryBrowse.Page> children(View view, LibraryBrowse.Item item) { return browse(view, lib -> lib.children(item)); }
     CompletableFuture<LibraryBrowse.Page> more(View view) { return browse(view, LibraryBrowse::more); }
+    CompletableFuture<LibraryBrowse.Page> refresh(View view) { return browse(view, LibraryBrowse::refresh); }
     CompletableFuture<LibraryBrowse.Page> back(View view) { return browse(view, LibraryBrowse::back); }
     CompletableFuture<LibraryBrowse.AudioDetail> detail(View view, LibraryBrowse.Item item) { return browse(view, lib -> lib.detail(item)); }
 

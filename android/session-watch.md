@@ -32,6 +32,13 @@ An engine selection or expected instance change requires a new owner; repair
 can replace a pin only for the same paired origin and instance, and cannot
 carry unresolved write uncertainty to a different pin.
 
+An explicit library refresh replaces the current provider roots or child page
+chain from its head, including after a cursor expires. It discards prior rows,
+detail eligibility and continuation state before sending one request without
+`after`. Consumers must clear their displayed page on starting refresh and
+drop superseded results. Refresh never runs automatically and is not allowed
+without a current scope, on a retired route, or while another read is in flight.
+
 ## Checks
 
 - `android/check-watch` runs the production Java socket and projection code over JVM TLS loopback, testing pin and SAN rejection, negotiation, framing, ACKs, idle traffic, validation and stale versus current loss during a held setup. It runs in `bin/check` with the route policy check.
