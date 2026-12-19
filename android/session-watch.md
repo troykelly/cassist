@@ -99,9 +99,11 @@ expose a receipt. If the queued outcome observes loss first it reports a
 discarded valid receipt as `PAIR_UNCERTAIN`, without delivering it. The lane's
 earlier `lost()` intent may instead retire the entire outcome as `UNAVAILABLE`;
 neither is evidence the grant was unused. Reconcile independently or obtain a
-new trusted handoff. The reservation is held until the factory or physical
-close completes; a superseded selection needs a fresh binding, never a fast
-retry on the closing binding. TCP, protected
+new trusted handoff. The reservation is held until the factory or the owning
+transport handle's close completes. Invalidation and that handle share its
+close path; protocol timeouts and TLS-layer teardown may also close the raw
+socket. A superseded selection needs a fresh binding, never a fast retry on
+the closing binding. TCP, protected
 writes, direct lease operations and presentation
 each recheck validity at admission. Bytes admitted before the fence can race
 physical close, and lane callbacks already admitted can finish on-lane. No
