@@ -59,6 +59,28 @@ async function emptyForm(request,run) {
 // The trusted ingress must preserve exact route spelling and redact all queries.
 export function createPortalHttp(config,ports) {
   if (config?.registered!==true) return async()=>response(404);
+  const origin=config.origin;
+  return createHandler(config,ports,(url,rawTarget)=>typeof rawTarget==='string' &&
+    rawTarget.length<=maxUrl && rawTarget.startsWith('/') && url===origin+rawTarget);
+}
+
+// This is a different admission contract, not an alternative raw target.
+// Only a trusted, already-qualified private installer may receive the handler.
+// No production installer, routing binding or deployment attestation exists here.
+export function bindPortalEffectiveEdge(config,ports,install) {
+  if (config?.registered!==true || typeof install!=='function') return;
+  const origin=config.origin;
+  const handler=createHandler(config,ports,url=>{
+    // The platform-visible serialized URL is the entire admission input.
+    // Do not accept visible aliases by decoding or reserializing them.
+    const parsed=new URL(url);
+    return parsed.origin===origin && parsed.href===url && !parsed.username && !parsed.password;
+  });
+  // Never return the handler or the installer's return value to the caller.
+  install(request=>handler(request));
+}
+
+function createHandler(config,ports,admit) {
   const {origin,redirect,authorization,sessionTtlMs,requestTimeoutMs}=config;
   const {bind,clock,elapsed,issueSession}=ports;
   const auth=endpoint(authorization);
@@ -71,8 +93,7 @@ export function createPortalHttp(config,ports) {
     let timer, controller;
     try {
       const url=request.url;
-      if (typeof rawTarget!=='string' || rawTarget.length>maxUrl || url.length>maxUrl || !rawTarget.startsWith('/') ||
-          url!==origin+rawTarget || /[#\x00-\x20\x7f]/.test(url)) return response(404);
+      if (typeof url!=='string' || url.length>maxUrl || /[#\x00-\x20\x7f]/.test(url) || !admit(url,rawTarget)) return response(404);
       const start=url===origin+loginPath;
       const callback=url===redirect || url.startsWith(redirect+'?');
       if (!start && !callback) return response(404);
