@@ -1,4 +1,4 @@
-//! Private, bounded original PCM16 WAVE qualification. No source registration,
+//! Private, bounded original PCM16 WAVE selection. No source registration,
 //! provider mutation, application capability, or output.
 //!
 //! The [user item DTO](https://dev.emby.media/reference/RestAPI/UserLibraryService/getUsersByUseridItemsById.html)
@@ -19,8 +19,7 @@ const MAX_FRAMES: u64 = 960_000;
 const TICKS_PER_SECOND: u64 = 10_000_000;
 const SAMPLE_RATE: u64 = 48_000;
 const BUDGET: Duration = Duration::from_secs(3);
-// One qualification in the process; never wait for a slot. The permit covers
-// both metadata passes, transport, decoder validation and body drop.
+// One transfer or retained body in the process; never wait for a slot.
 static ACTIVE: Semaphore = Semaphore::const_new(1);
 
 /// Retains private provider identity and an exact metadata fingerprint, not a
@@ -28,6 +27,58 @@ static ACTIVE: Semaphore = Semaphore::const_new(1);
 pub(super) struct Observation {
     target: DirectAudio,
     fields: OriginalFields,
+}
+
+/// Constructed separately from observation, only for an affirmative choice by
+/// a trusted caller. This is not a controller grant or a wire selection type.
+pub(super) struct Selection(Observation);
+
+impl Selection {
+    pub(super) fn new(prior: Observation, variant: &Id, stream: u32) -> Result<Self, Error> {
+        if prior.fields.variant != *variant || prior.fields.stream != stream {
+            return Err(Error::Scope);
+        }
+        Ok(Self(prior))
+    }
+}
+
+/// Owns the exact decoded input received in this attempt, not proof of the
+/// provider's original bytes. Dropping the lease discards the body first.
+pub(super) struct PendingOriginal {
+    wave: LocalWave,
+    observation: Observation,
+    deadline: Instant,
+    _capacity: SemaphorePermit<'static>,
+}
+
+impl PendingOriginal {
+    /// One attempt only, even on error, within the original absolute budget.
+    /// No route replaces the retained bytes. The caller drops an unused lease;
+    /// expiration alone does not run a timer or relinquish its capacity.
+    /// The synchronous borrow cannot outlive the lease and does not authorize
+    /// LAN publication; any future owner must supply its own commit fence.
+    pub(super) async fn with_checked_wave<T>(
+        self,
+        client: &Client,
+        deadline: Instant,
+        cancelled: impl Future<Output = ()>,
+        use_wave: impl FnOnce(&LocalWave) -> T,
+    ) -> Result<T, Error> {
+        let deadline = deadline.min(self.deadline);
+        check_deadline(deadline)?;
+        let Observation { target, fields } = &self.observation;
+        client.check_ref(&target.root, true)?;
+        client.check_ref(&target.item, false)?;
+        let _client = client.enter()?;
+        let run = async {
+            if client.fetch_original_fields(target).await? != *fields {
+                return Err(Error::CatalogChanged);
+            }
+            Ok(())
+        };
+        checked(deadline, cancelled, run).await?;
+        Ok(use_wave(&self.wave))
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -41,25 +92,27 @@ struct OriginalFields {
 }
 
 impl Client {
-    /// Re-observe provider membership and metadata on both sides of one
-    /// bounded transfer. This is not an atomic metadata/bytes snapshot, nor
+    /// Re-observe provider membership and the selected metadata on both sides
+    /// of one bounded transfer. This is not an atomic metadata/bytes snapshot, nor
     /// does cancellation stand in for a future session authority/commit fence.
-    pub(super) async fn qualify_original_audio(
+    pub(super) async fn prepare_selected_original(
         &self,
-        target: &DirectAudio,
+        selection: Selection,
         deadline: Instant,
         cancelled: impl Future<Output = ()>,
-        #[cfg(test)] probe: impl FnOnce(&LocalWave),
-    ) -> Result<(), Error> {
+    ) -> Result<PendingOriginal, Error> {
         let deadline = deadline.min(Instant::now() + self.wait.min(BUDGET));
         check_deadline(deadline)?;
+        let observation = selection.0;
+        let Observation { target, fields } = &observation;
         self.check_ref(&target.root, true)?;
         self.check_ref(&target.item, false)?;
-        let _global = ACTIVE.try_acquire().map_err(|_| Error::Busy)?;
+        let capacity = ACTIVE.try_acquire().map_err(|_| Error::Busy)?;
         let _client = self.enter()?;
-        tokio::pin!(cancelled);
         let run = async {
-            let fields = self.fetch_original_fields(target).await?;
+            if self.fetch_original_fields(target).await? != *fields {
+                return Err(Error::CatalogChanged);
+            }
             check_deadline(deadline)?;
             let (status, body) = url_source::provider_original_wave(
                 &self.base,
@@ -94,30 +147,20 @@ impl Client {
             {
                 return Err(Error::Malformed);
             }
-            #[cfg(test)]
-            probe(&wave);
-            drop(wave);
             // CPU validation is bounded but does not yield to the async timer.
             check_deadline(deadline)?;
-            if self.fetch_original_fields(target).await? != fields {
+            if self.fetch_original_fields(target).await? != *fields {
                 return Err(Error::CatalogChanged);
             }
-            Ok(())
+            Ok(wave)
         };
-        let result = tokio::select! {
-            biased;
-            _ = &mut cancelled => return Err(Error::Transport(url_source::Error::Revoked)),
-            _ = sleep_until(deadline) => Err(Error::Transport(url_source::Error::Timeout)),
-            result = run => result,
-        };
-        result?;
-        // Cancellation may have become ready in the final successful poll of
-        // run. Prefer it over returning a successful private observation.
-        tokio::select! {
-            biased;
-            _ = &mut cancelled => Err(Error::Transport(url_source::Error::Revoked)),
-            result = async { check_deadline(deadline) } => result,
-        }
+        let wave = checked(deadline, cancelled, run).await?;
+        Ok(PendingOriginal {
+            wave,
+            observation,
+            deadline,
+            _capacity: capacity,
+        })
     }
 
     pub(super) async fn inspect_original_audio(
@@ -163,6 +206,27 @@ impl Client {
         let detail: OriginalDetail = self.get(&url, &self.token, MAX_BODY).await?;
         detail.validate(self, target)
     }
+}
+
+async fn checked<T>(
+    deadline: Instant,
+    cancelled: impl Future<Output = ()>,
+    run: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    tokio::pin!(cancelled);
+    let value = tokio::select! {
+        biased;
+        _ = &mut cancelled => Err(Error::Transport(url_source::Error::Revoked)),
+        _ = sleep_until(deadline) => Err(Error::Transport(url_source::Error::Timeout)),
+        result = run => result,
+    }?;
+    // Prefer cancellation if it became ready during the final successful poll.
+    tokio::select! {
+        biased;
+        _ = &mut cancelled => Err(Error::Transport(url_source::Error::Revoked)),
+        result = async { check_deadline(deadline) } => result,
+    }?;
+    Ok(value)
 }
 
 fn check_deadline(deadline: Instant) -> Result<(), Error> {
