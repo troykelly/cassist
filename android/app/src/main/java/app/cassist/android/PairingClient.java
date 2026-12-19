@@ -34,10 +34,13 @@ final class PairingClient implements AutoCloseable {
     static { TIMEOUT.setRemoveOnCancelPolicy(true); }
 
     static final class Credential {
+        final DirectLocalSession.Binding binding;
         final URI origin;
         final String pin, controllerId, bearer, permission, engineInstance;
         final long expiresAtUnixSeconds;
-        private Credential(URI origin, String pin, String controllerId, String bearer, String permission, long expiresAtUnixSeconds, String engineInstance) {
+        private Credential(DirectLocalSession.Binding binding, URI origin, String pin, String controllerId, String bearer,
+                           String permission, long expiresAtUnixSeconds, String engineInstance) {
+            this.binding = binding;
             this.origin = origin;
             this.pin = pin;
             this.controllerId = controllerId;
@@ -106,7 +109,7 @@ final class PairingClient implements AutoCloseable {
                         WatchJson.string(receipt.get("tokenType"), "Bearer");
                         String instance = receipt.containsKey("engineInstance")
                                 ? WatchJson.string(receipt.get("engineInstance"), "[A-Za-z0-9_-]{21}[AQgw]") : null;
-                        credential = new Credential(origin.uri(), pin, WatchJson.string(receipt.get("controllerId"), "[A-Za-z0-9_-]{1,64}"),
+                        credential = new Credential(binding, origin.uri(), pin, WatchJson.string(receipt.get("controllerId"), "[A-Za-z0-9_-]{1,64}"),
                                 WatchJson.string(receipt.get("accessToken"), SECRET), WatchJson.string(receipt.get("permission"), "read|control"),
                                 WatchJson.number(receipt.get("expiresAtUnixSeconds"), 1, 9_007_199_254_740_991L), instance);
                     } finally { Arrays.fill(response.body, (byte) 0); }

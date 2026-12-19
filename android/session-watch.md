@@ -23,6 +23,24 @@ loss or lifecycle suspension; a matching loss closes and returns an unbound
 generation to use for the next selection. Stale starts, loss, pairing replies
 and revocations cannot disturb the replacement. Serialize actual platform
 selection decisions; these handles do not identify an Android network themselves.
+
+The separate read-only mode is chosen explicitly with `DirectLocalSession.libraryOnly`.
+It accepts only a pinned pairing receipt with a nonnull engine-instance anchor,
+and requires the identical `Binding` used to redeem it. Selection still opens
+no socket. `connectLibrary` consumes one selection and exposes a typed
+`LibraryView` lease through the latest-only library mailbox only after the
+paired WSS hello and authenticated capabilities agree and `providerLibrary`
+is available. An absent watch capability does not make a library connection a
+session; the existing watch mode still requires its own session projection.
+
+The library owner offers no watch or session-command extensions, uses no command
+guard, and performs no catalogue request until an explicit action. Only provider,
+root, child, back, refresh, pagination and negotiated detail reads are available.
+Network loss, revoke or owner close fences the lease and clears its mailbox
+projection; a stale view, row or delayed result cannot authorize another read.
+There is no discovery, polling, reconnect, or transport fallback. Provider ACLs
+and per-operation decisions remain at the engine. The SDK-free TLS transcript
+does not qualify live provider integration, Android or device behavior.
 A credential-free
 TLS verification and authenticated upgrade use the same socket. It exposes a
 view only after the instance and watch snapshot are validated; the caller must

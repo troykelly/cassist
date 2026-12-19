@@ -80,7 +80,7 @@ final class SessionWatch {
     boolean leaseLive() { return !retired && socket.isOpen() && live.getAsBoolean(); }
     Presentation presentation() {
         synchronized (transmit) {
-            return new Presentation(leaseLive(), commandGuard.writeState());
+            return new Presentation(leaseLive(), commandGuard == null ? null : commandGuard.writeState());
         }
     }
     CompletableFuture<Boolean> libraryAvailability() { return libraryAvailability.thenApply(available -> available); }
@@ -104,7 +104,10 @@ final class SessionWatch {
     }
 
     void run(boolean echo, String knownInstance, java.util.function.Consumer<String> verifyInstance) throws IOException {
-        try { runConnection(echo, knownInstance, verifyInstance); }
+        try {
+            if (commandGuard == null && knownInstance == null) throw new End("instance_changed");
+            runConnection(echo, knownInstance, verifyInstance);
+        }
         finally { shutdown(); }
     }
 
@@ -112,8 +115,10 @@ final class SessionWatch {
     void fence() {
         synchronized (transmit) {
             retired = true;
-            if (pending != null && pending.command != null) commandGuard.settle(commandLease, pending.sent);
-            commandGuard.retire(commandLease);
+            if (commandGuard != null) {
+                if (pending != null && pending.command != null) commandGuard.settle(commandLease, pending.sent);
+                commandGuard.retire(commandLease);
+            }
         }
     }
 
@@ -145,7 +150,10 @@ final class SessionWatch {
         String instance = string(hello.get("engineInstance"), ID);
         if (knownInstance != null && !instance.equals(knownInstance)) throw new End("instance_changed");
         var capabilities = request("engine.capabilities", "{}");
-        if (!instance.equals(string(capabilities.get("engineInstance"), ID))) throw bad();
+        if (!instance.equals(string(capabilities.get("engineInstance"), ID))) {
+            if (commandGuard == null) throw new End("instance_changed");
+            throw bad();
+        }
         string(capabilities.get("permission"), "read|control");
         uniqueIds(capabilities.get("targetSetIds"), 32); uniqueIds(capabilities.get("graphIds"), 16);
         number(capabilities.get("maxSessions"), 1, 32); number(capabilities.get("maxQueueEntries"), 1, 128);
@@ -154,7 +162,7 @@ final class SessionWatch {
         for (String name : new String[]{"sessionControl", "queueEditing", "seek", "presentationEvidence", "graphEditing"})
             string(features.get(name), "[a-z][a-z0-9_]{0,63}");
         for (Object state : features.values()) string(state, "[a-z][a-z0-9_]{0,63}");
-        boolean watch = consumer != null && echo && "available".equals(features.get("sessionWatch"));
+        boolean watch = commandGuard != null && consumer != null && echo && "available".equals(features.get("sessionWatch"));
         boolean browse = "available".equals(features.get("providerLibrary"));
         library.admitAudioDetail(browse && socket.audioDetailEcho() && "available".equals(features.get("libraryAudioDetail")));
         commandsAvailable = watch && socket.commandsEcho() && "control".equals(capabilities.get("permission"))

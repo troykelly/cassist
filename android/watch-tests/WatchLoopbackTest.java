@@ -37,6 +37,7 @@ public final class WatchLoopbackTest {
         tests.composedUncertainty(false);
         tests.composedUncertainty(true);
         tests.pairingRecovery();
+        tests.libraryOnlyOwner();
         tests.localOriginParity();
         tests.pairingReceiptInstance();
         tests.pairingTruncatedStatuses();
@@ -604,7 +605,9 @@ public final class WatchLoopbackTest {
         return socket.open(SocketFactory.getDefault(), InetAddress.getByName("127.0.0.1"), host, host + ":" + port, port, pin, BEARER);
     }
 
-    private static Map<String,String> headers(Socket socket) throws IOException {
+    private static Map<String,String> headers(Socket socket) throws IOException { return headers(socket, true); }
+
+    private static Map<String,String> headers(Socket socket, boolean watch) throws IOException {
         BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
         String first = reader.readLine(); if (first == null) return null;
         check(first.equals("GET /v1/app HTTP/1.1"));
@@ -613,9 +616,92 @@ public final class WatchLoopbackTest {
             int colon = line.indexOf(':'); check(headers.put(line.substring(0, colon), line.substring(colon+1).trim()) == null);
         }
         check(headers.get("Authorization").equals("Bearer " + BEARER));
-        check(headers.get("Cassist-Session-Watch").equals("1") && headers.get("Sec-WebSocket-Protocol").equals("cassist.app.v1"));
+        check(headers.get("Sec-WebSocket-Protocol").equals("cassist.app.v1"));
+        if (watch) check("1".equals(headers.get("Cassist-Session-Watch")));
+        else check(!headers.containsKey("Cassist-Session-Watch") && !headers.containsKey("Cassist-Session-Commands"));
         check(!headers.containsKey("Sec-WebSocket-Extensions") && !headers.containsKey("Cookie") && !headers.containsKey("Origin"));
         return headers;
+    }
+
+    private void libraryOnlyOwner() throws Exception {
+        var quiet = new CountDownLatch(1);
+        var firstAction = new CountDownLatch(1);
+        var holdingRoots = new CountDownLatch(1);
+        var lane = new LinkedBlockingQueue<Runnable>(1);
+        var delivered = new ArrayList<DirectLocalSession.LibraryEvent>();
+        InetAddress loopback = InetAddress.getByName("127.0.0.1");
+        try (var listener = (SSLServerSocket) context.getServerSocketFactory().createServerSocket(0, 2, loopback)) {
+            listener.setSoTimeout(4000);
+            int port = listener.getLocalPort();
+            String origin = "https://localhost:" + port;
+            var peer = new FutureTask<Void>(() -> {
+                try (var socket = listener.accept()) {
+                    pairingBody(socket);
+                    pairingReceipt(socket, ",\"engineInstance\":\"" + A + "\"");
+                }
+                try (var socket = listener.accept()) {
+                    socket.setSoTimeout(4000);
+                    accept(socket, headers(socket, false), "");
+                    send(socket, HELLO.replace("\"engine\"", "\"" + A + "\""));
+                    request(socket, 1, "engine.capabilities");
+                    result(socket, 1, CAP.replace("\"engine\"", "\"" + A + "\"").replace(
+                            "\"sessionWatch\":\"available\"", "\"sessionWatch\":\"unsupported\",\"providerLibrary\":\"available\""));
+                    socket.setSoTimeout(200);
+                    try { socket.getInputStream().read(); throw new AssertionError("Library sent before explicit action"); }
+                    catch (SocketTimeoutException expected) { quiet.countDown(); }
+                    socket.setSoTimeout(4000);
+                    check(firstAction.await(3, TimeUnit.SECONDS));
+                    request(socket, 2, "library.providers");
+                    result(socket, 2, "{\"providers\":[{\"id\":\"" + A + "\",\"kind\":\"emby\",\"label\":\"Sample\",\"features\":{" +
+                            "\"browse\":\"available\",\"search\":\"unsupported\",\"continueListening\":\"unsupported\",\"artwork\":\"unsupported\",\"resolve\":\"unsupported\"}}]}");
+                    request(socket, 3, "library.roots");
+                    holdingRoots.countDown();
+                    check(socket.getInputStream().read() == -1);
+                }
+                listener.setSoTimeout(250);
+                try (var unexpected = listener.accept()) { check(!unexpected.isConnected()); }
+                catch (SocketTimeoutException expected) { return null; }
+                throw new AssertionError("Unexpected library retry");
+            });
+            var thread = new Thread(peer); thread.setDaemon(true); thread.start();
+            var binding = new DirectLocalSession.Binding(SocketFactory.getDefault(), loopback);
+            try (var pairing = new PairingClient(binding);
+                 var owner = DirectLocalSession.libraryOnly(() -> System.nanoTime() / 1_000_000, lane::add)) {
+                var receipt = pairing.redeemTrustedEnvelope(envelope(origin));
+                owner.attachLibrary(delivered::add);
+                drain(lane);
+                check(owner.acceptTrustedPairing(null, receipt.origin, pin, BEARER, A) == null);
+                var authority = owner.acceptTrustedPairing(null, receipt);
+                check(authority != null && owner.selectNetwork(authority, null,
+                        new DirectLocalSession.Binding(binding.network(), binding.address())) == null);
+                var selection = owner.selectNetwork(authority, null, binding);
+                futureRejected(owner.connect(selection, null));
+                var view = owner.connectLibrary(selection).get(3, TimeUnit.SECONDS);
+                drain(lane);
+                var live = delivered.get(delivered.size() - 1);
+                check(live.stage() == DirectLocalSession.Stage.LIVE && live.view() == view && owner.view() == null);
+                check(quiet.await(3, TimeUnit.SECONDS));
+                firstAction.countDown();
+                var provider = owner.libraryProviders(view).get(3, TimeUnit.SECONDS).get(0);
+                var pending = owner.libraryRoots(view, provider);
+                check(holdingRoots.await(3, TimeUnit.SECONDS));
+                check(owner.networkLost(selection) != null);
+                drain(lane);
+                var lost = delivered.get(delivered.size() - 1);
+                check(lost.stage() == DirectLocalSession.Stage.UNAVAILABLE && lost.view() == null);
+                futureRejected(pending);
+                futureRejected(owner.libraryRoots(view, provider));
+                futureRejected(owner.connectLibrary(selection));
+            }
+            peer.get(4, TimeUnit.SECONDS);
+        }
+    }
+
+    private static void futureRejected(CompletableFuture<?> future) throws Exception {
+        try { future.get(3, TimeUnit.SECONDS); throw new AssertionError("Unusable library operation succeeded"); }
+        catch (ExecutionException expected) {
+            check(expected.getCause() instanceof IOException || expected.getCause() instanceof CancellationException);
+        } catch (CancellationException expected) { /* Retirement invalidated the pending view generation. */ }
     }
 
     private static void accept(Socket s, Map<String,String> headers, String extra) throws Exception {
