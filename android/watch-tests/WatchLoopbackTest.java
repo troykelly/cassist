@@ -38,6 +38,7 @@ public final class WatchLoopbackTest {
         tests.composedUncertainty(true);
         tests.pairingRecovery();
         tests.foregroundHandoff();
+        tests.foregroundPrestartClose();
         tests.foregroundRefusals();
         tests.foregroundRetirement(false);
         tests.foregroundRetirement(true);
@@ -212,6 +213,29 @@ public final class WatchLoopbackTest {
             }
         }
     }
+
+    private void foregroundPrestartClose() throws Exception {
+        var handle = new ForegroundLibrary[1];
+        var network = new MappingFactory(InetAddress.getByName("127.0.0.1"), 0);
+        var states = new ArrayList<ForegroundLibrary.State>();
+        try (var foreground = new ForegroundLibrary(() -> System.nanoTime() / 1_000_000,
+                work -> { throw new AssertionError("Pre-start retirement dispatched work"); }, state -> {
+                    states.add(state);
+                    if (state.stage() == ForegroundLibrary.Stage.PAIRING) {
+                        closeForeground(handle[0]);
+                        check(!handle[0].retired()); // The start reservation still owns the envelope.
+                    }
+                })) {
+            handle[0] = foreground;
+            var binding = new DirectLocalSession.Binding(network, InetAddress.getByName("127.0.0.1"));
+            var selected = foreground.choose(binding);
+            check(!foreground.pair(selected, envelope("https://localhost")));
+            check(foreground.retired() && foreground.choose(binding) == null);
+            check(network.created == 0 && states.size() == 2);
+        }
+    }
+
+    private static void closeForeground(ForegroundLibrary foreground) { foreground.close(); }
 
     private void foregroundRetirement(boolean holdSetup) throws Exception {
         var lane = new ArrayBlockingQueue<Runnable>(1);
