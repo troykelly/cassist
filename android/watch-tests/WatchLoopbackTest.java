@@ -662,7 +662,7 @@ public final class WatchLoopbackTest {
                     check(socket.getInputStream().read() == -1);
                 }
                 listener.setSoTimeout(250);
-                try (var unexpected = listener.accept()) { throw new AssertionError("Implicit library reconnect"); }
+                try (var unexpected = listener.accept()) { check(!unexpected.isConnected()); }
                 catch (SocketTimeoutException expected) { noReconnect.countDown(); }
                 listener.setSoTimeout(4000);
                 try (var socket = listener.accept()) {
@@ -805,7 +805,7 @@ public final class WatchLoopbackTest {
                     check(delivered.get(delivered.size() - 1).view() == view);
                     var read = owner.libraryProviders(view);
                     check(held.await(3, TimeUnit.SECONDS));
-                    if (rejection == LibraryRejection.OWNER_CLOSE) owner.close();
+                    if (rejection == LibraryRejection.OWNER_CLOSE) closeOwner(owner);
                     else check(owner.revoke(authority) != null);
                     futureRejected(read);
                     futureRejected(owner.libraryProviders(view));
@@ -827,6 +827,8 @@ public final class WatchLoopbackTest {
             peer.get(4, TimeUnit.SECONDS);
         }
     }
+
+    private static void closeOwner(DirectLocalSession owner) { owner.close(); }
 
     private static void futureRejected(CompletableFuture<?> future) throws Exception {
         try { future.get(3, TimeUnit.SECONDS); throw new AssertionError("Unusable library operation succeeded"); }
