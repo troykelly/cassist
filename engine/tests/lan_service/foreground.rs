@@ -612,12 +612,15 @@ fn supervisor_activation_boots_matching_child_and_restart_discards_authority() {
     // The post-link checker validates the exact release/deps harness and its
     // sibling engine. Tie the existing Cargo spawn path to that layout without
     // accepting any runtime executable override.
-    let harness = std::env::current_exe().unwrap().canonicalize().unwrap();
-    let deps = harness.parent().unwrap();
-    assert_eq!(deps.file_name().unwrap(), "deps");
     let executable = std::path::Path::new(env!("CARGO_BIN_EXE_cassist-engine"));
-    let sibling = deps.parent().unwrap().join("cassist-engine");
-    assert!(executable.canonicalize().unwrap() == sibling);
+    let post_link = std::env::var("CASSIST_SYNTHETIC_POST_LINK_TEST").as_deref() == Ok("1");
+    if post_link {
+        let harness = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let deps = harness.parent().unwrap();
+        assert_eq!(deps.file_name().unwrap(), "deps");
+        let sibling = deps.parent().unwrap().join("cassist-engine");
+        assert!(executable.canonicalize().unwrap() == sibling);
+    }
 
     let rt = supervisor_runtime();
     let reservation = reserve();
@@ -680,6 +683,13 @@ fn supervisor_activation_boots_matching_child_and_restart_discards_authority() {
     // Dropping a live child closes/reaps it; the same port is reusable.
     drop(child);
     let _reusable = port.bind();
+    if post_link {
+        // A fixed stdout witness bypasses libtest's print-macro capture and
+        // does not create a file even if the assertion flag is set elsewhere.
+        let mut output = io::stdout().lock();
+        output.write_all(b"CASSIST_POST_LINK_ACTIVATION_OK\n").unwrap();
+        output.flush().unwrap();
+    }
 }
 
 #[cfg(target_os = "linux")]

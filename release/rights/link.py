@@ -2,13 +2,14 @@
 """Run the existing CI release link once and inspect its private output."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import selectors
+import shutil
 import signal
 import stat
 import struct
@@ -28,10 +29,30 @@ MEMBER = re.compile(rb"[A-Za-z0-9_][A-Za-z0-9_.+-]*\.o")
 ACTIVATION_TEST = "foreground::supervisor_activation_boots_matching_child_and_restart_discards_authority"
 RUNTIME_LIMIT = 8192
 RUNTIME_TIMEOUT = 120
+CLEANUP_TIMEOUT = 3
+ACTIVATION_WITNESS = b"CASSIST_POST_LINK_ACTIVATION_OK\n"
 
 
 class Refused(ValueError):
     pass
+
+
+class CleanupUnconfirmed(Refused):
+    pass
+
+
+@contextmanager
+def private_build_directory(parent):
+    directory = tempfile.mkdtemp(prefix="cassist-link-", dir=parent)
+    retain = False
+    try:
+        yield directory
+    except CleanupUnconfirmed:
+        retain = True
+        raise
+    finally:
+        if not retain:
+            shutil.rmtree(directory)
 
 
 def require(ok):
@@ -117,7 +138,7 @@ def executable_snapshot(stream, path):
     def identity(info):
         require(stat.S_ISREG(info.st_mode) and bool(info.st_mode & stat.S_IXUSR) and
                 0 < info.st_size <= MAX_BINARY)
-        return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_nlink, info.st_ctime_ns)
 
     require(path.resolve(strict=True) == path)
     initial = identity(os.fstat(stream.fileno()))
@@ -134,7 +155,8 @@ def open_executable(path):
 
 
 def runtime_pass(output):
-    require(re.fullmatch(rb"\s*running 1 test\n\.\n+test result: ok\. 1 passed; 0 failed; 0 ignored; "
+    require(re.fullmatch(rb"\s*running 1 test\n" + re.escape(ACTIVATION_WITNESS) +
+                         rb"\.\n+test result: ok\. 1 passed; 0 failed; 0 ignored; "
                          rb"0 measured; [0-9]+ filtered out; finished in [0-9]+\.[0-9]+s\s*", output) is not None)
 
 
@@ -146,40 +168,88 @@ def process_group_exists(pid):
     return True
 
 
+def wait_until(condition, deadline):
+    while not condition():
+        remaining = deadline - time.monotonic()
+        require(remaining > 0)
+        time.sleep(min(0.01, remaining))
+
+
+def terminal_leader(pid):
+    # Observe terminal state without releasing the PID that pins the PGID.
+    return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+
+
+def reap_activation(proc):
+    # A normal Popen.wait may treat ECHILD as exit 0; that is not evidence.
+    pid, status = os.waitpid(proc.pid, os.WNOHANG)
+    require(pid == proc.pid)
+    proc.returncode = os.waitstatus_to_exitcode(status)
+    return proc.returncode
+
+
+def cleanup_activation(proc, owned):
+    deadline = time.monotonic() + CLEANUP_TIMEOUT
+    try:
+        if owned:
+            terminal_leader(proc.pid)  # ECHILD means ownership is unconfirmed; do not signal.
+            os.killpg(proc.pid, signal.SIGKILL)
+            wait_until(lambda: terminal_leader(proc.pid), deadline)
+            reap_activation(proc)  # Only reap a known-dead leader.
+        # After release only observe. A zombie descendant or reused PGID
+        # may make the result unconfirmed; never signal on that evidence.
+        wait_until(lambda: not process_group_exists(proc.pid), deadline)
+    except BaseException as exc:
+        raise CleanupUnconfirmed() from exc
+
+
+def collect_activation(proc, deadline):
+    output, errors = bytearray(), bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(proc.stdout, selectors.EVENT_READ, output)
+        selector.register(proc.stderr, selectors.EVENT_READ, errors)
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            require(remaining > 0)
+            ready = selector.select(remaining)
+            require(bool(ready))
+            for key, _ in ready:
+                data = os.read(key.fd, min(4096, RUNTIME_LIMIT + 1 - len(key.data)))
+                if not data:
+                    selector.unregister(key.fileobj)
+                else:
+                    key.data.extend(data)
+                    require(len(key.data) <= RUNTIME_LIMIT)
+    require(not errors)
+    runtime_pass(output)
+
+
 def run_activation(harness, private):
     start = time.monotonic()
     deadline = start + RUNTIME_TIMEOUT
-    with subprocess.Popen([str(harness), "--exact", ACTIVATION_TEST, "--test-threads=1", "--format=terse"],
-                          cwd=private, env={"PATH": "/usr/bin:/bin", "HOME": str(private),
-                                            "TMPDIR": str(private), "LANG": "C", "LC_ALL": "C"},
-                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          start_new_session=True) as proc:
+    proc = subprocess.Popen([str(harness), "--exact", ACTIVATION_TEST, "--test-threads=1", "--format=terse"],
+                            cwd=private, env={"PATH": "/usr/bin:/bin", "HOME": str(private),
+                                              "TMPDIR": str(private), "LANG": "C", "LC_ALL": "C",
+                                              "CASSIST_SYNTHETIC_POST_LINK_TEST": "1"},
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            start_new_session=True)
+    owned = True
+    try:
+        collect_activation(proc, deadline)
+        wait_until(lambda: terminal_leader(proc.pid), deadline)
+        # Once the reap is attempted, do not signal even if it fails or is interrupted.
+        owned = False
         try:
-            output, errors = bytearray(), bytearray()
-            with selectors.DefaultSelector() as selector:
-                selector.register(proc.stdout, selectors.EVENT_READ, output)
-                selector.register(proc.stderr, selectors.EVENT_READ, errors)
-                while selector.get_map():
-                    remaining = deadline - time.monotonic()
-                    require(remaining > 0)
-                    ready = selector.select(remaining)
-                    require(bool(ready))
-                    for key, _ in ready:
-                        data = os.read(key.fd, min(4096, RUNTIME_LIMIT + 1 - len(key.data)))
-                        if not data:
-                            selector.unregister(key.fileobj)
-                        else:
-                            key.data.extend(data)
-                            require(len(key.data) <= RUNTIME_LIMIT)
-            require(proc.wait(timeout=max(0, deadline - time.monotonic())) == 0 and not errors and
-                    not process_group_exists(proc.pid))
-            runtime_pass(output)
-        finally:
-            if process_group_exists(proc.pid):
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            status = reap_activation(proc)
+        except BaseException as exc:
+            raise CleanupUnconfirmed() from exc
+        require(status == 0 and not process_group_exists(proc.pid))
+    except BaseException:
+        cleanup_activation(proc, owned)
+        raise
+    finally:
+        proc.stdout.close()
+        proc.stderr.close()
     return int((time.monotonic() - start) * 1000)
 
 
@@ -361,7 +431,7 @@ def main():
         else:
             require(args.commit is None)
         stage = "private build directory"
-        with tempfile.TemporaryDirectory(prefix="cassist-link-", dir=os.environ["RUNNER_TEMP"]) as temp, ExitStack() as held:
+        with private_build_directory(os.environ["RUNNER_TEMP"]) as temp, ExitStack() as held:
             base = Path(temp).resolve()
             cargo_env = {**os.environ, "CARGO_TARGET_DIR": str(base)}
             stage = "locked Cargo release build"
@@ -405,9 +475,16 @@ def main():
                                     "--test", "lan_service", "--no-run", "--message-format=json"],
                                    stdout=stream, stderr=subprocess.DEVNULL, check=True, env=cargo_env,
                                    stdin=subprocess.DEVNULL)
-                stage = "fresh harness and unchanged release executable"
+                stage = "fresh Cargo engine and exact activation harness"
                 harness = activation_harness(read_bytes(test_receipt, MAX_RECEIPT), root, base, target, exe)
-                require(executable_snapshot(original, exe) == expected)
+                stage = "release executable path and held file after harness compile"
+                actual = executable_snapshot(original, exe)
+                stage = "release executable bytes after harness compile"
+                require(actual[1] == expected[1])
+                stage = "release executable metadata after harness compile"
+                require(actual[0][:-1] == expected[0][:-1])
+                stage = "release executable ctime after harness compile"
+                require(actual[0][-1] == expected[0][-1])
                 with open_executable(harness) as test:
                     expected_test = executable_snapshot(test, harness)
                     private = base / "runtime"
@@ -426,6 +503,8 @@ def main():
                                 runtime_result="pass", runtime_exit_code=0, runtime_elapsed_ms=elapsed)
             stage = "private build cleanup"
         print(json.dumps(evidence, sort_keys=True))
+    except CleanupUnconfirmed:
+        parser.exit(1, f"Post-link evidence refused for {target}: synthetic activation cleanup unconfirmed; runner disposal required\n")
     except (AttributeError, KeyError, TypeError, ValueError, OSError, struct.error, subprocess.SubprocessError):
         parser.exit(1, f"Post-link evidence refused for {target}: {stage}\n")
 

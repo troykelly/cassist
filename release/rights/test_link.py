@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 import hashlib
 import json
+import os
 from pathlib import Path
+import signal
 import struct
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
-from release.rights.link import (CORE, RING, SOURCE, Refused, activation_harness, archive, executable_snapshot,
-                                 gnu_build_id, native, native_inputs, open_executable, outputs, runtime_pass)
+from release.rights.link import (ACTIVATION_WITNESS, CORE, RING, SOURCE, CleanupUnconfirmed, Refused, activation_harness,
+                                 archive, cleanup_activation, collect_activation, executable_snapshot, gnu_build_id,
+                                 native, native_inputs, open_executable, outputs, private_build_directory, runtime_pass)
 
 GNU = "aarch64-unknown-linux-gnu"
 DARWIN = "x86_64-apple-darwin"
@@ -208,6 +213,21 @@ class ReceiptTests(unittest.TestCase):
                 with self.assertRaises(Refused):
                     executable_snapshot(original, exe)
 
+    def test_activation_snapshot_tracks_hardlink_metadata_without_allowing_drift(self):
+        with tempfile.TemporaryDirectory() as temp:
+            exe = Path(temp).resolve() / "cassist-engine"
+            link = exe.with_suffix(".link")
+            exe.write_bytes(b"original")
+            exe.chmod(0o700)
+            with open_executable(exe) as original:
+                before = executable_snapshot(original, exe)
+                os.link(exe, link)
+                after = executable_snapshot(original, exe)
+                self.assertEqual(before[1], after[1])
+                self.assertEqual(before[0][:5], after[0][:5])
+                self.assertEqual(after[0][5], before[0][5] + 1)
+                self.assertNotEqual(before, after)
+
     def test_activation_requires_native_linux_x64_and_expected_pin(self):
         target, pin = "x86_64-unknown-linux-gnu", "a" * 64
         self.assertTrue(native_inputs(target, pin, pin.encode(), "linux", "x86_64"))
@@ -217,11 +237,57 @@ class ReceiptTests(unittest.TestCase):
             self.assertFalse(native_inputs(*args))
 
     def test_activation_accepts_only_one_exact_success(self):
-        output = (b"\nrunning 1 test\n.\ntest result: ok. 1 passed; 0 failed; 0 ignored; "
+        output = (b"\nrunning 1 test\n" + ACTIVATION_WITNESS + b".\ntest result: ok. 1 passed; 0 failed; 0 ignored; "
                   b"0 measured; 47 filtered out; finished in 0.18s\n\n")
         runtime_pass(output)
         for invalid in (output.replace(b"running 1", b"running 0"), output.replace(b"0 ignored", b"1 ignored"),
                         output.replace(b"1 passed", b"2 passed"), output.replace(b"\n.\n", b"\ni\n"),
-                        b"unexpected data\n" + output):
+                        output.replace(ACTIVATION_WITNESS, b""),
+                        output.replace(ACTIVATION_WITNESS, ACTIVATION_WITNESS * 2), b"unexpected data\n" + output):
             with self.assertRaises(Refused):
                 runtime_pass(invalid)
+
+
+class ActivationCleanupTests(unittest.TestCase):
+    def test_no_pipe_progress_is_bounded(self):
+        out_read, out_write = os.pipe()
+        err_read, err_write = os.pipe()
+        try:
+            with os.fdopen(out_read, "rb") as output, os.fdopen(err_read, "rb") as errors:
+                with patch("release.rights.link.time.monotonic", return_value=100):
+                    with self.assertRaises(Refused):
+                        collect_activation(SimpleNamespace(stdout=output, stderr=errors), 100)
+        finally:
+            os.close(out_write)
+            os.close(err_write)
+
+    def test_owned_terminal_leader_pins_signal_until_reaped(self):
+        calls = []
+        proc = SimpleNamespace(pid=123, returncode=None)
+        with (patch("release.rights.link.terminal_leader", side_effect=lambda pid: calls.append("observe") or True),
+              patch("release.rights.link.os.killpg", side_effect=lambda pid, sig: calls.append((pid, sig))),
+              patch("release.rights.link.os.waitpid", side_effect=lambda pid, flags: calls.append("reap") or (pid, 9)),
+              patch("release.rights.link.process_group_exists", side_effect=lambda pid: calls.append("empty") or False)):
+            cleanup_activation(proc, True)
+        self.assertEqual(calls, ["observe", (123, signal.SIGKILL), "observe", "reap", "empty"])
+        self.assertEqual(proc.returncode, -9)
+
+    def test_post_leader_group_timeout_never_signals_and_retains_directory(self):
+        proc = SimpleNamespace(pid=123, returncode=0)
+        with tempfile.TemporaryDirectory() as outer:
+            with (patch("release.rights.link.CLEANUP_TIMEOUT", 0),
+                  patch("release.rights.link.process_group_exists", return_value=True),
+                  patch("release.rights.link.os.killpg") as kill):
+                with self.assertRaises(CleanupUnconfirmed):
+                    with private_build_directory(outer) as scratch:
+                        cleanup_activation(proc, False)
+                kill.assert_not_called()
+                self.assertTrue(Path(scratch).is_dir())
+
+    def test_unknown_leader_ownership_never_signals(self):
+        proc = SimpleNamespace(pid=123, returncode=None)
+        with (patch("release.rights.link.terminal_leader", side_effect=ChildProcessError),
+              patch("release.rights.link.os.killpg") as kill):
+            with self.assertRaises(CleanupUnconfirmed):
+                cleanup_activation(proc, True)
+            kill.assert_not_called()
