@@ -671,6 +671,89 @@ fn supervisor_activation_boots_matching_child_and_restart_discards_authority() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "interactive synthetic JVM parent over private stdin/stdout"]
+fn java_foreground_fixture() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+
+    assert_eq!(
+        std::env::var("CASSIST_SYNTHETIC_FOREGROUND_TEST").as_deref(),
+        Ok("1")
+    );
+    for fd in ["/proc/self/fd/0", "/proc/self/fd/1"] {
+        assert!(std::fs::read_link(fd)
+            .unwrap()
+            .as_os_str()
+            .as_encoded_bytes()
+            .starts_with(b"pipe:["));
+    }
+    let mut reservation = reserve();
+    let address = reservation.local_addr().unwrap();
+    let origin = format!("https://{address}");
+    let (leaf, key) = keypair("127.0.0.1");
+    let key = Zeroizing::new(key);
+    let pin = leaf_pin(&leaf);
+    let expected_pin = <[u8; 32]>::try_from(URL_SAFE_NO_PAD.decode(&pin).unwrap()).unwrap();
+    let manifest = activation_manifest(
+        address.to_string().as_bytes(),
+        origin.as_bytes(),
+        &leaf,
+        &expected_pin,
+    );
+    let port = Arc::clone(&reservation.port);
+    let peer = Peer::new(address, leaf);
+    let rt = supervisor_runtime();
+    let mut input = io::stdin().lock();
+    for index in 0..2 {
+        let mut child = rt.block_on(async {
+            use tokio::{io::AsyncWriteExt, net::UnixStream};
+            let (mut provider, consumer) = UnixStream::pair().unwrap();
+            provider.write_all(key.secret_der()).await.unwrap();
+            provider.shutdown().await.unwrap();
+            let executable = std::path::Path::new(env!("CARGO_BIN_EXE_cassist-engine"));
+            let launch =
+                supervisor_boot::activation::from_trusted_context(executable, &manifest, consumer)
+                    .unwrap();
+            supervisor_boot::launch_inner(
+                Some(launch),
+                |command| reservation.spawn_handoff(command),
+                std::future::ready(()),
+            )
+            .await
+            .unwrap()
+        });
+        let grant = rt.block_on(child.test_issue_read_grant()).unwrap();
+        assert_eq!(grant[0], 0x81);
+        let envelope = serde_json::from_slice::<Value>(&grant[23..]).unwrap();
+        let pair = Zeroizing::new(pairing(&envelope, NONCE));
+        let receipt = peer.request(&pair_head(pair.len()), &pair);
+        assert_eq!(receipt.status, 201);
+        let token = receipt.body["accessToken"].as_str().unwrap();
+        let caps = peer.request(&cap_head(&receipt.body["accessToken"]), &[]);
+        assert_eq!(caps.status, 200);
+        assert!(
+            caps.body["permission"] == "read",
+            "Unexpected fixture permission"
+        );
+        println!(
+            "FOREGROUND_FIXTURE {}",
+            json!({"origin":origin, "pin":pin, "token":token, "instance":caps.body["engineInstance"]})
+        );
+        io::stdout().flush().unwrap();
+
+        let mut command = [0];
+        let count = input.read(&mut command).unwrap();
+        rt.block_on(child.shutdown()).unwrap();
+        reservation = port.bind();
+        match (index, count, command[0]) {
+            (_, 0, _) => return, // Java failure/exit closes its private pipe.
+            (0, 1, b'R') => (),
+            _ => panic!("invalid foreground fixture command"),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn supervisor_rejects_absent_mismatched_or_incomplete_provider() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use supervisor_boot::{launch, launch_inner, AuthorizedLaunch, Profile};
