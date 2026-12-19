@@ -66,16 +66,21 @@ owner's mailbox must confirm a current live library lease before the foreground
 owner exposes an opaque read view. Each deliberate read admits one callback at
 a time; completion rechecks the exact view and underlying lease on the lane,
 not just the last delivered event. Callback failure or dispatcher refusal
-retires the owner; refusal invokes no presentation callback off-lane. A bounded
+retires the owner; refusal invokes no presentation callback off-lane. An
+adapter that loses its presentation dispatcher must independently hide any
+previously rendered protected data; internal retirement cannot update that UI.
+A bounded
 four-entry internal signal/continuation queue posts one drain at a time; overflow
 fails closed. The lane adapter must enqueue rather than run inline and must
-serialize selection, lifecycle and observer deliveries. Observers cannot
-recursively initiate work; enqueue an explicit intent instead. Loss, replacement
+serialize selection, lifecycle and observer deliveries. Observer and result
+callbacks must enqueue all intents (including close or loss) rather than
+reenter the owner; a reentrant emergency close fences data but does not
+deliver another callback. Loss, replacement
 and close clear the foreground projection immediately, before physical
 retirement; stale completions and callback payloads are discarded. New binding
 or reentry requires a fresh selection and independently trusted grant. Close
 ends this owner lifetime; a platform creating another one must wait for the
-previous pairing worker to retire rather than queue work. There is no
+previous pairing worker to retire (`retired()`) rather than queue work. There is no
 discovery, credential storage, Android network binding, or Activity integration.
 
 A credential-free

@@ -39,6 +39,8 @@ public final class WatchLoopbackTest {
         tests.pairingRecovery();
         tests.foregroundHandoff();
         tests.foregroundRefusals();
+        tests.foregroundRetirement(false);
+        tests.foregroundRetirement(true);
         tests.libraryOnlyOwner();
         for (var rejection : LibraryRejection.values()) tests.libraryAdmission(rejection);
         tests.localOriginParity();
@@ -192,6 +194,12 @@ public final class WatchLoopbackTest {
                     check(foreground.pair(selection, envelope("https://localhost:" + listener.getLocalPort())));
                     if (expected == ForegroundLibrary.Stage.CLOSED) {
                         check(dispatchRefused.await(3, TimeUnit.SECONDS));
+                        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                        while (!foreground.retired()) {
+                            check(System.nanoTime() < deadline);
+                            Thread.sleep(5);
+                        }
+                        check(foreground.choose(binding) == null);
                         check(states.get(states.size() - 1).stage() == ForegroundLibrary.Stage.PAIRING && lane.isEmpty());
                     } else {
                         drain(lane);
@@ -202,6 +210,71 @@ public final class WatchLoopbackTest {
                 }
                 peer.get(4, TimeUnit.SECONDS);
             }
+        }
+    }
+
+    private void foregroundRetirement(boolean holdSetup) throws Exception {
+        var lane = new ArrayBlockingQueue<Runnable>(1);
+        var states = new ArrayList<ForegroundLibrary.State>();
+        var held = new CountDownLatch(1);
+        var reply = new CountDownLatch(1);
+        var loopback = InetAddress.getByName("127.0.0.1");
+        try (var listener = (SSLServerSocket) context.getServerSocketFactory().createServerSocket(0, 2, loopback)) {
+            listener.setSoTimeout(4000);
+            var peer = new FutureTask<Void>(() -> {
+                try (var socket = listener.accept()) {
+                    pairingBody(socket);
+                    pairingReceipt(socket, ",\"engineInstance\":\"" + A + "\"");
+                }
+                try (var socket = listener.accept()) {
+                    socket.setSoTimeout(4000);
+                    accept(socket, headers(socket, false), "");
+                    send(socket, libraryHello(A));
+                    request(socket, 1, "engine.capabilities");
+                    if (!holdSetup) {
+                        result(socket, 1, libraryCapabilities(A, true));
+                        request(socket, 2, "library.providers");
+                    }
+                    held.countDown();
+                    if (!holdSetup) {
+                        check(reply.await(3, TimeUnit.SECONDS));
+                        result(socket, 2, "{\"providers\":[]}");
+                    }
+                    check(socket.getInputStream().read() == -1);
+                }
+                return null;
+            });
+            var thread = new Thread(peer); thread.setDaemon(true); thread.start();
+            var binding = new DirectLocalSession.Binding(SocketFactory.getDefault(), loopback);
+            try (var foreground = new ForegroundLibrary(() -> System.nanoTime() / 1_000_000, lane::add, states::add)) {
+                var selection = foreground.choose(binding);
+                check(foreground.pair(selection, envelope("https://localhost:" + listener.getLocalPort())));
+                drain(lane);
+                check(states.get(states.size() - 1).stage() == ForegroundLibrary.Stage.PAIRED);
+                check(foreground.connect(selection));
+                if (holdSetup) {
+                    check(held.await(3, TimeUnit.SECONDS));
+                    check(foreground.lost(selection));
+                    check(states.stream().noneMatch(state -> state.view() != null));
+                } else {
+                    while (states.get(states.size() - 1).stage() != ForegroundLibrary.Stage.LIVE) drain(lane);
+                    var view = states.get(states.size() - 1).view();
+                    // Flush the direct mailbox before the peer releases the result; the next
+                    // scheduled drain is then the successful read, not a setup event.
+                    check(foreground.providers(view, result -> { throw new AssertionError("Retired success delivered"); }));
+                    check(held.await(3, TimeUnit.SECONDS));
+                    check(!foreground.providers(view, result -> { throw new AssertionError("Duplicate read delivered"); }));
+                    for (Runnable next; (next = lane.poll()) != null;) next.run();
+                    reply.countDown();
+                    var completion = lane.poll(3, TimeUnit.SECONDS);
+                    check(completion != null && foreground.lost(selection));
+                    completion.run();
+                    check(!foreground.providers(view, result -> { throw new AssertionError("Stale read delivered"); }));
+                }
+                check(states.get(states.size() - 1).stage() == ForegroundLibrary.Stage.UNAVAILABLE);
+                check(!foreground.connect(selection));
+            }
+            peer.get(4, TimeUnit.SECONDS);
         }
     }
 
