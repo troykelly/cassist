@@ -1,7 +1,7 @@
 # Google Play privacy: source inventory and publication gates
 
-**Internal review draft.** Baseline: `93d8c79840e2733141f901af4106c1ed882f6158400194adb30a02e63ae91b95`
-([PR #193](https://github.com/troykelly/cassist/pull/193)). Pair this with the
+**Internal review draft.** Baseline: `93e102b72f4fa47d92d585fabe8c4d095c74d96b01d524969474f63d9e0c9490`
+([PR #194](https://github.com/troykelly/cassist/pull/194)). Pair this with the
 [English privacy draft](privacy-policy-draft.md). The baseline is not a Play
 artifact. This inventory separates source behavior from future requirements;
 it is not a completed Data Safety form or a live service audit.
@@ -25,7 +25,9 @@ SDK inventory. Do not use non-ancestor prototypes or test tools as release evide
 | Pairing inputs and direct session | A caller supplies the engine address, pin, expected engine instance, bearer, and a socket bound to the chosen local network. The code verifies the TLS peer pin and exact subject alternative name before it sends the bearer to the engine. | [Direct session and socket](../android/session-watch.md). In-memory controller authority only. Android discovery, pairing UI, credential persistence and permission handling are not implemented here. No cloud dialing or REST fallback. |
 | Playback and queue | Session and playback status, observed position, queue/source references and revisions arrive from the paired engine. Explicit move/remove sends the selected entry, revision and command key back to that engine. | [Session watch](../android/session-watch.md), [queue commands](../android/queue-commands.md). No automatic write replay. No claim about an actual Android display lifecycle, crash logs, or engine retention. |
 | Library and provider data | An explicit request over the same connection retrieves a bounded page of provider projections, labels, opaque navigation references/cursors and, when negotiated, limited Emby Audio detail. The engine, not the controller, contacts the configured source. | [Library adapter](../android/library.md). Current pane data is held in memory; no speculative fetch, artwork fetch, provider credential transfer by the controller, or direct provider connection. Engine and external provider retention must be assessed separately. |
-| Remote sign-in and registration | No Android browser OAuth, cloud session or registration in these sources. The planned Aperim Identity flow would provide a validated issuer/pairwise subject scoped to the approved environment and RP group; Cassist session issuance and role, device, tenant and subscription authority are separate. | [Identity contract](identity-contract.md), [private portal adapters](../cloud/customer/README.md), [remote control policy](../cloud/backend/remote-control/README.md). The portal adapter exercises transactions, cookies and private session issuance ports offline; it does not establish a public session store or account lifecycle. Verify actual client registration, recipients and records before disclosure. |
+| Remote sign-in and registration | No Android browser OAuth, cloud session or registration in these sources. The planned Aperim Identity flow would provide a validated issuer/pairwise subject scoped to the approved environment and RP group; Cassist session issuance and role, device, tenant and subscription authority are separate. | [Identity contract](identity-contract.md), [private portal adapters](../cloud/customer/README.md), [remote control policy](../cloud/backend/remote-control/README.md). Verify actual client registration, recipients and records before disclosure. |
+| Private portal session authority | The offline SQLite proof issues and checks local sessions. Its pinned authority scope is separate from the matching opaque subject stored with the session. It stores digests of the browser binding and bearer, not their raw values; the proof does not persist provider codes/tokens or raw cookies. Expiry denies use but does not erase rows. | [Private SQLite session proof](../cloud/customer/portal-session.md#proof-and-ownership). Exact logout or explicit expiry scrub clears subject and browser digest; replay-prevention records remain until eligible, explicit prune. Idle storage can retain expired rows indefinitely. Neither local logout nor expiry implements account deletion, provider-session revocation or tenant revocation. No hosted store, automatic cleanup or physical erasure claim. |
+| Offline simulated connection | Planned, clearly labeled access for all users to synthetic queue, session and library fixtures, with explicit entry, reset and exit. No credentials, real devices, network, or entitlements. | Proposed app scope only, not present in the baseline. Require independent fixture state and no hand-off of real authorities, commands or data between simulation and real connections. Qualify the exact artifact on a device as specified below. |
 | Remote browse, artwork, and previews | The planned paid remote service would process limited catalogue display data and engine-derived still artwork through Cloudflare after explicit engine registration and per-library enablement. No playback or provider credentials through cloud. Future bounded Android-only video previews are a separate scope, not an Audio MVP data flow. | [Remote browse design and cache limits](remote-browse.md). Adapter and storage tests are not live processing or a retention guarantee. Verify rights, recipients, access, retention and purge before any activation. |
 | Payments | No checkout, app purchase or payment credentials in the Android source. Private offline Stripe verification accepts bounded authenticated snapshots and yields event type plus event, customer and subscription references for reconciliation. | [Stripe verifier scope](../cloud/customer/README.md#private-stripe-event-verification). No live route, account linkage, payment or entitlement authority, processor retention claim, or proof of Play-compliant purchase flow. |
 | Diagnostics | No Android analytics or network sender found in these classes. Engine registration and telemetry are independent and off by default. The policy holds a volatile aggregate of two coarse fault counts and drops pending reports on revocation. | [Telemetry policy](../cloud/telemetry/README.md). No automatic collection, persistent consent, live ingress, or retained reports in this slice. A future transport has network metadata even if its body has no identifiers; verify it and any platform/provider logs. |
@@ -43,7 +45,16 @@ SDK inventory. Do not use non-ancestor prototypes or test tools as release evide
    exceptions independently under [Play Data Safety](https://support.google.com/googleplay/android-developer/answer/10787469?hl=en);
    encryption in transit alone is not evidence for an exemption. Do not guess
    the live Console answers.
-2. **Finish and verify the policy.** Confirm the release data categories,
+2. **Qualify the planned simulation separately.** On the exact app bundle,
+   demonstrate that every user can enter, reset and exit a clearly labeled
+   simulation. Compare behavior with and without network access. Trace network
+   and device-discovery activity; require none from the simulated connection.
+   Require synthetic session, queue and library state only, with no credential
+   lookup, account or entitlement check. Verify that entering, resetting and
+   exiting cannot copy identifiers, data or commands in either direction
+   between simulation and a real connection. Do not declare this behavior
+   supported based on the documentation alone.
+3. **Finish and verify the policy.** Confirm the release data categories,
    purposes, recipients, safeguards, actual retention/deletion practices and a
    working privacy contact. Include support records, provider/service roles,
    logs, replicas and backups as applicable. Confirm the operator name agrees
@@ -52,7 +63,7 @@ SDK inventory. Do not use non-ancestor prototypes or test tools as release evide
    link or text in the app. Use stable HTTPS English HTML and verify access
    without sign-in; approve the exact policy and declaration together. This
    Markdown draft is not that URL and does not authorize a release.
-3. **Decide and verify account deletion by route.** Local pairing alone does
+4. **Decide and verify account deletion by route.** Local pairing alone does
    not create a hosted account. For a LAN-only bundle, prove that no app account
    creation or app-directed web signup exists and answer the Console questions
    accurately. If the release offers account creation, including via a linked
@@ -63,11 +74,12 @@ SDK inventory. Do not use non-ancestor prototypes or test tools as release evide
    and deletion of a separate provider identity. Verify the request, authority
    revocation, downstream deletion and any stated exceptions for retained data;
    make the applicable timelines and reasons clear. See [Play account deletion guidance](https://support.google.com/googleplay/android-developer/answer/13327111?hl=en).
-4. **Keep inactive processing out of the release claim.** Approve each optional
+5. **Keep inactive processing out of the release claim.** Approve each optional
    flow and its limits before activation. Confirm actual data, account and rights
-   lifecycle for Identity and Cloudflare; qualify end-to-end purge for any
-   remote cache; and define finite retention and access for any telemetry
-   aggregates. Verify the chosen subscription access and purchase/link flow
+   lifecycle for Identity and Cloudflare, including enforceable hosted session
+   retention and erasure during inactivity and across restore; qualify
+   end-to-end purge for any remote cache; and define finite retention and
+   access for any telemetry aggregates. Verify the chosen subscription access and purchase/link flow
    against [Play Payments policy](https://support.google.com/googleplay/android-developer/answer/9858738?hl=en)
    before exposing it. Private code and synthetic tests do not authorize live
    processing. Follow the [release policy](releases.md) for delivery, verification

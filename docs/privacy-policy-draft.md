@@ -31,6 +31,15 @@ content and library information. The controller does not send those services
 your provider credentials. Playback does not pass through Cassist cloud
 services.
 
+## Planned offline simulation
+
+The planned app will offer a clearly labeled simulated connection to all users.
+It will show synthetic sessions, queue entries, and library data. It will not
+need an account, credentials, devices, network access, or an entitlement. The
+design calls for explicit entry, reset to the synthetic starting state, and
+exit without carrying simulated data into a real connection. These are plans,
+not features of the reviewed controller code.
+
 ## Sign-in, remote features, payments, and diagnostics
 
 The reviewed controller code does not offer cloud sign-in, paid remote access,
