@@ -26,6 +26,10 @@ async function put(file,bytes,embed=false) {
 const decoder=new TextDecoder('utf-8',{fatal:true});
 const exact={
   'portal-oidc.mjs':[["import * as oidc from 'openid-client';",'openid-client']],
+  'portal-transaction.mjs':[
+    ["import { CompactEncrypt } from 'jose/jwe/compact/encrypt';",'jose/jwe/compact/encrypt'],
+    ["import { compactDecrypt } from 'jose/jwe/compact/decrypt';",'jose/jwe/compact/decrypt'],
+  ],
   'vendor/openid-client/build/index.js':[
     ["import * as oauth from 'oauth4webapi';",'oauth4webapi'],
     ["import { compactDecrypt } from 'jose/jwe/compact/decrypt';",'jose/jwe/compact/decrypt'],
@@ -71,6 +75,12 @@ for (const {name,files} of portalArchives()) {
   }
 }
 const app='portal-oidc.mjs', exercise='portal-oidc.exercise.mjs';
+const transaction='portal-transaction.mjs', transactionExercise='portal-transaction.exercise.mjs';
+await put(transaction,link(transaction,await readFile(new URL(transaction,import.meta.url)),{
+  'jose/jwe/compact/encrypt':aliases['jose/jwe/compact/encrypt'],
+  'jose/jwe/compact/decrypt':aliases['jose/jwe/compact/decrypt'],
+}),true);
+await put(transactionExercise,link(transactionExercise,await readFile(new URL(transactionExercise,import.meta.url)),{}),true);
 await put(app,link(app,await readFile(new URL(app,import.meta.url)),{'openid-client':aliases['openid-client']}),true);
 await put(exercise,link(exercise,await readFile(new URL(exercise,import.meta.url)),{}),true);
 await put('fixture.mjs',`import {exercisePortalOidc} from './${exercise}';
@@ -149,7 +159,7 @@ try {
     assert.ok(size<=1024);
     chunks.push(value);
   }
-  const expected={accepted:1,negativeCases:12,acceptedNetwork:{discovery:2,token:1,jwks:1}};
+  const expected={accepted:1,negativeCases:20,acceptedNetwork:{discovery:2,token:1,jwks:1},sealed:{winners:1,markers:2,claimCalls:5}};
   assert.deepEqual(JSON.parse(decoder.decode(Buffer.concat(chunks))),expected);
   console.log(`portal workerd ${process.arch}: ${JSON.stringify(expected)}`);
 } finally {

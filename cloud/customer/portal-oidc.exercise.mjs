@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Aperim-Commercial
 // Synthetic issuer only. No network, real accounts, or persistent storage.
 import { createPortalOidc } from './portal-oidc.mjs';
+import { exercisePortalTransaction } from './portal-transaction.exercise.mjs';
 
 function check(ok) { if (!ok) throw Error('portal qualification failed'); }
 const issuer='https://issuer.invalid', redirect='https://portal.invalid/callback';
@@ -22,12 +23,13 @@ export async function exercisePortalOidc() {
     const equalScope = (a,b)=>JSON.stringify(a)===JSON.stringify(b);
     const adapter=createPortalOidc(config,{clock:()=>now,
       put(tx) {counts.put++;if (records.has(tx.state)) return false;records.set(tx.state,tx);return true;},
-      take({scope,browser,state,now}) {
+      take({scope,browser,state,now:checked}) {
         counts.take++;
         const tx=records.get(state);
-        if (!tx || tx.browser!==browser || !equalScope(tx.scope,scope) || tx.until<=now) return null;
+        if (!tx || tx.browser!==browser || !equalScope(tx.scope,scope) || tx.until<=checked) return null;
         records.delete(state);
         if (mode==='ambiguous') throw Error('synthetic lost commit response');
+        if (mode==='elapsed-at-take') now=tx.until;
         return tx;
       },
       async network(url,opts) {
@@ -103,5 +105,15 @@ export async function exercisePortalOidc() {
   }
   const elapsed=fixture(), expired=await elapsed.initiate();elapsed.advance();
   check(await elapsed.adapter.complete(expired,browser)===null && elapsed.counts.token===0);
-  return {accepted:accepted.length,negativeCases:denied+1,acceptedNetwork:{discovery:good.counts.discovery,token:good.counts.token,jwks:good.counts.jwks}};
+  const late=fixture('elapsed-at-take'), lateCallback=await late.initiate();
+  check(await late.adapter.complete(lateCallback,browser)===null && late.counts.discovery===1 && late.counts.token===0 && late.records.size===0);
+  const refusal=fixture(), refusalCallback=await refusal.initiate();
+  const stateOnly=refusalCallback.split('&code=')[0];
+  for (const suffix of ['', '&code=', '&code='+ 'x'.repeat(2049), '&error_description=reason', '&code=abc&error=access_denied', '&error=']) {
+    check(await refusal.adapter.complete(stateOnly+suffix,browser)===null && refusal.counts.take===0);
+  }
+  check(await refusal.adapter.complete(stateOnly+'&error=access_denied&error_description=not+granted',browser)===null);
+  check(refusal.counts.take===1 && refusal.records.size===0 && refusal.counts.discovery===1 && refusal.counts.token===0);
+  check(await refusal.adapter.complete(refusalCallback,browser)===null && refusal.counts.token===0);
+  return {accepted:accepted.length,negativeCases:denied+9,acceptedNetwork:{discovery:good.counts.discovery,token:good.counts.token,jwks:good.counts.jwks},sealed:await exercisePortalTransaction()};
 }

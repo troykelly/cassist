@@ -21,7 +21,7 @@ export async function checked(path,hash,size,max=192*1024**2) {
 
 export function portalArchives() {
   assert.deepEqual(Object.keys(manifest.packages),['jose','oauth4webapi','openid-client']);
-  assert.equal(Object.keys(modules).length,14);
+  assert.equal(Object.keys(modules).length,16);
   return Object.entries(manifest.packages).map(([name,{size,license}])=>{
     const {version,resolved,integrity,license:spdx}=lock.packages[`node_modules/${name}`];
     assert.equal(lock.packages[''].dependencies[name],version);
