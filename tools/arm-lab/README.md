@@ -24,17 +24,27 @@ the same CPU, host and profile, without competing load. Run the comparison more
 than once when assessing a regression; save stdout **and** stderr because some
 Rust probes report on stderr. `--ref` selects a commit reachable in `--repo`
 (default: HEAD in the current directory); the runner executes an exported
-snapshot, not working-tree changes. It needs temporary write space beside the
-script and does not change the source or its checkout. Cargo builds outside the
-measured envelope, offline and locked, using a disposable target directory.
+snapshot, not working-tree changes. `--scratch-root` accepts an existing
+canonical, caller-owned directory that is not group- or world-writable. The
+runner creates a private disposable child there (or beside the script by
+default). Compiler output, build/target directories and test temporary files
+stay in that child. Cargo builds outside the measured envelope, offline and
+locked, with `--cargo-jobs 1` or `2` (default `2`, also printed in the receipt).
+The job limit is separate from the workload's CPU affinity; it is not a
+filesystem quota or a limit on every compiler thread.
 
 The runner pins only the worker to one permitted logical CPU and sets and reads
 back both `RLIMIT_AS` values before `exec`. These settings survive exec; worker
 threads inherit affinity and limits. Affinity is not CPU reservation, a CPU
 frequency cap, or a simulation of Pi memory bandwidth. Virtual address space is
-not RSS or a shared memory budget across workers. Only the owned process group
-is signalled if a test exceeds the timeout or the runner receives a keyboard
-interrupt. `wait4` reports whole-process CPU time, peak RSS (including its brief
+not RSS or a shared memory budget across workers. Standalone, each child runs
+in an owned process group; timeout or SIGINT/SIGTERM/SIGHUP stops that group.
+`--guarded` is for an external supervisor and requires an explicit scratch
+root and an inherited supervisor session. The lab leaves signalling that
+group to its owner. The lab reaps adopted descendants and fails without
+removing scratch if a live descendant remains; it does not signal separate
+sessions or guarantee cleanup after SIGKILL. A guarded caller must quarantine
+a failed run if cleanup cannot be proved. `wait4` reports whole-process CPU time, peak RSS (including its brief
 Python pre-exec phase) and scheduler context switches. The Python high-water
 mark (~11 MiB here) sets a measurement floor. Each RSS is a single whole-process
 value, including setup and both modes, not a per-mode RSS comparison or a precise

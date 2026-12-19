@@ -3,13 +3,14 @@ import json
 import os
 from pathlib import Path
 import resource
+import signal
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from lab import command, run, select_artifact, snapshot, test_args
+from lab import Supervisor, build, build_env, command, parser, run, scratch_space, select_artifact, snapshot, test_args
 
 
 class LabTest(unittest.TestCase):
@@ -30,7 +31,7 @@ class LabTest(unittest.TestCase):
             select_artifact(data, 'test', 'invalid')
 
     def test_zero_test_selection_is_rejected(self):
-        def list_tests(tmp, argv, cpu, memory, timeout, result):
+        def list_tests(tmp, argv, cpu, memory, timeout, result, supervisor):
             self.assertEqual(argv[:2], ['test-binary', '--list'])
             if argv[2:] in ([], ['--ignored'], ['--exact', 'probe', '--ignored']):
                 result.write(b'probe: test\n\n1 test, 0 benchmarks\n')
@@ -95,6 +96,83 @@ class LabTest(unittest.TestCase):
             with self.assertRaises(subprocess.TimeoutExpired):
                 run(Path(tmp), [sys.executable, '-I', '-c', 'import time; time.sleep(30)'],
                     cpu, 256 * 1024 * 1024, 1)
+
+    def test_cargo_jobs_and_scratch_build_paths_are_explicit(self):
+        args = parser().parse_args(['check', '--lib'])
+        self.assertEqual(args.cargo_jobs, 2)
+        with self.assertRaises(SystemExit):
+            with patch('sys.stderr'):
+                parser().parse_args(['--cargo-jobs', '3', 'check', '--lib'])
+        tmp = Path('/synthetic')
+        env = build_env(tmp)
+        artifact = {'reason': 'compiler-artifact', 'target': {'kind': ['lib'], 'name': 'cassist_engine'},
+                    'executable': '/synthetic/target/test'}
+        with patch('lab.command', return_value=json.dumps(artifact).encode()) as cargo:
+            self.assertEqual(build(tmp, env, 'lib', 'cassist_engine', 1, None), artifact['executable'])
+        argv = cargo.call_args.args[0]
+        self.assertEqual(argv[argv.index('--jobs') + 1], '1')
+        self.assertEqual(argv[argv.index('--target-dir') + 1], '/synthetic/target')
+        self.assertIn('--locked', argv)
+        self.assertIn('--offline', argv)
+        self.assertEqual(env['CARGO_BUILD_BUILD_DIR'], '/synthetic/build')
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux controls')
+    def test_sigterm_stops_owned_group_and_preserves_unrelated_child(self):
+        code = ('import os, signal, subprocess, sys, time; '
+                'subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]); '
+                'os.kill(os.getppid(), signal.SIGTERM); time.sleep(30)')
+        # The unrelated process is intentionally owned by a separate parent,
+        # outside the lab supervisor's dedicated child ownership contract.
+        unrelated = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True)
+        try:
+            fixture = ('from pathlib import Path\nfrom lab import Supervisor, scratch_space\n'
+                       'import sys\ns = Supervisor()\nroot = Path(sys.argv[1])\n'
+                       'with s.active(), scratch_space(root, s) as tmp:\n'
+                       '    s.invoke([sys.executable, "-c", sys.argv[2]], tmp, None, None)')
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td).resolve()
+                result = subprocess.run([sys.executable, '-B', '-c', fixture, str(root), code],
+                                        cwd=Path(__file__).parent, capture_output=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b'cancelled by SIGTERM', result.stderr)
+                self.assertEqual(list(root.iterdir()), [])
+            self.assertIsNone(unrelated.poll())
+        finally:
+            unrelated.kill()
+            unrelated.wait()
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux controls')
+    def test_live_detached_descendant_quarantines_scratch(self):
+        detached = ('from pathlib import Path; import subprocess, sys; '
+                    'p=subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], '
+                    'start_new_session=True); Path("pid").write_text(str(p.pid))')
+        with tempfile.TemporaryDirectory() as td, Supervisor().active() as supervisor:
+            root = Path(td).resolve()
+            with self.assertRaisesRegex(RuntimeError, 'scratch retained'):
+                with scratch_space(root, supervisor) as scratch:
+                    supervisor.invoke([sys.executable, '-c', detached], scratch, None, None)
+            self.assertTrue(scratch.is_dir())
+            pid = int((scratch / 'pid').read_text())
+            try:
+                self.assertEqual(os.waitpid(pid, os.WNOHANG), (0, 0))
+            finally:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux controls')
+    def test_guarded_child_inherits_group_and_scratch_rejects_symlink(self):
+        with tempfile.TemporaryDirectory() as td, Supervisor(guarded=True).active() as supervisor:
+            root = Path(td).resolve()
+            link = root / 'alias'
+            link.symlink_to(root)
+            with self.assertRaisesRegex(ValueError, 'canonical'):
+                with scratch_space(link, supervisor):
+                    self.fail('accepted symlink scratch root')
+            with scratch_space(root, supervisor) as scratch:
+                self.assertEqual(scratch.stat().st_mode & 0o777, 0o700)
+                code = f'import os; assert os.getpgrp() == {os.getpgrp()}; assert os.getsid(0) == {os.getsid(0)}'
+                self.assertEqual(supervisor.invoke([sys.executable, '-I', '-c', code], scratch, None, None), 0)
+            self.assertFalse(scratch.exists())
 
 
 if __name__ == '__main__':
