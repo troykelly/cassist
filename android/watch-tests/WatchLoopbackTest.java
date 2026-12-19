@@ -33,10 +33,76 @@ public final class WatchLoopbackTest {
         var tests = new WatchLoopbackTest(args[0]);
         tests.roundTrip(); tests.unsupported(); tests.detailNegotiation(); tests.badUpgrade(); tests.badFrame(); tests.badIdentity();
         tests.composedIdleAndRetirement();
+        tests.pairingRecovery();
         for (String invalid : List.of("{\"x\":1,\"x\":2}", "{\"x\":\"\\uD800\"}", "{\"x\":01}", "{\"x\":true}{}", "{".repeat(100)))
             reject(() -> WatchJson.parse(invalid));
         reject(() -> SessionWatch.validateDetail(WatchJson.parse(DETAIL.replace("\\\"r\\\"", "\\\"x\\\"").replace("\"cursor\":\"c\"", "\"cursor\":\"!\"")), "id", 0));
         System.out.println("Pinned WSS/session watch JVM checks passed");
+    }
+
+    private void pairingRecovery() throws Exception {
+        var held = new CountDownLatch(1);
+        try (var listener = (SSLServerSocket) context.getServerSocketFactory().createServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))) {
+            listener.setSoTimeout(5000);
+            var peer = new FutureTask<Void>(() -> {
+                byte[] first;
+                try (var socket = listener.accept()) { first = pairingBody(socket); } // lost receipt after send
+                try (var socket = listener.accept()) {
+                    check(Arrays.equals(first, pairingBody(socket)));
+                    String response = "{\"controllerId\":\"c\",\"accessToken\":\"" + BEARER +
+                            "\",\"tokenType\":\"Bearer\",\"expiresAtUnixSeconds\":123,\"permission\":\"read\"}";
+                    var out = socket.getOutputStream();
+                    out.write(("HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: " +
+                            response.length() + "\r\n\r\n" + response).getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+                }
+                try (var socket = listener.accept()) {
+                    byte[] fresh = pairingBody(socket);
+                    check(!Arrays.equals(first, fresh));
+                    held.countDown();
+                    check(socket.getInputStream().read() == -1);
+                }
+                return null;
+            });
+            var thread = new Thread(peer); thread.setDaemon(true); thread.start();
+            byte[] envelope = ("{\"version\":1,\"origin\":\"https://localhost:" + listener.getLocalPort() +
+                    "\",\"spkiSha256\":\"" + pin + "\",\"grant\":\"" + BEARER + "\"}").getBytes(StandardCharsets.US_ASCII);
+            var binding = new DirectLocalSession.Binding(SocketFactory.getDefault(), InetAddress.getByName("127.0.0.1"));
+            try (var client = new PairingClient(binding)) {
+                check(client.redeemTrustedEnvelope(envelope).expiresAtUnixSeconds == 123);
+            }
+            var client = new PairingClient(binding);
+            try {
+                var redeem = new FutureTask<>(() -> client.redeemTrustedEnvelope(envelope));
+                var worker = new Thread(redeem); worker.setDaemon(true); worker.start();
+                check(held.await(3, TimeUnit.SECONDS));
+                client.close();
+                try { redeem.get(3, TimeUnit.SECONDS); throw new AssertionError("Cancelled pairing published"); }
+                catch (ExecutionException expected) {
+                    check(expected.getCause() instanceof PairingClient.Failure failure && failure.outcome == PairingClient.Failure.Outcome.UNCERTAIN);
+                }
+            } finally { client.close(); }
+            peer.get(3, TimeUnit.SECONDS);
+        }
+    }
+
+    private static byte[] pairingBody(Socket socket) throws IOException {
+        socket.setSoTimeout(4000);
+        var in = socket.getInputStream();
+        var head = new StringBuilder();
+        while (!head.toString().endsWith("\r\n\r\n")) {
+            int octet = in.read();
+            check(octet >= 0 && head.length() < 512);
+            head.append((char) octet);
+        }
+        check(head.toString().startsWith("POST /v1/pairing HTTP/1.1\r\nHost: localhost:") && !head.toString().contains("Authorization"));
+        int length = Integer.parseInt(head.toString().split("Content-Length: ")[1].trim());
+        check(length > 0 && length < 256);
+        byte[] body = in.readNBytes(length);
+        var json = WatchJson.parse(new String(body, StandardCharsets.US_ASCII));
+        check(json.keySet().equals(Set.of("grant", "retryNonce")) && BEARER.equals(json.get("grant")) &&
+                WatchJson.string(json.get("retryNonce"), "[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]").length() == 43);
+        return body;
     }
 
     private void composedIdleAndRetirement() throws Exception {
