@@ -10,9 +10,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from release.rights.link import (ACTIVATION_WITNESS, CORE, RING, SOURCE, CleanupUnconfirmed, Refused, activation_harness,
-                                 archive, cleanup_activation, collect_activation, executable_snapshot, gnu_build_id,
-                                 native, native_inputs, open_executable, outputs, private_build_directory, runtime_pass)
+from release.rights.link import (ACTIVATION_WITNESS, CORE, RING, SOURCE, ActivationReceiptRefused, CleanupUnconfirmed,
+                                 Refused, activation_harness, archive, cleanup_activation, collect_activation,
+                                 executable_snapshot, gnu_build_id, native, native_inputs, open_executable, outputs,
+                                 private_build_directory, runtime_pass)
 
 GNU = "aarch64-unknown-linux-gnu"
 DARWIN = "x86_64-apple-darwin"
@@ -187,15 +188,25 @@ class ReceiptTests(unittest.TestCase):
                 return activation_harness(b"\n".join(json.dumps(e).encode() for e in events), root, base, GNU, engine)
 
             self.assertEqual(select(binary, test, passed), harness)
-            for records in ((binary, binary, test, passed), (binary, test, test, passed), (binary, test),
-                            (dict(binary, fresh=False), test, passed), (binary, dict(test, fresh=True), passed),
-                            (dict(binary, executable=str(harness)), test, passed),
-                            (binary, dict(test, executable=str(engine)), passed),
-                            (binary, dict(test, package_id="unrelated"), passed),
-                            (binary, dict(test, profile={"test": False, "opt_level": "3"}), passed),
-                            (binary, dict(test, filenames=[str(engine)]), passed)):
-                with self.assertRaises(Refused):
+            normal_profile = {"test": True, "opt_level": "3"}
+            harness_profile = {"test": False, "opt_level": "3"}
+            for label, records in (
+                ("receipt JSON", ("synthetic raw input",)),
+                ("build-finished success", (binary, test)),
+                ("executable inventory and package", (binary, binary, test, passed)),
+                ("executable inventory and package", (binary, test, test, passed)),
+                ("executable inventory and package", (binary, dict(test, package_id="unrelated"), passed)),
+                ("normal engine role", (dict(binary, profile=normal_profile), test, passed)),
+                ("normal engine path and filenames", (dict(binary, executable=str(harness)), test, passed)),
+                ("normal engine freshness", (dict(binary, fresh=False), test, passed)),
+                ("integration harness role", (binary, dict(test, profile=harness_profile), passed)),
+                ("integration harness path and filenames", (binary, dict(test, executable=str(engine)), passed)),
+                ("integration harness path and filenames", (binary, dict(test, filenames=[str(engine)]), passed)),
+                ("integration harness freshness", (binary, dict(test, fresh=True), passed)),
+            ):
+                with self.subTest(label=label), self.assertRaises(ActivationReceiptRefused) as caught:
                     select(*records)
+                self.assertEqual(str(caught.exception), f"activation Cargo {label}")
 
     def test_activation_snapshot_detects_changed_bytes_and_identical_replacement(self):
         with tempfile.TemporaryDirectory() as temp:

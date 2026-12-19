@@ -41,6 +41,18 @@ class CleanupUnconfirmed(Refused):
     pass
 
 
+class ActivationReceiptRefused(Refused):
+    pass
+
+
+@contextmanager
+def receipt_stage(label):
+    try:
+        yield
+    except (AttributeError, KeyError, TypeError, ValueError, OSError) as exc:
+        raise ActivationReceiptRefused(label) from exc
+
+
 @contextmanager
 def private_build_directory(parent):
     directory = tempfile.mkdtemp(prefix="cassist-link-", dir=parent)
@@ -107,30 +119,44 @@ def outputs(receipt, root, base, target):
 
 
 def activation_harness(receipt, root, base, target, engine):
-    require(0 < len(receipt) <= MAX_RECEIPT)
     engine_id = f"{(root / 'engine').as_uri().replace('file:', 'path+file:', 1)}#cassist-engine@0.0.0"
-    events = [json.loads(line) for line in receipt.splitlines()]
-    require([e.get("success") for e in events if e.get("reason") == "build-finished"] == [True])
-    executables = [e for e in events if e.get("reason") == "compiler-artifact" and
-                   (e.get("executable") is not None or e.get("package_id") == engine_id and
-                    e.get("target", {}).get("kind") in (["bin"], ["test"]))]
-    require(len(executables) == 2 and all(e.get("package_id") == engine_id for e in executables))
-    for kind in ("bin", "test"):
+    with receipt_stage("activation Cargo receipt JSON"):
+        require(0 < len(receipt) <= MAX_RECEIPT)
+        events = [json.loads(line) for line in receipt.splitlines()]
+        require(all(isinstance(event, dict) for event in events))
+    with receipt_stage("activation Cargo build-finished success"):
+        require([e.get("success") for e in events if e.get("reason") == "build-finished"] == [True])
+    with receipt_stage("activation Cargo executable inventory and package"):
+        executables = [e for e in events if e.get("reason") == "compiler-artifact" and
+                       (e.get("executable") is not None or e.get("package_id") == engine_id and
+                        e.get("target", {}).get("kind") in (["bin"], ["test"]))]
+        require(len(executables) == 2 and all(e.get("package_id") == engine_id for e in executables))
+
+    def select(kind, source, name):
         matches = [e for e in executables if e["target"]["kind"] == [kind]]
         require(len(matches) == 1)
         event = matches[0]
         spec = event["target"]
-        require(spec["crate_types"] == ["bin"] and event["profile"]["opt_level"] == "3")
-        require(event["profile"]["test"] is (kind == "test") and event["fresh"] is (kind == "bin"))
-        if kind == "bin":
-            require(spec["name"] == "cassist-engine" and spec["src_path"] == str(root / "engine/src/main.rs") and
-                    event["executable"] == str(engine) and event["filenames"] == [str(engine)])
-        else:
-            require(spec["name"] == "lan_service" and spec["src_path"] == str(root / "engine/tests/lan_service.rs"))
-            name = Path(event["executable"]).name
-            require(re.fullmatch(r"lan_service-[0-9a-f]+", name) is not None)
-            harness = safe_path(event["executable"], base, (target, "release", "deps", name))
-            require(event["filenames"] == [str(harness)])
+        require(spec["crate_types"] == ["bin"] and event["profile"]["opt_level"] == "3" and
+                event["profile"]["test"] is (kind == "test") and spec["name"] == name and
+                spec["src_path"] == str(root / source))
+        return event
+
+    with receipt_stage("activation Cargo normal engine role"):
+        binary = select("bin", "engine/src/main.rs", "cassist-engine")
+    with receipt_stage("activation Cargo normal engine path and filenames"):
+        require(binary["executable"] == str(engine) and binary["filenames"] == [str(engine)])
+    with receipt_stage("activation Cargo normal engine freshness"):
+        require(binary["fresh"] is True)
+    with receipt_stage("activation Cargo integration harness role"):
+        test = select("test", "engine/tests/lan_service.rs", "lan_service")
+    with receipt_stage("activation Cargo integration harness path and filenames"):
+        name = Path(test["executable"]).name
+        require(re.fullmatch(r"lan_service-[0-9a-f]+", name) is not None)
+        harness = safe_path(test["executable"], base, (target, "release", "deps", name))
+        require(test["filenames"] == [str(harness)])
+    with receipt_stage("activation Cargo integration harness freshness"):
+        require(test["fresh"] is False)
     return harness
 
 
@@ -475,7 +501,7 @@ def main():
                                     "--test", "lan_service", "--no-run", "--message-format=json"],
                                    stdout=stream, stderr=subprocess.DEVNULL, check=True, env=cargo_env,
                                    stdin=subprocess.DEVNULL)
-                stage = "fresh Cargo engine and exact activation harness"
+                stage = "read private activation Cargo receipt"
                 harness = activation_harness(read_bytes(test_receipt, MAX_RECEIPT), root, base, target, exe)
                 stage = "release executable path and held file after harness compile"
                 actual = executable_snapshot(original, exe)
@@ -505,6 +531,8 @@ def main():
         print(json.dumps(evidence, sort_keys=True))
     except CleanupUnconfirmed:
         parser.exit(1, f"Post-link evidence refused for {target}: synthetic activation cleanup unconfirmed; runner disposal required\n")
+    except ActivationReceiptRefused as exc:
+        parser.exit(1, f"Post-link evidence refused for {target}: {exc}\n")
     except (AttributeError, KeyError, TypeError, ValueError, OSError, struct.error, subprocess.SubprocessError):
         parser.exit(1, f"Post-link evidence refused for {target}: {stage}\n")
 
