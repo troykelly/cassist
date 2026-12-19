@@ -37,7 +37,7 @@ final class WatchSocket implements AutoCloseable {
     private boolean audioDetail;
     boolean commandsEcho() { return commands; }
     boolean audioDetailEcho() { return audioDetail; }
-    boolean isOpen() { return !closed; }
+    boolean isOpen() { var selected = binding; return !closed && (selected == null || selected.valid()); }
     static final int MAX_INPUT = 68 * 1024;
     private static final String SUBPROTOCOL = "cassist.app.v1";
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -50,6 +50,8 @@ final class WatchSocket implements AutoCloseable {
 
     private volatile Socket raw;
     private volatile boolean closed;
+    private volatile DirectLocalSession.Binding.Transport transport;
+    private volatile DirectLocalSession.Binding binding;
     private SSLSocket tls;
     private BufferedInputStream input;
     private OutputStream output;
@@ -109,30 +111,52 @@ final class WatchSocket implements AutoCloseable {
     boolean open(SocketFactory network, InetAddress address, String host, String authority,
                  int port, String pin, String bearer, boolean offerAudioDetail, boolean offerWatch, Verified verified)
             throws IOException, GeneralSecurityException {
+        return open(null, network, address, host, authority, port, pin, bearer, offerAudioDetail, offerWatch, verified);
+    }
+
+    boolean open(DirectLocalSession.Binding selected, String host, String authority,
+                 int port, String pin, String bearer, boolean offerAudioDetail, boolean offerWatch, Verified verified)
+            throws IOException, GeneralSecurityException {
+        return open(selected, selected.network(), selected.address(), host, authority, port, pin, bearer, offerAudioDetail, offerWatch, verified);
+    }
+
+    private boolean open(DirectLocalSession.Binding selected, SocketFactory network, InetAddress address, String host, String authority,
+                 int port, String pin, String bearer, boolean offerAudioDetail, boolean offerWatch, Verified verified)
+            throws IOException, GeneralSecurityException {
         if (!bearer.matches("[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")) throw protocol();
-        Socket bound = network.createSocket();
+        binding = selected;
+        requireLive();
+        var held = selected == null ? null : selected.acquire();
+        Socket bound = held == null ? network.createSocket() : held.socket();
         raw = bound;
-        if (closed) { bound.close(); throw new IOException("Socket cancelled"); }
+        transport = held;
         ScheduledFuture<?> timeout = expireAfter(ConnectionRoutePolicy.PROBE_MS);
         try {
+            requireLive();
             bound.connect(new InetSocketAddress(address, port), 3_000);
+            requireLive();
             tls = verifiedTls(bound, host, port, pin);
             timeout.cancel(false);
+            requireLive();
             verified.accept();
-            if (closed) throw new IOException("Socket cancelled");
             timeout = expireAfter(ConnectionRoutePolicy.SETUP_MS);
             input = new BufferedInputStream(tls.getInputStream(), 4096);
             output = tls.getOutputStream();
             byte[] nonce = new byte[16];
             RANDOM.nextBytes(nonce);
             String key = Base64.getEncoder().encodeToString(nonce);
-            output.write(("GET /v1/app HTTP/1.1\r\nHost: " + authority + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            byte[] upgrade = ("GET /v1/app HTTP/1.1\r\nHost: " + authority + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                     + "Sec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: " + SUBPROTOCOL
                       + "\r\n" + (offerWatch ? "Cassist-Session-Watch: 1\r\nCassist-Session-Commands: 1\r\n" : "")
                      + (offerAudioDetail ? "Cassist-Library-Audio-Detail: 1\r\n" : "")
-                     + "Authorization: Bearer " + bearer + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                     + "Authorization: Bearer " + bearer + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
+            try { requireLive(); output.write(upgrade); }
+            finally { java.util.Arrays.fill(upgrade, (byte)0); }
+            requireLive();
             output.flush();
-            return accept(key, offerAudioDetail, offerWatch);
+            boolean accepted = accept(key, offerAudioDetail, offerWatch);
+            requireLive();
+            return accepted;
         } catch (IOException | GeneralSecurityException | RuntimeException bad) {
             close();
             throw bad;
@@ -281,8 +305,13 @@ final class WatchSocket implements AutoCloseable {
         try { send(1, bytes, bytes.length); } finally { deadline.cancel(false); }
     }
 
-    private synchronized void send(int op, byte[] bytes, int count) throws IOException {
+    private void requireLive() throws IOException {
         if (closed) throw new IOException("Socket cancelled");
+        if (binding != null) binding.requireValid();
+    }
+
+    private synchronized void send(int op, byte[] bytes, int count) throws IOException {
+        requireLive();
         int header = count < 126 ? 2 : 4;
         byte[] frame = new byte[header + 4 + count];
         frame[0] = (byte)(128 | op);
@@ -291,7 +320,9 @@ final class WatchSocket implements AutoCloseable {
         int mask = RANDOM.nextInt();
         for (int i = 0; i < 4; i++) frame[header + i] = (byte)(mask >>> (i * 8));
         for (int i = 0; i < count; i++) frame[header + 4 + i] = (byte)(bytes[i] ^ frame[header + (i & 3)]);
+        requireLive();
         output.write(frame);
+        requireLive();
         output.flush();
     }
 
@@ -321,6 +352,8 @@ final class WatchSocket implements AutoCloseable {
     private static ProtocolException protocol() { return new ProtocolException("Invalid direct WebSocket"); }
     @Override public void close() {
         closed = true;
+        var held = transport;
+        if (held != null) { held.close(); return; }
         Socket socket = raw;
         if (socket != null) try { socket.close(); } catch (IOException ignored) { }
     }

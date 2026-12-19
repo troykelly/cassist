@@ -39,9 +39,15 @@ public final class WatchLoopbackTest {
         tests.pairingRecovery();
         tests.foregroundHandoff();
         tests.foregroundPrestartClose();
+        tests.foregroundNetworkFactory();
+        tests.foregroundNetworkCloseRace();
+        tests.foregroundNetworkRetryWait();
+        tests.foregroundNetworkBeforeUpgrade();
+        tests.foregroundNetworkBeforePairPost();
         tests.foregroundRefusals();
         tests.foregroundRetirement(false);
         tests.foregroundRetirement(true);
+        tests.foregroundQueuedLive();
         tests.libraryOnlyOwner();
         for (var rejection : LibraryRejection.values()) tests.libraryAdmission(rejection);
         tests.localOriginParity();
@@ -120,7 +126,7 @@ public final class WatchLoopbackTest {
                 try (var first = listener.accept()) {
                     pairingBody(first);
                     held.countDown();
-                    check(first.getInputStream().read() == -1); // Retire a physically blocked redemption.
+                    noApplicationAfterClose(first.getInputStream()); // Retire a physically blocked redemption.
                     released.countDown();
                 }
                 try (var second = listener.accept()) {
@@ -133,8 +139,8 @@ public final class WatchLoopbackTest {
                 throw new AssertionError("Foreground pairing implicitly connected");
             });
             var thread = new Thread(peer); thread.setDaemon(true); thread.start();
-            var binding = new DirectLocalSession.Binding(SocketFactory.getDefault(), loopback);
-            var sameAddress = new DirectLocalSession.Binding(binding.network(), binding.address());
+            var binding = DirectLocalSession.Binding.revocable(SocketFactory.getDefault(), loopback);
+            var sameAddress = DirectLocalSession.Binding.revocable(binding.network(), binding.address());
             byte[] handoff = envelope("https://localhost:" + listener.getLocalPort());
             try (var foreground = new ForegroundLibrary(() -> System.nanoTime() / 1_000_000, lane::add, states::add)) {
                 var first = foreground.choose(binding);
@@ -142,6 +148,7 @@ public final class WatchLoopbackTest {
                 check(held.await(3, TimeUnit.SECONDS));
                 check(!foreground.pair(first, handoff));
                 var replacement = foreground.choose(sameAddress);
+                binding.invalidate();
                 check(replacement != null && replacement != first && !foreground.lost(first) && !foreground.connect(replacement));
                 check(released.await(3, TimeUnit.SECONDS));
                 // Explicit new handoff only; wait for actual worker retirement, not a Future cancellation.
@@ -152,9 +159,12 @@ public final class WatchLoopbackTest {
                 }
                 // Complete the authentic receipt but retire before consuming its queued lane delivery.
                 var late = lane.poll(3, TimeUnit.SECONDS);
-                check(late != null && foreground.lost(replacement));
+                check(late != null);
+                sameAddress.invalidate(); // Network callback wins; deliberately don't enqueue/pump loss.
+                check(!foreground.connect(replacement));
                 late.run();
-                check(states.get(states.size() - 1).stage() == ForegroundLibrary.Stage.UNAVAILABLE);
+                check(states.get(states.size() - 1).stage() == ForegroundLibrary.Stage.PAIR_UNCERTAIN);
+                check(!foreground.lost(replacement) && foreground.choose(sameAddress) == null);
                 check(states.stream().noneMatch(s -> s.stage() == ForegroundLibrary.Stage.PAIRED || s.view() != null));
                 check(!foreground.connect(replacement));
             } finally { Arrays.fill(handoff, (byte)0); }
@@ -237,6 +247,264 @@ public final class WatchLoopbackTest {
 
     private static void closeForeground(ForegroundLibrary foreground) { foreground.close(); }
 
+    private static boolean connectionReset(SocketException failure) {
+        String message = failure.getMessage();
+        return message != null && message.toLowerCase(Locale.ROOT).contains("connection reset");
+    }
+
+    private static void noApplicationAfterClose(InputStream input) throws IOException {
+        try { check(input.read() == -1); }
+        catch (EOFException closed) { /* Abrupt raw close can truncate a TLS read. */ }
+        catch (SocketException closed) { if (!connectionReset(closed)) throw closed; }
+        catch (SSLException closed) {
+            if (closed.getCause() instanceof EOFException ||
+                    closed.getCause() instanceof SocketException reset && connectionReset(reset)) return;
+            String message = closed.getMessage();
+            if (message == null || !(message.contains("Remote host terminated") || message.contains("Unexpected end of file"))) throw closed;
+        }
+    }
+
+    private void foregroundNetworkFactory() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var starts = new java.util.concurrent.atomic.AtomicInteger();
+        var returned = new Socket() {
+            @Override public void connect(SocketAddress target, int timeout) { throw new AssertionError("Invalidated factory connected"); }
+        };
+        var network = new SocketFactory() {
+            @Override public Socket createSocket() throws IOException {
+                check(starts.incrementAndGet() == 1);
+                entered.countDown();
+                try { if (!release.await(3, TimeUnit.SECONDS)) throw new IOException("Factory test deadline"); }
+                catch (InterruptedException failure) { Thread.currentThread().interrupt(); throw new IOException(failure); }
+                return returned;
+            }
+            @Override public Socket createSocket(String host, int port) { throw new AssertionError(); }
+            @Override public Socket createSocket(String host, int port, InetAddress local, int localPort) { throw new AssertionError(); }
+            @Override public Socket createSocket(InetAddress host, int port) { throw new AssertionError(); }
+            @Override public Socket createSocket(InetAddress host, int port, InetAddress local, int localPort) { throw new AssertionError(); }
+        };
+        var binding = DirectLocalSession.Binding.revocable(network, InetAddress.getByName("127.0.0.1"));
+        var lane = new ArrayBlockingQueue<Runnable>(1);
+        var states = new ArrayList<ForegroundLibrary.State>();
+        try (var foreground = new ForegroundLibrary(() -> System.nanoTime() / 1_000_000, lane::add, states::add)) {
+            var selection = foreground.choose(binding);
+            check(foreground.pair(selection, envelope("https://localhost")));
+            try {
+                check(entered.await(3, TimeUnit.SECONDS));
+                refusedAcquire(binding); // First worker owns STARTING even before createSocket returns.
+                binding.invalidate();
+                refusedAcquire(binding);
+                check(foreground.choose(binding) == null && !foreground.connect(selection));
+            } finally { release.countDown(); }
+            drain(lane);
+            check(returned.isClosed() && states.get(states.size() - 1).stage() == ForegroundLibrary.Stage.UNAVAILABLE);
+        }
+    }
+
+    private static void refusedAcquire(DirectLocalSession.Binding binding) throws Exception {
+        try (var unexpected = binding.acquire()) {
+            throw new AssertionError("Selected transport was not refused: " + unexpected.socket().isClosed());
+        } catch (IOException expected) { /* Closed or occupied generation. */ }
+    }
+
+    private static void closeTransport(DirectLocalSession.Binding.Transport held) { held.close(); }
+
+    private void foregroundNetworkCloseRace() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var raw = new Socket() {
+            @Override public void close() throws IOException {
+                calls.incrementAndGet();
+                entered.countDown();
+                try { if (!release.await(3, TimeUnit.SECONDS)) throw new IOException("Close test deadline"); }
+                catch (InterruptedException failure) { Thread.currentThread().interrupt(); throw new IOException(failure); }
+                super.close();
+            }
+        };
+        var network = new SocketFactory() {
+            @Override public Socket createSocket() { return raw; }
+            @Override public Socket createSocket(String host, int port) { throw new AssertionError(); }
+            @Override public Socket createSocket(String host, int port, InetAddress local, int localPort) { throw new AssertionError(); }
+            @Override public Socket createSocket(InetAddress host, int port) { throw new AssertionError(); }
+            @Override public Socket createSocket(InetAddress host, int port, InetAddress local, int localPort) { throw new AssertionError(); }
+        };
+        var binding = DirectLocalSession.Binding.revocable(network, InetAddress.getByName("127.0.0.1"));
+        try (var held = binding.acquire()) {
+            var close = new FutureTask<Void>(() -> { closeTransport(held); return null; });
+            var worker = new Thread(close); worker.setDaemon(true); worker.start();
+            try {
+                check(entered.await(3, TimeUnit.SECONDS));
+                refusedAcquire(binding); // Do not release the reservation during physical close.
+                binding.invalidate();
+                check(!binding.valid() && calls.get() == 1);
+                refusedAcquire(binding);
+            } finally { release.countDown(); }
+            close.get(4, TimeUnit.SECONDS);
+        }
+        check(raw.isClosed() && calls.get() == 1);
+    }
+
+    private void foregroundNetworkRetryWait() throws Exception {
+        var loopback = InetAddress.getByName("127.0.0.1");
+        var binding = DirectLocalSession.Binding.revocable(SocketFactory.getDefault(), loopback);
+        var lane = new ArrayBlockingQueue<Runnable>(1);
+        var states = new ArrayList<ForegroundLibrary.State>();
+        try (var listener = (SSLServerSocket) context.getServerSocketFactory().createServerSocket(0, 1, loopback)) {
+            listener.setSoTimeout(4000);
+            var sent = new CountDownLatch(1);
+            var peer = new FutureTask<Void>(() -> {
+                try (var socket = listener.accept()) {
+                    pairingBody(socket);
+                    socket.getOutputStream().write("HTTP/1.1 503 Unavailable\r\nRetry-After: 30\r\nContent-Length: 0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                    socket.getOutputStream().flush();
+                    noApplicationAfterClose(socket.getInputStream()); // pairingBody sets bounded read timeout.
+                    sent.countDown();
+                }
+                listener.setSoTimeout(250);
+                try (var unexpected = listener.accept()) { check(!unexpected.isConnected()); }
+                catch (SocketTimeoutException expected) { return null; }
+                throw new AssertionError("Invalidated network retried redemption");
+            });
+            var thread = new Thread(peer); thread.setDaemon(true); thread.start();
+            try (var foreground = new ForegroundLibrary(() -> System.nanoTime() / 1_000_000, lane::add, states::add)) {
+                var selection = foreground.choose(binding);
+                check(foreground.pair(selection, envelope("https://localhost:" + listener.getLocalPort())));
+                check(sent.await(3, TimeUnit.SECONDS) && lane.isEmpty());
+                binding.invalidate();
+                drain(lane); // Bounded drain timeout is far shorter than Retry-After.
+                check(states.get(states.size() - 1).stage() == ForegroundLibrary.Stage.UNAVAILABLE);
+                check(!foreground.connect(selection));
+            }
+            peer.get(4, TimeUnit.SECONDS);
+        }
+    }
+
+    private void foregroundNetworkBeforeUpgrade() throws Exception {
+        var loopback = InetAddress.getByName("127.0.0.1");
+        var binding = DirectLocalSession.Binding.revocable(SocketFactory.getDefault(), loopback);
+        try (var listener = (SSLServerSocket) context.getServerSocketFactory().createServerSocket(0, 1, loopback)) {
+            listener.setSoTimeout(4000);
+            var peer = new FutureTask<Void>(() -> {
+                try (var socket = (SSLSocket) listener.accept()) {
+                    socket.setSoTimeout(4000);
+                    socket.startHandshake();
+                    noApplicationAfterClose(socket.getInputStream()); // No authenticated HTTP header.
+                }
+                return null;
+            });
+            var thread = new Thread(peer); thread.setDaemon(true); thread.start();
+            int port = listener.getLocalPort();
+            var afterPin = new CountDownLatch(1);
+            try (var socket = new WatchSocket()) {
+                try {
+                    socket.open(binding, "localhost", "localhost:" + port, port, pin, BEARER, true, false, () -> {
+                        afterPin.countDown();
+                        binding.invalidate();
+                    });
+                    throw new AssertionError("Invalidated network upgraded");
+                } catch (IOException expected) {
+                    check(afterPin.getCount() == 0 && !binding.valid());
+                }
+            }
+            peer.get(4, TimeUnit.SECONDS);
+        }
+    }
+
+    private void foregroundNetworkBeforePairPost() throws Exception {
+        var loopback = InetAddress.getByName("127.0.0.1");
+        var binding = DirectLocalSession.Binding.revocable(SocketFactory.getDefault(), loopback);
+        var lane = new ArrayBlockingQueue<Runnable>(1);
+        var states = new ArrayList<ForegroundLibrary.State>();
+        try (var listener = new ServerSocket(0, 1, loopback)) {
+            listener.setSoTimeout(4000);
+            var hello = new CountDownLatch(1);
+            var peer = new FutureTask<Void>(() -> {
+                try (var socket = listener.accept()) {
+                    socket.setSoTimeout(4000);
+                    var in = new DataInputStream(socket.getInputStream());
+                    // Witness the initial TLS handshake record without assuming
+                    // a whole ClientHello fits one record. Never authenticate.
+                    check(in.readUnsignedByte() == 22);
+                    in.readUnsignedShort();
+                    int count = in.readUnsignedShort();
+                    check(count > 0 && count < 16384 && in.readNBytes(count).length == count);
+                    hello.countDown();
+                    try {
+                        for (int record = 0; record < 8; record++) {
+                            int kind = in.read();
+                            if (kind == -1) return null;
+                            check(kind == 22); // Any protected application record is a failure.
+                            in.readUnsignedShort();
+                            count = in.readUnsignedShort();
+                            check(count > 0 && count < 16384);
+                            in.skipNBytes(count);
+                        }
+                        throw new AssertionError("Unauthenticated transport did not close");
+                    } catch (EOFException closed) { return null; }
+                    catch (SocketException closed) { if (!connectionReset(closed)) throw closed; }
+                }
+                return null;
+            });
+            var thread = new Thread(peer); thread.setDaemon(true); thread.start();
+            try (var foreground = new ForegroundLibrary(() -> System.nanoTime() / 1_000_000, lane::add, states::add)) {
+                var selection = foreground.choose(binding);
+                check(foreground.pair(selection, envelope("https://localhost:" + listener.getLocalPort())));
+                check(hello.await(3, TimeUnit.SECONDS));
+                binding.invalidate();
+                drain(lane);
+                check(states.get(states.size() - 1).stage() == ForegroundLibrary.Stage.UNAVAILABLE);
+            }
+            peer.get(4, TimeUnit.SECONDS);
+        }
+    }
+
+    private void foregroundQueuedLive() throws Exception {
+        var loopback = InetAddress.getByName("127.0.0.1");
+        var binding = DirectLocalSession.Binding.revocable(SocketFactory.getDefault(), loopback);
+        var lane = new ArrayBlockingQueue<Runnable>(1);
+        var states = new ArrayList<ForegroundLibrary.State>();
+        var requestHeld = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        try (var listener = (SSLServerSocket) context.getServerSocketFactory().createServerSocket(0, 2, loopback)) {
+            listener.setSoTimeout(4000);
+            var peer = new FutureTask<Void>(() -> {
+                try (var socket = listener.accept()) {
+                    pairingBody(socket);
+                    pairingReceipt(socket, ",\"engineInstance\":\"" + A + "\"");
+                }
+                try (var socket = listener.accept()) {
+                    socket.setSoTimeout(4000);
+                    accept(socket, headers(socket, false), "");
+                    send(socket, libraryHello(A));
+                    request(socket, 1, "engine.capabilities");
+                    requestHeld.countDown();
+                    check(release.await(3, TimeUnit.SECONDS));
+                    result(socket, 1, libraryCapabilities(A, true));
+                    noApplicationAfterClose(socket.getInputStream());
+                }
+                return null;
+            });
+            var thread = new Thread(peer); thread.setDaemon(true); thread.start();
+            try (var foreground = new ForegroundLibrary(() -> System.nanoTime() / 1_000_000, lane::add, states::add)) {
+                var selection = foreground.choose(binding);
+                check(foreground.pair(selection, envelope("https://localhost:" + listener.getLocalPort())));
+                drain(lane);
+                check(foreground.connect(selection) && requestHeld.await(3, TimeUnit.SECONDS));
+                for (Runnable next; (next = lane.poll()) != null;) next.run();
+                release.countDown();
+                var live = lane.poll(3, TimeUnit.SECONDS);
+                check(live != null);
+                binding.invalidate();
+                live.run();
+                check(states.stream().noneMatch(state -> state.view() != null || state.stage() == ForegroundLibrary.Stage.LIVE));
+                check(foreground.choose(binding) == null);
+            }
+            peer.get(4, TimeUnit.SECONDS);
+        }
+    }
+
     private void foregroundRetirement(boolean holdSetup) throws Exception {
         var lane = new ArrayBlockingQueue<Runnable>(1);
         var states = new ArrayList<ForegroundLibrary.State>();
@@ -264,12 +532,12 @@ public final class WatchLoopbackTest {
                         check(reply.await(3, TimeUnit.SECONDS));
                         result(socket, 2, "{\"providers\":[]}");
                     }
-                    check(socket.getInputStream().read() == -1);
+                    noApplicationAfterClose(socket.getInputStream());
                 }
                 return null;
             });
             var thread = new Thread(peer); thread.setDaemon(true); thread.start();
-            var binding = new DirectLocalSession.Binding(SocketFactory.getDefault(), loopback);
+            var binding = DirectLocalSession.Binding.revocable(SocketFactory.getDefault(), loopback);
             try (var foreground = new ForegroundLibrary(() -> System.nanoTime() / 1_000_000, lane::add, states::add)) {
                 var selection = foreground.choose(binding);
                 check(foreground.pair(selection, envelope("https://localhost:" + listener.getLocalPort())));
@@ -291,9 +559,13 @@ public final class WatchLoopbackTest {
                     for (Runnable next; (next = lane.poll()) != null;) next.run();
                     reply.countDown();
                     var completion = lane.poll(3, TimeUnit.SECONDS);
-                    check(completion != null && foreground.lost(selection));
+                    check(completion != null);
+                    binding.invalidate(); // Intentionally no presentation-lane lost before the queued success.
+                    check(!foreground.providers(view, result -> { throw new AssertionError("Dead binding read delivered"); }));
                     completion.run();
                     check(!foreground.providers(view, result -> { throw new AssertionError("Stale read delivered"); }));
+                    check(foreground.lost(selection)); // Clear the existing projection before delivering terminal mailbox work.
+                    check(states.get(states.size() - 1).view() == null);
                 }
                 check(states.get(states.size() - 1).stage() == ForegroundLibrary.Stage.UNAVAILABLE);
                 check(!foreground.connect(selection));

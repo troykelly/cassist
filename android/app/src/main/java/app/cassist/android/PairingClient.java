@@ -60,7 +60,8 @@ final class PairingClient implements AutoCloseable {
 
     private final DirectLocalSession.Binding binding;
     private Socket active;
-    private boolean started, closed;
+    private boolean started;
+    private volatile boolean closed;
     private long firstSend;
 
     PairingClient(DirectLocalSession.Binding binding) {
@@ -71,7 +72,7 @@ final class PairingClient implements AutoCloseable {
     /** Blocking worker operation. Caller supplies separately authenticated envelope bytes, not raw QR text. */
     Credential redeemTrustedEnvelope(byte[] authenticated) throws Failure {
         synchronized (this) {
-            if (started || closed) throw new Failure(Failure.Outcome.UNAVAILABLE);
+            if (started || closed || !binding.valid()) throw new Failure(Failure.Outcome.UNAVAILABLE);
             started = true;
         }
         byte[] nonce = new byte[32], body = null;
@@ -105,6 +106,7 @@ final class PairingClient implements AutoCloseable {
                             ? Failure.Outcome.UNCERTAIN : Failure.Outcome.UNAVAILABLE);
                     Credential credential;
                     try {
+                        if (!binding.valid()) throw exhausted(true);
                         var receipt = decode(response.body);
                         WatchJson.string(receipt.get("tokenType"), "Bearer");
                         String instance = receipt.containsKey("engineInstance")
@@ -114,7 +116,7 @@ final class PairingClient implements AutoCloseable {
                                 WatchJson.number(receipt.get("expiresAtUnixSeconds"), 1, 9_007_199_254_740_991L), instance);
                     } finally { Arrays.fill(response.body, (byte) 0); }
                     synchronized (this) {
-                        if (closed || remaining() <= 0) throw new Failure(Failure.Outcome.UNCERTAIN);
+                        if (closed || !binding.valid() || remaining() <= 0) throw new Failure(Failure.Outcome.UNCERTAIN);
                         return credential;
                     }
                 } catch (Failure terminal) { throw terminal; }
@@ -140,31 +142,40 @@ final class PairingClient implements AutoCloseable {
     private Response exchange(LocalOrigin origin, String pin, byte[] body, boolean[] sent) throws IOException, GeneralSecurityException {
         int port = origin.port();
         String host = origin.host();
-        var raw = binding.network().createSocket();
-        try (raw) {
+        try (var transport = binding.acquire()) {
+            var raw = transport.socket();
             synchronized (this) {
                 if (closed) throw new IOException("Pairing cancelled");
                 active = raw;
             }
             var timer = TIMEOUT.schedule(() -> closeSocket(raw), Math.min(remaining(), TimeUnit.SECONDS.toNanos(5)), TimeUnit.NANOSECONDS);
             try {
+                binding.requireValid();
                 raw.connect(new InetSocketAddress(binding.address(), port), 3000);
+                binding.requireValid();
                 try (var tls = WatchSocket.verifiedTls(raw, host, port, pin)) {
                     var out = tls.getOutputStream();
+                    byte[] header = ("POST /v1/pairing HTTP/1.1\r\nHost: " + origin.authority() +
+                            "\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " + body.length + "\r\n\r\n")
+                            .getBytes(StandardCharsets.US_ASCII);
                     synchronized (this) {
                         if (closed || remaining() <= 0) throw new IOException("Pairing cancelled");
+                        binding.requireValid();
                         if (firstSend == 0) firstSend = System.nanoTime();
                         sent[0] = true;
                     }
-                    out.write(("POST /v1/pairing HTTP/1.1\r\nHost: " + origin.authority() +
-                            "\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " + body.length + "\r\n\r\n")
-                            .getBytes(StandardCharsets.US_ASCII));
+                    out.write(header);
+                    binding.requireValid();
                     out.write(body);
+                    binding.requireValid();
                     out.flush();
                     return response(new BufferedInputStream(tls.getInputStream(), 4096));
                 }
-            } finally { timer.cancel(false); }
-        } finally { synchronized (this) { if (active == raw) active = null; } }
+            } finally {
+                timer.cancel(false);
+                synchronized (this) { if (active == raw) active = null; }
+            }
+        }
     }
 
     private static Response response(InputStream in) throws IOException {
@@ -239,15 +250,9 @@ final class PairingClient implements AutoCloseable {
 
     private long remaining() { return firstSend == 0 ? RECOVERY_NS : firstSend + RECOVERY_NS - System.nanoTime(); }
 
-    private synchronized boolean waitUntil(long next) {
-        while (!closed) {
-            long until = next - System.nanoTime(), left = remaining();
-            if (left <= 0 || until >= left) return false;
-            if (until <= 0) return true;
-            try { TimeUnit.NANOSECONDS.timedWait(this, until); }
-            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return false; }
-        }
-        return false;
+    private boolean waitUntil(long next) {
+        long until = next - System.nanoTime(), left = remaining();
+        return left > 0 && until < left && binding.awaitUntil(next, () -> closed);
     }
 
     private static Failure exhausted(boolean ambiguous) {
@@ -258,7 +263,8 @@ final class PairingClient implements AutoCloseable {
 
     @Override public void close() {
         Socket socket;
-        synchronized (this) { closed = true; socket = active; active = null; notifyAll(); }
+        synchronized (this) { closed = true; socket = active; active = null; }
+        binding.wakeWaiters();
         closeSocket(socket);
     }
 }

@@ -86,6 +86,32 @@ ends this owner lifetime; a platform creating another one must wait for the
 previous pairing worker to retire (`retired()`) rather than queue work. There is no
 discovery, credential storage, Android network binding, or Activity integration.
 
+The trusted adapter can opt into `Binding.revocable(...)` once per selected
+network generation. It invalidates that exact binding immediately on a matching
+platform loss or eligibility change, before posting the presentation-lane loss
+intent. Invalidation is sticky: another selection, even at the same address,
+needs its own binding. The fence admits one exact raw transport reservation at
+a time, including a socket factory call that has not yet returned; a socket
+returned after cancellation is closed without connecting. Invalidation wakes
+pairing recovery waits and stops any further exchange; an already ambiguous
+redemption stays uncertain, never retries on another binding, and does not
+expose a receipt. If the queued outcome observes loss first it reports a
+discarded valid receipt as `PAIR_UNCERTAIN`, without delivering it. The lane's
+earlier `lost()` intent may instead retire the entire outcome as `UNAVAILABLE`;
+neither is evidence the grant was unused. Reconcile independently or obtain a
+new trusted handoff. The reservation is held until the factory or the owning
+transport handle's close completes. Invalidation and that handle share its
+close path; protocol timeouts and TLS-layer teardown may also close the raw
+socket. A superseded selection needs a fresh binding, never a fast retry on
+the closing binding. TCP, protected
+writes, direct lease operations and presentation
+each recheck validity at admission. Bytes admitted before the fence can race
+physical close, and lane callbacks already admitted can finish on-lane. No
+socket factory, I/O or presentation callback runs under the binding monitor.
+The adapter still issues `lost()` and clears rendered data on its presentation
+lane; it must not wait for a peer error or allow old-generation outputs to
+restore that projection.
+
 A credential-free
 TLS verification and authenticated upgrade use the same socket. It exposes a
 view only after the instance and watch snapshot are validated; the caller must
