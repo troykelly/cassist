@@ -17,11 +17,13 @@ manifest, verified Gradle wrapper, dependency inventory or on-device testing.
   filesystem. Do not use a public CI workspace, shared volume or a directory
   that an artifact uploader scans. The parent path and tools must remain stable
   and trusted; the advisory lock coordinates only cooperating invocations.
-- The approved package supplied as one ASCII line on standard input from
+- The approved package supplied as one LF-terminated ASCII line on standard input from
   protected automation. Never place its value in command arguments, public CI,
   shell traces, source, logs or test fixtures. No underlying vault or key is
   read by the probe. With an unapproved/synthetic input this is only a synthetic
-  test, not a verification of registration. Never guess a private package.
+  test, not a verification of registration. The writer must close promptly; the
+  reader refuses missing EOF, trailing bytes or input taking more than five
+  seconds. Never guess a private package. CLI argument errors do not echo input.
 
 ```sh
 android/check-native-debug --sdk "$APPROVED_SDK" --jdk "$APPROVED_JDK" \
@@ -41,6 +43,9 @@ An independent readback of the final APK checks the supplied package, diagnostic
 version, SDK bounds, exact debug/backup policy and absence of permissions and
 components. It checks the ZIP allowlist, DEX class definitions derived from the
 compiled sources, alignment and signature against the fresh debug certificate.
+If a resource table is present, its dump must match the recognized empty format
+and exact package (when shown); unknown formats or any resource entries refuse.
+The first authorized SDK run must qualify this rendering against real tool output.
 This compares APK contents against the same protected input; it proves assembly
 consistency, not package ownership, release authorization or device behavior.
 The redacted receipt records commit, tool versions, observed hashes of the

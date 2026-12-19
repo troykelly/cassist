@@ -2,9 +2,12 @@
 """Offline verifier tests: synthetic strings and Python-built fixtures; no SDK."""
 
 from pathlib import Path
+import os
 import struct
 from tempfile import TemporaryDirectory
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
@@ -56,13 +59,55 @@ def dex(*names):
 class DebugApk(unittest.TestCase):
     def test_protected_input_and_component_free_manifest(self):
         self.assertEqual(d.package(PACKAGE.encode() + b'\n'), PACKAGE)
-        for bad in (b'', b'app', b'a.b\n\n', b'a.b c', b'a.0', b'a.<x/>', b'a.b\0', b'a.' + b'x' * 254):
+        for bad in (b'', b'a.b', b'app\n', b'a.b\n\n', b'a.b c\n', b'a.0\n', b'a.<x/>\n', b'a.b\0\n',
+                    b'a.' + b'x' * 254 + b'\n'):
             with self.subTest(bad=bad), self.assertRaises(d.Refused):
                 d.package(bad)
         manifest = ElementTree.fromstring(d.manifest(PACKAGE))
         self.assertEqual(manifest.attrib['package'], PACKAGE)
         self.assertEqual([n.tag for n in manifest], ['uses-sdk', 'application'])
         self.assertFalse(list(manifest.find('application')))
+
+    def test_private_writer_must_send_one_line_then_eof(self):
+        for payload, close, good in ((b'a.b\n', True, True), (b'a.b\n', False, False),
+                                     (b'a.b', True, False), (b'a.b\nsecond\n', True, False),
+                                     (b'a.' + b'b' * 255, True, False)):
+            with self.subTest(payload=payload, close=close):
+                r, w = os.pipe()
+                try:
+                    os.write(w, payload)
+                    if close:
+                        os.close(w)
+                        w = None
+                    if good:
+                        self.assertEqual(d.read_package(r, timeout=0.1), 'a.b')
+                    else:
+                        with self.assertRaises(d.Refused):
+                            d.read_package(r, timeout=0.1)
+                finally:
+                    os.close(r)
+                    if w is not None:
+                        os.close(w)
+
+    def test_cli_parse_errors_do_not_echo_input(self):
+        parser = d.PrivateArguments(allow_abbrev=False)
+        parser.add_argument('--output', required=True)
+        for argv in (['--output', 'dir', PACKAGE], ['--output', 'dir', '--' + PACKAGE], ['--' + PACKAGE]):
+            stderr = StringIO()
+            with self.subTest(argv=argv), redirect_stderr(stderr), self.assertRaises(SystemExit) as result:
+                parser.parse_args(argv)
+            self.assertEqual(result.exception.code, 2)
+            self.assertEqual(stderr.getvalue(), 'diagnostic refused: invalid command arguments\n')
+
+    def test_resource_table_requires_recognized_empty_output(self):
+        for valid in ('Binary APK\n', f'Binary APK\nPackage name={PACKAGE} id=7f\n'):
+            d.verify_empty_resources(PACKAGE, valid)
+        for invalid in ('', 'arbitrary output', 'Package name=example.synthetic.diagnostic id=7f',
+                        'Binary APK\nPackage name=other.package id=7f\n',
+                        f'Binary APK\nPackage name={PACKAGE} id=7f\n  type string id=01\n',
+                        'Binary APK\n  unknown item\n'):
+            with self.subTest(invalid=invalid), self.assertRaises(d.Refused):
+                d.verify_empty_resources(PACKAGE, invalid)
 
     def test_readback_requires_both_views_and_strict_debug_policy(self):
         d.verify_manifest(PACKAGE, B, T)
@@ -87,7 +132,8 @@ class DebugApk(unittest.TestCase):
                         apk.writestr(name, b'unexpected')
                 return d.verify_inventory(path, set(originals))
 
-            self.assertEqual(check(dex(CORE, CORE + '$$Helper')), 2)
+            self.assertEqual(check(dex(CORE, CORE + '$$Helper')), (2, False))
+            self.assertEqual(check(dex(CORE), ('resources.arsc',)), (1, True))
             for payload, extra, originals in [(dex(CORE), ('lib/arm64-v8a/shim.so',), (CORE,)),
                                               (dex(CORE), ('classes2.dex',), (CORE,)),
                                               (dex(CORE), (), (CORE, CORE + '$Record')),

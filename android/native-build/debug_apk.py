@@ -9,10 +9,12 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import stat
 import struct
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 from zipfile import BadZipFile, ZIP_STORED, ZipFile
 
@@ -35,9 +37,30 @@ def require(condition, message):
 
 
 def package(data):
+    require(data.endswith(b'\n'), 'package input requires one terminated line')
     value = data.removesuffix(b'\n')
     require(1 <= len(value) <= 255 and PKG.fullmatch(value), 'invalid package input')
     return value.decode('ascii')
+
+
+def read_package(fd, *, timeout=5):
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        require(remaining > 0 and select.select([fd], [], [], remaining)[0],
+                'package input writer must close promptly')
+        chunk = os.read(fd, 257 - len(data))
+        if not chunk:
+            return package(bytes(data))
+        data.extend(chunk)
+        require(len(data) <= 256 and b'\n' not in data[:-1], 'invalid package input framing')
+
+
+class PrivateArguments(argparse.ArgumentParser):
+    def error(self, _message):
+        # argparse's default may echo a positionally supplied private value.
+        self.exit(2, 'diagnostic refused: invalid command arguments\n')
 
 
 def manifest(expected):
@@ -158,7 +181,15 @@ def verify_inventory(path, originals):
     # associated with an original class, not arbitrary implementation classes.
     require(all(any(c.startswith(orig + '$$') for orig in originals) for c in classes - originals),
             'unexpected dex helper')
-    return len(classes)
+    return len(classes), 'resources.arsc' in names
+
+
+def verify_empty_resources(expected, text):
+    # Accept only the recognized empty aapt2 binary-table rendering. Unknown
+    # versions/formatting fail closed pending real toolchain qualification.
+    lines = text.splitlines()
+    require(lines in (['Binary APK'], ['Binary APK', f'Package name={expected} id=7f']),
+            'unrecognized or nonempty APK resource table')
 
 
 def verify_signature(text, certificate):
@@ -268,13 +299,10 @@ def build(args, expected):
             verify_manifest(expected, invoke('aapt2', 'dump', 'badging', apk, phase='APK metadata verification'),
                             invoke('aapt2', 'dump', 'xmltree', '--file', 'AndroidManifest.xml', apk,
                                    phase='APK binary manifest verification'))
-            count = verify_inventory(apk, originals)
-            with ZipFile(apk) as packaged:
-                has_resources = 'resources.arsc' in packaged.namelist()
+            count, has_resources = verify_inventory(apk, originals)
             if has_resources:
                 resource_dump = invoke('aapt2', 'dump', 'resources', apk, phase='APK resource verification')
-                require(not re.search(r'^\s*(?:type|resource)\s', resource_dump, re.MULTILINE),
-                        'unexpected APK resources')
+                verify_empty_resources(expected, resource_dump)
             require(candidate() == commit, 'diagnostic source changed during build')
             require({name: sha256(path) for name, path in toolchain_inputs.items()} == toolchain_digests,
                     'diagnostic tool inputs changed during build')
@@ -291,7 +319,7 @@ def build(args, expected):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = PrivateArguments(description=__doc__, allow_abbrev=False)
     for name in ('sdk', 'jdk', 'output'):
         parser.add_argument('--' + name, type=Path, required=True)
     args = parser.parse_args()
@@ -299,7 +327,7 @@ def main():
         os.umask(0o077)
         # A pipe or protected redirection; never ask for or echo interactive input.
         require(not sys.stdin.isatty(), 'authorized package input required on stdin')
-        build(args, package(sys.stdin.buffer.read(257)))
+        build(args, read_package(sys.stdin.fileno()))
     except Refused as exc:
         print(f'diagnostic refused: {exc}', file=sys.stderr)
         return 1
