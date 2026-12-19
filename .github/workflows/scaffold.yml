@@ -143,6 +143,7 @@ jobs:
           android/check-library-engine
           android/check-library-engine engine commands
           android/check-library-engine engine detail
+          android/check-library-engine engine foreground
       - name: ShellCheck
         run: |
           shellcheck -x bin/* .devcontainer/android-sdk .devcontainer/post-*.sh \
