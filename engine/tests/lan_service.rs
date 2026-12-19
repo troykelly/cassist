@@ -1105,10 +1105,7 @@ fn closes_slow_peers_by_absolute_deadline_and_cancels_on_shutdown() {
             if matches!(
                 error.kind(),
                 io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
-            ) =>
-        {
-            ()
-        }
+            ) => {}
         outcome => panic!("shutdown did not close the accepted TLS connection: {outcome:?}"),
     }
     for mut client in clients {
