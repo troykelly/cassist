@@ -163,6 +163,10 @@ public final class EngineCommandsTest {
             var root = get(app.roots(initial, emby)).items().get(0);
             var song = get(app.children(initial, root)).items().stream().filter(i -> i.kind().equals("song")).findFirst().orElseThrow();
             check("Synthetic song detail".equals(get(app.detail(initial, song)).description()), "Composed Audio detail missing");
+            var refreshed = get(app.refresh(initial));
+            reject(app.detail(initial, song), null);
+            var currentSong = refreshed.items().stream().filter(i -> i.kind().equals("song")).findFirst().orElseThrow();
+            check("Synthetic song detail".equals(get(app.detail(initial, currentSong)).description()), "Refresh did not renew detail proof");
             check(get(app.edit(initial, song.id(), null, true)).equals(QueueCommand.UNSENT), "Library locator became a queue entry");
             var first = initial.detail().queue().get(0).id();
             var second = initial.detail().queue().get(1).id();
