@@ -704,7 +704,6 @@ fn java_foreground_fixture() {
         &expected_pin,
     );
     let port = Arc::clone(&reservation.port);
-    let peer = Peer::new(address, leaf);
     let rt = supervisor_runtime();
     let mut input = io::stdin().lock();
     for index in 0..2 {
@@ -728,24 +727,8 @@ fn java_foreground_fixture() {
         let grant = rt.block_on(child.test_issue_read_grant()).unwrap();
         assert_eq!(grant[0], 0x81);
         let envelope = serde_json::from_slice::<Value>(&grant[23..]).unwrap();
-        let pair = Zeroizing::new(pairing(&envelope, NONCE));
-        let receipt = peer.request(&pair_head(pair.len()), &pair);
-        assert_eq!(receipt.status, 201);
-        let caps = peer.request(&cap_head(&receipt.body["accessToken"]), &[]);
-        assert_eq!(caps.status, 200);
-        assert!(
-            caps.body["permission"] == "read",
-            "Unexpected fixture permission"
-        );
-        // The first synthetic grant is solely the fixture's trusted instance
-        // probe. Give the JVM a distinct, unredeemed grant, never its bearer.
-        let grant = rt.block_on(child.test_issue_read_grant()).unwrap();
-        assert_eq!(grant[0], 0x81);
-        let envelope = serde_json::from_slice::<Value>(&grant[23..]).unwrap();
-        println!(
-            "FOREGROUND_FIXTURE {}",
-            json!({"envelope":envelope, "instance":caps.body["engineInstance"]})
-        );
+        // Java obtains both bearer and instance only from the pinned receipt.
+        println!("FOREGROUND_FIXTURE {}", json!({"envelope":envelope}));
         io::stdout().flush().unwrap();
 
         let mut command = [0];

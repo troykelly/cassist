@@ -972,6 +972,7 @@
         "required": ["controllerId", "accessToken", "tokenType", "expiresAtUnixSeconds", "permission"],
         "properties": {
           "controllerId": {"$ref": "#/components/schemas/Id"},
+          "engineInstance": {"$ref": "#/components/schemas/Id", "description": "Instance of the issuing local service; when present, canonical unpadded base64url of 128 bits, unchanged on same-receipt recovery. Absent on older v1 engines."},
           "accessToken": {"$ref": "#/components/schemas/Secret"},
           "tokenType": {"type": "string", "enum": ["Bearer"]},
           "permission": {"$ref": "#/components/schemas/Permission"},

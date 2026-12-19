@@ -34,6 +34,7 @@ public final class WatchLoopbackTest {
         tests.roundTrip(); tests.unsupported(); tests.detailNegotiation(); tests.badUpgrade(); tests.badFrame(); tests.badIdentity();
         tests.composedIdleAndRetirement();
         tests.pairingRecovery();
+        tests.pairingReceiptInstance();
         tests.pairingTruncatedStatuses();
         for (String invalid : List.of("{\"x\":1,\"x\":2}", "{\"x\":\"\\uD800\"}", "{\"x\":01}", "{\"x\":true}{}", "{".repeat(100)))
             reject(() -> WatchJson.parse(invalid));
@@ -50,12 +51,7 @@ public final class WatchLoopbackTest {
                 try (var socket = listener.accept()) { first = pairingBody(socket); } // lost receipt after send
                 try (var socket = listener.accept()) {
                     check(Arrays.equals(first, pairingBody(socket)));
-                    String response = "{\"controllerId\":\"c\",\"accessToken\":\"" + BEARER +
-                            "\",\"tokenType\":\"Bearer\",\"expiresAtUnixSeconds\":123,\"permission\":\"read\"}";
-                    var out = socket.getOutputStream();
-                    out.write(("HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: " +
-                            response.length() + "\r\n\r\n" + response).getBytes(StandardCharsets.US_ASCII));
-                    out.flush();
+                    pairingReceipt(socket, ",\"engineInstance\":\"" + A + "\"");
                 }
                 try (var socket = listener.accept()) {
                     byte[] fresh = pairingBody(socket);
@@ -70,7 +66,8 @@ public final class WatchLoopbackTest {
                     "\",\"spkiSha256\":\"" + pin + "\",\"grant\":\"" + BEARER + "\"}").getBytes(StandardCharsets.US_ASCII);
             var binding = new DirectLocalSession.Binding(SocketFactory.getDefault(), InetAddress.getByName("127.0.0.1"));
             try (var client = new PairingClient(binding)) {
-                check(client.redeemTrustedEnvelope(envelope).expiresAtUnixSeconds == 123);
+                var receipt = client.redeemTrustedEnvelope(envelope);
+                check(receipt.expiresAtUnixSeconds == 123 && A.equals(receipt.engineInstance));
             }
             var client = new PairingClient(binding);
             try {
@@ -84,6 +81,45 @@ public final class WatchLoopbackTest {
                 }
             } finally { client.close(); }
             peer.get(3, TimeUnit.SECONDS);
+        }
+    }
+
+    private static void pairingReceipt(Socket socket, String extension) throws IOException {
+        String response = "{\"controllerId\":\"c\",\"accessToken\":\"" + BEARER +
+                "\",\"tokenType\":\"Bearer\",\"expiresAtUnixSeconds\":123,\"permission\":\"read\"" + extension + "}";
+        var out = socket.getOutputStream();
+        out.write(("HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: " +
+                response.length() + "\r\n\r\n" + response).getBytes(StandardCharsets.US_ASCII));
+        out.flush();
+    }
+
+    private void pairingReceiptInstance() throws Exception {
+        String field = ",\"engineInstance\":";
+        String valid = field + "\"" + A + "\"";
+        for (String extension : List.of("", field + "null", field + "123", field + "\"short\"",
+                field + "\"" + "A".repeat(21) + "B\"", valid + valid)) {
+            try (var listener = (SSLServerSocket) context.getServerSocketFactory().createServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))) {
+                listener.setSoTimeout(4000);
+                var peer = new FutureTask<Void>(() -> {
+                    try (var socket = listener.accept()) {
+                        pairingBody(socket);
+                        pairingReceipt(socket, extension);
+                    }
+                    return null;
+                });
+                var thread = new Thread(peer); thread.setDaemon(true); thread.start();
+                byte[] envelope = ("{\"version\":1,\"origin\":\"https://localhost:" + listener.getLocalPort() +
+                        "\",\"spkiSha256\":\"" + pin + "\",\"grant\":\"" + BEARER + "\"}").getBytes(StandardCharsets.US_ASCII);
+                var binding = new DirectLocalSession.Binding(SocketFactory.getDefault(), InetAddress.getByName("127.0.0.1"));
+                try (var client = new PairingClient(binding)) {
+                    try {
+                        var receipt = client.redeemTrustedEnvelope(envelope);
+                        check(extension.isEmpty() && receipt.engineInstance == null);
+                    }
+                    catch (PairingClient.Failure refused) { check(!extension.isEmpty() && refused.outcome == PairingClient.Failure.Outcome.UNCERTAIN); }
+                }
+                peer.get(3, TimeUnit.SECONDS);
+            }
         }
     }
 
