@@ -46,6 +46,46 @@ There is no discovery, polling, reconnect, or transport fallback. Provider ACLs
 and per-operation decisions remain at the engine. The SDK-free TLS transcript
 does not qualify live provider integration, Android or device behavior; local
 owner revocation is distinct from real engine revocation while upstream is held.
+
+`ForegroundLibrary` is a separate SDK-free composition intended for a trusted
+foreground adapter. One serial presentation lane owns a lifetime and opaque
+selection. Choosing a validated binding retires any previous projection, but
+opens nothing. Explicit pairing copies a bounded already-authenticated envelope
+into one physical worker; no queued redemption, even after cancellation, until
+that worker actually terminates. PairingClient may perform its bounded recovery
+for the **same** redemption nonce; the owner never restarts a redemption or
+automatically requests a new grant. Uncertain outcomes require a separate trusted
+handoff/reconciliation, not an implicit retry. The owner wipes its envelope copy
+(not a JVM heap-erasure guarantee), retains no receipt in presentation state,
+and accepts only an anchored `read` receipt (not `control`) from the very same
+binding. Expiry remains enforced by the engine's authenticated admission and
+lease; the adapter does not reinterpret it using an untrusted wall clock.
+
+Only an explicit connect after pairing can start WSS. The private direct
+owner's mailbox must confirm a current live library lease before the foreground
+owner exposes an opaque read view. Each deliberate read admits one callback at
+a time; completion rechecks the exact view and underlying lease on the lane,
+not just the last delivered event. Callback failure or dispatcher refusal
+retires the owner; refusal invokes no presentation callback off-lane. An
+adapter that loses its presentation dispatcher must independently hide any
+previously rendered protected data; internal retirement cannot update that UI.
+A callback admitted by the final locked lease check is already in flight and
+may finish on the lane even if concurrent off-lane retirement wins before the
+observer call returns. Retirement never starts a callback on the worker.
+A bounded
+four-entry internal signal/continuation queue posts one drain at a time; overflow
+fails closed. The lane adapter must enqueue rather than run inline and must
+serialize selection, lifecycle and observer deliveries. Observer and result
+callbacks must enqueue all intents (including close or loss) rather than
+reenter the owner; a reentrant emergency close fences data but does not
+deliver another callback. Loss, replacement
+and close clear the foreground projection immediately, before physical
+retirement; stale completions and callback payloads are discarded. New binding
+or reentry requires a fresh selection and independently trusted grant. Close
+ends this owner lifetime; a platform creating another one must wait for the
+previous pairing worker to retire (`retired()`) rather than queue work. There is no
+discovery, credential storage, Android network binding, or Activity integration.
+
 A credential-free
 TLS verification and authenticated upgrade use the same socket. It exposes a
 view only after the instance and watch snapshot are validated; the caller must
@@ -69,6 +109,7 @@ without a current scope, on a retired route, or while another read is in flight.
 
 - `android/check-watch` runs the production Java socket and projection code over JVM TLS loopback, testing pin and SAN rejection, negotiation, framing, ACKs, idle traffic, validation and stale versus current loss during a held setup. It runs in `bin/check` with the route policy check.
 - `android/check-library-engine` checks the actual Rust LAN service through the same Java socket. The `engine commands` arguments also exercise the composed owner: pin failure and explicit repair, negotiated Emby browsing and detail, independent stopped queue moves/removes, stale views, revocation and fresh reconnection. Both run in standard Linux CI.
+- The Linux `android/check-library-engine engine foreground-browse` selector drives the actual v2 child through `ForegroundLibrary`, not a fixture-only direct receipt handoff. `android/check-watch` exercises held and delayed pairing, stale selection, refusal, distinct uncertainty, strict read receipt admission and dispatch failure with the SDK-free TLS peer.
 - `android/check-watch-engine` is the separate long idle check against the actual Rust engine, including over 60 seconds of quiet. Run it when changing session watch or socket lifecycle. See the [fixture notes](watch-tests/engine/README.md).
 
 None of these tests qualifies Android `Network`, Conscrypt, permissions, Activity, Keystore, accessibility, render, or playback. Integrating this source into a supported app still requires reviewed platform code and on-device verification; the source must not be described as a replacement for an existing playback control surface.
