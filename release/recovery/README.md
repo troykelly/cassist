@@ -2,9 +2,10 @@
 
 This standard-library Python slice implements local admission, checkpointing,
 recovery decisions and the single atomic completion decision in the
-[release policy](../../docs/releases.md). **It does not enable delivery.** It has
-no provider adapters, credentials, networking, webhook, scheduler, live health
-checks or publication. The checked-in inventory still fails admission.
+[release policy](../../docs/releases.md). A local receiver quarantine adapter
+can dispatch one private stage operation. **It does not enable delivery.** It
+has no provider adapters, credentials, networking, webhook, scheduler, live
+health checks or publication. The checked-in inventory still fails admission.
 
 ## Authority and state
 
@@ -113,9 +114,56 @@ health checks. A trusted executor, delayed retry scheduling, alerting and each
 target's supported integration must be added and tested before enabling
 release credentials. No operator action or manual console path is supplied.
 
+## Receiver quarantine
+
+Trusted automation can call `dispatch_receiver_stage(operation, source,
+ReceiverQuarantine(root))` only for the current admitted receiver `stage`
+intent inside `Store.delivery()`. Generic `reconcile()` refuses that particular
+intent; caller-constructed observations cannot satisfy it through that API.
+The dispatcher pins both owner-only source and local quarantine directory
+filesystem identities in the release audit before mutation. It acquires the quarantine root's advisory lock, independently
+inspects exact committed state, persists a permit and consumes it synchronously.
+`SUBMITTED` leaves intent open. A later invocation requires the conjunction of
+the exact matching receipt, freshly hashed quarantined code, and freshly hashed
+source code **and** source registration plan descriptors against the original
+admitted manifest. A historical plan digest in a receipt is not sufficient
+evidence of current plan availability. Missing or changed source bytes leave
+the intent pending without submitting; exact restored bytes under the original
+source directory identity allow recovery without rewriting the committed copy.
+No new
+timer, wake or retry loop is introduced. A stopped release uses a separate
+read-only accounting path (`source=None` is permitted): a missing receipt can
+prove no local committed effect while the lock excludes a late writer. A
+matching receipt and retained code prove only an already-committed private
+effect, recorded as `receiver-retained` in the audit. This leaves the target
+`new`, not `staged`, and resolves the stopped intent without any payload write
+or advancement. If forward continuation is later authorized, the original
+source must pass the full running-stage conjunction again.
+
+The source is a privately produced, quiescent stage. Both receiver code and
+the registration plan are bounded and hashed against the admitted manifest
+using the descriptors actually read. The plan is opaque: only its pinned digest
+is retained; its bytes and raw identifiers, secrets and remote registration state
+are not copied, interpreted or emitted. The code is copied as an opaque blob,
+not unpacked, executed, served or marked distributable. Owner-only temporary
+files are synced, made read-only, and committed together with the receipt by
+one same-filesystem directory rename; the parent is synced before a normal
+submit returns or reconciliation accepts a match. Retry removes only the known
+uncommitted work slot for that operation; unrelated files are not reclaimed.
+Exact receipt, payload, owner or permission conflicts stop the state machine;
+there is no overwrite or fallback. The root must not be shared with an untrusted
+process or moved/restored as a replacement. This is not protection against a
+privileged or noncooperating same-UID filesystem writer.
+
+This stage neither qualifies the receiver nor checks actual registration, Cast
+devices or provider state. No inventory readiness is changed. Admission still
+requires the full committed inventory, authority, immutable manifest and all
+prerequisite evidence; receiver quarantine cannot satisfy activation, restore,
+delivery evidence, the other targets or the atomic completion decision.
+
 ## Verification and cost
 
-Run `python3 -B -m unittest -v release.recovery.test_state` from the repository
+Run `python3 -B -m unittest -v release.recovery.test_state release.recovery.test_quarantine` from the repository
 root. Fixtures use no credentials, provider calls or network. They cover lease
 contention across processes, process exit before checkpoint, pointer transaction
 interruption, skipped matching work, durable delay, conflict, rollback,
@@ -139,3 +187,11 @@ subprocesses and filesystem sync) took 5.04 s wall time and 0.71 s CPU time.
 This is a regression-suite cost, not a release latency target or a production
 storage benchmark. Generation tracking adds integer updates in the same SQLite
 transactions; it does not add commits or per-mutation retained history.
+
+Quarantine streams at most 16 MiB code and 1 MiB plan per dispatch with one
+reusable 1 MiB buffer and no network calls. It retains one copy of the staged
+code and a small receipt. Each committed-state inspection rehashes both the
+quarantined code and both source inputs (at most 33 MiB total).
+There is no native artifact copying or production storage benchmark. Process
+death around rename is tested; power-loss durability still relies on the
+qualified local filesystem and storage honoring sync.
