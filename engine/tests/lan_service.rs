@@ -947,11 +947,13 @@ fn tls_pair_bearer_and_revocation_on_loopback() {
     let mut active = app_connect(&fixture, &fresh["accessToken"]);
     let hello = app_read(&mut active);
     assert_eq!(hello["type"], "hello");
+    assert!(fresh["engineInstance"].is_string());
     assert_eq!(hello["engineInstance"], fresh["engineInstance"]);
 
     // Test the already accepted stream, not a fresh connection to a port
-    // another fixture may bind after shutdown. The owner unit test covers
-    // destruction of the listening socket itself.
+    // another fixture may bind after shutdown. The existing unit test
+    // stopped_run_closes_its_queued_listener_connection covers destruction
+    // of the listening socket itself while its runtime is still alive.
     fixture.service.shutdown().unwrap();
     let result = active.get_mut().read(&mut [0u8; 1]);
     assert!(
