@@ -139,12 +139,7 @@ jobs:
           node_path=$(command -v node)
           env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" "$node_path" cloud/backend/native-do/acquire.mjs
       - name: Check Java transport against the Rust LAN service
-        run: |
-          android/check-library-engine
-          android/check-library-engine engine commands
-          android/check-library-engine engine detail
-          android/check-library-engine engine foreground
-          android/check-library-engine engine foreground-browse
+        run: android/check-library-engine engine all
       - name: ShellCheck
         run: |
           shellcheck -x bin/* .devcontainer/android-sdk .devcontainer/post-*.sh \

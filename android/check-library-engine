@@ -5,14 +5,14 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 # must already exist in that checkout; this command never writes source in either tree.
 engine=${1:-"$repo/engine"}
 mode=${2:-library}
-case "$mode" in library|commands|detail|foreground|foreground-browse) ;; *) exit 2 ;; esac
-engine=$(cd "$engine" && pwd)
+case "$mode" in library|commands|detail|foreground|foreground-browse|all) ;; *) exit 2 ;; esac
+engine=$(cd "$engine" && pwd -P)
 test -f "$engine/tests/lan_service/java_library_fixture.rs" || { printf '%s\n' 'Synthetic test fixture missing from selected engine checkout.' >&2; exit 1; }
 build=$(mktemp -d /tmp/cassist-library-engine.XXXXXXXX)
 case "$build" in /tmp/cassist-library-engine.????????) ;; *) exit 1 ;; esac
-[ "$(realpath -- "$build")" = "$build" ]
 trap 'rm -rf -- "${build:?}"' EXIT
 trap 'exit 1' HUP INT TERM
+[ "$(realpath -- "$build")" = "$build" ]
 src="$repo/android/app/src/main/java/app/cassist/android"
 javac --release 17 -encoding UTF-8 -Xlint:all -Werror -d "$build" \
     "$src/WatchSocket.java" "$src/WatchJson.java" "$src/SessionWatch.java" "$src/LibraryBrowse.java" "$src/QueueCommand.java" \
@@ -23,29 +23,30 @@ javac --release 17 -encoding UTF-8 -Xlint:all -Werror -d "$build" \
 # Locate the unique compiled integration-test binary, without exposing fixture stdout.
 cargo test --manifest-path "$engine/Cargo.toml" --locked --offline --no-run \
     --test lan_service --message-format=json > "$build/cargo.json"
-fixture=$(python3 - "$build/cargo.json" <<'PY'
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as stream:
-    binaries = [r['executable'] for line in stream if (r := json.loads(line)).get('reason') == 'compiler-artifact'
-                and r.get('executable') and r['target']['name'] == 'lan_service']
-if len(binaries) != 1:
-    raise SystemExit('Expected exactly one synthetic engine test binary')
-print(binaries[0])
-PY
-)
-if [ "$mode" = commands ]; then
-    timeout --kill-after=5s 120s java -cp "$build" app.cassist.android.EngineCommandsTest \
-        "$fixture" --ignored --exact java_commands_fixture::java_commands_fixture --nocapture
-elif [ "$mode" = detail ]; then
-    timeout --kill-after=5s 120s java -cp "$build" app.cassist.android.EngineDetailTest \
-        "$fixture" --ignored --exact java_library_fixture::java_library_fixture --nocapture
-elif [ "$mode" = foreground ]; then
-    timeout --kill-after=5s 120s java -cp "$build" app.cassist.android.EngineForegroundTest \
-        "$fixture" --ignored --exact foreground::java_foreground_fixture --nocapture
-elif [ "$mode" = foreground-browse ]; then
-    timeout --kill-after=5s 120s java -cp "$build" app.cassist.android.EngineForegroundBrowseTest \
-        "$fixture" --ignored --exact foreground::browse::java_foreground_browse_fixture --nocapture
+identity="$repo/android/watch-tests/engine/fixture_identity.py"
+fixture=$(python3 -B "$identity" select "$build/identity.json" "$build/cargo.json" "$engine" "$mode")
+# The caller must own the target directory exclusively throughout this run.
+# Do not copy the large test binary or invoke Cargo again between cases.
+run_case() {
+    local class filter
+    case "$1" in
+        library) class=EngineLibraryTest; filter=java_library_fixture::java_library_fixture ;;
+        commands) class=EngineCommandsTest; filter=java_commands_fixture::java_commands_fixture ;;
+        detail) class=EngineDetailTest; filter=java_library_fixture::java_library_fixture ;;
+        foreground) class=EngineForegroundTest; filter=foreground::java_foreground_fixture ;;
+        foreground-browse) class=EngineForegroundBrowseTest; filter=foreground::browse::java_foreground_browse_fixture ;;
+        *) return 2 ;;
+    esac
+    python3 -B "$identity" check "$build/identity.json" "$fixture"
+    printf 'Checking synthetic library fixture: %s\n' "$1"
+    timeout --kill-after=5s 120s java -cp "$build" "app.cassist.android.$class" \
+        "$fixture" --ignored --exact "$filter" --nocapture
+}
+if [ "$mode" = all ]; then
+    for selected in library commands detail foreground foreground-browse; do
+        run_case "$selected"
+    done
 else
-    timeout --kill-after=5s 120s java -cp "$build" app.cassist.android.EngineLibraryTest \
-        "$fixture" --ignored --exact java_library_fixture::java_library_fixture --nocapture
+    run_case "$mode"
 fi
+python3 -B "$identity" finish "$build/identity.json" "$fixture"

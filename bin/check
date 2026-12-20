@@ -49,6 +49,7 @@ android/check-watch
 android/check-simulation
 android/platform/check
 python3 -B -m unittest discover -s android/native-build -v
+python3 -B -m unittest discover -s android/watch-tests/engine -p test_fixture_reuse.py -v
 
 # Node treats a file with no registered tests as a passing file-level test.
 # Require a successful per-file test summary with real passes from each suite.
