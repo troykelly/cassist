@@ -723,7 +723,10 @@ fn exercise_production_supervisor(isolated: bool) {
     use std::{
         fs,
         net::Shutdown,
-        os::{fd::OwnedFd, unix::net::UnixStream},
+        os::{
+            fd::OwnedFd,
+            unix::{fs::MetadataExt, net::UnixStream},
+        },
         path::PathBuf,
         time::Instant,
     };
@@ -795,22 +798,84 @@ fn exercise_production_supervisor(isolated: bool) {
     let peer = Peer::new(address, leaf);
     let claim = reservation.release();
 
-    let start = |profile: &std::path::Path| {
-        let (provider, input) = UnixStream::pair().unwrap();
+    // Cargo's environment cleanup does not close inherited FDs or unblock
+    // signals. The single-threaded fixture prepares both, then execs the
+    // observed engine path without changing PID or reading the credential.
+    const EXEC: &str = r#"
+import errno, os, signal, sys
+try:
+    signals = {signal.SIGTERM, signal.SIGINT, signal.SIGCHLD}
+    blocked = signal.pthread_sigmask(signal.SIG_UNBLOCK, ()) & signals
+    extras = 0
+    for fd in map(int, os.listdir('/proc/self/fd')):
+        if fd > 2:
+            try:
+                os.close(fd)
+            except OSError as e:
+                if e.errno != errno.EBADF:
+                    raise
+            else:
+                extras += 1
+    os.write(1, f'{extras} {len(blocked)}\n'.encode('ascii'))
+    # Match Python subprocess' normal restoration of signals it ignores.
+    for sig in signals | {signal.SIGPIPE, signal.SIGXFSZ}:
+        signal.signal(sig, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, signals)
+    if sys.argv[3] == 'stray':
+        os.dup2(2, 3, inheritable=True)
+    os.execve(sys.argv[1], [sys.argv[1], '--supervise', sys.argv[2]], {})
+except BaseException:
+    os._exit(125)
+"#;
+    let exe = env!("CARGO_BIN_EXE_cassist-engine");
+    let image = fs::metadata(exe).unwrap();
+    let start = |profile: &std::path::Path, stray: bool| {
+        let (mut provider, input) = UnixStream::pair().unwrap();
         provider
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let mut cmd = command();
+        if stray {
+            // Give the negative case valid activation input before the child
+            // can refuse; the credential write cannot race its exit.
+            provider.write_all(key.secret_der()).unwrap();
+            provider.shutdown(Shutdown::Write).unwrap();
+        }
+        let mut cmd = Command::new("/usr/bin/python3");
         let fd: OwnedFd = input.into();
         let process = spawn_fixture(
-            cmd.arg("--supervise")
+            cmd.env_clear()
+                .args(["-I", "-S", "-B", "-c", EXEC, exe])
                 .arg(profile)
+                .arg(if stray { "stray" } else { "clean" })
                 .stdin(Stdio::from(fd))
-                .stdout(Stdio::null())
+                .stdout(Stdio::piped())
                 .stderr(Stdio::null()),
         )
         .unwrap();
         (Process(process, Lifetime::default()), provider)
+    };
+    let exited = |process: &mut Process| {
+        let status = process.0.try_wait().unwrap()?;
+        assert_ne!(
+            status.code(),
+            Some(125),
+            "synthetic exec preparation failed"
+        );
+        let mut record = String::new();
+        process
+            .0
+            .stdout
+            .take()
+            .unwrap()
+            .take(64)
+            .read_to_string(&mut record)
+            .unwrap();
+        let (fds, signals) = record
+            .trim_end_matches('\n')
+            .split_once(' ')
+            .expect("fixture launch counters");
+        let counts = (fds.parse::<u32>().unwrap(), signals.parse::<u8>().unwrap());
+        Some((status, counts))
     };
     let signal_pid = |process: &Process, signal| {
         kill(
@@ -834,21 +899,40 @@ fn exercise_production_supervisor(isolated: bool) {
         ("refuse linked profile", &alias),
         ("refuse credential without EOF", &path),
     ] {
-        let (mut child, mut provider) = start(profile);
-        assert!(!until(stage, || child.0.try_wait().unwrap()).success());
+        let (mut child, mut provider) = start(profile, false);
+        let (status, counts) = until(stage, || exited(&mut child));
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "{stage}: pre-scrub counts {counts:?}"
+        );
         retire(&mut provider, stage);
     }
 
+    let (mut stray, _provider) = start(&path, true);
+    let (status, counts) = until("refuse stray descriptor", || exited(&mut stray));
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "stray descriptor: pre-scrub counts {counts:?}"
+    );
+
     // Cancellation after handler installation but before credential
     // completion is orderly and retires both directions of the socket.
-    let (mut pending, mut provider) = start(&path);
+    let (mut pending, mut provider) = start(&path, false);
     let status_path = format!("/proc/{}/status", pending.0.id());
     let ready = [Signal::SIGTERM, Signal::SIGINT, Signal::SIGCHLD]
         .into_iter()
         .fold(0_u64, |bits, sig| bits | (1 << (sig as u32 - 1)));
     until("install supervisor signal handlers", || {
-        if let Some(status) = pending.0.try_wait().unwrap() {
-            panic!("supervisor exited before cancellation: {status:?}");
+        if let Some((status, counts)) = exited(&mut pending) {
+            panic!(
+                "supervisor exited before cancellation: {status:?}, pre-scrub counts {counts:?}"
+            );
+        }
+        let observed = fs::metadata(format!("/proc/{}/exe", pending.0.id())).ok()?;
+        if (observed.dev(), observed.ino()) != (image.dev(), image.ino()) {
+            return None;
         }
         let status = fs::read_to_string(&status_path).unwrap();
         let caught = status
@@ -858,23 +942,26 @@ fn exercise_production_supervisor(isolated: bool) {
         (caught & ready == ready).then_some(())
     });
     signal_pid(&pending, Signal::SIGTERM);
-    let status = until("cancel incomplete credential", || {
-        pending.0.try_wait().unwrap()
-    });
-    assert!(status.success(), "credential cancellation: {status:?}");
+    let (status, counts) = until("cancel incomplete credential", || exited(&mut pending));
+    assert!(
+        status.success(),
+        "credential cancellation: {status:?}, pre-scrub counts {counts:?}"
+    );
     retire(&mut provider, "cancel incomplete credential");
 
     let mut reservation = Some(claim.bind());
     let stops = [Signal::SIGTERM, Signal::SIGINT, Signal::SIGKILL];
     for &stop in &stops[..if isolated { 3 } else { 2 }] {
         let port = reservation.take().unwrap().release();
-        let (mut process, mut provider) = start(&path);
+        let (mut process, mut provider) = start(&path, false);
         provider.write_all(key.secret_der()).unwrap();
         provider.shutdown(Shutdown::Write).unwrap();
         retire(&mut provider, "provider EOF before child activation");
         let mut connection = until(&format!("pinned TLS before {stop:?}"), || {
-            if let Some(status) = process.0.try_wait().unwrap() {
-                panic!("supervisor exited before pinned TLS: {status:?}");
+            if let Some((status, counts)) = exited(&mut process) {
+                panic!(
+                    "supervisor exited before pinned TLS: {status:?}, pre-scrub counts {counts:?}"
+                );
             }
             match peer.peer("127.0.0.1", &pin) {
                 Ok(tls) => Some(tls),
@@ -895,10 +982,14 @@ fn exercise_production_supervisor(isolated: bool) {
             Pid::from_raw(pid)
         });
         signal_pid(&process, stop);
-        let status = until(&format!("supervisor exit after {stop:?}"), || {
-            process.0.try_wait().unwrap()
+        let (status, counts) = until(&format!("supervisor exit after {stop:?}"), || {
+            exited(&mut process)
         });
-        assert_eq!(status.success(), stop != Signal::SIGKILL);
+        assert_eq!(
+            status.success(),
+            stop != Signal::SIGKILL,
+            "{stop:?}: pre-scrub counts {counts:?}"
+        );
         assert!(match connection.read(&mut [0]) {
             Ok(0) => true,
             Err(err) => matches!(
