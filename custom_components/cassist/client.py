@@ -8,12 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from dataclasses import dataclass
 import ipaddress
 import json
 import re
 import secrets
 import time
+from dataclasses import dataclass
 from typing import Protocol
 
 import h11
@@ -53,6 +53,10 @@ class ReauthenticationRequired(ClientError):
 
 class OperationUnavailable(ClientError):
     """The authenticated engine declined the capability operation."""
+
+
+class _NonObjectJSON(TypeError):
+    """A valid JSON scalar or array is not a protocol object."""
 
 
 class CredentialStore(Protocol):
@@ -163,7 +167,7 @@ def _json(raw: bytes) -> dict:
         parse_constant=unexpected, parse_float=unexpected,
     )
     if not isinstance(value, dict):
-        raise ValueError
+        raise _NonObjectJSON
     stack = [(value, 1)]
     nodes = 0
     while stack:
@@ -282,7 +286,7 @@ async def pair(handoff: bytes, store: CredentialStore) -> str:
         pin = _b64(env["spkiSha256"], 32)
         _b64(env["grant"], 32)
         payload = _encode({"grant": env["grant"], "retryNonce": secrets.token_urlsafe(32)})
-    except (ValueError, RecursionError):
+    except (ValueError, _NonObjectJSON, RecursionError):
         raise InvalidHandoff() from None
 
     loop = asyncio.get_running_loop()
@@ -334,7 +338,7 @@ async def pair(handoff: bytes, store: CredentialStore) -> str:
                 raise Unavailable() from None
         except h11.RemoteProtocolError:
             raise PairingUncertain() from None
-        except (ValueError, RecursionError, ProtocolFailure):
+        except (ValueError, _NonObjectJSON, RecursionError, ProtocolFailure):
             raise PairingUncertain() from None
         finally:
             if writer is not None:
@@ -349,7 +353,9 @@ async def pair(handoff: bytes, store: CredentialStore) -> str:
         if not isinstance(handle, str) or not 1 <= len(handle) <= 256:
             raise ValueError
         return handle
-    except Exception:
+    # Store implementations are caller-supplied and may expose sensitive details
+    # on failure after grant redemption. Do not intercept cancellation.
+    except Exception:  # noqa: BLE001
         raise PairingUncertain() from None
 
 
@@ -519,7 +525,9 @@ async def verify_capabilities(handle: str, store: CredentialStore) -> Capability
         async with asyncio.timeout(_IO_TIMEOUT):
             try:
                 credentials = await store.load(handle)
-            except Exception:
+            # Opaque credential store failures cannot disclose store details;
+            # cancellation is not a credential fault.
+            except Exception:  # noqa: BLE001
                 raise ReauthenticationRequired() from None
             if not _valid_credentials(credentials):
                 raise ReauthenticationRequired
@@ -545,7 +553,7 @@ async def verify_capabilities(handle: str, store: CredentialStore) -> Capability
             return result
     except (OSError, TimeoutError):
         raise Unavailable() from None
-    except (ValueError, RecursionError, LocalProtocolError, RemoteProtocolError, h11.ProtocolError):
+    except (ValueError, _NonObjectJSON, RecursionError, LocalProtocolError, RemoteProtocolError, h11.ProtocolError):
         raise ProtocolFailure() from None
     finally:
         if writer is not None:

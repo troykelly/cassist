@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
-from datetime import UTC, datetime
 import hashlib
 import hmac
 import ipaddress
 import ssl
+from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from asn1crypto import parser
 from asn1crypto.x509 import Certificate
@@ -71,8 +71,9 @@ def _verify_peer(tls: ssl.SSLObject, origin: Origin, pin: bytes) -> None:
         valid = leaf.not_valid_before_utc <= now <= leaf.not_valid_after_utc
         if not (matches and valid and hmac.compare_digest(pin, actual)):
             raise ValueError
-    except Exception:
-        # No library exception or certificate data crosses the trust boundary.
+    # Parser/backend exceptions may contain certificate data. Cancellation
+    # and other BaseException subclasses must still propagate.
+    except Exception:  # noqa: BLE001
         raise IdentityMismatch() from None
 
 
