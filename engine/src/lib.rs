@@ -24,8 +24,6 @@ pub mod rtp;
 pub mod session;
 mod session_control;
 pub mod sleep_timer;
-#[cfg(target_os = "linux")]
-mod supervisor_boot;
 pub mod telemetry;
 pub mod url_source;
 

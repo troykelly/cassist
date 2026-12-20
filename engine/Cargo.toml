@@ -36,7 +36,8 @@ zune-core = { version = "=0.5.5", default-features = false }
 zune-jpeg = { version = "=0.5.17", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "=0.32.0", default-features = false, features = ["time"] }
+nix = { version = "=0.32.0", default-features = false, features = ["fs", "signal", "time"] }
+tokio = { version = "=1.54.2", features = ["signal"] }
 
 [dev-dependencies]
 domain = { version = "=0.13.1", default-features = false }

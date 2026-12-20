@@ -259,7 +259,7 @@ fn reserve() -> Reservation {
                 return Reservation {
                     port: Arc::new(Port(udp)),
                     listener: Some(listener),
-                }
+                };
             }
             Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
             Err(e) => panic!("fixture TCP reservation: {:?}", e.kind()),
@@ -697,6 +697,7 @@ fn supervisor_activation_boots_matching_child_and_restart_discards_authority() {
     drop(child);
     let _reusable = port.bind();
     if post_link {
+        exercise_production_supervisor(true);
         // A fixed stdout witness bypasses libtest's print-macro capture and
         // does not create a file even if the assertion flag is set elsewhere.
         let mut output = io::stdout().lock();
@@ -704,6 +705,198 @@ fn supervisor_activation_boots_matching_child_and_restart_discards_authority() {
             .write_all(b"CASSIST_POST_LINK_ACTIVATION_OK\n")
             .unwrap();
         output.flush().unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn production_supervisor_lifecycle() {
+    exercise_production_supervisor(false);
+}
+
+#[cfg(target_os = "linux")]
+fn exercise_production_supervisor(isolated: bool) {
+    use nix::{
+        sys::signal::{kill, Signal},
+        unistd::Pid,
+    };
+    use std::{
+        fs,
+        net::Shutdown,
+        os::{fd::OwnedFd, unix::net::UnixStream},
+        path::PathBuf,
+        time::Instant,
+    };
+
+    // Subreaping is process-wide. Enable it only in the post-link checker’s
+    // isolated one-test process, never in the ordinary parallel test suite.
+    struct Subreaper;
+    impl Drop for Subreaper {
+        fn drop(&mut self) {
+            let _ = nix::sys::prctl::set_child_subreaper(false);
+        }
+    }
+    let _adopt = isolated.then(|| {
+        nix::sys::prctl::set_child_subreaper(true).unwrap();
+        Subreaper
+    });
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut bytes = [0; 16];
+            getrandom::fill(&mut bytes).unwrap();
+            let path = std::env::temp_dir().join(format!(
+                "cassist-activation-{:032x}",
+                u128::from_ne_bytes(bytes)
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn until<T>(mut probe: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(value) = probe() {
+                return value;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "synthetic owner deadline expired"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    let dir = Scratch::new();
+    let path = dir.0.join("public.casl");
+    let reservation = reserve();
+    let address = reservation.local_addr().unwrap();
+    let origin = format!("https://{address}");
+    let (leaf, key) = keypair("127.0.0.1");
+    let key = Zeroizing::new(key);
+    let pin = leaf_pin(&leaf);
+    let expected_pin =
+        base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, &pin).unwrap();
+    let manifest = activation_manifest(
+        address.to_string().as_bytes(),
+        origin.as_bytes(),
+        &leaf,
+        &expected_pin,
+    );
+    fs::write(&path, &manifest).unwrap();
+    let peer = Peer::new(address, leaf);
+    let claim = reservation.release();
+
+    let start = |profile: &std::path::Path| {
+        let (provider, input) = UnixStream::pair().unwrap();
+        provider
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut cmd = command();
+        let fd: OwnedFd = input.into();
+        let process = spawn_fixture(
+            cmd.arg("--supervise")
+                .arg(profile)
+                .stdin(Stdio::from(fd))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+        .unwrap();
+        (Process(process, Lifetime::default()), provider)
+    };
+    let signal_pid = |process: &Process, signal| {
+        kill(
+            Pid::from_raw(i32::try_from(process.0.id()).unwrap()),
+            signal,
+        )
+        .unwrap();
+    };
+
+    // Missing/linked profiles and a provider that never sends write EOF must
+    // fail and retire the protected connection without a listener.
+    let alias = dir.0.join("aliased.casl");
+    std::os::unix::fs::symlink(&path, &alias).unwrap();
+    for profile in [&dir.0.join("missing.casl"), &alias, &path] {
+        let (mut child, mut provider) = start(profile);
+        assert!(!until(|| child.0.try_wait().unwrap()).success());
+        assert_eq!(provider.read(&mut [0]).unwrap(), 0);
+    }
+
+    // Once handlers are installed, cancellation during a live credential
+    // read is an orderly stop, and both directions of the socket are retired.
+    let (mut pending, mut provider) = start(&path);
+    let status_path = format!("/proc/{}/status", pending.0.id());
+    until(|| {
+        let status = fs::read_to_string(&status_path).unwrap();
+        let caught = status
+            .lines()
+            .find_map(|line| line.strip_prefix("SigCgt:"))?;
+        let caught = u64::from_str_radix(caught.trim(), 16).unwrap();
+        (caught & (1 << (Signal::SIGTERM as u32 - 1)) != 0).then_some(())
+    });
+    signal_pid(&pending, Signal::SIGTERM);
+    assert!(until(|| pending.0.try_wait().unwrap()).success());
+    assert_eq!(provider.read(&mut [0]).unwrap(), 0);
+
+    let mut reservation = Some(claim.bind());
+    let stops = [Signal::SIGTERM, Signal::SIGINT, Signal::SIGKILL];
+    for &stop in &stops[..if isolated { 3 } else { 2 }] {
+        let port = reservation.take().unwrap().release();
+        let (mut process, mut provider) = start(&path);
+        provider.write_all(key.secret_der()).unwrap();
+        provider.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(provider.read(&mut [0]).unwrap(), 0);
+        let mut connection = until(|| match peer.peer("127.0.0.1", &pin) {
+            Ok(tls) => Some(tls),
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => None,
+            Err(error) => panic!("synthetic pinned TLS: {:?}", error.kind()),
+        });
+        let orphan = (stop == Signal::SIGKILL).then(|| {
+            let pid = process.0.id();
+            let list = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap();
+            let mut children = list.split_ascii_whitespace();
+            let pid = children.next().unwrap().parse::<i32>().unwrap();
+            assert!(pid > 0 && children.next().is_none());
+            Pid::from_raw(pid)
+        });
+        signal_pid(&process, stop);
+        let status = until(|| process.0.try_wait().unwrap());
+        assert_eq!(status.success(), stop != Signal::SIGKILL);
+        assert!(match connection.read(&mut [0]) {
+            Ok(0) => true,
+            Err(err) => matches!(
+                err.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
+            ),
+            _ => false,
+        });
+        if let Some(pid) = orphan {
+            use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+            let status = until(|| match waitpid(pid, Some(WaitPidFlag::WNOHANG)).unwrap() {
+                WaitStatus::StillAlive => None,
+                status => Some(status),
+            });
+            assert!(matches!(status, WaitStatus::Exited(child, _) if child == pid));
+        }
+        reservation = Some(until(|| {
+            let _guard = handoff_guard();
+            match TcpListener::bind(address) {
+                Ok(listener) => Some(Reservation {
+                    port: Arc::clone(&port),
+                    listener: Some(listener),
+                }),
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => None,
+                Err(error) => panic!("synthetic rebind: {:?}", error.kind()),
+            }
+        }));
     }
 }
 
