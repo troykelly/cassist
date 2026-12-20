@@ -129,6 +129,44 @@ No live collector is wired in. Future work must validate the actual association
 and capabilities using the [Linux PHC](https://docs.kernel.org/driver-api/ptp.html)
 and [timestamping](https://docs.kernel.org/networking/timestamping.html) APIs.
 
+### Linux association acquisition (test-only)
+
+The private `linux::association` module implements the read-only generic
+netlink acquisition path but is compiled only for Linux unit tests. An explicit
+future trusted caller must supply a selected simple netdev name, index and
+expected PHC index in its already selected network namespace. These are
+selectors, not grants. The implementation owns one fresh close-on-exec socket,
+subscribes to no groups, resolves `ethtool` with the kernel controller, then
+uses `TSINFO_GET` and `TSCONFIG_GET` on that socket. It makes no SETs, dumps,
+retries, device opens, namespace changes or timestamp configuration changes.
+The active-configuration query requires Linux 6.14+ support and driver support;
+missing data or unsupported commands fail closed, with no fallback to advertised
+capabilities.
+
+The safe `nix` socket API supplies the actual per-datagram `sockaddr_nl` sender
+address and verifies its family and length. Accept only kernel port ID zero
+and group mask zero. Match the response family, command, sequence, exact
+datagram length and selected device name/index; message header PID is not
+sender evidence. Reject ambiguous/malformed attributes, unexpected replies,
+missing address and a fully filled receive buffer (possible truncation).
+Controller and ethtool receive buffers are fixed at 4096 and 1024 bytes. A
+shared absolute 250 ms monotonic budget includes socket setup and all three
+transactions. Timeouts are bounded waits, not guaranteed interruption of kernel
+driver work. The caller must independently expire any future active route.
+
+The result retains only numeric interface/PHC indices and a conservative
+monotonic interval. It cannot establish continuous association, distinguish
+numeric ID reuse, prove an actual open PHC file's identity, or attest hardware
+capability, TAI, follower lock or presentation. No code constructs a clock
+`Capture` from it. The existing metadata-only preflight is unchanged.
+
+Only Linux test builds activate the `nix` socket feature and its `memoffset`
+dependency; normal production `nix` still activates only `time`.
+The synthetic transaction fixtures supply replies and sender metadata, not
+hardware evidence. They verify all three GETs, attribution, parsing and bounds.
+The real acquisition entry is exercised only with invalid selections rejected
+before socket creation. No live netlink, NIC, PHC or PTP query is made in tests.
+
 ### Linux raw clock sampling
 
 [`linux::sample`](src/broadcast_clock/ptp/linux/sample.rs) takes a borrowed

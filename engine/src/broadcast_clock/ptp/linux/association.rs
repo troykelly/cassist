@@ -2,34 +2,31 @@
 //!
 //! Linux generic netlink UAPI (v6.14+ for TSCONFIG):
 //! https://docs.kernel.org/networking/ethtool-netlink.html
-//! A trusted provisioner must supply an exclusive, empty, kernel-connected
-//! NETLINK_GENERIC unicast socket (no multicast groups, aliases, concurrent
-//! requests or peer changes), the current ethtool family ID, and the selected
-//! physical interface's ifindex in that socket's network namespace. This
-//! module cannot verify sockaddr_nl sender provenance with the approved APIs;
-//! a matching payload sequence/ID is NOT authentication. No provisioning or
-//! product runtime consumes these observations. Do not promote a reply to
-//! hardware qualification, continuity, servo lock, or a PHC file identity.
+//! This test-only module owns one fresh unicast socket in the caller's
+//! namespace. The caller must already be authorized to inspect the selected
+//! interface. The selectors are not authority, and numeric matches are not
+//! proof of continuity. No product runtime consumes these observations.
 
 use super::sample::monotonic_ns;
-use socket2::{Domain, Protocol, Socket, Type};
-use std::{
-    io::{Read, Write},
-    num::{NonZeroU16, NonZeroU32},
-    os::fd::OwnedFd,
-    time::Duration,
+use nix::sys::socket::{
+    bind, recvfrom, sendto, socket, AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol,
+    SockType,
 };
+use socket2::Socket;
+use std::{io, num::NonZeroU32, os::fd::AsRawFd, time::Duration};
 
 // Public Linux UAPI numeric identifiers; requests use native-endian fields.
 const TSINFO: (u8, u8) = (25, 26);
 const TSCONFIG: (u8, u8) = (46, 47);
 const NESTED: u16 = 1 << 15;
 const MAX_DATAGRAM: usize = 1024;
+const MAX_CONTROL_DATAGRAM: usize = 4096;
 const MAX_SPAN_NS: u64 = 250_000_000;
+const CTRL: u16 = 0x10;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
-    InvalidSocket,
+    Sender,
     InvalidSelection,
     Deadline,
     Io,
@@ -50,31 +47,61 @@ pub struct Observation {
     pub after_ns: u64,
 }
 
-/// Consume an explicitly provisioned descriptor for one attempt. The socket
-/// must satisfy the module contract; this function cannot establish that
-/// contract. The family ID must come from the same namespace/socket lifetime.
-/// The observations are deliberately not accepted by the admission API.
+#[derive(Clone, Copy)]
+struct Selection<'a> {
+    name: &'a str,
+    ifindex: NonZeroU32,
+    phc_index: u32,
+}
+
+impl Selection<'_> {
+    fn validate(self) -> Result<(), Error> {
+        if !(1..=15).contains(&self.name.len())
+            || matches!(self.name, "." | "..")
+            || !self
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+            || self.ifindex.get() > i32::MAX as u32
+            || self.phc_index > i32::MAX as u32
+        {
+            return Err(Error::InvalidSelection);
+        }
+        Ok(())
+    }
+}
+
+/// One explicit, blocking observation attempt. No caller-supplied socket or
+/// family ID, namespace changes, enumeration, configuration or admission.
 ///
 /// Bound the transaction's I/O waits and reject late results; Linux sendmsg
 /// can run driver callbacks in the kernel, so socket timeouts cannot guarantee
 /// a syscall return deadline. Run off the renderer; an independent expiry
 /// fence is mandatory for any future use. No retries or reuse after failure.
-pub fn observe_provisioned(
-    fd: OwnedFd,
-    family: NonZeroU16,
-    ifindex: NonZeroU32,
-) -> Result<Observation, Error> {
+fn observe(selected: Selection<'_>) -> Result<Observation, Error> {
+    selected.validate()?;
+    let before_ns = now()?;
+    let fd = socket(
+        AddressFamily::Netlink,
+        SockType::Raw,
+        SockFlag::SOCK_CLOEXEC,
+        SockProtocol::NetlinkGeneric,
+    )
+    .map_err(|e| io_error(e.into()))?;
+    bind(fd.as_raw_fd(), &NetlinkAddr::new(0, 0)).map_err(|e| io_error(e.into()))?;
     let socket = Socket::from(fd);
-    // Linux AF_NETLINK = 16, NETLINK_GENERIC = 16. These checks narrow
-    // accidental descriptor mismatch only; they do not verify its peer.
-    if socket.domain().ok() != Some(Domain::from(16))
-        || socket.protocol().ok().flatten() != Some(Protocol::from(16))
-        || !matches!(socket.r#type(), Ok(Type::RAW | Type::DGRAM))
-        || socket.peer_addr().ok().map(|a| a.domain()) != Some(Domain::from(16))
-    {
-        return Err(Error::InvalidSocket);
+    let mut observation = collect(selected, before_ns, now, |request, reply, deadline| {
+        exchange(&socket, request, reply, deadline)
+    })?;
+    if socket.take_error().map_err(io_error)?.is_some() {
+        return Err(Error::Io);
     }
-    collect(socket, family, ifindex)
+    elapsed(
+        &mut observation.after_ns,
+        now()?,
+        before_ns.checked_add(MAX_SPAN_NS).ok_or(Error::Deadline)?,
+    )?;
+    Ok(observation)
 }
 
 fn now() -> Result<u64, Error> {
@@ -96,48 +123,78 @@ fn budget(now: u64, deadline: u64) -> Result<Duration, Error> {
 }
 
 fn collect(
-    mut socket: Socket,
-    family: NonZeroU16,
-    ifindex: NonZeroU32,
+    selected: Selection<'_>,
+    before_ns: u64,
+    mut now: impl FnMut() -> Result<u64, Error>,
+    mut exchange: impl FnMut(&[u8], &mut [u8], u64) -> Result<(usize, Option<NetlinkAddr>), Error>,
 ) -> Result<Observation, Error> {
-    // GENL_START_ALLOC ..= GENL_MAX_ID; reserved core families are not ethtool.
-    if !(0x13..=1023).contains(&family.get()) || ifindex.get() > i32::MAX as u32 {
-        return Err(Error::InvalidSelection);
-    }
-    let before_ns = now()?;
+    selected.validate()?;
     let deadline = before_ns.checked_add(MAX_SPAN_NS).ok_or(Error::Deadline)?;
-    let info = transaction(
-        &mut socket,
-        family.get(),
-        ifindex.get(),
-        TSINFO,
-        1,
-        deadline,
+    let mut ctrl = [0; MAX_CONTROL_DATAGRAM];
+    let mut b = [0; MAX_DATAGRAM];
+    let mut last = before_ns;
+    let mut turn = |request: &[u8], reply: &mut [u8]| -> Result<usize, Error> {
+        elapsed(&mut last, now()?, deadline)?;
+        let (n, sender) = exchange(request, reply, deadline)?;
+        elapsed(&mut last, now()?, deadline)?;
+        if !sender.is_some_and(|addr| addr.pid() == 0 && addr.groups() == 0) {
+            return Err(Error::Sender);
+        }
+        // recvfrom with flags=0 truncates a large datagram to the buffer size.
+        // Reject the entire buffer even if the prefix parses as a reply.
+        if n >= reply.len() {
+            return Err(Error::Malformed);
+        }
+        Ok(n)
+    };
+    let n = turn(&ctrl_request(), &mut ctrl)?;
+    let family = ctrl_reply(&ctrl[..n])?;
+    let n = turn(
+        &request(family, selected.ifindex.get(), TSINFO.0, 2),
+        &mut b,
     )?;
-    let config = transaction(
-        &mut socket,
-        family.get(),
-        ifindex.get(),
-        TSCONFIG,
-        2,
-        deadline,
-    )?;
-    if socket.take_error().map_err(|_| Error::Io)?.is_some() {
-        return Err(Error::Io);
+    let info = reply(&b[..n], family, selected, TSINFO.1, 2)?;
+    if info != selected.phc_index {
+        return Err(Error::Mismatch);
     }
+    let n = turn(
+        &request(family, selected.ifindex.get(), TSCONFIG.0, 3),
+        &mut b,
+    )?;
+    let config = reply(&b[..n], family, selected, TSCONFIG.1, 3)?;
     let after_ns = now()?;
-    if after_ns < before_ns || after_ns >= deadline {
-        return Err(Error::Deadline);
-    }
+    elapsed(&mut last, after_ns, deadline)?;
     if info != config {
         return Err(Error::Mismatch);
     }
     Ok(Observation {
-        ifindex,
+        ifindex: selected.ifindex,
         phc_index: info,
         before_ns,
         after_ns,
     })
+}
+
+fn elapsed(last: &mut u64, now: u64, deadline: u64) -> Result<(), Error> {
+    if now < *last || now >= deadline {
+        return Err(Error::Deadline);
+    }
+    *last = now;
+    Ok(())
+}
+
+fn ctrl_request() -> [u8; 32] {
+    let mut b = [0; 32];
+    b[..4].copy_from_slice(&32u32.to_ne_bytes());
+    b[4..6].copy_from_slice(&CTRL.to_ne_bytes());
+    b[6..8].copy_from_slice(&1u16.to_ne_bytes()); // NLM_F_REQUEST only
+    b[8..12].copy_from_slice(&1u32.to_ne_bytes());
+    b[16] = 3; // CTRL_CMD_GETFAMILY
+    b[17] = 2; // controller family version
+    b[20..22].copy_from_slice(&12u16.to_ne_bytes());
+    b[22..24].copy_from_slice(&2u16.to_ne_bytes()); // CTRL_ATTR_FAMILY_NAME
+    b[24..].copy_from_slice(b"ethtool\0");
+    b
 }
 
 fn request(family: u16, ifindex: u32, command: u8, seq: u32) -> [u8; 40] {
@@ -159,38 +216,35 @@ fn request(family: u16, ifindex: u32, command: u8, seq: u32) -> [u8; 40] {
     b
 }
 
-fn transaction(
-    socket: &mut Socket,
-    family: u16,
-    ifindex: u32,
-    cmd: (u8, u8),
-    seq: u32,
+fn exchange(
+    socket: &Socket,
+    request: &[u8],
+    reply: &mut [u8],
     deadline: u64,
-) -> Result<u32, Error> {
+) -> Result<(usize, Option<NetlinkAddr>), Error> {
     socket
         .set_write_timeout(Some(remaining(deadline)?))
         .map_err(|_| Error::Io)?;
     remaining(deadline)?;
-    let n = socket
-        .write(&request(family, ifindex, cmd.0, seq))
-        .map_err(io_error)?;
+    let n = sendto(
+        socket.as_raw_fd(),
+        request,
+        &NetlinkAddr::new(0, 0),
+        MsgFlags::empty(),
+    )
+    .map_err(|e| io_error(e.into()))?;
     remaining(deadline)?;
-    if n != 40 {
+    if n != request.len() {
         return Err(Error::Io);
     }
     socket
         .set_read_timeout(Some(remaining(deadline)?))
         .map_err(|_| Error::Io)?;
     remaining(deadline)?;
-    // Read into initialized storage via safe Socket::read. A full read may
-    // have been truncated; reject it even if the reported length fits.
-    let mut b = [0; MAX_DATAGRAM];
-    let n = socket.read(&mut b).map_err(io_error)?;
+    let received =
+        recvfrom::<NetlinkAddr>(socket.as_raw_fd(), reply).map_err(|e| io_error(e.into()))?;
     remaining(deadline)?;
-    if n == MAX_DATAGRAM {
-        return Err(Error::Malformed);
-    }
-    reply(&b[..n], family, ifindex, cmd.1, seq)
+    Ok(received)
 }
 
 fn io_error(e: std::io::Error) -> Error {
@@ -217,7 +271,15 @@ fn scalar(b: &[u8]) -> Result<u32, Error> {
 // unsupported bitsets and malformed padding fail closed instead of inferring.
 // All nested layers have explicit finite depth and each iteration advances.
 type Attrs<'a, const N: usize> = [Option<&'a [u8]>; N];
-fn attrs<const N: usize>(mut b: &[u8], nested: u16) -> Result<Attrs<'_, N>, Error> {
+fn attrs<const N: usize>(b: &[u8], nested: u16) -> Result<Attrs<'_, N>, Error> {
+    attributes(b, nested, 0)
+}
+
+fn attributes<'a, const N: usize>(
+    mut b: &'a [u8],
+    nested: u16,
+    legacy_list: u16,
+) -> Result<Attrs<'a, N>, Error> {
     let mut out = [None; N];
     while !b.is_empty() {
         let len = usize::from(u16_at(b, 0).ok_or(Error::Malformed)?);
@@ -226,7 +288,10 @@ fn attrs<const N: usize>(mut b: &[u8], nested: u16) -> Result<Attrs<'_, N>, Erro
         if len < 4 || kind == 0 || kind >= N || out[kind].is_some() {
             return Err(Error::Malformed);
         }
-        if raw & 0xc000 != if nested & (1 << kind) != 0 { NESTED } else { 0 } {
+        let flags = raw & 0xc000;
+        if flags != if nested & (1 << kind) != 0 { NESTED } else { 0 }
+            && !(legacy_list & (1 << kind) != 0 && flags == NESTED)
+        {
             return Err(Error::Malformed);
         }
         out[kind] = Some(b.get(4..len).ok_or(Error::Malformed)?);
@@ -235,17 +300,48 @@ fn attrs<const N: usize>(mut b: &[u8], nested: u16) -> Result<Attrs<'_, N>, Erro
     }
     Ok(out)
 }
+
+fn ctrl_reply(b: &[u8]) -> Result<u16, Error> {
+    if b.len() < 16 || u32_at(b, 0) != Some(b.len() as u32) || u32_at(b, 8) != Some(1) {
+        return Err(Error::Malformed);
+    }
+    if u16_at(b, 4) == Some(2) {
+        return Err(Error::KernelReply);
+    }
+    if b.len() < 20
+        || u16_at(b, 4) != Some(CTRL)
+        || u16_at(b, 6) != Some(0)
+        || b[16..20] != [1, 2, 0, 0]
+    {
+        return Err(Error::Malformed);
+    }
+    // CTRL_CMD_NEWFAMILY: only the single family reply, never a dump. Older
+    // kernel controller lists omit NLA_F_NESTED. Their contents are not used.
+    let a = attributes::<8>(&b[20..], 0, (1 << 6) | (1 << 7))?;
+    if field(&a, 2)? != b"ethtool\0" || scalar(field(&a, 3)?)? != 1 || scalar(field(&a, 4)?)? != 0 {
+        return Err(Error::Mismatch);
+    }
+    scalar(field(&a, 5)?)?; // maxattr, not an admission capability
+    let id = field(&a, 1)?;
+    if id.len() != 2 {
+        return Err(Error::Malformed);
+    }
+    let id = u16_at(id, 0).ok_or(Error::Malformed)?;
+    if !(0x13..=1023).contains(&id) {
+        return Err(Error::Unsupported);
+    }
+    Ok(id)
+}
 fn field<'a, const N: usize>(a: &Attrs<'a, N>, i: usize) -> Result<&'a [u8], Error> {
     a[i].ok_or(Error::Missing)
 }
 
-fn header(b: &[u8], ifindex: u32) -> Result<(), Error> {
+fn header(b: &[u8], selected: Selection<'_>) -> Result<(), Error> {
     let a = attrs::<5>(b, 0)?;
-    if scalar(field(&a, 1)?)? != ifindex {
+    if scalar(field(&a, 1)?)? != selected.ifindex.get() {
         return Err(Error::Mismatch);
     }
-    // Actual replies include a terminated IFNAMSIZ name. Check shape only;
-    // name is not identity and is never retained.
+    // Name checks narrow the selection only; not identity or continuity.
     let name = field(&a, 2)?;
     if !(2..=16).contains(&name.len())
         || name.last() != Some(&0)
@@ -254,6 +350,9 @@ fn header(b: &[u8], ifindex: u32) -> Result<(), Error> {
         || a[4].is_some()
     {
         return Err(Error::Malformed);
+    }
+    if &name[..name.len() - 1] != selected.name.as_bytes() {
+        return Err(Error::Mismatch);
     }
     Ok(())
 }
@@ -277,7 +376,13 @@ fn bits(b: &[u8]) -> Result<u32, Error> {
     }
     Ok(value)
 }
-fn reply(b: &[u8], family: u16, ifindex: u32, command: u8, seq: u32) -> Result<u32, Error> {
+fn reply(
+    b: &[u8],
+    family: u16,
+    selected: Selection<'_>,
+    command: u8,
+    seq: u32,
+) -> Result<u32, Error> {
     if b.len() < 16 || u32_at(b, 0) != Some(b.len() as u32) || u32_at(b, 8) != Some(seq) {
         return Err(Error::Malformed);
     }
@@ -297,7 +402,7 @@ fn reply(b: &[u8], family: u16, ifindex: u32, command: u8, seq: u32) -> Result<u
             &b[20..],
             (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 6) | (1 << 7),
         )?;
-        header(field(&a, 1)?, ifindex)?;
+        header(field(&a, 1)?, selected)?;
         // physical netdev MAC provider only, no PHY topology overrides or stats.
         if a[6].is_some() || a[9].is_some() || a[8].map(scalar).transpose()?.is_some_and(|s| s != 1)
         {
@@ -321,7 +426,7 @@ fn reply(b: &[u8], family: u16, ifindex: u32, command: u8, seq: u32) -> Result<u
             &b[20..],
             (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5),
         )?;
-        header(field(&a, 1)?, ifindex)?;
+        header(field(&a, 1)?, selected)?;
         let clock = provider(field(&a, 2)?)?;
         // Explicit AES67 UDPv4/v6 event coverage, non-one-step TX_ON, no bonded flag.
         if bits(field(&a, 3)?)? != 1 << 1
@@ -339,7 +444,32 @@ fn reply(b: &[u8], family: u16, ifindex: u32, command: u8, seq: u32) -> Result<u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixDatagram;
+    use std::{cell::Cell, time::Instant};
+
+    fn selected() -> Selection<'static> {
+        Selection {
+            name: "fixture",
+            ifindex: 7.try_into().unwrap(),
+            phc_index: 3,
+        }
+    }
+
+    fn ctrl_response() -> Vec<u8> {
+        let mut b = ctrl_request()[..20].to_vec();
+        b[6..8].fill(0);
+        b[16] = 1;
+        attr(&mut b, 1, &31_u16.to_ne_bytes());
+        attr(&mut b, 2, b"ethtool\0");
+        attr(&mut b, 3, &1_u32.to_ne_bytes());
+        attr(&mut b, 4, &0_u32.to_ne_bytes());
+        attr(&mut b, 5, &64_u32.to_ne_bytes());
+        let mut ops = Vec::new();
+        attr(&mut ops, 1, &25_u32.to_ne_bytes());
+        attr(&mut b, 6, &ops); // legacy controller list without nested flag
+        attr(&mut b, NESTED | 7, &[]);
+        length(&mut b);
+        b
+    }
 
     fn attr(b: &mut Vec<u8>, kind: u16, payload: &[u8]) {
         b.extend_from_slice(&u16::try_from(payload.len() + 4).unwrap().to_ne_bytes());
@@ -388,31 +518,62 @@ mod tests {
     #[test]
     fn strict_reply_binding_structure_and_selectors() {
         let b = response(TSINFO, 1, 0, 0, 64);
-        assert_eq!(reply(&b, 31, 7, 26, 1), Ok(0));
+        assert_eq!(reply(&b, 31, selected(), 26, 1), Ok(0));
         for n in 0..b.len() {
-            assert!(reply(&b[..n], 31, 7, 26, 1).is_err());
+            assert!(reply(&b[..n], 31, selected(), 26, 1).is_err());
         }
-        assert_eq!(reply(&b, 31, 6, 26, 1), Err(Error::Mismatch));
-        assert_eq!(reply(&b, 31, 7, 26, 2), Err(Error::Malformed));
-        assert_eq!(reply(&b, 32, 7, 26, 1), Err(Error::Malformed));
         assert_eq!(
-            reply(&response(TSCONFIG, 2, 0, 1, 64), 31, 7, 47, 2),
+            reply(
+                &b,
+                31,
+                Selection {
+                    ifindex: 6.try_into().unwrap(),
+                    ..selected()
+                },
+                26,
+                1
+            ),
+            Err(Error::Mismatch)
+        );
+        assert_eq!(
+            reply(
+                &b,
+                31,
+                Selection {
+                    name: "other",
+                    ..selected()
+                },
+                26,
+                1
+            ),
+            Err(Error::Mismatch)
+        );
+        assert_eq!(reply(&b, 31, selected(), 26, 2), Err(Error::Malformed));
+        assert_eq!(reply(&b, 32, selected(), 26, 1), Err(Error::Malformed));
+        assert_eq!(
+            reply(&response(TSCONFIG, 2, 0, 1, 64), 31, selected(), 47, 2),
             Err(Error::Unsupported)
         );
         assert_eq!(
-            reply(&response(TSCONFIG, 2, 0, 0, 128), 31, 7, 47, 2),
+            reply(&response(TSCONFIG, 2, 0, 0, 128), 31, selected(), 47, 2),
             Err(Error::Unsupported)
         );
         assert_eq!(
-            reply(&response(TSCONFIG, 2, 0, 0, 66), 31, 7, 47, 2),
+            reply(&response(TSCONFIG, 2, 0, 0, 66), 31, selected(), 47, 2),
             Err(Error::Unsupported)
         );
         let mut duplicate = b;
         attr(&mut duplicate, 5, &0_u32.to_ne_bytes());
         length(&mut duplicate);
-        assert_eq!(reply(&duplicate, 31, 7, 26, 1), Err(Error::Malformed));
+        assert_eq!(
+            reply(&duplicate, 31, selected(), 26, 1),
+            Err(Error::Malformed)
+        );
         duplicate[4..6].copy_from_slice(&2_u16.to_ne_bytes());
-        assert_eq!(reply(&duplicate, 31, 7, 26, 1), Err(Error::KernelReply));
+        assert_eq!(
+            reply(&duplicate, 31, selected(), 26, 1),
+            Err(Error::KernelReply)
+        );
     }
 
     #[test]
@@ -423,60 +584,176 @@ mod tests {
         assert_eq!(budget(10, 1010), Ok(Duration::from_micros(1)));
     }
 
-    fn harness(replies: &[Vec<u8>]) -> (Result<Observation, Error>, Vec<Vec<u8>>) {
-        // Anonymous Unix socketpair tests real datagram I/O, never kernel
-        // netlink/NIC access. The production entry rejects these descriptors.
-        let (client, peer) = UnixDatagram::pair().unwrap();
-        for b in replies {
-            assert_eq!(peer.send(b).unwrap(), b.len());
-        }
-        let r = collect(
-            Socket::from(OwnedFd::from(client)),
-            31.try_into().unwrap(),
-            7.try_into().unwrap(),
-        );
-        peer.set_nonblocking(true).unwrap();
+    fn harness(
+        replies: &[(Vec<u8>, Option<NetlinkAddr>)],
+        late_turn: Option<usize>,
+    ) -> (Result<Observation, Error>, Vec<Vec<u8>>) {
         let mut packets = Vec::new();
-        let mut b = [0; 80];
-        for _ in 0..3 {
-            match peer.recv(&mut b) {
-                Ok(n) => packets.push(b[..n].to_vec()),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(e) => panic!("unexpected fixture read: {:?}", e.kind()),
-            }
-        }
+        let now = Cell::new(10);
+        let r = collect(
+            selected(),
+            10,
+            || Ok(now.get()),
+            |request, dst, deadline| {
+                assert_eq!(deadline, 10 + MAX_SPAN_NS);
+                let i = packets.len();
+                packets.push(request.to_vec());
+                now.set(if late_turn == Some(i) {
+                    deadline
+                } else {
+                    now.get() + 1000
+                });
+                let (bytes, sender) = replies.get(i).ok_or(Error::Deadline)?;
+                let n = dst.len().min(bytes.len());
+                dst[..n].copy_from_slice(&bytes[..n]);
+                Ok((n, *sender))
+            },
+        );
         (r, packets)
+    }
+
+    fn kernel(b: Vec<u8>) -> (Vec<u8>, Option<NetlinkAddr>) {
+        (b, Some(NetlinkAddr::new(0, 0)))
+    }
+
+    fn good() -> [(Vec<u8>, Option<NetlinkAddr>); 3] {
+        [
+            kernel(ctrl_response()),
+            kernel(response(TSINFO, 2, 3, 0, 64)),
+            kernel(response(TSCONFIG, 3, 3, 0, 64)),
+        ]
     }
 
     #[test]
     fn transaction_get_only_bounded_without_retry() {
-        let (r, packets) = harness(&[
-            response(TSINFO, 1, 3, 0, 64),
-            response(TSCONFIG, 2, 3, 0, 64),
-        ]);
+        let (r, packets) = harness(&good(), None);
         let r = r.unwrap();
         assert_eq!((r.ifindex.get(), r.phc_index), (7, 3));
         assert!(r.after_ns - r.before_ns < MAX_SPAN_NS);
-        assert_eq!(packets, [request(31, 7, 25, 1), request(31, 7, 46, 2)]);
-        let (r, packets) = harness(&[
-            response(TSINFO, 1, 3, 0, 64),
-            response(TSCONFIG, 2, 4, 0, 64),
-        ]);
+        assert_eq!(
+            packets,
+            [
+                ctrl_request().to_vec(),
+                request(31, 7, 25, 2).to_vec(),
+                request(31, 7, 46, 3).to_vec()
+            ]
+        );
+        let mut bad = good();
+        bad[2] = kernel(response(TSCONFIG, 3, 4, 0, 64));
+        let (r, packets) = harness(&bad, None);
         assert_eq!(r.err(), Some(Error::Mismatch));
-        assert_eq!(packets.len(), 2);
+        assert_eq!(packets.len(), 3);
         // A fully valid prefix followed by enough bytes to force truncation.
-        let mut oversized = response(TSINFO, 1, 3, 0, 64);
+        let mut oversized = response(TSINFO, 2, 3, 0, 64);
         oversized.resize(MAX_DATAGRAM + 1, 0);
-        let (r, packets) = harness(&[oversized]);
+        let (r, packets) = harness(&[kernel(ctrl_response()), kernel(oversized)], None);
         assert_eq!(r.err(), Some(Error::Malformed));
-        assert_eq!(packets.len(), 1);
-        let (r, packets) = harness(&[]);
+        assert_eq!(packets.len(), 2);
+        let (r, packets) = harness(&[], None);
         assert_eq!(r.err(), Some(Error::Deadline));
         assert_eq!(packets.len(), 1);
-        let (sock, _) = UnixDatagram::pair().unwrap();
-        assert_eq!(
-            observe_provisioned(sock.into(), 31.try_into().unwrap(), 7.try_into().unwrap()).err(),
-            Some(Error::InvalidSocket)
+        for invalid in [
+            Selection {
+                name: "../fixture",
+                ..selected()
+            },
+            Selection {
+                ifindex: u32::MAX.try_into().unwrap(),
+                ..selected()
+            },
+            Selection {
+                phc_index: u32::MAX,
+                ..selected()
+            },
+        ] {
+            assert_eq!(observe(invalid).err(), Some(Error::InvalidSelection));
+        }
+    }
+
+    #[test]
+    fn sender_and_deadline_checked_on_each_get() {
+        for turn in 0..3 {
+            for sender in [
+                None,
+                Some(NetlinkAddr::new(10, 0)),
+                Some(NetlinkAddr::new(0, 1)),
+            ] {
+                let mut packets = good();
+                packets[turn].1 = sender;
+                packets[turn].0[12..16].fill(0); // forged header PID cannot replace metadata
+                let (r, sent) = harness(&packets, None);
+                assert_eq!(r.err(), Some(Error::Sender));
+                assert_eq!(sent.len(), turn + 1);
+            }
+            let (r, sent) = harness(&good(), Some(turn));
+            assert_eq!(r.err(), Some(Error::Deadline));
+            assert_eq!(sent.len(), turn + 1);
+        }
+    }
+
+    #[test]
+    fn ctrl_reply_proves_exact_family_and_structure() {
+        let b = ctrl_response();
+        assert_eq!(ctrl_reply(&b), Ok(31));
+        for n in 0..b.len() {
+            assert!(ctrl_reply(&b[..n]).is_err());
+        }
+        for i in [4, 6, 8, 16, 17, 18, 25, 32] {
+            let mut bad = b.clone();
+            bad[i] ^= 0xff;
+            assert!(ctrl_reply(&bad).is_err(), "offset {i}");
+        }
+        let mut duplicate = b.clone();
+        attr(&mut duplicate, 1, &31_u16.to_ne_bytes());
+        length(&mut duplicate);
+        assert_eq!(ctrl_reply(&duplicate), Err(Error::Malformed));
+        let mut oversized = b;
+        oversized.resize(MAX_CONTROL_DATAGRAM, 0);
+        let (r, sent) = harness(&[kernel(oversized)], None);
+        assert_eq!(r.err(), Some(Error::Malformed));
+        assert_eq!(sent.len(), 1);
+    }
+
+    #[test]
+    #[ignore = "manual synthetic control parse and transaction cost, no netlink I/O"]
+    fn measure_association() {
+        let packets = good();
+        const COUNT: u32 = 100_000;
+        let mut rows = [[0.0; 5]; 2];
+        for rep in 0..5 {
+            for mode in [rep % 2, 1 - rep % 2] {
+                let start = Instant::now();
+                for _ in 0..COUNT {
+                    let packets = std::hint::black_box(&packets);
+                    if mode == 0 {
+                        assert_eq!(reply(&packets[1].0, 31, selected(), TSINFO.1, 2), Ok(3));
+                        assert_eq!(reply(&packets[2].0, 31, selected(), TSCONFIG.1, 3), Ok(3));
+                    } else {
+                        let mut i = 0;
+                        let result = collect(
+                            selected(),
+                            0,
+                            || Ok(1),
+                            |_, dst, _| {
+                                let (bytes, addr) = &packets[i];
+                                i += 1;
+                                dst[..bytes.len()].copy_from_slice(bytes);
+                                Ok((bytes.len(), *addr))
+                            },
+                        )
+                        .unwrap();
+                        assert_eq!(std::hint::black_box(result.phc_index), 3);
+                    }
+                }
+                rows[mode][rep] = start.elapsed().as_secs_f64() * 1e9 / f64::from(COUNT);
+            }
+        }
+        for row in &mut rows {
+            row.sort_by(f64::total_cmp);
+        }
+        println!(
+            "two raw parsers vs full synthetic three-GET transaction: {:.1} / {:.1} ns",
+            rows[0][2], rows[1][2]
         );
     }
 }
