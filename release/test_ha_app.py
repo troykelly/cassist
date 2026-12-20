@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from release.ha_app import checkout_identity, export
 from release.versions import Version
@@ -73,6 +74,19 @@ class HomeAssistantCandidateTests(unittest.TestCase):
             with self.subTest(commit=bad), self.assertRaises(ValueError):
                 export(out, self.checkout, self.version, bad)
             self.assertFalse(out.exists())
+
+    def test_fsync_failure_leaves_partial_private_output_without_receipt(self):
+        out = self.parent / "partial"
+        with patch("release.ha_app.os.fsync", side_effect=OSError("synthetic sync failure")):
+            with self.assertRaises(OSError):
+                self.export_at(out)
+        self.assertEqual(out.stat().st_mode & 0o777, 0o700)
+        self.assertTrue((out / "repository.json").is_file())
+        self.assertFalse((out / "candidate.json").exists())
+        prior = (out / "repository.json").read_bytes()
+        with self.assertRaises(FileExistsError):
+            self.export_at(out)
+        self.assertEqual((out / "repository.json").read_bytes(), prior)
 
     def test_checkout_identity_uses_exact_head_and_explicit_untracked_status(self):
         def git(*args):

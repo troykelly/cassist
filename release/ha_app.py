@@ -98,7 +98,8 @@ def checkout_identity(checkout, commit):
     # This binds a trusted, exclusively owned checkout to its reported HEAD.
     # It is not an attestation of the running Python code or of the host.
     def git(*args):
-        return subprocess.check_output(["git", "--no-optional-locks", "-C", str(checkout), *args],
+        return subprocess.check_output(["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+                                        "-C", str(checkout), *args],
                                        stderr=subprocess.DEVNULL, timeout=15).strip()
     require(COMMIT.fullmatch(commit) and git("rev-parse", "--show-toplevel") == os.fsencode(checkout)
             and git("rev-parse", "HEAD") == commit.encode("ascii")
