@@ -6,7 +6,7 @@ import {bindLoginReplay,bindLoginRecoveryReplay,replaySchema,recoveryBurnSql,bur
 import {createPortalHttp,bindPortalRawPairActions,bindPortalRawBrowserBinding,bindPortalRawRecovery} from './portal-http.mjs';
 import {exercisePortalOidc} from './portal-oidc.exercise.mjs';
 import {bindPortalTransaction,bindPortalRecoveryTransaction,portalTransactionTtl} from './portal-transaction.mjs';
-import {bindLocalPortalSessions,provisionLocalPortalSessions} from './portal-session.mjs';
+import {bindLocalPortalSessions,provisionLocalPortalSessions,provisionLocalLeasedPortal} from './portal-session.mjs';
 
 // The private D1 port shape is simulated; the schema, SQL, transaction and
 // protocol adapters are real. No socket or public registration.
@@ -349,6 +349,152 @@ async function exerciseRecovery(t,fixture) {
   assert.equal(crossFixture.counts.token,0);assert.equal(cross.remaining(),2);
 }
 
+async function exerciseLeased(t,fixture) {
+  const epoch='leased-fixture', duration=86_720_000;
+  const f=fixture();
+  const origin=new URL(f.redirect).origin;
+  const key=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+  const replayKey=await crypto.subtle.generateKey({name:'HMAC',hash:'SHA-256',length:256},false,['sign']);
+  const tx={epoch,current:{id:'fixture',key,from:f.baseline-1,until:f.baseline+duration},replayKey,retentionMs:120};
+  const bName='__Host-cassist-lease-browser',sName='__Host-cassist-lease-session',tName='__Host-cassist-lease-login';
+  const opaque=n=>new Uint8Array(32).fill(n).toBase64({alphabet:'base64url',omitPadding:true});
+  const expires=value=>new Date(Math.floor(value/1000)*1000).toUTCString();
+  async function setup(f,attemptSlots=40) {
+    const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+    let offset=0,lost=0;
+    db.function('unixepoch',()=> (f.clock()+offset)/1000);
+    const guarded={get isTransaction(){return db.isTransaction;},prepare:s=>db.prepare(s),exec(s){
+      db.exec(s);
+      if (s==='COMMIT' && lost>0 && --lost===0) throw Error('synthetic committed but reply lost');
+    }};
+    const local={localQualification:true,epoch,environment:'test',group:'group',issuer:new URL(f.authorization).origin,
+      clientId:'portal',redirect:f.redirect,authorization:f.authorization,ttlMs:86_400_000,skewMs:10,issueSlots:2,mintSlots:2,attemptSlots};
+    const ports={clock:()=>({epoch,wall:f.clock(),elapsed:f.clock()-f.baseline}),transaction:tx,
+      bindOidc:(seal,clock)=>f.request({put:seal.put,take:seal.take,clock})};
+    const owner=await provisionLocalLeasedPortal(guarded,local,ports);
+    await assert.rejects(provisionLocalLeasedPortal(guarded,local,ports),/virgin database/);
+    assert.equal(provisionLocalPortalSessions(db,local),false);
+    const legacy=bindLocalPortalSessions(db,local,{clock:ports.clock,prepareCompletion(){assert.fail('unexpected legacy verification');}});
+    const legacyContext={signal:new AbortController().signal,deadline:f.clock()+10000,elapsedDeadline:10000};
+    assert.equal(await legacy.localStatusOutcome({browser:opaque(8),sessionId:opaque(9)},legacyContext),'unavailable');
+    assert.equal(db.prepare("SELECT count(*) n FROM sqlite_schema WHERE name='login_replay'").get().n,0);
+    const config={registered:true,localQualification:true,pairActions:true,leaseOwner:owner,origin,redirect:f.redirect,
+      authorization:f.authorization,sessionTtlMs:86_400_000,requestTimeoutMs:10_000};
+    let handler;
+    bindPortalRawRecovery(config,{},fn=>{assert.equal(handler,undefined);handler=fn;});
+    assert.throws(()=>bindPortalRawRecovery(config,{},()=>assert.fail('second owner')),/leased owner/);
+    const request=(target,method,jar)=>new Request(origin+target,{method,headers:{origin,...(jar?{cookie:jar}:{})}});
+    const call=(target,method='POST',jar='')=>handler(request(target,method,jar),target);
+    const pair=async(kind,jar)=>{
+      const target='/_auth/'+kind, seen=[];
+      const r=await handler(request(target,'POST',jar),target,(...args)=>seen.push(args));
+      assert.equal(r.status,303);assert.equal(r.headers.getSetCookie().length,0);
+      return seen;
+    };
+    const count=table=>db.prepare('SELECT count(*) n FROM '+table).get().n;
+    return {db,call,pair,skew:value=>{offset=value;},lose:number=>{lost=number;},
+      counts:()=>['portal_binding_lease','portal_leased_replay','portal_session'].map(count),
+      remaining:()=>db.prepare('SELECT remaining FROM portal_binding_budget').get().remaining};
+  }
+  function set(r,name,value) {
+    const cookies=r.headers.getSetCookie();assert.equal(cookies.length,1);
+    const parts=cookies[0].split('; ');
+    assert.ok(parts[0].startsWith(name+'='));
+    assert.deepEqual(parts.slice(1),[value,'Path=/','Secure','HttpOnly','SameSite=Lax']);
+    return parts[0];
+  }
+  const none=async response=>assert.deepEqual((await response).headers.getSetCookie(),[]);
+  async function start(h,f,jar,recovery=false) {
+    const r=await h.call(recovery?'/_auth/recover':'/_auth/login','POST',jar);
+    const T=set(r,tName,'Max-Age=300');
+    return {target:f.authorize(r.headers.get('location')).slice(origin.length),jar:jar+'; '+T,T};
+  }
+  const h=await setup(f), L=f.baseline+duration;
+  await none(h.call('/_auth/login'));
+  await none(h.call('/_auth/bootstrap','POST','__Host-cassist-browser='+opaque(9)));
+  const B=set(await h.call('/_auth/bootstrap'),bName,'Expires='+expires(L));
+  assert.deepEqual(h.counts(),[1,0,0]);assert.equal(h.remaining(),1);
+  await none(h.call('/_auth/bootstrap','POST',B));
+  await none(h.call('/_auth/login','POST',B+'; __Host-cassist-session='+opaque(9)));
+  const a=await start(h,f,B), prior=sName+'='+opaque(4);
+  await none(h.call(a.target,'GET',a.jar+'; '+prior)); // leased sign-in never becomes recovery
+  await none(h.call(a.target,'GET',a.T)); // no detached T
+  assert.equal(f.counts.token,0);
+  h.skew(11);await none(h.call(a.target,'GET',a.jar));h.skew(0);
+  assert.deepEqual(h.counts(),[1,0,0]);assert.equal(f.counts.token,0);
+  h.db.prepare('UPDATE portal_binding_lease SET expires_at=?').run(L-1);
+  await none(h.call(a.target,'GET',a.jar)); // authentic T, changed authoritative L
+  assert.deepEqual(h.counts(),[1,0,0]);assert.equal(f.counts.token,0);
+  h.db.prepare('UPDATE portal_binding_lease SET expires_at=?').run(L);
+  const finishes=await Promise.all([h.call(a.target,'GET',a.jar),h.call(a.target,'GET',a.jar)]);
+  const issued=finishes.filter(r=>r.headers.getSetCookie().length);
+  assert.equal(issued.length,1);assert.deepEqual(h.counts(),[1,1,1]);assert.equal(f.counts.token,1);
+  const {expires_at:E}=h.db.prepare('SELECT expires_at FROM portal_session').get();
+  assert.equal(E,f.baseline-10+86_400_000);
+  const S=set(issued[0],sName,'Expires='+expires(E));
+  assert.deepEqual(await h.pair('status',B+'; '+S),[['status','current']]);
+  const open=await Promise.all([h.call('/_auth/bootstrap'),h.call('/_auth/bootstrap')]);
+  assert.deepEqual(open.map(r=>r.headers.getSetCookie().length).sort(),[0,1]);
+  assert.equal(h.remaining(),0);
+  await none(h.call('/_auth/recover','POST',B+'; '+S));
+  assert.deepEqual(await h.pair('logout',B+'; '+S),[['logout','revoked']]);
+  assert.deepEqual(await h.pair('status',B+'; '+S),[['status','invalid']]);
+  const recovery=await start(h,f,B+'; '+S,true);
+  await none(h.call(recovery.target,'GET',B+'; '+recovery.T)); // leased recovery never becomes ordinary
+  const result=await h.call(recovery.target,'GET',recovery.jar);
+  const R=set(result,sName,'Expires='+expires(E));assert.notEqual(R,S);
+  assert.deepEqual(h.counts(),[2,2,2]);assert.equal(f.counts.token,2);
+  h.db.exec('DELETE FROM portal_binding_lease'); // deliberate missing-row fault, not an authority path
+  assert.deepEqual(await h.pair('status',B+'; '+R),[['status','unavailable']]);
+  assert.deepEqual(await h.pair('logout',B+'; '+R),[['logout','revoked']]);
+  await none(h.call('/_auth/bootstrap'));assert.equal(h.remaining(),0);
+
+  const edge=fixture(), e=await setup(edge,4), lease=edge.baseline+duration;
+  const EB=set(await e.call('/_auth/bootstrap'),bName,'Expires='+expires(lease));
+  edge.advance(duration-301_011);
+  const edgeT=await start(e,edge,EB);
+  edge.advance(1);
+  await none(e.call('/_auth/login','POST',EB)); // full unclipped band exceeds stage cutoff
+  edge.advance(portalTransactionTtl);
+  await none(e.call(edgeT.target,'GET',edgeT.jar)); // no expiry or attempt-budget reset
+  await none(e.call('/_auth/bootstrap'));assert.deepEqual(e.counts(),[1,0,0]);
+  assert.equal(edge.counts.discovery,1);assert.equal(edge.counts.token,0);
+
+  const lost=fixture(), l=await setup(lost,4);
+  l.lose(1);await none(l.call('/_auth/bootstrap'));
+  const LB=set(await l.call('/_auth/bootstrap'),bName,'Expires='+expires(lost.baseline+duration));
+  const doomed=await start(l,lost,LB);
+  l.lose(1);await none(l.call(doomed.target,'GET',doomed.jar));
+  await none(l.call(doomed.target,'GET',doomed.jar));
+  assert.deepEqual(l.counts(),[2,1,0]);assert.equal(l.remaining(),0);assert.equal(lost.counts.token,0);
+
+  // Simulate a short remaining lease before staging, keeping the OIDC fixture
+  // in token validity. This direct SQL mutation is not an authority operation.
+  const capped=fixture(), c=await setup(capped);
+  const CB=set(await c.call('/_auth/bootstrap'),bName,'Expires='+expires(capped.baseline+duration));
+  c.db.prepare('UPDATE portal_binding_lease SET expires_at=?').run(capped.baseline+401_000);
+  const cappedT=await start(c,capped,CB);
+  const cappedResponse=await c.call(cappedT.target,'GET',cappedT.jar);
+  const cappedE=c.db.prepare('SELECT expires_at E FROM portal_session').get().E;
+  assert.equal(cappedE,capped.baseline+400_000);
+  const CS=set(cappedResponse,sName,'Expires='+expires(cappedE));
+  assert.deepEqual(await c.pair('logout',CB+'; '+CS),[['logout','revoked']]);
+  const cappedRecovery=await start(c,capped,CB+'; '+CS,true);
+  const cappedR=await c.call(cappedRecovery.target,'GET',cappedRecovery.jar);
+  set(cappedR,sName,'Expires='+expires(cappedE));
+  assert.deepEqual(c.db.prepare('SELECT expires_at E FROM portal_session ORDER BY E').all().map(r=>r.E),[cappedE,cappedE]);
+
+  const issuedLost=fixture(), i=await setup(issuedLost);
+  const IB=set(await i.call('/_auth/bootstrap'),bName,'Expires='+expires(issuedLost.baseline+duration));
+  const intent=await start(i,issuedLost,IB);
+  i.lose(2);await none(i.call(intent.target,'GET',intent.jar));
+  assert.deepEqual(i.counts(),[1,1,1]);assert.equal(issuedLost.counts.token,1);
+  await none(i.call(intent.target,'GET',intent.jar));assert.equal(issuedLost.counts.token,1);
+  // Owner expiry cannot replenish a remaining mint slot even with no cookies.
+  issuedLost.advance(2*duration);
+  await none(i.call('/_auth/bootstrap'));assert.equal(i.remaining(),1);
+}
+
 test('fresh browser request bindings compose sealed transaction, actual SQLite and synthetic OIDC',async t=>{
   await exercisePortalOidc(async ({fixture,browser,otherBrowser})=>{
     const f=await browserFlow(t,fixture);
@@ -379,5 +525,6 @@ test('fresh browser request bindings compose sealed transaction, actual SQLite a
     await exerciseHttp(t,fixture);
     await exerciseBootstrap(t,fixture);
     await exerciseRecovery(t,fixture);
+    await exerciseLeased(t,fixture);
   });
 });

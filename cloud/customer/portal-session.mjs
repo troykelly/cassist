@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-Aperim-Commercial
 // Private local SQLite proof. No hosted adapter, route, or public issuer.
+import {leasedReplaySchema,leasedReplayReclaim,leasedReplayBurn,leasedRecoveryReplayBurn} from './login-replay.mjs';
 const time = n => Number.isSafeInteger(n) && n > 0;
 const tick = n => Number.isSafeInteger(n) && n >= 0;
 const opaque = (s,max) => typeof s === 'string' && s.length > 0 && s.length <= max && !/[^!-~]/.test(s);
@@ -103,6 +104,248 @@ const pruneSql = `DELETE FROM portal_session WHERE digest IN (
 const fromTag = s => Uint8Array.from(atob(s.replaceAll('-','+').replaceAll('_','/')+'='), c=>c.charCodeAt(0));
 const digest = async (purpose, value) => new Uint8Array(await crypto.subtle.digest('SHA-256',encoder.encode(`cassist:portal-local:v1:${purpose}:${value}`)));
 const ack = (rows,key) => rows.length === 1 && Object.keys(rows[0]).length === 1 && rows[0][key] === 1;
+
+// Fixed, private qualification profile, not a production clock relationship.
+const leaseDuration=86_720_000, margin=1000, leasedSkew=10, leasedTimeout=10_000;
+const leasedInstallations=new WeakMap();
+const qualificationDuration=2*leaseDuration;
+const leaseProfile=`CREATE TABLE portal_binding_budget (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1), remaining INTEGER NOT NULL CHECK(remaining BETWEEN 0 AND ${cap})
+) STRICT;
+CREATE TABLE portal_binding_lease (
+  digest BLOB PRIMARY KEY CHECK(length(digest)=32), expires_at INTEGER NOT NULL CHECK(expires_at>0)
+) STRICT, WITHOUT ROWID;`;
+const leaseExists='EXISTS(SELECT 1 FROM portal_binding_lease WHERE digest=? AND expires_at=?)';
+const leasedMint=`INSERT INTO portal_binding_lease SELECT ?,${primary}+? WHERE ${current} AND ${live}
+ AND EXISTS(SELECT 1 FROM portal_binding_budget WHERE singleton=1 AND remaining>0)
+ ON CONFLICT DO NOTHING RETURNING expires_at`;
+const leasedRead=`SELECT expires_at FROM portal_binding_lease WHERE digest=? AND ${current} AND ${live}`;
+const leasedPairRead=`SELECT expires_at AS lease,
+ (SELECT expires_at FROM portal_session WHERE digest=? AND browser=?) AS session
+ FROM portal_binding_lease WHERE digest=? AND ${current} AND ${live}`;
+// No caller-supplied SQL identifiers or fragments. Only these fixed two shapes.
+const leasedIssueBase=`INSERT INTO portal_session(digest,browser,subject,retire_at,tag,expires_at,purge_at)
+ SELECT ?,?,?,?,?,?,? WHERE ${hasSlot} AND ${leaseExists} AND ${live}
+ AND ? <= min(${primary}+?,?-?)
+ AND EXISTS(SELECT 1 FROM portal_leased_replay WHERE retire_at=? AND tag=?)
+ AND NOT EXISTS(${recoveryBrowserGuard})`;
+const leasedIssueEnd='ON CONFLICT DO NOTHING RETURNING expires_at';
+const leasedOrdinaryIssue=`${leasedIssueBase} ${leasedIssueEnd}`;
+const leasedRecoveryIssue=`${leasedIssueBase}
+ AND NOT EXISTS(SELECT 1 FROM portal_session WHERE digest=? AND browser=? AND expires_at>?) ${leasedIssueEnd}`;
+function exactInt(rows,key) {
+  if (rows.length===0) return null;
+  if (rows.length!==1 || Object.keys(rows[0]).length!==1 || !time(rows[0][key])) throw Error('unconfirmed leased receipt');
+  return rows[0][key];
+}
+function leasedAck(rows,key) {
+  const value=exactInt(rows,key);
+  if (value===null) return false;
+  if (value!==1) throw Error('unconfirmed leased mutation');
+  return true;
+}
+const usable=(expiry,hi)=>time(expiry) && expiry<=253402300799999 && Math.floor(expiry/1000)*1000-hi>=1000;
+
+// An unexported WeakMap associates only virgin, one-shot installation tokens
+// with their private port bundle. There is no attach path for a persisted DB.
+export function takeLocalLeasedPortal(owner,config) {
+  const ports=leasedInstallations.get(owner);
+  if (!ports || config.origin+'/_auth/callback'!==ports.redirect || config.redirect!==ports.redirect || config.authorization!==ports.authorization ||
+      config.sessionTtlMs!==lifetime || config.requestTimeoutMs!==leasedTimeout) throw TypeError('invalid local leased owner');
+  leasedInstallations.delete(owner);
+  return ports;
+}
+
+export async function provisionLocalLeasedPortal(db,input,{clock,transaction:codec,bindOidc}) {
+  const p=profile(input), {mintSlots,attemptSlots,authorization}=input;
+  if (p.skewMs!==leasedSkew || p.ttlMs!==lifetime || !time(mintSlots) || mintSlots>cap ||
+      !time(attemptSlots) || attemptSlots>4096 || !time(codec?.retentionMs) || codec.retentionMs>window || codec.epoch!==p.epoch ||
+      ![clock,bindOidc].every(fn=>typeof fn==='function') || typeof authorization!=='string' ||
+      authorization.length>1024 || new URL(authorization).origin!==p.issuer) throw TypeError('invalid local leased profile');
+  const codecPin=k=>k?[k.id,k.from,k.until]:null;
+  const tx=Object.freeze({...codec,current:Object.freeze({...codec.current}),
+    previous:codec.previous===undefined?undefined:Object.freeze({...codec.previous})});
+  const pin=JSON.stringify(['leased-local:v1',p.pin,authorization,leaseDuration,margin,leasedTimeout,qualificationDuration,mintSlots,attemptSlots,
+    tx.retentionMs,codecPin(tx.current),codecPin(tx.previous)]);
+  // Node's private qualifier stages JOSE; ordinary dependency-free local
+  // session tests and the Worker composition need not load this path.
+  const {bindLeasedPortalTransaction:bindTransaction}=await import('./portal-transaction.mjs');
+  bindTransaction(tx,{clock:()=>0,stage:()=>false,read:()=>null,claim:()=>false},{priorDigest:null,lease:null});
+  const first=clock(), ownerEnd=first?.elapsed+qualificationDuration;
+  if (first?.epoch!==p.epoch || !time(first.wall) || !tick(first.elapsed) || !time(ownerEnd)) throw TypeError('invalid leased clock');
+  transaction(db,()=>{
+    if (query(db,'PRAGMA database_list').some(row=>row.name!=='main' && row.name!=='temp') ||
+        query(db,'SELECT 1 FROM main.sqlite_schema UNION ALL SELECT 1 FROM temp.sqlite_schema LIMIT 1').length)
+      throw TypeError('leased owner requires virgin database');
+    db.exec(schema);db.exec(leaseProfile);db.exec(leasedReplaySchema);
+    query(db,'INSERT INTO portal_session_profile VALUES (1,?,?)',pin,p.issueSlots);
+    query(db,'INSERT INTO portal_binding_budget VALUES (1,?)',mintSlots);
+  });
+  let attempts=attemptSlots,lastWall=first.wall,lastElapsed=first.elapsed,fault=false;
+  const admitted=new WeakSet(), spent=new WeakSet();
+  const scopeMatches=scope=>['environment','group','issuer','clientId','redirect'].every(key=>scope?.[key]===p[key]);
+  function point(context,cutoff=Number.MAX_SAFE_INTEGER) {
+    if (fault) return null;
+    const v=clock();
+    if (v?.epoch!==p.epoch || !time(v.wall) || !tick(v.elapsed) || v.wall<lastWall || v.elapsed<lastElapsed ||
+        lastWall && Math.abs((v.wall-lastWall)-(v.elapsed-lastElapsed))>leasedSkew) {
+      fault=true;return null;
+    }
+    lastWall=v.wall;lastElapsed=v.elapsed;
+    const lo=v.wall-leasedSkew, hi=v.wall+leasedSkew+1;
+    if (context.signal.aborted || !time(lo) || !time(hi) || hi>=context.deadline || v.elapsed>=context.elapsedDeadline ||
+        v.elapsed>=ownerEnd || hi>=cutoff) return null;
+    return {lo,hi};
+  }
+  function admit(context) {
+    if (!attempts || spent.has(context) || admitted.has(context) || !point(context)) return false;
+    attempts--;admitted.add(context);return true;
+  }
+  function use(context) {
+    if (!admitted.delete(context)) return false;
+    spent.add(context);return !!point(context);
+  }
+  const tokens=(...args)=>Promise.all(args.map(([kind,value])=>digest(kind,value)));
+  const freshLease=(lease,hi)=>time(lease) && hi<lease-margin;
+  const stageFits=(hi,lease)=>freshLease(lease,hi) && hi<=lease-window-margin;
+  const getLease=(binding,bounds)=>exactInt(query(db,leasedRead,binding,pin,bounds.lo,bounds.hi),'expires_at');
+  function observe(binding,session,bounds) {
+    const rows=query(db,leasedPairRead,session,binding,binding,pin,bounds.lo,bounds.hi);
+    if (rows.length!==1 || !freshLease(rows[0].lease,bounds.hi) ||
+        rows[0].session!==null && !time(rows[0].session)) return null;
+    return rows[0];
+  }
+  async function mint(browser,context) {
+    if (!use(context) || !bearer(browser)) return null;
+    const binding=await digest('browser',browser);
+    const lease=transaction(db,()=>{
+      const b=point(context);
+      if (!b || !time(b.hi+leaseDuration)) return null;
+      const value=exactInt(query(db,leasedMint,binding,leaseDuration,pin,b.lo,b.hi),'expires_at');
+      if (!value) return null;
+      if (!leasedAck(query(db,'UPDATE portal_binding_budget SET remaining=remaining-1 WHERE singleton=1 AND remaining>0 RETURNING 1 AS reserved'),'reserved'))
+        throw Error('unconfirmed lease debit');
+      const commit=point(context);
+      if (!commit || !usable(value,commit.hi)) throw Error('expired lease mint');
+      return value;
+    });
+    const after=point(context);
+    return after && usable(lease,after.hi)?lease:null;
+  }
+  async function start(browser,prior,context,stage) {
+    if (!use(context) || !bearer(browser) || prior!==null && !bearer(prior)) return null;
+    const [binding,session]=await tokens(['browser',browser],...(prior?[['session',prior]]:[]));
+    const b=point(context);
+    if (!b) return null;
+    const row=session?observe(binding,session,b):null;
+    const lease=session?row?.lease:getLease(binding,b);
+    if (!stageFits(b.hi,lease) || session && row.session!==null && row.session>b.lo) return null;
+    const readClock=()=>{const now=point(context);return now && stageFits(now.hi,lease)?lastWall:NaN;};
+    let stagedUntil;
+    const codec=bindTransaction(tx,{clock:readClock,read:()=>null,claim:()=>false,
+      // Observe the actual encoded stamp, not an unrelated HTTP sample.
+      stage(value,issued,until) {
+        const stampHi=issued+leasedSkew+1, final=point(context,until);
+        if (!time(stampHi) || !final || issued>lastWall || !stageFits(stampHi,lease) || !stageFits(final.hi,lease)) return false;
+        if (session) {
+          const latest=observe(binding,session,final);
+          if (latest?.lease!==lease || latest.session!==null && latest.session>final.lo) return false;
+        } else if (getLease(binding,final)!==lease) return false;
+        if (!stage(value)) return false;
+        stagedUntil=until;return true;
+      }},{priorDigest:session?.toBase64({alphabet:'base64url',omitPadding:true})??null,lease});
+    let putUsed=false;
+    const adapter=bindOidc(Object.freeze({put(input){
+      if (putUsed) return false;
+      putUsed=true;return scopeMatches(input?.scope) && input.browser===browser?codec.put(input):false;
+    },take:()=>null}),readClock);
+    const location=await adapter.begin(browser);
+    return stagedUntil?{location,ready(){const after=point(context,stagedUntil);return !!after && stageFits(after.hi,lease);}}:null;
+  }
+  async function complete(browser,prior,target,read,context) {
+    if (!use(context) || !bearer(browser) || prior!==null && !bearer(prior)) return null;
+    const [binding,session]=await tokens(['browser',browser],...(prior?[['session',prior]]:[]));
+    const priorDigest=session?.toBase64({alphabet:'base64url',omitPadding:true})??null;
+    let marker,lease,attempted=false;
+    const OidcClock=()=>point(context,marker?Math.min(marker.expiresAt,lease-margin):undefined)?lastWall:NaN;
+    const codec=bindTransaction(tx,{clock:OidcClock,read,stage:()=>false,claim(value,descriptor) {
+      if (attempted) return false;
+      attempted=true;
+      if (descriptor?.browser!==browser || descriptor?.priorDigest!==priorDigest || !time(descriptor.lease) ||
+          !bearer(value?.tag) || !time(value.expiresAt) || value.retireAt-value.expiresAt!==tx.retentionMs) return false;
+      const end=Math.min(value.expiresAt,descriptor.lease-margin);
+      const won=transaction(db,()=>{
+        const b=point(context,end);
+        if (!b) return false;
+        const retired=query(db,leasedReplayReclaim,b.lo,b.hi);
+        if (retired.length>4 || !retired.every(row=>Object.keys(row).length===1 && row.retired===1)) throw Error('unconfirmed replay retirement');
+        const args=[value.retireAt,fromTag(value.tag),b.lo,b.hi,pin,binding,descriptor.lease];
+        const won=leasedAck(query(db,session?leasedRecoveryReplayBurn:leasedReplayBurn,...args,...(session?[session,binding,b.lo]:[])),'burned');
+        if (won && !point(context,end)) throw Error('expired replay claim');
+        return won;
+      });
+      if (!won || !point(context,end)) return false;
+      marker=value;lease=descriptor.lease;
+      return true;
+    }},{priorDigest,lease:null});
+    let takeUsed=false;
+    const adapter=bindOidc(Object.freeze({put:()=>false,take(input){
+      if (takeUsed) return null;
+      takeUsed=true;return scopeMatches(input?.scope) && input.browser===browser?codec.take(input):null;
+    }}),OidcClock);
+    const identity=await adapter.complete(target,browser);
+    if (!marker || !point(context,Math.min(marker.expiresAt,lease-margin)) || !identity ||
+        identity.environment!==p.environment || identity.group!==p.group || identity.issuer!==p.issuer || !opaque(identity.subject,255)) return null;
+    let used=false;
+    // This one-use issuance witness closes over the authenticated lease, both
+    // digests, replay winner and exact request context. It is never serialized.
+    return async sessionId=>{
+      if (used) return null;
+      used=true;
+      if (!bearer(sessionId)) return null;
+      const digestS=await digest('session',sessionId), tag=fromTag(marker.tag);
+      const end=Math.min(marker.expiresAt,lease-margin);
+      const E=transaction(db,()=>{
+        const b=point(context,end);
+        const expiry=b && Math.min(b.lo+p.ttlMs,lease-margin);
+        if (!b || !usable(expiry,b.hi)) return null;
+        const args=[digestS,binding,identity.subject,marker.retireAt,tag,expiry,Math.max(expiry,marker.retireAt),
+          pin,binding,lease,b.lo,b.hi,expiry,p.ttlMs,lease,margin,marker.retireAt,tag,binding,b.lo];
+        const result=exactInt(query(db,session?leasedRecoveryIssue:leasedOrdinaryIssue,...args,...(session?[session,binding,b.lo]:[])),'expires_at');
+        if (result!==expiry) {if (result!==null) throw Error('unconfirmed leased expiry');return null;}
+        if (!leasedAck(query(db,reserveSql,pin,b.lo,b.hi),'reserved')) throw Error('unconfirmed issue slot');
+        const commit=point(context,end);
+        if (!commit || !usable(result,commit.hi)) throw Error('expired leased issue');
+        return result;
+      });
+      const after=point(context,end);
+      return after && usable(E,after.hi)?Object.freeze({expiresAt:E,cutoff:end}):null;
+    };
+  }
+  async function pair(action,{browser,sessionId},context) {
+    if (!use(context) || !bearer(browser) || !bearer(sessionId)) return 'unavailable';
+    const [binding,session]=await tokens(['browser',browser],['session',sessionId]);
+    if (action==='status') {
+      const b=point(context), row=b && observe(binding,session,b), after=point(context);
+      if (!row || !after || !freshLease(row.lease,after.hi)) return 'unavailable';
+      return row.session===null || row.session<=b.lo?'invalid':row.session>after.hi?'current':'unavailable';
+    }
+    const revoked=transaction(db,()=>{
+      const b=point(context);
+      if (!b) return false;
+      const result=leasedAck(query(db,`UPDATE portal_session SET browser=NULL,subject=NULL WHERE digest=? AND browser=?
+        AND ${current} AND ${live} RETURNING 1 AS revoked`,session,binding,pin,b.lo,b.hi),'revoked');
+      if (result && !point(context)) throw Error('expired leased logout');
+      return result;
+    });
+    return point(context) && revoked?'revoked':'unavailable';
+  }
+  const owner=Object.freeze(Object.create(null));
+  leasedInstallations.set(owner,Object.freeze({redirect:p.redirect,authorization,clock:()=>clock()?.wall,elapsed:()=>clock()?.elapsed,
+    admit,mint,start,complete,release(context,expiry,cutoff){const b=point(context,cutoff);return !!b && usable(expiry,b.hi);},
+    status:(value,context)=>pair('status',value,context),logout:(value,context)=>pair('logout',value,context)}));
+  return owner;
+}
 
 // Install the trusted verifier factory once. Its request-local claim and verify
 // ports must compose the same-primary replay, seal and configured OIDC core.

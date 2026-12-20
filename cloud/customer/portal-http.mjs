@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-Aperim-Commercial
+import {takeLocalLeasedPortal} from './portal-session.mjs';
 const callbackPath='/_auth/callback', loginPath='/_auth/login', recoverPath='/_auth/recover';
+const bootstrapPath='/_auth/bootstrap';
 const names=Object.freeze({browser:'__Host-cassist-browser',transaction:'__Host-cassist-login',session:'__Host-cassist-session'});
+const leasedNames=Object.freeze({browser:'__Host-cassist-lease-browser',transaction:'__Host-cassist-lease-login',session:'__Host-cassist-lease-session'});
 const ttl=300_000, maxUrl=4096;
 const maxSessionTtlMs=86_400_000, maxRequestTimeoutMs=15_000;
 // Maximum session TTL + transaction TTL + request deadline + two seconds
@@ -19,16 +22,19 @@ function response(status,location,cookies=[]) {
   return new Response(null,{status,headers});
 }
 const cookie=(name,value,age)=>`${name}=${value}; Max-Age=${age}; Path=/; Secure; HttpOnly; SameSite=Lax`;
-function cookies(header) {
+const expiresCookie=(name,value,deadline)=>`${name}=${value}; Expires=${new Date(Math.floor(deadline/1000)*1000).toUTCString()}; Path=/; Secure; HttpOnly; SameSite=Lax`;
+function cookies(header,leased=false) {
   const result=Object.create(null);
+  const selected=leased?leasedNames:names;
   if (header===null) return result;
   if (header.length>8192 || /[^\x20-\x7e]|,/.test(header)) return null;
   for (const part of header.split(';')) {
     const match=/^ *([^= ]+)=([^ ]*) *$/.exec(part);
     if (!match) return null;
     const [,name,value]=match;
-    if (!Object.values(names).includes(name)) continue;
-    if (Object.hasOwn(result,name) || !(name===names.transaction?seal(value):opaque(value))) return null;
+    if (leased && Object.values(names).includes(name)) return null;
+    if (!Object.values(selected).includes(name)) continue;
+    if (Object.hasOwn(result,name) || !(name===selected.transaction?seal(value):opaque(value))) return null;
     result[name]=value;
   }
   return result;
@@ -84,8 +90,16 @@ export function bindPortalRawBrowserBinding(config,ports,install) {
 export function bindPortalRawRecovery(config,ports,install) {
   if (config?.registered!==true || config.localQualification!==true || typeof install!=='function') return;
   const origin=config.origin;
-  const auth=createHandler(config,ports,(url,rawTarget)=>typeof rawTarget==='string' &&
-    rawTarget.length<=maxUrl && rawTarget.startsWith('/') && url===origin+rawTarget,true,true);
+  const admit=(url,rawTarget)=>typeof rawTarget==='string' && rawTarget.length<=maxUrl && rawTarget.startsWith('/') && url===origin+rawTarget;
+  if (Object.hasOwn(config,'leaseOwner')) {
+    if (config.pairActions!==true) throw TypeError('leased ingress requires one pair-action owner');
+    const local=takeLocalLeasedPortal(config.leaseOwner,config);
+    const auth=createHandler(config,local,admit,true,true,true);
+    const pair=createPairActionHandler(config,local,true);
+    install((request,rawTarget,report)=>pairKind(rawTarget)?pair(request,rawTarget,report):auth(request,rawTarget));
+    return;
+  }
+  const auth=createHandler(config,ports,admit,true,true);
   if (config.pairActions!==true) { install(auth); return; }
   const pair=createPairActionHandler(config,ports);
   install((request,rawTarget,report)=>pairKind(rawTarget)?pair(request,rawTarget,report):auth(request,rawTarget));
@@ -100,7 +114,7 @@ export function bindPortalRawPairActions(config,ports,install) {
 
 const pairKind=rawTarget=>rawTarget==='/_auth/status'?'status':rawTarget==='/_auth/logout'?'logout':null;
 
-function createPairActionHandler(config,ports) {
+function createPairActionHandler(config,ports,leased=false) {
   const {origin,requestTimeoutMs}=config;
   const {clock,elapsed,status,logout}=ports;
   if (endpoint(origin).origin!==origin || !time(requestTimeoutMs) || requestTimeoutMs>maxRequestTimeoutMs ||
@@ -115,8 +129,9 @@ function createPairActionHandler(config,ports) {
       // Only the trusted raw installer calls this capability. Its request-local
       // scope cannot be supplied by HTTP fields or reused as a global result.
       if (typeof report!=='function') return done();
-      const incoming=cookies(request.headers.get('cookie'));
-      if (!incoming?.[names.browser] || !incoming[names.session]) return done();
+      const selected=leased?leasedNames:names;
+      const incoming=cookies(request.headers.get('cookie'),leased);
+      if (!incoming?.[selected.browser] || !incoming[selected.session]) return done();
       let wall=clock(),tick=elapsed();
       const deadline=wall+requestTimeoutMs,elapsedDeadline=tick+requestTimeoutMs;
       if (!time(wall) || !time(deadline) || !elapsedTime(tick) || !elapsedTime(elapsedDeadline)) return done();
@@ -148,9 +163,10 @@ function createPairActionHandler(config,ports) {
       // and no cookie or response distinction. The observer is a trusted
       // synchronous bounded consumer; it does not receive credentials.
       check();
+      if (leased && ports.admit(context)!==true) return done();
       let outcome='unavailable';
       try {
-        const result=await run(()=>action(Object.freeze({browser:incoming[names.browser],sessionId:incoming[names.session]}),context));
+        const result=await run(()=>action(Object.freeze({browser:incoming[selected.browser],sessionId:incoming[selected.session]}),context));
         if (result==='invalid' || result===(kind==='status'?'current':'revoked')) outcome=result;
       } catch { /* A timeout or uncertain result is unavailable, not invalid. */ }
       // Do not await an accidental asynchronous observer, or let its failure
@@ -178,7 +194,7 @@ export function bindPortalEffectiveEdge(config,ports,install) {
   install(request=>handler(request));
 }
 
-function createHandler(config,ports,admit,bootstrap=false,recovery=false) {
+function createHandler(config,ports,admit,bootstrap=false,recovery=false,leased=false) {
   const {origin,redirect,authorization,sessionTtlMs,requestTimeoutMs}=config;
   const {bind,clock,elapsed,issueSession}=ports;
   const {bindRecovery,recoveryStatus,issueRecovery}=recovery?ports:{};
@@ -186,8 +202,9 @@ function createHandler(config,ports,admit,bootstrap=false,recovery=false) {
   if (endpoint(origin).origin!==origin || auth.href!==authorization || redirect!==origin+callbackPath ||
       !time(sessionTtlMs) || sessionTtlMs<1000 || sessionTtlMs>maxSessionTtlMs ||
       !time(requestTimeoutMs) || requestTimeoutMs>maxRequestTimeoutMs ||
-      ![bind,clock,elapsed,issueSession].every(x=>typeof x==='function')) throw TypeError('invalid portal HTTP configuration');
-  if (recovery && ![bindRecovery,recoveryStatus,issueRecovery].every(x=>typeof x==='function')) throw TypeError('invalid recovery ports');
+      !(leased?[clock,elapsed,ports.admit,ports.mint,ports.start,ports.complete,ports.release]:[bind,clock,elapsed,issueSession])
+        .every(x=>typeof x==='function')) throw TypeError('invalid portal HTTP configuration');
+  if (recovery && !leased && ![bindRecovery,recoveryStatus,issueRecovery].every(x=>typeof x==='function')) throw TypeError('invalid recovery ports');
   const done=()=>response(303,origin+'/');
   return async function handle(request,rawTarget) {
     let timer, controller;
@@ -195,15 +212,19 @@ function createHandler(config,ports,admit,bootstrap=false,recovery=false) {
       const url=request.url;
       if (typeof url!=='string' || url.length>maxUrl || /[#\x00-\x20\x7f]/.test(url) || !admit(url,rawTarget)) return response(404);
       const recover=recovery && url===origin+recoverPath;
-      const start=url===origin+loginPath || recover;
+      const mint=leased && url===origin+bootstrapPath;
+      const start=url===origin+loginPath || recover || mint;
       const callback=url===redirect || url.startsWith(redirect+'?');
       if (!start && !callback) return response(404);
-      if (request.method!==(start?'POST':'GET')) return recover?done():response(405);
-      if (start ? request.headers.get('origin')!==origin : request.body!==null) return recover?done():response(403);
-      const incoming=cookies(request.headers.get('cookie'));
-      const recoveryMode=!!(recovery && (recover || callback && incoming?.[names.session]));
+      if (request.method!==(start?'POST':'GET')) return recover || leased?done():response(405);
+      if (start ? request.headers.get('origin')!==origin : request.body!==null) return recover || leased?done():response(403);
+      const selected=leased?leasedNames:names;
+      const incoming=cookies(request.headers.get('cookie'),leased);
+      const recoveryMode=!!(recovery && (recover || callback && incoming?.[selected.session]));
       if (!incoming) return done();
-      if (recoveryMode ? !incoming[names.browser] || !incoming[names.session] : !!incoming[names.session]) return done();
+      if (recoveryMode ? !incoming[selected.browser] || !incoming[selected.session] : !!incoming[selected.session]) return done();
+      if (leased && (mint ? Object.keys(incoming).length!==0 : !incoming[selected.browser] || callback && (!incoming[selected.transaction] || url===redirect)))
+        return done();
       let wall=clock(), tick=elapsed();
       const deadline=wall+requestTimeoutMs, elapsedDeadline=tick+requestTimeoutMs;
       if (!time(wall) || !time(deadline) || !elapsedTime(tick) || !elapsedTime(elapsedDeadline)) return done();
@@ -229,6 +250,33 @@ function createHandler(config,ports,admit,bootstrap=false,recovery=false) {
         if (value===stopped) throw Error('expired portal operation');
         check();
         return value;
+      }
+      if (leased) {
+        if (start && !await emptyForm(request,run)) return done();
+        if (!ports.admit(context)) return done();
+        const fresh=()=>crypto.getRandomValues(new Uint8Array(32)).toBase64({alphabet:'base64url',omitPadding:true});
+        if (mint) {
+          const browser=fresh(), expiry=await run(()=>ports.mint(browser,context));
+          if (!ports.release(context,expiry)) return done();
+          return response(303,origin+'/',[expiresCookie(selected.browser,browser,expiry)]);
+        }
+        const browser=incoming[selected.browser], prior=incoming[selected.session]??null;
+        if (start) {
+          let staged;
+          const result=await run(()=>ports.start(browser,prior,context,value=>{
+            if (staged!==undefined || !seal(value)) return false;
+            staged=value;return true;
+          }));
+          const location=result?.location;
+          if (!staged || typeof location!=='string' || location.length>maxUrl || !location.startsWith(authorization+'?') ||
+              /[#\x00-\x20\x7f]/.test(location) || !result.ready()) return done();
+          return response(303,location,[cookie(selected.transaction,staged,ttl/1000)]);
+        }
+        const issue=await run(()=>ports.complete(browser,prior,url,()=>{check();return incoming[selected.transaction];},context));
+        if (!issue) return done();
+        const sessionId=fresh(), receipt=await run(()=>issue(sessionId));
+        if (!receipt || !ports.release(context,receipt.expiresAt,receipt.cutoff)) return done();
+        return response(303,origin+'/',[expiresCookie(selected.session,sessionId,receipt.expiresAt)]);
       }
       if (start) {
         if (!await emptyForm(request,run)) return recover?done():response(403);
