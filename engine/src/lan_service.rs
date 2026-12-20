@@ -85,22 +85,46 @@ impl State {
             .close_outputs();
     }
 
-    fn maintain_authority(&self) {
+    // Return whether the caller should refresh the cached pending-output alarm.
+    fn maintain_authority(&self, output_alarm: bool) -> bool {
         let mut authority = self
             .authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match ClockSample::now() {
+        self.maintain_locked(&mut authority, output_alarm, ClockSample::now())
+    }
+
+    fn maintain_locked(
+        &self,
+        authority: &mut LanAuthority,
+        output_alarm: bool,
+        sample: Result<ClockSample, PairingError>,
+    ) -> bool {
+        match sample {
             Ok(now)
                 if !self.authority.is_poisoned() && self.identity.valid_at(now.unix_seconds) =>
             {
-                let invalid = authority.maintain(now).is_err();
-                self.app
-                    .invalidate(|id, revision| invalid || !authority.has_binding(id, revision));
+                let expiry = if output_alarm {
+                    authority.maintain(now).map(|()| true)
+                } else {
+                    authority.maintain_idle(now)
+                };
+                let invalid = expiry.is_err();
+                if (invalid || output_alarm || authority.expired_binding())
+                    && self
+                        .app
+                        .invalidate(|id, revision| invalid || !authority.has_binding(id, revision))
+                {
+                    authority.acknowledge_expired_bindings();
+                }
+                expiry.unwrap_or(true)
             }
             _ => {
                 authority.close_outputs();
-                self.app.invalidate(|_, _| true);
+                if self.app.invalidate(|_, _| true) {
+                    authority.acknowledge_expired_bindings();
+                }
+                true
             }
         }
     }
@@ -429,14 +453,15 @@ async fn run(
             biased;
             _ = &mut stop => break,
             _ = maintenance.tick() => {
-                state.maintain_authority();
-                expiry = state.output_deadline();
+                if state.maintain_authority(false) {
+                    expiry = state.output_deadline();
+                }
             },
             _ = async { match expiry {
                 Some(at) => time::sleep_until(at.into()).await,
                 None => std::future::pending::<()>().await,
             }} => {
-                state.maintain_authority();
+                state.maintain_authority(true);
                 expiry = state.output_deadline();
             },
             _ = state.output_wake.notified() => expiry = state.output_deadline(),

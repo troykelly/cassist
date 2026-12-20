@@ -191,7 +191,10 @@ impl Handshake {
 }
 
 #[derive(Default)]
-pub(super) struct Registry(Mutex<[Option<Entry>; MAX_SOCKETS]>);
+pub(super) struct Registry(
+    Mutex<[Option<Entry>; MAX_SOCKETS]>,
+    #[cfg(test)] std::sync::atomic::AtomicUsize,
+);
 struct Entry {
     controller: ControllerId,
     revision: u64,
@@ -203,17 +206,26 @@ struct Revocation {
     notify: Notify,
 }
 impl Registry {
-    pub(super) fn invalidate(&self, mut affected: impl FnMut(ControllerId, u64) -> bool) {
-        if let Ok(entries) = self.0.lock() {
-            for entry in entries
-                .iter()
-                .flatten()
-                .filter(|entry| affected(entry.controller, entry.revision))
-            {
-                entry.wake.invalid.store(true, Ordering::Release);
-                entry.wake.notify.notify_one();
-            }
+    #[cfg(test)]
+    pub(super) fn invalidation_passes(&self) -> usize {
+        self.1.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn invalidate(&self, mut affected: impl FnMut(ControllerId, u64) -> bool) -> bool {
+        let Ok(entries) = self.0.lock() else {
+            return false;
+        };
+        #[cfg(test)]
+        self.1.fetch_add(1, Ordering::Relaxed);
+        for entry in entries
+            .iter()
+            .flatten()
+            .filter(|entry| affected(entry.controller, entry.revision))
+        {
+            entry.wake.invalid.store(true, Ordering::Release);
+            entry.wake.notify.notify_one();
         }
+        true
     }
 }
 
@@ -231,6 +243,11 @@ pub(super) struct Admission<'a> {
     pub(super) detail: bool,
 }
 impl<'a> Admission<'a> {
+    #[cfg(test)]
+    pub(super) fn is_invalidated(&self) -> bool {
+        self.wake.invalid.load(Ordering::Acquire)
+    }
+
     pub(super) fn new(
         state: &'a State,
         bearer: Secret,

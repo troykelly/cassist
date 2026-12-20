@@ -374,6 +374,13 @@ struct Recovery {
 /// Drop/restart discards all credentials and receipts; IDs are random per issue.
 pub struct LanAuthority {
     last: ClockSample,
+    // Deletions may leave a hint too early, never too late. Only a due hint
+    // needs rebuilding; the one-shot output timer tracks its own deadlines.
+    next_record_expiry: Option<Instant>,
+    next_controller_wall_expiry: Option<u64>,
+    expired_binding: bool,
+    #[cfg(test)]
+    expiry_passes: usize,
     pending: Vec<Pending>,
     consumed: Vec<Consumed>,
     receipts: Vec<Recovery>,
@@ -419,6 +426,10 @@ fn deadline(now: ClockSample, seconds: u64) -> Result<Instant, PairingError> {
         .ok_or(PairingError::Unavailable)
 }
 
+fn lower_expiry<T: Copy + Ord>(hint: &mut Option<T>, deadline: T) {
+    *hint = Some(hint.map_or(deadline, |at| at.min(deadline)));
+}
+
 fn token(key: &Hash, grant: &Secret, nonce: &Secret, id: ControllerId) -> Secret {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("valid HMAC key length");
     // Fixed lengths make these tuple fields unambiguous; label separates domains.
@@ -452,6 +463,11 @@ impl LanAuthority {
         }
         Ok(Self {
             last: now,
+            next_record_expiry: None,
+            next_controller_wall_expiry: None,
+            expired_binding: false,
+            #[cfg(test)]
+            expiry_passes: 0,
             pending: Vec::with_capacity(MAX_GRANTS),
             consumed: Vec::with_capacity(MAX_CONSUMED),
             receipts: Vec::with_capacity(MAX_RECEIPTS),
@@ -463,6 +479,23 @@ impl LanAuthority {
     /// Expire records even when the control plane is otherwise idle. The engine
     /// should drive this from its control-plane timer (not the render path).
     pub fn maintain(&mut self, now: ClockSample) -> Result<(), PairingError> {
+        self.observe_clock(now)?;
+        self.expire_records_and_outputs();
+        Ok(())
+    }
+
+    /// The periodic clock watchdog still observes every valid sample, even if
+    /// no record is due. A true result means it ran the expiry pass.
+    pub(crate) fn maintain_idle(&mut self, now: ClockSample) -> Result<bool, PairingError> {
+        self.observe_clock(now)?;
+        let due = self.records_due();
+        if due {
+            self.expire_records_and_outputs();
+        }
+        Ok(due)
+    }
+
+    fn observe_clock(&mut self, now: ClockSample) -> Result<(), PairingError> {
         if now.monotonic < self.last.monotonic
             || now.unix_seconds == 0
             || now.unix_seconds > MAX_WIRE_INTEGER
@@ -474,15 +507,47 @@ impl LanAuthority {
             monotonic: now.monotonic,
             unix_seconds: now.unix_seconds.max(self.last.unix_seconds),
         };
+        Ok(())
+    }
+
+    fn records_due(&self) -> bool {
+        self.next_record_expiry
+            .is_some_and(|at| self.last.monotonic >= at)
+            || self
+                .next_controller_wall_expiry
+                .is_some_and(|at| self.last.unix_seconds >= at)
+    }
+
+    fn expire_records_and_outputs(&mut self) {
+        #[cfg(test)]
+        {
+            self.expiry_passes += 1;
+        }
         let now = self.last;
-        self.pending.retain(|grant| now.monotonic < grant.deadline);
-        self.consumed.retain(|grant| now.monotonic < grant.deadline);
+        let rebuild = self.records_due();
+        let mut next_record = None;
+        let mut next_wall = None;
+        let mut retain_deadline = |deadline| {
+            let live = now.monotonic < deadline;
+            if live && rebuild {
+                lower_expiry(&mut next_record, deadline);
+            }
+            live
+        };
+        self.pending.retain(|grant| retain_deadline(grant.deadline));
+        self.consumed
+            .retain(|grant| retain_deadline(grant.deadline));
         self.receipts
-            .retain(|receipt| now.monotonic < receipt.deadline);
+            .retain(|receipt| retain_deadline(receipt.deadline));
+        let before = self.controllers.len();
         self.controllers.retain(|controller| {
-            let live = now.monotonic < controller.deadline
-                && now.unix_seconds < controller.expires_at_unix_seconds;
-            if !live {
+            let live = now.unix_seconds < controller.expires_at_unix_seconds
+                && retain_deadline(controller.deadline);
+            if live {
+                if rebuild {
+                    lower_expiry(&mut next_wall, controller.expires_at_unix_seconds);
+                }
+            } else {
                 for receipt in &mut self.receipts {
                     if receipt.controller == controller.id {
                         receipt.key = None;
@@ -491,6 +556,11 @@ impl LanAuthority {
             }
             live
         });
+        self.expired_binding |= self.controllers.len() != before;
+        if rebuild {
+            self.next_record_expiry = next_record;
+            self.next_controller_wall_expiry = next_wall;
+        }
         let controllers = &self.controllers;
         self.outputs.get_mut().filter(|pending| {
             pending.is_some_and(|(id, view, deadline)| {
@@ -500,7 +570,14 @@ impl LanAuthority {
                         .any(|c| c.id == id && c.binding_revision == view)
             })
         });
-        Ok(())
+    }
+
+    pub(crate) fn expired_binding(&self) -> bool {
+        self.expired_binding
+    }
+
+    pub(crate) fn acknowledge_expired_bindings(&mut self) {
+        self.expired_binding = false;
     }
 
     pub(crate) fn close_outputs(&mut self) {
@@ -567,10 +644,12 @@ impl LanAuthority {
         {
             return Err(PairingError::Unavailable);
         }
+        let deadline = deadline(self.last, GRANT_SECS)?;
+        lower_expiry(&mut self.next_record_expiry, deadline);
         self.pending.push(Pending {
             id,
             digest,
-            deadline: deadline(self.last, GRANT_SECS)?,
+            deadline,
             permission,
             acl,
         });
@@ -646,6 +725,17 @@ impl LanAuthority {
         let credential_deadline = deadline(now, CREDENTIAL_SECS)?;
         let receipt_deadline = deadline(now, RECOVERY_SECS)?;
         let pending = self.pending.swap_remove(index);
+        lower_expiry(
+            &mut self.next_record_expiry,
+            pending
+                .deadline
+                .min(credential_deadline)
+                .min(receipt_deadline),
+        );
+        lower_expiry(
+            &mut self.next_controller_wall_expiry,
+            expires_at_unix_seconds,
+        );
         self.consumed.push(Consumed {
             digest,
             deadline: pending.deadline,
