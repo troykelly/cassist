@@ -65,7 +65,7 @@ uv=$scratch/uv
 printf '%s\n' "${requirements[@]}" >> "$scratch/client.txt"
 "${clean[@]}" UV_HTTP_TIMEOUT=20 UV_HTTP_RETRIES=1 UV_CONCURRENT_DOWNLOADS=4 \
   timeout --kill-after=5s 150s "$uv" --no-config --no-cache --no-managed-python --no-python-downloads --no-progress \
-  pip compile --python "$py" --no-build --only-binary :all: --default-index https://pypi.org/simple \
+  pip compile --python "$py" --only-binary :all: --default-index https://pypi.org/simple \
   --no-header --no-annotate --generate-hashes --no-emit-index-url --no-emit-find-links \
   -c "$scratch/aws.txt" -o "$scratch/uv.txt" "$scratch/client.txt"
 # Normalize rather than pass arbitrary compiled requirements syntax to pip.
