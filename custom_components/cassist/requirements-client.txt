@@ -1,0 +1,7 @@
+# Backend test input only; not a Home Assistant integration manifest.
+# The hosted gate resolves this with one exact Core profile at a time.
+asn1crypto==1.5.1
+cryptography>=50.0.1,<=50.0.2
+h11==0.16.0
+idna==3.22
+wsproto==1.3.2

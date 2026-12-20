@@ -1,0 +1,485 @@
+"""Synthetic loopback fixtures; no Home Assistant runtime or live host."""
+
+import asyncio
+import base64
+import hashlib
+import ipaddress
+import json
+import ssl
+import tempfile
+import traceback
+import unittest
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
+
+import h11
+from asn1crypto.keys import PublicKeyAlgorithm
+from asn1crypto.x509 import Certificate
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
+)
+from cryptography.x509.oid import NameOID
+from wsproto import ConnectionType, WSConnection, events
+
+from custom_components.cassist import client
+from custom_components.cassist._local_transport import _raw_spki
+
+
+def b64(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+GRANT = b64(b"g" * 32)
+TOKEN = b64(b"t" * 32)
+INSTANCE = b64(b"i" * 16)
+PRIVATE_MARKER = "synthetic-sensitive-backend-detail"
+HELLO = {
+    "type": "hello", "version": 1, "engineInstance": INSTANCE,
+    "connectionId": b64(b"c" * 16), "binding": "direct_tls", "maxInFlight": 1,
+}
+
+
+class Store:
+    def __init__(self):
+        self.record = None
+
+    async def save(self, credentials):
+        self.record = credentials
+        return "opaque-fixture-handle"
+
+    async def load(self, handle):
+        if handle == "opaque-fixture-handle":
+            return self.record
+        return None
+
+
+class OpaqueBackendFault(Exception):
+    """A backend error the client must not expose."""
+
+
+class LocalClientTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.received = []
+        self.jobs = set()
+        self.store = Store()
+        self.context, self.pin = self.certificate()
+
+    def certificate(self, san="127.0.0.1", expired=False, alternate=False):
+        key = (
+            rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            if alternate else ec.generate_private_key(ec.SECP256R1())
+        )
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+        now = datetime.now(UTC)
+        cert = (
+            x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(days=2))
+            .not_valid_after(now + timedelta(days=-1 if expired else 1))
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address(san))]), critical=False)
+            .sign(key, hashes.SHA256())
+        )
+        standard = key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+        if alternate:
+            # RSA's NULL key algorithm parameter is present in the normal
+            # serialization. Emit the signed omitted-parameter variant.
+            modified = Certificate.load(cert.public_bytes(Encoding.DER), strict=True)
+            tbs = modified["tbs_certificate"]
+            spki = tbs["subject_public_key_info"]
+            spki["algorithm"] = PublicKeyAlgorithm.load(
+                bytes.fromhex("300b06092a864886f70d010101"), strict=True,
+            )
+            expected = spki.dump()
+            self.assertNotEqual(expected, standard)
+            modified["signature_value"] = key.sign(tbs.dump(), padding.PKCS1v15(), hashes.SHA256())
+            der = modified.dump()
+            cert = x509.load_der_x509_certificate(der)
+            self.assertEqual(cert.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo), standard)
+            self.assertEqual(_raw_spki(der), expected)
+            self.normalized_pin = b64(hashlib.sha256(standard).digest())
+            standard = expected
+        pin = b64(hashlib.sha256(standard).digest())
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.set_alpn_protocols(["http/1.1"])
+        with tempfile.TemporaryDirectory() as tmp:
+            certificate, private = Path(tmp) / "cert.pem", Path(tmp) / "key.pem"
+            certificate.write_bytes(cert.public_bytes(Encoding.PEM))
+            private.write_bytes(key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+            context.load_cert_chain(certificate, private)
+        return context, pin
+
+    async def serve(self, handler):
+        async def accepted(reader, writer):
+            task = asyncio.current_task()
+            self.jobs.add(task)
+            try:
+                await handler(reader, writer)
+            finally:
+                writer.transport.abort()
+
+        server = await asyncio.start_server(accepted, "127.0.0.1", 0, ssl=self.context)
+        self.addAsyncCleanup(server.wait_closed)
+        self.addCleanup(server.close)
+        return f"https://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+
+    async def observe_application_bytes(self):
+        """Observe TLS plaintext delivery before any reset can mask reads."""
+        observations = []
+        accepted = asyncio.Event()
+
+        class Observer(asyncio.Protocol):
+            def connection_made(self, transport):
+                self.transport = transport
+                self.seen = bytearray()
+                self.closed = asyncio.get_running_loop().create_future()
+                observations.append(self)
+                accepted.set()
+
+            def data_received(self, data):
+                self.seen.extend(data)
+                if self.seen.endswith(b"fixture-positive-control"):
+                    self.transport.write(b"seen")
+
+            def connection_lost(self, _error):
+                self.closed.set_result(None)
+
+        loop = asyncio.get_running_loop()
+        server = await loop.create_server(Observer, "127.0.0.1", 0, ssl=self.context)
+        self.addAsyncCleanup(server.wait_closed)
+        self.addCleanup(server.close)
+
+        actual_connect = asyncio.open_connection
+
+        async def connect_after_both_tls_callbacks(*args, **kwargs):
+            reader, writer = await actual_connect(*args, **kwargs)
+            # TLS 1.3 client handshake completion can precede the server's
+            # application callback. Synchronize before allowing verification
+            # (and its possible abort), keeping the real stream unchanged.
+            try:
+                await asyncio.wait_for(accepted.wait(), 2)
+            except BaseException:
+                writer.transport.abort()
+                raise
+            return reader, writer
+
+        async def expect_mismatch(envelope):
+            with (
+                patch.object(asyncio, "open_connection", side_effect=connect_after_both_tls_callbacks),
+                self.assertRaises(client.IdentityMismatch) as failure,
+            ):
+                await client.pair(envelope, self.store)
+            self.assert_redacted(failure.exception)
+            self.assertNotIn(GRANT, repr(failure.exception))
+            self.assertEqual(len(observations), 1)
+            observer = observations[0]
+            await asyncio.wait_for(observer.closed, 2)
+            self.assertEqual(observer.seen, bytearray())
+
+        async def expect_positive(origin, pin):
+            with patch.object(asyncio, "open_connection", side_effect=connect_after_both_tls_callbacks):
+                reader, writer = await client.open_pinned(client._origin(origin), client._b64(pin, 32))
+            try:
+                writer.write(b"fixture-positive-control")
+                await writer.drain()
+                self.assertEqual(await asyncio.wait_for(reader.readexactly(4), 2), b"seen")
+            finally:
+                writer.transport.abort()
+            self.assertEqual(len(observations), 1)
+            observer = observations[0]
+            await asyncio.wait_for(observer.closed, 2)
+            self.assertEqual(observer.seen, b"fixture-positive-control")
+
+        return f"https://127.0.0.1:{server.sockets[0].getsockname()[1]}", expect_mismatch, expect_positive
+
+    async def asyncTearDown(self):
+        if self.jobs:
+            _, pending = await asyncio.wait(self.jobs, timeout=2)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*self.jobs, return_exceptions=False)
+            self.assertFalse(pending)
+
+    def envelope(self, origin, pin=None):
+        return client._encode({"version": 1, "origin": origin, "grant": GRANT, "spkiSha256": pin or self.pin})
+
+    def assert_redacted(self, error):
+        self.assertIsNone(error.__cause__)
+        self.assertTrue(error.__suppress_context__)
+        self.assertNotIn(PRIVATE_MARKER, "".join(traceback.format_exception(error)))
+
+    async def exchange(self, reader, writer, status=201, retry_after=1, *, raw_payload=None):
+        wire = h11.Connection(h11.SERVER)
+        body = bytearray()
+        while True:
+            event = wire.next_event()
+            if event is h11.NEED_DATA:
+                wire.receive_data(await reader.read(2048))
+            elif isinstance(event, h11.Request):
+                self.assertEqual((event.method, event.target), (b"POST", b"/v1/pairing"))
+            elif isinstance(event, h11.Data):
+                body.extend(event.data)
+            elif isinstance(event, h11.EndOfMessage):
+                break
+            else:
+                self.fail("expected complete pairing request")
+        self.received.append(json.loads(body))
+        if status is None:
+            return
+        payload = client._encode({
+            "controllerId": "fixture", "tokenType": "Bearer", "accessToken": TOKEN,
+            "permission": "read", "engineInstance": INSTANCE, "expiresAtUnixSeconds": 4_000_000_000,
+        } if status == 201 else {"type": {
+            403: "/problems/invalid_pairing_grant", 429: "/problems/rate_limited",
+            503: "/problems/unavailable",
+        }[status], "status": status, "title": {
+            403: "Invalid pairing grant", 429: "Rate limited", 503: "Unavailable",
+        }[status]})
+        if raw_payload is not None:
+            payload = raw_payload
+        headers = [
+            (b"Connection", b"close"), (b"Content-Length", str(len(payload)).encode("ascii")),
+            (b"Content-Type", b"application/json" if status == 201 else b"application/problem+json"),
+            (b"Cache-Control", b"no-store"),
+        ]
+        if status in (429, 503):
+            headers.append((b"Retry-After", str(retry_after).encode("ascii")))
+        writer.write(wire.send(h11.Response(status_code=status, headers=headers))
+                     + wire.send(h11.Data(data=payload)) + wire.send(h11.EndOfMessage()))
+        await writer.drain()
+
+    async def test_presecret_failure_for_wrong_pin_san_and_expired_leaf(self):
+        for mismatch in ("pin", "san", "expiry"):
+            with self.subTest(mismatch=mismatch):
+                self.context, self.pin = self.certificate(
+                    san="127.0.0.2" if mismatch == "san" else "127.0.0.1", expired=mismatch == "expiry",
+                )
+                origin, expect_mismatch, _ = await self.observe_application_bytes()
+                pin = b64(b"X" * 32) if mismatch == "pin" else self.pin
+                await expect_mismatch(self.envelope(origin, pin))
+        self.assertIsNone(self.store.record)
+
+    async def test_lost_receipt_replays_exact_nonce_once_and_saves_handle(self):
+        async def handler(reader, writer):
+            await self.exchange(reader, writer, 201 if self.received else None)
+
+        origin = await self.serve(handler)
+        self.assertEqual(await client.pair(self.envelope(origin), self.store), "opaque-fixture-handle")
+        self.assertEqual(len(self.received), 2)
+        self.assertEqual(self.received[0], self.received[1])
+        self.assertEqual(self.received[0]["grant"], GRANT)
+        self.assertEqual(len(client._b64(self.received[0]["retryNonce"], 32)), 32)
+        self.assertNotIn(TOKEN, repr(self.store.record))
+
+    async def test_signed_alternate_spki_uses_original_der_on_verified_socket(self):
+        self.context, self.pin = self.certificate(alternate=True)
+        origin, expect_mismatch, _ = await self.observe_application_bytes()
+        await expect_mismatch(self.envelope(origin, self.normalized_pin))
+        origin, _, expect_positive = await self.observe_application_bytes()
+        await expect_positive(origin, self.pin)
+        origin = await self.serve(self.exchange)
+        self.assertEqual(await client.pair(self.envelope(origin), self.store), "opaque-fixture-handle")
+
+    async def test_definitive_403_never_retries(self):
+        async def reject(reader, writer):
+            await self.exchange(reader, writer, 403)
+
+        origin = await self.serve(reject)
+        with self.assertRaises(client.PairingRejected):
+            await client.pair(self.envelope(origin), self.store)
+        self.assertEqual(len(self.received), 1)
+
+    async def test_pre_send_failure_is_unavailable_not_uncertain(self):
+        with (
+            patch.object(client, "open_pinned", side_effect=ConnectionError) as dial,
+            self.assertRaises(client.Unavailable),
+        ):
+            await client.pair(self.envelope("https://engine.invalid"), self.store)
+        self.assertEqual(dial.await_count, 1)
+
+    async def test_403_after_lost_receipt_is_still_uncertain(self):
+        async def handler(reader, writer):
+            await self.exchange(reader, writer, 403 if self.received else None)
+
+        origin = await self.serve(handler)
+        with self.assertRaises(client.PairingUncertain):
+            await client.pair(self.envelope(origin), self.store)
+        self.assertEqual(len(self.received), 2)
+        self.assertEqual(self.received[0], self.received[1])
+
+    async def test_429_and_503_recover_under_same_window(self):
+        for status in (429, 503):
+            with self.subTest(status=status):
+                self.received.clear()
+                async def handler(reader, writer, retry_status=status):
+                    await self.exchange(reader, writer, 201 if self.received else retry_status)
+
+                origin = await self.serve(handler)
+                with patch.object(asyncio, "sleep", autospec=True) as delay:
+                    self.assertEqual(await client.pair(self.envelope(origin), self.store), "opaque-fixture-handle")
+                delay.assert_awaited_once_with(1)
+                self.assertEqual(len(self.received), 2)
+                self.assertEqual(self.received[0], self.received[1])
+
+    async def test_retry_after_crossing_window_never_sends_again(self):
+        async def handler(reader, writer):
+            await self.exchange(reader, writer, 503, retry_after=60)
+
+        origin = await self.serve(handler)
+        with patch.object(asyncio, "sleep", autospec=True) as delay, self.assertRaises(client.PairingUncertain):
+            await client.pair(self.envelope(origin), self.store)
+        delay.assert_not_awaited()
+        self.assertEqual(len(self.received), 1)
+
+    async def test_tls_identity_loss_after_possible_commit_is_uncertain(self):
+        async def handler(reader, writer):
+            await self.exchange(reader, writer, None)
+
+        origin = await self.serve(handler)
+        actual = client.open_pinned
+
+        async def dial(*args):
+            if self.received:
+                raise client.IdentityMismatch
+            return await actual(*args)
+
+        with patch.object(client, "open_pinned", side_effect=dial) as attempts, self.assertRaises(client.PairingUncertain):
+            await client.pair(self.envelope(origin), self.store)
+        self.assertEqual(attempts.await_count, 2)
+        self.assertEqual(len(self.received), 1)
+
+    async def test_storage_failure_never_returns_handle_or_replays_grant(self):
+        origin = await self.serve(self.exchange)
+        with (
+            patch.object(self.store, "save", side_effect=OpaqueBackendFault(PRIVATE_MARKER)) as save,
+            self.assertRaises(client.PairingUncertain) as failure,
+            self.assertNoLogs(client.__name__),
+        ):
+            await client.pair(self.envelope(origin), self.store)
+        self.assert_redacted(failure.exception)
+        self.assertEqual(save.await_count, 1)
+        self.assertEqual(len(self.received), 1)
+
+    async def test_opaque_certificate_backend_failure_sends_no_application_bytes(self):
+        origin, expect_mismatch, _ = await self.observe_application_bytes()
+        with (
+            patch.object(x509, "load_der_x509_certificate", side_effect=OpaqueBackendFault(PRIVATE_MARKER)),
+            self.assertNoLogs("custom_components.cassist._local_transport"),
+        ):
+            await expect_mismatch(self.envelope(origin))
+        self.assertIsNone(self.store.record)
+
+    async def test_storage_load_failure_is_redacted_before_dial(self):
+        with (
+            patch.object(self.store, "load", side_effect=OpaqueBackendFault(PRIVATE_MARKER)),
+            patch.object(client, "open_pinned") as dial,
+            self.assertRaises(client.ReauthenticationRequired) as failure,
+            self.assertNoLogs(client.__name__),
+        ):
+            await client.verify_capabilities("opaque-fixture-handle", self.store)
+        self.assert_redacted(failure.exception)
+        dial.assert_not_awaited()
+
+    async def test_nonobject_receipt_stays_uncertain_and_never_persists(self):
+        async def handler(reader, writer):
+            await self.exchange(reader, writer, raw_payload=b"[]")
+
+        origin = await self.serve(handler)
+        with self.assertRaises(client.PairingUncertain):
+            await client.pair(self.envelope(origin), self.store)
+        self.assertEqual(len(self.received), 1)
+        self.assertIsNone(self.store.record)
+
+    async def test_storage_cancellation_propagates_without_retry_or_dial(self):
+        origin = await self.serve(self.exchange)
+        with patch.object(self.store, "save", side_effect=asyncio.CancelledError), self.assertRaises(asyncio.CancelledError):
+            await client.pair(self.envelope(origin), self.store)
+        self.assertEqual(len(self.received), 1)
+        with (
+            patch.object(self.store, "load", side_effect=asyncio.CancelledError),
+            patch.object(client, "open_pinned") as dial,
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            await client.verify_capabilities("opaque-fixture-handle", self.store)
+        dial.assert_not_awaited()
+
+    async def test_rejects_noncanonical_or_duplicate_handoff_before_io(self):
+        values = [self.envelope(f"https://{host}") for host in (
+            "engine.invalid:443", "ENGINE.invalid", "engine.invalid.", "a.0x12", "127.1", "001.0.0.1",
+            "[0:0:0:0:0:0:0:1]", "[::ffff:c000:201]", "engine.invalid?query", "engine.invalid/path", "engine.invalid:01",
+        )]
+        values += [b'{"version":1,"version":1}', b'\xff', b'{"version":1e0}', b'[]', b'null']
+        with patch.object(client, "open_pinned", side_effect=AssertionError("invalid handoff dialed")):
+            for raw in values:
+                with self.assertRaises(client.InvalidHandoff):
+                    await client.pair(raw, self.store)
+
+    async def verify(self, hello, reply, extra_headers=None, early=None):
+        async def handler(reader, writer):
+            wire = WSConnection(ConnectionType.SERVER)
+            wire.receive_data(await reader.readuntil(b"\r\n\r\n"))
+            request, = list(wire.events())
+            self.assertEqual(request.target, "/v1/app")
+            self.assertEqual(request.subprotocols, ["cassist.app.v1"])
+            self.assertEqual(dict(request.extra_headers).get(b"authorization"), f"Bearer {TOKEN}".encode("ascii"))
+            self.assertFalse({b"cookie", b"origin", b"sec-websocket-extensions"} & dict(request.extra_headers).keys())
+            packet = wire.send(events.AcceptConnection(subprotocol="cassist.app.v1", extra_headers=extra_headers or [])) + wire.send(
+                events.TextMessage(data=json.dumps(hello)),
+            )
+            if early is not None:
+                packet += wire.send(events.TextMessage(data=early))
+            writer.write(packet)
+            await writer.drain()
+            while data := await reader.read(2048):
+                wire.receive_data(data)
+                for event in wire.events():
+                    if isinstance(event, events.TextMessage):
+                        self.received.append(json.loads(event.data))
+                        self.assertIsNotNone(reply)
+                        writer.write(wire.send(events.TextMessage(data=reply)))
+                        await writer.drain()
+                    elif isinstance(event, events.CloseConnection):
+                        return
+
+        origin = await self.serve(handler)
+        self.store.record = client.Credentials(client._origin(origin), client._b64(self.pin, 32), TOKEN, INSTANCE, 4_000_000_000)
+        return await client.verify_capabilities("opaque-fixture-handle", self.store)
+
+    async def test_capability_success_uses_exact_negotiation_and_single_request(self):
+        result = {"type": "result", "id": 1, "body": {
+            "engineInstance": INSTANCE, "permission": "read", "targetSetIds": ["fixture-target"],
+            "graphIds": [], "maxSessions": 32, "maxQueueEntries": 128,
+            "features": {name: "unsupported" for name in client._REQUIRED_FEATURES},
+        }}
+        with patch.object(client.secrets, "randbelow", return_value=0):
+            summary = await self.verify(HELLO, json.dumps(result))
+        self.assertEqual(self.received, [{
+            "type": "request", "id": 1, "op": "engine.capabilities", "timeoutMs": 5000, "body": {},
+        }])
+        self.assertEqual(summary.target_set_count, 1)
+        self.assertNotIn("fixture-target", repr(summary))
+
+    async def test_bad_hello_blocks_request_and_bad_result_never_becomes_snapshot(self):
+        with self.assertRaises(client.IdentityMismatch):
+            await self.verify({**HELLO, "engineInstance": b64(b"j" * 16)}, None)
+        self.assertEqual(self.received, [])
+        with self.assertRaises(client.ProtocolFailure):
+            await self.verify(HELLO, '{"type":"result","id":1,"id":1,"body":{}}')
+        with self.assertRaises(client.ProtocolFailure):
+            await self.verify([], None)
+
+    async def test_duplicate_negotiation_header_blocks_hello_and_request(self):
+        with self.assertRaises(client.ProtocolFailure):
+            await self.verify(HELLO, None, [(b"Sec-WebSocket-Protocol", b"cassist.app.v1")])
+        self.assertEqual(self.received, [])
+
+    async def test_coalesced_unsolicited_reply_blocks_request(self):
+        with self.assertRaises(client.ProtocolFailure):
+            await self.verify(HELLO, None, early='{"type":"result","id":1,"body":{}}')
+        self.assertEqual(self.received, [])

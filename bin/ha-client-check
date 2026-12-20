@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+python=$(command -v python)
+[[ $python = /* && $("$python" -I -B -c 'import sys; print(sys.version.split()[0])') = 3.14.10 ]]
+"$python" -I -B -c 'import platform, sys, sysconfig; assert sys.implementation.name == "cpython" and sys.platform == "linux" and platform.machine() == "x86_64" and not sysconfig.get_config_var("Py_GIL_DISABLED")'
+case ${1-} in
+  core) requirements=(homeassistant==2026.12.2 ruff==0.17.5); expected=2026.12.2; aws=1.43.117 ;;
+  plugin) requirements=(pytest-homeassistant-custom-component==0.13.375); expected=2026.10.4; aws=1.42.97 ;;
+  *) printf 'expected profile core or plugin\n' >&2; exit 2 ;;
+esac
+[[ $# = 1 && -f $repo/custom_components/cassist/requirements-client.txt ]]
+pool=$(realpath -e -- "${RUNNER_TEMP:-/tmp}")
+scratch=$(mktemp -d "$pool/cassist-ha-client.XXXXXXXX")
+[[ $scratch = "$pool"/cassist-ha-client.???????? && -d $scratch && ! -L $scratch ]]
+trap 'rm -rf -- "${scratch:?}"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir -- "$scratch/home" "$scratch/tmp"
+clean=(env -i PATH=/usr/bin:/bin HOME="$scratch/home" TMPDIR="$scratch/tmp" LANG=C.UTF-8)
+"${clean[@]}" "$python" -B "$repo/tools/ha-client/test_normalize_selection.py"
+# Validate the exact reviewed direct dependency input before pip can interpret
+# it as a URL, include, index directive, editable install, or local path.
+"${clean[@]}" "$python" -I -B - "$repo/custom_components/cassist/requirements-client.txt" "$scratch/client.txt" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+with path.open("rb") as source:
+    raw = source.read(1025)
+approved = {
+    "asn1crypto==1.5.1", "cryptography>=50.0.1,<=50.0.2",
+    "h11==0.16.0", "idna==3.22", "wsproto==1.3.2",
+}
+lines = [line.strip() for line in raw.decode("ascii").splitlines()
+         if line.strip() and not line.lstrip().startswith("#")]
+if len(raw) > 1024 or len(lines) != len(approved) or set(lines) != approved:
+    raise SystemExit("unreviewed direct dependency input")
+Path(sys.argv[2]).write_text("\n".join(sorted(lines)) + "\n", encoding="ascii")
+PY
+"${clean[@]}" "$python" -I -B -m venv "$scratch/venv"
+py=$scratch/venv/bin/python
+pip=("${clean[@]}" PIP_CONFIG_FILE=/dev/null "$py" -I -B -m pip --isolated --disable-pip-version-check --no-input --no-cache-dir --timeout 20 --retries 1)
+official=(--index-url https://pypi.org/simple --only-binary=:all:)
+# Match the boto3/botocore pair from each release's upstream package_constraints.txt.
+# Constraints only: this does not add AWS packages to the requested roots.
+printf 'boto3==%s\nbotocore==%s\n' "$aws" "$aws" > "$scratch/aws.txt"
+local_wheel=
+local_hash=
+pyric_uri=$("${clean[@]}" "$python" -I -B "$repo/tools/ha-client/prepare_pyric.py" "$scratch")
+pyric_wheel=$scratch/PyRIC-0.1.6.3-py2.py3-none-any.whl
+requirements+=("pyric @ $pyric_uri")
+if [[ $1 = plugin ]]; then
+  local_wheel=$scratch/mock_open-1.4.0-py3-none-any.whl
+  "${clean[@]}" "$python" -I -B "$repo/tools/ha-client/mock_open_wheel.py" "$scratch"
+  IFS=' ' read -r local_hash _ < <(sha256sum -- "$local_wheel")
+  local_uri=$("${clean[@]}" "$python" -I -B -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).as_uri())' "$local_wheel")
+  requirements+=("mock-open @ $local_uri")
+fi
+# The pip resolver reached its search limit in both profiles. Use the same
+# checksum-pinned stock uv release as scaffold for metadata-only resolution.
+# pip still independently checks the selected binary closure and reports its
+# actual selected artifact URLs and digests before installation.
+"${clean[@]}" "$python" -I -B "$repo/tools/ha-client/prepare_uv.py" "$repo/.devcontainer/tool-versions.sh" "$scratch"
+uv=$scratch/uv
+[[ $("${clean[@]}" "$uv" --version) = 'uv 0.13.17'* ]]
+printf '%s\n' "${requirements[@]}" >> "$scratch/client.txt"
+"${clean[@]}" UV_HTTP_TIMEOUT=20 UV_HTTP_RETRIES=1 UV_CONCURRENT_DOWNLOADS=4 \
+  timeout --kill-after=5s 150s "$uv" --no-config --no-cache --no-managed-python --no-python-downloads --no-progress \
+  pip compile --python "$py" --only-binary :all: --default-index https://pypi.org/simple \
+  --no-header --no-annotate --generate-hashes --no-emit-index-url --no-emit-find-links \
+  -c "$scratch/aws.txt" -o "$scratch/uv.txt" "$scratch/client.txt"
+# Normalize rather than pass arbitrary compiled requirements syntax to pip.
+"${clean[@]}" "$py" -I -B "$repo/tools/ha-client/normalize_selection.py" \
+  "$scratch/uv.txt" "$scratch/selected.txt" "$scratch/selected.json" "$pyric_wheel" "$local_wheel" "$local_hash"
+"${pip[@]}" install "${official[@]}" --dry-run --report "$scratch/resolution.json" --require-hashes \
+  -c "$scratch/aws.txt" -r "$scratch/selected.txt"
+# Freeze this run's binary closure. This is not a committed transitive lock;
+# a later run can select newer versions of unpinned upstream dependencies.
+"${clean[@]}" "$py" -I -B - "$scratch/resolution.json" "$scratch/resolution.txt" "$scratch/selected.json" "$expected" "$pyric_uri" "$local_wheel" "$local_hash" <<'PY'
+import json
+import re
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+report, lock, selection, expected, pyric_uri, local_wheel, local_hash = sys.argv[1:]
+selected = json.loads(Path(selection).read_text(encoding="ascii"))
+direct = {"pyric": ("0.1.6.3", pyric_uri, "0ab6ee3288a1c6d05ca2bf44c221ef0893d874c470a50464b7b82eb61f4eab2e")}
+if local_wheel:
+    direct["mock-open"] = ("1.4.0", Path(local_wheel).as_uri(), local_hash)
+if Path(report).stat().st_size > 16 * 1024 * 1024:
+    raise SystemExit("resolution report exceeds bound")
+entries = json.loads(Path(report).read_text(encoding="utf-8"))["install"]
+if not isinstance(entries, list) or not 1 <= len(entries) <= 512:
+    raise SystemExit("resolution count exceeds bound")
+rows = {}
+for item in entries:
+    metadata = item["metadata"]
+    name = re.sub(r"[-_.]+", "-", metadata["name"]).lower()
+    version = metadata["version"]
+    source = item["download_info"]
+    url = urlsplit(source["url"])
+    digest = source.get("archive_info", {}).get("hashes", {}).get("sha256", "")
+    public = (
+        url.scheme == "https" and url.netloc == "files.pythonhosted.org"
+        and not url.query and not url.fragment
+        and re.fullmatch(r"/packages/[a-f0-9]{2}/[a-f0-9]{2}/[a-f0-9]{60}/[A-Za-z0-9_.%+-]+\.whl", url.path)
+        and item.get("is_direct") is False and name not in {"pyric", "mock-open"}
+    )
+    local = (
+        direct.get(name) == (version, source["url"], digest)
+        and item.get("is_direct") is True
+    )
+    if not (
+        (public or local) and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name)
+        and re.fullmatch(r"[a-zA-Z0-9.!+]+", version)
+        and re.fullmatch(r"[a-f0-9]{64}", digest) and name not in rows
+        and item.get("is_yanked") is False
+    ):
+        raise SystemExit("unsupported binary resolution")
+    rows[name] = (version, source["url"], digest)
+    if name not in selected or selected[name][0] != version or digest not in selected[name][1]:
+        raise SystemExit("pip selected outside the compiled hash closure")
+if set(rows) != set(selected):
+    raise SystemExit("incomplete compiled hash closure")
+if rows.get("homeassistant", (None,))[0] != expected:
+    raise SystemExit("unexpected Core version in resolution")
+if any(rows.get(name) != row for name, row in direct.items()):
+    raise SystemExit("expected the audited local wheels")
+top = {
+    "2026.12.2": {
+        "homeassistant": "ba1da4daddd82935861078a7dfd118e8e9565b0e0a38bc670c9aa559870ef6e6",
+        "ruff": "40ca8afaac309b41a5b2e09e4e7beb1f824826b93c25697c4d74f573324fba4e",
+    },
+    "2026.10.4": {
+        "homeassistant": "71843060980a763187d856a8ff170640f1e287a7b741334cd838c81404f1f452",
+        "pytest-homeassistant-custom-component": "ceed1b1928fcd5535490180866aeb92385b11e49ab28251c5cedbe6abd20aa35",
+    },
+}
+for name, digest in top[expected].items():
+    if rows.get(name, (None, None, None))[2] != digest:
+        raise SystemExit("unexpected upstream profile wheel")
+Path(lock).write_text("".join(
+    f"{name} @ {url} --hash=sha256:{digest}\n"
+    for name, (_, url, digest) in sorted(rows.items())
+), encoding="utf-8")
+PY
+# The explicit public wheel URLs are still fetched; --no-index prevents a
+# second index resolution, not network traffic.
+"${pip[@]}" install --no-index --only-binary=:all: --require-hashes --no-deps -r "$scratch/resolution.txt"
+"${pip[@]}" check
+# Import actual Core, without starting it, then execute the synthetic client
+# suite on that interpreter. No integration manifest or plugin fixture is
+# needed or qualified.
+cd -- "$repo"
+"${clean[@]}" "$py" -B -c 'from homeassistant.core import HomeAssistant; assert HomeAssistant'
+"${clean[@]}" "$py" -B - <<'PY'
+import unittest
+
+suite = unittest.defaultTestLoader.discover("custom_components/cassist/tests", "test_local_client.py")
+if suite.countTestCases() < 15:
+    raise SystemExit("expected client test suite missing")
+result = unittest.TextTestRunner(verbosity=1).run(suite)
+if not result.wasSuccessful() or result.testsRun < 15 or result.skipped or result.expectedFailures:
+    raise SystemExit(1)
+PY
+if [[ $1 = core ]]; then
+  "${clean[@]}" "$scratch/venv/bin/ruff" check --no-cache --isolated \
+    custom_components/cassist/_local_transport.py custom_components/cassist/client.py \
+    custom_components/cassist/tests/test_local_client.py
+fi
