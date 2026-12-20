@@ -13,7 +13,7 @@ use nix::sys::socket::{
     SockType,
 };
 use socket2::Socket;
-use std::{io, num::NonZeroU32, os::fd::AsRawFd, time::Duration};
+use std::{num::NonZeroU32, os::fd::AsRawFd, time::Duration};
 
 // Public Linux UAPI numeric identifiers; requests use native-endian fields.
 const TSINFO: (u8, u8) = (25, 26);
@@ -720,7 +720,8 @@ mod tests {
         let packets = good();
         const COUNT: u32 = 100_000;
         let mut rows = [[0.0; 5]; 2];
-        for rep in 0..5 {
+        let [parsers, transaction] = &mut rows;
+        for (rep, (parsers, transaction)) in parsers.iter_mut().zip(transaction).enumerate() {
             for mode in [rep % 2, 1 - rep % 2] {
                 let start = Instant::now();
                 for _ in 0..COUNT {
@@ -745,7 +746,12 @@ mod tests {
                         assert_eq!(std::hint::black_box(result.phc_index), 3);
                     }
                 }
-                rows[mode][rep] = start.elapsed().as_secs_f64() * 1e9 / f64::from(COUNT);
+                let elapsed = start.elapsed().as_secs_f64() * 1e9 / f64::from(COUNT);
+                if mode == 0 {
+                    *parsers = elapsed;
+                } else {
+                    *transaction = elapsed;
+                }
             }
         }
         for row in &mut rows {
