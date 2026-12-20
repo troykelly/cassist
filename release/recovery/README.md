@@ -189,15 +189,29 @@ the registration plan are bounded and hashed against the admitted manifest
 using the descriptors actually read. The plan is opaque: only its pinned digest
 is retained; its bytes and raw identifiers, secrets and remote registration state
 are not copied, interpreted or emitted. The code is copied as an opaque blob,
-not unpacked, executed, served or marked distributable. Owner-only temporary
-files are synced, made read-only, and committed together with the receipt by
-one same-filesystem directory rename; the parent is synced before a normal
-submit returns or reconciliation accepts a match. Retry removes only the known
-uncommitted work slot for that operation; unrelated files are not reclaimed.
-Exact receipt, payload, owner or permission conflicts stop the state machine;
-there is no overwrite or fallback. The root must not be shared with an untrusted
-process or moved/restored as a replacement. This is not protection against a
-privileged or noncooperating same-UID filesystem writer.
+not unpacked, executed, served or marked distributable. New writes require a
+qualified Linux **coordinator host** with the same local filesystem and `/proc`
+primitives as native staging above. This does not change receiver or macOS
+product targets. Refuse unsupported operations without a named-work fallback.
+Under the root lock, require room for the rounded sealed slot plus 1 MiB and
+one spare inode, then preallocate. The reserve is not protection from other
+writers to the shared filesystem.
+
+The new slot is one `O_TMPFILE` inode containing a version marker, exact
+operation-bound receipt, and opaque code. Sync it in mode `0400`, close the
+writable descriptor, and link it at the existing key without replacement.
+Before a normal submit returns or a later inspection accepts a match, verify
+the linked inode, receipt and code, and sync the file and the parent. Pre-link
+process death leaves no named work; post-link death requires verified retry.
+Existing exact legacy committed directories remain readable under original
+authorization and binding. A legacy committed directory beside `.work-<key>`
+is ambiguous and stops reconciliation. A legacy work entry alone is inert: a
+new sealed attempt may proceed at the same key without reading, changing or
+deleting the legacy entry. There is no traversal, sweep or migration of legacy
+work. This bounds new interrupted-write residue, not historical or committed
+slot retention. Keep the root and ancestors trusted and quiescent except for
+the cooperating executor. This does not protect against privileged or
+noncooperating same-UID filesystem writers.
 
 This stage neither qualifies the receiver nor checks actual registration, Cast
 devices or provider state. No inventory readiness is changed. Admission still
@@ -232,10 +246,11 @@ This is a regression-suite cost, not a release latency target or a production
 storage benchmark. Generation tracking adds integer updates in the same SQLite
 transactions; it does not add commits or per-mutation retained history.
 
-Quarantine streams at most 16 MiB code and 1 MiB plan per dispatch with one
-reusable 1 MiB buffer and no network calls. It retains one copy of the staged
-code and a small receipt. Each committed-state inspection rehashes both the
-quarantined code and both source inputs (at most 33 MiB total).
-There is no native artifact copying or production storage benchmark. Process
-death around rename is tested; power-loss durability still relies on the
-qualified local filesystem and storage honoring sync.
+Quarantine reads at most 16 MiB of code and 1 MiB of plan from the source and
+re-reads up to 16 MiB from the committed slot per running dispatch, using one
+reusable 1 MiB buffer and no network calls. Stopped inspection needs only the
+slot. It retains one code copy and small receipt per committed attempt, no
+named pending copy. Tests cover process death around the link, ownership and
+no-replace behavior, and late sync errors. Power-loss durability still relies
+on the qualified local filesystem and storage honoring sync. There is no
+production storage benchmark.

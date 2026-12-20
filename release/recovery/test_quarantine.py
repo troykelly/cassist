@@ -2,19 +2,21 @@
 """Real local adapter and process-death tests, with synthetic bytes only."""
 
 from dataclasses import replace
+import errno
 import fcntl
 import os
 from pathlib import Path
 import sqlite3
 from contextlib import closing
 import stat
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from release.inventory import preflight as gate
 from release.inventory.test_preflight import HEX, digest, encoded
-from release.recovery import quarantine as q, state, test_state
+from release.recovery import quarantine as q, sealed, state, test_state
 from release.versions import Version
 
 CODE = b'synthetic private code payload\n'
@@ -53,7 +55,12 @@ class QuarantineTests(unittest.TestCase):
     def submit(self, turn, op):
         return turn.dispatch_receiver_stage(op, self.source, self.adapter)
 
+    def require_linux(self):
+        if sys.platform != 'linux':
+            self.skipTest('new receiver slots require Linux')
+
     def test_one_dispatch_no_early_checkpoint_exact_match_and_private_receipt(self):
+        self.require_linux()
         with self.store.delivery() as turn:
             op = self.begin(turn)
             with self.assertRaisesRegex(state.Refused, 'verified receiver stage'):
@@ -61,12 +68,10 @@ class QuarantineTests(unittest.TestCase):
             self.assertIs(self.submit(turn, op), q.StageDispatch.SUBMITTED)
             self.assertEqual(self.store.status(self.rel).pending, op)
             entry = self.root / op.key
-            self.assertEqual(set(p.name for p in entry.iterdir()), {q._RECEIPT, q._CODE})
-            self.assertEqual(stat.S_IMODE(entry.stat().st_mode), 0o500)
-            for name in (q._RECEIPT, q._CODE):
-                self.assertEqual(stat.S_IMODE((entry / name).stat().st_mode), 0o400)
-            self.assertEqual((entry / q._CODE).read_bytes(), CODE)
-            self.assertNotIn(PLAN, (entry / q._RECEIPT).read_bytes())
+            receipt = q._StageRequest(op, digest(CODE), digest(PLAN)).receipt()
+            self.assertEqual(stat.S_IMODE(entry.stat().st_mode), 0o400)
+            self.assertEqual(entry.read_bytes(), q._MAGIC + receipt + CODE)
+            self.assertNotIn(PLAN, entry.read_bytes())
         with self.assertRaisesRegex(state.Refused, 'live'):
             self.submit(turn, op)
         # Reconciliation must read original inputs and retained bytes, and
@@ -83,12 +88,12 @@ class QuarantineTests(unittest.TestCase):
         self.assertIsNone(self.store.current('preview'))
 
     def test_restart_refuses_changed_or_missing_original_inputs_then_recovers_exact_bytes(self):
+        self.require_linux()
         with self.store.delivery() as turn:
             op = self.begin(turn)
             self.assertIs(self.submit(turn, op), q.StageDispatch.SUBMITTED)
         entry = self.root / op.key
-        receipt = entry / q._RECEIPT
-        original = (receipt.read_bytes(), receipt.stat().st_ino, (entry / q._CODE).stat().st_ino)
+        original = (entry.read_bytes(), entry.stat().st_ino)
         for name, blob in ((q._PLAN, PLAN), (q._CODE, CODE)):
             path = self.source / name
             for remove in (False, True):
@@ -106,10 +111,11 @@ class QuarantineTests(unittest.TestCase):
         with self.reopen().delivery() as turn, patch.object(q._LocalStage, 'submit', side_effect=self.fail):
             self.assertIs(self.submit(turn, op), q.StageDispatch.NO_DISPATCH)
             self.assertNotEqual(turn.next_operation(self.rel).target.name, q.TARGET)
-        self.assertEqual((receipt.read_bytes(), receipt.stat().st_ino, (entry / q._CODE).stat().st_ino), original)
-        self.assertFalse((entry / q._PLAN).exists())
+        self.assertEqual((entry.read_bytes(), entry.stat().st_ino), original)
+        self.assertNotIn(PLAN, entry.read_bytes())
 
     def test_restart_refuses_same_bytes_under_replacement_source_root(self):
+        self.require_linux()
         with self.store.delivery() as turn:
             op = self.begin(turn)
             self.submit(turn, op)
@@ -126,10 +132,11 @@ class QuarantineTests(unittest.TestCase):
             self.assertIs(turn.dispatch_receiver_stage(op, prior, self.adapter), q.StageDispatch.NO_DISPATCH)
 
     def test_restart_requires_exact_receipt_even_with_exact_source(self):
+        self.require_linux()
         with self.store.delivery() as turn:
             op = self.begin(turn)
             self.submit(turn, op)
-        receipt = self.root / op.key / q._RECEIPT
+        receipt = self.root / op.key
         exact = receipt.read_bytes()
         receipt.chmod(0o600)
         receipt.write_bytes(exact.replace(b'"schema":1', b'"schema":2'))
@@ -164,6 +171,7 @@ class QuarantineTests(unittest.TestCase):
             self.assertFalse(tuple(self.root.iterdir()))
 
     def test_abort_from_bad_source_never_commits_and_can_retry_original_bytes(self):
+        self.require_linux()
         with self.store.delivery() as turn:
             op = self.begin(turn)
             plan = self.source / q._PLAN
@@ -181,6 +189,7 @@ class QuarantineTests(unittest.TestCase):
             self.assertIs(self.submit(turn, op), q.StageDispatch.SUBMITTED)
 
     def test_source_switch_during_descriptor_consumption_refused(self):
+        self.require_linux()
         with self.store.delivery() as turn:
             op = self.begin(turn)
             original = q.staged.Stage.payload
@@ -201,10 +210,11 @@ class QuarantineTests(unittest.TestCase):
             self.assertEqual(self.store.status(self.rel).pending, op)
 
     def test_committed_receipt_conflict_is_never_replaced(self):
+        self.require_linux()
         with self.store.delivery() as turn:
             op = self.begin(turn)
             self.submit(turn, op)
-            receipt = self.root / op.key / q._RECEIPT
+            receipt = self.root / op.key
             receipt.chmod(0o600)  # permission drift alone is a conflict
             self.assertIs(self.submit(turn, op), q.StageDispatch.NO_DISPATCH)
             self.assertTrue(self.store.status(self.rel).conflict)
@@ -212,18 +222,21 @@ class QuarantineTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(receipt.stat().st_mode), 0o600)
 
     def test_corrupt_or_foreign_committed_entry_is_not_rewritten(self):
+        self.require_linux()
         with self.store.delivery() as turn:
             op = self.begin(turn)
             self.submit(turn, op)
-            payload = self.root / op.key / q._CODE
+            payload = self.root / op.key
             payload.chmod(0o600)
-            payload.write_bytes(b'wrong')
+            wrong = payload.read_bytes()[:-len(CODE)] + b'wrong'
+            payload.write_bytes(wrong)
             payload.chmod(0o400)
             self.assertIs(self.submit(turn, op), q.StageDispatch.NO_DISPATCH)
             self.assertTrue(self.store.status(self.rel).conflict)
-            self.assertEqual(payload.read_bytes(), b'wrong')
+            self.assertEqual(payload.read_bytes(), wrong)
 
     def test_refuses_root_replacement_after_dispatch(self):
+        self.require_linux()
         with self.store.delivery() as turn:
             op = self.begin(turn)
             self.submit(turn, op)
@@ -247,6 +260,7 @@ class QuarantineTests(unittest.TestCase):
             turn.finish_rollback(self.rel)
 
     def test_stopped_committed_effect_accounting_without_source_does_not_enable_forward(self):
+        self.require_linux()
         with self.store.delivery() as turn:
             op = self.begin(turn)
             self.submit(turn, op)
@@ -268,6 +282,7 @@ class QuarantineTests(unittest.TestCase):
             self.assertEqual(self.store.status(self.rel).pending, op)
 
     def test_quarantine_contention_refuses_without_dispatch(self):
+        self.require_linux()
         with self.store.delivery() as turn:
             op = self.begin(turn)
             fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
@@ -282,6 +297,7 @@ class QuarantineTests(unittest.TestCase):
             self.assertIs(self.submit(turn, op), q.StageDispatch.SUBMITTED)
 
     def test_source_links_and_caps_refused_and_restart_plan_mutation(self):
+        self.require_linux()
         with self.store.delivery() as turn:
             op = self.begin(turn)
             plan = self.source / q._PLAN
@@ -315,7 +331,139 @@ class QuarantineTests(unittest.TestCase):
             plan.write_bytes(PLAN)
             self.assertIs(self.submit(turn, op), q.StageDispatch.NO_DISPATCH)
 
+    def test_legacy_committed_read_only_and_ambiguous_work_refused(self):
+        with self.store.delivery() as turn:
+            op = self.begin(turn)
+            entry = self.root / op.key
+            entry.mkdir(mode=0o700)
+            code, receipt = entry / q._CODE, entry / q._RECEIPT
+            code.write_bytes(CODE)
+            receipt.write_bytes(q._StageRequest(op, digest(CODE), digest(PLAN)).receipt())
+            for path in (code, receipt):
+                path.chmod(0o400)
+            entry.chmod(0o500)
+            identities = [(path.stat().st_ino, path.read_bytes()) for path in (code, receipt)]
+            work = self.root / ('.work-' + op.key)
+            work.mkdir(mode=0o700)
+            with patch.object(q, 'publish', side_effect=self.fail):
+                self.assertIs(self.submit(turn, op), q.StageDispatch.NO_DISPATCH)
+                self.assertTrue(self.store.status(self.rel).conflict)
+                self.assertEqual(self.store.status(self.rel).pending, op)
+                self.assertTrue(work.is_dir())
+                # Simulate the old ambiguity clearing independently; the new
+                # adapter itself never deletes or renames legacy work.
+                work.rename(self.path / 'preserved-work')
+                self.assertIs(turn.dispatch_receiver_stage(op, None, self.adapter), q.StageDispatch.NO_DISPATCH)
+            self.assertIsNone(self.store.status(self.rel).pending)
+            self.assertEqual([(path.stat().st_ino, path.read_bytes()) for path in (code, receipt)], identities)
+
+    def test_unsupported_host_cannot_write_but_can_reconcile_legacy(self):
+        with self.store.delivery() as turn:
+            op = self.begin(turn)
+            entry = self.root / op.key
+            with patch.object(sealed.sys, 'platform', 'darwin'):
+                with self.assertRaisesRegex(gate.Invalid, 'require Linux'):
+                    self.submit(turn, op)
+                self.assertFalse(tuple(self.root.iterdir()))
+                self.assertEqual(self.store.status(self.rel).pending, op)
+                entry.mkdir(mode=0o700)
+                code, receipt = entry / q._CODE, entry / q._RECEIPT
+                code.write_bytes(CODE)
+                receipt.write_bytes(q._StageRequest(op, digest(CODE), digest(PLAN)).receipt())
+                for path in (code, receipt):
+                    path.chmod(0o400)
+                entry.chmod(0o500)
+                self.assertIs(self.submit(turn, op), q.StageDispatch.NO_DISPATCH)
+                self.assertIsNone(self.store.status(self.rel).pending)
+
+    def test_legacy_work_with_foreign_lookalike_is_preserved_through_retry(self):
+        self.require_linux()
+        with self.store.delivery() as turn:
+            op = self.begin(turn)
+            work = self.root / ('.work-' + op.key)
+            work.mkdir(mode=0o700)
+            sentinel = work / q._CODE
+            sentinel.write_bytes(b'foreign bytes in expected legacy shape')
+            sentinel.chmod(0o600)
+            old = (sentinel.stat().st_ino, sentinel.read_bytes())
+            self.assertIs(self.submit(turn, op), q.StageDispatch.SUBMITTED)
+            self.assertIs(self.submit(turn, op), q.StageDispatch.NO_DISPATCH)
+            self.assertEqual((sentinel.stat().st_ino, sentinel.read_bytes()), old)
+            self.assertEqual({p.name for p in self.root.iterdir()}, {op.key, work.name})
+
+    def test_stopped_legacy_work_only_is_inert_and_not_removed(self):
+        with self.store.delivery() as turn:
+            op = self.begin(turn)
+            work = self.root / ('.work-' + op.key)
+            work.mkdir(mode=0o700)
+            (work / 'sentinel').write_bytes(b'unknown')
+            turn.fail(self.rel, HEX)
+            self.assertIs(turn.dispatch_receiver_stage(op, None, self.adapter), q.StageDispatch.NO_DISPATCH)
+            turn.finish_rollback(self.rel)
+            self.assertEqual((work / 'sentinel').read_bytes(), b'unknown')
+            self.assertEqual(tuple(self.root.iterdir()), (work,))
+
+    def test_link_never_clobbers_racing_foreign_slot(self):
+        self.require_linux()
+        with self.store.delivery() as turn:
+            op = self.begin(turn)
+            entry = self.root / op.key
+            link = os.link
+
+            def compete(*args, **kwargs):
+                entry.write_bytes(b'foreign bytes')
+                return link(*args, **kwargs)
+
+            with patch.object(os, 'link', side_effect=compete), self.assertRaises(FileExistsError):
+                self.submit(turn, op)
+            inode = entry.stat().st_ino
+            self.assertIs(self.submit(turn, op), q.StageDispatch.NO_DISPATCH)
+            self.assertTrue(self.store.status(self.rel).conflict)
+            self.assertEqual((entry.stat().st_ino, entry.read_bytes()), (inode, b'foreign bytes'))
+            self.assertEqual(tuple(self.root.iterdir()), (entry,))
+
+    def test_capacity_and_enospc_leave_no_named_work(self):
+        self.require_linux()
+        with self.store.delivery() as turn:
+            op = self.begin(turn)
+            with patch.object(q, '_RESERVE_BYTES', 1 << 80), self.assertRaisesRegex(gate.Invalid, 'capacity'):
+                self.submit(turn, op)
+            with patch.object(q, '_RESERVE_INODES', 1 << 80), self.assertRaisesRegex(gate.Invalid, 'capacity'):
+                self.submit(turn, op)
+            with patch.object(os, 'posix_fallocate', side_effect=OSError(errno.ENOSPC, 'synthetic allocation')):
+                with self.assertRaisesRegex(OSError, 'synthetic allocation'):
+                    self.submit(turn, op)
+            self.assertFalse(tuple(self.root.iterdir()))
+            self.assertEqual(self.store.status(self.rel).pending, op)
+            self.assertIs(self.submit(turn, op), q.StageDispatch.SUBMITTED)
+
+    def test_late_sync_failure_keeps_intent_and_same_slot_until_reverified(self):
+        self.require_linux()
+        sync = os.fsync
+
+        def fail_root_sync(fd):
+            if os.path.samestat(os.fstat(fd), self.root.stat()):
+                raise OSError(errno.EIO, 'synthetic late root sync')
+            return sync(fd)
+
+        with self.store.delivery() as turn:
+            op = self.begin(turn)
+            with patch.object(os, 'fsync', side_effect=fail_root_sync):
+                with self.assertRaisesRegex(OSError, 'late root sync'):
+                    self.submit(turn, op)
+            entry = self.root / op.key
+            original = (entry.stat().st_ino, entry.read_bytes())
+        with self.reopen().delivery() as turn, patch.object(q._LocalStage, 'submit', side_effect=self.fail):
+            with patch.object(os, 'fsync', side_effect=fail_root_sync):
+                with self.assertRaisesRegex(OSError, 'late root sync'):
+                    self.submit(turn, op)
+            self.assertEqual(self.store.status(self.rel).pending, op)
+            self.assertIs(self.submit(turn, op), q.StageDispatch.NO_DISPATCH)
+            self.assertIsNone(self.store.status(self.rel).pending)
+            self.assertEqual((entry.stat().st_ino, entry.read_bytes()), original)
+
     def test_process_death_before_and_after_commit_marker(self):
+        self.require_linux()
         with self.store.delivery() as turn:
             op = self.begin(turn)
         child = '''
@@ -326,12 +474,12 @@ from release.recovery import quarantine as q, state
 from release.versions import Version
 root, authority, calver, when = Path(sys.argv[1]), *sys.argv[2:]
 store = state.Store(root, repository_id=1, authority_id=authority, android=AndroidLedger(root/'android.sqlite3'))
-rename = os.rename
+link = os.link
 def interrupt(*args, **kwargs):
     if when == 'after':
-        rename(*args, **kwargs)
+        link(*args, **kwargs)
     os._exit(86)
-os.rename = interrupt
+os.link = interrupt
 with store.delivery() as turn:
     turn.dispatch_receiver_stage(turn.next_operation(Version.parse(calver)), root/'source',
                                  q.ReceiverQuarantine(root/'quarantine'))
@@ -340,7 +488,8 @@ with store.delivery() as turn:
             attempt = self.child(child, str(self.rel), when)
             self.assertEqual(attempt.returncode, 86, attempt.stderr)
             self.assertEqual(self.reopen().status(self.rel).pending, op)
-            self.assertEqual((self.root / op.key).is_dir(), when == 'after')
+            self.assertEqual((self.root / op.key).is_file(), when == 'after')
+            self.assertEqual(len(tuple(self.root.iterdir())), int(when == 'after'))
         with self.reopen().delivery() as turn, patch.object(q._LocalStage, 'submit', side_effect=self.fail):
             self.assertIs(self.submit(turn, op), q.StageDispatch.NO_DISPATCH)
             self.assertIsNone(self.store.status(self.rel).pending)
