@@ -11,6 +11,9 @@ use std::{
 pub const SERVICE: &str = "_googlecast._tcp.local.";
 const MAX_LABEL_BYTES: usize = 63;
 
+mod records;
+pub use records::{Batch, Host, Instance, Record, RecordData, RecordDiscovery};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Interface {
     index: NonZeroU32,
