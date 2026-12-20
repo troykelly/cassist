@@ -761,7 +761,7 @@ fn exercise_production_supervisor(isolated: bool) {
         }
     }
 
-    fn until<T>(mut probe: impl FnMut() -> Option<T>) -> T {
+    fn until<T>(stage: &str, mut probe: impl FnMut() -> Option<T>) -> T {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Some(value) = probe() {
@@ -769,7 +769,7 @@ fn exercise_production_supervisor(isolated: bool) {
             }
             assert!(
                 Instant::now() < deadline,
-                "synthetic owner deadline expired"
+                "synthetic owner deadline expired: {stage}"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -819,32 +819,50 @@ fn exercise_production_supervisor(isolated: bool) {
         )
         .unwrap();
     };
+    let retire = |provider: &mut UnixStream, stage| match provider.read(&mut [0]) {
+        Ok(0) => {}
+        Ok(_) => panic!("unexpected credential reply: {stage}"),
+        Err(error) => panic!("credential retirement: {stage}: {:?}", error.kind()),
+    };
 
     // Missing/linked profiles and a provider that never sends write EOF must
     // fail and retire the protected connection without a listener.
     let alias = dir.0.join("aliased.casl");
     std::os::unix::fs::symlink(&path, &alias).unwrap();
-    for profile in [&dir.0.join("missing.casl"), &alias, &path] {
+    for (stage, profile) in [
+        ("refuse missing profile", &dir.0.join("missing.casl")),
+        ("refuse linked profile", &alias),
+        ("refuse credential without EOF", &path),
+    ] {
         let (mut child, mut provider) = start(profile);
-        assert!(!until(|| child.0.try_wait().unwrap()).success());
-        assert_eq!(provider.read(&mut [0]).unwrap(), 0);
+        assert!(!until(stage, || child.0.try_wait().unwrap()).success());
+        retire(&mut provider, stage);
     }
 
-    // Once handlers are installed, cancellation during a live credential
-    // read is an orderly stop, and both directions of the socket are retired.
+    // Cancellation after handler installation but before credential
+    // completion is orderly and retires both directions of the socket.
     let (mut pending, mut provider) = start(&path);
     let status_path = format!("/proc/{}/status", pending.0.id());
-    until(|| {
+    let ready = [Signal::SIGTERM, Signal::SIGINT, Signal::SIGCHLD]
+        .into_iter()
+        .fold(0_u64, |bits, sig| bits | (1 << (sig as u32 - 1)));
+    until("install supervisor signal handlers", || {
+        if let Some(status) = pending.0.try_wait().unwrap() {
+            panic!("supervisor exited before cancellation: {status:?}");
+        }
         let status = fs::read_to_string(&status_path).unwrap();
         let caught = status
             .lines()
             .find_map(|line| line.strip_prefix("SigCgt:"))?;
         let caught = u64::from_str_radix(caught.trim(), 16).unwrap();
-        (caught & (1 << (Signal::SIGTERM as u32 - 1)) != 0).then_some(())
+        (caught & ready == ready).then_some(())
     });
     signal_pid(&pending, Signal::SIGTERM);
-    assert!(until(|| pending.0.try_wait().unwrap()).success());
-    assert_eq!(provider.read(&mut [0]).unwrap(), 0);
+    let status = until("cancel incomplete credential", || {
+        pending.0.try_wait().unwrap()
+    });
+    assert!(status.success(), "credential cancellation: {status:?}");
+    retire(&mut provider, "cancel incomplete credential");
 
     let mut reservation = Some(claim.bind());
     let stops = [Signal::SIGTERM, Signal::SIGINT, Signal::SIGKILL];
@@ -853,12 +871,21 @@ fn exercise_production_supervisor(isolated: bool) {
         let (mut process, mut provider) = start(&path);
         provider.write_all(key.secret_der()).unwrap();
         provider.shutdown(Shutdown::Write).unwrap();
-        assert_eq!(provider.read(&mut [0]).unwrap(), 0);
-        let mut connection = until(|| match peer.peer("127.0.0.1", &pin) {
-            Ok(tls) => Some(tls),
-            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => None,
-            Err(error) => panic!("synthetic pinned TLS: {:?}", error.kind()),
+        retire(&mut provider, "provider EOF before child activation");
+        let mut connection = until(&format!("pinned TLS before {stop:?}"), || {
+            if let Some(status) = process.0.try_wait().unwrap() {
+                panic!("supervisor exited before pinned TLS: {status:?}");
+            }
+            match peer.peer("127.0.0.1", &pin) {
+                Ok(tls) => Some(tls),
+                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => None,
+                Err(error) => panic!("synthetic pinned TLS: {:?}", error.kind()),
+            }
         });
+        match TcpListener::bind(address) {
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}
+            _ => panic!("duplicate bind while the pinned TLS listener is live"),
+        }
         let orphan = (stop == Signal::SIGKILL).then(|| {
             let pid = process.0.id();
             let list = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap();
@@ -868,7 +895,9 @@ fn exercise_production_supervisor(isolated: bool) {
             Pid::from_raw(pid)
         });
         signal_pid(&process, stop);
-        let status = until(|| process.0.try_wait().unwrap());
+        let status = until(&format!("supervisor exit after {stop:?}"), || {
+            process.0.try_wait().unwrap()
+        });
         assert_eq!(status.success(), stop != Signal::SIGKILL);
         assert!(match connection.read(&mut [0]) {
             Ok(0) => true,
@@ -878,25 +907,31 @@ fn exercise_production_supervisor(isolated: bool) {
             ),
             _ => false,
         });
+        drop(connection);
         if let Some(pid) = orphan {
             use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
-            let status = until(|| match waitpid(pid, Some(WaitPidFlag::WNOHANG)).unwrap() {
-                WaitStatus::StillAlive => None,
-                status => Some(status),
+            let status = until("reap adopted engine", || {
+                match waitpid(pid, Some(WaitPidFlag::WNOHANG)).unwrap() {
+                    WaitStatus::StillAlive => None,
+                    status => Some(status),
+                }
             });
             assert!(matches!(status, WaitStatus::Exited(child, _) if child == pid));
         }
-        reservation = Some(until(|| {
-            let _guard = handoff_guard();
-            match TcpListener::bind(address) {
-                Ok(listener) => Some(Reservation {
-                    port: Arc::clone(&port),
-                    listener: Some(listener),
-                }),
-                Err(error) if error.kind() == io::ErrorKind::AddrInUse => None,
-                Err(error) => panic!("synthetic rebind: {:?}", error.kind()),
-            }
-        }));
+        reservation = Some(until(
+            &format!("rebind owned address after {stop:?}"),
+            || {
+                let _guard = handoff_guard();
+                match TcpListener::bind(address) {
+                    Ok(listener) => Some(Reservation {
+                        port: Arc::clone(&port),
+                        listener: Some(listener),
+                    }),
+                    Err(error) if error.kind() == io::ErrorKind::AddrInUse => None,
+                    Err(error) => panic!("synthetic rebind: {:?}", error.kind()),
+                }
+            },
+        ));
     }
 }
 
