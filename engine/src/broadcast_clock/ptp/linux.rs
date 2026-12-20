@@ -1,9 +1,6 @@
 //! Negative-only metadata preflight and separate raw descriptor sampling.
 //! Neither operation opens a clock device, changes settings or grants lock.
 
-// No production caller until a reviewed trusted descriptor provisioner exists.
-#[allow(dead_code, reason = "private collector is not wired to any runtime")]
-mod association;
 pub mod sample;
 
 use super::Source;

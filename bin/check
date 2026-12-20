@@ -110,3 +110,26 @@ for test_name in actual_presentation_is_intersection_not_render_or_fastest_sink 
 done
 cargo test --locked --offline --workspace
 cargo test --locked --offline --workspace --release
+
+# An excluded fixture workspace tests the actual private acquisition source.
+# Keep its dev features out of the engine's production and integration graph.
+fixture=tools/phc-association-fixture/Cargo.toml
+cargo fmt --manifest-path "$fixture" -- --check
+if [[ $(uname -s) == Linux ]]; then
+  cargo clippy --locked --offline --manifest-path "$fixture" --all-targets -- -D warnings
+  fixture_discovered=$(cargo test --locked --offline --manifest-path "$fixture" -- --list)
+  fixture_ignored=$(cargo test --locked --offline --manifest-path "$fixture" -- --list --ignored)
+  for test_name in strict_reply_binding_structure_and_selectors \
+    sub_microsecond_budget_cannot_disable_socket_deadline \
+    transaction_get_only_bounded_without_retry \
+    sender_and_deadline_checked_on_each_get \
+    ctrl_reply_proves_exact_family_and_structure; do
+    line=$'\n'"association::tests::$test_name: test"$'\n'
+    if [[ $'\n'"$fixture_discovered"$'\n' != *"$line"* || $'\n'"$fixture_ignored"$'\n' == *"$line"* ]]; then
+      printf 'Missing or ignored required PHC association test: %s\n' "$test_name" >&2
+      exit 1
+    fi
+  done
+  cargo test --locked --offline --manifest-path "$fixture"
+  cargo test --locked --offline --manifest-path "$fixture" --release
+fi

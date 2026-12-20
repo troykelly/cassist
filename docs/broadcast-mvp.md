@@ -118,15 +118,16 @@ denied permissions and incompatible switches with explicit unavailable status.
   single provisioned physical interface. The latter is upstream Linux 6.14+
   and driver-dependent (Raspberry Pi's 6.12 branch lacks it; 6.18 includes it).
   An unsupported query is not a reason to substitute capabilities for active
-  configuration. The internal reader does not provision or discover sockets
-  or devices. It requires an exclusive kernel-connected generic netlink
-  unicast descriptor, a provisioned ethtool family ID and no subscribed
-  groups. The current safe adapter cannot verify per-datagram sender addresses;
-  message sequence and header PID are not proof of origin. A matched PHC index
-  is a bounded observation only, not continuity, PHC file identity, clock
+  configuration. The test-only acquisition owner creates a fresh generic
+  netlink unicast socket and resolves the ethtool family on that socket before
+  the two GETs. It checks the actual sender address of every received datagram,
+  not the header PID. No host query is exercised in the synthetic fixtures.
+  All replies must match the explicit interface selection and one bounded
+  transaction; controller discovery does not enumerate devices. A matched PHC
+  index is a bounded observation only, not continuity, PHC file identity, clock
   discipline, traceability or a programme frame latch. No broadcast runtime
-  consumes it. Any future use needs independently verified sender provenance,
-  loss handling and an expiry fence independent of blocked driver I/O.
+  consumes it. Any future use needs an authorized route owner, verified PHC
+  descriptor identity, loss handling and an independent expiry fence.
 - Exercise Intel and Apple silicon macOS natively. Verify actual Ethernet adapter,
   OS AVB facilities, clock visibility, permissions and access to the required
   stream roles. [Apple framework availability](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/OSX_Technology_Overview/MediaLayer/MediaLayer.html)
