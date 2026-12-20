@@ -35,9 +35,55 @@ TXT data, hostnames or other services. The platform integration must:
   do not silently drop an unbounded backlog. If an adapter cannot supply source
   order, scoped addresses or remaining TTL, it cannot fulfill this input contract.
 
-The cache does not implement the underlying resolver. A live Linux/macOS
-resolver binding, its dependency and license review, integration and hardware
-validation are separate work. No fallback to undocumented Cast protocols.
+The cache does not implement a complete resolver. For a raw-codec integration,
+`RecordDiscovery` owns the cache and converts typed, bounded observations into
+its existing events; it has no production ingress today. An independently
+qualified resolver that already produces compliant snapshots can use `Event`
+directly. A live Linux/macOS binding, wire decoder, approved interface selection,
+query/refresh lifecycle, dependency and licence review, and hardware validation
+are separate work. No fallback to undocumented Cast protocols.
+
+## Typed record lifetime synthesis
+
+The future decoder must validate DNS framing, class and exact service suffix
+before projecting IN PTR, SRV and A/AAAA records. It provides complete batches in
+contiguous source order on each open interface epoch; receipt time is local,
+monotonic provenance, not authority derived from a DNS field. No late batch can
+move time behind a prior read or observation. The owner closes the epoch on
+detected loss. The adapter also closes it on missing sequence, capacity loss,
+invalid batch or publication failure rather than offering a partial path.
+It does not claim to detect all multicast packet loss.
+
+Lifetimes follow [RFC 6762 §10.1–2](https://www.rfc-editor.org/rfc/rfc6762.html#section-10.1):
+a positive observation sets an expiry from its receipt stamp, capped at 4,500
+seconds. A goodbye only shortens the exact existing record to at most one second;
+a matching positive refresh can rescue it. Unique cache-flush records shorten
+omitted siblings more than one second old to at most one second. Positive
+siblings in the same batch and records heard at most one second earlier are
+protected. Shared PTR does not flush its siblings. Unrepresentable positive
+deadlines invalidate the epoch; grace never extends a representable expiry.
+No query scheduling or refresh traffic is implemented.
+
+Publication joins PTR, a single usable SRV, and all usable distinct A/AAAA for its
+local target on the **same interface**. Conflicting SRV, a root or non-local
+target, a zero port, or more than eight usable addresses withhold the path rather
+than pick a subset. The absolute deadline is the earliest contributing expiry;
+read-time reconciliation may replace the set but never renew a record. At the
+advertised deadline the existing cache expires the old presence first, so a
+surviving complete subset has a **new** presence token. This conservative reset
+does not prove the device disconnected. A read after a gap cannot revive the old
+token. No records confer routing authority, group classification or device identity.
+
+The adapter caps input at 64 typed records per batch, 256 retained record slots
+per link and 1,024 retained slots globally, including spare capacity. It keeps
+compact instance labels and one canonical bounded hostname per host-bearing
+record, never a packet, TXT, or a second retained path cache. It groups typed
+records in per-link sorted storage, using group lookups instead of repeated
+cross-product scans. Reconciliation scans raw records only for the dirty or
+due links; idle reads check deadlines and the existing cache without scheduling
+work. Bounded reusable scratch keeps only the current batch and reconciliation.
+Publishing a change still uses the existing cache's bounded linear path scan
+per event (at most 256 paths); this is separate from the grouped join cost.
 
 ## Identity, bounds and capabilities
 
@@ -81,6 +127,10 @@ Tests use reserved documentation addresses and a fake monotonic clock. They
 cover identity, deduplication, replacement, TTL, delayed events, time order,
 withdrawal and rejoin, interface loss, classification, invalid inputs and
 capacity. Run `cargo test --locked --offline -p cassist-engine --test cast_discovery`.
+Typed lifetime tests are unit tests under `cast_discovery::records::tests`; they
+cover batch admission, exact grace and contributor deadlines, conflicting data,
+per-link scope and capacity, and representation sizes. Size/operation bounds and
+synthetic tests do not qualify latency, packet decode cost or constrained ARM64.
 The ignored `discovery_cost_probe` checks a synthetic full-cache refresh and
 expiry workload, not a physical network or receiver. No test demonstrates
 hardware sync, actual browse latency, supported group discovery or playback.
