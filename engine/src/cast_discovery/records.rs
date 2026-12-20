@@ -143,6 +143,8 @@ impl Record {
 
 /// Atomic typed observation. Time and sequence come from the serialized local
 /// ingress, not DNS. Number admitted observations contiguously from one.
+/// An admitted observation consumes its sequence even if no records are of
+/// current interest. Reject untrusted malformed packets before this boundary.
 pub struct Batch<'a> {
     pub interface: Interface,
     pub sequence: u64,
@@ -296,6 +298,15 @@ impl RecordDiscovery {
             .sum();
         let link = &mut self.links[index];
         link.sequence = sequence;
+        if !self.incoming.is_empty() {
+            let selected = link.interest(&self.incoming).1;
+            let mut i = 0;
+            self.incoming.retain(|_| {
+                let keep = selected[i];
+                i += 1;
+                keep
+            });
+        }
         let dirty = link.apply(now, &self.incoming, other_slots)?;
         if dirty || expired {
             self.publish(index)?;
@@ -329,6 +340,7 @@ impl RecordDiscovery {
             let link = &mut self.links[index];
             if link.next.is_some_and(|next| next <= now) {
                 link.records.retain(|record| record.expires > now);
+                link.prune_orphans();
                 link.update_next();
                 if Some(link.interface) == incoming {
                     expired_incoming = true;
@@ -415,6 +427,92 @@ impl RecordDiscovery {
 }
 
 impl LinkRecords {
+    // Existing records are strictly live at the observation stamp. Determine
+    // interest in unordered positive input plus that retained ancestry. Only
+    // compact selection bits and borrowed target keys are temporary storage.
+    fn interest(
+        &self,
+        incoming: &[Record],
+    ) -> (
+        [bool; RecordDiscovery::MAX_LINK_RECORDS],
+        [bool; RecordDiscovery::MAX_BATCH],
+    ) {
+        let mut retained = [false; RecordDiscovery::MAX_LINK_RECORDS];
+        let mut selected = [false; RecordDiscovery::MAX_BATCH];
+        let mut hosts = [None; RecordDiscovery::MAX_LINK_RECORDS + RecordDiscovery::MAX_BATCH];
+        let mut count = 0;
+        let has_ptr = |instance: &Instance| {
+            let cmp = |data: &RecordData| match data {
+                RecordData::Ptr(label) => label.cmp(instance),
+                _ => Ordering::Greater,
+            };
+            self.records.binary_search_by(|old| cmp(&old.data)).is_ok()
+                || incoming
+                    .binary_search_by(|new| cmp(&new.data))
+                    .is_ok_and(|i| incoming[i].ttl_seconds != 0)
+        };
+        for (i, old) in self.records.iter().enumerate() {
+            match &old.data {
+                RecordData::Ptr(_) => retained[i] = true,
+                RecordData::Srv { instance, .. } if has_ptr(instance) => {
+                    retained[i] = true;
+                    if let Some(host) = eligible_host(&old.data) {
+                        hosts[count] = Some(host);
+                        count += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (i, new) in incoming.iter().enumerate() {
+            if new.ttl_seconds == 0 {
+                continue;
+            }
+            match &new.data {
+                RecordData::Ptr(_) => selected[i] = true,
+                RecordData::Srv { instance, .. } if has_ptr(instance) => {
+                    selected[i] = true;
+                    if let Some(host) = eligible_host(&new.data) {
+                        hosts[count] = Some(host);
+                        count += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let hosts = &mut hosts[..count];
+        hosts.sort_unstable();
+        for (i, old) in self.records.iter().enumerate() {
+            if let RecordData::Address { host, .. } = &old.data {
+                retained[i] = hosts.binary_search(&Some(host)).is_ok();
+            }
+        }
+        for (i, new) in incoming.iter().enumerate() {
+            if new.ttl_seconds == 0 {
+                // Goodbyes only affect exact previously retained records.
+                selected[i] = self
+                    .records
+                    .binary_search_by(|old| old.data.cmp(&new.data))
+                    .is_ok_and(|old| retained[old]);
+            } else if let RecordData::Address { host, address } = &new.data {
+                selected[i] = usable(*address) && hosts.binary_search(&Some(host)).is_ok();
+            }
+        }
+        (retained, selected)
+    }
+
+    fn prune_orphans(&mut self) {
+        // Exclude new parents here: a parent arriving at the old parent's
+        // deadline must not revive children that lost their last reference.
+        let (retained, _) = self.interest(&[]);
+        let mut i = 0;
+        self.records.retain(|_| {
+            let keep = retained[i];
+            i += 1;
+            keep
+        });
+    }
+
     fn update_next(&mut self) {
         self.next = self.records.iter().map(|record| record.expires).min();
         if self.records.is_empty() {
@@ -483,12 +581,10 @@ impl LinkRecords {
         incoming: &[Record],
         other_slots: usize,
     ) -> Result<bool, Error> {
-        let is_usable = |data: &RecordData| !matches!(data, RecordData::Address { host, address } if !host.local || !usable(*address));
         let additions = incoming
             .iter()
             .filter(|record| {
                 record.ttl_seconds != 0
-                    && is_usable(&record.data)
                     && self
                         .records
                         .binary_search_by(|old| old.data.cmp(&record.data))
@@ -558,7 +654,6 @@ impl LinkRecords {
         let old_len = self.records.len();
         for record in incoming {
             if record.ttl_seconds != 0
-                && is_usable(&record.data)
                 && self.records[..old_len]
                     .binary_search_by(|old| old.data.cmp(&record.data))
                     .is_err()
@@ -573,6 +668,10 @@ impl LinkRecords {
         if additions != 0 {
             self.records.sort_unstable_by(Timed::compare_data);
         }
+        // Selection establishes ancestry before applying. A positive record
+        // or a goodbye/flush that shortens a strictly live record leaves its
+        // expiry strictly after now, so no selected parent vanishes here.
+        // Expiry prunes orphan ancestry before any subsequent publication.
         self.update_next();
         Ok(dirty || additions != 0)
     }
@@ -597,6 +696,17 @@ impl LinkRecords {
                 change,
             },
         )
+    }
+}
+
+fn eligible_host(data: &RecordData) -> Option<&Host> {
+    match data {
+        RecordData::Srv {
+            port,
+            target: Some(host),
+            ..
+        } if *port != 0 && host.local => Some(host),
+        _ => None,
     }
 }
 
@@ -695,6 +805,15 @@ mod tests {
         ingest(&mut cache, b, 1, sec(0), &service()).unwrap();
         assert_eq!(cache.paths(sec(1)).unwrap().count(), 0);
         ingest(&mut cache, a, 2, sec(2), &service()).unwrap();
+        assert_eq!(cache.paths(sec(2)).unwrap().count(), 0);
+        ingest(
+            &mut cache,
+            a,
+            3,
+            sec(2),
+            &[addr(1, 8, false), rr(v6.data, 38, false)],
+        )
+        .unwrap();
         ingest(&mut cache, b, 2, sec(3), &[v6]).unwrap();
         let old_a = {
             let mut paths = cache.paths(sec(9)).unwrap();
@@ -753,6 +872,101 @@ mod tests {
         assert_eq!(cache.paths(sec(5)).unwrap().next().unwrap().presence(), old);
         ingest(&mut cache, link, 6, sec(6), &[addr(1, 0, false)]).unwrap();
         assert_eq!(cache.paths(sec(7)).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn last_ptr_grace_can_be_rescued_but_reappearance_cannot_revive_children() {
+        let mut cache = RecordDiscovery::default();
+        let link = interface(&mut cache, 1);
+        let [ptr, srv] = service();
+        // Orphan SRV cannot arm address interest, regardless of input order.
+        ingest(&mut cache, link, 1, sec(0), &[addr(1, 40, false), srv]).unwrap();
+        assert!(cache.links[0].records.is_empty());
+        ingest(&mut cache, link, 2, sec(1), &[addr(1, 40, false), srv, ptr]).unwrap();
+        let before = cache.paths(sec(1)).unwrap().next().unwrap().presence();
+        let goodbye = rr(ptr.data, 0, false);
+        ingest(&mut cache, link, 3, sec(2), &[goodbye]).unwrap();
+        ingest(
+            &mut cache,
+            link,
+            4,
+            sec(3) - Duration::from_nanos(1),
+            &[ptr],
+        )
+        .unwrap();
+        assert_eq!(
+            cache.paths(sec(3)).unwrap().next().unwrap().presence(),
+            before
+        );
+        ingest(&mut cache, link, 5, sec(4), &[goodbye]).unwrap();
+        ingest(&mut cache, link, 6, sec(5), &[ptr, srv]).unwrap();
+        assert_eq!(cache.paths(sec(5)).unwrap().count(), 0);
+        assert_eq!(cache.links[0].records.len(), 2);
+        ingest(&mut cache, link, 7, sec(5), &[addr(2, 40, false)]).unwrap();
+        let new = cache.paths(sec(5)).unwrap().next().unwrap();
+        assert_ne!(new.presence(), before);
+        assert_eq!(new.addresses(), &[IpAddr::from([192, 0, 2, 2])]);
+    }
+
+    #[test]
+    fn hosts_survive_shared_refs_but_not_the_last_srv_flush_deadline() {
+        let mut cache = RecordDiscovery::default();
+        let link = interface(&mut cache, 1);
+        let other = interface(&mut cache, 2);
+        let [ptr, srv] = service();
+        let second = Instance::new("second").unwrap();
+        let second_ptr = rr(RecordData::Ptr(second), 40, false);
+        let second_srv = rr(
+            RecordData::Srv {
+                instance: second,
+                priority: 0,
+                weight: 0,
+                port: 8009,
+                target: Some(host()),
+            },
+            40,
+            false,
+        );
+        let replacement = rr(
+            RecordData::Srv {
+                instance: second,
+                priority: 0,
+                weight: 0,
+                port: 8009,
+                target: Some(Host::new(&[b"replacement", b"local"]).unwrap()),
+            },
+            40,
+            true,
+        );
+        ingest(
+            &mut cache,
+            link,
+            1,
+            sec(0),
+            &[ptr, srv, second_ptr, second_srv, addr(1, 40, false)],
+        )
+        .unwrap();
+        ingest(
+            &mut cache,
+            other,
+            1,
+            sec(0),
+            &[ptr, srv, addr(2, 40, false)],
+        )
+        .unwrap();
+        ingest(&mut cache, link, 2, sec(2), &[rr(ptr.data, 0, false)]).unwrap();
+        assert_eq!(cache.paths(sec(3)).unwrap().count(), 2);
+        ingest(&mut cache, link, 3, sec(4), &[replacement]).unwrap();
+        assert!(cache.links[0]
+            .records
+            .iter()
+            .any(|r| r.data == addr(1, 0, false).data));
+        ingest(&mut cache, link, 4, sec(5), &[ptr, srv]).unwrap();
+        let mut paths = cache.paths(sec(5)).unwrap();
+        let path = paths.next().unwrap();
+        assert_eq!(path.interface(), other);
+        assert_eq!(path.addresses(), &[IpAddr::from([192, 0, 2, 2])]);
+        assert!(paths.next().is_none());
     }
 
     #[test]
@@ -820,7 +1034,19 @@ mod tests {
         let mut cache = RecordDiscovery::default();
         let link = interface(&mut cache, 1);
         let start = Duration::MAX - sec(1);
-        ingest(&mut cache, link, 1, start, &[addr(1, 1, false)]).unwrap();
+        let [ptr, srv] = service();
+        ingest(
+            &mut cache,
+            link,
+            1,
+            start,
+            &[
+                addr(1, 1, false),
+                rr(srv.data, 1, false),
+                rr(ptr.data, 1, false),
+            ],
+        )
+        .unwrap();
         let later = start + Duration::from_nanos(1);
         ingest(&mut cache, link, 2, later, &[addr(1, 0, true)]).unwrap();
         assert_eq!(cache.links[0].next, Some(Duration::MAX));
@@ -935,6 +1161,14 @@ mod tests {
         assert!(cache.links.iter().all(|link| link.interface != busy[3]));
         let used: usize = cache.links.iter().map(|link| link.records.capacity()).sum();
         assert_eq!(used, 3 * RecordDiscovery::MAX_LINK_RECORDS + 4);
+        let unselected: Vec<_> = (1..=RecordDiscovery::MAX_BATCH)
+            .map(|n| addr(n as u8, 60, true))
+            .collect();
+        ingest(&mut cache, busy[0], 5, sec(2), &unselected).unwrap();
+        assert_eq!(
+            cache.links[1].records.len(),
+            RecordDiscovery::MAX_LINK_RECORDS
+        );
         let raw_bytes = used * size_of::<Timed>();
         let scratch_bytes = cache.incoming.capacity() * size_of::<Record>()
             + cache.snapshots.capacity() * size_of::<Snapshot>()
@@ -951,7 +1185,7 @@ mod tests {
         ingest(
             &mut cache,
             busy[0],
-            5,
+            6,
             sec(2),
             &[duplicate; RecordDiscovery::MAX_BATCH],
         )

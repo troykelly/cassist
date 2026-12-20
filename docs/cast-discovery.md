@@ -53,6 +53,9 @@ move time behind a prior read or observation. The owner closes the epoch on
 detected loss. The adapter also closes it on missing sequence, capacity loss,
 invalid batch or publication failure rather than offering a partial path.
 It does not claim to detect all multicast packet loss.
+Reject malformed wire input before assigning a typed sequence; that is not
+local observation loss. Once the owner admits a typed observation it consumes
+its sequence even if its records do not match current interest.
 
 Lifetimes follow [RFC 6762 §10.1–2](https://www.rfc-editor.org/rfc/rfc6762.html#section-10.1):
 a positive observation sets an expiry from its receipt stamp, capped at 4,500
@@ -63,6 +66,17 @@ siblings in the same batch and records heard at most one second earlier are
 protected. Shared PTR does not flush its siblings. Unrepresentable positive
 deadlines invalidate the epoch; grace never extends a representable expiry.
 No query scheduling or refresh traffic is implemented.
+
+Record interest is scoped to the same interface. Retain SRV only for an instance
+with live Cast PTR evidence; retain usable A/AAAA only for a host referenced by
+a live local, nonzero-port SRV of such an instance. A single batch can establish
+all three kinds of interest in any wire order. Orphan observations are discarded
+and do not act as withdrawals. On expiry, prune dependents after the last live
+reference ends, before admitting new parents at that stamp: a refreshed parent
+can rescue children during grace, but its reappearance at the deadline cannot
+resurrect them. Shared targets keep their addresses across expiry of one
+reference while another qualifies. This intentionally does not cache SRV or
+addresses before their parents; a later ingress must obtain missing answers.
 
 Publication joins PTR, a single usable SRV, and all usable distinct A/AAAA for its
 local target on the **same interface**. Conflicting SRV, a root or non-local
@@ -81,7 +95,9 @@ record, never a packet, TXT, or a second retained path cache. It groups typed
 records in per-link sorted storage, using group lookups instead of repeated
 cross-product scans. Reconciliation scans raw records only for the dirty or
 due links; idle reads check deadlines and the existing cache without scheduling
-work. Bounded reusable scratch keeps only the current batch and reconciliation.
+work. Bounded reusable scratch keeps only the current batch and reconciliation;
+interest selection uses at most 320 temporary borrowed host keys plus selection
+flags, not copied hostnames or another retained index.
 Publishing a change still uses the existing cache's bounded linear path scan
 per event (at most 256 paths); this is separate from the grouped join cost.
 
