@@ -451,6 +451,49 @@ class LocalClientTest(unittest.IsolatedAsyncioTestCase):
         self.store.record = client.Credentials(client._origin(origin), client._b64(self.pin, 32), TOKEN, INSTANCE, 4_000_000_000)
         return await client.verify_capabilities("opaque-fixture-handle", self.store)
 
+    async def test_pinned_upgrade_401_requires_reauthentication_without_retry(self):
+        handle = "opaque-fixture-handle"
+        finished = asyncio.get_running_loop().create_future()
+
+        async def deny(reader, writer):
+            wire = WSConnection(ConnectionType.SERVER)
+            wire.receive_data(await reader.readuntil(b"\r\n\r\n"))
+            self.received.extend(wire.events())
+            body = b'{"type":"/problems/unauthenticated","title":"Unauthenticated","status":401}'
+            writer.write(
+                b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nCache-Control: no-store\r\n"
+                b"Content-Type: application/problem+json\r\nContent-Length: "
+                + str(len(body)).encode("ascii")
+                + b'\r\nWWW-Authenticate: Bearer realm="cassist-local"\r\n\r\n' + body,
+            )
+            await writer.drain()
+            # Do not close from the server first: observe whether the client
+            # writes application bytes before it retires the denied socket.
+            finished.set_result(await reader.read(1))
+
+        origin = client._origin(await self.serve(deny))
+        pin = client._b64(self.pin, 32)
+        record = client.Credentials(origin, pin, TOKEN, INSTANCE, 4_000_000_000)
+        self.store.record = record
+        with (
+            patch.object(client, "open_pinned", wraps=client.open_pinned) as dial,
+            patch.object(self.store, "load", wraps=self.store.load) as load,
+            patch.object(self.store, "save", wraps=self.store.save) as save,
+            self.assertRaises(client.ReauthenticationRequired) as failure,
+        ):
+            await client.verify_capabilities(handle, self.store)
+
+        self.assertIs(type(failure.exception), client.ReauthenticationRequired)
+        dial.assert_awaited_once_with(origin, pin)
+        load.assert_awaited_once_with(handle)
+        save.assert_not_awaited()
+        self.assertIs(self.store.record, record)
+        self.assertEqual(await asyncio.wait_for(finished, 2), b"")
+        request, = self.received
+        self.assertIsInstance(request, events.Request)
+        self.assertEqual((request.target, request.subprotocols), ("/v1/app", ["cassist.app.v1"]))
+        self.assertTrue(dict(request.extra_headers).get(b"authorization") == f"Bearer {TOKEN}".encode("ascii"))
+
     async def test_capability_success_uses_exact_negotiation_and_single_request(self):
         result = {"type": "result", "id": 1, "body": {
             "engineInstance": INSTANCE, "permission": "read", "targetSetIds": ["fixture-target"],
