@@ -49,7 +49,8 @@ no arguments and only the existing child bootstrap pipes. Argument-free
 foreground mode remains unchanged; macOS does not accept `--supervise`.
 
 The caller supplies only descriptors 0, 1 and 2 and leaves SIGINT, SIGTERM and
-SIGCHLD unblocked. Descriptor 0 is the exclusive connected endpoint of an
+SIGCHLD unblocked. The adapter checks the descriptors presented at entry;
+it cannot attest the caller's pre-exec state. Descriptor 0 is the exclusive connected endpoint of an
 unnamed Unix stream socket pair. The provider writes one 1–8192-byte PKCS#8
 key and shuts down its write half; the reader makes a single bounded read to
 EOF with a two-second deadline and retires the connection in both directions.

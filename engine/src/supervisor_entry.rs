@@ -30,6 +30,9 @@ fn invalid() -> io::Error {
 // This entry point is single-threaded before it creates a runtime. The scan
 // sees its own read_dir fd; after dropping the iterator that fd must be gone.
 fn check_inherited_fds_except(owned: RawFd) -> io::Result<()> {
+    if owned <= 2 {
+        return Err(invalid());
+    }
     let path = Path::new("/proc/self/fd");
     let mut extra = None;
     for entry in fs::read_dir(path)? {
@@ -213,4 +216,15 @@ async fn run_inner(path: &Path, input: Input) -> io::Result<()> {
         }
     }
     stop_child(&mut running, &mut child).await
+}
+
+#[cfg(test)]
+#[test]
+fn duplicate_must_not_fill_a_missing_standard_descriptor() {
+    for fd in 0..=2 {
+        assert_eq!(
+            check_inherited_fds_except(fd).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 }
