@@ -201,8 +201,7 @@ fn instance(name: &ParsedName<&[u8]>) -> Option<Instance> {
 
 fn host(name: &ParsedName<&[u8]>) -> Result<Option<Host>, ()> {
     let mut labels = [&[][..]; MAX_LABELS];
-    let mut len = 0;
-    for label in name.iter() {
+    for (len, label) in name.iter().enumerate() {
         let label = label.as_slice();
         if label.is_empty() {
             return if len == 0 {
@@ -212,7 +211,6 @@ fn host(name: &ParsedName<&[u8]>) -> Result<Option<Host>, ()> {
             };
         }
         *labels.get_mut(len).ok_or(())? = label;
-        len += 1;
     }
     Err(())
 }
