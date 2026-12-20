@@ -148,6 +148,19 @@ test('qualified recovery can own both exact pair routes without registering a se
   assert.deepEqual([...disabled.authCalls,...f.authCalls,...late.authCalls],[]);
 });
 
+test('leased mode is not a route or a caller-supplied port selection',async()=>{
+  const port=new Proxy({},{get(){assert.fail('unbranded leased port read');}});
+  for (const leaseOwner of [null,{},Object.freeze(Object.create(null))]) {
+    const attempt={...config,localQualification:true,pairActions:true,leaseOwner};
+    assert.throws(()=>bindPortalRawRecovery(attempt,port,()=>assert.fail('installed fake owner')),TypeError);
+    assert.equal(bindPortalRawRecovery({...attempt,localQualification:false},port,()=>assert.fail('installed')),undefined);
+  }
+  for (const f of [setup(),setup({effective:true}),setup({bootstrap:true}),pairSetup({unified:true})]) {
+    const path='/_auth/bootstrap';
+    assert.equal((await f.handle(request(path,'POST',{origin}),path)).status,404);
+  }
+});
+
 test('raw pair actions reject aliases, absent or malformed pair and nonempty form before ports',async()=>{
   const f=pairSetup(),path='/_auth/logout',headers={origin,cookie:pairJar};
   for(const [r,target] of [

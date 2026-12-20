@@ -2,7 +2,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { bindLoginReplay, bindLoginRecoveryReplay, replaySchema, reclaimSql, burnSql, recoveryBurnSql } from './login-replay.mjs';
+import { bindLoginReplay, bindLoginRecoveryReplay, replaySchema, reclaimSql, burnSql, recoveryBurnSql,
+  leasedReplaySchema, leasedReplayReclaim, leasedReplayBurn, leasedRecoveryReplayBurn } from './login-replay.mjs';
 import { provisionLocalPortalSessions } from './portal-session.mjs';
 
 const base = 1_800_000_000_000;
@@ -12,6 +13,43 @@ const marker = (n=1,expiresAt=base+1000,retireAt=expiresAt+120) => {
   const tag = Buffer.alloc(32); tag.writeUInt32BE(n);
   return {tag:tag.toString('base64url'),expiresAt,retireAt};
 };
+
+test('leased replay statements enforce exact lease, profile, prior pair and separate retirement',()=>{
+  const db=new DatabaseSync(':memory:');
+  try {
+    // SQLite dispatches UDFs by arity; a zero-argument stub misses this call.
+    db.function('unixepoch',mode=>{assert.equal(mode,'subsec');return base/1000;});
+    assert.equal(db.prepare("SELECT CAST(round(unixepoch('subsec') * 1000) AS INTEGER) AS ms").get().ms,base);
+    db.exec(replaySchema);db.exec(leasedReplaySchema);
+    db.exec(`CREATE TABLE portal_session_profile(singleton INTEGER PRIMARY KEY,pin TEXT);
+      INSERT INTO portal_session_profile VALUES(1,'p');
+      CREATE TABLE portal_binding_lease(digest BLOB PRIMARY KEY,expires_at INTEGER);
+      CREATE TABLE portal_session(digest BLOB PRIMARY KEY,browser BLOB,expires_at INTEGER);`);
+    const b=new Uint8Array(32).fill(1),s=new Uint8Array(32).fill(2),tag=new Uint8Array(32).fill(3), L=base+10000;
+    db.prepare('INSERT INTO portal_binding_lease VALUES(?,?)').run(b,L);
+    const a=[base+1000,tag,base-10,base+11,'p',b,L];
+    for (const args of [[...a.slice(0,4),'wrong',b,L],[...a.slice(0,5),s,L],[...a.slice(0,6),L+1],
+      [a[0],tag,base-11,base,...a.slice(4)]]) assert.deepEqual(db.prepare(leasedReplayBurn).all(...args),[]);
+    db.prepare('INSERT INTO portal_session VALUES(?,?,?)').run(s,b,base+1);
+    assert.deepEqual(db.prepare(leasedRecoveryReplayBurn).all(...a,s,b,base-10),[]);
+    assert.equal(db.prepare('SELECT count(*) n FROM portal_leased_replay').get().n,0);
+    const ordinary=[a[0],new Uint8Array(32).fill(7),...a.slice(2)];
+    assert.deepEqual(db.prepare(leasedReplayBurn).all(...ordinary).map(row=>row.burned),[1]);
+    assert.deepEqual(db.prepare(leasedReplayBurn).all(...ordinary),[]);
+    db.exec('UPDATE portal_session SET expires_at=0');
+    assert.deepEqual(db.prepare(leasedRecoveryReplayBurn).all(...a,s,b,base-10).map(row=>row.burned),[1]);
+    assert.deepEqual(db.prepare(leasedReplayBurn).all(...a),[]);
+    for(let n=1;n<=6;n++) {
+      db.prepare('INSERT INTO portal_leased_replay VALUES(?,?)').run(base-n,new Uint8Array(32).fill(n));
+      db.prepare('INSERT INTO login_replay VALUES(?,?)').run(base-n,new Uint8Array(32).fill(n));
+    }
+    assert.equal(db.prepare(leasedReplayReclaim).all(base-10,base+11).length,4);
+    assert.equal(db.prepare('SELECT count(*) n FROM portal_leased_replay').get().n,4);
+    assert.equal(db.prepare('SELECT count(*) n FROM login_replay').get().n,6);
+    db.prepare(reclaimSql).run(base-10,base+11);
+    assert.equal(db.prepare('SELECT count(*) n FROM portal_leased_replay').get().n,4);
+  } finally {db.close();}
+});
 
 function fixture() {
   const sql = new DatabaseSync(':memory:');

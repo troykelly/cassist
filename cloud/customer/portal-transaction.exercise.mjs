@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-Aperim-Commercial
-import { bindPortalTransaction, bindPortalRecoveryTransaction, portalTransactionTtl } from './portal-transaction.mjs';
+import { bindPortalTransaction, bindPortalRecoveryTransaction, bindLeasedPortalTransaction, portalTransactionTtl } from './portal-transaction.mjs';
 
 function check(ok) {if (!ok) throw Error('sealed portal transaction qualification failed');}
 const base=1_800_000_000_000;
@@ -86,5 +86,23 @@ export async function exercisePortalTransaction() {
   check((await recover(rotated).take({...recoveryArgs,now:clock}))?.until===until && burns===1);
   clock=until;
   check(await recover(rotated).take({...recoveryArgs,now:clock})===null && burns===1);
+  clock=base;
+  const L=until+1001;
+  let leasedClaims=0;
+  const leased=(priorDigest,lease,config=profile)=>bindLeasedPortalTransaction(config,{...ports,
+    stage(value,issued,expiry){check(issued===base && expiry===until);cookie=value;return true;},
+    claim(m,descriptor){leasedClaims++;check(m.expiresAt===until && descriptor.browser===b &&
+      descriptor.lease===L && descriptor.priorDigest===priorDigest);return true;}},{priorDigest,lease});
+  check(await leased(null,L).put(recoveryRecord));
+  check(await bind().take(recoveryArgs)===null && await recover().take(recoveryArgs)===null);
+  check(await leased(prior,null).take(recoveryArgs)===null);
+  check(await leased(null,null,{...profile,epoch:'other'}).take(recoveryArgs)===null);
+  check((await leased(null,null).take(recoveryArgs))?.until===until && leasedClaims===1);
+  check(await leased(prior,L).put(recoveryRecord));
+  check(await leased(null,null).take(recoveryArgs)===null);
+  check(await leased('C'.repeat(42)+'A',null).take(recoveryArgs)===null);
+  check((await leased(prior,null).take(recoveryArgs))?.until===until && leasedClaims===2);
+  cookie=recovered;
+  check(await leased(prior,null).take(recoveryArgs)===null && leasedClaims===2);
   return {winners:winners.length,markers:markers.size,claimCalls:claims};
 }

@@ -12,6 +12,8 @@ const label = s => typeof s === 'string' && s.length > 0 && s.length <= 32 && !f
 const time = n => Number.isSafeInteger(n) && n > 0;
 const cipher = {alg:'dir',enc:'A256GCM',typ:'cassist-portal-tx-v1'};
 const recoveryCipher = {...cipher,typ:'cassist-portal-tx-v2'};
+const leasedCipher = {...cipher,typ:'cassist-portal-lease-signin-v1'};
+const leasedRecoveryCipher = {...cipher,typ:'cassist-portal-lease-recover-v1'};
 const canonical = s=>entropy(s) && /[AEIMQUYcgkosw048]$/.test(s);
 const algs = {keyManagementAlgorithms:[cipher.alg],contentEncryptionAlgorithms:[cipher.enc]};
 const encode = new TextEncoder();
@@ -46,8 +48,16 @@ export function bindPortalRecoveryTransaction(profile,ports,priorDigest) {
   return bindTransaction(profile,ports,priorDigest);
 }
 
-function bindTransaction({epoch,current,previous,replayKey,retentionMs},{stage,read,clock,claim},priorDigest) {
-  const type=priorDigest===null?cipher:recoveryCipher;
+// The virgin local owner supplies the request-local mode, exact prior digest,
+// stage fence and claim. No transaction probes a second decoder or owner.
+export function bindLeasedPortalTransaction(profile,ports,{priorDigest,lease}) {
+  if (priorDigest!==null && !canonical(priorDigest) || lease!==null && !time(lease))
+    throw TypeError('invalid leased transaction binding');
+  return bindTransaction(profile,ports,priorDigest,{lease});
+}
+
+function bindTransaction({epoch,current,previous,replayKey,retentionMs},{stage,read,clock,claim},priorDigest,leased=null) {
+  const type=leased?(priorDigest===null?leasedCipher:leasedRecoveryCipher):priorDigest===null?cipher:recoveryCipher;
   const active=keyRecord(current), old=previous===undefined?null:keyRecord(previous);
   if (!label(epoch) || !active.key.usages.includes('encrypt') ||
       (old && (active.id===old.id || old.until>active.from)) ||
@@ -60,18 +70,20 @@ function bindTransaction({epoch,current,previous,replayKey,retentionMs},{stage,r
   return Object.freeze({
     async put({scope,browser,state,nonce,verifier,until}) {
       const issued=until-portalTransactionTtl, now=clock(), retireAt=until+retentionMs;
-      if (![browser,state,nonce,verifier].every(entropy) || priorDigest!==null && !canonical(browser) || !time(until) || !time(retireAt) || !issuedWith(active,issued) ||
+      if (![browser,state,nonce,verifier].every(entropy) || (priorDigest!==null || leased) && !canonical(browser) || !time(until) || !time(retireAt) || !issuedWith(active,issued) ||
           !time(now) || now<issued || now>=until) return false;
+      if (leased && !time(leased.lease)) return false;
       const tuple=boundedScope(scope);
       const tag=base64url(await crypto.subtle.sign('HMAC',replayKey,encode.encode(JSON.stringify([type.typ,epoch,tuple,state]))));
       const fields=[epoch,tuple,browser,state,nonce,verifier,issued,until,retireAt,tag];
       if (priorDigest!==null) fields.push('recover',priorDigest);
+      if (leased) fields.push(leased.lease);
       const payload=encode.encode(JSON.stringify(fields));
       if (payload.length>maxPlaintext) return false;
       const seal=await new CompactEncrypt(payload).setProtectedHeader({...type,kid:active.id}).encrypt(active.key);
       const end=clock();
       if (seal.length>maxSeal || !time(end) || end<now || end>=until) return false;
-      return await stage(seal)===true;
+      return (leased?await stage(seal,issued,until):await stage(seal))===true;
     },
 
     async take({scope,browser,state,now}) {
@@ -93,9 +105,11 @@ function bindTransaction({epoch,current,previous,replayKey,retentionMs},{stage,r
         if (plaintext.length>maxPlaintext) return null;
         fields=JSON.parse(decode.decode(plaintext));
       } catch {return null;}
-      if (!Array.isArray(fields) || fields.length!==(priorDigest===null?10:12)) return null;
+      if (!Array.isArray(fields) || fields.length!==(priorDigest===null?10:12)+(leased?1:0)) return null;
       const [generation,asScope,asBrowser,asState,nonce,verifier,issued,until,retireAt,tag]=fields;
       if (priorDigest!==null && (fields[10]!=='recover' || fields[11]!==priorDigest || !canonical(asBrowser))) return null;
+      const lease=leased?fields.at(-1):null;
+      if (leased && (!canonical(asBrowser) || !time(lease) || leased.lease!==null)) return null;
       const checked=clock();
       if (generation!==epoch || !Array.isArray(asScope) || asScope.length!==tuple.length ||
           !tuple.every((value,i)=>value===asScope[i]) || asBrowser!==browser || asState!==state ||
@@ -105,7 +119,8 @@ function bindTransaction({epoch,current,previous,replayKey,retentionMs},{stage,r
       // The authenticated tag and retirement deadline survive key rollovers;
       // do not derive them again from the callback's current configuration.
       const marker=Object.freeze({tag,expiresAt:until,retireAt});
-      if ((priorDigest===null?await claim(marker):await claim(marker,Object.freeze({browser:asBrowser,priorDigest:fields[11]})))!==true) return null;
+      if ((leased?await claim(marker,Object.freeze({browser:asBrowser,priorDigest,lease})):
+        priorDigest===null?await claim(marker):await claim(marker,Object.freeze({browser:asBrowser,priorDigest:fields[11]})))!==true) return null;
       return Object.freeze({nonce,verifier,until});
     },
   });

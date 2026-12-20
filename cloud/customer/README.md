@@ -324,6 +324,67 @@ between those responses. Before release, qualify stable browser intent and
 session fencing, ingress, browser cookie behavior, hosted replay and key
 custody, and the independently approved exact Identity registration.
 
+## Finite private leased cohort
+
+The ADR in [portal-binding-lease](../../docs/portal-binding-lease.md) has a
+local-only qualification slice. `provisionLocalLeasedPortal` constructs one
+one-shot owner from a virgin SQLite database. The trusted recovery installer
+can consume that owner once; it must not install any other portal handler for
+the cohort. No request chooses mode, and there is no persisted-owner attach,
+refill, renewal, replacement, migration or activation path. The local owner
+and its synthetic OIDC factory are trusted in-process capabilities, not a
+sandbox against arbitrary code with database access. Only the existing
+`bindPortalRawRecovery` installs the exclusive raw handler.
+
+An exact bounded same-origin `POST /_auth/bootstrap` with no legacy or leased
+credentials may mint one digest-keyed immutable binding lease. Login and
+recovery require that binding; neither bootstraps. The leased namespace
+declines legacy credentials without deleting either namespace. Bootstrap
+emits B alone, starts emit T alone, and definite callback issuance emits S
+alone. The leased ordinary and recovery envelope types are distinct from
+one another and from both legacy formats. No fallback decoder or legacy
+replay table exists on the virgin primary. The claim and session issue use
+the same database and immutable profile, including the exact authenticated L
+and original recovery pair fences.
+
+For this finite synthetic qualification only, L is the admitted primary
+mint sample plus 86,720,000ms, session TTL is capped at 86,400,000ms,
+M is 1,000ms, the sample allowance is 10ms and the request deadline is
+10,000ms. These are fixture parameters, **not** a qualified production
+or cross-owner clock relationship. The full half-open sample interval is
+not clipped to pretend it fits a cutoff. T remains 300,000ms; release
+requires room for the full T and margin at start, and a conditional burn
+and issue under the lease, T and request cutoffs. Both S modes commit the
+same capped policy, E no later than L−M and the conservative issue TTL
+bound. B/S emit absolute floored Expires only, not Max-Age; the whole-second
+expiry must remain at least one second beyond the full upper bound. This
+does not guarantee delivery, storage or a day of session usability.
+
+This profile has a non-refilling lifetime mint cap ≤1024, a separate finite
+session issuance allowance and one non-refilling owner-lifetime attempt
+budget ≤4096 for all expensive actions (including refused or lost results).
+The owner also stops after twice the fixture binding lifetime on its
+elapsed clock. Neither owner expiry nor exhaustion permits reattachment.
+The mint requires at most one digest and two logical row mutations in one
+immediate transaction. Starts hash B (and prior S for recovery) once and
+perform two indexed eligibility reads around the existing OIDC/seal work.
+Callback uses one B digest, one prior digest only in recovery, and an atomic
+bounded cleanup/conditional burn (up to four due replay rows and one new
+row); session issue uses one S digest and at most two logical row mutations.
+Status and revocation hash the pair; revoked rows cannot become current.
+Status needs a timely lease and exact session proof; absence of a lease is
+unavailable. Revocation is conditional on the exact stored pair and pin,
+independent of lease presence or expiry. No pair action changes cookies.
+
+Lease storage never purges: at most 1024 lifetime rows with 32-byte digest
+and integer expiry (up to 40,960 raw payload bytes, not a SQLite footprint
+estimate). Replay retirement remains bounded and separate; even without
+cleanup its insert count cannot exceed the finite attempt budget. No extra
+SQL counts request attempts, no refill or public admission/abuse policy is
+implied. No P or cross-owner C is asserted; no qualified lease reclaim,
+backup/restore, provider registration, browser delivery, live cutover,
+deactivation, hosted authority or release is established by the tests.
+
 ## Private Stripe event verification
 
 [The verifier](stripe-event.mjs) is an offline boundary, not a webhook route.
