@@ -1,9 +1,6 @@
 //! Negative-only metadata preflight and separate raw descriptor sampling.
 //! Neither operation opens a clock device, changes settings or grants lock.
 
-// No runtime caller until an authorized Linux route owner exists.
-#[cfg(test)]
-mod association;
 pub mod sample;
 
 use super::Source;

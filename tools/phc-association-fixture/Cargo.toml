@@ -1,0 +1,15 @@
+[package]
+name = "cassist-phc-association-fixture"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+# A separate resolver boundary keeps socket out of engine integration test
+# builds, which must reuse the exact observed production engine executable.
+[workspace]
+resolver = "2"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+nix = { version = "=0.32.0", default-features = false, features = ["time", "socket"] }
+socket2 = { version = "=0.6.7", features = ["all"] }

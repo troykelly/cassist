@@ -132,7 +132,8 @@ and [timestamping](https://docs.kernel.org/networking/timestamping.html) APIs.
 ### Linux association acquisition (test-only)
 
 The private `linux::association` module implements the read-only generic
-netlink acquisition path but is compiled only for Linux unit tests. An explicit
+netlink acquisition path. Only the excluded fixture workspace compiles the
+actual module and its shared monotonic clock helper, as Linux unit tests. An explicit
 future trusted caller must supply a selected simple netdev name, index and
 expected PHC index in its already selected network namespace. These are
 selectors, not grants. The implementation owns one fresh close-on-exec socket,
@@ -160,9 +161,11 @@ numeric ID reuse, prove an actual open PHC file's identity, or attest hardware
 capability, TAI, follower lock or presentation. No code constructs a clock
 `Capture` from it. The existing metadata-only preflight is unchanged.
 
-Only Linux test builds activate the `nix` socket feature and its `memoffset`
-dependency; normal production `nix` still activates only `time`.
-The synthetic transaction fixtures supply replies and sender metadata, not
+The excluded fixture has its own locked dev-only `nix` socket and
+`memoffset` graph. It neither depends on the engine crate nor adds features to
+its production or integration-test graphs. This allows the post-link activation
+witness to reuse the unchanged, observed production binary. The synthetic
+transaction tests supply replies and sender metadata, not
 hardware evidence. They verify all three GETs, attribution, parsing and bounds.
 The real acquisition entry is exercised only with invalid selections rejected
 before socket creation. No live netlink, NIC, PHC or PTP query is made in tests.

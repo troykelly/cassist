@@ -115,9 +115,11 @@ jobs:
           done
       - name: Fetch locked Cargo dependencies for Linux
         # The offline rights verifier resolves all four targets on each build host.
-        run: >-
-          cargo fetch --locked --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu
-          --target aarch64-apple-darwin --target x86_64-apple-darwin
+        run: |
+          cargo fetch --locked --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
+          cargo fetch --locked --manifest-path tools/phc-association-fixture/Cargo.toml \
+            --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu
       - name: Verify offline Rust source rights for both Linux targets
         shell: bash
         run: |
