@@ -10,17 +10,22 @@ The app slug is `cassist`; the architectures are `amd64` and `aarch64` (OCI
 CalVer parser and OCI tag mapper because the HA version string also selects an
 image tag. This checks metadata, not Supervisor update ordering.
 
-From the repository root, use `python3 -B -m release.ha_app --version <CalVer>
+From a trusted, exclusively owned checkout, use `python3 -B -m release.ha_app --version <CalVer>
 --commit <full-clean-HEAD> --output <absolute-new-directory>`. The output must
 be outside this checkout and under an existing caller-owned mode-0700 directory
 with no symlink components. The exporter will not overwrite anything. It only
 writes fixed generated metadata; it reads no source payloads or credentials,
-makes no network requests, and reserves no release version. Compare the two
-metadata digests against the private receipt to detect incomplete or changed
-output. A failed export may leave an incomplete private directory; it is not a
-candidate without a complete matching receipt. Do not publish, install or point
-Home Assistant at this tree.
+makes no network requests, and reserves no release version. The clean HEAD
+check includes untracked files even when the Git configuration hides them, but
+does not attest the running exporter or host. Comparing metadata digests with
+the same-tree receipt detects accidental incomplete or changed files, not
+substituted receipts/content or extra entries. A future consumer needs an
+independently pinned receipt, exact schema/tree verification and trusted source
+identity. A failed export may leave an incomplete private directory; do not
+consume it. Do not publish, install or point Home Assistant at this tree.
 
+Manual boot is not an installation block; leaving out the build recipe and
+keeping the candidate out of Supervisor make this a metadata-only exercise.
 The candidate contains no image reference, build recipe, binary, launcher,
 network ports, ingress, privileges or API grants. Those require the real
 supervisor launcher contract and HA-specific lifecycle/ownership review first.

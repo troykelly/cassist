@@ -2,10 +2,11 @@
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
-from release.ha_app import export
+from release.ha_app import checkout_identity, export
 from release.versions import Version
 
 
@@ -72,3 +73,27 @@ class HomeAssistantCandidateTests(unittest.TestCase):
             with self.subTest(commit=bad), self.assertRaises(ValueError):
                 export(out, self.checkout, self.version, bad)
             self.assertFalse(out.exists())
+
+    def test_checkout_identity_uses_exact_head_and_explicit_untracked_status(self):
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(self.checkout), *args], stderr=subprocess.DEVNULL)
+        git("init", "--quiet")
+        git("config", "user.name", "Synthetic fixture")
+        git("config", "user.email", "synthetic@example.invalid")
+        git("config", "commit.gpgsign", "false")
+        tracked = self.checkout / "fixture.txt"
+        tracked.write_text("synthetic\n")
+        git("add", "fixture.txt")
+        git("commit", "--quiet", "-m", "synthetic")
+        head = git("rev-parse", "HEAD").decode("ascii").strip()
+        checkout_identity(self.checkout, head)
+        with self.assertRaises(ValueError):
+            checkout_identity(self.checkout, self.commit)
+        tracked.write_text("changed\n")
+        with self.assertRaises(ValueError):
+            checkout_identity(self.checkout, head)
+        tracked.write_text("synthetic\n")
+        git("config", "status.showUntrackedFiles", "no")
+        (self.checkout / "untracked").write_text("new\n")
+        with self.assertRaises(ValueError):
+            checkout_identity(self.checkout, head)
