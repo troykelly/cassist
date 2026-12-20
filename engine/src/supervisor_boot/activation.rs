@@ -51,6 +51,41 @@ fn decode<'a>(executable: &'a Path, manifest: &'a [u8]) -> io::Result<Profile<'a
     })
 }
 
+/// Encode the existing v1 wire representation, then check its exact decoded
+/// fields. This establishes representation, not authority or key possession.
+#[cfg_attr(test, allow(dead_code))] // This module is also included by the integration harness.
+pub(crate) fn encode(
+    address: std::net::SocketAddr,
+    origin: &str,
+    leaf: &[u8],
+    pin: [u8; 32],
+) -> io::Result<Vec<u8>> {
+    let address_text = address.to_string();
+    let mut bytes = Vec::with_capacity(MAX_MANIFEST);
+    bytes.extend_from_slice(V1);
+    for (field, limit) in [
+        (address_text.as_bytes(), MAX_ADDR),
+        (origin.as_bytes(), MAX_ORIGIN),
+        (leaf, FIELD_LIMIT),
+    ] {
+        if !(1..=limit).contains(&field.len()) {
+            return Err(invalid());
+        }
+        bytes.extend_from_slice(&(field.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(field);
+    }
+    bytes.extend_from_slice(&pin);
+    let decoded = decode(Path::new("/proc/self/exe"), &bytes)?;
+    if decoded.address != address
+        || decoded.origin != origin
+        || decoded.leaf != leaf
+        || decoded.expected_pin != pin
+    {
+        return Err(invalid());
+    }
+    Ok(bytes)
+}
+
 fn take<'a>(bytes: &mut &'a [u8], limit: usize) -> io::Result<&'a [u8]> {
     let (len, data) = bytes.split_first_chunk::<2>().ok_or_else(invalid)?;
     let len = usize::from(u16::from_be_bytes(*len));

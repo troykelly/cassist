@@ -1,6 +1,6 @@
 # ADR · Private Linux engine activation
 
-**Status:** Private input and Linux execution mode only. No installer, unit,
+**Status:** Private input, offline profile preparation and Linux execution only. No installer, unit,
 manager integration, or host activation is supplied by this increment.
 
 A future Linux deployment may use a systemd system service only after the
@@ -35,6 +35,30 @@ foreground child validates identity, origin, key match and listener before
 acknowledging. The supervisor requires the exact acknowledgement and owns child
 shutdown/reaping. No key, grant, or credential is printed or put in the child
 arguments, environment or a persistent file by this boundary.
+
+## Offline preparation
+
+An authorized staging caller may run the Linux executable with exactly
+`--prepare-activation <socket-address> <https-origin> <absolute-leaf.der> <pin>`.
+The listener address must use the canonical numeric socket spelling, with a
+nonzero port. The HTTPS origin must use the existing LAN origin rules, and
+the pin must be the independently supplied canonical 43-character unpadded
+base64url encoding of the 32-byte SPKI fingerprint. The public DER leaf is
+read once from a bounded regular file; a symlink at the leaf is refused.
+The caller still protects the ancestors and file contents.
+
+Preparation checks the same public listener/origin and certificate rules as
+the LAN service, including SAN, exact DER and ordered validity dates. It does
+not read the wall clock, check live reachability, resolve a DNS host, select
+or bind an interface, access a credential provider, or read a private key.
+Activation independently verifies current validity and key match and binds
+the exact numeric address. The address is not a named interface policy.
+
+On success stdout contains only deterministic CASL v1 bytes. Validation
+refusal returns nonzero without output. Failure writing stdout can leave a
+partial record; the staging caller accepts only successful exit and a
+complete, validated record before publishing it atomically in its protected
+directory. This mode does not write, replace, install or launch anything.
 
 ## Linux process contract
 
@@ -74,7 +98,7 @@ than just exiting after the one-shot credential handoff.
 ## Explicitly deferred
 
 - Trusted manager installation, an automated identity initializer, OS credential
-  acquisition, persistent identity state and profile provisioning, activation policy and
+  acquisition, persistent identity state and authorized profile publication, activation policy and
   release qualification. The boundary does not select or probe any key store.
   A service-manager credential file is not this connected input, and accepting
   one requires separately designed trusted integration. No daemon activation

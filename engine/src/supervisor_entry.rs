@@ -84,7 +84,8 @@ fn credential() -> io::Result<Input> {
     Ok(input)
 }
 
-fn manifest(path: &Path) -> io::Result<Vec<u8>> {
+pub(crate) fn read_public_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    // Trusted caller protects path ancestors and immutable file contents.
     if !path.is_absolute() {
         return Err(invalid());
     }
@@ -93,7 +94,6 @@ fn manifest(path: &Path) -> io::Result<Vec<u8>> {
         .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_NOCTTY).bits())
         .open(path)?;
     let meta = file.metadata()?;
-    let limit = activation::MAX_MANIFEST;
     if !meta.is_file() || !(1..=limit as u64).contains(&meta.len()) {
         return Err(invalid());
     }
@@ -179,7 +179,7 @@ async fn run_inner(path: &Path, input: Input) -> io::Result<()> {
         mut interrupt,
         mut child,
     } = Signals::new()?;
-    let bytes = manifest(path)?;
+    let bytes = read_public_file(path, activation::MAX_MANIFEST)?;
     let credential = tokio::net::UnixStream::from_std(input.0.try_clone()?)?;
     let auth = activation::from_trusted_context(Path::new("/proc/self/exe"), &bytes, credential)?;
     let (exe, frame) = tokio::select! {

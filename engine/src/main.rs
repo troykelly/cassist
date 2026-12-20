@@ -2,6 +2,8 @@
 //! Private foreground and Linux supervision entry points.
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+mod activation_prepare;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "foreground.rs"]
 mod foreground;
@@ -19,11 +21,13 @@ fn main() -> std::process::ExitCode {
         #[cfg(target_os = "linux")]
         let result = {
             let mut args = std::env::args_os().skip(1);
-            match (args.next(), args.next(), args.next()) {
-                (Some(mode), Some(path), None) if mode == "--supervise" => {
-                    supervisor_entry::run(std::path::Path::new(&path))
-                }
-                (None, None, None) => foreground::run(),
+            match args.next().as_deref() {
+                Some(mode) if mode == "--supervise" => match (args.next(), args.next()) {
+                    (Some(path), None) => supervisor_entry::run(std::path::Path::new(&path)),
+                    _ => Err(std::io::ErrorKind::InvalidInput.into()),
+                },
+                Some(mode) if mode == "--prepare-activation" => activation_prepare::run(args),
+                None => foreground::run(),
                 _ => Err(std::io::ErrorKind::InvalidInput.into()),
             }
         };
