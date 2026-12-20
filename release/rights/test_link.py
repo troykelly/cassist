@@ -275,6 +275,20 @@ class ReceiptTests(unittest.TestCase):
             with self.assertRaises(Refused):
                 runtime_pass(invalid)
 
+    def test_requested_ha_witness_is_required_and_bounded(self):
+        baseline = (b"\nrunning 1 test\n" + ACTIVATION_WITNESS + b".\ntest result: ok. 1 passed; 0 failed; 0 ignored; "
+                    b"0 measured; 47 filtered out; finished in 0.18s\n\n")
+        witness = b"CASSIST_POST_LINK_HA_CLIENT_OK 123\n"
+        candidate = baseline.replace(ACTIVATION_WITNESS, witness + ACTIVATION_WITNESS)
+        self.assertEqual(runtime_pass(candidate, ha_client=True), 123)
+        for invalid in (baseline, candidate.replace(witness, witness * 2),
+                        candidate.replace(b" 123\n", b" 16001\n"),
+                        candidate.replace(b" 123\n", b" secret\n")):
+            with self.assertRaises(Refused):
+                runtime_pass(invalid, ha_client=True)
+        with self.assertRaises(Refused):
+            runtime_pass(candidate)
+
 
 class ActivationCleanupTests(unittest.TestCase):
     def test_no_pipe_progress_is_bounded(self):
