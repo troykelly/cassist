@@ -453,25 +453,55 @@ class LocalClientTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_pinned_upgrade_401_requires_reauthentication_without_retry(self):
         handle = "opaque-fixture-handle"
-        finished = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        body = b'{"type":"/problems/unauthenticated","title":"Unauthenticated","status":401}'
+        denial = (
+            b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nCache-Control: no-store\r\n"
+            b"Content-Type: application/problem+json\r\nContent-Length: "
+            + str(len(body)).encode("ascii")
+            + b'\r\nWWW-Authenticate: Bearer realm="cassist-local"\r\n\r\n' + body
+        )
+        observed = []
 
-        async def deny(reader, writer):
-            wire = WSConnection(ConnectionType.SERVER)
-            wire.receive_data(await reader.readuntil(b"\r\n\r\n"))
-            self.received.extend(wire.events())
-            body = b'{"type":"/problems/unauthenticated","title":"Unauthenticated","status":401}'
-            writer.write(
-                b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nCache-Control: no-store\r\n"
-                b"Content-Type: application/problem+json\r\nContent-Length: "
-                + str(len(body)).encode("ascii")
-                + b'\r\nWWW-Authenticate: Bearer realm="cassist-local"\r\n\r\n' + body,
-            )
-            await writer.drain()
-            # Do not close from the server first: observe whether the client
-            # writes application bytes before it retires the denied socket.
-            finished.set_result(await reader.read(1))
+        class DenyUpgrade(asyncio.Protocol):
+            def connection_made(self, transport):
+                self.transport = transport
+                self.head = bytearray()
+                self.sent = False
+                self.extra = 0
+                self.closed = loop.create_future()
+                observed.append(self)
 
-        origin = client._origin(await self.serve(deny))
+            def data_received(self, data):
+                if self.sent:
+                    self.extra += len(data)
+                    return
+                if len(self.head) + len(data) > 8192:
+                    self.transport.abort()
+                    return
+                self.head.extend(data)
+                end = self.head.find(b"\r\n\r\n")
+                if end != -1:
+                    self.extra = len(self.head) - (end + 4)
+                    del self.head[end + 4:]
+                    self.sent = True
+                    self.transport.write(denial)
+
+            def connection_lost(self, _error):
+                # The product intentionally aborts TLS. Observe plaintext as
+                # delivered, before either EOF or a reset can mask a read.
+                self.closed.set_result(None)
+
+        server = await loop.create_server(DenyUpgrade, "127.0.0.1", 0, ssl=self.context)
+
+        def abort_peers():
+            for peer in observed:
+                peer.transport.abort()
+
+        self.addAsyncCleanup(server.wait_closed)
+        self.addCleanup(abort_peers)
+        self.addCleanup(server.close)
+        origin = client._origin(f"https://127.0.0.1:{server.sockets[0].getsockname()[1]}")
         pin = client._b64(self.pin, 32)
         record = client.Credentials(origin, pin, TOKEN, INSTANCE, 4_000_000_000)
         self.store.record = record
@@ -488,8 +518,13 @@ class LocalClientTest(unittest.IsolatedAsyncioTestCase):
         load.assert_awaited_once_with(handle)
         save.assert_not_awaited()
         self.assertIs(self.store.record, record)
-        self.assertEqual(await asyncio.wait_for(finished, 2), b"")
-        request, = self.received
+        observer, = observed
+        await asyncio.wait_for(asyncio.shield(observer.closed), 2)
+        self.assertTrue(observer.sent)
+        self.assertEqual(observer.extra, 0)
+        wire = WSConnection(ConnectionType.SERVER)
+        wire.receive_data(bytes(observer.head))
+        request, = wire.events()
         self.assertIsInstance(request, events.Request)
         self.assertEqual((request.target, request.subprotocols), ("/v1/app", ["cassist.app.v1"]))
         self.assertTrue(dict(request.extra_headers).get(b"authorization") == f"Bearer {TOKEN}".encode("ascii"))
