@@ -207,7 +207,15 @@ impl LocalService {
         // caller's moved key copy; the provider owns the loaded signing key.
         let key = Zeroizing::new(key);
         let (identity, tls) = Identity::configure(address, origin, leaf, &key)?;
-        Self::start_configured(listener, identity, tls, catalog, library)
+        Self::start_configured(
+            listener,
+            identity,
+            tls,
+            catalog,
+            library,
+            #[cfg(test)]
+            None,
+        )
     }
 
     /// Start the base service on a dedicated address provided by a trusted
@@ -243,7 +251,15 @@ impl LocalService {
         let key = Zeroizing::new(key);
         let (identity, tls) = Identity::configure(address, origin, leaf, &key)?;
         let listener = TcpListener::bind(address)?;
-        Self::start_configured(listener, identity, tls, None, library)
+        Self::start_configured(
+            listener,
+            identity,
+            tls,
+            None,
+            library,
+            #[cfg(test)]
+            None,
+        )
     }
 
     fn start_configured(
@@ -252,6 +268,7 @@ impl LocalService {
         tls: TlsAcceptor,
         catalog: Option<SessionCatalog>,
         library: Option<LibraryCatalog>,
+        #[cfg(test)] listener_closed: Option<oneshot::Sender<()>>,
     ) -> io::Result<Self> {
         let address = listener.local_addr()?;
         let mut instance = [0; 16];
@@ -286,7 +303,16 @@ impl LocalService {
         let worker_state = Arc::clone(&state);
         let worker = thread::Builder::new()
             .name("cassist-lan-control".into())
-            .spawn(move || runtime.block_on(run(listener, tls, worker_state, signal)))?;
+            .spawn(move || {
+                runtime.block_on(run(
+                    listener,
+                    tls,
+                    worker_state,
+                    signal,
+                    #[cfg(test)]
+                    listener_closed,
+                ))
+            })?;
         Ok(Self {
             address,
             state,
@@ -419,12 +445,47 @@ impl Drop for LocalService {
     }
 }
 
+#[cfg(test)]
+struct ListenerClosed(Option<oneshot::Sender<()>>);
+
+#[cfg(test)]
+impl Drop for ListenerClosed {
+    fn drop(&mut self) {
+        if let Some(closed) = self.0.take() {
+            let _ = closed.send(());
+        }
+    }
+}
+
+#[cfg(test)]
+struct ObservedListener {
+    // Rust drops fields in declaration order. Observe the original listener's
+    // destruction, without cloning it or probing a potentially reused port.
+    socket: tokio::net::TcpListener,
+    _closed: ListenerClosed,
+}
+
+#[cfg(test)]
+impl std::ops::Deref for ObservedListener {
+    type Target = tokio::net::TcpListener;
+
+    fn deref(&self) -> &Self::Target {
+        &self.socket
+    }
+}
+
 async fn run(
     listener: tokio::net::TcpListener,
     tls: TlsAcceptor,
     state: Arc<State>,
     mut stop: oneshot::Receiver<()>,
+    #[cfg(test)] listener_closed: Option<oneshot::Sender<()>>,
 ) -> io::Result<()> {
+    #[cfg(test)]
+    let listener = ObservedListener {
+        socket: listener,
+        _closed: ListenerClosed(listener_closed),
+    };
     struct Close(Arc<State>);
     impl Drop for Close {
         fn drop(&mut self) {
@@ -500,6 +561,27 @@ async fn run(
     drop(listener);
     tasks.shutdown().await;
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn shutdown_drops_owned_listener_before_join_returns() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let origin = format!("https://{address}");
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let key = Zeroizing::new(PrivateKeyDer::try_from(signing_key.serialize_der()).unwrap());
+    let (identity, tls) = Identity::configure(address, &origin, cert.der().clone(), &key).unwrap();
+    let (closed, mut observed) = oneshot::channel();
+    let service =
+        LocalService::start_configured(listener, identity, tls, None, None, Some(closed)).unwrap();
+    assert_eq!(
+        observed.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    );
+    service.shutdown().unwrap();
+    assert_eq!(observed.try_recv(), Ok(()));
 }
 
 impl From<PairingError> for Problem {
