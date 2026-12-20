@@ -284,14 +284,19 @@ log or use the binding or digest for tracking. A future disable must not fall
 back to ordinary decoding; activation/deactivation and legacy drainage require
 separate qualification and approval.
 
-The separate `bindPortalRawPairActions` installer attaches only a private
-in-process raw-target handler to its trusted recipient. It is inert without
-explicit registration and an installer. Only exact `POST /_auth/status` and
+The private local recovery composition uses one raw handler for login, callback,
+recovery, status and logout. The trusted recovery installer explicitly enables
+`pairActions` and supplies the existing exact-pair authority ports. It does not
+co-install `bindPortalRawPairActions` for that origin. Recovery without that
+option and the ordinary and effective-edge handlers do not handle pair actions.
+The separate private `bindPortalRawPairActions` installer remains available for
+its existing non-recovery compositions. It requires explicit registration and
+an installer, and shares the same internal action executor. Only exact `POST /_auth/status` and
 `POST /_auth/logout` with the configured Origin, an empty bounded form and
 canonical browser/session cookies can call their fixed local authority ports.
-No login, callback or effective-edge route recognizes these actions. The raw
-installer must dispatch only these two exact targets and preserve the original
-target. It must not supply request scope from HTTP input. The browser CSRF
+No login or callback route recognizes these actions. The raw installer must
+preserve the original target, with no normalized alias or fallback to the
+other action. It must not supply request scope from HTTP input. The browser CSRF
 boundary requires exact Origin and the existing SameSite=Lax cookies. It does
 not distinguish a top-level navigation from same-origin script or defend
 against compromised same-origin code. The installer supplies a bounded

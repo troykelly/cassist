@@ -136,11 +136,13 @@ async function httpFlow(t,f,loseAcknowledgment=false,denySession=false,bootstrap
     issueRecovery(identity,proposal,context){attempts++;return sessions.issueRecovery(identity,proposal,context);},
   });
   let handle;
-  if (recovery) bindPortalRawRecovery({...config,localQualification:true},ports,fn=>{handle=fn;});
+  if (recovery) bindPortalRawRecovery({...config,localQualification:true,pairActions:true},{...ports,
+    status:sessions.localStatusOutcome,logout:sessions.localLogoutOutcome,
+  },fn=>{assert.equal(handle,undefined);handle=fn;});
   else if (bootstrap) bindPortalRawBrowserBinding(config,ports,fn=>{handle=fn;});
   else handle=createPortalHttp(config,ports);
-  let pairHandle;
-  assert.equal(bindPortalRawPairActions({registered:true,origin,requestTimeoutMs:10_000},{
+  let pairHandle=handle;
+  if (!recovery) assert.equal(bindPortalRawPairActions({registered:true,origin,requestTimeoutMs:10_000},{
     clock:f.clock,elapsed:()=>f.clock()-f.baseline,status:sessions.localStatusOutcome,logout:sessions.localLogoutOutcome,
   },fn=>{pairHandle=fn;}),undefined);
   async function pair(kind,jar,signal) {

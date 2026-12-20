@@ -82,7 +82,7 @@ test('explicit recovery is local opt-in; cookie presence selects only one privat
 });
 function pairSetup(options={}) {
   let handle,now=1_800_000_000_000;
-  const calls=[],outcomes=[];
+  const calls=[],outcomes=[],authCalls=[];
   const port=kind=>async (input,context)=>{
     assert.deepEqual(input,{browser,sessionId:session});assert.ok(Object.isFrozen(input));
     assert.ok(Object.isFrozen(context));assert.ok(!context.signal.aborted);
@@ -90,9 +90,13 @@ function pairSetup(options={}) {
     if(options.port) return options.port(kind,context,()=>{now+=10_000;});
     return kind==='status'?'current':'revoked';
   };
-  assert.equal(bindPortalRawPairActions({...config,...options.config},{clock:()=>now,elapsed:()=>now-1_800_000_000_000,
-    status:port('status'),logout:port('logout')},fn=>{handle=fn;return fn;}),undefined);
-  return {handle:(r,target,report=(...args)=>outcomes.push(args))=>handle(r,target,report),calls,outcomes};
+  const install=options.unified?bindPortalRawRecovery:bindPortalRawPairActions;
+  const recovery=options.unified?{localQualification:true,pairActions:true}:{};
+  const auth=options.unified?Object.fromEntries(['bind','issueSession','bindRecovery','recoveryStatus','issueRecovery']
+    .map(name=>[name,()=>{authCalls.push(name);throw Error('unexpected authentication port');}])):{};
+  assert.equal(install({...config,...recovery,...options.config},{clock:()=>now,elapsed:()=>now-1_800_000_000_000,
+    ...auth,status:port('status'),logout:port('logout')},fn=>{assert.equal(handle,undefined);handle=fn;return fn;}),undefined);
+  return {handle:(r,target,report=(...args)=>outcomes.push(args))=>handle(r,target,report),calls,outcomes,authCalls};
 }
 async function cleanPairResponse(r) {
   assert.equal(r.status,303);assert.deepEqual([...r.headers],[['cache-control','no-store'],['location',origin+'/'],['referrer-policy','no-referrer']]);
@@ -113,6 +117,35 @@ test('raw pair installer is private, fixed and inert by default',async()=>{
     await cleanPairResponse(await f.handle(request(path,'POST',{origin,cookie:pairJar,'content-type':'application/x-www-form-urlencoded'},''),path));
   }
   assert.deepEqual(f.calls,['status','logout']);assert.deepEqual(f.outcomes,[['status','current'],['logout','revoked']]);
+});
+
+test('qualified recovery can own both exact pair routes without registering a second handler',async()=>{
+  const f=pairSetup({unified:true}), path='/_auth/logout', headers={origin,cookie:pairJar};
+  const disabled=pairSetup({unified:true,config:{pairActions:false}});
+  assert.equal((await disabled.handle(request(path,'POST',headers),path)).status,404);
+  assert.deepEqual(disabled.calls,[]);
+  for (const alias of [path+'?x=1','/x/..'+path,'/_auth/%6cogout'])
+    assert.equal((await f.handle(request(alias,'POST',headers),alias)).status,404);
+  for (const r of [request('/_auth/status','POST',headers),request(path,'GET',headers),
+    request(path,'POST',{...headers,origin:'https://other.invalid'}),request(path,'POST',{origin,cookie:jar}),
+    request(path,'POST',{...headers,'content-type':'application/x-www-form-urlencoded'},'x=1')])
+    await cleanPairResponse(await f.handle(r,path));
+  await cleanPairResponse(await f.handle(request(path,'POST',headers),path,null));
+  const abort=new AbortController();abort.abort();
+  await cleanPairResponse(await f.handle(new Request(origin+path,{method:'POST',headers,signal:abort.signal}),path));
+  assert.deepEqual(f.calls,[]);assert.deepEqual(f.outcomes,[]);
+  await cleanPairResponse(await f.handle(request('/_auth/status','POST',headers),'/_auth/status'));
+  let rejected;
+  await cleanPairResponse(await f.handle(request(path,'POST',headers),path,(...args)=>{
+    rejected=args;
+    return Promise.reject(Error('observer fault'));
+  }));
+  assert.deepEqual(f.calls,['status','logout']);
+  assert.deepEqual(f.outcomes,[['status','current']]);assert.deepEqual(rejected,['logout','revoked']);
+  const late=pairSetup({unified:true,port:(_kind,_ctx,advance)=>{advance();return 'current';}});
+  await cleanPairResponse(await late.handle(request('/_auth/status','POST',headers),'/_auth/status'));
+  assert.deepEqual(late.calls,['status']);assert.deepEqual(late.outcomes,[['status','unavailable']]);
+  assert.deepEqual([...disabled.authCalls,...f.authCalls,...late.authCalls],[]);
 });
 
 test('raw pair actions reject aliases, absent or malformed pair and nonempty form before ports',async()=>{
