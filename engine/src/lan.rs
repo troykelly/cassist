@@ -535,8 +535,10 @@ impl LanAuthority {
             live
         };
         self.pending.retain(|grant| retain_deadline(grant.deadline));
-        self.consumed.retain(|grant| retain_deadline(grant.deadline));
-        self.receipts.retain(|receipt| retain_deadline(receipt.deadline));
+        self.consumed
+            .retain(|grant| retain_deadline(grant.deadline));
+        self.receipts
+            .retain(|receipt| retain_deadline(receipt.deadline));
         let before = self.controllers.len();
         self.controllers.retain(|controller| {
             let live = now.unix_seconds < controller.expires_at_unix_seconds
@@ -725,9 +727,15 @@ impl LanAuthority {
         let pending = self.pending.swap_remove(index);
         lower_expiry(
             &mut self.next_record_expiry,
-            pending.deadline.min(credential_deadline).min(receipt_deadline),
+            pending
+                .deadline
+                .min(credential_deadline)
+                .min(receipt_deadline),
         );
-        lower_expiry(&mut self.next_controller_wall_expiry, expires_at_unix_seconds);
+        lower_expiry(
+            &mut self.next_controller_wall_expiry,
+            expires_at_unix_seconds,
+        );
         self.consumed.push(Consumed {
             digest,
             deadline: pending.deadline,

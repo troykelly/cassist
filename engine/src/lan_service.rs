@@ -111,9 +111,9 @@ impl State {
                 };
                 let invalid = expiry.is_err();
                 if (invalid || output_alarm || authority.expired_binding())
-                    && self.app.invalidate(|id, revision| {
-                        invalid || !authority.has_binding(id, revision)
-                    })
+                    && self
+                        .app
+                        .invalidate(|id, revision| invalid || !authority.has_binding(id, revision))
                 {
                     authority.acknowledge_expired_bindings();
                 }
