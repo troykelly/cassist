@@ -385,6 +385,15 @@ implied. No P or cross-owner C is asserted; no qualified lease reclaim,
 backup/restore, provider registration, browser delivery, live cutover,
 deactivation, hosted authority or release is established by the tests.
 
+The local composition orders two independently sealed callbacks with explicit
+checkpoints after the primary replay burn and after provider verification. A
+valid burn does not reserve issuance: each eligible, distinct flow may make
+one exchange, but the first issue for a binding wins even when a slot remains.
+Replaying those callbacks does not exchange again. The fixture also separates
+an invalid prior pair from an unconfirmed logout: a lost commit acknowledgement
+does not report revocation, even if a later exact status observes the mutation.
+These checkpoints test local ordering, not hosted or browser delivery order.
+
 ## Private Stripe event verification
 
 [The verifier](stripe-event.mjs) is an offline boundary, not a webhook route.

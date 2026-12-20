@@ -359,23 +359,45 @@ async function exerciseLeased(t,fixture) {
   const bName='__Host-cassist-lease-browser',sName='__Host-cassist-lease-session',tName='__Host-cassist-lease-login';
   const opaque=n=>new Uint8Array(32).fill(n).toBase64({alphabet:'base64url',omitPadding:true});
   const expires=value=>new Date(Math.floor(value/1000)*1000).toUTCString();
-  async function setup(f,attemptSlots=40) {
+  async function setup(f,attemptSlots=40,issueSlots=2) {
     const db=new DatabaseSync(':memory:');t.after(()=>db.close());
     let offset=0,lost=0;
+    let nextCheckpoints;
+    const primaryWrites={replayRetire:0,burn:0,issue:0};
     db.function('unixepoch',mode=>{assert.equal(mode,'subsec');return (f.clock()+offset)/1000;});
     function assertPrimary() {
       const {ms}=db.prepare("SELECT CAST(round(unixepoch('subsec') * 1000) AS INTEGER) AS ms").get();
       assert.equal(ms,f.clock()+offset,'synthetic leased SQL primary clock diverged');
     }
     assertPrimary();
-    const guarded={get isTransaction(){return db.isTransaction;},prepare:s=>db.prepare(s),exec(s){
+    const guarded={get isTransaction(){return db.isTransaction;},prepare(s){
+      const statement=db.prepare(s);
+      const kind=s.startsWith('DELETE FROM portal_leased_replay')?'replayRetire':
+        s.startsWith('INSERT INTO portal_leased_replay')?'burn':s.startsWith('INSERT INTO portal_session(')?'issue':null;
+      if (!kind) return statement;
+      return {all(...args){assert.equal(db.isTransaction,true);primaryWrites[kind]++;return statement.all(...args);}};
+    },exec(s){
       db.exec(s);
       if (s==='COMMIT' && lost>0 && --lost===0) throw Error('synthetic committed but reply lost');
     }};
     const local={localQualification:true,epoch,environment:'test',group:'group',issuer:new URL(f.authorization).origin,
-      clientId:'portal',redirect:f.redirect,authorization:f.authorization,ttlMs:86_400_000,skewMs:10,issueSlots:2,mintSlots:2,attemptSlots};
+      clientId:'portal',redirect:f.redirect,authorization:f.authorization,ttlMs:86_400_000,skewMs:10,issueSlots,mintSlots:2,attemptSlots};
     const ports={clock:()=>({epoch,wall:f.clock(),elapsed:f.clock()-f.baseline}),transaction:tx,
-      bindOidc:(seal,clock)=>f.request({put:seal.put,take:seal.take,clock})};
+      bindOidc(seal,clock){
+        const checkpoints=nextCheckpoints;
+        nextCheckpoints=undefined;
+        if (!checkpoints) return f.request({put:seal.put,take:seal.take,clock});
+        const adapter=f.request({put:seal.put,clock,async take(input){
+          const receipt=await seal.take(input);
+          if (receipt) await checkpoints.burned.pause();
+          return receipt;
+        }});
+        return {begin:adapter.begin,async complete(...args){
+          const identity=await adapter.complete(...args);
+          if (identity) await checkpoints.verified.pause();
+          return identity;
+        }};
+      }};
     const owner=await provisionLocalLeasedPortal(guarded,local,ports);
     await assert.rejects(provisionLocalLeasedPortal(guarded,local,ports),/virgin database/);
     assert.equal(provisionLocalPortalSessions(db,local),false);
@@ -398,8 +420,11 @@ async function exerciseLeased(t,fixture) {
     };
     const count=table=>db.prepare('SELECT count(*) n FROM '+table).get().n;
     return {db,call,pair,skew:value=>{offset=value;assertPrimary();},lose:number=>{lost=number;},
+      checkpointNext(points){assert.equal(nextCheckpoints,undefined);nextCheckpoints=points;},
+      writes:()=>({...primaryWrites}),
       counts:()=>['portal_binding_lease','portal_leased_replay','portal_session'].map(count),
-      remaining:()=>db.prepare('SELECT remaining FROM portal_binding_budget').get().remaining};
+      remaining:()=>db.prepare('SELECT remaining FROM portal_binding_budget').get().remaining,
+      issueSlots:()=>db.prepare('SELECT remaining FROM portal_session_profile').get().remaining};
   }
   function set(r,name,value) {
     const cookies=r.headers.getSetCookie();assert.equal(cookies.length,1);
@@ -500,6 +525,115 @@ async function exerciseLeased(t,fixture) {
   // Owner expiry cannot replenish a remaining mint slot even with no cookies.
   issuedLost.advance(2*duration);
   await none(i.call('/_auth/bootstrap'));assert.equal(i.remaining(),1);
+
+  function barrier() {
+    const entered=Promise.withResolvers(), resume=Promise.withResolvers();
+    return {pause(){entered.resolve();return resume.promise;},release:resume.resolve,
+      wait(result){return Promise.race([entered.promise,result.then(()=>assert.fail('callback ended before checkpoint'))]);}};
+  }
+  function paused(h,flow) {
+    const burned=barrier(),verified=barrier();
+    h.checkpointNext({burned,verified});
+    const response=h.call(flow.target,'GET',flow.jar);
+    return {response,burned,verified,release(){burned.release();verified.release();}};
+  }
+  const provider=f=>[f.counts.discovery,f.counts.token,f.counts.jwks];
+  // SQLite records have a null prototype; compare the same data shape as the
+  // expected post-logout projection without changing any field values.
+  const sessions=h=>h.db.prepare('SELECT digest, browser, subject, expires_at FROM portal_session ORDER BY digest')
+    .all().map(row=>({...row}));
+  const markers=h=>h.db.prepare('SELECT hex(tag) AS tag FROM portal_leased_replay ORDER BY tag').all().map(r=>r.tag);
+  async function overlap(kind) {
+    const f=fixture(),h=await setup(f,40,3),E=f.baseline-10+86_400_000;
+    const B=set(await h.call('/_auth/bootstrap'),bName,'Expires='+expires(f.baseline+duration));
+    const original=await start(h,f,B);
+    const S=set(await h.call(original.target,'GET',original.jar),sName,'Expires='+expires(E));
+    const prior=B+'; '+S;
+    const [originalTag]=markers(h);
+    assert.deepEqual(await h.pair('logout',prior),[['logout','revoked']]);
+    const [revoked]=sessions(h);
+    assert.equal(revoked.browser,null);assert.equal(revoked.subject,null);
+    const recover=await start(h,f,prior,true);
+    const contender=await start(h,f,kind==='two-recovery'?prior:B,kind==='two-recovery');
+    assert.notEqual(recover.T,contender.T);assert.notEqual(recover.target,contender.target);
+    assert.deepEqual(provider(f),[4,1,1]);
+    if (kind==='two-recovery') {
+      // A different canonical prior S on the same B cannot claim this envelope.
+      const presented=S.slice(sName.length+1);
+      const wrongS=(presented.startsWith('A')?'E':'A')+presented.slice(1);
+      const writes=h.writes();
+      await none(h.call(recover.target,'GET',B+'; '+sName+'='+wrongS+'; '+recover.T));
+      assert.deepEqual(h.writes(),writes);
+      assert.deepEqual(markers(h),[originalTag]);assert.deepEqual(provider(f),[4,1,1]);
+    }
+    const ordinaryFirst=kind==='ordinary-first';
+    const first=paused(h,ordinaryFirst?contender:recover);
+    let second;
+    try {
+      await first.burned.wait(first.response);
+      const firstBurn=markers(h);
+      assert.equal(firstBurn.length,2);assert.ok(firstBurn.includes(originalTag));
+      assert.deepEqual(provider(f),[4,1,1]);
+      assert.deepEqual(sessions(h),[revoked]);assert.equal(h.issueSlots(),2);
+      assert.deepEqual(await h.pair('status',prior),[['status','invalid']]);
+      assert.deepEqual(await h.pair('logout',prior),[['logout','unavailable']]);
+      if (!ordinaryFirst) {
+        second=paused(h,contender);
+        await second.burned.wait(second.response);
+        const both=markers(h);
+        assert.equal(new Set(both).size,3);assert.ok(firstBurn.every(tag=>both.includes(tag)));
+        assert.deepEqual(provider(f),[4,1,1]);
+      }
+      first.burned.release();
+      await first.verified.wait(first.response);
+      assert.deepEqual(provider(f),[5,2,2]);
+      if (second) {
+        second.burned.release();
+        await second.verified.wait(second.response);
+        assert.deepEqual(provider(f),[6,3,3]);
+      }
+      assert.deepEqual(sessions(h),[revoked]);assert.equal(h.issueSlots(),2);
+      first.verified.release();
+      const winner=set(await first.response,sName,'Expires='+expires(E));
+      assert.notEqual(winner,S);
+      const winningRows=sessions(h);
+      assert.equal(winningRows.length,2);assert.ok(winningRows.some(row=>row.browser!==null && row.subject==='synthetic-sub'));
+      assert.equal(h.issueSlots(),1); // an available slot cannot bypass the live-B fence
+      if (ordinaryFirst) {
+        // The exact prior is still revoked; a different live S blocks issue,
+        // not the recovery burn or its one provider exchange.
+        second=paused(h,recover);
+        await second.burned.wait(second.response);
+        const both=markers(h);
+        assert.equal(new Set(both).size,3);assert.ok(firstBurn.every(tag=>both.includes(tag)));
+        assert.deepEqual(provider(f),[5,2,2]);
+        second.burned.release();
+        await second.verified.wait(second.response);
+      }
+      assert.deepEqual(provider(f),[6,3,3]);
+      const beforeLoser=h.writes();
+      second.verified.release();
+      await none(second.response);
+      assert.deepEqual(h.writes(),{...beforeLoser,issue:beforeLoser.issue+1});
+      assert.deepEqual(sessions(h),winningRows);assert.equal(h.issueSlots(),1);
+      const settledMarkers=markers(h);
+      await none(h.call(recover.target,'GET',recover.jar));
+      await none(h.call(contender.target,'GET',contender.jar));
+      assert.deepEqual(markers(h),settledMarkers);assert.deepEqual(provider(f),[6,3,3]);
+      assert.deepEqual(await h.pair('status',B+'; '+winner),[['status','current']]);
+      if (kind==='two-recovery') {
+        h.lose(1); // Lose only the next exact logout COMMIT acknowledgement.
+        assert.deepEqual(await h.pair('logout',B+'; '+winner),[['logout','unavailable']]);
+        assert.deepEqual(sessions(h),winningRows.map(row=>({...row,browser:null,subject:null})));
+        assert.equal(h.issueSlots(),1);
+        assert.deepEqual(await h.pair('status',B+'; '+winner),[['status','invalid']]);
+      }
+    } finally {
+      first.release();second?.release();
+      await Promise.allSettled([first.response,second?.response]);
+    }
+  }
+  for (const order of ['two-recovery','recovery-first','ordinary-first']) await overlap(order);
 }
 
 test('fresh browser request bindings compose sealed transaction, actual SQLite and synthetic OIDC',async t=>{
