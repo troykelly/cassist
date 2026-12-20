@@ -27,6 +27,96 @@ fn nonce(byte: u8) -> Secret {
 }
 
 #[test]
+fn watchdog_skips_empty_and_saturated_not_due_passes() {
+    let mut lan = authority();
+    let start = lan.last;
+    assert!(!lan.maintain_idle(start).unwrap());
+    assert_eq!(lan.expiry_passes, 0);
+
+    for batch in 0..(MAX_CONTROLLERS / MAX_RECEIPTS) {
+        let secs = batch as u64 * RECOVERY_SECS;
+        let sample = ClockSample {
+            monotonic: start.monotonic + Duration::from_secs(secs),
+            unix_seconds: START + secs,
+        };
+        for _ in 0..MAX_RECEIPTS {
+            let grant = lan.issue(sample, Permission::Read, acl()).unwrap();
+            lan.redeem(sample, &grant.secret, &nonce(1)).unwrap();
+        }
+    }
+    assert_eq!(lan.controllers.len(), MAX_CONTROLLERS);
+    assert_eq!(lan.receipts.len(), MAX_RECEIPTS);
+    assert_eq!(lan.consumed.len(), MAX_CONSUMED);
+    let passes = lan.expiry_passes;
+    for _ in 0..10 {
+        let now = ClockSample {
+            monotonic: lan.last.monotonic + Duration::from_secs(1),
+            unix_seconds: lan.last.unix_seconds + 1,
+        };
+        assert!(!lan.maintain_idle(now).unwrap());
+    }
+    assert_eq!(lan.expiry_passes, passes);
+
+    let receipt_deadline = lan.next_record_expiry.unwrap();
+    assert!(lan
+        .maintain_idle(ClockSample {
+            monotonic: receipt_deadline,
+            unix_seconds: START + 240,
+        })
+        .unwrap());
+    assert!(lan.receipts.is_empty());
+    assert_eq!(lan.expiry_passes, passes + 1);
+    assert_eq!(lan.controllers.len(), MAX_CONTROLLERS);
+}
+
+#[test]
+fn watchdog_hints_preserve_exact_deadlines_and_wall_high_water() {
+    let mut lan = authority();
+    let start = lan.last;
+    let grant = lan.issue(start, Permission::Read, acl()).unwrap();
+    let paired = lan.redeem(start, &grant.secret, &nonce(1)).unwrap();
+    let wall_at = |seconds| ClockSample {
+        monotonic: start.monotonic,
+        unix_seconds: seconds,
+    };
+    let wall_expiry = paired.expires_at_unix_seconds;
+    assert!(!lan.maintain_idle(wall_at(wall_expiry - 1)).unwrap());
+    assert!(lan.receipts[0].key.is_some());
+    assert!(lan.maintain_idle(wall_at(wall_expiry)).unwrap());
+    assert!(lan.controllers.is_empty());
+    assert!(lan.receipts[0].key.is_none());
+    assert!(lan.expired_binding());
+    assert!(!lan.maintain_idle(start).unwrap());
+    assert_eq!(lan.last.unix_seconds, wall_expiry);
+    assert!(lan.expired_binding());
+    assert!(lan.authenticate(start, &paired.access_token).is_err());
+    lan.acknowledge_expired_bindings();
+    assert!(!lan.expired_binding());
+
+    let later = lan.issue(start, Permission::Read, acl()).unwrap();
+    assert!(matches!(
+        lan.redeem(start, &later.secret, &nonce(2)),
+        Err(PairingError::Unavailable)
+    ));
+    let mono_at = |offset| ClockSample {
+        monotonic: start.monotonic + offset,
+        unix_seconds: START,
+    };
+    assert!(lan
+        .maintain_idle(mono_at(Duration::from_secs(RECOVERY_SECS)))
+        .unwrap());
+    assert!(lan.receipts.is_empty());
+    assert!(!lan
+        .maintain_idle(mono_at(Duration::from_millis(GRANT_SECS * 1000 - 1)))
+        .unwrap());
+    assert_eq!((lan.pending.len(), lan.consumed.len()), (1, 1));
+    assert!(lan
+        .maintain_idle(mono_at(Duration::from_secs(GRANT_SECS)))
+        .unwrap());
+    assert!(lan.pending.is_empty() && lan.consumed.is_empty());
+}
+
+#[test]
 #[ignore = "control-plane cost probe; run in release mode and in isolation"]
 fn control_plane_cost_probe() {
     use std::hint::black_box;

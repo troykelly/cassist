@@ -106,6 +106,42 @@ fn register(
 }
 
 #[test]
+fn watchdog_keeps_expiry_invalidation_after_request_side_retirement() {
+    let service = service();
+    let (_, pair) = pair(&service, 41);
+    let state = &service.state;
+    let bearer = Secret::parse(pair.access_token.expose()).unwrap();
+    let socket = ws::Admission::new(state, bearer, false, false, false).unwrap();
+    let active = register(&service, &pair, Duration::from_secs(20), true);
+    let pending = register(&service, &pair, Duration::from_secs(20), false);
+    // Run the worker transition while owning the lock in this fixture so the
+    // real ticker cannot consume the deliberately staged expiry first.
+    let mut authority = state.authority().unwrap();
+    let now = ClockSample::now().unwrap();
+    let future = ClockSample {
+        unix_seconds: pair.expires_at_unix_seconds,
+        ..now
+    };
+    assert!(state.identity.valid_at(future.unix_seconds));
+    let passes = state.app.invalidation_passes();
+    assert!(!state.maintain_locked(&mut authority, false, Ok(now)));
+    assert_eq!(state.app.invalidation_passes(), passes);
+    assert!(authority.authenticate(future, &pair.access_token).is_err());
+    assert!(pending.is_drained());
+    assert!(!active.revoked());
+    assert!(!socket.is_invalidated());
+    assert!(!state.maintain_locked(&mut authority, false, Ok(future)));
+    assert!(socket.is_invalidated());
+    assert_eq!(state.app.invalidation_passes(), passes + 1);
+    assert!(!state.maintain_locked(&mut authority, false, Ok(future)));
+    assert_eq!(state.app.invalidation_passes(), passes + 1);
+
+    // Clock failure still closes committed output regardless of the hints.
+    assert!(state.maintain_locked(&mut authority, false, Err(PairingError::Unavailable)));
+    assert!(active.is_drained());
+}
+
+#[test]
 fn real_service_mutations_cancel_pending_but_not_resource_owned_playback() {
     let service = service();
     let (grant, first) = pair(&service, 4);
