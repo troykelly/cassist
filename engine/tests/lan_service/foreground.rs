@@ -862,14 +862,14 @@ except BaseException:
             "synthetic exec preparation failed"
         );
         let mut record = String::new();
-        process
-            .0
-            .stdout
-            .take()
-            .unwrap()
-            .take(64)
-            .read_to_string(&mut record)
-            .unwrap();
+        let stdout = process.0.stdout.take().unwrap();
+        let fd = stdout.as_fd();
+        // A failed fixture must not hang waiting for an unexpected inherited
+        // writer. The prep record was emitted before exec and is already ready.
+        use nix::fcntl::{fcntl, FcntlArg, OFlag};
+        let flags = OFlag::from_bits_truncate(fcntl(fd, FcntlArg::F_GETFL).unwrap());
+        fcntl(fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).unwrap();
+        stdout.take(64).read_to_string(&mut record).unwrap();
         let (fds, signals) = record
             .trim_end_matches('\n')
             .split_once(' ')
