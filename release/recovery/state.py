@@ -100,6 +100,14 @@ class Status:
     conflict: bool
 
 
+@dataclass(frozen=True, slots=True)
+class AdmissionHead:
+    """Interrupted admission identity; replay still requires the original inputs."""
+
+    version: Version
+    ticket_sha256: str
+
+
 def _check(test, message):
     if not test:
         raise Refused(message)
@@ -230,6 +238,44 @@ class _Delivery:
             return callback(*args)
         finally:
             self._in_callback = False
+
+    def recovery_head(self) -> AdmissionHead | Status | None:
+        """Discover restart work under this lease without creating an intent or permit."""
+        self._live()
+        with self._store._transaction('ro') as db:
+            self._store._validate(db)
+            tickets = db.execute('SELECT singleton, version, ticket FROM admission LIMIT 2').fetchall()
+            rows = db.execute(f'SELECT seq, {_BINDING}, decision, forward_only '
+                              'FROM releases INDEXED BY one_outstanding_release '
+                              "WHERE decision IN ('running', 'rollback', 'forward') LIMIT 2").fetchall()
+            # `release` is the pending table's integer primary key. Inspect
+            # at most two owners, including intents hidden by a bad decision.
+            pending = db.execute('SELECT release FROM pending ORDER BY release LIMIT 2').fetchall()
+            _check(len(tickets) <= 1 and len(rows) <= 1, 'multiple recovery heads')
+            _check(not pending or (not tickets and rows and pending == [(rows[0][0],)]),
+                   'pending operation has no matching recovery head')
+            if rows:
+                seq, *fields, decision, forward = rows[0]
+                binding = Binding(*fields)
+                active = _head_version(binding.version)
+                _check(binding.repository_id == self._store._config[0] and active.channel == binding.channel
+                       and forward in (0, 1) and (decision == 'running' or forward == (decision == 'forward')),
+                       'invalid unresolved release binding')
+            if tickets:
+                singleton, text, digest = tickets[0]
+                version = _head_version(text)
+                latest = db.execute('SELECT version FROM releases ORDER BY seq DESC LIMIT 1').fetchone()
+                _check(singleton == 1 and (latest is None or version > _head_version(latest[0])),
+                       'invalid or stale admission ticket')
+                _check(not db.execute('SELECT 1 FROM releases WHERE version = ?', (text,)).fetchone(),
+                       'admission ticket version already exists')
+                _check(not rows or (decision == 'forward' and version.channel == active.channel
+                                    and version > active),
+                       'admission conflicts with unresolved release')
+                return AdmissionHead(version, _digest(digest))
+            if rows:
+                return _release_status(db, seq, binding, decision, bool(forward))
+            return None
 
     def admit(self, authorized: VerifiedRelease, *, manifest: bytes, manifest_pin: str,
               evidence: bytes, targets: Sequence[Target], has_record: Callable,
@@ -650,8 +696,10 @@ def _target(db, seq, condition, order='position', params=()):
 
 
 def _operation(db, seq, binding, name, phase):
-    irreversible, baseline = db.execute('SELECT irreversible, baseline FROM targets WHERE release = ? AND name = ?',
-                                        (seq, name)).fetchone()
+    row = db.execute('SELECT irreversible, baseline FROM targets WHERE release = ? AND name = ?',
+                     (seq, name)).fetchone()
+    _check(row is not None, 'pending target missing from recovery plan')
+    irreversible, baseline = row
     key = gate.sha(f'{binding.repository_id}:{binding.release_id}:{binding.manifest_sha256}:'
                    f'{binding.plan_sha256}:{name}:{phase}'.encode())
     return Operation(binding, Target(name, bool(irreversible), baseline), phase, key)
@@ -668,8 +716,24 @@ def _failure(db, seq, *, force_forward=False):
 
 
 def _status(db, version):
-    seq, binding, decision, forward = _release(db, version)
+    return _release_status(db, *_release(db, version))
+
+
+def _head_version(text):
+    try:
+        version = Version.parse(text)
+    except (TypeError, ValueError):
+        raise Refused('invalid recovery head version') from None
+    _check(str(version) == text, 'invalid recovery head version')
+    return version
+
+
+def _release_status(db, seq, binding, decision, forward):
     pending = _pending(db, seq)
+    if pending:
+        _, phase, retry_at, dispatched, conflict = pending
+        _check(phase in ('stage', 'activate', 'restore') and (retry_at is None or _positive_id(retry_at))
+               and dispatched in (0, 1) and conflict in (0, 1), 'invalid pending recovery state')
     exposed = tuple(row[0] for row in db.execute(
         "SELECT name FROM targets WHERE release = ? AND state IN ('active', 'unhealthy') ORDER BY position", (seq,)))
     uncertain = (pending[0] if pending and pending[1] in ('activate', 'restore')
