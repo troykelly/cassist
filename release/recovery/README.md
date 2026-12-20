@@ -41,8 +41,33 @@ health checks or publication. The checked-in inventory still fails admission.
   Only one unresolved release is admitted across both channels; lease release
   during pending review does not remove that restriction. Never act on a
   permit outside its lease. Do not fork or detach a mutation worker; remote
-  work may outlive a process and must be reconciled independently. This is
+   work may outlive a process and must be reconciled independently. This is
    single-host coordination, not a distributed lock or remote fencing token.
+
+## Discover restart work
+
+After acquiring `Store.delivery()`, trusted automation can call
+`turn.recovery_head()` without supplying a guessed CalVer. One read-only
+transaction reports:
+
+- `AdmissionHead`: the canonical parsed version and digest of the interrupted
+  admission ticket. It takes precedence over a quiescent, same-channel forward
+  predecessor during successor admission. Replay `admit()` with the exact
+  original trusted inputs; this digest identifies the ticket, not those inputs
+  or authority to reconstruct them.
+- `Status`: the sole unresolved release across both channels, with its binding,
+  decision, any pending operation and persisted retry deadline. Follow the
+  existing transition and reconciliation rules for that decision. A pending
+  operation is not a permit, even if the previous worker obtained one.
+- `None`: neither an admission ticket nor an unresolved release is present.
+  This does not say anything about current remote state.
+
+Discovery refuses inconsistent ticket, unresolved release or pending-operation
+state it observes; it is not a database integrity audit of historical releases.
+It does not write an intent, clear a retry, issue a permit, observe any provider
+or change a channel pointer.
+`current(channel)` still reports the last completed release, not restart work.
+This API supplies restart discovery to a future executor; it does not add one.
 
 ## Private Linux binary staging
 
