@@ -207,8 +207,11 @@ archive/member hashes and builds a wheel with hash-pinned setuptools in an
 empty network namespace as the unprivileged runner. It verifies the generated
 wheel's modules, metadata and RECORD and retains the upstream MIT and paired
 historical CPython PSF notices privately until scratch cleanup. There is no
-generic source fallback, uploaded wheel or cache. It checks the primary
-upstream wheel digests, installs that run's resolved wheels by hash, and runs
+generic source fallback, uploaded wheel or cache. The repository's reviewed
+checksum-pinned uv resolves the binary closure without installation or build;
+pip checks the complete exact hash-pinned selection and reports actual wheel
+origins and hashes. It checks the primary upstream wheel digests, installs
+that run's resolved wheels by hash, and runs
 the same synthetic direct-client tests in both profiles. It imports Core but
 starts no HA service, discovery, or integration.
 This checks compatibility with the resolved packages, not Marketplace
