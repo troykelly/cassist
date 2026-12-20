@@ -166,7 +166,8 @@ class ReceiptTests(unittest.TestCase):
             root = Path(temp).resolve()
             base = root / "private"
             release = base / GNU / "release"
-            harness = release / "deps/lan_service-abc123"
+            unit = "0123456789abcdef"
+            harness = release / f"build/cassist-engine/{unit}/out/lan_service-{unit}"
             harness.parent.mkdir(parents=True)
             harness.touch()
             engine = release / "cassist-engine"
@@ -190,6 +191,9 @@ class ReceiptTests(unittest.TestCase):
             self.assertEqual(select(binary, test, passed), harness)
             normal_profile = {"test": True, "opt_level": "3"}
             harness_profile = {"test": False, "opt_level": "3"}
+            old_layout = release / f"deps/lan_service-{unit}"
+            wrong_unit = release / f"build/cassist-engine/{'0' * 16}/out/lan_service-{unit}"
+            wrong_package = release / f"build/unrelated/{unit}/out/lan_service-{unit}"
             for label, records in (
                 ("receipt JSON", ("synthetic raw input",)),
                 ("build-finished success", (binary, test)),
@@ -200,13 +204,26 @@ class ReceiptTests(unittest.TestCase):
                 ("normal engine path and filenames", (dict(binary, executable=str(harness)), test, passed)),
                 ("normal engine freshness", (dict(binary, fresh=False), test, passed)),
                 ("integration harness role", (binary, dict(test, profile=harness_profile), passed)),
-                ("integration harness path and filenames", (binary, dict(test, executable=str(engine)), passed)),
-                ("integration harness path and filenames", (binary, dict(test, filenames=[str(engine)]), passed)),
+                ("integration harness executable name", (binary, dict(test, executable=str(engine)), passed)),
+                ("integration harness executable name", (binary, dict(test, executable=None), passed)),
+                ("integration harness executable name", (binary, dict(test, executable=str(harness) + ".exe"), passed)),
+                ("integration harness executable name", (binary, dict(test, executable=str(harness)[:-1] + "F"), passed)),
+                ("integration harness unit path", (binary, dict(test, executable=str(old_layout)), passed)),
+                ("integration harness unit path", (binary, dict(test, executable=str(wrong_unit)), passed)),
+                ("integration harness unit path", (binary, dict(test, executable=str(wrong_package)), passed)),
+                ("integration harness filenames", (binary, dict(test, filenames=[str(engine)]), passed)),
+                ("integration harness filenames", (binary, dict(test, filenames=[str(harness), str(engine)]), passed)),
                 ("integration harness freshness", (binary, dict(test, fresh=True), passed)),
             ):
                 with self.subTest(label=label), self.assertRaises(ActivationReceiptRefused) as caught:
                     select(*records)
                 self.assertEqual(str(caught.exception), f"activation Cargo {label}")
+            harness.unlink()
+            with self.assertRaisesRegex(ActivationReceiptRefused, "^activation Cargo integration harness canonical file$"):
+                select(binary, test, passed)
+            harness.symlink_to(engine)
+            with self.assertRaisesRegex(ActivationReceiptRefused, "^activation Cargo integration harness canonical file$"):
+                select(binary, test, passed)
 
     def test_activation_snapshot_detects_changed_bytes_and_identical_replacement(self):
         with tempfile.TemporaryDirectory() as temp:

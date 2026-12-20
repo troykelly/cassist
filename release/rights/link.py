@@ -150,10 +150,17 @@ def activation_harness(receipt, root, base, target, engine):
         require(binary["fresh"] is True)
     with receipt_stage("activation Cargo integration harness role"):
         test = select("test", "engine/tests/lan_service.rs", "lan_service")
-    with receipt_stage("activation Cargo integration harness path and filenames"):
-        name = Path(test["executable"]).name
-        require(re.fullmatch(r"lan_service-[0-9a-f]+", name) is not None)
-        harness = safe_path(test["executable"], base, (target, "release", "deps", name))
+    with receipt_stage("activation Cargo integration harness executable name"):
+        require(isinstance(test["executable"], str))
+        match = re.fullmatch(r"lan_service-([0-9a-f]{16})", Path(test["executable"]).name)
+        require(match is not None)
+    # Cargo 1.100 stores tests under the package's hashed compilation unit.
+    parts = (target, "release", "build", "cassist-engine", match[1], "out", match[0])
+    with receipt_stage("activation Cargo integration harness unit path"):
+        require(test["executable"] == str(base.joinpath(*parts)))
+    with receipt_stage("activation Cargo integration harness canonical file"):
+        harness = safe_path(test["executable"], base, parts)
+    with receipt_stage("activation Cargo integration harness filenames"):
         require(test["filenames"] == [str(harness)])
     with receipt_stage("activation Cargo integration harness freshness"):
         require(test["fresh"] is False)

@@ -609,17 +609,30 @@ fn supervisor_activation_boots_matching_child_and_restart_discards_authority() {
     use supervisor_boot::{activation, launch_inner};
     use tokio::{io::AsyncWriteExt, net::UnixStream};
 
-    // The post-link checker validates the exact release/deps harness and its
-    // sibling engine. Tie the existing Cargo spawn path to that layout without
-    // accepting any runtime executable override.
+    // Tie the hashed Cargo 1.100 release test unit to the already inspected
+    // sibling engine without accepting any runtime executable override.
     let executable = std::path::Path::new(env!("CARGO_BIN_EXE_cassist-engine"));
     let post_link = std::env::var("CASSIST_SYNTHETIC_POST_LINK_TEST").as_deref() == Ok("1");
     if post_link {
         let harness = std::env::current_exe().unwrap().canonicalize().unwrap();
-        let deps = harness.parent().unwrap();
-        assert_eq!(deps.file_name().unwrap(), "deps");
-        let sibling = deps.parent().unwrap().join("cassist-engine");
-        assert!(executable.canonicalize().unwrap() == sibling);
+        let out = harness.parent().unwrap();
+        let unit = out.parent().unwrap();
+        let package = unit.parent().unwrap();
+        let build = package.parent().unwrap();
+        let release = build.parent().unwrap();
+        assert_eq!(out.file_name().unwrap(), "out");
+        assert_eq!(package.file_name().unwrap(), "cassist-engine");
+        assert_eq!(build.file_name().unwrap(), "build");
+        assert_eq!(release.file_name().unwrap(), "release");
+        assert_eq!(
+            release.parent().unwrap().file_name().unwrap(),
+            "x86_64-unknown-linux-gnu"
+        );
+        let hash = unit.file_name().unwrap().to_str().unwrap();
+        assert_eq!(hash.len(), 16);
+        assert!(hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert!(harness == out.join(format!("lan_service-{hash}")));
+        assert!(executable.canonicalize().unwrap() == release.join("cassist-engine"));
     }
 
     let rt = supervisor_runtime();
