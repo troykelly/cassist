@@ -5,7 +5,7 @@
 use super::{
     usable, Change, Discovery, Error, Event, Interface, Kind, Path, MAX_LABEL_BYTES, SERVICE,
 };
-use std::{net::IpAddr, num::NonZeroU32, time::Duration};
+use std::{cmp::Ordering, net::IpAddr, num::NonZeroU32, time::Duration};
 
 const GRACE: Duration = Duration::from_secs(1);
 const MAX_NAME: usize = 255;
@@ -135,6 +135,12 @@ pub struct Record {
     pub cache_flush: bool,
 }
 
+impl Record {
+    fn compare_data(a: &Self, b: &Self) -> Ordering {
+        a.data.cmp(&b.data)
+    }
+}
+
 /// Atomic typed observation. Time and sequence come from the serialized local
 /// ingress, not DNS. Number admitted observations contiguously from one.
 pub struct Batch<'a> {
@@ -148,6 +154,12 @@ struct Timed {
     data: RecordData,
     heard: Duration,
     expires: Duration,
+}
+
+impl Timed {
+    fn compare_data(a: &Self, b: &Self) -> Ordering {
+        a.data.cmp(&b.data)
+    }
 }
 
 struct LinkRecords {
@@ -248,7 +260,7 @@ impl RecordDiscovery {
             self.incoming.reserve_exact(Self::MAX_BATCH);
         }
         self.incoming.extend_from_slice(records);
-        self.incoming.sort_unstable_by(|a, b| a.data.cmp(&b.data));
+        self.incoming.sort_unstable_by(Record::compare_data);
         if self.incoming.windows(2).any(|pair| {
             pair[0].data == pair[1].data
                 && (pair[0].ttl_seconds != pair[1].ttl_seconds
@@ -559,7 +571,7 @@ impl LinkRecords {
             }
         }
         if additions != 0 {
-            self.records.sort_unstable_by(|a, b| a.data.cmp(&b.data));
+            self.records.sort_unstable_by(Timed::compare_data);
         }
         self.update_next();
         Ok(dirty || additions != 0)
@@ -684,16 +696,18 @@ mod tests {
         assert_eq!(cache.paths(sec(1)).unwrap().count(), 0);
         ingest(&mut cache, a, 2, sec(2), &service()).unwrap();
         ingest(&mut cache, b, 2, sec(3), &[v6]).unwrap();
-        let mut paths = cache.paths(sec(9)).unwrap();
-        let path = paths.find(|path| path.interface() == a).unwrap();
-        assert_eq!(path.instance(), "speaker.one");
-        assert_eq!(path.kind(), Kind::Unknown);
-        assert_eq!(path.expires_at(), sec(10));
-        assert_eq!(
-            path.endpoints().last().unwrap().to_string(),
-            "[fe80::1%7]:8009"
-        );
-        let old_a = path.presence();
+        let old_a = {
+            let mut paths = cache.paths(sec(9)).unwrap();
+            let path = paths.find(|path| path.interface() == a).unwrap();
+            assert_eq!(path.instance(), "speaker.one");
+            assert_eq!(path.kind(), Kind::Unknown);
+            assert_eq!(path.expires_at(), sec(10));
+            assert_eq!(
+                path.endpoints().last().unwrap().to_string(),
+                "[fe80::1%7]:8009"
+            );
+            path.presence()
+        };
         let old_b = cache
             .paths(sec(9))
             .unwrap()
