@@ -10,9 +10,9 @@ engine=$(cd "$engine" && pwd -P)
 test -f "$engine/tests/lan_service/java_library_fixture.rs" || { printf '%s\n' 'Synthetic test fixture missing from selected engine checkout.' >&2; exit 1; }
 build=$(mktemp -d /tmp/cassist-library-engine.XXXXXXXX)
 case "$build" in /tmp/cassist-library-engine.????????) ;; *) exit 1 ;; esac
-[ "$(realpath -- "$build")" = "$build" ]
 trap 'rm -rf -- "${build:?}"' EXIT
 trap 'exit 1' HUP INT TERM
+[ "$(realpath -- "$build")" = "$build" ]
 src="$repo/android/app/src/main/java/app/cassist/android"
 javac --release 17 -encoding UTF-8 -Xlint:all -Werror -d "$build" \
     "$src/WatchSocket.java" "$src/WatchJson.java" "$src/SessionWatch.java" "$src/LibraryBrowse.java" "$src/QueueCommand.java" \
@@ -24,7 +24,7 @@ javac --release 17 -encoding UTF-8 -Xlint:all -Werror -d "$build" \
 cargo test --manifest-path "$engine/Cargo.toml" --locked --offline --no-run \
     --test lan_service --message-format=json > "$build/cargo.json"
 identity="$repo/android/watch-tests/engine/fixture_identity.py"
-fixture=$(python3 -B "$identity" select "$build/identity.json" "$build/cargo.json" "$engine")
+fixture=$(python3 -B "$identity" select "$build/identity.json" "$build/cargo.json" "$engine" "$mode")
 # The caller must own the target directory exclusively throughout this run.
 # Do not copy the large test binary or invoke Cargo again between cases.
 run_case() {

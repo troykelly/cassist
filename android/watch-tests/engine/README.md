@@ -14,13 +14,18 @@ the optional alternate engine checkout remain available.
 The Cargo JSON receipt must identify the exact selected engine manifest and
 `lan_service` test executable, not an arbitrary cached binary. Use an exclusively
 owned Cargo target directory throughout the run (default workspace target or an
-explicit `CARGO_TARGET_DIR`); do not build into or mutate it concurrently. The
+explicit `CARGO_TARGET_DIR`); do not build into or mutate it concurrently. A
+standalone selector can also use a Cargo-configured target directory: if the
+artifact is outside the default directory with no environment override, the
+runner checks the directory against locked offline Cargo metadata. `all` never
+does this fallback; use the explicit override for a non-default target. The
 runner checks canonical file identity before each launch and reads a streaming
 SHA-256 at the beginning and end, without copying the executable or rebuilding.
 The checks detect normal replacement or mutation, not malicious concurrent
-writes between verification and execution. The root check also exercises this
-harness with synthetic tool receipts; those tests do not replace the real five
-JVM/engine integration cases in Linux CI.
+writes between verification and execution. On Linux the root check also
+exercises this harness with synthetic tool receipts. These tests are skipped
+elsewhere because the harness uses Linux scratch and GNU timeout semantics;
+they do not replace the real five JVM/engine integration cases in Linux CI.
 
 The runner compiles the production Java socket, JSON decoder and session protocol and starts a real local Rust `LocalService` as a child on IPv4 loopback. The owner creates and edits stopped sessions over the real authenticated HTTP API solely to drive the fixture. The distinct Java reader receives only the ephemeral origin, reader bearer and leaf pin through an anonymous pipe. Raw fixture output is consumed privately; no credentials, session data or payloads are printed. Local process and socket deadlines bound the test.
 

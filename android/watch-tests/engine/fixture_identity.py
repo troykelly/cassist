@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 
 
@@ -14,7 +15,7 @@ def require(condition):
         raise ValueError("invalid fixture identity")
 
 
-def select(receipt, engine, target_root):
+def select(receipt, engine):
     package = f"path+{engine.as_uri()}#cassist-engine@0.0.0"
     record, finished = None, False
     for line in receipt:
@@ -33,8 +34,25 @@ def select(receipt, engine, target_root):
             and target["kind"] == ["test"] and target["crate_types"] == ["bin"]
             and target["src_path"] == str(engine / "tests/lan_service.rs") and record["profile"]["test"] is True)
     path = Path(record["executable"])
-    require(path.is_absolute() and path.is_relative_to(target_root) and str(path) in record["filenames"])
+    require(path.is_absolute() and str(path) in record["filenames"])
     return path
+
+
+def target_directory(engine, artifact, mode):
+    override = os.environ.get("CARGO_TARGET_DIR") or os.environ.get("CARGO_BUILD_TARGET_DIR")
+    root = Path(override or engine.parent / "target").resolve()
+    if artifact.is_relative_to(root) or override or mode == "all":
+        return root
+    # Standalone callers historically could configure Cargo's target directory
+    # without an env override. Ask Cargo only when the default does not match;
+    # never use the directory asserted by the artifact itself as authority.
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--manifest-path", str(engine / "Cargo.toml"),
+         "--format-version", "1", "--no-deps", "--locked", "--offline"],
+        stderr=subprocess.DEVNULL, timeout=15))
+    root = Path(metadata["target_directory"])
+    require(root.is_absolute())
+    return root.resolve(strict=True)
 
 
 def fingerprint(info):
@@ -62,15 +80,12 @@ def main(args):
     action, state_name, *rest = args
     state = Path(state_name)
     if action == "select":
-        receipt, engine_name = rest
+        receipt, engine_name, mode = rest
         engine = Path(engine_name)
         require(engine.resolve(strict=True) == engine)
-        # Honor the usual caller-owned target directory override. With no
-        # override, this crate belongs to the checkout's workspace target.
-        target_root = Path(os.environ.get("CARGO_TARGET_DIR") or os.environ.get("CARGO_BUILD_TARGET_DIR")
-                           or engine.parent / "target").resolve(strict=True)
         with open(receipt, encoding="utf-8") as stream:
-            path = select(stream, engine, target_root)
+            path = select(stream, engine)
+        require(path.is_relative_to(target_directory(engine, path, mode)))
         identity, sha = inspect(path, digest=True)
         with state.open("x", encoding="utf-8") as stream:
             json.dump({"path": str(path), "identity": identity, "sha256": sha}, stream)
@@ -86,5 +101,5 @@ def main(args):
 if __name__ == "__main__":
     try:
         main(sys.argv[1:])
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
         sys.exit("Synthetic engine fixture identity refused")

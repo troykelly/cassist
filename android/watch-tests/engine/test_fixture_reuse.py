@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -26,7 +27,10 @@ name = pathlib.Path(sys.argv[0]).name
 with open(os.environ['TEST_LOG'], 'a', encoding='utf-8') as stream:
     stream.write(json.dumps([name, *sys.argv[1:]]) + '\\n')
 if name == 'cargo':
-    print(pathlib.Path(os.environ['TEST_RECEIPT']).read_text(), end='')
+    if sys.argv[1] == 'metadata':
+        print(json.dumps({'target_directory': os.environ['TEST_METADATA_TARGET']}))
+    else:
+        print(pathlib.Path(os.environ['TEST_RECEIPT']).read_text(), end='')
 elif name == 'timeout':
     if os.environ.get('TEST_FAIL') == sys.argv[6]:
         sys.exit(124)
@@ -35,6 +39,7 @@ elif name == 'timeout':
 '''
 
 
+@unittest.skipUnless(sys.platform == "linux", "the JVM/engine harness requires Linux scratch and GNU timeout semantics")
 class FixtureReuse(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -103,6 +108,17 @@ class FixtureReuse(unittest.TestCase):
         result, calls = self.run_check("all", TEST_FAIL="app.cassist.android.EngineCommandsTest")
         self.assertEqual(result.returncode, 124)
         self.assert_calls(calls, MODES[:2])
+
+    def test_config_only_target_uses_cargo_metadata_only_in_standalone(self):
+        env = {"CARGO_TARGET_DIR": "", "CARGO_BUILD_TARGET_DIR": "", "TEST_METADATA_TARGET": str(self.target)}
+        result, calls = self.run_check("foreground", **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls[2], ["cargo", "metadata", "--manifest-path", str(self.engine / "Cargo.toml"),
+                                    "--format-version", "1", "--no-deps", "--locked", "--offline"])
+        self.assert_calls(calls[:2] + calls[3:], MODES[3:4])
+        result, calls = self.run_check("all", **env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_calls(calls, [])
 
     def test_mutation_detected_between_cases_and_after_final_case(self):
         for mode, expected in (("EngineCommandsTest", MODES[:2]), ("EngineForegroundBrowseTest", MODES)):
