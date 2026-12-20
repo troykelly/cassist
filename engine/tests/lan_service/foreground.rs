@@ -613,6 +613,10 @@ fn supervisor_activation_boots_matching_child_and_restart_discards_authority() {
     // sibling engine without accepting any runtime executable override.
     let executable = std::path::Path::new(env!("CARGO_BIN_EXE_cassist-engine"));
     let post_link = std::env::var("CASSIST_SYNTHETIC_POST_LINK_TEST").as_deref() == Ok("1");
+    let ha_python = std::env::var_os("CASSIST_SYNTHETIC_HA_PYTHON");
+    let ha_checkout = std::env::var_os("CASSIST_SYNTHETIC_HA_CHECKOUT");
+    assert_eq!(ha_python.is_some(), ha_checkout.is_some());
+    assert!(ha_python.is_none() || post_link);
     if post_link {
         let harness = std::env::current_exe().unwrap().canonicalize().unwrap();
         let out = harness.parent().unwrap();
@@ -675,6 +679,15 @@ fn supervisor_activation_boots_matching_child_and_restart_discards_authority() {
         serde_json::from_slice::<Value>(&grant[23..]).unwrap()
     };
     let (mut child, port) = boot(reservation);
+    let ha_elapsed = ha_python.zip(ha_checkout).map(|(python, checkout)| {
+        // Same verified release executable and supervised child, separate
+        // synthetic grant so the existing Rust lifecycle checks are unchanged.
+        let grant = rt.block_on(child.test_issue_read_grant()).unwrap();
+        assert!(grant.len() > 23 && grant[0] == 0x81);
+        let elapsed = exercise_ha_client(&python, &checkout, &grant[23..]);
+        drop(grant);
+        elapsed
+    });
     let handoff = issue(&mut child);
     let pending = issue(&mut child);
     let original = pairing(&handoff, NONCE);
@@ -701,10 +714,62 @@ fn supervisor_activation_boots_matching_child_and_restart_discards_authority() {
         // A fixed stdout witness bypasses libtest's print-macro capture and
         // does not create a file even if the assertion flag is set elsewhere.
         let mut output = io::stdout().lock();
+        if let Some(elapsed) = ha_elapsed {
+            writeln!(output, "CASSIST_POST_LINK_HA_CLIENT_OK {elapsed}").unwrap();
+        }
         output
             .write_all(b"CASSIST_POST_LINK_ACTIVATION_OK\n")
             .unwrap();
         output.flush().unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn exercise_ha_client(python: &std::ffi::OsStr, checkout: &std::ffi::OsStr, envelope: &[u8]) -> u128 {
+    use std::{path::Path, time::Instant};
+
+    let python = Path::new(python);
+    let checkout = Path::new(checkout);
+    let cwd = std::env::current_dir().unwrap();
+    assert_eq!(python, cwd.join("ha-client/venv/bin/python"));
+    assert!(checkout.is_absolute());
+    assert!((1..=1024).contains(&envelope.len()));
+    let started = Instant::now();
+    let mut command = Command::new(python);
+    let mut process = Process(
+        spawn_fixture(
+            command
+                .env_clear()
+                .env("HOME", &cwd)
+                .env("TMPDIR", &cwd)
+                .arg("-I")
+                .arg("-B")
+                .arg(checkout.join("tools/ha-client/post_link_driver.py"))
+                .arg(checkout)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+        .expect("synthetic HA launch"),
+        Lifetime::default(),
+    );
+    // A single <=1 KiB write fits an empty Linux pipe. EOF is mandatory;
+    // the envelope is never an argument, environment value, or log record.
+    let mut input = process.0.stdin.take().unwrap();
+    assert!(input.write_all(envelope).is_ok(), "synthetic HA input");
+    drop(input);
+    // Process drop on any failure kills and reaps the still-owned Python child;
+    // the enclosing post-link collector also tracks the entire process group.
+    loop {
+        if let Some(status) = process.0.try_wait().expect("synthetic HA wait") {
+            assert!(status.success(), "synthetic HA client failed");
+            return started.elapsed().as_millis();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(16),
+            "synthetic HA timeout"
+        );
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

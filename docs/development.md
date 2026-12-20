@@ -220,6 +220,19 @@ starts no HA service, discovery, or integration.
 This checks compatibility with the resolved packages, not Marketplace
 installability, protected credential storage, or a release dependency lock.
 
+The existing native Linux x64 post-link proof additionally runs the real
+Python client against the already-inspected release foreground process. It
+uses the Scaffold job's exact CPython 3.13.5 and seven reviewed, hash-pinned
+client-only wheels in private scratch (not the actual HA 3.14.10 profiles).
+A distinct synthetic read grant passes directly through a bounded private
+pipe to the client; pairing retains credentials only in memory, and the
+client must complete a verified read-only capability exchange before the
+ordinary engine lifecycle tests and cleanup witness finish. The same job
+reports preparation and client elapsed times, requires the exact client
+witness, and adds no extra Rust build, uploaded artifacts or local network
+checks. This is not an owner handoff issuer, persistent connection, HA
+config flow or physical-device qualification.
+
 The [Marketplace layout](https://contributors.home-assistant.io/marketplace/reference/repository-structure/)
 requires one integration in `custom_components/cassist/`. Add root `hacs.json`,
 a versioned manifest, brands and release checks with the [first functional
