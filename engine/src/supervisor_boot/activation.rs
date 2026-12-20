@@ -8,7 +8,7 @@ use tokio::net::UnixStream;
 const V1: &[u8] = b"CASL\x01";
 const MAX_ADDR: usize = 128;
 const MAX_ORIGIN: usize = 267;
-const MAX_MANIFEST: usize = V1.len() + 6 + MAX_ADDR + MAX_ORIGIN + FIELD_LIMIT + 32;
+pub(crate) const MAX_MANIFEST: usize = V1.len() + 6 + MAX_ADDR + MAX_ORIGIN + FIELD_LIMIT + 32;
 
 /// Called only by an independently authorized embedding context. Neither the
 /// descriptor nor the manifest proves who approved this launch.

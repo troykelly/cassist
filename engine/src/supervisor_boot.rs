@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Internal Linux launch consumer. No installed supervisor calls it yet.
-#![allow(dead_code)] // Deliberately not wired to product startup or an enrollment API.
+//! Internal Linux launch consumer shared by production and the contract fixture.
 
 #[path = "supervisor_boot/activation.rs"]
 pub(crate) mod activation;
@@ -11,19 +10,19 @@ use std::{
     net::{Shutdown, SocketAddr},
     os::fd::OwnedFd,
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{unix::pipe, UnixStream},
-    time::{sleep, timeout},
+    time::timeout,
 };
 use x509_parser::parse_x509_certificate;
 use zeroize::Zeroizing;
 
 const FIELD_LIMIT: usize = 8192;
-const DEADLINE: Duration = Duration::from_secs(2);
+pub(crate) const DEADLINE: Duration = Duration::from_secs(2);
 
 /// Coherent immutable input from the independently authorized administrative
 /// launch context. The installed executable, including directory resolution
@@ -59,6 +58,7 @@ impl<'a> AuthorizedLaunch<'a> {
     /// Only trusted integration code with an independently allowed launch
     /// and verified provider may assemble this capability. No wire caller
     /// can select any profile field or inject a provider.
+    #[cfg(test)]
     pub(crate) fn from_trusted_context(profile: Profile<'a>, credential: UnixStream) -> Self {
         Self {
             profile,
@@ -89,11 +89,12 @@ impl Drop for Running {
         // cannot leave a bootstrapped listener or child running in the background.
         self.input.take();
         self.output.take();
-        let _ = self.child.kill();
+        let _ = self.kill();
         let _ = self.child.wait();
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn launch(authorization: Option<AuthorizedLaunch<'_>>) -> io::Result<Running> {
     launch_inner(
         authorization,
@@ -103,6 +104,7 @@ pub(crate) async fn launch(authorization: Option<AuthorizedLaunch<'_>>) -> io::R
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn launch_inner(
     authorization: Option<AuthorizedLaunch<'_>>,
     spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
@@ -111,16 +113,28 @@ pub(crate) async fn launch_inner(
     launch_with_progress(authorization, spawn, before_ack, |_| {}).await
 }
 
+#[cfg(test)]
 pub(crate) async fn launch_with_progress(
     authorization: Option<AuthorizedLaunch<'_>>,
     spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
     before_ack: impl std::future::Future<Output = ()>,
-    mut read_progress: impl FnMut(usize),
+    read_progress: impl FnMut(usize),
 ) -> io::Result<Running> {
+    let authorization = authorization.ok_or(io::ErrorKind::PermissionDenied)?;
+    let (executable, frame) = prepare(authorization, read_progress).await?;
+    let mut running = Running::spawn(executable, spawn)?;
+    running.ack(frame, before_ack).await?;
+    Ok(running)
+}
+
+pub(crate) async fn prepare(
+    authorization: AuthorizedLaunch<'_>,
+    mut read_progress: impl FnMut(usize),
+) -> io::Result<(&Path, Zeroizing<Vec<u8>>)> {
     let AuthorizedLaunch {
         profile,
         mut credential,
-    } = authorization.ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
+    } = authorization;
     if !profile.executable.is_absolute()
         || profile.address.port() == 0
         || !(1..=267).contains(&profile.origin.len())
@@ -175,64 +189,89 @@ pub(crate) async fn launch_with_progress(
     }
     drop(key);
 
-    let mut command = Command::new(profile.executable);
-    command
-        .env_clear()
-        .current_dir("/")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let child = spawn(&mut command)?;
-    let mut running = Running {
-        child,
-        input: None,
-        output: None,
-    };
-    let req: OwnedFd = running.child.stdin.take().ok_or_else(invalid)?.into();
-    let ack: OwnedFd = running.child.stdout.take().ok_or_else(invalid)?.into();
-    running.input = Some(pipe::Sender::from_owned_fd(req)?);
-    running.output = Some(pipe::Receiver::from_owned_fd(ack)?);
-    timeout(DEADLINE, async {
-        running
-            .input
-            .as_mut()
-            .ok_or_else(invalid)?
-            .write_all(&frame)
-            .await?;
-        drop(frame);
-        before_ack.await;
-        let mut reply = [0; 3];
-        running
-            .output
-            .as_mut()
-            .ok_or_else(invalid)?
-            .read_exact(&mut reply)
-            .await?;
-        if reply != [0, 1, 0x80] {
-            return Err(invalid());
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|_| expired())??;
-    Ok(running)
+    Ok((profile.executable, frame))
 }
 
 impl Running {
+    pub(crate) fn spawn(
+        executable: &Path,
+        spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
+    ) -> io::Result<Self> {
+        let mut command = Command::new(executable);
+        command
+            .env_clear()
+            .current_dir("/")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let child = spawn(&mut command)?;
+        let mut running = Running {
+            child,
+            input: None,
+            output: None,
+        };
+        let req: OwnedFd = running.child.stdin.take().ok_or_else(invalid)?.into();
+        let ack: OwnedFd = running.child.stdout.take().ok_or_else(invalid)?.into();
+        running.input = Some(pipe::Sender::from_owned_fd(req)?);
+        running.output = Some(pipe::Receiver::from_owned_fd(ack)?);
+        Ok(running)
+    }
+
+    pub(crate) async fn ack(
+        &mut self,
+        frame: Zeroizing<Vec<u8>>,
+        before_ack: impl std::future::Future<Output = ()>,
+    ) -> io::Result<()> {
+        timeout(DEADLINE, async {
+            self.input
+                .as_mut()
+                .ok_or_else(invalid)?
+                .write_all(&frame)
+                .await?;
+            drop(frame);
+            before_ack.await;
+            let mut reply = [0; 3];
+            self.output
+                .as_mut()
+                .ok_or_else(invalid)?
+                .read_exact(&mut reply)
+                .await?;
+            if reply != [0, 1, 0x80] {
+                return Err(invalid());
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| expired())?
+    }
+
+    pub(crate) fn close_request(&mut self) {
+        self.input.take();
+    }
+
+    pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    pub(crate) fn kill(&mut self) -> io::Result<()> {
+        self.child.kill()
+    }
+
+    #[cfg(test)]
     pub(crate) async fn shutdown(mut self) -> io::Result<()> {
         // EOF is the existing protocol's graceful stop. Keep the reply pipe
         // open so the child can distinguish it from concurrent peer loss.
-        self.input.take();
+        self.close_request();
         timeout(DEADLINE, async {
             loop {
-                if let Some(status) = self.child.try_wait()? {
+                if let Some(status) = self.try_wait()? {
                     return if status.success() {
                         Ok(())
                     } else {
                         Err(invalid())
                     };
                 }
-                sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await

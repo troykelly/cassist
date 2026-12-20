@@ -1,17 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Foreground entry point for an already-authorized local supervisor.
+//! Private foreground and Linux supervision entry points.
 #![forbid(unsafe_code)]
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "foreground.rs"]
 mod foreground;
+#[cfg(target_os = "linux")]
+#[cfg_attr(test, allow(dead_code))] // Contract hooks are exercised by the integration harness.
+mod supervisor_boot;
+#[cfg(target_os = "linux")]
+mod supervisor_entry;
 
 fn main() -> std::process::ExitCode {
     // Never format provisioning input or a panic into the supervisor's logs.
     std::panic::set_hook(Box::new(|_| {}));
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        if foreground::run().is_ok() {
+        #[cfg(target_os = "linux")]
+        let result = {
+            let mut args = std::env::args_os().skip(1);
+            match (args.next(), args.next(), args.next()) {
+                (Some(mode), Some(path), None) if mode == "--supervise" => {
+                    supervisor_entry::run(std::path::Path::new(&path))
+                }
+                (None, None, None) => foreground::run(),
+                _ => Err(std::io::ErrorKind::InvalidInput.into()),
+            }
+        };
+        #[cfg(target_os = "macos")]
+        let result = if std::env::args_os().nth(1).is_none() {
+            foreground::run()
+        } else {
+            Err(std::io::ErrorKind::InvalidInput.into())
+        };
+        if result.is_ok() {
             std::process::ExitCode::SUCCESS
         } else {
             std::process::ExitCode::from(1)

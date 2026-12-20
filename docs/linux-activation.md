@@ -1,6 +1,6 @@
-# ADR · Inactive Linux engine activation input
+# ADR · Private Linux engine activation
 
-**Status:** Accepted for the private input boundary only. No installer, unit,
+**Status:** Private input and Linux execution mode only. No installer, unit,
 manager integration, or host activation is supplied by this increment.
 
 A future Linux deployment may use a systemd system service only after the
@@ -36,10 +36,45 @@ acknowledging. The supervisor requires the exact acknowledgement and owns child
 shutdown/reaping. No key, grant, or credential is printed or put in the child
 arguments, environment or a persistent file by this boundary.
 
+## Linux process contract
+
+An independently authorized caller executes the protected absolute
+`cassist-engine` with exactly `--supervise /absolute/protected/profile.casl`.
+The caller must protect all path ancestors, the public manifest, the executable,
+the loader, the execution environment and the procfs mount. The manifest is
+opened once, must be a bounded regular file and may not be a symlink at its
+leaf. The supervisor never selects a profile or accepts an executable in it.
+It starts the same running image via `/proc/self/exe` with a clean environment,
+no arguments and only the existing child bootstrap pipes. Argument-free
+foreground mode remains unchanged; macOS does not accept `--supervise`.
+
+The caller supplies only descriptors 0, 1 and 2 and leaves SIGINT, SIGTERM and
+SIGCHLD unblocked. The adapter checks the descriptors presented at entry;
+it cannot attest the caller's pre-exec state. Descriptor 0 is the exclusive connected endpoint of an
+unnamed Unix stream socket pair. The provider writes one 1–8192-byte PKCS#8
+key and shuts down its write half; the reader makes a single bounded read to
+EOF with a two-second deadline and retires the connection in both directions.
+The child does not inherit the endpoint. No key path, environment variable,
+terminal input, provider detection, grant, or readiness protocol exists.
+
+The authorized caller may use a separate pinned TLS connection as a startup
+probe. Internally, an exact child acknowledgement is required before steady
+supervision. With handlers installed, SIGTERM or SIGINT cancels startup or closes
+the request pipe, keeps the reply pipe open for graceful shutdown and reaps the
+exact child. A signal does not interrupt the synchronous profile read or spawn;
+the supervisor checks stop before provisioning the child after spawn.
+After two seconds without graceful exit, the supervisor kills and reaps it
+and reports failure. Unexpected child exit is failure even with exit status
+zero. There is no steady-state timer, polling, watchdog or automatic restart.
+If the supervisor dies abruptly, the child sees the private pipe peer loss;
+this is not a guarantee against kernel stalls. The external manager remains
+responsible for bounded containment and for signaling the supervisor, rather
+than just exiting after the one-shot credential handoff.
+
 ## Explicitly deferred
 
 - Trusted manager installation, an automated identity initializer, OS credential
-  acquisition, any on-disk state and profile source, activation policy and
+  acquisition, persistent identity state and profile provisioning, activation policy and
   release qualification. The boundary does not select or probe any key store.
   A service-manager credential file is not this connected input, and accepting
   one requires separately designed trusted integration. No daemon activation
@@ -61,8 +96,10 @@ policy](releases.md). The tests use synthetic credentials and the real Linux
 child, not an actual system manager, installer, or machine credential source.
 
 The [native Linux x64 CI proof](../release/rights/README.md#same-job-post-link-observations)
-runs the existing synthetic activation/restart fixture against the exact
-post-link-inspected release executable, not a substituted test build. It uses
-loopback and private pipes without relying on egress (the hosted runner is not
-a network sandbox). It adds no startup interface, installer, host permission,
-publication authority or ARM64 runtime evidence.
+runs the activation/restart fixture and the real supervisor mode against the
+exact post-link-inspected release executable, not a substituted test build.
+It checks external pinned TLS across restarts and observes listener release
+after orderly stop and abrupt supervisor death. It uses loopback and private
+pipes without relying on egress (the hosted runner is not a network sandbox).
+It supplies no installer, host permission, publication authority or ARM64
+runtime evidence.

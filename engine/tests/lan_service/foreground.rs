@@ -259,7 +259,7 @@ fn reserve() -> Reservation {
                 return Reservation {
                     port: Arc::new(Port(udp)),
                     listener: Some(listener),
-                }
+                };
             }
             Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
             Err(e) => panic!("fixture TCP reservation: {:?}", e.kind()),
@@ -697,6 +697,7 @@ fn supervisor_activation_boots_matching_child_and_restart_discards_authority() {
     drop(child);
     let _reusable = port.bind();
     if post_link {
+        exercise_production_supervisor(true);
         // A fixed stdout witness bypasses libtest's print-macro capture and
         // does not create a file even if the assertion flag is set elsewhere.
         let mut output = io::stdout().lock();
@@ -704,6 +705,324 @@ fn supervisor_activation_boots_matching_child_and_restart_discards_authority() {
             .write_all(b"CASSIST_POST_LINK_ACTIVATION_OK\n")
             .unwrap();
         output.flush().unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn production_supervisor_lifecycle() {
+    exercise_production_supervisor(false);
+}
+
+#[cfg(target_os = "linux")]
+fn exercise_production_supervisor(isolated: bool) {
+    use nix::{
+        sys::signal::{kill, Signal},
+        unistd::Pid,
+    };
+    use std::{
+        fs,
+        net::Shutdown,
+        os::{
+            fd::OwnedFd,
+            unix::{fs::MetadataExt, net::UnixStream},
+        },
+        path::PathBuf,
+        time::Instant,
+    };
+
+    // Subreaping is process-wide. Enable it only in the post-link checker’s
+    // isolated one-test process, never in the ordinary parallel test suite.
+    struct Subreaper;
+    impl Drop for Subreaper {
+        fn drop(&mut self) {
+            let _ = nix::sys::prctl::set_child_subreaper(false);
+        }
+    }
+    let _adopt = isolated.then(|| {
+        nix::sys::prctl::set_child_subreaper(true).unwrap();
+        Subreaper
+    });
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut bytes = [0; 16];
+            getrandom::fill(&mut bytes).unwrap();
+            let path = std::env::temp_dir().join(format!(
+                "cassist-activation-{:032x}",
+                u128::from_ne_bytes(bytes)
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn until<T>(stage: &str, mut probe: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(value) = probe() {
+                return value;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "synthetic owner deadline expired: {stage}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    let dir = Scratch::new();
+    let path = dir.0.join("public.casl");
+    let reservation = reserve();
+    let address = reservation.local_addr().unwrap();
+    let origin = format!("https://{address}");
+    let (leaf, key) = keypair("127.0.0.1");
+    let key = Zeroizing::new(key);
+    let pin = leaf_pin(&leaf);
+    let expected_pin =
+        base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, &pin).unwrap();
+    let manifest = activation_manifest(
+        address.to_string().as_bytes(),
+        origin.as_bytes(),
+        &leaf,
+        &expected_pin,
+    );
+    fs::write(&path, &manifest).unwrap();
+    let peer = Peer::new(address, leaf);
+    let claim = reservation.release();
+
+    // Cargo's environment cleanup does not close inherited FDs or unblock
+    // signals. The single-threaded fixture prepares both, then execs the
+    // observed engine path without changing PID or reading the credential.
+    const EXEC: &str = r#"
+import errno, os, signal, sys
+try:
+    signals = {signal.SIGTERM, signal.SIGINT, signal.SIGCHLD}
+    blocked = signal.pthread_sigmask(signal.SIG_UNBLOCK, ()) & signals
+    extras = 0
+    for fd in map(int, os.listdir('/proc/self/fd')):
+        if fd > 2:
+            try:
+                os.close(fd)
+            except OSError as e:
+                if e.errno != errno.EBADF:
+                    raise
+            else:
+                extras += 1
+    os.write(1, f'{extras} {len(blocked)}\n'.encode('ascii'))
+    # Match Python subprocess' normal restoration of signals it ignores.
+    for sig in signals | {signal.SIGPIPE, signal.SIGXFSZ}:
+        signal.signal(sig, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, signals)
+    if sys.argv[3] == 'stray':
+        os.dup2(2, 3, inheritable=True)
+    os.execve(sys.argv[1], [sys.argv[1], '--supervise', sys.argv[2]], {})
+except BaseException:
+    os._exit(125)
+"#;
+    let exe = env!("CARGO_BIN_EXE_cassist-engine");
+    let image = fs::metadata(exe).unwrap();
+    let start = |profile: &std::path::Path, stray: bool| {
+        let (mut provider, input) = UnixStream::pair().unwrap();
+        provider
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        if stray {
+            // Give the negative case valid activation input before the child
+            // can refuse; the credential write cannot race its exit.
+            provider.write_all(key.secret_der()).unwrap();
+            provider.shutdown(Shutdown::Write).unwrap();
+        }
+        let mut cmd = Command::new("/usr/bin/python3");
+        let fd: OwnedFd = input.into();
+        let process = spawn_fixture(
+            cmd.env_clear()
+                .args(["-I", "-S", "-B", "-c", EXEC, exe])
+                .arg(profile)
+                .arg(if stray { "stray" } else { "clean" })
+                .stdin(Stdio::from(fd))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        )
+        .unwrap();
+        (Process(process, Lifetime::default()), provider)
+    };
+    let exited = |process: &mut Process| {
+        let status = process.0.try_wait().unwrap()?;
+        assert_ne!(
+            status.code(),
+            Some(125),
+            "synthetic exec preparation failed"
+        );
+        let mut record = String::new();
+        let stdout = process.0.stdout.take().unwrap();
+        let fd = stdout.as_fd();
+        // A failed fixture must not hang waiting for an unexpected inherited
+        // writer. The prep record was emitted before exec and is already ready.
+        use nix::fcntl::{fcntl, FcntlArg, OFlag};
+        let flags = OFlag::from_bits_truncate(fcntl(fd, FcntlArg::F_GETFL).unwrap());
+        fcntl(fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).unwrap();
+        stdout.take(64).read_to_string(&mut record).unwrap();
+        let (fds, signals) = record
+            .trim_end_matches('\n')
+            .split_once(' ')
+            .expect("fixture launch counters");
+        let counts = (fds.parse::<u32>().unwrap(), signals.parse::<u8>().unwrap());
+        Some((status, counts))
+    };
+    let signal_pid = |process: &Process, signal| {
+        kill(
+            Pid::from_raw(i32::try_from(process.0.id()).unwrap()),
+            signal,
+        )
+        .unwrap();
+    };
+    let retire = |provider: &mut UnixStream, stage| match provider.read(&mut [0]) {
+        Ok(0) => {}
+        Ok(_) => panic!("unexpected credential reply: {stage}"),
+        Err(error) => panic!("credential retirement: {stage}: {:?}", error.kind()),
+    };
+
+    // Missing/linked profiles and a provider that never sends write EOF must
+    // fail and retire the protected connection without a listener.
+    let alias = dir.0.join("aliased.casl");
+    std::os::unix::fs::symlink(&path, &alias).unwrap();
+    for (stage, profile) in [
+        ("refuse missing profile", &dir.0.join("missing.casl")),
+        ("refuse linked profile", &alias),
+        ("refuse credential without EOF", &path),
+    ] {
+        let (mut child, mut provider) = start(profile, false);
+        let (status, counts) = until(stage, || exited(&mut child));
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "{stage}: pre-scrub counts {counts:?}"
+        );
+        retire(&mut provider, stage);
+    }
+
+    let (mut stray, _provider) = start(&path, true);
+    let (status, counts) = until("refuse stray descriptor", || exited(&mut stray));
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "stray descriptor: pre-scrub counts {counts:?}"
+    );
+
+    // Cancellation after handler installation but before credential
+    // completion is orderly and retires both directions of the socket.
+    let (mut pending, mut provider) = start(&path, false);
+    let status_path = format!("/proc/{}/status", pending.0.id());
+    let ready = [Signal::SIGTERM, Signal::SIGINT, Signal::SIGCHLD]
+        .into_iter()
+        .fold(0_u64, |bits, sig| bits | (1 << (sig as u32 - 1)));
+    until("install supervisor signal handlers", || {
+        if let Some((status, counts)) = exited(&mut pending) {
+            panic!(
+                "supervisor exited before cancellation: {status:?}, pre-scrub counts {counts:?}"
+            );
+        }
+        let observed = fs::metadata(format!("/proc/{}/exe", pending.0.id())).ok()?;
+        if (observed.dev(), observed.ino()) != (image.dev(), image.ino()) {
+            return None;
+        }
+        let status = fs::read_to_string(&status_path).unwrap();
+        let caught = status
+            .lines()
+            .find_map(|line| line.strip_prefix("SigCgt:"))?;
+        let caught = u64::from_str_radix(caught.trim(), 16).unwrap();
+        (caught & ready == ready).then_some(())
+    });
+    signal_pid(&pending, Signal::SIGTERM);
+    let (status, counts) = until("cancel incomplete credential", || exited(&mut pending));
+    assert!(
+        status.success(),
+        "credential cancellation: {status:?}, pre-scrub counts {counts:?}"
+    );
+    retire(&mut provider, "cancel incomplete credential");
+
+    let mut reservation = Some(claim.bind());
+    let stops = [Signal::SIGTERM, Signal::SIGINT, Signal::SIGKILL];
+    for &stop in &stops[..if isolated { 3 } else { 2 }] {
+        let port = reservation.take().unwrap().release();
+        let (mut process, mut provider) = start(&path, false);
+        provider.write_all(key.secret_der()).unwrap();
+        provider.shutdown(Shutdown::Write).unwrap();
+        retire(&mut provider, "provider EOF before child activation");
+        let mut connection = until(&format!("pinned TLS before {stop:?}"), || {
+            if let Some((status, counts)) = exited(&mut process) {
+                panic!(
+                    "supervisor exited before pinned TLS: {status:?}, pre-scrub counts {counts:?}"
+                );
+            }
+            match peer.peer("127.0.0.1", &pin) {
+                Ok(tls) => Some(tls),
+                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => None,
+                Err(error) => panic!("synthetic pinned TLS: {:?}", error.kind()),
+            }
+        });
+        match TcpListener::bind(address) {
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}
+            _ => panic!("duplicate bind while the pinned TLS listener is live"),
+        }
+        let orphan = (stop == Signal::SIGKILL).then(|| {
+            let pid = process.0.id();
+            let list = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap();
+            let mut children = list.split_ascii_whitespace();
+            let pid = children.next().unwrap().parse::<i32>().unwrap();
+            assert!(pid > 0 && children.next().is_none());
+            Pid::from_raw(pid)
+        });
+        signal_pid(&process, stop);
+        let (status, counts) = until(&format!("supervisor exit after {stop:?}"), || {
+            exited(&mut process)
+        });
+        assert_eq!(
+            status.success(),
+            stop != Signal::SIGKILL,
+            "{stop:?}: pre-scrub counts {counts:?}"
+        );
+        assert!(match connection.read(&mut [0]) {
+            Ok(0) => true,
+            Err(err) => matches!(
+                err.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
+            ),
+            _ => false,
+        });
+        drop(connection);
+        if let Some(pid) = orphan {
+            use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+            let status = until("reap adopted engine", || {
+                match waitpid(pid, Some(WaitPidFlag::WNOHANG)).unwrap() {
+                    WaitStatus::StillAlive => None,
+                    status => Some(status),
+                }
+            });
+            assert!(matches!(status, WaitStatus::Exited(child, _) if child == pid));
+        }
+        reservation = Some(until(
+            &format!("rebind owned address after {stop:?}"),
+            || {
+                let _guard = handoff_guard();
+                match TcpListener::bind(address) {
+                    Ok(listener) => Some(Reservation {
+                        port: Arc::clone(&port),
+                        listener: Some(listener),
+                    }),
+                    Err(error) if error.kind() == io::ErrorKind::AddrInUse => None,
+                    Err(error) => panic!("synthetic rebind: {:?}", error.kind()),
+                }
+            },
+        ));
     }
 }
 
