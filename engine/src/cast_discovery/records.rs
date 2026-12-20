@@ -10,6 +10,9 @@ use std::{cmp::Ordering, net::IpAddr, num::NonZeroU32, time::Duration};
 const GRACE: Duration = Duration::from_secs(1);
 const MAX_NAME: usize = 255;
 
+#[cfg(test)]
+mod wire;
+
 /// Canonical instance label for the exact Cast service, after DNS label decoding.
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Instance {
@@ -228,9 +231,17 @@ impl RecordDiscovery {
             batch.observed_at,
             batch.records,
         );
+        self.finish_admission(batch.interface, result)
+    }
+
+    fn finish_admission(
+        &mut self,
+        interface: Interface,
+        result: Result<(), Error>,
+    ) -> Result<(), Error> {
         if result.is_err() {
             // Never expose partial updates or extrapolate an ambiguous epoch.
-            let _ = self.close_interface(batch.interface);
+            let _ = self.close_interface(interface);
         }
         self.incoming.clear();
         self.snapshots.clear();
@@ -262,6 +273,11 @@ impl RecordDiscovery {
             self.incoming.reserve_exact(Self::MAX_BATCH);
         }
         self.incoming.extend_from_slice(records);
+        self.normalize_incoming(now)?;
+        self.apply_incoming(interface, sequence, now)
+    }
+
+    fn normalize_incoming(&mut self, now: Duration) -> Result<(), Error> {
         self.incoming.sort_unstable_by(Record::compare_data);
         if self.incoming.windows(2).any(|pair| {
             pair[0].data == pair[1].data
@@ -278,6 +294,15 @@ impl RecordDiscovery {
         {
             return Err(Error::InvalidRecord);
         }
+        Ok(())
+    }
+
+    fn apply_incoming(
+        &mut self,
+        interface: Interface,
+        sequence: u64,
+        now: Duration,
+    ) -> Result<(), Error> {
         if now < self.now {
             return Err(Error::ClockRegression);
         }

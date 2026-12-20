@@ -39,6 +39,7 @@ zune-jpeg = { version = "=0.5.17", default-features = false }
 nix = { version = "=0.32.0", default-features = false, features = ["time"] }
 
 [dev-dependencies]
+domain = { version = "=0.13.1", default-features = false }
 rcgen = { version = "=0.14.12", default-features = false, features = ["ring"] }
 
 [[bench]]
