@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Private Linux stages with bounded synthetic, never runnable payloads."""
 
+from contextlib import closing
+import errno
 import fcntl
 import os
+import sqlite3
 import stat
 import struct
 import sys
@@ -154,7 +157,7 @@ class NativeTests(unittest.TestCase):
         self.assertTrue((old / op.key).is_file())
         self.assertEqual(list(self.root.iterdir()), [])
 
-    def test_process_death_before_and_after_link(self):
+    def interrupted(self, phase):
         child = '''
 import os, sys
 from pathlib import Path
@@ -174,14 +177,156 @@ with store.delivery() as turn:
     op = turn.next_operation(versions.Version.parse(version))
     turn.dispatch_native_stage(op, path / 'source', native.NativeSlots(path / 'slots', reserve_bytes=4096, reserve_inodes=2))
 '''
+        run = self.child(child, str(self.rel), phase)
+        self.assertEqual(run.returncode, 91, run.stderr.decode())
+
+    def checkpoint(self, op):
+        with closing(sqlite3.connect(self.path / 'decision.sqlite3')) as db:
+            target, = db.execute('SELECT state FROM targets WHERE name = ?', (op.target.name,)).fetchone()
+            events = tuple(row[0] for row in db.execute('SELECT event FROM audit WHERE target = ? ORDER BY rowid',
+                                                       (op.target.name,)))
+        return target, events
+
+    def test_process_death_before_and_after_link(self):
         with self.store.delivery() as turn:
             op = self.begin(turn)
         slot = self.root / op.key
         for phase, present in [('before', False), ('after', True)]:
-            run = self.child(child, str(self.rel), phase)
-            self.assertEqual(run.returncode, 91, run.stderr.decode())
+            self.interrupted(phase)
             self.assertEqual(list(self.root.iterdir()), [slot] if present else [])
             self.assertEqual(self.store.status(self.rel).pending, op)
         with self.reopen().delivery() as turn, patch.object(native._LocalSlots, 'submit', side_effect=self.fail):
             self.assertIs(turn.dispatch_native_stage(op, self.source, self.adapter), state.StageDispatch.NO_DISPATCH)
         self.assertEqual(slot.read_bytes(), self.input(op.target.name).read_bytes())
+
+    def test_late_sync_failure_never_checkpoints_until_verified_retry(self):
+        prior = self.root / 'prior'
+        prior.write_bytes(b'previous private slot')
+        original = prior.stat().st_ino
+        real_sync = os.fsync
+        with self.store.delivery() as turn:
+            op = self.begin(turn)
+            slot = self.root / op.key
+
+            def fail_after_link(fd):
+                if slot.exists() and os.path.samestat(os.fstat(fd), slot.stat()):
+                    raise OSError(errno.EIO, 'synthetic late file sync failure')
+                return real_sync(fd)
+
+            with patch.object(native.os, 'fsync', side_effect=fail_after_link):
+                with self.assertRaisesRegex(OSError, 'late file sync'):
+                    turn.dispatch_native_stage(op, self.source, self.adapter)
+            inode = slot.stat().st_ino
+            self.assertEqual(self.checkpoint(op)[0], 'new')
+            self.assertNotIn('match', self.checkpoint(op)[1])
+            self.assertEqual(self.store.status(self.rel).pending, op)
+
+        # A restart retries the same committed inode. A second late failure
+        # still cannot checkpoint, even though the exact bytes are present.
+        def fail_root_sync(fd):
+            if os.path.samestat(os.fstat(fd), self.root.stat()):
+                raise OSError(errno.EIO, 'synthetic late root sync failure')
+            return real_sync(fd)
+
+        with self.reopen().delivery() as turn, patch.object(native._LocalSlots, 'submit', side_effect=self.fail):
+            with patch.object(native.os, 'fsync', side_effect=fail_root_sync):
+                with self.assertRaisesRegex(OSError, 'late root sync'):
+                    turn.dispatch_native_stage(op, self.source, self.adapter)
+            self.assertEqual(self.checkpoint(op)[0], 'new')
+            self.assertNotIn('match', self.checkpoint(op)[1])
+            self.assertEqual(self.store.status(self.rel).pending, op)
+            self.assertIs(turn.dispatch_native_stage(op, self.source, self.adapter), state.StageDispatch.NO_DISPATCH)
+            self.assertEqual(self.checkpoint(op)[0], 'staged')
+            self.assertIn('match', self.checkpoint(op)[1])
+            self.assertIsNone(self.store.status(self.rel).pending)
+        self.assertEqual((slot.stat().st_ino, slot.read_bytes()), (inode, self.input(op.target.name).read_bytes()))
+        self.assertEqual((prior.stat().st_ino, prior.read_bytes()), (original, b'previous private slot'))
+        self.assertIsNone(self.store.current('stable'))
+
+    def test_stopped_forward_retains_exact_killed_stage_without_checkpoint(self):
+        prior = self.root / 'prior'
+        prior.write_bytes(b'previous private slot')
+        with self.store.delivery() as turn:
+            op = self.begin(turn)
+        self.interrupted('after')
+        slot = self.root / op.key
+        inode = slot.stat().st_ino
+        with self.reopen().delivery() as turn:
+            turn.fail(self.rel, digest(b'failed release'), unsafe_to_restore=True)
+            with self.assertRaisesRegex(state.Refused, 'quiescence'):
+                turn.resume_forward(self.rel, digest(b'compatibility'))
+        source = self.input(op.target.name)
+        blob = source.read_bytes()
+        source.unlink()
+        with self.reopen().delivery() as turn, patch.object(native._LocalSlots, 'submit', side_effect=self.fail):
+            self.assertIs(turn.dispatch_native_stage(op, None, self.adapter), state.StageDispatch.NO_DISPATCH)
+            self.assertEqual(self.checkpoint(op)[0], 'new')
+            self.assertIn('linux-native-retained', self.checkpoint(op)[1])
+            self.assertIsNone(self.store.status(self.rel).pending)
+            self.assertIsNone(turn.next_operation(self.rel))
+            turn.resume_forward(self.rel, digest(b'compatibility'))
+            self.assertEqual(turn.next_operation(self.rel), op)
+            with self.assertRaises(FileNotFoundError):
+                turn.dispatch_native_stage(op, self.source, self.adapter)
+            self.assertEqual(self.checkpoint(op)[0], 'new')
+            source.write_bytes(blob)
+            self.assertIs(turn.dispatch_native_stage(op, self.source, self.adapter), state.StageDispatch.NO_DISPATCH)
+            self.assertEqual(self.checkpoint(op)[0], 'staged')
+        self.assertEqual((slot.stat().st_ino, slot.read_bytes()), (inode, blob))
+        self.assertEqual(prior.read_bytes(), b'previous private slot')
+        self.assertIsNone(self.store.current('stable'))
+
+    def test_stopped_rollback_quiescent_after_prelink_death(self):
+        prior = self.root / 'prior'
+        prior.write_bytes(b'previous private slot')
+        with self.store.delivery() as turn:
+            op = self.begin(turn)
+        self.interrupted('before')
+        with self.reopen().delivery() as turn, patch.object(native._LocalSlots, 'submit', side_effect=self.fail):
+            turn.fail(self.rel, digest(b'failed release'))
+            with self.assertRaisesRegex(state.Refused, 'rollback is incomplete'):
+                turn.finish_rollback(self.rel)
+            self.assertIs(turn.dispatch_native_stage(op, None, self.adapter), state.StageDispatch.NO_DISPATCH)
+            self.assertEqual(self.checkpoint(op)[0], 'new')
+            self.assertIn('quiescent', self.checkpoint(op)[1])
+            self.assertNotIn('match', self.checkpoint(op)[1])
+            self.assertIsNone(self.store.status(self.rel).pending)
+            turn.finish_rollback(self.rel)
+        self.assertEqual(self.store.status(self.rel).decision, 'restored')
+        self.assertEqual(list(self.root.iterdir()), [prior])
+        self.assertEqual(prior.read_bytes(), b'previous private slot')
+        self.assertIsNone(self.store.current('stable'))
+
+    def test_stopped_rollback_retains_linked_slot_only_after_durable_inspection(self):
+        with self.store.delivery() as turn:
+            op = self.begin(turn)
+        self.interrupted('after')
+        slot = self.root / op.key
+        inode = slot.stat().st_ino
+        blob = self.input(op.target.name).read_bytes()
+        self.input(op.target.name).unlink()
+        real_sync = os.fsync
+
+        def fail_root_sync(fd):
+            if os.path.samestat(os.fstat(fd), self.root.stat()):
+                raise OSError(errno.EIO, 'synthetic stopped root sync failure')
+            return real_sync(fd)
+
+        with self.reopen().delivery() as turn, patch.object(native._LocalSlots, 'submit', side_effect=self.fail):
+            turn.fail(self.rel, digest(b'failed release'))
+            with patch.object(native.os, 'fsync', side_effect=fail_root_sync):
+                with self.assertRaisesRegex(OSError, 'stopped root sync'):
+                    turn.dispatch_native_stage(op, None, self.adapter)
+            self.assertEqual(self.checkpoint(op)[0], 'new')
+            self.assertNotIn('linux-native-retained', self.checkpoint(op)[1])
+            self.assertEqual(self.store.status(self.rel).pending, op)
+            with self.assertRaisesRegex(state.Refused, 'rollback is incomplete'):
+                turn.finish_rollback(self.rel)
+            self.assertIs(turn.dispatch_native_stage(op, None, self.adapter), state.StageDispatch.NO_DISPATCH)
+            self.assertEqual(self.checkpoint(op)[0], 'new')
+            self.assertIn('linux-native-retained', self.checkpoint(op)[1])
+            self.assertIsNone(self.store.status(self.rel).pending)
+            turn.finish_rollback(self.rel)
+        self.assertEqual(self.store.status(self.rel).decision, 'restored')
+        self.assertEqual((slot.stat().st_ino, slot.read_bytes()), (inode, blob))
+        self.assertIsNone(self.store.current('stable'))
