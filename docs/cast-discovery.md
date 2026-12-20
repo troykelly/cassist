@@ -67,6 +67,23 @@ protected. Shared PTR does not flush its siblings. Unrepresentable positive
 deadlines invalidate the epoch; grace never extends a representable expiry.
 No query scheduling or refresh traffic is implemented.
 
+A staged socket-free wire projection is compiled **only in engine unit tests**
+with `domain` 0.13.1, default features disabled, as a development dependency.
+It consumes complete multicast response payloads (the future ingress must
+establish transport scope and reject local truncation), caps input at 9,000
+bytes and 64 total questions/records, and exhausts all candidate-response
+sections. Only Answer and Additional IN PTR/SRV/A/AAAA can feed the typed
+cache. The parser checks framing and exact selected RDATA boundaries, preserves
+decoded labels and raw TTL/flush; unknown/unselected RDATA is opaque, not cache
+evidence. Queries and nonstandard responses are ignored. Multicast ID, AA and
+TC are not admission flags. Malformed or conflicting projected observations
+are discarded before mutation; empty projection consumes no sequence or time.
+Valid nonempty projections consume one owner-admitted sequence even if typed
+interest subsequently drops every record. Capacity loss or stale admitted
+chronology is a separate epoch failure. This is not a production dependency,
+receiver, live resolver or authorization mechanism. Production promotion needs
+separate dependency-rights and ingress qualification.
+
 Record interest is scoped to the same interface. Retain SRV only for an instance
 with live Cast PTR evidence; retain usable A/AAAA only for a host referenced by
 a live local, nonzero-port SRV of such an instance. A single batch can establish
