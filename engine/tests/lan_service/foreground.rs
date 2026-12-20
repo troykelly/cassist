@@ -725,7 +725,11 @@ fn supervisor_activation_boots_matching_child_and_restart_discards_authority() {
 }
 
 #[cfg(target_os = "linux")]
-fn exercise_ha_client(python: &std::ffi::OsStr, checkout: &std::ffi::OsStr, envelope: &[u8]) -> u128 {
+fn exercise_ha_client(
+    python: &std::ffi::OsStr,
+    checkout: &std::ffi::OsStr,
+    envelope: &[u8],
+) -> u128 {
     use std::{path::Path, time::Instant};
 
     let python = Path::new(python);
