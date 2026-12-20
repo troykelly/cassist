@@ -788,12 +788,108 @@ fn exercise_production_supervisor(isolated: bool) {
     let pin = leaf_pin(&leaf);
     let expected_pin =
         base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, &pin).unwrap();
-    let manifest = activation_manifest(
+    let expected = activation_manifest(
         address.to_string().as_bytes(),
         origin.as_bytes(),
         &leaf,
         &expected_pin,
     );
+    let der = dir.0.join("public.der");
+    fs::write(&der, &leaf).unwrap();
+    let address_text = address.to_string();
+    let prepare = |args: &[&std::ffi::OsStr]| {
+        use nix::fcntl::{fcntl, FcntlArg, OFlag};
+        let mut process = Process(
+            spawn_fixture(
+                command()
+                    .arg("--prepare-activation")
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped()),
+            )
+            .unwrap(),
+            Lifetime::default(),
+        );
+        let status = until("prepare public activation profile", || {
+            process.0.try_wait().unwrap()
+        });
+        let nonblocking = |fd: std::os::fd::BorrowedFd<'_>| {
+            let flags = OFlag::from_bits_truncate(fcntl(fd, FcntlArg::F_GETFL).unwrap());
+            fcntl(fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).unwrap();
+        };
+        let mut bytes = Vec::new();
+        // This small synthetic record fits the pipe; a stalled or unexpectedly
+        // large writer is stopped by the owner deadline above.
+        let stdout = process.0.stdout.take().unwrap();
+        nonblocking(stdout.as_fd());
+        stdout.take(16_384).read_to_end(&mut bytes).unwrap();
+        let mut stderr = process.0.stderr.take().unwrap();
+        nonblocking(stderr.as_fd());
+        assert_eq!(stderr.read(&mut [0]).unwrap(), 0);
+        (status, bytes)
+    };
+    use std::ffi::OsStr;
+    let args = [
+        OsStr::new(&address_text),
+        OsStr::new(&origin),
+        der.as_os_str(),
+        OsStr::new(&pin),
+    ];
+    let (status, manifest) = prepare(&args);
+    assert!(status.success());
+    assert!(
+        manifest == expected,
+        "prepared CASL differs from independent v1 wire fixture"
+    );
+    let (status, repeated) = prepare(&args);
+    assert!(
+        status.success() && repeated == manifest,
+        "CASL output is not deterministic"
+    );
+    let bad_der = dir.0.join("bad.der");
+    fs::write(&bad_der, b"not DER").unwrap();
+    let trailing_der = dir.0.join("trailing.der");
+    let mut trailing = leaf.as_ref().to_vec();
+    trailing.push(0);
+    fs::write(&trailing_der, trailing).unwrap();
+    let large_der = dir.0.join("large.der");
+    fs::write(&large_der, [0; 8193]).unwrap();
+    let linked_der = dir.0.join("linked.der");
+    std::os::unix::fs::symlink(&der, &linked_der).unwrap();
+    let wrong_origin = format!("https://wrong.invalid:{}", address.port());
+    let wildcard = format!("0.0.0.0:{}", address.port());
+    let wrong_pin = "A".repeat(43);
+    for (index, value) in [
+        (0, OsStr::new(&wildcard)),
+        (0, OsStr::new("127.0.0.1:0")),
+        (1, OsStr::new(&wrong_origin)),
+        (2, bad_der.as_os_str()),
+        (2, trailing_der.as_os_str()),
+        (2, large_der.as_os_str()),
+        (2, linked_der.as_os_str()),
+        (2, OsStr::new("relative.der")),
+        (3, OsStr::new(&wrong_pin)),
+        (3, OsStr::new("=")),
+    ] {
+        let mut invalid = args;
+        invalid[index] = value;
+        let (status, bytes) = prepare(&invalid);
+        assert_eq!(status.code(), Some(1));
+        assert!(bytes.is_empty());
+    }
+    let (status, bytes) = prepare(&args[..3]);
+    assert_eq!(status.code(), Some(1));
+    assert!(bytes.is_empty());
+    let [address_arg, origin_arg, leaf_arg, pin_arg] = args;
+    let (status, bytes) = prepare(&[
+        address_arg,
+        origin_arg,
+        leaf_arg,
+        pin_arg,
+        OsStr::new("extra"),
+    ]);
+    assert_eq!(status.code(), Some(1));
+    assert!(bytes.is_empty());
     fs::write(&path, &manifest).unwrap();
     let peer = Peer::new(address, leaf);
     let claim = reservation.release();

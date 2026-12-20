@@ -30,12 +30,11 @@ enum Host<'a> {
 }
 
 impl Identity {
-    pub(super) fn configure(
+    pub(super) fn public(
         address: SocketAddr,
         origin: &str,
-        leaf: CertificateDer<'static>,
-        key: &PrivateKeyDer<'static>,
-    ) -> io::Result<(Self, TlsAcceptor)> {
+        leaf: &CertificateDer<'_>,
+    ) -> io::Result<Self> {
         let (authority, host, port) =
             parse_origin(origin).ok_or_else(|| bad("noncanonical local origin"))?;
         if port != address.port()
@@ -45,8 +44,8 @@ impl Identity {
         {
             return Err(bad("listener does not match local origin"));
         }
-        if leaf.len() > 8 * 1024 || key.secret_der().len() > 8 * 1024 {
-            return Err(bad("local certificate or key too large"));
+        if leaf.len() > 8 * 1024 {
+            return Err(bad("local certificate too large"));
         }
         let name = match host {
             Host::Dns(dns) => {
@@ -54,11 +53,11 @@ impl Identity {
             }
             Host::Ip(ip) => ServerName::from(ip),
         };
-        let end = webpki::EndEntityCert::try_from(&leaf).map_err(|_| bad("invalid local leaf"))?;
+        let end = webpki::EndEntityCert::try_from(leaf).map_err(|_| bad("invalid local leaf"))?;
         end.verify_is_valid_for_subject_name(&name)
             .map_err(|_| bad("local leaf SAN does not match the origin"))?;
         let ([], cert) =
-            parse_x509_certificate(&leaf).map_err(|_| bad("invalid local certificate DER"))?
+            parse_x509_certificate(leaf).map_err(|_| bad("invalid local certificate DER"))?
         else {
             return Err(bad("trailing data in local certificate"));
         };
@@ -66,7 +65,10 @@ impl Identity {
             cert.validity().not_before.timestamp(),
             cert.validity().not_after.timestamp(),
         );
-        let identity = Self {
+        if validity.0 > validity.1 {
+            return Err(bad("invalid local certificate validity interval"));
+        }
+        Ok(Self {
             origin: origin.to_owned(),
             pin: URL_SAFE_NO_PAD.encode(Sha256::digest(cert.public_key().raw)),
             authority: authority.to_owned(),
@@ -75,7 +77,19 @@ impl Identity {
                 Host::Ip(_) => None,
             },
             validity,
-        };
+        })
+    }
+
+    pub(super) fn configure(
+        address: SocketAddr,
+        origin: &str,
+        leaf: CertificateDer<'static>,
+        key: &PrivateKeyDer<'static>,
+    ) -> io::Result<(Self, TlsAcceptor)> {
+        if key.secret_der().len() > 8 * 1024 {
+            return Err(bad("local key too large"));
+        }
+        let identity = Self::public(address, origin, &leaf)?;
         if !identity.valid_at(
             super::ClockSample::now()
                 .map_err(|_| bad("local clock unavailable"))?

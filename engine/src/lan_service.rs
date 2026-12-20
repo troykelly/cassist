@@ -42,6 +42,23 @@ const ADMISSIONS_PER_SECOND: usize = 32;
 const CONNECTION_DEADLINE: Duration = Duration::from_secs(5);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Check a staged public listener identity without binding, a wall-clock check,
+/// or private-key access. The active service independently validates all live
+/// conditions; this does not authenticate a caller or prove key possession.
+#[cfg(target_os = "linux")]
+pub fn validate_public_identity(
+    address: SocketAddr,
+    origin: &str,
+    leaf: &[u8],
+    expected_pin: &str,
+) -> io::Result<()> {
+    let identity = Identity::public(address, origin, &CertificateDer::from(leaf))?;
+    if identity.pin != expected_pin {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
 // v1 interoperates with classical TLS implementations. Ring already serves the
 // URL input policy; do not pull in a second crypto backend for the listener.
 #[allow(deprecated, reason = "classical TLS 1.2 and 1.3 per the v1 contract")]
