@@ -17,7 +17,9 @@ const marker = (n=1,expiresAt=base+1000,retireAt=expiresAt+120) => {
 test('leased replay statements enforce exact lease, profile, prior pair and separate retirement',()=>{
   const db=new DatabaseSync(':memory:');
   try {
-    db.function('unixepoch',()=>base/1000);
+    // SQLite dispatches UDFs by arity; a zero-argument stub misses this call.
+    db.function('unixepoch',mode=>{assert.equal(mode,'subsec');return base/1000;});
+    assert.equal(db.prepare("SELECT CAST(round(unixepoch('subsec') * 1000) AS INTEGER) AS ms").get().ms,base);
     db.exec(replaySchema);db.exec(leasedReplaySchema);
     db.exec(`CREATE TABLE portal_session_profile(singleton INTEGER PRIMARY KEY,pin TEXT);
       INSERT INTO portal_session_profile VALUES(1,'p');
@@ -30,18 +32,22 @@ test('leased replay statements enforce exact lease, profile, prior pair and sepa
       [a[0],tag,base-11,base,...a.slice(4)]]) assert.deepEqual(db.prepare(leasedReplayBurn).all(...args),[]);
     db.prepare('INSERT INTO portal_session VALUES(?,?,?)').run(s,b,base+1);
     assert.deepEqual(db.prepare(leasedRecoveryReplayBurn).all(...a,s,b,base-10),[]);
+    assert.equal(db.prepare('SELECT count(*) n FROM portal_leased_replay').get().n,0);
+    const ordinary=[a[0],new Uint8Array(32).fill(7),...a.slice(2)];
+    assert.deepEqual(db.prepare(leasedReplayBurn).all(...ordinary).map(row=>row.burned),[1]);
+    assert.deepEqual(db.prepare(leasedReplayBurn).all(...ordinary),[]);
     db.exec('UPDATE portal_session SET expires_at=0');
-    assert.equal(db.prepare(leasedRecoveryReplayBurn).all(...a,s,b,base-10)[0].burned,1);
+    assert.deepEqual(db.prepare(leasedRecoveryReplayBurn).all(...a,s,b,base-10).map(row=>row.burned),[1]);
     assert.deepEqual(db.prepare(leasedReplayBurn).all(...a),[]);
     for(let n=1;n<=6;n++) {
       db.prepare('INSERT INTO portal_leased_replay VALUES(?,?)').run(base-n,new Uint8Array(32).fill(n));
       db.prepare('INSERT INTO login_replay VALUES(?,?)').run(base-n,new Uint8Array(32).fill(n));
     }
     assert.equal(db.prepare(leasedReplayReclaim).all(base-10,base+11).length,4);
-    assert.equal(db.prepare('SELECT count(*) n FROM portal_leased_replay').get().n,3);
+    assert.equal(db.prepare('SELECT count(*) n FROM portal_leased_replay').get().n,4);
     assert.equal(db.prepare('SELECT count(*) n FROM login_replay').get().n,6);
     db.prepare(reclaimSql).run(base-10,base+11);
-    assert.equal(db.prepare('SELECT count(*) n FROM portal_leased_replay').get().n,3);
+    assert.equal(db.prepare('SELECT count(*) n FROM portal_leased_replay').get().n,4);
   } finally {db.close();}
 });
 

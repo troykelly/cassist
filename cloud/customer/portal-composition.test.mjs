@@ -362,7 +362,12 @@ async function exerciseLeased(t,fixture) {
   async function setup(f,attemptSlots=40) {
     const db=new DatabaseSync(':memory:');t.after(()=>db.close());
     let offset=0,lost=0;
-    db.function('unixepoch',()=> (f.clock()+offset)/1000);
+    db.function('unixepoch',mode=>{assert.equal(mode,'subsec');return (f.clock()+offset)/1000;});
+    function assertPrimary() {
+      const {ms}=db.prepare("SELECT CAST(round(unixepoch('subsec') * 1000) AS INTEGER) AS ms").get();
+      assert.equal(ms,f.clock()+offset,'synthetic leased SQL primary clock diverged');
+    }
+    assertPrimary();
     const guarded={get isTransaction(){return db.isTransaction;},prepare:s=>db.prepare(s),exec(s){
       db.exec(s);
       if (s==='COMMIT' && lost>0 && --lost===0) throw Error('synthetic committed but reply lost');
@@ -392,7 +397,7 @@ async function exerciseLeased(t,fixture) {
       return seen;
     };
     const count=table=>db.prepare('SELECT count(*) n FROM '+table).get().n;
-    return {db,call,pair,skew:value=>{offset=value;},lose:number=>{lost=number;},
+    return {db,call,pair,skew:value=>{offset=value;assertPrimary();},lose:number=>{lost=number;},
       counts:()=>['portal_binding_lease','portal_leased_replay','portal_session'].map(count),
       remaining:()=>db.prepare('SELECT remaining FROM portal_binding_budget').get().remaining};
   }
@@ -425,6 +430,7 @@ async function exerciseLeased(t,fixture) {
   h.db.prepare('UPDATE portal_binding_lease SET expires_at=?').run(L-1);
   await none(h.call(a.target,'GET',a.jar)); // authentic T, changed authoritative L
   assert.deepEqual(h.counts(),[1,0,0]);assert.equal(f.counts.token,0);
+  assert.equal(f.counts.discovery,1);assert.equal(f.counts.jwks,0);
   h.db.prepare('UPDATE portal_binding_lease SET expires_at=?').run(L);
   const finishes=await Promise.all([h.call(a.target,'GET',a.jar),h.call(a.target,'GET',a.jar)]);
   const issued=finishes.filter(r=>r.headers.getSetCookie().length);
@@ -452,6 +458,7 @@ async function exerciseLeased(t,fixture) {
   const edge=fixture(), e=await setup(edge,4), lease=edge.baseline+duration;
   const EB=set(await e.call('/_auth/bootstrap'),bName,'Expires='+expires(lease));
   edge.advance(duration-301_011);
+  e.skew(0); // the SQL clock must follow the fixture's large jump too
   const edgeT=await start(e,edge,EB);
   edge.advance(1);
   await none(e.call('/_auth/login','POST',EB)); // full unclipped band exceeds stage cutoff
