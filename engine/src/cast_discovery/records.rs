@@ -155,9 +155,41 @@ pub struct Batch<'a> {
     pub records: &'a [Record],
 }
 
+/// Bounds on one owner-ordered receipt, and the separate cache watermark.
+#[derive(Clone, Copy)]
+struct AdmissionTime {
+    earliest: Duration,
+    latest: Duration,
+    apply_at: Duration,
+}
+
+impl AdmissionTime {
+    fn exact(now: Duration) -> Self {
+        Self {
+            earliest: now,
+            latest: now,
+            apply_at: now,
+        }
+    }
+
+    fn validate(self, watermark: Duration, receipt_floor: Duration) -> Result<(), Error> {
+        if self.earliest > self.latest
+            || self.latest > self.apply_at
+            || self.apply_at < watermark
+            || self.earliest < receipt_floor
+        {
+            return Err(Error::ClockRegression);
+        }
+        if self.apply_at - self.earliest >= GRACE {
+            return Err(Error::StaleEvent);
+        }
+        Ok(())
+    }
+}
+
 struct Timed {
     data: RecordData,
-    heard: Duration,
+    heard_latest: Duration,
     expires: Duration,
 }
 
@@ -171,6 +203,7 @@ struct LinkRecords {
     interface: Interface,
     sequence: u64,
     event_sequence: u64,
+    last_receipt_floor: Duration,
     next: Option<Duration>,
     records: Vec<Timed>,
     #[cfg(test)]
@@ -209,6 +242,7 @@ impl RecordDiscovery {
             interface,
             sequence: 0,
             event_sequence: 0,
+            last_receipt_floor: Duration::ZERO,
             next: None,
             records: Vec::new(),
             #[cfg(test)]
@@ -274,7 +308,7 @@ impl RecordDiscovery {
         }
         self.incoming.extend_from_slice(records);
         self.normalize_incoming(now)?;
-        self.apply_incoming(interface, sequence, now)
+        self.apply_incoming(interface, sequence, AdmissionTime::exact(now))
     }
 
     fn normalize_incoming(&mut self, now: Duration) -> Result<(), Error> {
@@ -301,11 +335,15 @@ impl RecordDiscovery {
         &mut self,
         interface: Interface,
         sequence: u64,
-        now: Duration,
+        time: AdmissionTime,
     ) -> Result<(), Error> {
-        if now < self.now {
-            return Err(Error::ClockRegression);
-        }
+        let now = time.apply_at;
+        let link = self
+            .links
+            .iter()
+            .find(|link| link.interface == interface)
+            .ok_or(Error::StaleInterface)?;
+        time.validate(self.now, link.last_receipt_floor)?;
         // Expiry failures already close their exact epochs. Do not drop a
         // valid packet (and create a gap) on a different epoch.
         let (expired, _) = self.advance(now, Some(interface))?;
@@ -323,6 +361,7 @@ impl RecordDiscovery {
             .sum();
         let link = &mut self.links[index];
         link.sequence = sequence;
+        link.last_receipt_floor = time.earliest;
         if !self.incoming.is_empty() {
             let selected = link.interest(&self.incoming).1;
             let mut i = 0;
@@ -332,7 +371,7 @@ impl RecordDiscovery {
                 keep
             });
         }
-        let dirty = link.apply(now, &self.incoming, other_slots)?;
+        let dirty = link.apply(time, &self.incoming, other_slots)?;
         if dirty || expired {
             self.publish(index)?;
         }
@@ -604,7 +643,7 @@ impl LinkRecords {
 
     fn apply(
         &mut self,
-        now: Duration,
+        time: AdmissionTime,
         incoming: &[Record],
         other_slots: usize,
     ) -> Result<bool, Error> {
@@ -638,7 +677,7 @@ impl LinkRecords {
 
         // A grace deadline beyond the clock's representable horizon cannot
         // shorten a representable expiry. Positive expiry must be exact.
-        let grace = now.saturating_add(GRACE);
+        let grace = time.latest.saturating_add(GRACE);
         let mut dirty = false;
         let mut flush = [false; RecordDiscovery::MAX_BATCH];
         let mut start = 0;
@@ -657,11 +696,16 @@ impl LinkRecords {
                 .map(|i| &incoming[i]);
             let expires = match new {
                 Some(record) if record.ttl_seconds > 0 => {
-                    old.heard = now;
-                    deadline(now, record.ttl_seconds).ok_or(Error::InvalidRecord)?
+                    old.heard_latest = time.latest;
+                    deadline(time.earliest, record.ttl_seconds).ok_or(Error::InvalidRecord)?
                 }
                 Some(_) => old.expires.min(grace),
-                None if old.data.group() != Group::Ptr && now - old.heard > GRACE => {
+                None if old.data.group() != Group::Ptr
+                    && time
+                        .earliest
+                        .checked_sub(old.heard_latest)
+                        .is_some_and(|age| age > GRACE) =>
+                {
                     let group = old.data.group();
                     let lower =
                         incoming.partition_point(|record| record.data.group().key() < group.key());
@@ -690,8 +734,9 @@ impl LinkRecords {
             {
                 self.records.push(Timed {
                     data: record.data,
-                    heard: now,
-                    expires: deadline(now, record.ttl_seconds).ok_or(Error::InvalidRecord)?,
+                    heard_latest: time.latest,
+                    expires: deadline(time.earliest, record.ttl_seconds)
+                        .ok_or(Error::InvalidRecord)?,
                 });
             }
         }

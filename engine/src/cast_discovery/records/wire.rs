@@ -3,7 +3,7 @@
 //! Socket-free ingress for complete, interface-scoped multicast DNS replies.
 //! Staged under cfg(test) until the decoder's production graph is approved.
 
-use super::{Error, Host, Instance, Interface, Record, RecordData, RecordDiscovery};
+use super::{AdmissionTime, Error, Host, Instance, Interface, Record, RecordData, RecordDiscovery};
 use domain::{
     base::{Message, ParsedName, ParsedRecord, Rtype},
     rdata::{
@@ -34,21 +34,47 @@ impl RecordDiscovery {
         now: Duration,
         payload: &[u8],
     ) -> Result<Outcome, Error> {
+        self.ingest_mdns_at(interface, AdmissionTime::exact(now), payload)
+    }
+
+    fn ingest_mdns_at(
+        &mut self,
+        interface: Interface,
+        time: AdmissionTime,
+        payload: &[u8],
+    ) -> Result<Outcome, Error> {
         debug_assert!(self.incoming.is_empty());
-        if project(payload, &mut self.incoming).is_err() || self.normalize_incoming(now).is_err() {
+        // The receipt metadata is owner-trusted and independent of DNS bytes.
+        // Timing loss closes even if those bytes would have been ignored.
+        let receipt = self
+            .links
+            .iter()
+            .find(|link| link.interface == interface)
+            .ok_or(Error::StaleInterface)
+            .and_then(|link| {
+                time.validate(self.now, link.last_receipt_floor)?;
+                Ok(link.sequence)
+            });
+        let previous_sequence = match receipt {
+            Ok(sequence) => sequence,
+            Err(error) => {
+                let _ = self.close_interface(interface);
+                return Err(error);
+            }
+        };
+        if project(payload, &mut self.incoming).is_err()
+            || self.normalize_incoming(time.earliest).is_err()
+        {
             self.incoming.clear();
             return Ok(Outcome::InvalidDatagram);
         }
         if self.incoming.is_empty() {
             return Ok(Outcome::Ignored);
         }
-        let result = self
-            .links
-            .iter()
-            .find(|link| link.interface == interface)
-            .ok_or(Error::StaleInterface)
-            .and_then(|link| link.sequence.checked_add(1).ok_or(Error::IdentityExhausted))
-            .and_then(|sequence| self.apply_incoming(interface, sequence, now));
+        let result = previous_sequence
+            .checked_add(1)
+            .ok_or(Error::IdentityExhausted)
+            .and_then(|sequence| self.apply_incoming(interface, sequence, time));
         self.finish_admission(interface, result)?;
         Ok(Outcome::Admitted)
     }
@@ -268,6 +294,126 @@ mod tests {
     }
     fn link(cache: &mut RecordDiscovery, n: u32) -> Interface {
         cache.open_interface(NonZeroU32::new(n).unwrap()).unwrap()
+    }
+
+    fn receipt(earliest: Duration, latest: Duration, apply_at: Duration) -> AdmissionTime {
+        AdmissionTime {
+            earliest,
+            latest,
+            apply_at,
+        }
+    }
+
+    #[test]
+    fn delayed_mixed_packet_anchors_ttl_and_goodbye_to_receipt_bounds() {
+        let mut cache = RecordDiscovery::default();
+        let interface = link(&mut cache, 1);
+        cache.ingest_mdns(interface, sec(1), &response()).unwrap();
+        let mut mixed = header(0, 2, 0, 0);
+        rr(&mut mixed, SERVICE, 12, 1, 0, INSTANCE);
+        rr(&mut mixed, HOST, 1, 1, 1, &[192, 0, 2, 2]);
+        let ms = Duration::from_millis;
+        assert_eq!(cache.paths(ms(2300)).unwrap().count(), 1);
+        assert_eq!(
+            cache.ingest_mdns_at(interface, receipt(sec(2), ms(2200), ms(2500)), &mixed),
+            Ok(Outcome::Admitted)
+        );
+        let path = cache.paths(ms(2500)).unwrap().next().unwrap();
+        assert_eq!(path.addresses().len(), 2);
+        assert_eq!(path.expires_at(), sec(3));
+        let path = cache.paths(sec(3)).unwrap().next().unwrap();
+        assert_eq!(path.addresses(), &[IpAddr::from([192, 0, 2, 1])]);
+        assert_eq!(path.expires_at(), ms(3200));
+        assert_eq!(cache.paths(ms(3200)).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn receipt_interval_protects_omitted_sibling_unless_provably_old() {
+        let ms = Duration::from_millis;
+        for (earliest, latest, deadline) in [
+            (ms(2100), ms(2300), sec(41)),
+            (ms(2200), ms(2300), sec(41)),
+            (ms(2200) + Duration::from_nanos(1), ms(2300), ms(3300)),
+        ] {
+            let mut cache = RecordDiscovery::default();
+            let interface = link(&mut cache, 1);
+            cache
+                .ingest_mdns_at(interface, receipt(sec(1), ms(1200), ms(1300)), &response())
+                .unwrap();
+            let mut replacement = header(0, 1, 0, 0);
+            rr(&mut replacement, HOST, 1, 0x8001, 60, &[192, 0, 2, 2]);
+            cache
+                .ingest_mdns_at(interface, receipt(earliest, latest, ms(2500)), &replacement)
+                .unwrap();
+            let path = cache.paths(ms(2500)).unwrap().next().unwrap();
+            assert_eq!(path.addresses().len(), 2);
+            assert_eq!(path.expires_at(), deadline);
+            let path = cache.paths(deadline).unwrap().next().unwrap();
+            assert_eq!(path.addresses(), &[IpAddr::from([192, 0, 2, 2])]);
+        }
+    }
+
+    #[test]
+    fn receipt_loss_is_exact_epoch_and_malformed_bytes_do_not_move_frontiers() {
+        let mut cache = RecordDiscovery::default();
+        let a = link(&mut cache, 1);
+        let b = link(&mut cache, 2);
+        let ms = Duration::from_millis;
+        let packet = response();
+        cache.ingest_mdns(a, sec(1), &packet).unwrap();
+        cache.ingest_mdns(b, sec(1), &packet).unwrap();
+        assert_eq!(
+            cache.ingest_mdns_at(a, receipt(sec(2), ms(2100), ms(2200)), &[]),
+            Ok(Outcome::InvalidDatagram)
+        );
+        assert_eq!(cache.links[0].sequence, 1);
+        assert_eq!(cache.links[0].last_receipt_floor, sec(1));
+        assert_eq!(cache.now, sec(1));
+        assert_eq!(
+            cache.ingest_mdns_at(a, receipt(ms(1500), ms(1600), ms(2500)), &packet),
+            Err(Error::StaleEvent)
+        );
+        assert_eq!(cache.paths(sec(2)).unwrap().count(), 1);
+        let fresh = link(&mut cache, 1);
+        cache.ingest_mdns(fresh, sec(2), &packet).unwrap();
+        assert_eq!(
+            cache.ingest_mdns(a, sec(2), &packet),
+            Err(Error::StaleInterface)
+        );
+        assert_eq!(cache.paths(sec(2)).unwrap().count(), 2);
+        assert_eq!(
+            cache.ingest_mdns_at(fresh, receipt(ms(1900), sec(2), sec(2)), &packet),
+            Err(Error::ClockRegression)
+        );
+        assert_eq!(cache.paths(sec(2)).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn delayed_child_cannot_revive_parent_expired_at_apply_watermark() {
+        let mut cache = RecordDiscovery::default();
+        let interface = link(&mut cache, 1);
+        let mut initial = header(0, 3, 0, 0);
+        rr(&mut initial, SERVICE, 12, 1, 1, INSTANCE);
+        rr(&mut initial, INSTANCE, 33, 1, 80, &srv(HOST));
+        rr(&mut initial, HOST, 1, 1, 80, &[192, 0, 2, 1]);
+        cache.ingest_mdns(interface, sec(1), &initial).unwrap();
+        let mut orphan = header(0, 1, 0, 0);
+        rr(&mut orphan, HOST, 1, 1, 80, &[192, 0, 2, 2]);
+        let ms = Duration::from_millis;
+        let time = receipt(ms(1800), ms(1900), sec(2));
+        assert_eq!(
+            cache.ingest_mdns_at(interface, time, &orphan),
+            Ok(Outcome::Admitted)
+        );
+        assert!(cache.links[0].records.is_empty());
+        assert_eq!(cache.paths(sec(2)).unwrap().count(), 0);
+        assert_eq!(
+            cache.ingest_mdns_at(interface, time, &response()),
+            Ok(Outcome::Admitted)
+        );
+        let path = cache.paths(sec(2)).unwrap().next().unwrap();
+        assert_eq!(path.addresses(), &[IpAddr::from([192, 0, 2, 1])]);
+        assert_eq!(path.expires_at(), ms(41800));
     }
 
     #[test]
