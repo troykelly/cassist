@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/ha-client.yml'
       - 'bin/ha-client-check'
+      - 'tools/ha-client/mock_open_wheel.py'
       - 'bin/ha-setup'
       - 'custom_components/cassist/**'
   push:
@@ -12,6 +13,7 @@ on:
     paths:
       - '.github/workflows/ha-client.yml'
       - 'bin/ha-client-check'
+      - 'tools/ha-client/mock_open_wheel.py'
       - 'bin/ha-setup'
       - 'custom_components/cassist/**'
 

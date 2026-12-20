@@ -5,8 +5,8 @@ repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 python=$(command -v python)
 [[ $python = /* && $("$python" -I -B -c 'import sys; print(sys.version.split()[0])') = 3.14.10 ]]
 case ${1-} in
-  core) requirements=(homeassistant==2026.12.2 ruff==0.17.5); expected=2026.12.2 ;;
-  plugin) requirements=(pytest-homeassistant-custom-component==0.13.375); expected=2026.10.4 ;;
+  core) requirements=(homeassistant==2026.12.2 ruff==0.17.5); expected=2026.12.2; aws=1.43.117 ;;
+  plugin) requirements=(pytest-homeassistant-custom-component==0.13.375); expected=2026.10.4; aws=1.42.97 ;;
   *) printf 'expected profile core or plugin\n' >&2; exit 2 ;;
 esac
 [[ $# = 1 && -f $repo/custom_components/cassist/requirements-client.txt ]]
@@ -41,18 +41,29 @@ PY
 py=$scratch/venv/bin/python
 pip=("${clean[@]}" PIP_CONFIG_FILE=/dev/null "$py" -I -B -m pip --isolated --disable-pip-version-check --no-input --no-cache-dir --timeout 20 --retries 1)
 official=(--index-url https://pypi.org/simple --only-binary=:all:)
+# Match the boto3/botocore pair from each release's upstream package_constraints.txt.
+# Constraints only: this does not add AWS packages to the requested roots.
+printf 'boto3==%s\nbotocore==%s\n' "$aws" "$aws" > "$scratch/aws.txt"
+local_wheel=
+local_hash=
+if [[ $1 = plugin ]]; then
+  local_wheel=$scratch/mock_open-1.4.0-py3-none-any.whl
+  "${clean[@]}" "$python" -I -B "$repo/tools/ha-client/mock_open_wheel.py" "$scratch"
+  IFS=' ' read -r local_hash _ < <(sha256sum -- "$local_wheel")
+  requirements+=("$local_wheel")
+fi
 "${pip[@]}" install "${official[@]}" --dry-run --report "$scratch/resolution.json" \
-  -r "$scratch/client.txt" "${requirements[@]}"
+  -c "$scratch/aws.txt" -r "$scratch/client.txt" "${requirements[@]}"
 # Freeze this run's binary closure. This is not a committed transitive lock;
 # a later run can select newer versions of unpinned upstream dependencies.
-"${clean[@]}" "$py" -I -B - "$scratch/resolution.json" "$scratch/resolution.txt" "$expected" <<'PY'
+"${clean[@]}" "$py" -I -B - "$scratch/resolution.json" "$scratch/resolution.txt" "$expected" "$local_wheel" "$local_hash" <<'PY'
 import json
 import re
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-report, lock, expected = sys.argv[1:]
+report, lock, expected, local_wheel, local_hash = sys.argv[1:]
 if Path(report).stat().st_size > 16 * 1024 * 1024:
     raise SystemExit("resolution report exceeds bound")
 entries = json.loads(Path(report).read_text(encoding="utf-8"))["install"]
@@ -66,19 +77,29 @@ for item in entries:
     source = item["download_info"]
     url = urlsplit(source["url"])
     digest = source.get("archive_info", {}).get("hashes", {}).get("sha256", "")
-    if not (
+    public = (
         url.scheme == "https" and url.netloc == "files.pythonhosted.org"
         and not url.query and not url.fragment
         and re.fullmatch(r"/packages/[a-f0-9]{2}/[a-f0-9]{2}/[a-f0-9]{60}/[A-Za-z0-9_.%+-]+\.whl", url.path)
-        and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name)
+        and item.get("is_direct") is False
+    )
+    local = (
+        local_wheel and name == "mock-open" and version == "1.4.0"
+        and source["url"] == Path(local_wheel).as_uri() and digest == local_hash
+        and item.get("is_direct") is True
+    )
+    if not (
+        (public or local) and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name)
         and re.fullmatch(r"[a-zA-Z0-9.!+]+", version)
         and re.fullmatch(r"[a-f0-9]{64}", digest) and name not in rows
-        and item.get("is_yanked") is False and item.get("is_direct") is False
+        and item.get("is_yanked") is False
     ):
         raise SystemExit("unsupported binary resolution")
     rows[name] = (version, source["url"], digest)
 if rows.get("homeassistant", (None,))[0] != expected:
     raise SystemExit("unexpected Core version in resolution")
+if local_wheel and rows.get("mock-open") != ("1.4.0", Path(local_wheel).as_uri(), local_hash):
+    raise SystemExit("expected the audited local wheel")
 top = {
     "2026.12.2": {
         "homeassistant": "ba1da4daddd82935861078a7dfd118e8e9565b0e0a38bc670c9aa559870ef6e6",

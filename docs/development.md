@@ -198,10 +198,19 @@ repeat installation on current stable Core; plugin coverage alone is insufficien
 
 The [hosted client check](../.github/workflows/ha-client.yml) uses independent
 Linux x64 Python 3.14.10 jobs for stable Core 2026.12.2 and test plugin
-0.13.375 (which selects Core 2026.10.4). It resolves public wheels only,
-checks the primary upstream wheel digests, installs that run's resolved
-wheels by hash, and runs the same synthetic direct-client tests in both
-profiles. It imports Core but starts no HA service, discovery, or integration.
+0.13.375 (which selects Core 2026.10.4). It applies each tagged Core's
+`boto3`/`botocore` pair from `homeassistant/package_constraints.txt` to limit
+resolver backtracking, without adding them as requested roots. It resolves
+public wheels only, with exactly one necessary test-tool exception: plugin
+0.13.375 pins source-only `mock-open==1.4.0`. The gate verifies its official
+archive/member hashes and builds a wheel with hash-pinned setuptools in an
+empty network namespace as the unprivileged runner. It verifies the generated
+wheel's modules, metadata and RECORD and retains the upstream MIT and paired
+historical CPython PSF notices privately until scratch cleanup. There is no
+generic source fallback, uploaded wheel or cache. It checks the primary
+upstream wheel digests, installs that run's resolved wheels by hash, and runs
+the same synthetic direct-client tests in both profiles. It imports Core but
+starts no HA service, discovery, or integration.
 This checks compatibility with the resolved packages, not Marketplace
 installability, protected credential storage, or a release dependency lock.
 
