@@ -48,6 +48,9 @@ official=(--index-url https://pypi.org/simple --only-binary=:all:)
 printf 'boto3==%s\nbotocore==%s\n' "$aws" "$aws" > "$scratch/aws.txt"
 local_wheel=
 local_hash=
+pyric_uri=$("${clean[@]}" "$python" -I -B "$repo/tools/ha-client/prepare_pyric.py" "$scratch")
+pyric_wheel=$scratch/PyRIC-0.1.6.3-py2.py3-none-any.whl
+requirements+=("pyric @ $pyric_uri")
 if [[ $1 = plugin ]]; then
   local_wheel=$scratch/mock_open-1.4.0-py3-none-any.whl
   "${clean[@]}" "$python" -I -B "$repo/tools/ha-client/mock_open_wheel.py" "$scratch"
@@ -70,20 +73,23 @@ printf '%s\n' "${requirements[@]}" >> "$scratch/client.txt"
   -c "$scratch/aws.txt" -o "$scratch/uv.txt" "$scratch/client.txt"
 # Normalize rather than pass arbitrary compiled requirements syntax to pip.
 "${clean[@]}" "$py" -I -B "$repo/tools/ha-client/normalize_selection.py" \
-  "$scratch/uv.txt" "$scratch/selected.txt" "$scratch/selected.json" "$local_wheel" "$local_hash"
+  "$scratch/uv.txt" "$scratch/selected.txt" "$scratch/selected.json" "$pyric_wheel" "$local_wheel" "$local_hash"
 "${pip[@]}" install "${official[@]}" --dry-run --report "$scratch/resolution.json" --require-hashes \
   -c "$scratch/aws.txt" -r "$scratch/selected.txt"
 # Freeze this run's binary closure. This is not a committed transitive lock;
 # a later run can select newer versions of unpinned upstream dependencies.
-"${clean[@]}" "$py" -I -B - "$scratch/resolution.json" "$scratch/resolution.txt" "$scratch/selected.json" "$expected" "$local_wheel" "$local_hash" <<'PY'
+"${clean[@]}" "$py" -I -B - "$scratch/resolution.json" "$scratch/resolution.txt" "$scratch/selected.json" "$expected" "$pyric_uri" "$local_wheel" "$local_hash" <<'PY'
 import json
 import re
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-report, lock, selection, expected, local_wheel, local_hash = sys.argv[1:]
+report, lock, selection, expected, pyric_uri, local_wheel, local_hash = sys.argv[1:]
 selected = json.loads(Path(selection).read_text(encoding="ascii"))
+direct = {"pyric": ("0.1.6.3", pyric_uri, "0ab6ee3288a1c6d05ca2bf44c221ef0893d874c470a50464b7b82eb61f4eab2e")}
+if local_wheel:
+    direct["mock-open"] = ("1.4.0", Path(local_wheel).as_uri(), local_hash)
 if Path(report).stat().st_size > 16 * 1024 * 1024:
     raise SystemExit("resolution report exceeds bound")
 entries = json.loads(Path(report).read_text(encoding="utf-8"))["install"]
@@ -101,11 +107,10 @@ for item in entries:
         url.scheme == "https" and url.netloc == "files.pythonhosted.org"
         and not url.query and not url.fragment
         and re.fullmatch(r"/packages/[a-f0-9]{2}/[a-f0-9]{2}/[a-f0-9]{60}/[A-Za-z0-9_.%+-]+\.whl", url.path)
-        and item.get("is_direct") is False
+        and item.get("is_direct") is False and name not in {"pyric", "mock-open"}
     )
     local = (
-        local_wheel and name == "mock-open" and version == "1.4.0"
-        and source["url"] == Path(local_wheel).as_uri() and digest == local_hash
+        direct.get(name) == (version, source["url"], digest)
         and item.get("is_direct") is True
     )
     if not (
@@ -122,8 +127,8 @@ if set(rows) != set(selected):
     raise SystemExit("incomplete compiled hash closure")
 if rows.get("homeassistant", (None,))[0] != expected:
     raise SystemExit("unexpected Core version in resolution")
-if local_wheel and rows.get("mock-open") != ("1.4.0", Path(local_wheel).as_uri(), local_hash):
-    raise SystemExit("expected the audited local wheel")
+if any(rows.get(name) != row for name, row in direct.items()):
+    raise SystemExit("expected the audited local wheels")
 top = {
     "2026.12.2": {
         "homeassistant": "ba1da4daddd82935861078a7dfd118e8e9565b0e0a38bc670c9aa559870ef6e6",

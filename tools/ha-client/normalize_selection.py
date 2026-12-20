@@ -6,8 +6,13 @@ import re
 import sys
 
 
-def normalize(text, local, local_hash):
-    local_uri = Path(local).as_uri() if local else None
+PYRIC_SHA = "0ab6ee3288a1c6d05ca2bf44c221ef0893d874c470a50464b7b82eb61f4eab2e"
+
+
+def normalize(text, pyric, local, local_hash):
+    direct = {"pyric": ("0.1.6.3", pyric, PYRIC_SHA)}
+    if local:
+        direct["mock-open"] = ("1.4.0", local, local_hash)
     rows = {}
     selected = {}
     for line in text.replace("\\\n", " ").splitlines():
@@ -18,15 +23,19 @@ def normalize(text, local, local_hash):
         if match:
             name, version = match.groups()
             requirement, hashes = parts[0], parts[1:]
-            if name == "mock-open":
-                raise ValueError("mock-open must use the reviewed local wheel")
-        elif local and parts[:3] in (["mock-open", "@", local_uri], ["mock-open", "@", local]):
-            name, version = "mock-open", "1.4.0"
-            requirement, hashes = f"mock-open @ {local_uri}", parts[3:]
-            if hashes and hashes != [f"--hash=sha256:{local_hash}"]:
+            if name in {"pyric", "mock-open"}:
+                raise ValueError("expected the reviewed local wheel")
+        elif len(parts) >= 3 and parts[0] in direct and parts[1] == "@":
+            name = parts[0]
+            version, path, digest = direct[name]
+            uri = Path(path).as_uri()
+            if parts[2] not in (uri, path):
+                raise ValueError("unsupported compiled requirement")
+            requirement, hashes = f"{name} @ {uri}", parts[3:]
+            if hashes and hashes != [f"--hash=sha256:{digest}"]:
                 raise ValueError("unexpected compiled local wheel hash")
             # Local source custody independently supplied this exact digest.
-            hashes = [f"--hash=sha256:{local_hash}"]
+            hashes = [f"--hash=sha256:{digest}"]
         else:
             raise ValueError("unsupported compiled requirement")
         if (name in rows or not hashes or
@@ -37,7 +46,7 @@ def normalize(text, local, local_hash):
     if not 1 <= len(rows) <= 512:
         raise ValueError("compiled closure count out of bounds")
     expected_roots = {
-        "asn1crypto": "1.5.1", "h11": "0.16.0", "idna": "3.22", "wsproto": "1.3.2",
+        "asn1crypto": "1.5.1", "h11": "0.16.0", "idna": "3.22", "wsproto": "1.3.2", "pyric": "0.1.6.3",
         "cryptography": "50.0.1" if local else "50.0.2",
         "homeassistant": "2026.10.4" if local else "2026.12.2",
     }
@@ -49,13 +58,13 @@ def normalize(text, local, local_hash):
 
 
 def main():
-    source, output, selection, local, local_hash = sys.argv[1:]
+    source, output, selection, pyric, local, local_hash = sys.argv[1:]
     with Path(source).open("rb") as stream:
         content = stream.read(4 * 1024 * 1024 + 1)
     if len(content) > 4 * 1024 * 1024:
         raise SystemExit("compiled closure exceeds bound")
     try:
-        requirements, selected = normalize(content.decode("ascii"), local, local_hash)
+        requirements, selected = normalize(content.decode("ascii"), pyric, local, local_hash)
     except ValueError as error:
         raise SystemExit(str(error)) from None
     Path(output).write_text(requirements, encoding="ascii")

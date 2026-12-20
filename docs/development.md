@@ -200,9 +200,12 @@ The [hosted client check](../.github/workflows/ha-client.yml) uses independent
 Linux x64 Python 3.14.10 jobs for stable Core 2026.12.2 and test plugin
 0.13.375 (which selects Core 2026.10.4). It applies each tagged Core's
 `boto3`/`botocore` pair from `homeassistant/package_constraints.txt` to limit
-resolver backtracking, without adding them as requested roots. It resolves
-public wheels only, with exactly one necessary test-tool exception: plugin
-0.13.375 pins source-only `mock-open==1.4.0`. The gate verifies its official
+resolver backtracking, without adding them as requested roots. Both profiles
+need PyRIC through the Bluetooth dependency chain. PyPI lacks its wheel, so
+the gate verifies and stages one exact official Home Assistant universal wheel,
+including its metadata and verbatim license notices. It does not add the Home
+Assistant index or build PyRIC. The sole source-build exception is a test tool:
+plugin 0.13.375 pins source-only `mock-open==1.4.0`. The gate verifies its official
 archive/member hashes and builds a wheel with hash-pinned setuptools in an
 empty network namespace as the unprivileged runner. It verifies the generated
 wheel's modules, metadata and RECORD and retains the upstream MIT and paired
@@ -211,8 +214,8 @@ generic source fallback, uploaded wheel or cache. The repository's reviewed
 checksum-pinned uv resolves the binary closure without installation or build;
 pip checks the complete exact hash-pinned selection and reports actual wheel
 origins and hashes. It checks the primary upstream wheel digests, installs
-that run's resolved wheels by hash, and runs
-the same synthetic direct-client tests in both profiles. It imports Core but
+that run's resolved wheels by hash, and runs the same synthetic direct-client
+tests in both profiles. It imports Core but
 starts no HA service, discovery, or integration.
 This checks compatibility with the resolved packages, not Marketplace
 installability, protected credential storage, or a release dependency lock.
