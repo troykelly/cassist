@@ -38,6 +38,8 @@ fn reason(error: io::Error, absent: Unavailable) -> Unavailable {
 /// Probe only the explicitly selected Linux netdev. Even a matching index,
 /// single PHC path and matching character node never grant admission.
 /// Two metadata snapshots can detect changes, not atomicity or ABA reuse.
+/// Assumes trusted kernel sysfs and `/dev` mounts; byte and entry limits are
+/// not a syscall deadline or containment against hostile mounts.
 pub fn preflight(interface: &str, source: Source) -> Unavailable {
     inspect(
         Path::new("/sys/class/net"),
@@ -236,6 +238,15 @@ mod tests {
         fs::create_dir(phc.join("ptp0")).unwrap();
         assert_eq!(probe(), AmbiguousAssociation);
         fs::remove_dir(phc.join("ptp1")).unwrap();
+        assert_eq!(
+            inspect_with(&root, &root, "synthetic", source, |_| {
+                Err(reason(
+                    io::ErrorKind::PermissionDenied.into(),
+                    MissingDevice,
+                ))
+            }),
+            Err(PermissionDenied)
+        );
         assert_eq!(probe(), MissingDevice);
         fs::write(root.join("ptp0"), []).unwrap();
         assert_eq!(probe(), InvalidMetadata);

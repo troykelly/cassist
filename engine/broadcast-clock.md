@@ -124,8 +124,12 @@ the registered PTP device's sysfs `dev` attribute. The kernel's
 [PTP class](https://docs.kernel.org/driver-api/ptp.html) uses the Linux
 [sysfs device-number ABI](https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-dev).
 Preflight checks the interface index and compares interface, PHC and node
-metadata across two bounded snapshots. No enumeration of other interfaces,
-device opens, settings, network operations or host identifiers in results.
+metadata across two snapshots. It assumes trusted kernel sysfs and `/dev`
+mounts in the caller's namespace; following intermediate sysfs links and
+checking the opened attribute are not defenses against hostile mounts. Byte
+and entry limits bound the amount read, not syscall latency. No enumeration
+of other interfaces, PHC device opens, settings, network operations or host
+identifiers in results.
 It reports **unavailable in every case**, including `UnverifiedHardware` on a
 structural match. The snapshots are not atomic and cannot exclude hotplug,
 same-number or inode reuse, or changes that revert before the second snapshot.
