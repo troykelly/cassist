@@ -3,7 +3,7 @@
 //! Control-path record lifetime synthesis, independent of DNS wire decoding.
 
 use super::{
-    Change, Discovery, Error, Event, Interface, Kind, MAX_LABEL_BYTES, Path, SERVICE, usable,
+    usable, Change, Discovery, Error, Event, Interface, Kind, Path, MAX_LABEL_BYTES, SERVICE,
 };
 use std::{net::IpAddr, num::NonZeroU32, time::Duration};
 
