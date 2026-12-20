@@ -48,8 +48,9 @@ are separate work. No fallback to undocumented Cast protocols.
 The future decoder must validate DNS framing, class and exact service suffix
 before projecting IN PTR, SRV and A/AAAA records. It provides complete batches in
 contiguous source order on each open interface epoch; receipt time is local,
-monotonic provenance, not authority derived from a DNS field. No late batch can
-move time behind a prior read or observation. The owner closes the epoch on
+monotonic provenance, not authority derived from a DNS field. The public typed
+adapter uses one exact stamp for both receipt and application. Application
+cannot move time behind a prior read or observation. The owner closes the epoch on
 detected loss. The adapter also closes it on missing sequence, capacity loss,
 invalid batch or publication failure rather than offering a partial path.
 It does not claim to detect all multicast packet loss.
@@ -83,6 +84,26 @@ interest subsequently drops every record. Capacity loss or stale admitted
 chronology is a separate epoch failure. This is not a production dependency,
 receiver, live resolver or authorization mechanism. Production promotion needs
 separate dependency-rights and ingress qualification.
+
+The staged receiver timing seam accepts a trusted receipt interval and a
+separate monotonic application time. The owner must serialize receipts in
+source order on the exact interface epoch; nondecreasing lower bounds are a
+consistency check, not proof of order between overlapping intervals. Bounds
+must be ordered, no later than application, and less than one second old at
+application even at the earliest bound. Trusted timing failure closes only
+that epoch, independent of packet contents. Malformed bytes with valid metadata
+advance neither the apply watermark nor the typed receipt frontier.
+
+Positive lifetimes start at the earliest receipt bound, not delivery. Goodbye
+and flush grace start at the latest bound and never extend a record's original
+expiry. An omitted sibling is eligible for flush only when the new earliest
+bound is strictly more than one second after its previous latest bound. If
+uncertainty overlaps that threshold, a retained sibling can survive until its
+original expiry. These are non-authoritative hints. A live receiver must
+qualify timestamp provenance, clock continuity and ordering, and a consumer
+needing stronger freshness must not act on an uncertain hint. The apply
+watermark prunes expired parents before admitting delayed children; there is
+no historical replay. No clock sampling, timers or I/O are added by this seam.
 
 Record interest is scoped to the same interface. Retain SRV only for an instance
 with live Cast PTR evidence; retain usable A/AAAA only for a host referenced by
