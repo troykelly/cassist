@@ -1,0 +1,552 @@
+"""Direct one-shot v1 pairing and capability verification for Home Assistant.
+
+The caller must authenticate the handoff independently and provide protected
+credential storage. This module does not provision grants or persist to disk.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from dataclasses import dataclass
+import ipaddress
+import json
+import re
+import secrets
+import time
+from typing import Protocol
+
+import h11
+import idna
+from wsproto import ConnectionType, WSConnection, events
+
+from ._local_transport import IdentityMismatch, Origin, open_pinned
+
+
+class ClientError(Exception):
+    """Safe to classify without disclosing a request, origin or receipt."""
+
+
+class InvalidHandoff(ClientError):
+    """Malformed independently provisioned envelope; nothing sent."""
+
+
+class Unavailable(ClientError):
+    """No connection or live response is available."""
+
+
+class ProtocolFailure(ClientError):
+    """The authenticated peer did not follow the negotiated protocol."""
+
+
+class PairingRejected(ClientError):
+    """The engine definitively rejected this grant."""
+
+
+class PairingUncertain(ClientError):
+    """The grant may have committed; use trusted administration to revoke."""
+
+
+class ReauthenticationRequired(ClientError):
+    """The credential was expired, missing or rejected."""
+
+
+class OperationUnavailable(ClientError):
+    """The authenticated engine declined the capability operation."""
+
+
+class CredentialStore(Protocol):
+    """Provided by the caller; never put credential data into a HA entry."""
+
+    async def save(self, credentials: Credentials) -> str:
+        """Persist via protected storage and return its opaque handle."""
+
+    async def load(self, handle: str) -> Credentials | None:
+        """Return the complete bound record or None."""
+
+
+@dataclass(frozen=True, repr=False)
+class Credentials:
+    _origin: Origin
+    _pin: bytes
+    _token: str
+    _instance: str
+    _expires: int
+
+
+@dataclass(frozen=True)
+class CapabilityCheck:
+    """Verified snapshot, not a persistent connection or a control grant."""
+
+    permission: str
+    features: tuple[tuple[str, str], ...]
+    target_set_count: int
+    graph_count: int
+    max_sessions: int
+    max_queue_entries: int
+
+
+_REQUIRED_FEATURES = {"sessionControl", "queueEditing", "seek", "presentationEvidence", "graphEditing"}
+_KNOWN_FEATURES = _REQUIRED_FEATURES | {"providerLibrary", "libraryFacets", "libraryLiveBrowse"}
+_STATES = {"unsupported", "unavailable", "available"}
+_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_PROTOCOL = "cassist.app.v1"
+_IO_TIMEOUT = 5
+_PAIR_WINDOW = 60
+
+
+def _fields(value: object, required: set[str]) -> bool:
+    return isinstance(value, dict) and value.keys() == required
+
+
+def _b64(value: object, size: int) -> bytes:
+    if not isinstance(value, str) or len(value) != (size * 8 + 5) // 6 or not _ID.fullmatch(value):
+        raise ValueError
+    raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    if len(raw) != size or base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != value:
+        raise ValueError
+    return raw
+
+
+def _origin(text: object) -> Origin:
+    if not isinstance(text, str) or not text.startswith("https://") or len(text) > 267:
+        raise ValueError
+    authority = text[8:]
+    if authority.startswith("["):
+        match = re.fullmatch(r"\[([0-9a-f:]+)\](?::([1-9][0-9]{0,4}))?", authority)
+    else:
+        match = re.fullmatch(r"([a-z0-9.-]+)(?::([1-9][0-9]{0,4}))?", authority)
+    if not match:
+        raise ValueError
+    host, suffix = match.groups()
+    port = int(suffix) if suffix else 443
+    if port > 65535 or suffix == "443":
+        raise ValueError
+    if authority.startswith("["):
+        addr = ipaddress.IPv6Address(host)
+        if str(addr) != host or addr.ipv4_mapped is not None:
+            raise ValueError
+        return Origin(authority, host, port, addr)
+    try:
+        addr4 = ipaddress.IPv4Address(host)
+    except ValueError:
+        last = host.rsplit(".", 1)[-1]
+        if (
+            len(host) > 253 or not last
+            or re.fullmatch(r"(?:[0-9]+|0x[0-9a-f]*)", last)
+            or idna.encode(host).decode("ascii") != host
+        ):
+            raise ValueError from None
+        return Origin(authority, host, port, None)
+    return Origin(authority, host, port, addr4)
+
+
+def _json(raw: bytes) -> dict:
+    def pairs(values):
+        result = {}
+        for key, value in values:
+            if key in result:
+                raise ValueError
+            result[key] = value
+        return result
+
+    def unexpected(_):
+        raise ValueError
+
+    def integer(text):
+        if len(text) > 16 or text.startswith("-"):
+            raise ValueError
+        return int(text)
+
+    value = json.loads(
+        raw.decode("utf-8"), object_pairs_hook=pairs, parse_int=integer,
+        parse_constant=unexpected, parse_float=unexpected,
+    )
+    if not isinstance(value, dict):
+        raise ValueError
+    stack = [(value, 1)]
+    nodes = 0
+    while stack:
+        node, depth = stack.pop()
+        nodes += 1
+        if depth > 32 or nodes > 4096:
+            raise ValueError
+        if isinstance(node, dict):
+            for key, child in node.items():
+                key.encode("utf-8")
+                stack.append((child, depth + 1))
+        elif isinstance(node, list):
+            stack.extend((child, depth + 1) for child in node)
+        elif isinstance(node, str):
+            node.encode("utf-8")
+    return value
+
+
+def _encode(body: dict) -> bytes:
+    return json.dumps(body, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
+def _headers(items, allowed: set[bytes]) -> dict[bytes, bytes]:
+    result = {}
+    for name, value in items:
+        name = name.lower()
+        if name not in allowed or name in result:
+            raise ProtocolFailure
+        result[name] = value
+    return result
+
+
+async def _pair_reply(reader, wire):
+    limit = 4096
+    received = 0
+    body = bytearray()
+    response = None
+    while True:
+        event = wire.next_event()
+        if event is h11.NEED_DATA:
+            data = await reader.read(2048)
+            if not data:
+                raise ConnectionError
+            received += len(data)
+            if received > limit:
+                raise ProtocolFailure
+            wire.receive_data(data)
+        elif isinstance(event, h11.Response) and response is None:
+            # h11 rejects conflicting lengths and may canonicalize identical
+            # lengths. This isolated response is never forwarded or reused.
+            headers = _headers(event.headers, {
+                b"connection", b"cache-control", b"content-type", b"content-length", b"retry-after",
+            })
+            size = headers.get(b"content-length", b"")
+            media = b"application/json" if event.status_code == 201 else b"application/problem+json"
+            if (
+                event.http_version != b"1.1" or not re.fullmatch(rb"[0-9]{1,4}", size)
+                or int(size) > 1024 or headers.get(b"content-type") != media
+                or headers.get(b"connection", b"").lower() != b"close"
+            ):
+                raise ProtocolFailure
+            response = (event.status_code, headers.get(b"retry-after"))
+        elif isinstance(event, h11.Data) and response is not None:
+            body.extend(event.data)
+        elif isinstance(event, h11.EndOfMessage) and response is not None:
+            if wire.trailing_data[0]:
+                raise ProtocolFailure
+            return (*response, bytes(body))
+        else:
+            raise ProtocolFailure
+
+
+def _receipt(raw: bytes, origin: Origin, pin: bytes) -> Credentials:
+    body = _json(raw)
+    if (
+        body.get("tokenType") != "Bearer" or body.get("permission") not in ("read", "control")
+        or not isinstance(body.get("controllerId"), str) or not _ID.fullmatch(body["controllerId"])
+        or type(body.get("expiresAtUnixSeconds")) is not int
+        or not time.time() < body["expiresAtUnixSeconds"] <= 9007199254740991
+    ):
+        raise ValueError
+    _b64(body.get("engineInstance"), 16)
+    _b64(body.get("accessToken"), 32)
+    return Credentials(origin, pin, body["accessToken"], body["engineInstance"], body["expiresAtUnixSeconds"])
+
+
+def _valid_credentials(credentials: object) -> bool:
+    if type(credentials) is not Credentials or type(credentials._origin) is not Origin:
+        return False
+    try:
+        original = _origin(f"https://{credentials._origin.authority}")
+        return (
+            original == credentials._origin
+            and type(credentials._pin) is bytes and len(credentials._pin) == 32
+            and type(credentials._expires) is int and time.time() < credentials._expires <= 9007199254740991
+            and len(_b64(credentials._token, 32)) == 32
+            and len(_b64(credentials._instance, 16)) == 16
+        )
+    except ValueError:
+        return False
+
+
+async def pair(handoff: bytes, store: CredentialStore) -> str:
+    """Redeem an authenticated envelope and save a binding before returning.
+
+    Do not use an interrupted exchange as permission to issue another grant.
+    Cancellation propagates; callers must treat it as potentially post-send.
+    """
+    try:
+        if type(handoff) is not bytes or len(handoff) > 1024:
+            raise ValueError
+        env = _json(handoff)
+        if not _fields(env, {"version", "origin", "spkiSha256", "grant"}) or type(env["version"]) is not int or env["version"] != 1:
+            raise ValueError
+        origin = _origin(env["origin"])
+        pin = _b64(env["spkiSha256"], 32)
+        _b64(env["grant"], 32)
+        payload = _encode({"grant": env["grant"], "retryNonce": secrets.token_urlsafe(32)})
+    except (ValueError, RecursionError):
+        raise InvalidHandoff() from None
+
+    loop = asyncio.get_running_loop()
+    first_send = None
+    for attempt in range(2):
+        writer = None
+        delay = 0
+        try:
+            stop = loop.time() + _IO_TIMEOUT
+            if first_send is not None:
+                stop = min(stop, first_send + _PAIR_WINDOW)
+            async with asyncio.timeout_at(stop):
+                reader, writer = await open_pinned(origin, pin)
+                wire = h11.Connection(h11.CLIENT, max_incomplete_event_size=4096)
+                packet = wire.send(h11.Request(method=b"POST", target=b"/v1/pairing", headers=[
+                    (b"Host", origin.authority.encode("ascii")), (b"Connection", b"close"),
+                    (b"Content-Type", b"application/json"), (b"Content-Length", str(len(payload)).encode("ascii")),
+                ])) + wire.send(h11.Data(data=payload)) + wire.send(h11.EndOfMessage())
+                if first_send is None:
+                    first_send = loop.time()
+                if loop.time() >= first_send + _PAIR_WINDOW:
+                    raise PairingUncertain
+                writer.write(packet)
+                await writer.drain()
+                status, retry, raw = await _pair_reply(reader, wire)
+                if status == 201:
+                    credentials = _receipt(raw, origin, pin)
+                    break
+                problem = _json(raw)
+                if type(problem.get("status")) is not int or problem["status"] != status:
+                    raise PairingUncertain
+                if status == 403 and problem.get("type") == "/problems/invalid_pairing_grant":
+                    if attempt:
+                        raise PairingUncertain
+                    raise PairingRejected
+                expected = {429: "/problems/rate_limited", 503: "/problems/unavailable"}.get(status)
+                if (
+                    expected is None or problem.get("type") != expected
+                    or not retry or not re.fullmatch(rb"[1-9][0-9]{0,2}", retry)
+                ):
+                    raise PairingUncertain
+                delay = int(retry)
+        except IdentityMismatch:
+            if first_send is not None:
+                raise PairingUncertain() from None
+            raise
+        except (OSError, TimeoutError):
+            if first_send is None:
+                raise Unavailable() from None
+        except h11.RemoteProtocolError:
+            raise PairingUncertain() from None
+        except (ValueError, RecursionError, ProtocolFailure):
+            raise PairingUncertain() from None
+        finally:
+            if writer is not None:
+                writer.transport.abort()
+        if attempt or loop.time() + delay >= first_send + _PAIR_WINDOW:
+            raise PairingUncertain
+        if delay:
+            await asyncio.sleep(delay)
+    try:
+        async with asyncio.timeout(_IO_TIMEOUT):
+            handle = await store.save(credentials)
+        if not isinstance(handle, str) or not 1 <= len(handle) <= 256:
+            raise ValueError
+        return handle
+    except Exception:
+        raise PairingUncertain() from None
+
+
+def _hello(raw: bytes, credentials: Credentials) -> None:
+    body = _json(raw)
+    if not _fields(body, {"type", "version", "engineInstance", "connectionId", "binding", "maxInFlight"}):
+        raise ProtocolFailure
+    _b64(body["connectionId"], 16)
+    if body["engineInstance"] != credentials._instance:
+        raise IdentityMismatch
+    if (
+        body["type"] != "hello" or type(body["version"]) is not int
+        or body["version"] != 1 or body["binding"] != "direct_tls"
+        or type(body["maxInFlight"]) is not int or not 1 <= body["maxInFlight"] <= 4
+    ):
+        raise ProtocolFailure
+
+
+def _unique_ids(ids, maximum: int) -> int:
+    if not isinstance(ids, list) or len(ids) > maximum or not all(isinstance(i, str) and _ID.fullmatch(i) for i in ids):
+        raise ProtocolFailure
+    if len(set(ids)) != len(ids):
+        raise ProtocolFailure
+    return len(ids)
+
+
+def _capabilities(raw: bytes, credentials: Credentials, request_id: int) -> CapabilityCheck:
+    # This is a current read-only diagnostic, not an authority handle. Engine
+    # administration may have changed permission since the pairing receipt.
+    reply = _json(raw)
+    if type(reply.get("id")) is not int or reply["id"] != request_id:
+        raise ProtocolFailure
+    if reply.get("type") == "error":
+        code = reply.get("code")
+        fields = {"type", "id", "code"}
+        if code in ("rate_limited", "unavailable"):
+            fields.add("retryAfterMs")
+            delay = reply.get("retryAfterMs")
+            if type(delay) is not int or not 1 <= delay <= 86_400_000:
+                raise ProtocolFailure
+        elif code not in ("invalid_request", "unsupported_operation", "capability_unsupported", "forbidden", "not_found", "cursor_expired", "deadline_exceeded", "cancelled"):
+            raise ProtocolFailure
+        if not _fields(reply, fields):
+            raise ProtocolFailure
+        raise OperationUnavailable
+    if not _fields(reply, {"type", "id", "body"}) or reply["type"] != "result" or not isinstance(reply["body"], dict):
+        raise ProtocolFailure
+    body = reply["body"]
+    if body.get("engineInstance") != credentials._instance:
+        raise IdentityMismatch
+    features = body.get("features")
+    permission = body.get("permission")
+    sessions, queue = body.get("maxSessions"), body.get("maxQueueEntries")
+    if (
+        permission not in ("read", "control") or not isinstance(features, dict)
+        or len(features) > 32 or not _REQUIRED_FEATURES <= features.keys()
+        or any(not isinstance(v, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", v) for v in features.values())
+        or type(sessions) is not int or not 1 <= sessions <= 32
+        or type(queue) is not int or not 1 <= queue <= 128
+    ):
+        raise ProtocolFailure
+    return CapabilityCheck(
+        permission,
+        tuple(sorted((k, v if v in _STATES else "unsupported") for k, v in features.items() if k in _KNOWN_FEATURES)),
+        _unique_ids(body.get("targetSetIds"), 32), _unique_ids(body.get("graphIds"), 16), sessions, queue,
+    )
+
+
+async def _ws_event(reader, wire, pending, budget):
+    while True:
+        try:
+            return next(pending[0])
+        except StopIteration:
+            chunk = await reader.read(2048)
+            if not chunk:
+                raise ConnectionError
+            budget[0] -= len(chunk)
+            if budget[0] < 0:
+                raise ProtocolFailure
+            wire.receive_data(chunk)
+            pending[0] = wire.events()
+
+
+async def _ws_text(reader, writer, wire, pending, limit: int) -> bytes:
+    text = bytearray()
+    controls = 0
+    budget = [limit + 8192]
+    # Cap pre-completion parser work as well as decoded text bytes. A long
+    # remote frame is delivered incrementally by the Sans-I/O parser.
+    for _ in range(256):
+        event = await _ws_event(reader, wire, pending, budget)
+        if isinstance(event, events.TextMessage):
+            data = event.data.encode("utf-8")
+            if len(text) + len(data) > limit:
+                raise ProtocolFailure
+            text.extend(data)
+            if event.message_finished:
+                return bytes(text)
+        elif isinstance(event, events.Ping) and controls < 8:
+            controls += 1
+            writer.write(wire.send(event.response()))
+            await writer.drain()
+        else:
+            raise ProtocolFailure
+    raise ProtocolFailure
+
+
+async def _upgrade(reader, writer, credentials: Credentials):
+    wire = WSConnection(ConnectionType.CLIENT)
+    packet = wire.send(events.Request(
+        host=credentials._origin.authority, target="/v1/app", subprotocols=[_PROTOCOL],
+        extra_headers=[(b"authorization", b"Bearer " + credentials._token.encode("ascii"))],
+    ))
+    # h11 validates singleton headers before wsproto consumes/normalizes the
+    # negotiation. Its synthetic request only primes local parser state; the
+    # actual wsproto-generated upgrade (and its original key) goes out once.
+    check = h11.Connection(h11.CLIENT, max_incomplete_event_size=8192)
+    check.send(h11.Request(method=b"GET", target=b"/v1/app", headers=[
+        (b"Host", credentials._origin.authority.encode("ascii")),
+        (b"Connection", b"Upgrade"), (b"Upgrade", b"websocket"),
+    ]))
+    check.send(h11.EndOfMessage())
+    writer.write(packet)
+    await writer.drain()
+    data = bytearray()
+    while len(data) < 8192:
+        chunk = await reader.read(min(2048, 8192 - len(data)))
+        if not chunk:
+            raise ConnectionError
+        data.extend(chunk)
+        check.receive_data(chunk)
+        head = check.next_event()
+        if head is h11.NEED_DATA:
+            continue
+        if isinstance(head, h11.Response) and head.status_code == 401:
+            raise ReauthenticationRequired
+        if not isinstance(head, h11.InformationalResponse) or head.status_code != 101 or head.http_version != b"1.1":
+            raise ProtocolFailure
+        headers = _headers(head.headers, {b"connection", b"upgrade", b"sec-websocket-accept", b"sec-websocket-protocol"})
+        if (
+            headers.keys() != {b"connection", b"upgrade", b"sec-websocket-accept", b"sec-websocket-protocol"}
+            or headers[b"connection"].lower() != b"upgrade"
+            or headers[b"upgrade"].lower() != b"websocket"
+            or headers[b"sec-websocket-protocol"] != _PROTOCOL.encode("ascii")
+        ):
+            raise ProtocolFailure
+        wire.receive_data(bytes(data))
+        queued = wire.events()
+        reply = next(queued, None)
+        if not isinstance(reply, events.AcceptConnection) or reply.subprotocol != _PROTOCOL or reply.extensions:
+            raise ProtocolFailure
+        _headers(reply.extra_headers, set())
+        return wire, [queued]
+    raise ProtocolFailure
+
+
+async def verify_capabilities(handle: str, store: CredentialStore) -> CapabilityCheck:
+    """Open one local WSS connection, read exactly one operation and close.
+
+    No retained socket, polling, fallback or automatic read retry. Cancelling
+    the caller's task aborts the exchange and discards its result.
+    """
+    from wsproto.utilities import LocalProtocolError, RemoteProtocolError
+
+    writer = None
+    try:
+        async with asyncio.timeout(_IO_TIMEOUT):
+            try:
+                credentials = await store.load(handle)
+            except Exception:
+                raise ReauthenticationRequired() from None
+            if not _valid_credentials(credentials):
+                raise ReauthenticationRequired
+            reader, writer = await open_pinned(credentials._origin, credentials._pin)
+            wire, pending = await _upgrade(reader, writer, credentials)
+            _hello(await _ws_text(reader, writer, wire, pending, 1024), credentials)
+            # No app reply may precede dispatch. Reject an already parsed
+            # post-hello event rather than treating it as a correlated reply.
+            if next(pending[0], None) is not None:
+                raise ProtocolFailure
+            # A per-request unpredictable ID also rejects stale prewritten
+            # replies not yet decoded (e.g. a partial frame after hello).
+            request_id = secrets.randbelow(2**32 - 1) + 1
+            writer.write(wire.send(events.TextMessage(data=_encode({
+                "type": "request", "id": request_id, "op": "engine.capabilities", "timeoutMs": 5000, "body": {},
+            }).decode("ascii"))))
+            await writer.drain()
+            # The capability projection is small. Cap the entire envelope at
+            # 64 KiB, conservatively covering the v1 raw result-body limit.
+            result = _capabilities(await _ws_text(reader, writer, wire, pending, 64 * 1024), credentials, request_id)
+            writer.write(wire.send(events.CloseConnection(code=1000)))
+            await writer.drain()
+            return result
+    except (OSError, TimeoutError):
+        raise Unavailable() from None
+    except (ValueError, RecursionError, LocalProtocolError, RemoteProtocolError, h11.ProtocolError):
+        raise ProtocolFailure() from None
+    finally:
+        if writer is not None:
+            writer.transport.abort()
