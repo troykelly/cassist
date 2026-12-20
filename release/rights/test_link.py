@@ -1,12 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 import hashlib
 import json
+import os
 from pathlib import Path
+import signal
 import struct
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
-from release.rights.link import CORE, RING, SOURCE, Refused, archive, gnu_build_id, native, outputs
+from release.rights.link import (ACTIVATION_WITNESS, CORE, RING, SOURCE, ActivationReceiptRefused, CleanupUnconfirmed,
+                                 Refused, activation_harness, archive, cleanup_activation, collect_activation,
+                                 executable_snapshot, gnu_build_id, native, native_inputs, open_executable, outputs,
+                                 private_build_directory, runtime_pass)
 
 GNU = "aarch64-unknown-linux-gnu"
 DARWIN = "x86_64-apple-darwin"
@@ -153,3 +160,162 @@ class ReceiptTests(unittest.TestCase):
             ar.symlink_to(exe)
             with self.assertRaises(Refused):
                 outputs(encode(binary, ring, end), root, base, GNU)
+
+    def test_activation_selects_one_fresh_engine_and_new_exact_harness(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            base = root / "private"
+            release = base / GNU / "release"
+            unit = "0123456789abcdef"
+            harness = release / f"build/cassist-engine/{unit}/out/lan_service-{unit}"
+            harness.parent.mkdir(parents=True)
+            harness.touch()
+            engine = release / "cassist-engine"
+            engine.touch()
+            package = f"path+{(root / 'engine').as_uri()}#cassist-engine@0.0.0"
+
+            def artifact(kind, name, source, path):
+                return {"reason": "compiler-artifact", "package_id": package,
+                        "target": {"name": name, "kind": [kind], "crate_types": ["bin"],
+                                   "src_path": str(root / source)},
+                        "fresh": kind == "bin", "profile": {"test": kind == "test", "opt_level": "3"},
+                        "executable": str(path), "filenames": [str(path)]}
+
+            binary = artifact("bin", "cassist-engine", "engine/src/main.rs", engine)
+            test = artifact("test", "lan_service", "engine/tests/lan_service.rs", harness)
+            passed = {"reason": "build-finished", "success": True}
+
+            def select(*events):
+                return activation_harness(b"\n".join(json.dumps(e).encode() for e in events), root, base, GNU, engine)
+
+            self.assertEqual(select(binary, test, passed), harness)
+            normal_profile = {"test": True, "opt_level": "3"}
+            harness_profile = {"test": False, "opt_level": "3"}
+            old_layout = release / f"deps/lan_service-{unit}"
+            wrong_unit = release / f"build/cassist-engine/{'0' * 16}/out/lan_service-{unit}"
+            wrong_package = release / f"build/unrelated/{unit}/out/lan_service-{unit}"
+            for label, records in (
+                ("receipt JSON", ("synthetic raw input",)),
+                ("build-finished success", (binary, test)),
+                ("executable inventory and package", (binary, binary, test, passed)),
+                ("executable inventory and package", (binary, test, test, passed)),
+                ("executable inventory and package", (binary, dict(test, package_id="unrelated"), passed)),
+                ("normal engine role", (dict(binary, profile=normal_profile), test, passed)),
+                ("normal engine path and filenames", (dict(binary, executable=str(harness)), test, passed)),
+                ("normal engine freshness", (dict(binary, fresh=False), test, passed)),
+                ("integration harness role", (binary, dict(test, profile=harness_profile), passed)),
+                ("integration harness executable name", (binary, dict(test, executable=str(engine)), passed)),
+                ("integration harness executable name", (binary, dict(test, executable=None), passed)),
+                ("integration harness executable name", (binary, dict(test, executable=str(harness) + ".exe"), passed)),
+                ("integration harness executable name", (binary, dict(test, executable=str(harness)[:-1] + "F"), passed)),
+                ("integration harness unit path", (binary, dict(test, executable=str(old_layout)), passed)),
+                ("integration harness unit path", (binary, dict(test, executable=str(wrong_unit)), passed)),
+                ("integration harness unit path", (binary, dict(test, executable=str(wrong_package)), passed)),
+                ("integration harness filenames", (binary, dict(test, filenames=[str(engine)]), passed)),
+                ("integration harness filenames", (binary, dict(test, filenames=[str(harness), str(engine)]), passed)),
+                ("integration harness freshness", (binary, dict(test, fresh=True), passed)),
+            ):
+                with self.subTest(label=label), self.assertRaises(ActivationReceiptRefused) as caught:
+                    select(*records)
+                self.assertEqual(str(caught.exception), f"activation Cargo {label}")
+            harness.unlink()
+            with self.assertRaisesRegex(ActivationReceiptRefused, "^activation Cargo integration harness canonical file$"):
+                select(binary, test, passed)
+            harness.symlink_to(engine)
+            with self.assertRaisesRegex(ActivationReceiptRefused, "^activation Cargo integration harness canonical file$"):
+                select(binary, test, passed)
+
+    def test_activation_snapshot_detects_changed_bytes_and_identical_replacement(self):
+        with tempfile.TemporaryDirectory() as temp:
+            exe = Path(temp).resolve() / "cassist-engine"
+            exe.write_bytes(b"original")
+            exe.chmod(0o700)
+            with open_executable(exe) as original:
+                expected = executable_snapshot(original, exe)
+                exe.write_bytes(b"modified")
+                self.assertNotEqual(executable_snapshot(original, exe), expected)
+                replacement = exe.with_suffix(".new")
+                replacement.write_bytes(b"original")
+                replacement.chmod(0o700)
+                replacement.replace(exe)
+                with self.assertRaises(Refused):
+                    executable_snapshot(original, exe)
+
+    def test_activation_snapshot_tracks_hardlink_metadata_without_allowing_drift(self):
+        with tempfile.TemporaryDirectory() as temp:
+            exe = Path(temp).resolve() / "cassist-engine"
+            link = exe.with_suffix(".link")
+            exe.write_bytes(b"original")
+            exe.chmod(0o700)
+            with open_executable(exe) as original:
+                before = executable_snapshot(original, exe)
+                os.link(exe, link)
+                after = executable_snapshot(original, exe)
+                self.assertEqual(before[1], after[1])
+                self.assertEqual(before[0][:5], after[0][:5])
+                self.assertEqual(after[0][5], before[0][5] + 1)
+                self.assertNotEqual(before, after)
+
+    def test_activation_requires_native_linux_x64_and_expected_pin(self):
+        target, pin = "x86_64-unknown-linux-gnu", "a" * 64
+        self.assertTrue(native_inputs(target, pin, pin.encode(), "linux", "x86_64"))
+        for args in ((GNU, pin, pin.encode(), "linux", "x86_64"), (target, pin, pin.encode(), "linux", "aarch64"),
+                     (target, pin, pin.encode(), "darwin", "x86_64"), (target, None, pin.encode(), "linux", "x86_64"),
+                     (target, "b" * 64, pin.encode(), "linux", "x86_64")):
+            self.assertFalse(native_inputs(*args))
+
+    def test_activation_accepts_only_one_exact_success(self):
+        output = (b"\nrunning 1 test\n" + ACTIVATION_WITNESS + b".\ntest result: ok. 1 passed; 0 failed; 0 ignored; "
+                  b"0 measured; 47 filtered out; finished in 0.18s\n\n")
+        runtime_pass(output)
+        for invalid in (output.replace(b"running 1", b"running 0"), output.replace(b"0 ignored", b"1 ignored"),
+                        output.replace(b"1 passed", b"2 passed"), output.replace(b"\n.\n", b"\ni\n"),
+                        output.replace(ACTIVATION_WITNESS, b""),
+                        output.replace(ACTIVATION_WITNESS, ACTIVATION_WITNESS * 2), b"unexpected data\n" + output):
+            with self.assertRaises(Refused):
+                runtime_pass(invalid)
+
+
+class ActivationCleanupTests(unittest.TestCase):
+    def test_no_pipe_progress_is_bounded(self):
+        out_read, out_write = os.pipe()
+        err_read, err_write = os.pipe()
+        try:
+            with os.fdopen(out_read, "rb") as output, os.fdopen(err_read, "rb") as errors:
+                with patch("release.rights.link.time.monotonic", return_value=100):
+                    with self.assertRaises(Refused):
+                        collect_activation(SimpleNamespace(stdout=output, stderr=errors), 100)
+        finally:
+            os.close(out_write)
+            os.close(err_write)
+
+    def test_owned_terminal_leader_pins_signal_until_reaped(self):
+        calls = []
+        proc = SimpleNamespace(pid=123, returncode=None)
+        with (patch("release.rights.link.terminal_leader", side_effect=lambda pid: calls.append("observe") or True),
+              patch("release.rights.link.os.killpg", side_effect=lambda pid, sig: calls.append((pid, sig))),
+              patch("release.rights.link.os.waitpid", side_effect=lambda pid, flags: calls.append("reap") or (pid, 9)),
+              patch("release.rights.link.process_group_exists", side_effect=lambda pid: calls.append("empty") or False)):
+            cleanup_activation(proc, True)
+        self.assertEqual(calls, ["observe", (123, signal.SIGKILL), "observe", "reap", "empty"])
+        self.assertEqual(proc.returncode, -9)
+
+    def test_post_leader_group_timeout_never_signals_and_retains_directory(self):
+        proc = SimpleNamespace(pid=123, returncode=0)
+        with tempfile.TemporaryDirectory() as outer:
+            with (patch("release.rights.link.CLEANUP_TIMEOUT", 0),
+                  patch("release.rights.link.process_group_exists", return_value=True),
+                  patch("release.rights.link.os.killpg") as kill):
+                with self.assertRaises(CleanupUnconfirmed):
+                    with private_build_directory(outer) as scratch:
+                        cleanup_activation(proc, False)
+                kill.assert_not_called()
+                self.assertTrue(Path(scratch).is_dir())
+
+    def test_unknown_leader_ownership_never_signals(self):
+        proc = SimpleNamespace(pid=123, returncode=None)
+        with (patch("release.rights.link.terminal_leader", side_effect=ChildProcessError),
+              patch("release.rights.link.os.killpg") as kill):
+            with self.assertRaises(CleanupUnconfirmed):
+                cleanup_activation(proc, True)
+            kill.assert_not_called()

@@ -59,3 +59,10 @@ arguments, environment or a persistent file by this boundary.
 See the [foreground contract](../engine/foreground.md) and the [release
 policy](releases.md). The tests use synthetic credentials and the real Linux
 child, not an actual system manager, installer, or machine credential source.
+
+The [native Linux x64 CI proof](../release/rights/README.md#same-job-post-link-observations)
+runs the existing synthetic activation/restart fixture against the exact
+post-link-inspected release executable, not a substituted test build. It uses
+loopback and private pipes without relying on egress (the hosted runner is not
+a network sandbox). It adds no startup interface, installer, host permission,
+publication authority or ARM64 runtime evidence.

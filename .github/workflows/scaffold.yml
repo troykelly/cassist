@@ -152,10 +152,13 @@ jobs:
             api/app-wire/tests/check android/check-routing android/check-watch \
             android/check-watch-engine android/check-library-engine android/check-native-debug android/check-simulation-debug \
             android/check-platform-adapter android/platform/check
-      - name: Build both Linux engine targets
-        run: |
-          python3 -B -m release.rights.link --target aarch64-unknown-linux-gnu
+      - name: Observe cross-linked Linux ARM64 engine
+        run: python3 -B -m release.rights.link --target aarch64-unknown-linux-gnu
+      - name: Observe native Linux x64 link and synthetic activation
+        timeout-minutes: 15
+        run: >-
           python3 -B -m release.rights.link --target x86_64-unknown-linux-gnu
+          --native-activation --commit "$GITHUB_SHA"
       - name: Qualify launcher-free synthetic APK with preinstalled Android tools
         shell: bash
         timeout-minutes: 5
