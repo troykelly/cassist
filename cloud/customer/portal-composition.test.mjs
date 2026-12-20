@@ -538,7 +538,10 @@ async function exerciseLeased(t,fixture) {
     return {response,burned,verified,release(){burned.release();verified.release();}};
   }
   const provider=f=>[f.counts.discovery,f.counts.token,f.counts.jwks];
-  const sessions=h=>h.db.prepare('SELECT digest, browser, subject, expires_at FROM portal_session ORDER BY digest').all();
+  // SQLite records have a null prototype; compare the same data shape as the
+  // expected post-logout projection without changing any field values.
+  const sessions=h=>h.db.prepare('SELECT digest, browser, subject, expires_at FROM portal_session ORDER BY digest')
+    .all().map(row=>({...row}));
   const markers=h=>h.db.prepare('SELECT hex(tag) AS tag FROM portal_leased_replay ORDER BY tag').all().map(r=>r.tag);
   async function overlap(kind) {
     const f=fixture(),h=await setup(f,40,3),E=f.baseline-10+86_400_000;
