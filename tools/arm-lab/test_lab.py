@@ -47,17 +47,26 @@ class LabTest(unittest.TestCase):
             self.assertEqual(test_args(*args, 'probe', True)[-3:], ['--exact', 'probe', '--ignored'])
 
     def test_snapshot_uses_requested_commit_and_never_worktree_files(self):
-        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as path:
-            root = Path(path)
-            repo, export = root / 'source', root / 'export'
+        # Honor the guard's private TMPDIR rather than creating a repository
+        # on the checkout mount. Keep Git's inputs private to this fixture.
+        with tempfile.TemporaryDirectory(prefix='arm-lab-snapshot-') as path:
+            root = Path(path).resolve(strict=True)
+            repo, export, rejected = (root / name for name in ('source', 'export', 'rejected'))
             (repo / 'engine').mkdir(parents=True)
             export.mkdir()
+            rejected.mkdir()
+            home, template = root / 'home', root / 'template'
+            home.mkdir()
+            template.mkdir()
+            git_env = {'PATH': os.defpath, 'HOME': str(home), 'XDG_CONFIG_HOME': str(home),
+                       'TMPDIR': str(root), 'LC_ALL': 'C', 'GIT_CONFIG_NOSYSTEM': '1',
+                       'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CEILING_DIRECTORIES': str(root)}
 
             def git(*args):
                 return command(['git', '-c', 'user.name=ARM Lab Test', '-c',
-                                'user.email=arm-lab@example.invalid', *args], repo)
+                                'user.email=arm-lab@example.invalid', *args], repo, env=git_env)
 
-            git('init', '--quiet')
+            git('init', '--quiet', '--object-format=sha1', '--initial-branch=fixture', f'--template={template}')
             for name in ('Cargo.toml', 'Cargo.lock', 'outside.txt'):
                 (repo / name).write_text('fixture', encoding='utf-8')
             source = repo / 'engine' / 'fixture.rs'
@@ -65,18 +74,33 @@ class LabTest(unittest.TestCase):
             git('add', '.')
             git('commit', '--quiet', '-m', 'first')
             first = git('rev-parse', 'HEAD').decode().strip()
+            self.assertRegex(first, r'^[0-9a-f]{40}$')
             source.write_text('second commit', encoding='utf-8')
             git('commit', '--quiet', '-am', 'second')
             source.write_text('uncommitted', encoding='utf-8')
             (repo / 'engine' / 'untracked.rs').touch()
 
-            self.assertEqual(snapshot(repo, 'HEAD^', export), first)
+            def snapshot_git(args, cwd, env=None, supervisor=None):
+                self.assertEqual(cwd, repo)
+                self.assertEqual(args[0], 'git')
+                self.assertIn(args[1], ('rev-parse', 'archive'))
+                self.assertIsNone(env)
+                self.assertIsNone(supervisor)
+                return command(args, cwd, env=git_env)
+
+            with patch('lab.command', side_effect=snapshot_git):
+                self.assertEqual(snapshot(repo, 'HEAD^', export), first)
+                for invalid in ('invalid-commit-ref', '0' * 40):
+                    with self.subTest(invalid=invalid), self.assertRaises(subprocess.CalledProcessError):
+                        snapshot(repo, invalid, rejected)
+
             self.assertEqual((export / 'engine' / 'fixture.rs').read_text(), 'first commit')
+            for cargo in ('Cargo.toml', 'Cargo.lock'):
+                self.assertEqual((export / cargo).read_text(), 'fixture')
             self.assertFalse((export / 'engine' / 'untracked.rs').exists())
             self.assertFalse((export / 'outside.txt').exists())
             self.assertEqual(source.read_text(), 'uncommitted')
-            with self.assertRaises(subprocess.CalledProcessError):
-                snapshot(repo, 'invalid-commit-ref', export)
+            self.assertEqual(list(rejected.iterdir()), [])
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux controls')
     def test_limits_survive_exec_and_caller_is_unmodified(self):
