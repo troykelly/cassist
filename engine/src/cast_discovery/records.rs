@@ -494,8 +494,10 @@ impl LinkRecords {
                     .records
                     .binary_search_by(|old| old.data.cmp(&new.data))
                     .is_ok_and(|old| retained[old]);
-            } else if let RecordData::Address { host, address } = &new.data {
-                selected[i] = usable(*address) && hosts.binary_search(&Some(host)).is_ok();
+            } else if let RecordData::Address { host, .. } = &new.data {
+                // An unusable positive address can still flush older siblings
+                // in its interested RRset. Apply filters it from storage.
+                selected[i] = hosts.binary_search(&Some(host)).is_ok();
             }
         }
         (retained, selected)
@@ -581,10 +583,12 @@ impl LinkRecords {
         incoming: &[Record],
         other_slots: usize,
     ) -> Result<bool, Error> {
+        let retainable = |data: &RecordData| !matches!(data, RecordData::Address { address, .. } if !usable(*address));
         let additions = incoming
             .iter()
             .filter(|record| {
                 record.ttl_seconds != 0
+                    && retainable(&record.data)
                     && self
                         .records
                         .binary_search_by(|old| old.data.cmp(&record.data))
@@ -654,6 +658,7 @@ impl LinkRecords {
         let old_len = self.records.len();
         for record in incoming {
             if record.ttl_seconds != 0
+                && retainable(&record.data)
                 && self.records[..old_len]
                     .binary_search_by(|old| old.data.cmp(&record.data))
                     .is_err()
@@ -1027,6 +1032,75 @@ mod tests {
             path.addresses(),
             &[IpAddr::from([192, 0, 2, 2]), IpAddr::from([192, 0, 2, 3])]
         );
+    }
+
+    #[test]
+    fn unusable_positive_address_flushes_only_its_interested_family_without_storage() {
+        let mut cache = RecordDiscovery::default();
+        let link = interface(&mut cache, 1);
+        let other = interface(&mut cache, 2);
+        let [ptr, srv] = service();
+        let a = addr(1, 40, false);
+        let v6 = rr(
+            RecordData::Address {
+                host: host(),
+                address: IpAddr::V6("fe80::1".parse().unwrap()),
+            },
+            40,
+            false,
+        );
+        ingest(&mut cache, link, 1, sec(0), &[ptr, srv, a, v6]).unwrap();
+        ingest(&mut cache, other, 1, sec(0), &[ptr, srv, a]).unwrap();
+        let unrelated = rr(
+            RecordData::Address {
+                host: Host::new(&[b"unrelated", b"local"]).unwrap(),
+                address: IpAddr::from([0, 0, 0, 0]),
+            },
+            40,
+            true,
+        );
+        ingest(&mut cache, link, 2, sec(2), &[unrelated]).unwrap();
+        assert!(cache
+            .paths(sec(3))
+            .unwrap()
+            .all(|path| path.expires_at() == sec(40)));
+
+        let slots = cache.links[0].records.capacity();
+        ingest(
+            &mut cache,
+            link,
+            3,
+            sec(4),
+            &[rr(
+                RecordData::Address {
+                    host: host(),
+                    address: IpAddr::from([0, 0, 0, 0]),
+                },
+                40,
+                true,
+            )],
+        )
+        .unwrap();
+        assert_eq!(cache.links[0].records.capacity(), slots);
+        let path = cache
+            .paths(sec(5) - Duration::from_nanos(1))
+            .unwrap()
+            .find(|path| path.interface() == link)
+            .unwrap();
+        assert_eq!(path.expires_at(), sec(5));
+        assert_eq!(path.addresses().len(), 2);
+        let mut count = 0;
+        for path in cache.paths(sec(5)).unwrap() {
+            count += 1;
+            assert_eq!(path.expires_at(), sec(40));
+            if path.interface() == link {
+                assert_eq!(path.addresses(), &[IpAddr::V6("fe80::1".parse().unwrap())]);
+            } else {
+                assert_eq!(path.interface(), other);
+                assert_eq!(path.addresses(), &[IpAddr::from([192, 0, 2, 1])]);
+            }
+        }
+        assert_eq!(count, 2);
     }
 
     #[test]
