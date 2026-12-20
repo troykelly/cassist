@@ -3,7 +3,8 @@
 This standard-library Python slice implements local admission, checkpointing,
 recovery decisions and the single atomic completion decision in the
 [release policy](../../docs/releases.md). A local receiver quarantine adapter
-can dispatch one private stage operation. **It does not enable delivery.** It
+can dispatch one private stage operation; Linux also has a private native binary
+staging adapter. **Neither enables delivery.** The coordinator
 has no provider adapters, credentials, networking, webhook, scheduler, live
 health checks or publication. The checked-in inventory still fails admission.
 
@@ -41,7 +42,50 @@ health checks or publication. The checked-in inventory still fails admission.
   during pending review does not remove that restriction. Never act on a
   permit outside its lease. Do not fork or detach a mutation worker; remote
   work may outlive a process and must be reconciled independently. This is
-  single-host coordination, not a distributed lock or remote fencing token.
+   single-host coordination, not a distributed lock or remote fencing token.
+
+## Private Linux binary staging
+
+`dispatch_native_stage()` is a trusted coordinator call under the same live
+delivery lease. It requires the current admitted `stage` operation for
+`engine-linux-amd64` or `engine-linux-arm64`. The immutable admitted manifest
+provides the exact raw `binary` digest and the existing operation key names
+the slot; there is no new version, authorization, or release ledger. Preserve
+the pinned source and sink directories across retries. The raw source is the
+existing `artifacts.<target>.binary` leaf, not an archive. Upstream artifact,
+rights and admission checks are still required; the local ELF64 header check
+only rejects wrong machine/class/type, not loader or distro incompatibility.
+
+The trusted executor supplies a pre-existing owner-only `0700` root on a
+qualified local Linux filesystem, separate from credentials and application
+state, and a protected `0500` or `0700` release source directory. Keep their
+ancestors, the executor UID and `/proc` trusted; do not share the sink with
+in-place writers. Use a qualified Linux CPython, working `O_TMPFILE` and
+`/proc/self/fd`, directory `flock`/`fsync`, and working `posix_fallocate`.
+Unsupported operations fail closed. Positive free-space and inode reserve
+floors are deployment inputs: the check uses available blocks, rounded
+candidate size and inode availability, then preallocates. This protects
+against routine low capacity, not other writers consuming a shared filesystem
+after the check. The candidate cap is 128 MiB and each pass uses at most one
+1 MiB buffer. No archives, subprocesses, downloads or payload execution.
+
+The existing root lock serializes local callers. Staging allocates one unnamed
+inode, streams and validates exact bytes, and syncs a private `0400` payload.
+It closes the writable descriptor before linking the inode into the slot via
+an atomic no-replace link. There are no named pending files to clean up; the
+kernel releases an unlinked inode when the last descriptor closes. After
+link, the adapter reopens and verifies owner, mode, link count, inode and
+digest, and syncs the file and directory. A submit is not a checkpoint:
+retry independently verifies retained bytes and the original source. A
+foreign or mismatched slot fails closed and is never replaced or removed.
+Process-death recovery depends on the pinned lease and roots. Power-loss
+durability depends on the qualified filesystem and hardware honoring sync.
+
+This does not switch or roll back the running executable, set an executable
+bit, manage retention, modify CASL or credentials, or change target readiness.
+Installed-host/Pi qualification, service restart/health, persistent-state
+compatibility, selection/rollback policy and eventual safe retention remain
+separate work. The tests stage tiny, non-runnable synthetic bytes only.
 
 ## Checkpoint protocol
 
