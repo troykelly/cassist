@@ -119,12 +119,22 @@ check. Synthetic fixed time; this is neither scheduling jitter nor wire timing.
 [`linux::preflight`](src/broadcast_clock/ptp/linux.rs) is a separate blocking
 control-path diagnostic. It checks only an explicitly selected simple netdev
 name and expected index, one unambiguous `device/ptp` entry matching the
-expected PHC and a corresponding character node. No enumeration of other
-interfaces, device opens, settings, network operations or host identifiers in
-results. It reports **unavailable in every case**, including
-`UnverifiedHardware` on a structural match. Metadata can race hotplug, be
-incomplete or point to the wrong device. It does not prove device identity,
-access, active timestamp modes, scheduling capability, profile or servo lock.
+expected PHC and a non-symlink character node with the same device number as
+the registered PTP device's sysfs `dev` attribute. The kernel's
+[PTP class](https://docs.kernel.org/driver-api/ptp.html) uses the Linux
+[sysfs device-number ABI](https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-dev).
+Preflight checks the interface index and compares interface, PHC and node
+metadata across two snapshots. It assumes trusted kernel sysfs and `/dev`
+mounts in the caller's namespace; following intermediate sysfs links and
+checking the opened attribute are not defenses against hostile mounts. Byte
+and entry limits bound the amount read, not syscall latency. No enumeration
+of other interfaces, PHC device opens, settings, network operations or host
+identifiers in results.
+It reports **unavailable in every case**, including `UnverifiedHardware` on a
+structural match. The snapshots are not atomic and cannot exclude hotplug,
+same-number or inode reuse, or changes that revert before the second snapshot.
+They do not prove descriptor identity, access, active timestamp modes,
+scheduling capability, profile or servo lock.
 No live collector is wired in. Future work must validate the actual association
 and capabilities using the [Linux PHC](https://docs.kernel.org/driver-api/ptp.html)
 and [timestamping](https://docs.kernel.org/networking/timestamping.html) APIs.
@@ -159,7 +169,7 @@ The result retains only numeric interface/PHC indices and a conservative
 monotonic interval. It cannot establish continuous association, distinguish
 numeric ID reuse, prove an actual open PHC file's identity, or attest hardware
 capability, TAI, follower lock or presentation. No code constructs a clock
-`Capture` from it. The existing metadata-only preflight is unchanged.
+`Capture` from it. This path does not use the metadata-only preflight.
 
 The excluded fixture has its own locked dev-only `nix` socket and
 `memoffset` graph. It neither depends on the engine crate nor adds features to
