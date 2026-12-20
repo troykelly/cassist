@@ -196,6 +196,15 @@ older Core. Run `.venv-ha-core/bin/hass --version`, then `.venv-ha-core/bin/hass
 custom components. Run `.venv-ha-tests/bin/pytest` against future tests and
 repeat installation on current stable Core; plugin coverage alone is insufficient.
 
+The [hosted client check](../.github/workflows/ha-client.yml) uses independent
+Linux x64 Python 3.14.10 jobs for stable Core 2026.12.2 and test plugin
+0.13.375 (which selects Core 2026.10.4). It resolves public wheels only,
+checks the primary upstream wheel digests, installs that run's resolved
+wheels by hash, and runs the same synthetic direct-client tests in both
+profiles. It imports Core but starts no HA service, discovery, or integration.
+This checks compatibility with the resolved packages, not Marketplace
+installability, protected credential storage, or a release dependency lock.
+
 The [Marketplace layout](https://contributors.home-assistant.io/marketplace/reference/repository-structure/)
 requires one integration in `custom_components/cassist/`. Add root `hacs.json`,
 a versioned manifest, brands and release checks with the [first functional
