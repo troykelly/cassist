@@ -279,10 +279,16 @@ enum Forecast {
     WorkerStalled,
     WorkerClockLoss,
     WorkerExpiry,
+    WorkerLate,
     WorkerRevokedBeforeStart,
 }
 
 fn run(fault: Forecast) {
+    run_with_schedule(fault, false);
+}
+
+fn run_with_schedule(fault: Forecast, real_time: bool) {
+    assert!(!real_time || matches!(fault, Forecast::Worker));
     let accepted = matches!(
         fault,
         Forecast::Good
@@ -293,6 +299,7 @@ fn run(fault: Forecast) {
             | Forecast::WorkerStalled
             | Forecast::WorkerClockLoss
             | Forecast::WorkerExpiry
+            | Forecast::WorkerLate
             | Forecast::WorkerRevokedBeforeStart
     );
     let raw: Vec<i16> = (-147..147).collect();
@@ -636,6 +643,7 @@ fn run(fault: Forecast) {
             | Forecast::WorkerStalled
             | Forecast::WorkerClockLoss
             | Forecast::WorkerExpiry
+            | Forecast::WorkerLate
             | Forecast::WorkerRevokedBeforeStart
     ) {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -646,49 +654,53 @@ fn run(fault: Forecast) {
         let (sender, mut captures) = worker::clock_slot(&fence);
         let (entered, loaned) = std::sync::mpsc::sync_channel(1);
         let (release_loan, release) = std::sync::mpsc::sync_channel(1);
-        let held = matches!(fault, Forecast::WorkerStalled);
+        let held = matches!(fault, Forecast::WorkerStalled | Forecast::WorkerClockLoss);
         if matches!(fault, Forecast::WorkerRevokedBeforeStart) {
             fence.revoke();
         }
-        // Start close to the observation deadline while the next packet's
-        // window still requires refresh. Keep a real time source and socket.
-        let origin_ns = if matches!(fault, Forecast::WorkerExpiry) {
-            300_000_001
-        } else {
-            NOW
+        // Drive a chosen synthetic event schedule, independent of host timer
+        // resolution and decoder thread scheduling; the UDP socket stays real.
+        let origin_ns = match fault {
+            Forecast::Worker => 101_000_100,
+            Forecast::WorkerLate => 160_000_000,
+            Forecast::WorkerExpiry => 300_000_001,
+            _ => NOW,
         };
-        let anchor = worker::Monotonic::new(Instant::now(), origin_ns);
+        let anchor = worker::FixtureSchedule::new(origin_ns);
+        let epoch = ptp.epoch();
+        if matches!(fault, Forecast::Worker) {
+            // The capture is already available at this synthetic start time.
+            // Never race a sleeping producer against the worker's deadline.
+            assert!(sender.submit(Capture {
+                epoch,
+                source: clock_source(),
+                servo: Servo::LockedFollower,
+                ptp_timescale: true,
+                time_traceable: true,
+                frequency_traceable: true,
+                hardware_timestamping: true,
+                before_ns: 101_000_000,
+                after_ns: 101_000_100,
+                frame: 4848,
+                phc_tai_ns: 1_101_000_000,
+                offset_ns: -50,
+                clock_error_ns: 100.try_into().unwrap(),
+                latch_error_ns: 50.try_into().unwrap(),
+            }));
+        }
         let (end, cost) = std::thread::scope(|scope| {
             let t = &fence;
             let count = &decoded_count;
             let target_owner = &owner;
-            let epoch = ptp.epoch();
             scope.spawn(move || {
                 match fault {
-                    Forecast::Worker => {
-                        // Supply one fresh explicitly synthetic admission
-                        // sample after the initial qualification.
-                        std::thread::sleep(Duration::from_millis(2));
-                        let capture = Capture {
-                            epoch,
-                            source: clock_source(),
-                            servo: Servo::LockedFollower,
-                            ptp_timescale: true,
-                            time_traceable: true,
-                            frequency_traceable: true,
-                            hardware_timestamping: true,
-                            before_ns: 101_000_000,
-                            after_ns: 101_000_100,
-                            frame: 4848,
-                            phc_tai_ns: 1_101_000_000,
-                            offset_ns: -50,
-                            clock_error_ns: 100.try_into().unwrap(),
-                            latch_error_ns: 50.try_into().unwrap(),
-                        };
-                        assert!(sender.submit(capture));
-                    }
                     Forecast::WorkerClockLoss => {
+                        // Lose the collector during the first real scoped
+                        // loan, before advancing the synthetic packet alarm.
+                        loaned.recv_timeout(Duration::from_secs(5)).unwrap();
                         drop(sender);
+                        assert!(t.is_drained());
+                        release_loan.send(()).unwrap();
                         return;
                     }
                     Forecast::WorkerStalled => {
@@ -741,6 +753,9 @@ fn run(fault: Forecast) {
                         job.decode()
                     },
                 )
+            } else if real_time {
+                let anchor = worker::Monotonic::new(Instant::now(), origin_ns);
+                worker::run(published, &mut clock, &ptp, &anchor, captures, &runtime)
             } else {
                 worker::run(published, &mut clock, &ptp, &anchor, captures, &runtime)
             };
@@ -752,10 +767,13 @@ fn run(fault: Forecast) {
                 assert_eq!(cost.packets, 3);
                 assert_eq!(cost.captures, 1);
             }
-            Forecast::WorkerClockLoss => assert!(matches!(
-                end,
-                worker::End::Retired | worker::End::CollectorLost
-            )),
+            Forecast::WorkerClockLoss => {
+                assert!(matches!(
+                    end,
+                    worker::End::Retired | worker::End::CollectorLost
+                ));
+                assert_eq!((cost.decode_loans, cost.packets, cost.captures), (1, 0, 0));
+            }
             Forecast::WorkerStalled => assert!(
                 decoded_count.load(Ordering::Relaxed) == 1
                     && cost.decode_loans == 1
@@ -769,16 +787,43 @@ fn run(fault: Forecast) {
                 );
                 assert_eq!((cost.polls, cost.packets, cost.captures), (0, 0, 0));
             }
+            Forecast::WorkerLate => {
+                assert!(
+                    matches!(
+                        end,
+                        worker::End::Stream(crate::session::reservation::StreamError::Timing(
+                            bc::ptp::window::Error::Late
+                        ))
+                    ),
+                    "{end:?}, {cost:?}"
+                );
+                assert_eq!(cost.packets, 0);
+            }
             Forecast::WorkerRevokedBeforeStart => assert!(matches!(end, worker::End::Retired)),
             _ => unreachable!(),
         }
         assert!(cost.polls < 20, "{cost:?}");
         let mut received = 0;
-        let mut buffer = [0u8; 204];
-        while let Ok(n) = rx.recv(&mut buffer) {
+        // One extra byte detects oversized datagrams even when recv truncates.
+        let mut buffer = [0u8; 205];
+        loop {
+            let n = match rx.recv(&mut buffer) {
+                Ok(n) => n,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => panic!("synthetic UDP receive: {err}"),
+            };
             assert_eq!(n, 204);
-            let p = Packet::parse(&buffer).unwrap();
+            assert!(received < 3);
+            let p = Packet::parse(&buffer[..n]).unwrap();
             assert_eq!(p.sequence, 65534u16.wrapping_add(received as u16));
+            assert_eq!(
+                p.timestamp,
+                48_000 + START as u32 + 17 + 48 * received as u32
+            );
+            let expected = raw[2 + 96 * received..2 + 96 * (received + 1)]
+                .iter()
+                .flat_map(|s| s.to_be_bytes());
+            assert!(p.payload.iter().copied().eq(expected));
             received += 1;
         }
         assert_eq!(received, sends.get());
@@ -861,11 +906,15 @@ fn run(fault: Forecast) {
 
 #[test]
 fn event_worker_uses_real_nonblocking_udp_and_drains() {
+    // Deterministic deadline choices are not OS scheduling evidence. The real
+    // timer/select contract has its own idle-wait test; the ignored cost probe
+    // below still exercises real elapsed time end to end, with no retry.
     for fault in [
         Forecast::Worker,
         Forecast::WorkerStalled,
         Forecast::WorkerClockLoss,
         Forecast::WorkerExpiry,
+        Forecast::WorkerLate,
         Forecast::WorkerRevokedBeforeStart,
     ] {
         run(fault);
@@ -873,12 +922,12 @@ fn event_worker_uses_real_nonblocking_udp_and_drains() {
 }
 
 #[test]
-#[ignore = "single-core synthetic worker timing; no hardware or scheduling claim"]
+#[ignore = "host-sensitive real timer/decoder timing; no hardware or scheduling claim"]
 fn registered_worker_cost_probe() {
     let n = 24;
     let before = Instant::now();
     for _ in 0..n {
-        run(Forecast::Worker);
+        run_with_schedule(Forecast::Worker, true);
     }
     println!("mean {:?} over {n} authorized WAV → event worker → real UDP runs (includes production driver timers, synthetic admission, OS loopback and test setup)", before.elapsed()/n);
 }

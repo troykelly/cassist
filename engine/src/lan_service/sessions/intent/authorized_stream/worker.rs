@@ -19,7 +19,28 @@ impl Monotonic {
     pub(super) fn new(origin: Instant, origin_ns: u64) -> Self {
         Self { origin, origin_ns }
     }
+}
 
+// Monomorphized: the real owner keeps its original clock, timer and biased
+// select. A fixture can choose event readiness in the synthetic time domain.
+pub(super) trait Schedule {
+    type Alarm: Copy;
+    fn now(&self) -> u64;
+    fn at(&self, value: u64) -> Option<Self::Alarm>;
+    fn elapsed(&self, alarm: Self::Alarm) -> bool;
+    fn loaned(&self) {}
+    fn completed(&self) {}
+    async fn wait<'a>(
+        &self,
+        fence: &HandoffFence,
+        captures: &mut ClockInbox,
+        decoded: &mut mpsc::Receiver<Decoded<'a>>,
+        alarm: Self::Alarm,
+    ) -> Wake<'a>;
+}
+
+impl Schedule for Monotonic {
+    type Alarm = tokio::time::Instant;
     fn now(&self) -> u64 {
         self.origin_ns
             .saturating_add(u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX))
@@ -31,6 +52,20 @@ impl Monotonic {
                 .checked_add(Duration::from_nanos(value.checked_sub(self.origin_ns)?))?
                 .into(),
         )
+    }
+
+    fn elapsed(&self, alarm: Self::Alarm) -> bool {
+        alarm <= tokio::time::Instant::now()
+    }
+
+    async fn wait<'a>(
+        &self,
+        fence: &HandoffFence,
+        captures: &mut ClockInbox,
+        decoded: &mut mpsc::Receiver<Decoded<'a>>,
+        alarm: Self::Alarm,
+    ) -> Wake<'a> {
+        wait(fence, captures, decoded, alarm).await
     }
 }
 
@@ -93,7 +128,7 @@ pub(super) struct Cost {
 }
 
 #[allow(clippy::large_enum_variant)] // One inline bounded PCM block; never box per decode.
-enum Wake<'a> {
+pub(super) enum Wake<'a> {
     Retired,
     Capture(Option<Capture>),
     Alarm,
@@ -114,6 +149,77 @@ async fn wait<'a>(
         capture = captures.events.recv() => Wake::Capture(capture),
         _ = tokio::time::sleep_until(alarm) => Wake::Alarm,
         completion = decoded.recv() => Wake::Decode(completion),
+    }
+}
+
+/// Script only readiness, not stream outcomes. The actual admission, packet
+/// window, deadline checks and scoped decoder still run. While a loan is out,
+/// this fixture chooses the timely-decode schedule (or an explicit stop), not
+/// a real-time performance assertion. A missing event fails on a wall bound.
+#[cfg(test)]
+pub(super) struct FixtureSchedule {
+    now: std::cell::Cell<u64>,
+    origin: u64,
+    loan: std::cell::Cell<bool>,
+}
+
+#[cfg(test)]
+impl FixtureSchedule {
+    pub(super) fn new(origin: u64) -> Self {
+        Self {
+            now: origin.into(),
+            origin,
+            loan: false.into(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Schedule for FixtureSchedule {
+    type Alarm = u64;
+
+    fn now(&self) -> u64 {
+        self.now.get()
+    }
+
+    fn at(&self, value: u64) -> Option<Self::Alarm> {
+        (value >= self.origin).then_some(value)
+    }
+
+    fn elapsed(&self, alarm: u64) -> bool {
+        alarm <= self.now()
+    }
+
+    fn loaned(&self) {
+        assert!(!self.loan.replace(true));
+    }
+
+    fn completed(&self) {
+        assert!(self.loan.replace(false));
+    }
+
+    async fn wait<'a>(
+        &self,
+        fence: &HandoffFence,
+        captures: &mut ClockInbox,
+        decoded: &mut mpsc::Receiver<Decoded<'a>>,
+        alarm: u64,
+    ) -> Wake<'a> {
+        tokio::select! {
+            biased;
+            _ = fence.drained() => Wake::Retired,
+            capture = captures.events.recv() => Wake::Capture(capture),
+            // An already due alarm retains its priority. With a loan pending,
+            // choose completion before advancing to a future logical alarm.
+            _ = std::future::ready(()), if self.elapsed(alarm) || !self.loan.get() => {
+                self.now.set(self.now().max(alarm));
+                Wake::Alarm
+            },
+            completion = decoded.recv() => Wake::Decode(completion),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                panic!("synthetic worker missing expected event at {} (alarm {alarm})", self.now())
+            },
+        }
     }
 }
 
@@ -140,7 +246,7 @@ pub(super) fn run<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
     mut owner: Published<'a, '_, Sink>,
     clock: &mut BroadcastClock,
     admission: &Admission,
-    monotonic: &Monotonic,
+    monotonic: &impl Schedule,
     mut captures: ClockInbox,
     runtime: &tokio::runtime::Runtime,
 ) -> (End, Cost) {
@@ -162,7 +268,7 @@ pub(super) fn run_with_decoder<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
     owner: &mut Published<'a, '_, Sink>,
     clock: &mut BroadcastClock,
     admission: &Admission,
-    monotonic: &Monotonic,
+    monotonic: &impl Schedule,
     captures: &mut ClockInbox,
     runtime: &tokio::runtime::Runtime,
     decode: impl Fn(DecodeJob<'a>) -> Decoded<'a> + Send,
@@ -226,11 +332,12 @@ pub(super) fn run_with_decoder<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
                             break End::DecoderLost;
                         }
                         cost.decode_loans += 1;
+                        monotonic.loaned();
                     }
                     Ok(None) => (),
                     Err(e) => break stream_end(e),
                 }
-                match wait(&fence, captures, &mut decoded, alarm).await {
+                match monotonic.wait(&fence, captures, &mut decoded, alarm).await {
                     Wake::Retired => break End::Retired,
                     Wake::Capture(event) => match event {
                         Some(sample) => {
@@ -246,6 +353,7 @@ pub(super) fn run_with_decoder<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
                         let Some(completion) = completion else {
                             break End::DecoderLost;
                         };
+                        monotonic.completed();
                         if let Err(e) = owner.stream.receive(completion) {
                             break stream_end(e);
                         }
@@ -263,10 +371,7 @@ pub(super) fn run_with_decoder<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
                         packet_alarm = Some(monotonic.now());
                     }
                     Ok(StreamPoll::WaitUntil(next)) => {
-                        if next <= at
-                            && alarm <= tokio::time::Instant::now()
-                            && next <= monotonic.now()
-                        {
+                        if next <= at && monotonic.elapsed(alarm) && next <= monotonic.now() {
                             break End::InvalidAlarm;
                         }
                         packet_alarm = Some(next);
