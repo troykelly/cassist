@@ -52,7 +52,9 @@ T = f'''N: android={d.ANDROID} (line=1)
 
 class SimulationTests(unittest.TestCase):
     def test_source_manifest_only_fixed_policy(self):
-        root = ET.fromstring(s.source_manifest(M))
+        staged = s.source_manifest(M)
+        self.assertTrue(staged.startswith(b"<?xml version='1.0' encoding='utf-8'?>\n"))
+        root = ET.fromstring(staged)
         self.assertEqual(root.get('package'), s.PACKAGE)
         self.assertEqual(root.get(s.A + 'versionName'), s.VERSION)
         self.assertEqual(root.find('application').get(s.A + 'debuggable'), 'true')
@@ -84,6 +86,24 @@ class SimulationTests(unittest.TestCase):
                      T.replace('A: android:label', 'A: android:icon')):
             with self.assertRaises(d.Refused):
                 s.verify_manifest(s.PACKAGE, B, tree)
+
+    def test_stock_aapt2_attribute_namespace(self):
+        prefix = 'A: ' + d.ANDROID + ':'
+        tree = (T.replace('A: android:', prefix)
+                .replace('(type 0x10)0x1', '1').replace('(type 0x10)0x24', '36')
+                .replace('(type 0x12)0x0', 'false').replace('(type 0x12)0xffffffff', 'true'))
+        s.verify_manifest(s.PACKAGE, B, tree)
+        for new, reason in (
+                ('\n'.join(tree.splitlines()[1:]), 'invalid simulation XML namespace'),
+                (tree.replace(prefix + 'versionCode', 'A: https://example.invalid/android:versionCode'),
+                 'unexpected simulation root attributes'),
+                (tree.replace('    ' + prefix + 'versionCode',
+                              '    A: android:versionCode=1\n    ' + prefix + 'versionCode'),
+                 'duplicate simulation XML attribute'),
+                (tree.replace(prefix + 'exported(0x01010010)=true', prefix + 'exported(0x01010010)=false'),
+                 'unexpected simulation launcher attributes')):
+            with self.subTest(reason=reason), self.assertRaisesRegex(d.Refused, reason):
+                s.verify_manifest(s.PACKAGE, B, new)
 
     def test_absent_source_refuses_before_sdk_resolution(self):
         sim = s.Simulation()

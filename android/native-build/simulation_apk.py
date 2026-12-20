@@ -55,7 +55,7 @@ def source_manifest(raw):
     root.insert(0, ET.Element('uses-sdk', {A + 'minSdkVersion': str(d.API), A + 'targetSdkVersion': str(d.API)}))
     app.set(A + 'debuggable', 'true')
     ET.register_namespace('android', d.ANDROID)
-    return ET.tostring(root, encoding='ascii', xml_declaration=True)
+    return ET.tostring(root, encoding='utf-8', xml_declaration=True)
 
 
 def xml_nodes(tree):
@@ -81,6 +81,9 @@ def xml_nodes(tree):
         match = re.fullmatch(r'A: (.+?)(?:\(0x[0-9a-fA-F]+\))?=(.*)', text)
         d.require(match and nodes and indent > nodes[-1][1], 'invalid simulation XML tree')
         key, value = match.groups()
+        # Stock AAPT2 prints the Android namespace URI rather than its prefix.
+        if key.startswith(d.ANDROID + ':'):
+            key = 'android:' + key[len(d.ANDROID) + 1:]
         d.require(not key.startswith('android:') or declared, 'invalid simulation XML namespace')
         attrs = nodes[-1][2]
         d.require(key not in attrs, 'duplicate simulation XML attribute')
