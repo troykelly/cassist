@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Private selection records only; stage small non-executable synthetic binaries."""
-from dataclasses import replace
+from dataclasses import asdict, replace
 import errno
+import json
 import os
 import sys
 import time
@@ -21,6 +22,7 @@ class SelectionTests(unittest.TestCase):
     admit = test_state.Decisions.admit
     record = staticmethod(test_state.Decisions.record)
     observe = staticmethod(test_state.Decisions.observe)
+    child = test_state.Decisions.child
     target = 'engine-linux-amd64'
 
     def setUp(self):
@@ -185,3 +187,58 @@ class SelectionTests(unittest.TestCase):
             self.assertEqual(self.store_selection.change(turn, proof).generation, 1)
             with self.assertRaisesRegex(gate.Invalid, 'CAS'):
                 self.store_selection.change(turn, proof)
+
+    def test_future_retry_intent_cannot_select_even_with_fresh_proof(self):
+        with self.store.delivery() as turn:
+            self.prepare(turn)
+            op = turn.next_operation(self.second[0].version)
+            self.observe(turn, op, state.Result.PENDING, retry_at=int(time.time()) + 3600)
+            proof = self.proof(turn, generation=0, before=self.old, after=self.new, direction='select')
+            with self.assertRaisesRegex(gate.Invalid, 'activation intent'):
+                self.store_selection.change(turn, proof)
+            self.assertEqual(self.store_selection.inspect(turn).current, self.old)
+
+    def test_process_death_leaves_old_or_committed_exact_record(self):
+        child = '''
+import json, os, sys
+from pathlib import Path
+from release.android import AndroidLedger
+from release.recovery import native, selection, state
+root, pin, payload, phase = sys.argv[1:]
+path = Path(root)
+store = state.Store(path, repository_id=1, authority_id=pin, android=AndroidLedger(path / 'android.sqlite3'))
+slots = native.NativeSlots(path / 'slots', reserve_bytes=4096, reserve_inodes=2)
+adapter = selection._Selection(slots)
+if phase == 'before':
+    original = adapter._record
+    def interrupted(db, local, turn):
+        result = original(db, local, turn)
+        if result.generation == 1:
+            os._exit(91)
+        return result
+    adapter._record = interrupted
+else:
+    original = os.fsync
+    def interrupted(fd):
+        if os.path.samestat(os.fstat(fd), (path / 'slots' / selection._DIR).stat()):
+            os._exit(91)
+        return original(fd)
+    selection.os.fsync = interrupted
+with store.delivery() as turn:
+    adapter.change(turn, selection._Proof(**json.loads(payload)))
+'''
+        with self.store.delivery() as turn:
+            old_key, new_key, proof = self.prepare(turn)
+            initial = self.store_selection.inspect(turn)
+        for phase in ('before', 'after'):
+            run = self.child(child, json.dumps(asdict(proof)), phase)
+            self.assertEqual(run.returncode, 91, run.stderr.decode())
+            with self.reopen().delivery() as turn:
+                result = self.store_selection.inspect(turn)
+                if phase == 'before':
+                    self.assertEqual(result, initial)
+                else:
+                    self.assertEqual((result.current, result.previous, result.proof), (self.new, self.old, proof.pin()))
+                self.assertEqual(self.store.current('stable').version, self.old)
+        self.assertEqual((self.root / old_key).read_bytes(), self.blob(1))
+        self.assertEqual((self.root / new_key).read_bytes(), self.blob(2))

@@ -265,7 +265,8 @@ class _Selection:
             else:
                 pending = state._pending(coordinator, new_seq)
                 _require(Version.parse(rec.current) < Version.parse(proof.after) and new_decision == 'running' and
-                         pending is not None and pending[:2] == (rec.target, 'activate') and not pending[4],
+                         pending is not None and pending[:2] == (rec.target, 'activate') and not pending[4] and
+                         (pending[2] is None or time.time() >= pending[2]),
                          'selection requires newer current activation intent')
             self._proof(proof, local=local, coordinator=coordinator, target=rec.target, channel=rec.channel,
                         generation=rec.generation, before=rec.current, after=proof.after, direction=proof.direction)
