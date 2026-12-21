@@ -21,8 +21,15 @@ from wsproto import ConnectionType, WSConnection, events
 
 from custom_components.cassist import client
 from custom_components.cassist._local_transport import _raw_spki
-from custom_components.cassist.tests.loopback_fixture import HELLO, INSTANCE, TOKEN, b64, leaf, server_context, standard_key
-
+from custom_components.cassist.tests.loopback_fixture import (
+    HELLO,
+    INSTANCE,
+    TOKEN,
+    b64,
+    leaf,
+    server_context,
+    standard_key,
+)
 
 GRANT = b64(b"g" * 32)
 PRIVATE_MARKER = "synthetic-sensitive-backend-detail"

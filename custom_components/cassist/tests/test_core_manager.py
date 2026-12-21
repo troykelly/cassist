@@ -93,7 +93,7 @@ class CapabilityPeer(asyncio.Protocol):
             self.wire.receive_data(data)
             for event in self.wire.events():
                 self.receive(event)
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - transfer callback failure to the test task
             if not self.closed.done():
                 self.closed.set_exception(error)
             self.transport.abort()
