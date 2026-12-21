@@ -17,11 +17,13 @@ replies, before joining the worker and exiting unsuccessfully. An explicit
 owner stop remains successful only after service cleanup succeeds. The ready
 frame is a point-in-time acknowledgement, not proof of future service health;
 the supervisor must still observe exact child termination. Each nonblocking
-private write is ordered against worker release closure; a write admitted
+private write is ordered against closing release at worker teardown entry;
+the terminal notification follows runtime cleanup. A write admitted
 before closure cannot be undone, and a stream may contain a partial prior
 frame. The supervisor must require a complete frame and handle subsequent exit.
-No automatic restart,
-replacement grant, new diagnostics or new private protocol is introduced.
+This detects terminal workers, not a live worker that never returns. No
+automatic restart, replacement grant, new diagnostics or private protocol
+is introduced.
 
 ## Internal private framing
 

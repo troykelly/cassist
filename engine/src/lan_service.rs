@@ -370,7 +370,7 @@ impl LocalService {
                     runtime,
                     terminal,
                     &worker_release,
-                    run(listener, tls, worker_state, signal),
+                    run(listener, tls, worker_state, signal, &worker_release),
                 )
             })?;
         Ok(Self {
@@ -450,10 +450,14 @@ impl LocalService {
         // Maximum origin: 8 + 253 + 6 bytes. This closed schema never exceeds 1 KiB.
         let mut bytes = Zeroizing::new(Vec::with_capacity(1024));
         serde_json::to_writer(&mut *bytes, &envelope).expect("fixed envelope into Vec");
-        Ok(PairingHandoff {
+        let handoff = self.with_owner_release(|| PairingHandoff {
             id: grant.id,
             envelope: bytes,
-        })
+        });
+        if handoff.is_none() {
+            authority.revoke_grant_immediately(grant.id);
+        }
+        handoff.ok_or(PairingError::Unavailable)
     }
 
     /// Trusted owner only, after independent explicit approval of this exact
@@ -534,6 +538,7 @@ impl LocalService {
     }
 
     fn join(&mut self) -> io::Result<()> {
+        close_owner_release(&self.owner_release);
         self.state.close_outputs();
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -553,21 +558,26 @@ impl Drop for LocalService {
     }
 }
 
+fn close_owner_release(release: &Mutex<bool>) {
+    *release
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+}
+
+struct CloseRelease<'a>(&'a Mutex<bool>);
+
+impl Drop for CloseRelease<'_> {
+    fn drop(&mut self) {
+        close_owner_release(self.0);
+    }
+}
+
 fn worker_main(
     runtime: tokio::runtime::Runtime,
     terminal: watch::Sender<()>,
     owner_release: &Mutex<bool>,
     work: impl std::future::Future<Output = io::Result<()>>,
 ) -> io::Result<()> {
-    struct CloseRelease<'a>(&'a Mutex<bool>);
-    impl Drop for CloseRelease<'_> {
-        fn drop(&mut self) {
-            *self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
-        }
-    }
     // Sender closure is a sticky terminal notification, even on unwind.
     // Drop the runtime (including any cancelled tasks) before publishing it.
     let _terminal = terminal;
@@ -581,6 +591,7 @@ async fn run(
     tls: TlsAcceptor,
     state: Arc<State>,
     mut stop: oneshot::Receiver<()>,
+    owner_release: &Mutex<bool>,
 ) -> io::Result<()> {
     struct Close(Arc<State>);
     impl Drop for Close {
@@ -588,8 +599,13 @@ async fn run(
             self.0.close_outputs();
         }
     }
+    let release = CloseRelease(owner_release);
     let _close = Close(Arc::clone(&state));
     let mut tasks = JoinSet::new();
+    // On failure/unwind close owner output before the JoinSet or listener
+    // are destroyed. Keep the guard armed during setup, then move its drop
+    // position in front of the constructed JoinSet and output fence guard.
+    let release = release;
     let mut admissions = VecDeque::with_capacity(ADMISSIONS_PER_SECOND);
     let mut maintenance = time::interval(MAINTENANCE_INTERVAL);
     maintenance.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -654,6 +670,8 @@ async fn run(
             }
         }
     }
+    drop(release);
+    state.close_outputs();
     drop(listener);
     tasks.shutdown().await;
     Ok(())

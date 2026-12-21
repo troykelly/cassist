@@ -144,7 +144,11 @@ fn stopped_run_closes_its_queued_listener_connection() {
     stop.send(()).unwrap();
     // run's biased select checks stop before accept. Exercise its real
     // listener release and keep the runtime alive through the observation.
-    runtime.block_on(run(listener, tls, state, signal)).unwrap();
+    let release = Mutex::new(true);
+    runtime
+        .block_on(run(listener, tls, state, signal, &release))
+        .unwrap();
+    assert!(!*release.lock().unwrap());
     match queued.read(&mut [0]) {
         Ok(0) => (),
         Err(error) if error.kind() == io::ErrorKind::ConnectionReset => (),
