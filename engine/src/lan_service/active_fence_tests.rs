@@ -19,6 +19,64 @@ fn service() -> LocalService {
 }
 
 #[test]
+fn worker_terminal_is_sticky_and_owner_stop_still_joins() {
+    let mut service = service();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    // Start and cancel an observer before the worker actually exits.
+    runtime.block_on(async {
+        tokio::select! {
+            biased;
+            () = service.terminated() => panic!("healthy worker terminated"),
+            () = std::future::ready(()) => (),
+        }
+    });
+    service.stop.take().unwrap().send(()).unwrap();
+    runtime.block_on(async {
+        for _ in 0..2 {
+            time::timeout(Duration::from_secs(2), service.terminated())
+                .await
+                .unwrap();
+        }
+    });
+    assert!(service.issue_grant(Permission::Read, acl()).is_err());
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn worker_terminal_survives_error_and_unwind() {
+    for panic in [false, true] {
+        let (terminal, mut ended) = watch::channel(());
+        let worker = thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            worker_main(runtime, terminal, async move {
+                assert!(!panic, "injected worker panic");
+                Err(io::Error::other("injected worker failure"))
+            })
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            assert!(time::timeout(Duration::from_secs(2), ended.changed())
+                .await
+                .unwrap()
+                .is_err());
+        });
+        if panic {
+            assert!(worker.join().is_err());
+        } else {
+            assert!(worker.join().unwrap().is_err());
+        }
+    }
+}
+
+#[test]
 fn stopped_run_closes_its_queued_listener_connection() {
     use std::{io::Read, net::TcpStream};
 

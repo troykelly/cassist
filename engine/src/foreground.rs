@@ -271,14 +271,40 @@ async fn serve_pipes(
         gone = reader_gone(&closed) => { gone?; return Err(invalid()); }
         ready = timeout(DEADLINE, bootstrap_profile::<true>(&mut input, local_wave)) => ready.map_err(|_| expired())??,
     };
-    // All exits, including malformed frames and lost parent, cancel and join
-    // the independent LAN worker before returning to main.
-    let outcome = tokio::select! {
-        biased;
-        gone = reader_gone(&closed) => gone,
-        done = commands::<true>(&mut input, &mut output, &foreground) => done,
-    };
+    supervise_commands::<true>(&mut input, &mut output, foreground, reader_gone(&closed)).await
+}
+
+// Common to private pipes and the socket transport. Monitor the whole command
+// future, including ready/reply writes and partial requests, not just idle reads.
+async fn supervise_commands<const ATOMIC: bool>(
+    input: &mut (impl AsyncRead + Unpin),
+    output: &mut (impl AsyncWrite + Unpin),
+    foreground: Foreground,
+    parent_lost: impl std::future::Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    let outcome = command_lifetime(
+        foreground.service.terminated(),
+        parent_lost,
+        commands::<ATOMIC>(input, output, &foreground),
+    )
+    .await;
+    // Cancellation drops the command future (including any pending secret
+    // reply). Always close authority/listener and join the exact worker;
+    // owner stop can only succeed if this cleanup also succeeded.
     outcome.and(foreground.service.shutdown())
+}
+
+async fn command_lifetime(
+    worker_ended: impl std::future::Future<Output = ()>,
+    parent_lost: impl std::future::Future<Output = io::Result<()>>,
+    commands: impl std::future::Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    tokio::select! {
+        biased;
+        () = worker_ended => Err(invalid()),
+        gone = parent_lost => gone,
+        done = commands => done,
+    }
 }
 
 async fn commands<const ATOMIC: bool>(
@@ -288,6 +314,9 @@ async fn commands<const ATOMIC: bool>(
 ) -> io::Result<()> {
     let service = &foreground.service;
     let local_wave = foreground.read_scope.is_none();
+    if service.is_terminated() {
+        return Err(invalid());
+    }
     reply::<ATOMIC>(output, if local_wave { 0x90 } else { 0x80 }, &[]).await?;
     #[cfg(target_os = "linux")]
     let mut local_wave_issued = false;
@@ -301,11 +330,17 @@ async fn commands<const ATOMIC: bool>(
         let len = timeout(DEADLINE, frame(input, first[0], &mut bytes))
             .await
             .map_err(|_| expired())??;
+        if service.is_terminated() {
+            return Err(invalid());
+        }
         match &bytes[..len] {
             [1] if !local_wave => {
                 let scope = foreground.read_scope.as_ref().ok_or_else(invalid)?;
                 if let Ok(handoff) = service.issue_grant(Permission::Read, scope.clone()) {
                     let id = handoff.id.wire();
+                    if service.is_terminated() {
+                        return Err(invalid());
+                    }
                     reply::<ATOMIC>(output, 0x81, &[id.as_bytes(), &handoff.envelope]).await?;
                 } else {
                     reply::<ATOMIC>(output, 0xff, &[]).await?;
@@ -316,6 +351,9 @@ async fn commands<const ATOMIC: bool>(
                 local_wave_issued = true;
                 if let Ok(handoff) = service.issue_local_wave_read() {
                     let id = handoff.id.wire();
+                    if service.is_terminated() {
+                        return Err(invalid());
+                    }
                     reply::<ATOMIC>(output, 0x91, &[id.as_bytes(), &handoff.envelope]).await?;
                 } else {
                     reply::<ATOMIC>(output, 0xff, &[]).await?;
@@ -334,5 +372,136 @@ async fn commands<const ATOMIC: bool>(
             [4] => return Ok(()),
             _ => return Err(invalid()),
         }
+    }
+}
+
+#[cfg(test)]
+mod lifetime_tests {
+    use super::*;
+    use std::net::{Ipv4Addr, TcpListener};
+    use tokio::{io::duplex, sync::oneshot};
+
+    fn foreground() -> Foreground {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let origin = format!("https://{}", listener.local_addr().unwrap());
+        let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let service = LocalService::start(
+            listener,
+            &origin,
+            certificate.cert.into(),
+            PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+        Foreground {
+            service,
+            read_scope: Some(AccessList::new(&[], &[], &[], &[]).unwrap()),
+        }
+    }
+
+    #[test]
+    fn terminal_wins_before_ready_and_cancels_blocked_commands() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // Inject only terminal observation at the real lifetime selector;
+            // use actual ready, frame parser, grant creation and reply code.
+            for stage in [0, 1, 2, 3, 4] {
+                let foreground = foreground();
+                let (mut manager, mut input) = duplex(8);
+                let (mut output, mut replies) = duplex(if stage == 1 { 1 } else { 3 });
+                let (signal, observed) = oneshot::channel::<()>();
+                if stage == 0 {
+                    drop(signal);
+                    let result = command_lifetime(
+                        async {
+                            let _ = observed.await;
+                        },
+                        std::future::ready(Ok(())),
+                        commands::<false>(&mut input, &mut output, &foreground),
+                    )
+                    .await;
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                    drop(output);
+                    assert_eq!(replies.read(&mut [0]).await.unwrap(), 0);
+                } else {
+                    let work = command_lifetime(
+                        async {
+                            let _ = observed.await;
+                        },
+                        std::future::pending(),
+                        commands::<false>(&mut input, &mut output, &foreground),
+                    );
+                    let trigger = async {
+                        if stage == 1 {
+                            // One byte fits; ready cannot finish its write.
+                            assert_eq!(replies.read_u8().await.unwrap(), 0);
+                        } else {
+                            let mut ready = [0; 3];
+                            replies.read_exact(&mut ready).await.unwrap();
+                            assert_eq!(ready, [0, 1, 0x80]);
+                            if stage == 3 {
+                                manager.write_all(&[0]).await.unwrap();
+                                // Let the real command consume the first byte
+                                // and await the rest of the frame.
+                                tokio::task::yield_now().await;
+                            } else if stage == 4 {
+                                manager.write_all(&[0, 1, 1]).await.unwrap();
+                                // Actual issue reply began but cannot finish
+                                // in the deliberately tiny channel.
+                                let len = replies.read_u16().await.unwrap();
+                                assert!(len > 23);
+                                assert_eq!(replies.read_u8().await.unwrap(), 0x81);
+                            }
+                        }
+                        drop(signal);
+                    };
+                    let (result, ()) = timeout(DEADLINE, async { tokio::join!(work, trigger) })
+                        .await
+                        .unwrap();
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                    drop(output);
+                    let mut remaining = Zeroizing::new(Vec::new());
+                    replies.read_to_end(&mut remaining).await.unwrap();
+                    match stage {
+                        1 => assert!(remaining.len() < 2),
+                        4 => assert!(remaining.len() < 10),
+                        _ => assert!(remaining.is_empty()),
+                    }
+                }
+                // This synthetic terminal notification is not a real worker
+                // death; exercise the same consuming join explicitly.
+                foreground.service.shutdown().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn owner_stop_through_supervised_commands_is_successful() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (mut manager, mut input) = duplex(8);
+            let (mut output, mut replies) = duplex(8);
+            let work = supervise_commands::<false>(
+                &mut input,
+                &mut output,
+                foreground(),
+                std::future::pending(),
+            );
+            let stop = async {
+                let mut ready = [0; 3];
+                replies.read_exact(&mut ready).await.unwrap();
+                assert_eq!(ready, [0, 1, 0x80]);
+                manager.write_all(&[0, 1, 4]).await.unwrap();
+            };
+            let (result, ()) = timeout(DEADLINE, async { tokio::join!(work, stop) })
+                .await
+                .unwrap();
+            result.unwrap();
+        });
     }
 }

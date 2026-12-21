@@ -30,7 +30,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{oneshot, Notify},
+    sync::{oneshot, watch, Notify},
     task::JoinSet,
     time::{self, Instant},
 };
@@ -75,6 +75,7 @@ pub struct LocalService {
     state: Arc<State>,
     stop: Option<oneshot::Sender<()>>,
     worker: Option<JoinHandle<io::Result<()>>>,
+    terminal: watch::Receiver<()>,
 }
 
 /// Closed technical projection of one independently verified immutable PCM16
@@ -357,16 +358,37 @@ impl LocalService {
             tokio::net::TcpListener::from_std(listener)?
         };
         let (stop, signal) = oneshot::channel();
+        let (terminal, terminated) = watch::channel(());
         let worker_state = Arc::clone(&state);
         let worker = thread::Builder::new()
             .name("cassist-lan-control".into())
-            .spawn(move || runtime.block_on(run(listener, tls, worker_state, signal)))?;
+            .spawn(move || {
+                worker_main(runtime, terminal, run(listener, tls, worker_state, signal))
+            })?;
         Ok(Self {
             address,
             state,
             stop: Some(stop),
             worker: Some(worker),
+            terminal: terminated,
         })
+    }
+
+    /// Observe termination, not readiness or a successful shutdown result.
+    /// The owner still must consume and join this service, and treat any
+    /// termination before an owner-requested stop as a failure.
+    #[doc(hidden)]
+    pub async fn terminated(&self) {
+        // The only sender never sends values. Its drop is persistent, so this
+        // also works before the first poll and after cancelled observations.
+        let _ = self.terminal.clone().changed().await;
+    }
+
+    /// Synchronous counterpart used at command boundaries. A terminal
+    /// observation stays terminal, including before the thread is joinable.
+    #[doc(hidden)]
+    pub fn is_terminated(&self) -> bool {
+        self.terminal.has_changed().is_err()
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -382,7 +404,8 @@ impl LocalService {
     ) -> Result<PairingHandoff, PairingError> {
         let mut authority = self.state.authority()?;
         let now = ClockSample::now()?;
-        if self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+        if self.is_terminated()
+            || self.worker.as_ref().is_none_or(JoinHandle::is_finished)
             || !self.state.identity.valid_at(now.unix_seconds)
         {
             return Err(PairingError::Unavailable);
@@ -498,6 +521,18 @@ impl Drop for LocalService {
     fn drop(&mut self) {
         let _ = self.join();
     }
+}
+
+fn worker_main(
+    runtime: tokio::runtime::Runtime,
+    terminal: watch::Sender<()>,
+    work: impl std::future::Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    // Sender closure is a sticky terminal notification, even on unwind.
+    // Drop the runtime (including any cancelled tasks) before publishing it.
+    let _terminal = terminal;
+    let worker_runtime = runtime;
+    worker_runtime.block_on(work)
 }
 
 async fn run(

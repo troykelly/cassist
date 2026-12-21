@@ -10,6 +10,15 @@ The child drops malformed provisioning before opening a listener. `LocalService`
 
 Cloned descriptors are RAII owned and nonblocking. Linux procfs must be present to distinguish anonymous pipes from path-based FIFOs; loss of the last reply reader also independently retires the service. On macOS a full peer close or request-write shutdown is observed as request EOF. A supervisor closing only its reply-read direction may not be noticed while the child is idle; the supervisor should close the full peer to stop the child. There is no maintenance poll on the private channels while idle. EOF at a command boundary or explicit shutdown cancels and joins the service. A failure, incomplete frame, or reply deadline also drops the service. The idle child cannot detect an uncooperative supervisor that holds its endpoints open without sending commands. No hard real-time or OS/process-failure guarantee. No kernel/crypto-internal wipe guarantee; application bootstrap (including partial reads), moved private key and grant serialization/reply buffers are zeroized best-effort on retirement.
 
+The foreground also observes a sticky, event-driven terminal notification from
+its owned LAN worker on both platforms. Unexpected worker termination cancels
+the entire private command exchange, including blocked readiness or grant
+replies, before joining the worker and exiting unsuccessfully. An explicit
+owner stop remains successful only after service cleanup succeeds. The ready
+frame is a point-in-time acknowledgement, not proof of future service health;
+the supervisor must still observe exact child termination. No automatic restart,
+replacement grant, new diagnostics or new private protocol is introduced.
+
 ## Internal private framing
 
 The child expects no arguments and reads no configuration from the environment or filesystem. All messages use a two-byte unsigned big-endian length, counting the nonempty payload only. Frames are serialized one request at a time. Read and validate the complete reply before sending another request or using an envelope. Linux writes each reply atomically; a macOS stream can deliver a partial reply before shutdown. Never use an incomplete envelope or retry a command automatically on the same stream. The two-second limits cover receipt of the complete startup frame, the remainder of a command after its first byte, and writing each reply, separately. A malformed frame causes an exit without a diagnostic or resynchronization.
