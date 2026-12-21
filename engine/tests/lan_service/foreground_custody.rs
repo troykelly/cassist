@@ -305,30 +305,26 @@ fn real_read_custody_lifetime() {
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(45);
         let pid = Pid::from_raw(test.id() as i32);
-        loop {
-            let outcome = waitid(
+        let observed: io::Result<()> = loop {
+            match waitid(
                 Id::Pid(pid),
                 WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
-            )
-            .unwrap();
-            if outcome != WaitStatus::StillAlive {
-                // Hold the exact group leader unreaped until all potential
-                // failed-test descendants have been signaled. Even a reported
-                // success must not leave an unexpected group member running.
-                let _ = kill(Pid::from_raw(-pid.as_raw()), Signal::SIGKILL);
-                let status = test.wait().unwrap();
-                assert!(status.success());
-                return;
+            ) {
+                Ok(WaitStatus::StillAlive) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(WaitStatus::StillAlive) => break Err(io::ErrorKind::TimedOut.into()),
+                Ok(_) => break Ok(()),
+                Err(err) => break Err(io::Error::from(err)),
             }
-            if Instant::now() >= deadline {
-                // Last-resort kernel process-group cleanup if even the
-                // isolated subreaper stalls. Kill stopped descendants too.
-                let _ = kill(Pid::from_raw(-pid.as_raw()), Signal::SIGKILL);
-                let _ = test.wait();
-                panic!("isolated custody harness deadline");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        };
+        // Hold the group leader unreaped until stopped or otherwise stranded
+        // descendants have been signaled, including on observation failure.
+        let _ = kill(Pid::from_raw(-pid.as_raw()), Signal::SIGKILL);
+        let status = test.wait().unwrap();
+        observed.expect("isolated custody harness observation");
+        assert!(status.success());
+        return;
     }
     nix::sys::prctl::set_child_subreaper(true).unwrap();
     let dir = Scratch::new();
