@@ -14,6 +14,7 @@ from homeassistant.config_entries import (
     ConfigEntryState,
     ConfigFlow,
 )
+from homeassistant.const import __version__ as CORE_VERSION
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError
 
@@ -91,6 +92,18 @@ class CoreLifecycleTest(unittest.IsolatedAsyncioTestCase):
                 await self.setup_entry(self.entry)
             self.assertEqual(self.entry.reason, AUTH_REQUIRED)
             verify.assert_awaited_once_with(HANDLE, self.store)
+
+    async def test_native_entry_hooks_return_expected_success(self):
+        # Assert the actual callbacks independently of Core's acceptance of
+        # backward-compatible returns. The two hosted profiles pin versions.
+        expected = {"2026.10.4": True, "2026.12.2": None}[CORE_VERSION]
+        with (
+            patch.object(client, "verify_capabilities", return_value=SNAPSHOT) as verify,
+            explicit_entry_verification(self.hass, self.entry, HANDLE, self.store),
+        ):
+            self.assertIs(await cassist.async_setup_entry(self.hass, self.entry), expected)
+        self.assertIs(await cassist.async_unload_entry(self.hass, self.entry), expected)
+        verify.assert_awaited_once_with(HANDLE, self.store)
 
     async def test_scope_cannot_verify_another_entry(self):
         other = self.new_entry()

@@ -242,8 +242,9 @@ no grant provisioning, automatic retry, reconnect, polling or reauth flow
 is started. A successful load retains only the sanitized capability
 snapshot in Core runtime data, which Core deletes on unload. Failure and
 cancellation retain no snapshot, and backend details are not propagated
-in Core's setup error. The tests supply temporary Core loader and migration
-metadata and injected volatile storage; they do not qualify a production
+in Core's setup error. Entry hooks use boolean success on Core 2026.10
+and `None` on Core 2026.11 and later. The tests supply temporary Core loader
+and migration metadata and injected volatile storage; they do not qualify a production
 config flow, manifest, persistent credential provider or Marketplace install.
 
 The [Marketplace layout](https://contributors.home-assistant.io/marketplace/reference/repository-structure/)

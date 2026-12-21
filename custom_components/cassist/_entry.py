@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from homeassistant.const import MAJOR_VERSION, MINOR_VERSION
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError
 
 from . import client
@@ -20,6 +21,9 @@ if TYPE_CHECKING:
 DOMAIN = "cassist"
 AUTH_REQUIRED = "Fresh Cassist approval is required"
 VERIFICATION_FAILED = "Cassist verification failed"
+# Core 2026.10 requires boolean success; 2026.11 switches entry hooks to
+# None for success and exceptions for failure. Use each native contract.
+ENTRY_SUCCESS = True if (MAJOR_VERSION, MINOR_VERSION) < (2026, 11) else None
 
 
 @dataclass(slots=True, repr=False)
