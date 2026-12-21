@@ -2,6 +2,8 @@
 """Synthetic contract tests; no credentials, provider calls or publication."""
 
 import hashlib
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -9,6 +11,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from release.inventory import preflight as gate
 
@@ -192,20 +195,103 @@ class GateTests(unittest.TestCase):
 
     def test_evidence_records_are_checksummed_and_bound(self):
         with TemporaryDirectory() as tmp:
-            directory = Path(tmp)
+            directory = Path(tmp).resolve()
+            report = b"synthetic opaque report"
             record = encoded({"schema": 1, "manifest_sha256": HEX, "target": "cast-receiver",
-                              "step": "verification", "result": "pass", "report_sha256": HEX})
+                              "step": "verification", "result": "pass", "report_sha256": digest(report)})
             path = directory / digest(record)
             lookup = gate.evidence_records(directory)
             args = (path.name, HEX, "cast-receiver", "verification")
             self.assertFalse(lookup(*args))
             path.write_bytes(record)
+            self.assertFalse(lookup(*args))
+            report_path = directory / f"report.{digest(report)}"
+            report_path.write_bytes(report)
             self.assertTrue(lookup(*args))
             self.assertFalse(lookup(path.name, HEX, "cast-receiver", "delivery"))
             self.assertFalse(lookup(path.name, HEX, "cloud-backend", "verification"))
             self.assertFalse(lookup(path.name, "c" * 64, "cast-receiver", "verification"))
             path.write_bytes(record + b" ")
             self.assertFalse(lookup(*args))
+
+    def test_shared_report_in_separate_store_is_rechecked(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            records, reports = root / "records", root / "reports"
+            records.mkdir()
+            reports.mkdir()
+            report = b"one shared synthetic report"
+            report_path = reports / f"report.{digest(report)}"
+            report_path.write_bytes(report)
+            lookup = gate.evidence_records(records, reports)
+            calls = []
+            for step in ("delivery", "verification"):
+                record = encoded({"schema": 1, "manifest_sha256": HEX, "target": "cast-receiver",
+                                  "step": step, "result": "pass", "report_sha256": digest(report)})
+                (records / digest(record)).write_bytes(record)
+                calls.append((digest(record), HEX, "cast-receiver", step))
+            self.assertTrue(all(lookup(*args) for args in calls))
+            report_path.write_bytes(b"!" + report[1:])
+            self.assertFalse(any(lookup(*args) for args in calls))
+
+    def test_cli_requires_retained_reports_in_both_phases(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            records, reports = root / "records", root / "reports"
+            records.mkdir()
+            reports.mkdir()
+            inv, manifest = encoded(self.inventory), encoded(self.manifest)
+            pin = digest(manifest)
+            report = b"synthetic full inventory witness"
+            report_path = reports / f"report.{digest(report)}"
+            for target, steps in self.evidence["targets"].items():
+                for step in steps:
+                    record = encoded({"schema": 1, "manifest_sha256": pin, "target": target,
+                                      "step": step, "result": "pass", "report_sha256": digest(report)})
+                    key = digest(record)
+                    (records / key).write_bytes(record)
+                    steps[step]["sha256"] = key
+            (root / "manifest").write_bytes(manifest)
+            (root / "evidence").write_bytes(encoded(self.evidence))
+            args = ["--commit", COMMIT, "--manifest", str(root / "manifest"), "--manifest-sha256", pin,
+                    "--evidence", str(root / "evidence"), "--records", str(records), "--reports", str(reports)]
+            with patch.object(gate, "candidate", return_value=(inv, lambda _: True)), \
+                    redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                for phase in ("preflight", "completion"):
+                    self.assertEqual(gate.main([phase, *args]), 1)
+                report_path.write_bytes(report)
+                for phase in ("preflight", "completion"):
+                    self.assertEqual(gate.main([phase, *args]), 0)
+
+    def test_report_refuses_linked_special_oversize_and_unsafe_store_paths(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            store = root / "store"
+            reports = store / "reports"
+            reports.mkdir(parents=True)
+            report = b"synthetic report"
+            record = encoded({"schema": 1, "manifest_sha256": HEX, "target": "cast-receiver",
+                              "step": "verification", "result": "pass", "report_sha256": digest(report)})
+            (store / digest(record)).write_bytes(record)
+            args = (digest(record), HEX, "cast-receiver", "verification")
+            lookup = gate.evidence_records(store, reports)
+            path = reports / f"report.{digest(report)}"
+            source = root / "source"
+            source.write_bytes(report)
+            for link in (lambda: path.symlink_to(source), lambda: os.link(source, path), lambda: os.mkfifo(path)):
+                link()
+                self.assertFalse(lookup(*args))
+                path.unlink()
+            with path.open("wb") as stream:
+                stream.truncate(gate.MAX_REPORT_BYTES + 1)
+            self.assertFalse(lookup(*args))
+            path.write_bytes(report)
+            self.assertTrue(lookup(*args))
+            alias = root / "alias"
+            alias.symlink_to(store, target_is_directory=True)
+            self.assertFalse(gate.evidence_records(store, alias / "reports")(*args))
+            self.assertFalse(gate.evidence_records(alias, reports)(*args))
+            self.assertFalse(gate.evidence_records(store, reports / ".." / "reports")(*args))
 
     def test_evidence_fifo_is_refused_without_waiting_for_writer(self):
         with TemporaryDirectory() as tmp:

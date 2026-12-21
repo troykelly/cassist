@@ -3,7 +3,6 @@
 
 import argparse
 from contextlib import contextmanager
-import hashlib
 import os
 from pathlib import Path
 import stat
@@ -13,15 +12,15 @@ import sys
 from release.inventory import preflight as gate
 
 
-DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-LEAF = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+DIRECTORY = gate.DIRECTORY
+LEAF = gate.LEAF
 INPUTS = ("manifest.json", "evidence.json")
 MAX_FILES = 2048
 MAX_NAME_BYTES = 255
 MAX_PAYLOAD_BYTES = 8 * 1024**3
-MAX_REPORT_BYTES = 64 * 1024**2
+MAX_REPORT_BYTES = gate.MAX_REPORT_BYTES
 MAX_STAGE_BYTES = 64 * 1024**3
-CHUNK_BYTES = 1024**2
+CHUNK_BYTES = gate.CHUNK_BYTES
 
 
 @contextmanager
@@ -29,21 +28,13 @@ def open_stage(path):
     """Open each path component relative to the previous directory descriptor."""
     path = Path(path)
     gate.require(".." not in path.parts and bool(path.name), "invalid stage path")
-    fd = os.open(path.anchor or ".", DIRECTORY)
-    try:
-        for part in path.parts[int(path.is_absolute()):]:
-            child = os.open(part, DIRECTORY, dir_fd=fd)
-            os.close(fd)
-            fd = child
+    with gate.open_directory(path) as fd:
         yield fd
-    finally:
-        os.close(fd)
 
 
 def fingerprint(info):
     # atime can change on our own reads. ctime also detects changes to link count.
-    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size,
-            info.st_mtime_ns, info.st_ctime_ns)
+    return gate.fingerprint(info)
 
 
 class Stage:
@@ -91,17 +82,9 @@ class Stage:
         gate.require(fingerprint(self.stat(name)) == self.files[name], "stage file replaced during read")
 
     def payload(self, name, expected, limit, buffer, *, write=None):
-        digest = hashlib.sha256()
         with self.payload_reader(name, expected, limit) as (stream, size):
-            while size:
-                count = stream.readinto(buffer[:size])
-                gate.require(count, "short stage payload")
-                chunk = buffer[:count]
-                digest.update(chunk)
-                if write is not None:
-                    write(chunk)
-                size -= count
-        gate.require(digest.hexdigest() == expected, f"stage digest mismatch: {name}")
+            digest = gate.stream_digest(stream, size, buffer, write=write)
+        gate.require(digest == expected, f"stage digest mismatch: {name}")
 
     def finish(self):
         with os.scandir(self.fd) as entries:

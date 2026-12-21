@@ -17,7 +17,7 @@ its Git commit tree, not whatever files happen to exist in the working copy.
 python3 -m release.inventory.preflight preflight \
   --commit "$candidate_sha" --manifest "$manifest" \
   --manifest-sha256 "$reserved_manifest_sha256" \
-  --evidence "$evidence" --records "$evidence_store"
+  --evidence "$evidence" --records "$evidence_store" --reports "$report_store"
 ```
 
 - **Inventory:** schema `1`, with a `targets` object keyed by target ID. A target
@@ -48,20 +48,30 @@ python3 -m release.inventory.preflight preflight \
   content address of a UTF-8 JSON file named by that lowercase digest under
   `--records`. That file has `schema: 1`, `manifest_sha256`, `target`, `step`,
   `result: "pass"` and `report_sha256` (digest of the associated report). The
-  gate checks the record bytes and binding, not the truth of a claimed result.
-  Use only trusted evidence writers and storage. Retain the reports separately;
-  do not embed credentials or private provider settings in any of these inputs.
+  gate checks the record and the bytes of `report.<sha256>` in `--reports`
+  (defaults to `--records`). Reports are opaque and may be shared by several
+  records. Use only trusted writers and storage; do not embed credentials or
+  private provider settings in these inputs.
 
 Missing or malformed input exits nonzero. JSON duplicate keys are rejected.
-The gate requires regular files, rejects symlink leaves, and caps the inventory,
-manifest and evidence index at 1 MiB each and each evidence record at 16 KiB.
-Pass paths under trusted local directories, not writable by a candidate.
+The gate requires regular files and caps the inventory, manifest and evidence
+index at 1 MiB each, records at 16 KiB, and reports at 64 MiB. Opens reject
+symlink leaves, including directory path components for record and report stores;
+reports also reject hard links. Keep both stores trusted and quiescent while
+checking and using evidence.
 Run `completion` with the same manifest and pin and the completed evidence
-index. A zero exit only confirms structure and record binding; it does not
-authorize an actor, run the declared paths, verify actual providers or artifacts,
+index. A zero exit confirms structure, record binding and report digests; it does
+not authorize an actor, run the declared paths, verify actual providers or artifacts,
 ensure platform mapping order, write durable state, or set a release pointer.
 Publication, locks, verified evidence producers, and recovery remain out of
 scope. No delivery workflow invokes the gate.
+
+For local lifecycle admission and completion, use
+`preflight.evidence_records(record_store, report_store)` as the trusted
+`has_record` callback. Existing manifest, evidence and durable state formats
+are unchanged. Keep or restore the same report bytes to resume verification
+of existing evidence; a missing report is not permission to regenerate or
+rebind an admitted release. Historical completed decisions are not reopened.
 
 ## Verify staged bytes
 
@@ -131,6 +141,9 @@ python3 -B -m unittest -v release.inventory.test_preflight release.inventory.tes
 The gate is a one-shot Python standard-library tool with local Git reads and
 no provider, credential, or network calls. It scans the candidate tree once,
 checks each referenced blob size at most once, and hashes the input documents
-and required records. CPU and memory scale with the tree and input sizes; no
-state persists in the process after exit. The tests use small, synthetic
-inputs. No media-path, platform runtime, or provider benchmarks apply.
+and required records. The standalone evidence reader streams each referenced
+report in chunks of at most 1 MiB, rechecking shared reports for each record.
+The standalone reader has no aggregate report-byte cap; the exact staged gate
+retains its separate stage-wide cap. No state persists after exit. The tests use
+small, synthetic inputs. No media-path, platform runtime, or provider benchmarks
+apply.
