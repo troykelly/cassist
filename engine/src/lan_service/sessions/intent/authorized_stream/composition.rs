@@ -263,6 +263,7 @@ impl<'a> Preparing<'a> {
                 },
                 || schedule.sample(),
                 || schedule.now(),
+                Instant::now,
                 move |datagram| {
                     if Instant::now() >= expires {
                         return Err(io::Error::other("resource lease expired"));

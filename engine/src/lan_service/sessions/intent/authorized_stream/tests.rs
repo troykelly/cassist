@@ -271,6 +271,7 @@ enum Forecast {
     Cancel,
     Revoke,
     Expired,
+    BeforeCompletion,
     GraphDenied,
     SourceDenied,
     TargetDenied,
@@ -459,6 +460,13 @@ fn run_with_schedule(fault: Forecast, real_time: bool) {
             },
             || Some((now.monotonic, NOW, NOW)),
             || Some(NOW),
+            || {
+                if matches!(fault, Forecast::BeforeCompletion) {
+                    now.monotonic + Duration::from_nanos(1)
+                } else {
+                    now.monotonic
+                }
+            },
             |data| {
                 let i = sends.get();
                 assert!(i < 3);
@@ -546,7 +554,7 @@ fn run_with_schedule(fault: Forecast, real_time: bool) {
     };
     let mut sessions = sessions.into_inner().unwrap();
     assert_eq!(sends.get(), 0);
-    assert_eq!(dirty(), accepted);
+    assert_eq!(dirty(), accepted, "{fault:?}");
     assert_eq!(sessions.receipts.len(), 1);
     assert_eq!(
         sessions.control.sessions[0].revision,
@@ -562,8 +570,10 @@ fn run_with_schedule(fault: Forecast, real_time: bool) {
                 Forecast::Revoke | Forecast::BindingChanged =>
                     matches!(result, Err(Problem::Unauthenticated)),
                 Forecast::Stale => matches!(result, Err(Problem::StaleRevision)),
-                Forecast::Cancel | Forecast::Expired | Forecast::ClockLost =>
-                    matches!(result, Err(Problem::Unavailable)),
+                Forecast::Cancel
+                | Forecast::Expired
+                | Forecast::BeforeCompletion
+                | Forecast::ClockLost => matches!(result, Err(Problem::Unavailable)),
                 Forecast::Replaced => matches!(result, Err(Problem::InvalidState)),
                 _ => false,
             },
@@ -1319,6 +1329,7 @@ fn real_authorized_wav_stream_and_fail_closed_publication() {
         Forecast::Cancel,
         Forecast::Revoke,
         Forecast::Expired,
+        Forecast::BeforeCompletion,
         Forecast::GraphDenied,
         Forecast::SourceDenied,
         Forecast::TargetDenied,

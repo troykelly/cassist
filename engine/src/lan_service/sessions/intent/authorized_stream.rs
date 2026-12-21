@@ -142,6 +142,7 @@ impl<'a> Selected<'a> {
         input: Preflight<'a, 'o, '_>,
         sample: impl Fn() -> Option<(Instant, u64, u64)>,
         monotonic: impl Fn() -> Option<u64>,
+        authority_now: impl Fn() -> Instant,
         sink: Sink,
     ) -> Result<Staged<'a, 'o, Sink>, Error> {
         let (now, lower, now_ns) = sample().ok_or(Error::Retired)?;
@@ -177,7 +178,7 @@ impl<'a> Selected<'a> {
             .preroll(input.scratch, || {
                 let ns = monotonic();
                 if ns.is_none()
-                    || Instant::now() >= basis.deadline
+                    || authority_now() >= basis.deadline
                     || self.work.lease.token.is_cancelled()
                 {
                     retired = true;
@@ -190,7 +191,7 @@ impl<'a> Selected<'a> {
             })
             .map_err(Error::Reservation)?;
         let ns = monotonic().ok_or(Error::Retired)?;
-        let now = Instant::now();
+        let now = authority_now();
         if retired || now >= basis.deadline || self.work.lease.token.is_cancelled() {
             return Err(Error::Retired);
         }
@@ -209,7 +210,7 @@ impl<'a> Selected<'a> {
             .map_err(Error::Stream)?;
         let ready = self
             .work
-            .ready(Instant::now())
+            .ready(authority_now())
             .map_err(|_| Error::Retired)?;
         Ok(Staged {
             registry: self.registry,
