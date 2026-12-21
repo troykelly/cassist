@@ -55,6 +55,49 @@ pub struct LocalWave {
     frames: u64,
 }
 
+/// A parsed local WAVE retaining the exact read-only, kernel-sealed file.
+/// Internal engine intake boundary shared with the supervisor executable.
+/// This proves stable bytes, not source authority or permission to play.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub struct SealedLocalWave(LocalWave);
+
+#[cfg(target_os = "linux")]
+impl SealedLocalWave {
+    /// Consume the already authorized file, without reopening or copying it.
+    /// Check the complete sealed extent against the caller's explicit cap
+    /// before parsing. Extra seals are allowed; FUTURE_WRITE is insufficient.
+    pub fn from_file(file: File, max_bytes: std::num::NonZeroU64) -> Result<Self, Error> {
+        use nix::fcntl::{fcntl, FcntlArg, OFlag, SealFlag};
+
+        let flags =
+            OFlag::from_bits_retain(fcntl(&file, FcntlArg::F_GETFL).map_err(|_| Error::Io)?);
+        if flags.intersects(OFlag::O_ACCMODE | OFlag::O_PATH) {
+            return Err(Error::Unsupported);
+        }
+        if !file.metadata().map_err(|_| Error::Io)?.is_file() {
+            return Err(Error::NotRegularFile);
+        }
+        let required = SealFlag::F_SEAL_WRITE | SealFlag::F_SEAL_GROW | SealFlag::F_SEAL_SHRINK;
+        let seals =
+            SealFlag::from_bits_retain(fcntl(&file, FcntlArg::F_GET_SEALS).map_err(|_| Error::Io)?);
+        if !seals.contains(required) {
+            return Err(Error::Unsupported);
+        }
+        // Length is stable only after verifying the non-removable seals.
+        let len = file.metadata().map_err(|_| Error::Io)?.len();
+        if len > max_bytes.get() {
+            return Err(Error::Unsupported);
+        }
+        LocalWave::parse(Backing::File(file), len).map(Self)
+    }
+
+    /// Borrow the parsed source. No conversion from or into an unchecked owner.
+    pub fn wave(&self) -> &LocalWave {
+        &self.0
+    }
+}
+
 enum Backing {
     File(File),
     Memory(Box<[u8]>),

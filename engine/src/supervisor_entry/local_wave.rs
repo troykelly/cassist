@@ -2,15 +2,16 @@
 //! Startup-only media delegation. No file capability crosses into the child.
 
 use super::invalid;
-use cassist_engine::{file_source::LocalWave, lan_service::LocalWaveMetadata};
+use cassist_engine::{file_source::SealedLocalWave, lan_service::LocalWaveMetadata};
 use nix::{
-    fcntl::{fcntl, FcntlArg, OFlag, SealFlag},
+    fcntl::OFlag,
     sys::stat::{major, minor},
     unistd::{dup2_stderr, dup2_stdout},
 };
 use std::{
     fs::{File, OpenOptions},
     io,
+    num::NonZeroU64,
     os::{
         fd::AsFd,
         unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
@@ -39,19 +40,11 @@ pub(super) fn take_projection() -> io::Result<[u8; 14]> {
 }
 
 fn projection(source: File) -> io::Result<[u8; 14]> {
-    let flags = OFlag::from_bits_retain(fcntl(&source, FcntlArg::F_GETFL)?);
-    if flags.intersects(OFlag::O_ACCMODE | OFlag::O_PATH) || !source.metadata()?.is_file() {
-        return Err(invalid());
-    }
-    let required = SealFlag::F_SEAL_WRITE | SealFlag::F_SEAL_GROW | SealFlag::F_SEAL_SHRINK;
-    let seals = SealFlag::from_bits_retain(fcntl(&source, FcntlArg::F_GET_SEALS)?);
-    if !seals.contains(required) || source.metadata()?.len() > MAX_SOURCE_BYTES {
-        return Err(invalid());
-    }
-    let source = LocalWave::from_authorized_file(source).map_err(|_| invalid())?;
-    let channels = u16::try_from(source.channels()).map_err(|_| invalid())?;
-    let rate = source.sample_rate().get();
-    let frames = source.frames();
+    let source = SealedLocalWave::from_file(source, NonZeroU64::new(MAX_SOURCE_BYTES).unwrap())
+        .map_err(|_| invalid())?;
+    let channels = u16::try_from(source.wave().channels()).map_err(|_| invalid())?;
+    let rate = source.wave().sample_rate().get();
+    let frames = source.wave().frames();
     drop(source);
     LocalWaveMetadata::new(channels, rate, frames).ok_or_else(invalid)?;
     let mut projection = [0; 14];
