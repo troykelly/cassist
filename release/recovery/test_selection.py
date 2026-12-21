@@ -357,3 +357,54 @@ with store.delivery() as turn:
                 eligibility._with_eligible(self.store_selection, turn, authorize=lambda _: True,
                                            consume=lambda *_: self.fail('rollback has no restore intent'))
             self.assertEqual(len(seen), 1)
+
+    def _denied_before_authorize(self, turn, reason):
+        unexpected = lambda *_: self.fail('outside current coordinator intent')
+        with self.assertRaisesRegex(gate.Invalid, reason):
+            eligibility._with_eligible(self.store_selection, turn, authorize=unexpected, consume=unexpected)
+
+    def test_future_retry_dispatched_and_forward_activate_refuse(self):
+        with self.store.delivery() as turn:
+            self.provision(turn)
+            new_key = self.stage(turn, self.second)
+            self._denied_before_authorize(turn, 'rollback baseline')  # Wrong running head for current slot.
+            while (op := turn.next_operation(self.second[0].version)).phase != 'activate':
+                self.observe(turn, op, state.Result.MATCH)
+            proof = self.proof(turn, generation=0, before=self.old, after=self.new, direction='select')
+            self.store_selection.change(turn, proof)
+            deadline = int(time.time()) + 3600
+            self.observe(turn, op, state.Result.PENDING, retry_at=deadline)
+            self._denied_before_authorize(turn, 'undispatched intent')
+            with patch.object(state.time, 'time', return_value=deadline):
+                self.assertIsNotNone(self.observe(turn, op, state.Result.ABSENT))
+            self._denied_before_authorize(turn, 'undispatched intent')
+            turn.fail(self.second[0].version, digest(b'forward fixture'), unsafe_to_restore=True)
+            self._denied_before_authorize(turn, 'rollback baseline')
+            self.assertEqual(stat.S_IMODE((self.root / new_key).stat().st_mode), 0o400)
+
+    def test_exact_due_restore_binds_failed_release_without_checkpoint(self):
+        with self.store.delivery() as turn:
+            old_key, new_key, proof = self.prepare(turn)
+            self.store_selection.change(turn, proof)
+            self.observe(turn, turn.next_operation(self.second[0].version), state.Result.MATCH)
+            turn.fail(self.second[0].version, digest(b'synthetic failure'))
+            proof = self.proof(turn, generation=1, before=self.new, after=self.old, direction='rollback')
+            self.store_selection.change(turn, proof)
+            op = turn.next_operation(self.second[0].version)
+            self.assertEqual((op.phase, op.target.name), ('restore', self.target))
+            deadline = int(time.time()) + 3600
+            self.observe(turn, op, state.Result.PENDING, retry_at=deadline)
+            self._denied_before_authorize(turn, 'undispatched intent')
+            with patch.object(state.time, 'time', return_value=deadline):
+                before = self.store.status(self.second[0].version)
+
+                def consume(fd, scope):
+                    self.assertEqual((scope.phase, scope.operation_key, scope.slot_key, scope.generation),
+                                     ('restore', op.key, old_key, 2))
+                    self.assertEqual(os.read(fd, 1024), self.blob(1))
+
+                eligibility._with_eligible(self.store_selection, turn, authorize=lambda _: True, consume=consume)
+                self.assertEqual(self.store.status(self.second[0].version), before)
+                self.assertIsNotNone(self.observe(turn, op, state.Result.ABSENT))
+            self._denied_before_authorize(turn, 'undispatched intent')
+            self.assertEqual(stat.S_IMODE((self.root / new_key).stat().st_mode), 0o400)

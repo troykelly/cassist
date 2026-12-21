@@ -19,6 +19,9 @@ undispatched, conflict-free activation intent. A rollback needs the exact
 retained published baseline and due, undispatched, conflict-free restore
 intent for the failed release. An idle baseline needs the exact current
 completed release. These checks do not issue a coordinator permit.
+Handoff verifies only the current selected bytes. Unlike selection inspect
+or change, it does not reverify the retained alternate or prove that it is
+ready for a later restore.
 
 Require an independent, trusted in-process verifier. Bind its decision to
 the exact authority, root, channel, target, selection and its generation,
