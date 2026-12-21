@@ -66,6 +66,7 @@ node --test-forbid-only - cloud/backend/remote-control/policy.test.mts \
   cloud/customer/stripe-event.test.mjs \
   cloud/backend/remote-browse/protocol.test.mjs \
   cloud/backend/remote-browse-wss/app-admission.test.mjs \
+  cloud/backend/remote-browse-wss/engine-wire.test.mjs \
   cloud/backend/remote-browse-wss/authority.test.mjs \
   cloud/backend/remote-browse-wss/tenant.test.mjs \
   cloud/backend/remote-browse-wss/relay.test.mjs cloud/telemetry/policy.test.mjs <<'JS'

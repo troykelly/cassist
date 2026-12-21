@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BrowseRelay } from './relay.mjs';
 import { decodeApp, utf8Fits } from './app-wire.mjs';
+import { encodeEngineResult } from './engine-wire.mjs';
 
 // Synthetic runtime and typed-codec boundary, not an implementation or proof
 // of the native upgrade, app parser, private attestation or Cloudflare runtime.
@@ -12,7 +13,7 @@ function fixture() {
   const sockets = new Map();
   const allowed = { value: true, before: undefined };
   const instance = 'synthetic_instance_id';
-  const peer = (leg, overrides = {}) => ({ v: 1, leg, instance, authority: `synthetic_authority_${leg}`, route: 'synthetic_registration_route', generation: 'synthetic_route_generation', expires: 10000, ...overrides });
+  const peer = (leg, overrides = {}) => ({ v: 1, leg, instance, authority: `synthetic_authority_${leg}`, lease: `synthetic_lease_${leg}_${serial}`, route: 'synthetic_registration_route', generation: 'synthetic_route_generation', expires: 10000, ...overrides });
   const forbidden = (name) => () => { counts[name]++; throw Error(`unexpected ${name}`); };
   const ctx = {
     get storage() { return forbidden('storage')(); },
@@ -46,8 +47,6 @@ function fixture() {
       return [{ server }, server];
     },
     upgradeResponse: ({ server }) => ({ status: 101, server }),
-    encodeEngineRequest: ({ id, op, timeoutMs }) => JSON.stringify({ type: 'private-read', id, op, timeoutMs }),
-    decodeEngine: JSON.parse,
   };
   let relay = new BrowseRelay(ctx, deps);
   return {
@@ -58,11 +57,8 @@ function fixture() {
     async open(leg, overrides) { const r = await relay.fetch(peer(leg, overrides)); assert.equal(r.status, 101); return r.server; },
     raw(ws, msg) { return relay.webSocketMessage(ws, msg); },
     read(ws, id, timeoutMs = 5000, op = 'engine.capabilities') { return this.raw(ws, JSON.stringify({ type: 'request', id, timeoutMs, op, body: {} })); },
-    result(ws, id, extra = {}) { return this.raw(ws, JSON.stringify({ type: 'private-result', id, body: {
-      engineInstance: instance, permission: 'read', features: { sessionControl: 'available', queueEditing: 'unavailable',
-        seek: 'unsupported', presentationEvidence: 'available', graphEditing: 'unsupported' }, targetSetIds: ['private_target'],
-      maxSessions: 1, maxQueueEntries: 1, graphIds: ['private_graph'], ignored: 'must not escape', ...extra,
-    } })); },
+    result(ws, id, binding = {}) { return this.raw(ws, encodeEngineResult({ ...ws.saved, ...binding }, id,
+      { maxSessions: 1, maxQueueEntries: 1 })); },
     cancel(ws, id) { return this.raw(ws, JSON.stringify({ type: 'cancel', id })); },
     drop(ws) { relay.webSocketError(ws); },
   };
@@ -239,7 +235,7 @@ test('misbound engine capability payload never reaches the app', async () => {
   const f = fixture();
   const [engine, app] = await connected(f);
   await f.read(app, 1);
-  await f.result(engine, 1, { engineInstance: 'synthetic_wrong_instance' });
+  await f.result(engine, 1, { instance: 'synthetic_wrong_instance' });
   assert.ok(app.closed);
   assert.equal(app.sent.length, 1);
 });

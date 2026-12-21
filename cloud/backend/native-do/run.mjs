@@ -11,6 +11,7 @@ import {setTimeout as sleep} from 'node:timers/promises';
 import {once} from 'node:events';
 import { checkPrivateIngress } from './edge-client.mjs';
 import { appUpgrade } from './app-client.mjs';
+import { bindEngineCapabilities, encodeEngineResult, ENGINE_PROTOCOL } from '../remote-browse-wss/engine-wire.mjs';
 import {binaryHash, compatibilityDate, runtimeVersion, schemaHash} from './pin.mjs';
 
 const [binary, schema] = process.argv.slice(2);
@@ -30,7 +31,7 @@ const files = ['cloud/backend/native-do/fixture.mjs', 'cloud/backend/native-do/a
   'cloud/backend/remote-browse-wss/upgrade-proof.mjs','cloud/backend/remote-browse-wss/synthetic-proof.test-helper.mjs',
   'cloud/backend/remote-browse-wss/authority.mjs','cloud/backend/remote-browse-wss/relay.mjs',
   'cloud/backend/native-do/edge.mjs','cloud/backend/remote-browse-wss/app-admission.mjs',
-  'cloud/backend/remote-browse-wss/app-wire.mjs','api/app-wire/operations.json'];
+   'cloud/backend/remote-browse-wss/app-wire.mjs','cloud/backend/remote-browse-wss/engine-wire.mjs','api/app-wire/operations.json'];
 const quote = JSON.stringify;
 const modules = names=>names.map(name=>`(name = ${quote(name)}, ${name.endsWith('.json')?'json':'esModule'} = embed ${quote(name)})`).join(',');
 const appModules = ['cloud/backend/native-do/edge.mjs','cloud/backend/remote-browse-wss/app-admission.mjs',
@@ -84,9 +85,9 @@ function event(target,type,signal=AbortSignal.timeout(3000)) {
 }
 const message = async socket=>JSON.parse((await event(socket,'message')).data);
 const post = {method:'POST'};
-const resultBody = {engineInstance:'synthetic_engine',permission:'read',
-  features:{sessionControl:'available',queueEditing:'available',seek:'available',presentationEvidence:'available',graphEditing:'available'},
-  targetSetIds:[],maxSessions:1,maxQueueEntries:1,graphIds:[]};
+const limits = Object.freeze({maxSessions:2,maxQueueEntries:17});
+const snapshotCounts = (...peers) => peers.map(p=>[p.reads,p.frames,p.bytes]);
+const bytes = message=>Buffer.byteLength(message,'utf8');
 
 try {
   const env = {HOME:scratch,TMPDIR:scratch,LANG:'C',PATH:'/usr/bin:/bin'};
@@ -225,7 +226,7 @@ try {
   const credential = (slot,leg)=>allocated.proofs[slot][leg==='engine'?0:1];
   const open = async (slot,leg,{proof=credential(slot,leg),deny=false}={}) => {
     const socket = new WebSocket(`ws://${local}/upgrade?slot=${slot}&leg=${leg}`,{
-      protocols:[leg==='app'?'cassist.app.v1':'synthetic-engine'],headers:{authorization:`Bearer ${proof}`}});
+      protocols:[leg==='app'?'cassist.app.v1':ENGINE_PROTOCOL],headers:{authorization:`Bearer ${proof}`}});
     sockets.add(socket);
     if (deny) {await event(socket,'error');assert.notEqual(socket.readyState,WebSocket.OPEN);return;}
     const tasks = [event(socket,'open')];
@@ -234,7 +235,20 @@ try {
     if (hello) assert.equal(hello.type,'hello');
     return socket;
   };
-  const redEngine = await open(0,'engine'), blueEngine = await open(1,'engine');
+  async function connectEngine(slot,proof,binding) {
+    const socket = await open(slot,'engine',{proof});
+    const peer = {socket,reads:0,frames:0,bytes:0};
+    const engine = bindEngineCapabilities({binding,socket,wallClock:()=>Date.now(),monotonicClock:()=>performance.now(),
+      withCapabilities:(_,release)=>{peer.reads++; return release(limits);}});
+    socket.addEventListener('message',({data})=>{
+      peer.frames++; peer.bytes+=typeof data === 'string' ? bytes(data) : data.size;
+      engine.receive(data);
+    });
+    // receive is driven by inbound messages only. No reconnect, heartbeats or timers.
+    return peer;
+  }
+  const redEngine = await connectEngine(0,credential(0,'engine'),allocated.bindings[0]);
+  const blueEngine = await connectEngine(1,credential(1,'engine'),allocated.bindings[1]);
   const beforeIngress = await request('/observe');
   const burns = beforeIngress.sql;
   assert.equal(burns.length,2);
@@ -276,28 +290,48 @@ try {
   const exhaustedAdmission=await request('/observe');
   assert.deepEqual([exhaustedAdmission.fetches,exhaustedAdmission.appDispatches,exhaustedAdmission.sql],[replayDenial.fetches+1,4,[]]);
   const roundTrip = async (engine,app,id)=>{
-    const dispatch = message(engine);
-    app.send(JSON.stringify({type:'request',id,op:'engine.capabilities',timeoutMs:2000,body:{}}));
-    const m = await dispatch;
-    assert.equal(m.op,'engine.capabilities');
-    const response = message(app);
-    engine.send(JSON.stringify({type:'private-result',id:m.id,body:resultBody}));
-    const body = await response;
+    const previous = snapshotCounts(engine)[0];
+    const frame = JSON.stringify({type:'request',id,op:'engine.capabilities',timeoutMs:2000,body:{}});
+    const response = event(app,'message');
+    app.send(frame);
+    const out = (await response).data, body = JSON.parse(out);
     assert.equal(body.type,'result');
     assert.equal(body.id,id);
+    assert.deepEqual([body.body.maxSessions,body.body.maxQueueEntries],[limits.maxSessions,limits.maxQueueEntries]);
+    assert.equal(body.body.permission,'read');
+    assert.deepEqual([body.body.targetSetIds,body.body.graphIds],[[],[]]);
+    assert.ok(Object.values(body.body.features).every(state=>state==='unsupported'));
+    assert.equal(engine.reads-previous[0],1);
+    assert.equal(engine.frames-previous[1],1);
+    return {appIn:bytes(frame),appOut:bytes(out),engineOut:engine.bytes-previous[2]};
   };
+  function trace(result,obs) {
+    assert.equal(obs.handlers.length,2);
+    assert.deepEqual(obs.handlers[0],['app',result.appIn]);
+    assert.ok(obs.handlers[1][0]==='engine' && obs.handlers[1][1]>0 && obs.handlers[1][1]<=512);
+    return {...result,engineIn:obs.handlers[1][1],sql:obs.sql};
+  }
   const warm = await request('/observe');
   assert.equal(warm.born,allocated.born);
-  await roundTrip(redEngine,redApp,1);
-  assert.deepEqual((await request('/observe')).sql,[]);
+  const warmTrace = trace(await roundTrip(redEngine,redApp,1),await request('/observe'));
+  assert.deepEqual(warmTrace.sql,[]);
   // The documented idle hibernation threshold is 10 s. No polling or
   // inspection during the interval. Require a new constructor on the real
   // socket event (a sleep alone, or a forced abort, is not evidence).
+  const idleStart = snapshotCounts(redEngine,blueEngine);
+  const appIdle = [];
+  const countIdle = ({data})=>appIdle.push(bytes(data));
+  for (const app of [redApp,blueApp]) app.addEventListener('message',countIdle);
   await sleep(13_000);
-  await roundTrip(redEngine,redApp,2);
+  for (const app of [redApp,blueApp]) app.removeEventListener('message',countIdle);
+  assert.deepEqual(appIdle,[]);
+  assert.deepEqual(snapshotCounts(redEngine,blueEngine),idleStart);
+  const coldResult = await roundTrip(redEngine,redApp,2);
   const cold = await request('/observe');
   assert.notEqual(cold.born,warm.born);
   assert.deepEqual(cold.sql,[['SELECT','registration',1,0],['SELECT','tenant',1,0]]);
+  assert.equal(cold.fetches,1,'first post-idle event was the app message, followed by this explicit observation');
+  const coldTrace = trace(coldResult,cold);
   await roundTrip(blueEngine,blueApp,1);
   assert.deepEqual((await request('/observe')).sql,[['SELECT','registration',1,0]]);
   await roundTrip(blueEngine,blueApp,2);
@@ -306,7 +340,7 @@ try {
   const closeDeadline = AbortSignal.timeout(25_000);
   const closed = await Promise.all([event(redApp,'close',closeDeadline),event(blueApp,'close',closeDeadline)]);
   assert.deepEqual(closed.map(e=>e.code),[1008,1008]);
-  assert.deepEqual([redEngine.readyState,blueEngine.readyState],[WebSocket.OPEN,WebSocket.OPEN]);
+  assert.deepEqual([redEngine.socket.readyState,blueEngine.socket.readyState],[WebSocket.OPEN,WebSocket.OPEN]);
   const alarm = await request('/observe');
   assert.notEqual(alarm.born,alarmArmed.born);
   assert.equal(alarm.handlers[0],'alarm');
@@ -314,6 +348,22 @@ try {
   assert.deepEqual(alarm.sql,[['SELECT','tenant',1,0],['UPDATE','tenant',2,1],['SELECT','registration',1,0],['SELECT','registration',1,0]]);
   const replay = await request('/replay',post);
   assert.deepEqual([replay.result,replay.sql],['duplicate',[]]);
+  const [oldClosed,replacement] = await Promise.all([event(blueEngine.socket,'close'),
+    request(`/replace?expires=${expires}`,post)]);
+  assert.deepEqual(replacement.result,['applied','applied']);
+  assert.equal(oldClosed.code,1008);
+  await open(1,'engine',{deny:true}); // Old proof does not revive registration.
+  const fresh = await connectEngine(1,replacement.proofs[0][0],replacement.bindings[0]);
+  const freshApp = await open(1,'app',{proof:replacement.proofs[0][1]});
+  const freshUpgrades = await request('/observe');
+  assert.deepEqual(freshUpgrades.sql,[['UPDATE','registration',2,1],['UPDATE','registration',2,1]]);
+  const rebound = trace(await roundTrip(fresh,freshApp,1),await request('/observe'));
+  assert.deepEqual(rebound.sql,[]);
+  const fenced = [event(fresh.socket,'close'),event(freshApp,'close')];
+  fresh.socket.send(encodeEngineResult(allocated.bindings[1],1,limits));
+  assert.deepEqual((await Promise.all(fenced)).map(e=>e.code),[1008,1008]);
+  console.log('native capabilities application bytes and SQL',JSON.stringify({idleAppFrames:0,idleEngineFrames:0,warm:warmTrace,
+    firstPostIdle:coldTrace,freshUpgradeSql:freshUpgrades.sql,explicitRebind:rebound}));
   console.log(`workerd ${process.arch}: opaque upgrade and lease burn, indexed SQL, alarm rollback/consumption, native idle socket recovery, and two-registration revocation passed`);
 } finally {
   for (const socket of sockets) socket.close();

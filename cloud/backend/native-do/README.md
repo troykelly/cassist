@@ -5,6 +5,29 @@ user credentials, account, Stripe, remote bindings, Cloudflare API, deployment,
 terms acceptance, installed wrapper or telemetry. The synthetic proof tokens
 and the allocation/revocation test endpoints do not implement real identity.
 
+## Private capabilities socket trace
+
+The existing workerd run opens a real loopback outbound engine socket per test
+registration. A Node peer uses the [production private capabilities codec and
+client adapter](../remote-browse-wss/engine-wire.mjs) with synthetic binding and
+limits. It is not a Rust engine, actual issuer, production ingress, or provider.
+The app and the engine use distinct protocols and grants. The test verifies the
+unchanged app projection, natural hibernation and wake with the same engine
+socket, native revocation, explicit replacement with fresh grants, and refusal of
+a stale engine-leg result after replacement.
+
+The run requires no app or engine application frames or observations during the
+existing 13-second idle interval. It requires a new runtime instance with exactly
+the app and engine handler events for its first round trip, followed by one
+explicit observation, with two keyed authority SELECTs and no writes. Warm and
+post-rebind reads require no SQL; a fresh pair of upgrades burns two grants. The
+trace reports application payload bytes in each direction and the native SQL
+counts. It does not count WebSocket/TLS framing, platform heartbeat internals,
+attachment persistence billing, or cost in a hosted tenant. The Node peer and
+workerd fixture are disposed by the existing child/scratch cleanup.
+Handler and SQL counters are instance-local; this is observed peer silence and
+first-wake work, not continuous metering across discarded instances.
+
 ## SQL-authoritative settlement trace
 
 The local settlement fixture uses the index's separate virgin schema and
