@@ -1,0 +1,58 @@
+"""Shared synthetic TLS material, independent of Cassist and Core imports."""
+
+import base64
+import ipaddress
+import ssl
+import tempfile
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+)
+from cryptography.x509.oid import NameOID
+
+
+def b64(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+TOKEN = b64(b"t" * 32)
+INSTANCE = b64(b"i" * 16)
+HELLO = {
+    "type": "hello", "version": 1, "engineInstance": INSTANCE,
+    "connectionId": b64(b"c" * 16), "binding": "direct_tls", "maxInFlight": 1,
+}
+
+
+def leaf(key, san, expired):
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    now = datetime.now(UTC)
+    return (
+        x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=2))
+        .not_valid_after(now + timedelta(days=-1 if expired else 1))
+        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address(san))]), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+
+
+def server_context(cert, key):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.set_alpn_protocols(["http/1.1"])
+    with tempfile.TemporaryDirectory() as tmp:
+        certificate, private = Path(tmp) / "cert.pem", Path(tmp) / "key.pem"
+        certificate.write_bytes(cert.public_bytes(Encoding.PEM))
+        private.write_bytes(key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+        context.load_cert_chain(certificate, private)
+    return context
+
+
+def standard_key():
+    return ec.generate_private_key(ec.SECP256R1())

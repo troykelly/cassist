@@ -248,18 +248,28 @@ and migration metadata and injected volatile storage; they do not qualify a prod
 config flow, manifest, persistent credential provider or Marketplace install.
 
 Each hosted profile runs four resolver checks, 20 direct-client tests, seven
-low-level lifecycle tests and one manager test in a fresh interpreter. The
-manager test copies the unmodified hooks and client into a temporary config
-directory and writes its own private manifest and minimal flow there. The
-filesystem loader and native entry manager take the cold add, reload, failed
+low-level lifecycle tests and two manager cases, each in a fresh interpreter.
+The manager fixture copies the unmodified hooks and client into a temporary
+config directory and writes its own private manifest and minimal flow there.
+The filesystem loader and native entry manager take the cold add, reload, failed
 flow publication, final-write, reinitialization and remove paths. The cold
 add cannot borrow the caller's approval across the Core task boundary; one
 warm explicitly approved reload reaches the real client but stops at the
 empty store. Neither path dials. Core can publish and save a failed entry;
 the test checks empty data/options, no runtime authority, no reauth flow,
-and that the removed entry stays out of storage. There is no new dependency,
-server, fixture download, second build or uploaded artifact. The fixture is
-not a supported setup route or a working installable integration.
+and that the removed entry stays out of storage. The second case uses the same
+native manager with a volatile test-only credential and a synthetic loopback
+TLS WebSocket peer. One explicitly approved warm reload loads the sanitized
+capability snapshot through the real pinned client. The peer observes one
+authenticated upgrade, one correlated `engine.capabilities` request and the
+WebSocket close. Native unload drops the snapshot; an explicitly approved
+reload with an expired credential and an unapproved reload cannot dial.
+Final-write, reinitialization and remove check that no handle, credential or
+peer identifier is retained in entry storage. Both cases reuse the existing
+installed profile and local certificate fixture; no new dependency, external
+server, fixture download, second build or uploaded artifact is needed. This
+is not a live engine, grant issuance or revocation witness, supported setup
+route, or working installable integration.
 
 The [Marketplace layout](https://contributors.home-assistant.io/marketplace/reference/repository-structure/)
 requires one integration in `custom_components/cassist/`. Add root `hacs.json`,
