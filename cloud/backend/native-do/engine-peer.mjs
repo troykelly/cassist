@@ -68,7 +68,9 @@ export async function startEnginePeer({binary,scratch,targetPort,install,env}) {
   server.on('connection',track);
   server.on('error',()=>{failure=true;});
   function kill() {
-    if (childClosed || child?.pid === undefined) return;
+    // Node may report exit before stream close. Once the leader is reaped,
+    // never signal its numeric PID/PGID again; timeout and fail instead.
+    if (childClosed || child?.pid === undefined || child.exitCode!==null || child.signalCode!==null) return;
     try {process.kill(-child.pid,'SIGKILL');}
     catch(error) {if (error.code!=='ESRCH') throw error;}
   }
