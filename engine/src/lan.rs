@@ -398,24 +398,46 @@ struct OutputIndex {
 struct Output {
     fence: Weak<HandoffFence>,
     pending: Option<(ControllerId, u64, Instant)>,
+    resource_deadline: Instant,
+}
+
+impl Output {
+    fn deadline(&self) -> Instant {
+        self.pending.map_or(self.resource_deadline, |(_, _, at)| {
+            at.min(self.resource_deadline)
+        })
+    }
 }
 
 impl OutputIndex {
-    fn filter(&mut self, mut retire: impl FnMut(Option<(ControllerId, u64, Instant)>) -> bool) {
+    fn wake_alarm(&self) {
+        if let Some(wake) = &self.changed {
+            wake.notify_one();
+        }
+    }
+
+    fn filter(&mut self, mut retire: impl FnMut(&Output) -> bool) {
+        let mut changed = false;
         for slot in &mut self.slots {
             let Some(output) = slot else {
                 continue;
             };
             let Some(fence) = output.fence.upgrade() else {
                 *slot = None;
+                changed = true;
                 continue;
             };
-            if retire(output.pending) {
+            if retire(output) {
+                changed |= !fence.revoked();
                 fence.revoke();
             }
             if fence.is_drained() {
                 *slot = None;
+                changed = true;
             }
+        }
+        if changed {
+            self.wake_alarm();
         }
     }
 }
@@ -562,13 +584,13 @@ impl LanAuthority {
             self.next_controller_wall_expiry = next_wall;
         }
         let controllers = &self.controllers;
-        self.outputs.get_mut().filter(|pending| {
-            pending.is_some_and(|(id, view, deadline)| {
-                now.monotonic >= deadline
-                    || !controllers
+        self.outputs.get_mut().filter(|output| {
+            now.monotonic >= output.deadline()
+                || output.pending.is_some_and(|(id, view, _)| {
+                    !controllers
                         .iter()
                         .any(|c| c.id == id && c.binding_revision == view)
-            })
+                })
         });
     }
 
@@ -593,7 +615,7 @@ impl LanAuthority {
             .slots
             .iter()
             .flatten()
-            .filter_map(|o| (!o.fence.upgrade()?.revoked()).then_some(o.pending?.2))
+            .filter_map(|o| (!o.fence.upgrade()?.revoked()).then_some(o.deadline()))
             .min()
     }
 
@@ -605,13 +627,20 @@ impl LanAuthority {
     /// and canonical intent remain intact until the owner observes drain.
     #[allow(dead_code)] // called by the private engine resource owner, not LAN
     pub(crate) fn retire_output(&mut self, fence: &Arc<HandoffFence>) -> Option<bool> {
-        self.outputs
-            .get_mut()
-            .slots
-            .iter()
-            .flatten()
-            .find(|o| std::ptr::eq(o.fence.as_ptr(), Arc::as_ptr(fence)))?;
-        Some(fence.revoke())
+        let outputs = self.outputs.get_mut();
+        let slot = outputs.slots.iter_mut().find(|slot| {
+            slot.as_ref()
+                .is_some_and(|o| std::ptr::eq(o.fence.as_ptr(), Arc::as_ptr(fence)))
+        })?;
+        let changed = !fence.revoked();
+        let drained = fence.revoke();
+        if drained {
+            *slot = None;
+        }
+        if changed || drained {
+            outputs.wake_alarm();
+        }
+        Some(drained)
     }
 
     /// Trusted administration only. The returned secret is for out-of-band
@@ -798,7 +827,7 @@ impl LanAuthority {
     pub(crate) fn revoke_controller_immediately(&mut self, id: ControllerId) -> bool {
         self.outputs
             .get_mut()
-            .filter(|pending| pending.is_some_and(|(owner, _, _)| owner == id));
+            .filter(|output| output.pending.is_some_and(|(owner, _, _)| owner == id));
         for receipt in &mut self.receipts {
             if receipt.controller == id {
                 receipt.key = None;
@@ -833,7 +862,7 @@ impl LanAuthority {
             c.acl = acl;
             self.outputs
                 .get_mut()
-                .filter(|pending| pending.is_some_and(|(owner, _, _)| owner == id));
+                .filter(|output| output.pending.is_some_and(|(owner, _, _)| owner == id));
             for receipt in &mut self.receipts {
                 if receipt.controller == id {
                     receipt.key = None;
@@ -884,12 +913,13 @@ impl Drop for LanAuthority {
 impl Authenticated<'_> {
     /// No stream can publish before this exact precommit reservation has
     /// transferred to resource ownership. Credential expiry applies only
-    /// to the pending phase, never to committed engine-owned playback.
+    /// to the pending phase; the immutable resource deadline applies to both.
     #[allow(dead_code)] // private transaction has no production dispatcher
     pub(crate) fn register_output(
         &self,
         fence: &Arc<HandoffFence>,
-        deadline: Instant,
+        pending_deadline: Instant,
+        resource_deadline: Instant,
     ) -> Result<(), AccessError> {
         let mut index = self
             .1
@@ -918,12 +948,11 @@ impl Authenticated<'_> {
             pending: Some((
                 self.0.id,
                 self.0.binding_revision,
-                deadline.min(self.0.deadline),
+                pending_deadline.min(self.0.deadline),
             )),
+            resource_deadline,
         });
-        if let Some(wake) = &index.changed {
-            wake.notify_one();
-        }
+        index.wake_alarm();
         Ok(())
     }
 
@@ -946,12 +975,18 @@ impl Authenticated<'_> {
             .flatten()
             .find(|o| std::ptr::eq(o.fence.as_ptr(), Arc::as_ptr(fence)))
             .ok_or(AccessError::Unavailable)?;
-        if !output.pending.is_some_and(|(id, view, deadline)| {
-            self.0.id == id && self.0.binding_revision == view && now < deadline
-        }) {
+        if now >= output.deadline()
+            || !output
+                .pending
+                .is_some_and(|(id, view, _)| self.0.id == id && self.0.binding_revision == view)
+        {
             return Err(AccessError::Unavailable);
         }
+        let changed = output.deadline() < output.resource_deadline;
         output.pending = None;
+        if changed {
+            index.wake_alarm();
+        }
         Ok(())
     }
     pub(crate) fn deadline(&self) -> Instant {

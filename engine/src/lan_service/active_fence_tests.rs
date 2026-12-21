@@ -94,11 +94,22 @@ fn register(
     d: Duration,
     commit: bool,
 ) -> Arc<HandoffFence> {
+    register_for(service, pair, d, Duration::from_secs(60), commit)
+}
+
+fn register_for(
+    service: &LocalService,
+    pair: &PairingReceipt,
+    pending: Duration,
+    resource: Duration,
+    commit: bool,
+) -> Arc<HandoffFence> {
     let mut authority = service.state.authority().unwrap();
     let now = ClockSample::now().unwrap();
     let user = authority.authenticate(now, &pair.access_token).unwrap();
     let fence = Arc::new(HandoffFence::default());
-    user.register_output(&fence, now.monotonic + d).unwrap();
+    user.register_output(&fence, now.monotonic + pending, now.monotonic + resource)
+        .unwrap();
     if commit {
         user.commit_output(&fence, now.monotonic).unwrap();
     }
@@ -204,6 +215,13 @@ fn actual_service_one_shot_expiry_and_shutdown_fence() {
     let service = service();
     let (_, controller) = pair(&service, 9);
     let expires = register(&service, &controller, Duration::from_millis(20), false);
+    let resource = register_for(
+        &service,
+        &controller,
+        Duration::from_secs(10),
+        Duration::from_millis(100),
+        true,
+    );
     let active = register(&service, &controller, Duration::from_secs(10), true);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -211,6 +229,9 @@ fn actual_service_one_shot_expiry_and_shutdown_fence() {
         .unwrap();
     rt.block_on(async {
         tokio::time::timeout(Duration::from_millis(400), expires.drained())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), resource.drained())
             .await
             .unwrap();
     });
@@ -266,6 +287,7 @@ fn invalid_authority_scope_closes_outputs_and_cannot_reopen() {
     assert!(user
         .register_output(
             &Arc::new(HandoffFence::default()),
+            now.monotonic + Duration::from_secs(2),
             now.monotonic + Duration::from_secs(2)
         )
         .is_err());

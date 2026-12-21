@@ -27,6 +27,55 @@ fn nonce(byte: u8) -> Secret {
 }
 
 #[test]
+fn committed_output_keeps_only_the_resource_deadline() {
+    let mut lan = authority();
+    let start = lan.last;
+    let grant = lan.issue(start, Permission::Control, acl()).unwrap();
+    let pair = lan.redeem(start, &grant.secret, &nonce(1)).unwrap();
+    let at = |seconds| start.monotonic + Duration::from_secs(seconds);
+    let sample = |seconds| ClockSample {
+        monotonic: at(seconds),
+        unix_seconds: START + seconds,
+    };
+    let pending = Arc::new(HandoffFence::default());
+    let active = Arc::new(HandoffFence::default());
+    let unrelated = Arc::new(HandoffFence::default());
+    let equality = Arc::new(HandoffFence::default());
+    {
+        let user = lan.authenticate(start, &pair.access_token).unwrap();
+        user.register_output(&pending, at(2), at(8)).unwrap();
+        user.register_output(&active, at(1), at(4)).unwrap();
+        user.register_output(&unrelated, at(1), at(8)).unwrap();
+        user.register_output(&equality, at(8), at(3)).unwrap();
+        assert!(user.commit_output(&equality, at(3)).is_err());
+        user.commit_output(&active, start.monotonic).unwrap();
+        user.commit_output(&unrelated, start.monotonic).unwrap();
+        // The pending credential deadline cannot permit expiry of a committed
+        // resource before its separate immutable deadline.
+    }
+    assert_eq!(lan.next_output_deadline(), Some(at(2)));
+    lan.maintain(sample(1)).unwrap();
+    assert!(!active.revoked());
+    assert!(!pending.revoked());
+    lan.maintain(sample(2)).unwrap();
+    assert!(pending.is_drained());
+    assert_eq!(lan.next_output_deadline(), Some(at(3)));
+    lan.maintain(sample(3)).unwrap();
+    assert!(equality.is_drained());
+    assert_eq!(lan.next_output_deadline(), Some(at(4)));
+    assert!(lan.revoke_controller(sample(3), pair.controller_id));
+    assert!(!active.revoked());
+    assert!(!unrelated.revoked());
+    lan.maintain(sample(4)).unwrap();
+    assert!(active.is_drained());
+    assert!(!unrelated.revoked());
+    assert_eq!(lan.next_output_deadline(), Some(at(8)));
+    lan.maintain(sample(8)).unwrap();
+    assert!(unrelated.is_drained());
+    assert_eq!(lan.next_output_deadline(), None);
+}
+
+#[test]
 fn watchdog_skips_empty_and_saturated_not_due_passes() {
     let mut lan = authority();
     let start = lan.last;

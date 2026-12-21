@@ -5,7 +5,7 @@ use crate::{
     broadcast_clock::ptp::{self, window::Budget},
     lan_service::ws,
     rtp::MulticastSender,
-    session::reservation::HandoffFence,
+    session::reservation::{DecodeJob, Decoded, HandoffFence},
 };
 use std::{net::SocketAddr, num::NonZeroU64, sync::TryLockError};
 
@@ -124,6 +124,7 @@ impl<'a> Route<'a> {
                 },
                 request.key,
                 Arc::clone(lease.fence),
+                lease.expires,
             )
         })?;
         Ok(Preparing {
@@ -338,12 +339,29 @@ impl<'a, SendPacket: FnMut(Datagram<'_>) -> io::Result<()>> Running<'a, '_, Send
         captures: worker::ClockInbox,
         runtime: &tokio::runtime::Runtime,
     ) -> (worker::End, worker::Cost) {
-        let Self {
-            published, cleanup, ..
-        } = self;
-        let result = worker::run(published, clock, ptp, schedule, captures, runtime);
-        drop(cleanup);
-        result
+        self.run_with_decoder(clock, ptp, schedule, captures, runtime, DecodeJob::decode)
+    }
+
+    // Keep the publication in self so its stream and intent lease drop before
+    // Cleanup, including on unwind. Only the private test exercises a held loan.
+    pub(super) fn run_with_decoder(
+        mut self,
+        clock: &mut BroadcastClock,
+        ptp: &ptp::Admission,
+        schedule: &impl Schedule,
+        mut captures: worker::ClockInbox,
+        runtime: &tokio::runtime::Runtime,
+        decode: impl Fn(DecodeJob<'a>) -> Decoded<'a> + Send,
+    ) -> (worker::End, worker::Cost) {
+        worker::run_with_decoder(
+            &mut self.published,
+            clock,
+            ptp,
+            schedule,
+            &mut captures,
+            runtime,
+            decode,
+        )
     }
 }
 
