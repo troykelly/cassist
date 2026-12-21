@@ -12,8 +12,8 @@ from unittest.mock import patch
 
 from release.rights.link import (ACTIVATION_WITNESS, CORE, RING, SOURCE, ActivationReceiptRefused, CleanupUnconfirmed,
                                  Refused, activation_harness, archive, cleanup_activation, collect_activation,
-                                 executable_snapshot, gnu_build_id, native, native_inputs, open_executable, outputs,
-                                 private_build_directory, runtime_pass)
+                                 eligible_exec_pass, executable_snapshot, gnu_build_id, native, native_inputs, open_executable, outputs,
+                                 private_build_directory, run_runtime, runtime_pass)
 
 GNU = "aarch64-unknown-linux-gnu"
 DARWIN = "x86_64-apple-darwin"
@@ -292,8 +292,38 @@ class ReceiptTests(unittest.TestCase):
         with self.assertRaises(Refused):
             runtime_pass(candidate)
 
+    def test_selected_exec_witness_is_separate_and_exact(self):
+        witness = b"CASSIST_POST_LINK_ELIGIBLE_EXEC_OK\n"
+        eligible_exec_pass(witness)
+        for invalid in (b"", witness * 2, witness.strip(), ACTIVATION_WITNESS,
+                        ACTIVATION_WITNESS + witness, witness + ACTIVATION_WITNESS,
+                        b"CASSIST_POST_LINK_HA_CUSTODY_OK 123\n"):
+            with self.assertRaises(Refused):
+                eligible_exec_pass(invalid)
+        for client in (False, True):
+            ha = b"CASSIST_POST_LINK_HA_CUSTODY_OK 123\n" if client else b""
+            ordinary = (b"\nrunning 1 test\n" + ha + ACTIVATION_WITNESS + b".\ntest result: ok. 1 passed; 0 failed; "
+                        b"0 ignored; 0 measured; 47 filtered out; finished in 0.18s\n\n")
+            runtime_pass(ordinary, ha_client=client)
+            for invalid in (witness + ordinary, ordinary + witness, ordinary.replace(ACTIVATION_WITNESS, witness)):
+                with self.assertRaises(Refused):
+                    runtime_pass(invalid, ha_client=client)
+
 
 class ActivationCleanupTests(unittest.TestCase):
+    def test_failed_runtime_leader_is_not_released_before_cleanup(self):
+        proc = SimpleNamespace(pid=123, stdout=SimpleNamespace(close=lambda: None),
+                               stderr=SimpleNamespace(close=lambda: None))
+        failed = SimpleNamespace(si_code=os.CLD_EXITED, si_status=1)
+        with (patch("release.rights.link.subprocess.Popen", return_value=proc),
+              patch("release.rights.link.terminal_leader", return_value=failed),
+              patch("release.rights.link.reap_activation") as reap,
+              patch("release.rights.link.cleanup_activation") as cleanup):
+            with self.assertRaises(Refused):
+                run_runtime([], None, {}, float("inf"), lambda _: None)
+            reap.assert_not_called()
+            cleanup.assert_called_once_with(proc, True)
+
     def test_no_pipe_progress_is_bounded(self):
         out_read, out_write = os.pipe()
         err_read, err_write = os.pipe()
