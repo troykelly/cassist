@@ -18,6 +18,11 @@ expiry. The installer retains the local revocation owner; revoking or dropping
 it is permanent. No transport response (even 101) can mint or extend authority.
 No redirects, proxy settings, ambient trust, automatic address fallback, or
 credentials taken from LAN, control messages, or an environment variable.
+The numerical address filter is a conservative sanity check, not proof of
+provenance or off-LAN routing; the installer independently validates both.
+While idle, one monotonic grant timer remains armed, with no wall-clock
+polling. Each later write/flush rechecks the current wall clock under the
+revocation fence, so a forward clock change cannot authorize a late send.
 
 ## Qualification boundaries
 
@@ -35,13 +40,19 @@ credentials taken from LAN, control messages, or an environment variable.
   private profile without flushing a queued Pong; a peer Close may receive a
   bounded Close reply only while authorised. No lock survives a `Pending` poll.
   Previously enqueued bytes cannot be recalled.
+  HTTP head framing and WebSocket byte budgets are independent: read-ahead is
+  counted on the WebSocket side at its original read timestamp. A five-second
+  assembly bound applies from the first byte read; after decoding, the shorter
+  request deadline is measured from that same first-byte time. The relay has
+  its own unchanged authoritative end-to-end monotonic deadline.
 - Verify a real Rust client through the mandatory existing native workerd lane
   using a scoped fixture executable, explicit loopback address, ephemeral test
   root and loopback-only TLS frontend if needed. Any frontend only passes bytes
   between the Rust client and the pinned fixture; it does not negotiate the
   WebSocket for Rust. Do not add another runtime acquisition or job. Keep a
-  distinct Rust loopback test for invalid profile, transport budgets,
-  cancellation and queued implicit control traffic.
+  distinct offline Rust tests for invalid profile fields, contiguous upgrade
+  read-ahead, partial-frame budget, and revocation of queued implicit control
+  output. They do not measure actual TLS or kernel buffer behavior on revocation.
 - Retain one socket and at most one response, no application work while waiting
   for socket readiness, revocation, or a single absolute expiry. No heartbeat,
   periodic refresh, reconnect or retry. Record actual idle application bytes,

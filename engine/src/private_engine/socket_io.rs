@@ -105,13 +105,19 @@ fn budget_error() -> io::Error {
 /// Limit plaintext HTTP response reads and each logical WebSocket message's
 /// total framing bytes (including fragmented and empty frames). A frame timer
 /// exists only after the first byte of a message, never on an idle socket.
-/// The vetted client may retain tail bytes from its handshake internally;
-/// those are already charged to the bounded handshake read budget.
+/// A bounded, delimiter-only gate never hands upgrade read-ahead to the
+/// WebSocket library; it still owns HTTP parsing and RFC 6455 validation.
 pub(super) struct BoundedRead<S> {
     inner: S,
+    head: [u8; 8192],
+    head_end: usize,
+    cursor: usize,
+    after_head: usize,
+    head_complete: bool,
     in_message_mode: bool,
     remaining: usize,
     started: Option<Instant>,
+    buffered_at: Option<Instant>,
     timer: Option<Pin<Box<Sleep>>>,
 }
 
@@ -119,9 +125,15 @@ impl<S> BoundedRead<S> {
     pub(super) fn new(inner: S) -> Self {
         Self {
             inner,
+            head: [0; 8192],
+            head_end: 0,
+            cursor: 0,
+            after_head: 0,
+            head_complete: false,
             in_message_mode: false,
             remaining: 8192,
             started: None,
+            buffered_at: None,
             timer: None,
         }
     }
@@ -136,6 +148,55 @@ impl<S> BoundedRead<S> {
         self.timer = None;
         self.started.take().unwrap_or_else(Instant::now)
     }
+
+    fn start_frame(&mut self, start: Instant) {
+        if self.started.is_none() {
+            self.started = Some(start);
+            self.timer = Some(Box::pin(time::sleep_until(start + Duration::from_secs(5))));
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> BoundedRead<S> {
+    fn poll_head(&mut self, cx: &mut Context<'_>, dst: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        // Buffer a complete 8 KiB-bounded head before feeding the library.
+        // Returning a byte per handshake read triggers its small-read abuse
+        // guard on ordinary upgrade responses. Scan each byte at most once.
+        while !self.head_complete {
+            if self.head_end == self.head.len() {
+                return Poll::Ready(Err(budget_error()));
+            }
+            let mut buf = ReadBuf::new(&mut self.head[self.head_end..]);
+            match Pin::new(&mut self.inner).poll_read(cx, &mut buf) {
+                Poll::Ready(Ok(())) if buf.filled().is_empty() => {
+                    return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                }
+                Poll::Ready(Ok(())) => {
+                    let end = self.head_end + buf.filled().len();
+                    let start = self.head_end.saturating_sub(3);
+                    self.head_end = end;
+                    if let Some(index) = self.head[start..end]
+                        .windows(4)
+                        .position(|p| p == b"\r\n\r\n")
+                    {
+                        self.head_complete = true;
+                        self.after_head = start + index + 4;
+                        if self.after_head < end {
+                            self.buffered_at = Some(Instant::now());
+                        }
+                    }
+                }
+                other => return other,
+            }
+        }
+        if self.cursor == self.after_head {
+            return Poll::Ready(Err(budget_error()));
+        }
+        let end = (self.cursor + dst.remaining()).min(self.after_head);
+        dst.put_slice(&self.head[self.cursor..end]);
+        self.cursor = end;
+        Poll::Ready(Ok(()))
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for BoundedRead<S> {
@@ -145,6 +206,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for BoundedRead<S> {
         dst: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if dst.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if !this.in_message_mode {
+            return this.poll_head(cx, dst);
+        }
         if this.remaining == 0
             || this
                 .timer
@@ -153,25 +220,26 @@ impl<S: AsyncRead + Unpin> AsyncRead for BoundedRead<S> {
         {
             return Poll::Ready(Err(budget_error()));
         }
-        if dst.remaining() == 0 {
+        if this.cursor < this.head_end {
+            let start = this.buffered_at.ok_or_else(budget_error)?;
+            this.start_frame(start);
+            if Instant::now() >= start + Duration::from_secs(5) {
+                return Poll::Ready(Err(budget_error()));
+            }
+            dst.put_slice(&this.head[this.cursor..this.cursor + 1]);
+            this.cursor += 1;
+            this.remaining -= 1;
             return Poll::Ready(Ok(()));
         }
-        // Limit read-ahead to a bounded handshake tail, and to individual bytes
-        // after upgrade so the next logical message cannot inherit a stale
-        // frame timer or evade its whole-message framing budget.
-        let mut bytes = [0; 512];
-        let max = dst
-            .remaining()
-            .min(this.remaining)
-            .min(if this.in_message_mode { 1 } else { bytes.len() });
-        let mut buf = ReadBuf::new(&mut bytes[..max]);
+        // One plaintext byte at a time once upgraded, so an unfinished
+        // message cannot leak bytes into its successor's budget.
+        let mut bytes = [0];
+        let mut buf = ReadBuf::new(&mut bytes);
         match Pin::new(&mut this.inner).poll_read(cx, &mut buf) {
             Poll::Ready(Ok(())) => {
                 let chunk = buf.filled();
-                if !chunk.is_empty() && this.in_message_mode && this.started.is_none() {
-                    let start = Instant::now();
-                    this.started = Some(start);
-                    this.timer = Some(Box::pin(time::sleep_until(start + Duration::from_secs(5))));
+                if !chunk.is_empty() && this.started.is_none() {
+                    this.start_frame(Instant::now());
                 }
                 this.remaining -= chunk.len();
                 dst.put_slice(chunk);
@@ -203,6 +271,7 @@ mod tests {
     use super::*;
     use crate::private_engine::authority::{wall_ms, Owner};
     use std::{cell::Cell, task::Waker, time::Duration};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     struct Partial<'a>(&'a Cell<usize>);
 
@@ -326,5 +395,33 @@ mod tests {
         owner.revoke();
         assert!(socket.flush().await.is_err());
         assert_eq!(writes.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn contiguous_upgrade_tail_is_charged_only_to_websocket_budget() {
+        let (stream, mut peer) = tokio::io::duplex(128);
+        let mut io = BoundedRead::new(stream);
+        let head = b"HTTP/1.1 101 Switching Protocols\r\n\r\n";
+        let mut data = head.to_vec();
+        data.extend_from_slice(&[0x81, 1]); // peer has not sent its payload yet
+        peer.write_all(&data).await.unwrap();
+        let mut out = [0; 128];
+        let n = io.read(&mut out).await.unwrap();
+        assert_eq!(&out[..n], head);
+        let received = io.buffered_at.unwrap();
+        io.message_mode();
+        assert!(io.timer.is_none());
+        assert_eq!(io.read(&mut out).await.unwrap(), 1);
+        assert_eq!(out[0], 0x81);
+        assert_eq!(io.started, Some(received));
+        assert_eq!(io.remaining, 2047);
+        assert_eq!(io.read(&mut out).await.unwrap(), 1);
+        assert_eq!(out[0], 1);
+        // Simulate its already-running partial-frame timer firing, without
+        // sleeping for five seconds or extending the request deadline.
+        io.timer = Some(Box::pin(time::sleep_until(
+            Instant::now() - Duration::from_millis(1),
+        )));
+        assert!(io.read(&mut out).await.is_err());
     }
 }
