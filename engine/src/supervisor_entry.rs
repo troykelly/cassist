@@ -23,6 +23,11 @@ use tokio::{
     time::timeout,
 };
 
+#[path = "supervisor_entry/custody.rs"]
+mod custody;
+
+pub(crate) use custody::run as run_custody;
+
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }

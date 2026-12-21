@@ -27,7 +27,7 @@ pub(crate) fn from_trusted_context<'a>(
     })
 }
 
-fn decode<'a>(executable: &'a Path, manifest: &'a [u8]) -> io::Result<Profile<'a>> {
+pub(crate) fn decode<'a>(executable: &'a Path, manifest: &'a [u8]) -> io::Result<Profile<'a>> {
     if manifest.len() > MAX_MANIFEST || !executable.is_absolute() {
         return Err(invalid());
     }

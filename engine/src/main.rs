@@ -26,6 +26,14 @@ fn main() -> std::process::ExitCode {
                     (Some(path), None) => supervisor_entry::run(std::path::Path::new(&path)),
                     _ => Err(std::io::ErrorKind::InvalidInput.into()),
                 },
+                Some(mode) if mode == "--supervise-read-custody" => {
+                    match (args.next(), args.next()) {
+                        (Some(path), None) => {
+                            supervisor_entry::run_custody(std::path::Path::new(&path))
+                        }
+                        _ => Err(std::io::ErrorKind::InvalidInput.into()),
+                    }
+                }
                 Some(mode) if mode == "--prepare-activation" => activation_prepare::run(args),
                 None => foreground::run(),
                 _ => Err(std::io::ErrorKind::InvalidInput.into()),
