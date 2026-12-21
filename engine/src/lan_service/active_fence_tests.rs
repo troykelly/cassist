@@ -20,16 +20,28 @@ fn service() -> LocalService {
 
 #[test]
 fn worker_terminal_is_sticky_and_owner_stop_still_joins() {
+    use std::{future::poll_fn, pin::Pin};
+    use tokio::io::{duplex, AsyncReadExt};
+
     let mut service = service();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
         .unwrap();
+    let (mut writer, mut reader) = duplex(1);
     // Start and cancel an observer before the worker actually exits.
     runtime.block_on(async {
         tokio::select! {
             biased;
             () = service.terminated() => panic!("healthy worker terminated"),
+            () = std::future::ready(()) => (),
+        }
+        assert_eq!(poll_fn(|cx| service.poll_owner_write(Pin::new(&mut writer), cx, &[1])).await.unwrap(), 1);
+        // A full buffer returns Pending while release is open. This must
+        // not hold the gate while the owned worker goes terminal.
+        tokio::select! {
+            biased;
+            _ = poll_fn(|cx| service.poll_owner_write(Pin::new(&mut writer), cx, &[2])) => panic!("full writer must pend"),
             () = std::future::ready(()) => (),
         }
     });
@@ -40,8 +52,17 @@ fn worker_terminal_is_sticky_and_owner_stop_still_joins() {
                 .await
                 .unwrap();
         }
+        assert_eq!(reader.read_u8().await.unwrap(), 1);
+        let result = poll_fn(|cx| service.poll_owner_write(Pin::new(&mut writer), cx, &[2])).await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        drop(writer);
+        assert_eq!(reader.read(&mut [0]).await.unwrap(), 0);
     });
     assert!(service.issue_grant(Permission::Read, acl()).is_err());
+    assert_eq!(
+        service.with_owner_release(|| panic!("terminal release must not run")),
+        None::<()>
+    );
     service.shutdown().unwrap();
 }
 
@@ -53,7 +74,7 @@ fn worker_terminal_survives_error_and_unwind() {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap();
-            worker_main(runtime, terminal, async move {
+            worker_main(runtime, terminal, &Mutex::new(true), async move {
                 assert!(!panic, "injected worker panic");
                 Err(io::Error::other("injected worker failure"))
             })

@@ -15,7 +15,7 @@ use std::{io, net::SocketAddr, os::fd::AsFd, time::Duration};
 #[cfg(target_os = "linux")]
 use tokio::{io::Interest, net::unix::pipe};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
     time::timeout,
 };
 use zeroize::Zeroizing;
@@ -229,6 +229,7 @@ fn text(bytes: &[u8]) -> io::Result<&str> {
 
 async fn reply<const ATOMIC: bool>(
     output: &mut (impl AsyncWrite + Unpin),
+    service: &LocalService,
     code: u8,
     parts: &[&[u8]],
 ) -> io::Result<()> {
@@ -245,15 +246,24 @@ async fn reply<const ATOMIC: bool>(
         at += part.len();
     }
     timeout(DEADLINE, async {
-        if ATOMIC {
+        let mut remaining = &frame[..at];
+        while !remaining.is_empty() {
+            // Serialize each nonblocking write poll with terminal admission
+            // closure. A pending poll releases the guard before suspension.
+            let written = std::future::poll_fn(|cx| {
+                service.poll_owner_write(std::pin::Pin::new(&mut *output), cx, remaining)
+            })
+            .await?;
+            if written == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
             // One Linux pipe write, below PIPE_BUF even with the full envelope.
-            if output.write(&frame[..at]).await? != at {
+            if ATOMIC && written != remaining.len() {
                 return Err(invalid());
             }
-            Ok(())
-        } else {
-            output.write_all(&frame[..at]).await
+            remaining = &remaining[written..];
         }
+        Ok(())
     })
     .await
     .map_err(|_| expired())?
@@ -317,7 +327,7 @@ async fn commands<const ATOMIC: bool>(
     if service.is_terminated() {
         return Err(invalid());
     }
-    reply::<ATOMIC>(output, if local_wave { 0x90 } else { 0x80 }, &[]).await?;
+    reply::<ATOMIC>(output, service, if local_wave { 0x90 } else { 0x80 }, &[]).await?;
     #[cfg(target_os = "linux")]
     let mut local_wave_issued = false;
     let mut bytes = [0; MAX_COMMAND];
@@ -338,12 +348,10 @@ async fn commands<const ATOMIC: bool>(
                 let scope = foreground.read_scope.as_ref().ok_or_else(invalid)?;
                 if let Ok(handoff) = service.issue_grant(Permission::Read, scope.clone()) {
                     let id = handoff.id.wire();
-                    if service.is_terminated() {
-                        return Err(invalid());
-                    }
-                    reply::<ATOMIC>(output, 0x81, &[id.as_bytes(), &handoff.envelope]).await?;
+                    reply::<ATOMIC>(output, service, 0x81, &[id.as_bytes(), &handoff.envelope])
+                        .await?;
                 } else {
-                    reply::<ATOMIC>(output, 0xff, &[]).await?;
+                    reply::<ATOMIC>(output, service, 0xff, &[]).await?;
                 }
             }
             #[cfg(target_os = "linux")]
@@ -351,23 +359,21 @@ async fn commands<const ATOMIC: bool>(
                 local_wave_issued = true;
                 if let Ok(handoff) = service.issue_local_wave_read() {
                     let id = handoff.id.wire();
-                    if service.is_terminated() {
-                        return Err(invalid());
-                    }
-                    reply::<ATOMIC>(output, 0x91, &[id.as_bytes(), &handoff.envelope]).await?;
+                    reply::<ATOMIC>(output, service, 0x91, &[id.as_bytes(), &handoff.envelope])
+                        .await?;
                 } else {
-                    reply::<ATOMIC>(output, 0xff, &[]).await?;
+                    reply::<ATOMIC>(output, service, 0xff, &[]).await?;
                 }
             }
             [2, id @ ..] if id.len() == 22 => {
                 let id = GrantId::parse(text(id)?).map_err(|_| invalid())?;
                 let revoked = service.revoke_grant(id).map_err(|_| invalid())?;
-                reply::<ATOMIC>(output, 0x82, &[&[u8::from(revoked)]]).await?;
+                reply::<ATOMIC>(output, service, 0x82, &[&[u8::from(revoked)]]).await?;
             }
             [3, id @ ..] if !local_wave && id.len() == 22 => {
                 let id = ControllerId::parse(text(id)?).map_err(|_| invalid())?;
                 let revoked = service.revoke_controller(id).map_err(|_| invalid())?;
-                reply::<ATOMIC>(output, 0x82, &[&[u8::from(revoked)]]).await?;
+                reply::<ATOMIC>(output, service, 0x82, &[&[u8::from(revoked)]]).await?;
             }
             [4] => return Ok(()),
             _ => return Err(invalid()),
@@ -379,7 +385,10 @@ async fn commands<const ATOMIC: bool>(
 mod lifetime_tests {
     use super::*;
     use std::net::{Ipv4Addr, TcpListener};
-    use tokio::{io::duplex, sync::oneshot};
+    use tokio::{
+        io::{duplex, AsyncWriteExt},
+        sync::oneshot,
+    };
 
     fn foreground() -> Foreground {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

@@ -76,6 +76,7 @@ pub struct LocalService {
     stop: Option<oneshot::Sender<()>>,
     worker: Option<JoinHandle<io::Result<()>>>,
     terminal: watch::Receiver<()>,
+    owner_release: Arc<Mutex<bool>>,
 }
 
 /// Closed technical projection of one independently verified immutable PCM16
@@ -359,11 +360,18 @@ impl LocalService {
         };
         let (stop, signal) = oneshot::channel();
         let (terminal, terminated) = watch::channel(());
+        let owner_release = Arc::new(Mutex::new(true));
+        let worker_release = Arc::clone(&owner_release);
         let worker_state = Arc::clone(&state);
         let worker = thread::Builder::new()
             .name("cassist-lan-control".into())
             .spawn(move || {
-                worker_main(runtime, terminal, run(listener, tls, worker_state, signal))
+                worker_main(
+                    runtime,
+                    terminal,
+                    &worker_release,
+                    run(listener, tls, worker_state, signal),
+                )
             })?;
         Ok(Self {
             address,
@@ -371,6 +379,7 @@ impl LocalService {
             stop: Some(stop),
             worker: Some(worker),
             terminal: terminated,
+            owner_release,
         })
     }
 
@@ -388,7 +397,28 @@ impl LocalService {
     /// observation stays terminal, including before the thread is joinable.
     #[doc(hidden)]
     pub fn is_terminated(&self) -> bool {
-        self.terminal.has_changed().is_err()
+        self.owner_release.lock().map_or(true, |open| !*open)
+    }
+
+    /// Order one private transport poll against worker retirement. Only a
+    /// nonblocking owner pipe or socket may be supplied as the writer.
+    #[doc(hidden)]
+    pub fn poll_owner_write(
+        &self,
+        output: std::pin::Pin<&mut impl tokio::io::AsyncWrite>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        self.with_owner_release(|| output.poll_write(cx, bytes))
+            .unwrap_or_else(|| std::task::Poll::Ready(Err(io::ErrorKind::InvalidData.into())))
+    }
+
+    fn with_owner_release<T>(&self, poll: impl FnOnce() -> T) -> Option<T> {
+        let open = self.owner_release.lock().ok()?;
+        if !*open {
+            return None;
+        }
+        Some(poll())
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -526,12 +556,23 @@ impl Drop for LocalService {
 fn worker_main(
     runtime: tokio::runtime::Runtime,
     terminal: watch::Sender<()>,
+    owner_release: &Mutex<bool>,
     work: impl std::future::Future<Output = io::Result<()>>,
 ) -> io::Result<()> {
+    struct CloseRelease<'a>(&'a Mutex<bool>);
+    impl Drop for CloseRelease<'_> {
+        fn drop(&mut self) {
+            *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        }
+    }
     // Sender closure is a sticky terminal notification, even on unwind.
     // Drop the runtime (including any cancelled tasks) before publishing it.
     let _terminal = terminal;
     let worker_runtime = runtime;
+    let _release = CloseRelease(owner_release);
     worker_runtime.block_on(work)
 }
 
