@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createAuthorizedBrowseRelay, provisionRelayAuthority } from './authority.mjs';
+import { encodeEngineResult } from './engine-wire.mjs';
 
 const id = key => `synthetic_opaque_${key}`;
 const instance = 'synthetic_engine_instance';
@@ -45,8 +46,6 @@ function fixture(overrides, {provision = true} = {}) {
       return [{server},server];
     },
     upgradeResponse:({server})=>({status:101,server}),
-    encodeEngineRequest:({id,op})=>JSON.stringify({type:'private-read',id,op}),
-    decodeEngine:JSON.parse,
   };
   const provisionOwner = lifecycle => provisionRelayAuthority(storage,scope,clock.wall,lifecycle);
   if (provision) {
@@ -65,9 +64,7 @@ function fixture(overrides, {provision = true} = {}) {
   }
   async function open(...args) {const r=await upgrade(...args); assert.equal(r.status,101); return r.server;}
   const read=(s,id,op='engine.capabilities')=>owner.relay.webSocketMessage(s,JSON.stringify({type:'request',id,op,timeoutMs:1200,body:{}}));
-  const reply=(s,id)=>owner.relay.webSocketMessage(s,JSON.stringify({type:'private-result',id,body:{engineInstance:instance,permission:'read',
-    features:{sessionControl:'available',queueEditing:'available',seek:'available',presentationEvidence:'available',graphEditing:'available'},
-    targetSetIds:[],maxSessions:1,maxQueueEntries:1,graphIds:[]}}));
+  const reply=(s,id)=>owner.relay.webSocketMessage(s,encodeEngineResult(s.attachment,id,{maxSessions:1,maxQueueEntries:1}));
   return {scope,clock,db,queries,counts,sockets,ctx,ports,open,upgrade,apply,event,read,reply,provisionOwner,
     get owner(){return owner;}, restart(){owner=createAuthorizedBrowseRelay(ctx,ports);}, fail(){failWrites=true;}};
 }

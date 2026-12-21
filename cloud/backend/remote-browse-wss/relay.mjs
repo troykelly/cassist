@@ -1,6 +1,7 @@
-// Cloudflare-compatible hibernatable DO core. Private upgrade and codecs are
-// deliberately injected; this module has no public Worker entry or auth fallback.
+// Cloudflare-compatible hibernatable DO core. Private upgrade is injected;
+// this module has no public Worker entry or auth fallback.
 import { decodeApp, encodeHello, encodeError, encodeCapabilities, utf8Fits as fits } from './app-wire.mjs';
+import { encodeEngineRead, decodeEngineResult, ENGINE_FRAME_LIMIT } from './engine-wire.mjs';
 const MAX_CLIENTS = 16;
 const MAX_PENDING = 1;
 const MAX_SHARD_PENDING = 64;
@@ -11,8 +12,8 @@ const opaque = (x) => typeof x === 'string' && /^[A-Za-z0-9_-]{16,96}$/.test(x);
 const u32 = (x) => Number.isInteger(x) && x > 0 && x <= 0xffffffff;
 const attachmentKeys = ['v', 'leg', 'authority', 'route', 'generation', 'instance', 'expires', 'high', 'next', 'pending'];
 const validAttachment = (a) => a && typeof a === 'object' &&
-  Object.keys(a).length === attachmentKeys.length + Number(Object.hasOwn(a, 'lease')) &&
-  attachmentKeys.every((k) => Object.hasOwn(a, k)) && (!Object.hasOwn(a, 'lease') || opaque(a.lease)) &&
+  Object.keys(a).length === attachmentKeys.length + 1 &&
+  attachmentKeys.every((k) => Object.hasOwn(a, k)) && opaque(a.lease) &&
   a.v === 1 && (a.leg === 'app' || a.leg === 'engine') &&
   ['authority', 'route', 'generation'].every((k) => opaque(a[k])) &&
   typeof a.instance === 'string' && /^[A-Za-z0-9_-]{1,64}(?![\s\S])/.test(a.instance) &&
@@ -194,7 +195,7 @@ export class BrowseRelay {
     const a = this.#attachment(socket);
     this.#init();
     const s = this.#sockets.get(socket);
-    if (!a || !fits(message, a.leg === 'app' ? APP_LIMIT : ENGINE_LIMIT)) {
+    if (!a || !fits(message, a.leg === 'app' ? APP_LIMIT : ENGINE_FRAME_LIMIT)) {
       this.#close(socket);
       return;
     }
@@ -271,8 +272,8 @@ export class BrowseRelay {
       const id = es?.attachment.next;
       if (outstanding >= MAX_PENDING || controllerOutstanding >= 8 ||
           this.#pending.size >= MAX_SHARD_PENDING || !u32(id)) return false;
-      const wire = d.encodeEngineRequest({ id, op, timeoutMs: remaining, peer: a, engine: b });
-      if (!fits(wire, APP_LIMIT) || d.monotonicClock() >= deadline) return false;
+      const wire = encodeEngineRead(b, id, remaining);
+      if (!wire || d.monotonicClock() >= deadline) return false;
       const engineNext = { ...es.attachment, next: id < 0xffffffff ? id + 1 : 0 };
       engine.serializeAttachment(engineNext);
       es.attachment = engineNext;
@@ -294,7 +295,7 @@ export class BrowseRelay {
   async #result(socket, b, message) {
     const d = this.#deps;
     if (this.#engine !== socket) { this.#close(socket); return; }
-    const m = d.decodeEngine(message);
+    const m = decodeEngineResult(b,message);
     if (!m || m.type !== 'private-result' || !u32(m.id)) { this.#close(socket); return; }
     const p = this.#pending.get(m.id);
     if (!p || p.engine !== socket || p.settling) return;

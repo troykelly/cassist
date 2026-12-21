@@ -3,6 +3,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { createTenantRelay, provisionTenantRelay } from '../remote-browse-wss/tenant.mjs';
 import { syntheticProof } from '../remote-browse-wss/synthetic-proof.test-helper.mjs';
+import { ENGINE_PROTOCOL } from '../remote-browse-wss/engine-wire.mjs';
 export { NativeArtwork } from './artwork.mjs';
 import { observeEdge } from './edge.mjs';
 export { NativeSettlement } from './settlement.mjs';
@@ -12,12 +13,14 @@ const scope = {environment:opaque('environment'), tenant:opaque('tenant'),
   registrations:['red','blue'].map(label=>({registration:opaque(`reg_${label}`),route:opaque(`route_${label}`)}))};
 const {environment,tenant} = scope;
 const instance = 'synthetic_engine';
-const engine = (expires,lease) => ({authority:opaque('engine'),lease,generation:opaque('generation'),
+const engine = (expires,lease,revision=1) => ({authority:opaque('engine'),lease,generation:opaque(`generation_${revision}`),
   instance,connection:opaque('connection'),registered:true,attested:true,expires});
-const app = (expires,lease) => ({authority:opaque('person'),lease,device:opaque('device'),session:opaque('session'),
-  member:true,role:opaque('reader'),deviceApproved:true,sessionLive:true,entitlement:1,optedIn:true,canRead:true,expires});
+const app = (expires,lease,entitlement=1) => ({authority:opaque('person'),lease,device:opaque('device'),session:opaque('session'),
+  member:true,role:opaque('reader'),deviceApproved:true,sessionLive:true,entitlement,optedIn:true,canRead:true,expires});
 const deny = () => new Response(null,{status:403});
-const protocol = leg => leg === 'app' ? 'cassist.app.v1' : 'synthetic-engine';
+const protocol = leg => leg === 'app' ? 'cassist.app.v1' : ENGINE_PROTOCOL;
+const describe = (scope,grant) => ({route:scope.route,generation:grant.generation,instance:grant.instance,
+  lease:grant.lease,expires:grant.expires});
 
 export class NativeRelay extends DurableObject {
   born = crypto.randomUUID();
@@ -39,8 +42,7 @@ export class NativeRelay extends DurableObject {
       upgradeProof:true,
       wallClock:()=>Date.now(),monotonicClock:()=>performance.now(),webSocketPair:()=>Object.values(new WebSocketPair()),
       upgradeResponse:(client,leg)=>new Response(null,{status:101,webSocket:client,
-        headers:{'Sec-WebSocket-Protocol':protocol(leg)}}),
-      encodeEngineRequest:({id,op})=>JSON.stringify({id,op}),decodeEngine:JSON.parse});
+        headers:{'Sec-WebSocket-Protocol':protocol(leg)}})});
   }
   revoke() {return this.owner.applyEntitlement({environment,tenant,revision:2,paid:false,expires:0});}
   async fetch(request) {
@@ -53,18 +55,29 @@ export class NativeRelay extends DurableObject {
     }
     const url = new URL(request.url);
     const expires = Number(url.searchParams.get('expires'));
-    let result, proofs;
+    let result, proofs, bindings;
     if (url.pathname === '/allocate' && request.method === 'POST') {
       // Entirely synthetic. Minted credentials never leave loopback; only
       // commitments from this known fixture allocation enter owner SQLite.
       const until = Date.now()+10_000;
       const pairs = await Promise.all(scope.registrations.map(r=>Promise.all(['engine','app'].map(leg=>
         syntheticProof({environment,tenant,...r},leg,1,until)))));
+      const grants = pairs.map(pair=>engine(expires,pair[0].lease));
       result = [provisionTenantRelay(this.counted,scope,Date.now(),'verified-virgin'),
         this.owner.applyEntitlement({environment,tenant,revision:1,paid:true,expires}),
         ...scope.registrations.map((r,i)=>this.owner.applyRegistration({environment,tenant,...r,revision:1,
-          engine:engine(expires,pairs[i][0].lease),apps:[app(expires,pairs[i][1].lease)]}))];
+          engine:grants[i],apps:[app(expires,pairs[i][1].lease)]}))];
       proofs = pairs.map(pair=>pair.map(p=>p.token));
+      bindings = grants.map((grant,i)=>describe(scope.registrations[i],grant));
+    } else if (url.pathname === '/replace' && request.method === 'POST') {
+      // Test-only ordered change. Uses new synthetic grants, not bearer replay.
+      const r = scope.registrations[1], until = Date.now()+10_000;
+      const pair = await Promise.all(['engine','app'].map(leg=>syntheticProof({environment,tenant,...r},leg,2,until)));
+      const grant = engine(expires,pair[0].lease,2);
+      result = [this.owner.applyEntitlement({environment,tenant,revision:3,paid:true,expires}),
+        this.owner.applyRegistration({environment,tenant,...r,revision:2,engine:grant,apps:[app(expires,pair[1].lease,3)]})];
+      proofs = [pair.map(p=>p.token)];
+      bindings = [describe(r,grant)];
     } else if (url.pathname === '/upgrade') {
       const slot = url.searchParams.get('slot'), leg = url.searchParams.get('leg');
       // Synthetic harness-only route dispatch. Not an example of trusted
@@ -81,9 +94,12 @@ export class NativeRelay extends DurableObject {
     else if (url.pathname === '/observe') result = 'observed';
     else return new Response(null,{status:404});
     const sql = this.sql.splice(0), handlers = this.handlers.splice(0);
-    return Response.json({result,born:this.born,sql,handlers,fetches:this.fetches,appDispatches:this.appDispatches,lastAlarm:this.lastAlarm,proofs});
+    return Response.json({result,born:this.born,sql,handlers,fetches:this.fetches,appDispatches:this.appDispatches,lastAlarm:this.lastAlarm,proofs,bindings});
   }
-  webSocketMessage(socket,message) {this.handlers.push('message');return this.owner.webSocketMessage(socket,message);}
+  webSocketMessage(socket,message) {
+    this.handlers.push([ctxLeg(this.ctx,socket),typeof message === 'string' ? encoder.encode(message).byteLength : message.byteLength]);
+    return this.owner.webSocketMessage(socket,message);
+  }
   webSocketClose(socket) {this.handlers.push('close');return this.owner.webSocketClose(socket);}
   webSocketError(socket) {this.handlers.push('error');return this.owner.webSocketError(socket);}
   async alarm() {
@@ -93,6 +109,9 @@ export class NativeRelay extends DurableObject {
     this.lastAlarm = {pending,tags,result:this.revoke()};
   }
 }
+
+const encoder = new TextEncoder();
+const ctxLeg = (ctx,socket) => ctx.getTags(socket)[0]?.split(':')[1] ?? 'unknown';
 
 export class NativeSql extends DurableObject {
   alarm() {throw Error('SQL test failed to clear its alarm');}
@@ -139,7 +158,7 @@ export default {fetch(request,env) {
     return new Response(null,{status:404});
   }
   if (path === '/sql' || path === '/egress') return env.SQL.getByName('native-sql').fetch(request);
-  if (['/allocate','/upgrade','/arm','/replay','/observe'].includes(path))
+  if (['/allocate','/replace','/upgrade','/arm','/replay','/observe'].includes(path))
     return env.RELAY.getByName('native-relay').fetch(request);
   return new Response(null,{status:404});
 }};

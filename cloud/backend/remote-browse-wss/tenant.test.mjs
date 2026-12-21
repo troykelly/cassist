@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createTenantRelay, provisionTenantRelay } from './tenant.mjs';
 import { syntheticProof } from './synthetic-proof.test-helper.mjs';
+import { encodeEngineResult } from './engine-wire.mjs';
 
 const id=x=>`synthetic_opaque_${x}`;
 const scope={environment:id('environment'),tenant:id('tenant'),registrations:['a','b'].map(x=>({registration:id(`reg_${x}`),route:id(`route_${x}`)}))};
@@ -47,7 +48,6 @@ function fixture({allocate=true, opaqueProof=false}={}) {
         deserializeAttachment(){return structuredClone(this.attachment);}};
       return [{server:s},s];
     },upgradeResponse:({server})=>({status:101,server}),
-    encodeEngineRequest:({id,op})=>JSON.stringify({id,op}),decodeEngine:JSON.parse,
   };
   if (allocate) assert.equal(provisionTenantRelay(storage,scope,clock.wall,'verified-virgin'),true);
   ops.length=0;
@@ -63,9 +63,7 @@ function fixture({allocate=true, opaqueProof=false}={}) {
   const open=async (...args)=>{const r=await upgrade(...args); assert.equal(r.status,101); return r.server;};
   const message=(s,m)=>owner.webSocketMessage(s,JSON.stringify(m));
   const read=(s,id)=>message(s,{type:'request',id,op:'engine.capabilities',timeoutMs:1200,body:{}});
-  const reply=(s,id)=>message(s,{type:'private-result',id,body:{engineInstance:instance,permission:'read',
-    features:{sessionControl:'available',queueEditing:'available',seek:'available',presentationEvidence:'available',graphEditing:'available'},
-    targetSetIds:[],maxSessions:1,maxQueueEntries:1,graphIds:[]}});
+  const reply=(s,id)=>owner.webSocketMessage(s,encodeEngineResult(s.attachment,id,{maxSessions:1,maxQueueEntries:1}));
   return {db,ops,sockets,reads,sends,clock,storage,paid,reg,upgrade,open,read,reply,ctx,deps,
     restart(){owner=createTenantRelay(ctx,deps);}, fail(){rejectUpdate=true;}, skipClose(x){suppressClose=x;},
     afterBurn(fn){afterBurn=fn;},

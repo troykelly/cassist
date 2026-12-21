@@ -105,25 +105,16 @@ export function encodeHello(peer, maxInFlight) {
 
 export const encodeError = (id, code) => JSON.stringify({ type: 'error', id, code });
 
-const idPattern = /^[A-Za-z0-9_-]{1,64}(?![\s\S])/;
-const featureState = /^[a-z][a-z0-9_]{0,63}(?![\s\S])/;
-const boundedIds = (list, max) => Array.isArray(list) && list.length <= max &&
-  list.every((x) => typeof x === 'string' && idPattern.test(x)) && new Set(list).size === list.length;
-const boundedInt = (n, max) => Number.isInteger(n) && n >= 1 && n <= max;
 const readFeatures = ['sessionControl', 'queueEditing', 'seek', 'presentationEvidence', 'graphEditing',
   'providerLibrary', 'libraryFacets', 'libraryLiveBrowse'];
 
 // Rebuild the one supported result. No unknown engine response fields or
 // unsupported capability claims escape this capability-only relay.
 export function encodeCapabilities(id, instance, reply) {
-  const b = reply.body;
-  if (!b || b.engineInstance !== instance || b.permission !== 'read' ||
-      !b.features || typeof b.features !== 'object' || Array.isArray(b.features) ||
-      Object.keys(b.features).length > 32 || !readFeatures.slice(0, 5).every((k) => Object.hasOwn(b.features, k)) ||
-      !Object.values(b.features).every((v) => typeof v === 'string' && featureState.test(v)) ||
-      !boundedIds(b.targetSetIds, 32) || !boundedIds(b.graphIds, 16) ||
-      !boundedInt(b.maxSessions, 32) || !boundedInt(b.maxQueueEntries, 128)) return null;
+  // The private engine codec has already validated the exact bound instance
+  // and limits. It has no representation for feature claims or resource IDs.
+  if (reply.instance !== instance) return null;
   const features = Object.fromEntries(readFeatures.map((k) => [k, 'unsupported']));
   return JSON.stringify({ type: 'result', id, body: { engineInstance: instance, permission: 'read', features,
-    targetSetIds: [], maxSessions: b.maxSessions, maxQueueEntries: b.maxQueueEntries, graphIds: [] } });
+    targetSetIds: [], maxSessions: reply.maxSessions, maxQueueEntries: reply.maxQueueEntries, graphIds: [] } });
 }
