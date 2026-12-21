@@ -192,6 +192,11 @@ provider I/O. No library snapshot or item cache is retained. Secrets and parent
 bindings protect scoped references and cursors; replacing a controller binding
 invalidates its existing view. Cursors expire within five minutes on a monotonic
 clock and the full ordered display projection must match on every continuation.
+After local authority and reference checks, impossible cursor encodings, ages
+or offsets return `cursor_expired` before competing for a provider permit. The
+offset check uses public page boundaries (32 for roots; 32, 64 or 96 for
+children), never a private account's row count. Plausible continuations still
+require provider reads and full validation, including a fresh expiry check.
 
 A scope must fit in one validated upstream response (at most 100 child rows).
 The service pages that bounded response 32 rows at a time; larger or

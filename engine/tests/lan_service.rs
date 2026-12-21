@@ -1659,13 +1659,39 @@ fn actual_provider_reads_are_scoped_bounded_and_revalidated() {
     assert_eq!(page.body["items"].as_array().unwrap().len(), 32);
     assert!(page.body["items"][0]["artworkId"].is_null());
     let cursor = page.body["nextCursor"].as_str().unwrap();
+    let calls = || upstream.calls.load(Ordering::SeqCst);
+    assert_eq!(calls(), 3);
+    assert_eq!(
+        browse(&fixture, &denied, &format!("{path}?after=x")).status,
+        404
+    );
+    assert_eq!(
+        browse(&fixture, &pair, &format!("{roots_path}?after=x")).status,
+        410
+    );
+    let mut raw = URL_SAFE_NO_PAD.decode(cursor).unwrap();
+    for start in [0u16, 31, 33, 128, u16::MAX] {
+        raw[8..10].copy_from_slice(&start.to_be_bytes());
+        let invalid = format!("{path}?after={}", URL_SAFE_NO_PAD.encode(&raw));
+        assert_eq!(browse(&fixture, &pair, &invalid).status, 410);
+    }
+    raw[8..10].copy_from_slice(&64u16.to_be_bytes());
+    let invalid = format!("{roots_path}?after={}", URL_SAFE_NO_PAD.encode(&raw));
+    assert_eq!(browse(&fixture, &pair, &invalid).status, 410);
+    raw[8..10].copy_from_slice(&32u16.to_be_bytes());
+    raw[..8].copy_from_slice(&u64::MAX.to_be_bytes());
+    let future = format!("{path}?after={}", URL_SAFE_NO_PAD.encode(&raw));
+    assert_eq!(browse(&fixture, &pair, &future).status, 410);
+    assert_eq!(calls(), 3);
     let next = format!("{path}?after={cursor}");
     let second = browse(&fixture, &pair, &next);
+    assert_eq!(calls(), 5);
     assert_eq!(second.status, 200);
     assert_eq!(second.body["items"].as_array().unwrap().len(), 1);
     assert!(second.body["nextCursor"].is_null());
     upstream.mode.store(1, Ordering::SeqCst);
     assert_eq!(browse(&fixture, &pair, &next).status, 410);
+    assert_eq!(calls(), 7);
     upstream.mode.store(2, Ordering::SeqCst);
     assert_eq!(browse(&fixture, &pair, &path).status, 503);
     let emby_provider = providers.body["providers"][1]["id"].as_str().unwrap();
@@ -1817,6 +1843,7 @@ fn app_wss_library_reads_are_scoped_without_provider_fallback() {
         )["code"],
         "cursor_expired"
     );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 7);
     upstream.mode.store(2, Ordering::SeqCst);
     assert_eq!(
         app_call(
@@ -1837,6 +1864,20 @@ fn app_wss_library_reads_are_scoped_without_provider_fallback() {
         app_call(&mut client, 11, "library.artwork", json!({}), 5000)["code"],
         "unsupported_operation"
     );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), calls);
+    for (id, op, body) in [
+        (
+            12,
+            "library.roots",
+            json!({"providerId":provider,"after":"x"}),
+        ),
+        (13, "library.children", json!({"itemId":root,"after":"x"})),
+    ] {
+        assert_eq!(
+            app_call(&mut client, id, op, body, 5000)["code"],
+            "cursor_expired"
+        );
+    }
     assert_eq!(upstream.calls.load(Ordering::SeqCst), calls);
     // Idle is passive: no refresh of provider discovery or page state.
     thread::sleep(Duration::from_millis(1100));
@@ -1972,6 +2013,13 @@ fn app_wss_abs_podcast_episodes_revalidate_exact_scope() {
         app_call(&mut client, 8, "library.children", after, 5000)["code"],
         "cursor_expired"
     );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 9);
+    let invalid = json!({"itemId":available["id"], "after":"x"});
+    assert_eq!(
+        app_call(&mut client, 9, "library.children", invalid, 5000)["code"],
+        "cursor_expired"
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 9);
     for (index, (mode, code, count)) in [
         (31, "not_found", 2),
         (33, "not_found", 2),
@@ -1988,7 +2036,7 @@ fn app_wss_abs_podcast_episodes_revalidate_exact_scope() {
         let before = upstream.calls.load(Ordering::SeqCst);
         let reply = app_call(
             &mut client,
-            9 + index as u32,
+            10 + index as u32,
             "library.children",
             body.clone(),
             5000,
@@ -2184,12 +2232,19 @@ fn app_wss_physical_music_rejects_other_socket_and_detail_locators_before_io() {
         request = json!({"itemId":album,"after":reply["body"]["nextCursor"]});
     }
     assert_eq!(ids.len(), 100);
+    let calls = upstream.calls.load(Ordering::SeqCst);
+    let invalid = json!({"itemId":album,"after":"x"});
+    assert_eq!(
+        app_call(&mut first, 23, "library.children", invalid, 5000)["code"],
+        "cursor_expired"
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), calls);
     let old_root = &roots["body"]["items"][0]["id"];
     // Three pages of other emitted rows exceed the same mixed 128-entry
     // budget, evicting the two navigation locators and early track hints.
     upstream.mode.store(9, Ordering::SeqCst);
     let mut request = json!({"itemId":old_root});
-    for id in 23..=25 {
+    for id in 24..=26 {
         let reply = app_call(&mut first, id, "library.children", request, 5000);
         assert_eq!(reply["body"]["detailItemIds"].as_array().unwrap().len(), 32);
         request = json!({"itemId":old_root,"after":reply["body"]["nextCursor"]});
@@ -2197,7 +2252,7 @@ fn app_wss_physical_music_rejects_other_socket_and_detail_locators_before_io() {
     let calls = upstream.calls.load(Ordering::SeqCst);
     let evicted = app_call(
         &mut first,
-        26,
+        27,
         "library.detail",
         json!({"itemId":first_track}),
         5000,
