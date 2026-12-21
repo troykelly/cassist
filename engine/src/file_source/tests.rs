@@ -55,6 +55,87 @@ impl Drop for Fixture {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn sealed_intake_checks_mode_every_required_seal_and_complete_extent() {
+    use nix::{
+        fcntl::{fcntl, FcntlArg, OFlag, SealFlag},
+        sys::memfd::{memfd_create, MFdFlags},
+    };
+    use std::{num::NonZeroU64, os::fd::AsRawFd, os::unix::fs::OpenOptionsExt};
+
+    const LIMIT: u64 = 128 * 1024 * 1024;
+    let required = SealFlag::F_SEAL_WRITE | SealFlag::F_SEAL_GROW | SealFlag::F_SEAL_SHRINK;
+    let cap = |bytes| NonZeroU64::new(bytes).unwrap();
+    let small = wave(2, 48_000, 2, 0);
+    let make = |bytes: &[u8], len, seals| {
+        let mut file = File::from(
+            memfd_create(
+                "synthetic",
+                MFdFlags::MFD_CLOEXEC | MFdFlags::MFD_ALLOW_SEALING,
+            )
+            .unwrap(),
+        );
+        file.write_all(bytes).unwrap();
+        file.set_len(len).unwrap();
+        fcntl(&file, FcntlArg::F_ADD_SEALS(seals)).unwrap();
+        file
+    };
+    let open = |file: &File, flags: OFlag| {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(flags.bits())
+            .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .unwrap()
+    };
+    let size = small.len() as u64;
+    let file = make(&small, size, required);
+    for denied in [open(&file, OFlag::O_PATH), file.try_clone().unwrap()] {
+        assert_eq!(
+            SealedLocalWave::from_file(denied, cap(LIMIT)).err(),
+            Some(Error::Unsupported)
+        );
+    }
+    for missing in [
+        SealFlag::F_SEAL_WRITE,
+        SealFlag::F_SEAL_GROW,
+        SealFlag::F_SEAL_SHRINK,
+    ] {
+        let mut seals = required - missing;
+        if missing == SealFlag::F_SEAL_WRITE {
+            seals |= SealFlag::F_SEAL_FUTURE_WRITE;
+        }
+        let unsealed = make(&small, size, seals);
+        assert_eq!(
+            SealedLocalWave::from_file(open(&unsealed, OFlag::empty()), cap(LIMIT)).err(),
+            Some(Error::Unsupported)
+        );
+    }
+    let (_fixture, ordinary) = Fixture::file(&small);
+    assert!(SealedLocalWave::from_file(open(&ordinary, OFlag::empty()), cap(LIMIT)).is_err());
+    let approved = SealedLocalWave::from_file(open(&file, OFlag::empty()), cap(size)).unwrap();
+    assert_eq!(approved.wave().frames(), 2);
+    drop(approved);
+    assert_eq!(
+        SealedLocalWave::from_file(open(&file, OFlag::empty()), cap(size - 1)).err(),
+        Some(Error::Unsupported)
+    );
+
+    // Exact valid RIFF/data extent, sparse payload (no 128 MiB allocation).
+    // The existing fixture has a zero-length JUNK chunk and 52-byte header.
+    let total = LIMIT + 4;
+    let mut header = small[..52].to_vec();
+    header[4..8].copy_from_slice(&u32::try_from(total - 8).unwrap().to_le_bytes());
+    header[48..52].copy_from_slice(&u32::try_from(total - 52).unwrap().to_le_bytes());
+    let large = make(&header, total, required);
+    assert_eq!(
+        SealedLocalWave::from_file(open(&large, OFlag::empty()), cap(LIMIT)).err(),
+        Some(Error::Unsupported)
+    );
+    let approved = SealedLocalWave::from_file(open(&large, OFlag::empty()), cap(total)).unwrap();
+    assert_eq!(approved.wave().frames(), (total - 52) / 4);
+}
+
 #[test]
 fn memory_decode_matches_file_without_copying_the_owned_body() {
     let mut bytes = wave(2, MEMORY_RATE, 3, 8);

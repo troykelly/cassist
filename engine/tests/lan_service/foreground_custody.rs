@@ -387,15 +387,22 @@ fn standalone_wave_custody_serves_only_the_explicit_snapshot() {
     for fd in [fs::File::open(&mutable).unwrap(), path_only] {
         Manager::start_profile(&path, &startup, false, Some(fd)).finish(false);
     }
-    for size in [0, 128 * 1024 * 1024 + 1] {
-        let writable = fs::File::from(
+    for size in [0u64, 128 * 1024 * 1024 + 4] {
+        let mut writable = fs::File::from(
             memfd_create(
                 "synthetic",
                 MFdFlags::MFD_CLOEXEC | MFdFlags::MFD_ALLOW_SEALING,
             )
             .unwrap(),
         );
-        // Sparse size only; do not allocate/copy an oversized media body.
+        // Real valid sparse PCM extent for the oversized denial; an empty
+        // file remains a separate malformed-header denial.
+        if size != 0 {
+            let mut header = WAVE[..44].to_vec();
+            header[4..8].copy_from_slice(&u32::try_from(size - 8).unwrap().to_le_bytes());
+            header[40..44].copy_from_slice(&u32::try_from(size - 44).unwrap().to_le_bytes());
+            writable.write_all(&header).unwrap();
+        }
         writable.set_len(size).unwrap();
         fcntl(&writable, FcntlArg::F_ADD_SEALS(seals)).unwrap();
         let readonly = fs::File::open(format!("/proc/self/fd/{}", writable.as_raw_fd())).unwrap();

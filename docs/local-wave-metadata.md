@@ -25,7 +25,14 @@ without printing or writing to the input. Require actual `O_RDONLY` (not
 and `F_SEAL_SHRINK`. The manager supplies a suitably sealed memfd; verification
 relies on seal semantics, not a filename or proof of `memfd_create` provenance.
 Reject mutable or ordinary files without the seals, and files larger than 128
-MiB. Parse once using the existing positional WAVE reader (at most 1,024 chunk
+MiB. A Linux `SealedLocalWave` intake owns and checks the exact file, then
+enforces the caller's explicit extent cap before positional parsing. It cannot
+be constructed from an already parsed ordinary WAVE or converted back into an
+unchecked owner. This is a stability boundary, not an authorization grant.
+The same checked intake may be used by a separately authorized engine-local
+consumer, which must enforce its own format, resource and authority constraints.
+This metadata profile continues to drop the source before runtime creation.
+Parse once using the existing positional WAVE reader (at most 1,024 chunk
 headers; no sample reads or runtime copy), accepting nonempty mono/stereo PCM16
 with a positive sample rate no greater than 192 kHz. Drop the file before
 creating the runtime or spawning the child. The only surviving asset data are
