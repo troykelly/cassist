@@ -24,6 +24,7 @@ from homeassistant.helpers import (
     entity_registry,
     frame,
     issue_registry,
+    translation,
 )
 
 DOMAIN = "cassist"
@@ -83,15 +84,18 @@ class CoreManagerTest(unittest.TestCase):
     @staticmethod
     async def make_core(config):
         hass = HomeAssistant(str(config))
-        hass.config.skip_pip = True
-        loader.async_setup(hass)
-        frame.async_setup(hass)
-        hass.config_entries = ConfigEntries(hass, {})
         try:
+            hass.config.skip_pip = True
+            loader.async_setup(hass)
+            hass.config_entries = ConfigEntries(hass, {})
+            # Match the relevant Core bootstrap prerequisites on both pins.
+            frame.async_setup(hass)
+            translation.async_setup(hass)
+            device_registry.async_setup(hass)
+            await issue_registry.async_load(hass)
             await hass.config_entries.async_initialize()
-            await device_registry.async_get(hass).async_load()
-            await entity_registry.async_get(hass).async_load()
-            await issue_registry.async_get(hass).async_load()
+            await device_registry.async_load(hass)
+            await entity_registry.async_load(hass)
         except BaseException:
             await hass.async_stop(force=True)
             raise
