@@ -54,6 +54,23 @@ retains the intent and mode; it removes the slot from private handoff.
 Retention policy must eventually remove a slot and its intent together;
 this change does not add retirement or a bulk scan.
 
+A stopped release can close as restored without dispatching a restore if
+the exact activation has a positive no-effect observation. Its native
+target remains staged. If the private selection still points at that
+release, a private repair may compare and swap to the exact retained prior
+slot, but only while that slot is the completed published baseline and the
+coordinator is idle. A first installation without a recorded prior selection
+cannot use this repair. Do not infer a prior from the channel alone.
+
+The exact last activation intent and its no-effect observation identify the
+failed operation, even across delivery leases. Repair still needs independent
+approval for the current selection and coordinator generations, the exact
+failed activation and observation, and a fresh live lease. The caller must
+maintain the service admission fence through the write. Neither publication
+nor the observation proves that the prior service is live. This repair does
+not alter release state, slot bytes, permissions, or health. A later selection
+or handoff requires its ordinary fresh authority.
+
 `0500` still permits kernel execution by the owner after the release lease
 ends. This is policy exclusion, not kernel revocation. The caller must
 protect the tree, executable bytes, loader and libraries, and exclude other

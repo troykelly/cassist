@@ -408,3 +408,96 @@ with store.delivery() as turn:
                 self.assertIsNotNone(self.observe(turn, op, state.Result.ABSENT))
             self._denied_before_authorize(turn, 'undispatched intent')
             self.assertEqual(stat.S_IMODE((self.root / new_key).stat().st_mode), 0o400)
+
+    def _terminal_no_effect(self, turn):
+        old, new, proof = self.prepare(turn)
+        self.store_selection.change(turn, proof)
+        version = self.second[0].version
+        activation = turn.next_operation(version)
+        turn.fail(version, digest(b'synthetic failure before health'))
+        self.observe(turn, activation, state.Result.QUIESCENT)
+        self.assertIsNone(turn.next_operation(version))
+        turn.finish_rollback(version)
+        return old, new, activation
+
+    def _repair_proof(self, turn, activation):
+        proof = self.proof(turn, generation=1, before=self.new, after=self.old, direction='repair')
+        return selection._RepairProof(proof, activation.key, test_state.HEX)
+
+    def test_terminal_no_effect_repair_reconstructs_fresh_lease_without_checkpoint(self):
+        with self.store.delivery() as turn:
+            old, new, activation = self._terminal_no_effect(turn)
+            stale = self._repair_proof(turn, activation)
+            before = self.store.status(self.second[0].version)
+            self.assertEqual(before.decision, 'restored')
+            self.assertEqual(self.store_selection.inspect(turn).current, self.new)
+            self._denied_before_authorize(turn, 'current delivery phase')
+            with self.assertRaisesRegex(gate.Invalid, 'rollback'):
+                self.store_selection.change(turn, replace(stale.selection, direction='rollback'))
+        snapshots = [(self.root / key).stat() for key in (old, new)]
+        with self.reopen().delivery() as turn:
+            with self.assertRaisesRegex(gate.Invalid, 'stale'):
+                self.store_selection.repair_no_effect(turn, stale)
+            fresh = self._repair_proof(turn, activation)
+            for bad in (replace(fresh, no_effect='1'*64), replace(fresh, activation_key='1'*64),
+                        replace(fresh, selection=replace(fresh.selection, after=self.new)),
+                        replace(fresh, selection=replace(fresh.selection, expires=0))):
+                with self.assertRaises(gate.Invalid):
+                    self.store_selection.repair_no_effect(turn, bad)
+            repaired = self.store_selection.repair_no_effect(turn, fresh)
+            self.assertEqual((repaired.current_key, repaired.previous_key, repaired.decision, repaired.generation,
+                              repaired.proof), (old, new, 'repair', 2, fresh.pin()))
+            self.assertEqual(self.store_selection.inspect(turn), repaired)
+            with self.assertRaisesRegex(gate.Invalid, 'CAS'):
+                self.store_selection.repair_no_effect(turn, fresh)
+            self.assertEqual(self.store.status(self.second[0].version), before)
+            self.assertEqual(self.store.current('stable').version, self.old)
+        for n, key, original in zip((1, 2), (old, new), snapshots):
+            slot = self.root / key
+            self.assertEqual(slot.read_bytes(), self.blob(n))
+            self.assertEqual((slot.stat().st_ino, slot.stat().st_mode, slot.stat().st_ctime_ns),
+                             (original.st_ino, original.st_mode, original.st_ctime_ns))
+
+    def test_terminal_no_effect_repair_refuses_new_head_and_allows_later_selection(self):
+        with self.store.delivery() as turn:
+            _, _, activation = self._terminal_no_effect(turn)
+            failed = self.release(3)
+            self.admit(turn, failed)
+            with self.assertRaisesRegex(gate.Invalid, 'idle coordinator'):
+                self.store_selection.repair_no_effect(turn, self._repair_proof(turn, activation))
+            turn.fail(failed[0].version, digest(b'synthetic failure before stage'))
+            turn.finish_rollback(failed[0].version)
+            self.store_selection.repair_no_effect(turn, self._repair_proof(turn, activation))
+            successor = self.release(4)
+            key = self.stage(turn, successor)
+            while (op := turn.next_operation(successor[0].version)).phase != 'activate':
+                self.observe(turn, op, state.Result.MATCH)
+            proof = self.proof(turn, generation=2, before=self.old, after=str(successor[0].version), direction='select')
+            self.assertEqual(self.store_selection.change(turn, proof).current_key, key)
+
+    def test_terminal_no_effect_repair_requires_an_independently_selected_prior(self):
+        with self.store.delivery() as turn:
+            proof = self.proof(turn, generation=0, before=self.new, after=self.old, direction='repair')
+            with self.assertRaisesRegex(gate.Invalid, 'storage missing'):
+                self.store_selection.repair_no_effect(turn, selection._RepairProof(proof, '1'*64, test_state.HEX))
+            old = self.provision(turn)
+            proof = self.proof(turn, generation=0, before=self.old, after=self.new, direction='repair')
+            with self.assertRaisesRegex(gate.Invalid, 'CAS'):
+                self.store_selection.repair_no_effect(turn, selection._RepairProof(proof, '1'*64, test_state.HEX))
+            self.assertEqual(self.store_selection.inspect(turn).current_key, old)
+            self.assertEqual(self.store.current('stable').version, self.old)
+
+    def test_terminal_no_effect_repair_does_not_substitute_for_observed_restore(self):
+        with self.store.delivery() as turn:
+            _, new, proof = self.prepare(turn)
+            self.store_selection.change(turn, proof)
+            version = self.second[0].version
+            activation = turn.next_operation(version)
+            self.observe(turn, activation, state.Result.UNHEALTHY)
+            restore = turn.next_operation(version)
+            self.assertEqual(restore.phase, 'restore')
+            self.observe(turn, restore, state.Result.MATCH)
+            turn.finish_rollback(version)
+            with self.assertRaisesRegex(gate.Invalid, 'terminal staged activation'):
+                self.store_selection.repair_no_effect(turn, self._repair_proof(turn, activation))
+            self.assertEqual(self.store_selection.inspect(turn).current_key, new)

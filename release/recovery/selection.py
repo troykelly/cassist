@@ -60,6 +60,18 @@ class _Proof:
 
 
 @dataclass(frozen=True, slots=True)
+class _RepairProof:
+    """Fresh repair authorization bound to the failed activation's no-effect receipt."""
+
+    selection: _Proof
+    activation_key: str
+    no_effect: str
+
+    def pin(self):
+        return gate.sha(f'native-no-effect-v1:{self.selection.pin()}:{self.activation_key}:{self.no_effect}'.encode('ascii'))
+
+
+@dataclass(frozen=True, slots=True)
 class _Record:
     root: str
     target: str
@@ -203,7 +215,7 @@ class _Selection:
         result = _Record(*rows[0][1:])
         _require(result.root == local.identity() and result.authority == _authority(turn) and result.target in native.TARGETS and
                  result.channel in gate.ENVIRONMENTS and type(result.generation) is int and 0 <= result.generation < (1 << 63)-1 and
-                 result.decision in ('initial', 'select', 'rollback') and _digest(result.proof), 'invalid selection binding')
+                 result.decision in ('initial', 'select', 'rollback', 'repair') and _digest(result.proof), 'invalid selection binding')
         for version in (result.current, result.previous):
             if version is not None:
                 _require(isinstance(version, str) and len(version) <= 80 and Version.parse(version).channel == result.channel,
@@ -264,6 +276,61 @@ class _Selection:
                     _require(request.key == key, 'selection slot binding changed')
             return rec
 
+    def repair_no_effect(self, turn, approval):
+        """Repoint the private record after terminal, positively unexposed activation.
+
+        The old audit belongs to the immutable activation, not this delivery
+        lease. The trusted caller must independently authorize the exact repair
+        under a fresh lease and fence; neither the audit nor published baseline
+        proves any service is running, healthy or safe to launch.
+        """
+        from .eligibility import _verify_retained
+
+        _require(type(approval) is _RepairProof and type(approval.selection) is _Proof and
+                 _digest(approval.activation_key) and _digest(approval.no_effect) and approval.no_effect != '0'*64,
+                 'expected independent no-effect repair proof')
+        proof = approval.selection
+        with self._open(turn, expires=proof.expires) as (local, db), turn._store._transaction('ro') as coordinator:
+            state._require_no_admission(coordinator)
+            rec = self._record(db, local, turn)
+            _require(rec.decision == 'select' and rec.previous is not None and
+                     proof.before == rec.current and proof.after == rec.previous, 'no-effect repair CAS mismatch')
+            self._proof(proof, turn=turn, local=local, coordinator=coordinator, target=rec.target, channel=rec.channel,
+                        generation=rec.generation, before=rec.current, after=rec.previous, direction='repair')
+            _require(turn.recovery_head() is None, 'no-effect repair requires an idle coordinator')
+            seq, failed, decision, forward = _slot(coordinator, local, rec.current, rec.target, rec.channel,
+                                                   verify=_verify_retained)
+            activation = state._operation(coordinator, seq, failed.operation.binding, rec.target, 'activate')
+            target_state = coordinator.execute('SELECT state FROM targets WHERE release=? AND name=?',
+                                               (seq, rec.target)).fetchone()
+            _require(decision == 'restored' and not forward and not activation.target.irreversible and
+                     target_state == ('staged',) and failed.key == rec.current_key and
+                     activation.key == approval.activation_key, 'no-effect repair requires a terminal staged activation')
+            # Audit is history, not authority. Bind the last observation to the
+            # last exact activation intent of this immutable release and target.
+            intent = coordinator.execute("SELECT max(seq) FROM audit WHERE release=? AND target=? "
+                                         "AND phase='activate' AND event='intent'", (seq, rec.target)).fetchone()[0]
+            witness = coordinator.execute("SELECT event, evidence_sha256 FROM audit WHERE release=? AND target=? "
+                                          "AND phase='activate' AND seq>? ORDER BY seq DESC LIMIT 1",
+                                          (seq, rec.target, intent)).fetchone()
+            exposure = coordinator.execute("SELECT 1 FROM audit WHERE release=? AND target=? AND "
+                                           "((phase='activate' AND event IN ('match', 'unhealthy')) OR phase='restore') LIMIT 1",
+                                           (seq, rec.target)).fetchone()
+            _require(intent is not None and witness == (state.Result.QUIESCENT.value, approval.no_effect) and
+                     exposure is None, 'no-effect repair lacks exact activation quiescence')
+            _, retained, prior_decision, _ = _slot(coordinator, local, rec.previous, rec.target, rec.channel,
+                                                   verify=_verify_retained)
+            _require(prior_decision == 'complete' and retained.key == rec.previous_key and
+                     turn._store.current(rec.channel) == retained.operation.binding,
+                     'no-effect repair requires exact published prior slot')
+            return self._swap(db, local, turn, retained, proof, approval.pin())
+
+    def _swap(self, db, local, turn, request, proof, pin):
+        db.execute('UPDATE selection SET generation=generation+1,previous=current,previous_key=current_key,'
+                   'current=?,current_key=?,decision=?,proof=? WHERE singleton=1',
+                   (proof.after, request.key, proof.direction, pin))
+        return self._record(db, local, turn)
+
     def change(self, turn, proof):
         from .eligibility import _verify_retained
 
@@ -289,7 +356,4 @@ class _Selection:
                          'selection requires newer current activation intent')
             self._proof(proof, turn=turn, local=local, coordinator=coordinator, target=rec.target, channel=rec.channel,
                         generation=rec.generation, before=rec.current, after=proof.after, direction=proof.direction)
-            db.execute('UPDATE selection SET generation=generation+1,previous=current,previous_key=current_key,'
-                       'current=?,current_key=?,decision=?,proof=? WHERE singleton=1',
-                       (proof.after, new_request.key, proof.direction, proof.pin()))
-            return self._record(db, local, turn)
+            return self._swap(db, local, turn, new_request, proof, proof.pin())
