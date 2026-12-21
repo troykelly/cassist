@@ -18,14 +18,16 @@ fn label(value: Option<&str>) -> Result<(), Error> {
 
 #[derive(Deserialize)]
 struct Libraries {
+    #[serde(deserialize_with = "library_rows")]
     libraries: Vec<Library>,
+}
+
+fn library_rows<'de, D: de::Deserializer<'de>>(d: D) -> Result<Vec<Library>, D::Error> {
+    BoundedRows::new(MAX_LIBRARIES, "library row limit").deserialize(d)
 }
 
 pub(super) fn libraries(body: &[u8]) -> Result<Vec<Library>, Error> {
     let Libraries { libraries } = decode(body)?;
-    if libraries.len() > MAX_LIBRARIES {
-        return Err(Error::Malformed);
-    }
     let mut ids = HashSet::with_capacity(libraries.len());
     for library in &libraries {
         label(Some(&library.name))?;
@@ -77,28 +79,41 @@ struct PageWire {
 #[serde(transparent)]
 struct PageNumber(#[serde(deserialize_with = "page_value")] u32);
 
-// The trusted request limit, not the response's echoed limit or a size hint,
-// bounds the number of SummaryItem models that the decoder can construct.
-struct ItemRows(usize);
+// Only a trusted local bound determines how many models are constructed.
+struct BoundedRows<T> {
+    limit: usize,
+    overflow: &'static str,
+    row: std::marker::PhantomData<T>,
+}
 
-impl<'de> DeserializeSeed<'de> for ItemRows {
-    type Value = Vec<SummaryItem>;
+impl<T> BoundedRows<T> {
+    fn new(limit: usize, overflow: &'static str) -> Self {
+        Self {
+            limit,
+            overflow,
+            row: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for BoundedRows<T> {
+    type Value = Vec<T>;
 
     fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
         d.deserialize_seq(self)
     }
 }
 
-impl<'de> Visitor<'de> for ItemRows {
-    type Value = Vec<SummaryItem>;
+impl<'de, T: Deserialize<'de>> Visitor<'de> for BoundedRows<T> {
+    type Value = Vec<T>;
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "at most {} item rows", self.0)
+        write!(f, "at most {} rows", self.limit)
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut items = Vec::new();
-        while items.len() < self.0 {
+        while items.len() < self.limit {
             match seq.next_element()? {
                 Some(item) => items.push(item),
                 None => return Ok(items),
@@ -106,17 +121,17 @@ impl<'de> Visitor<'de> for ItemRows {
         }
         // Detect an additional element without constructing its model or
         // walking its contents. An in-bounds sequence must end normally.
-        let _ = seq.next_element_seed(RejectItem)?;
+        let _ = seq.next_element_seed(RejectRow(self.overflow))?;
         Ok(items)
     }
 }
 
-struct RejectItem;
-impl<'de> DeserializeSeed<'de> for RejectItem {
+struct RejectRow(&'static str);
+impl<'de> DeserializeSeed<'de> for RejectRow {
     type Value = ();
 
     fn deserialize<D: de::Deserializer<'de>>(self, _: D) -> Result<(), D::Error> {
-        Err(de::Error::custom("item row limit"))
+        Err(de::Error::custom(self.0))
     }
 }
 
@@ -155,7 +170,8 @@ impl<'de> Visitor<'de> for ItemPage {
                     if results.is_some() {
                         return Err(de::Error::duplicate_field("results"));
                     }
-                    results = Some(map.next_value_seed(ItemRows(self.0))?);
+                    results =
+                        Some(map.next_value_seed(BoundedRows::new(self.0, "item row limit"))?);
                 }
                 Field::Total => {
                     if total.is_some() {
@@ -193,7 +209,7 @@ impl<'de> Visitor<'de> for ItemPage {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<PageWire, A::Error> {
         Ok(PageWire {
             results: seq
-                .next_element_seed(ItemRows(self.0))?
+                .next_element_seed(BoundedRows::new(self.0, "item row limit"))?
                 .ok_or_else(|| de::Error::invalid_length(0, &self))?,
             total: seq
                 .next_element()?
@@ -256,6 +272,47 @@ pub(super) fn page(body: &[u8], library: &Id, page: u32, limit: u32) -> Result<P
         total: wire.total,
         next_page: (offset + expected < u64::from(wire.total)).then(|| page + 1),
     })
+}
+
+#[cfg(test)]
+mod library_rows_tests {
+    use super::*;
+
+    #[test]
+    fn discovery_rejects_excess_before_deserializing_extra_library() {
+        let rows = (0..MAX_LIBRARIES)
+            .rev()
+            .map(|i| format!(r#"{{"id":"root-{i}","name":"Stories","mediaType":"book"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let body = format!(r#"{{"libraries":[{rows}],"ignored":{{"a":[null]}}}}"#);
+        let roots = libraries(body.as_bytes()).unwrap();
+        assert_eq!(roots.len(), MAX_LIBRARIES);
+        for (i, root) in roots.iter().rev().enumerate() {
+            assert_eq!(root.id.as_str(), format!("root-{i}"));
+        }
+        let extra = format!(r#"{{"libraries":[{rows},{{"id":"#);
+        let error = serde_json::from_slice::<Libraries>(extra.as_bytes())
+            .err()
+            .unwrap();
+        assert!(error.to_string().starts_with("library row limit"));
+        assert_eq!(libraries(extra.as_bytes()).err(), Some(Error::Malformed));
+        for raw in [
+            format!("{body} true"),
+            format!(r#"{{"libraries":[{rows}],"ignored":{{"a":}}}}"#),
+            format!(r#"{{"libraries":[{rows}],"libraries":[]}}"#),
+            format!(r#"{{"libraries":[{rows},]}}"#),
+            body.replace("root-255", "root-254"),
+            body.replacen("Stories", &"x".repeat(MAX_LABEL_BYTES + 1), 1),
+            r#"{"ignored":[]}"#.into(),
+        ] {
+            assert_eq!(libraries(raw.as_bytes()).err(), Some(Error::Malformed));
+        }
+        assert_eq!(
+            libraries(format!("[[{rows}]]").as_bytes()).unwrap().len(),
+            MAX_LIBRARIES
+        );
+    }
 }
 
 #[cfg(test)]

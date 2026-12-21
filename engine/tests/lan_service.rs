@@ -1424,6 +1424,8 @@ const ABS_ITEM_EXCESS: usize = 45;
 const ABS_ITEM_FOREIGN_LIBRARY: usize = 46;
 const ABS_ITEM_DUPLICATE: usize = 47;
 const ABS_ITEM_WRONG_MEDIA: usize = 48;
+const ABS_ROOT_EXACT_CAP: usize = 49;
+const ABS_ROOT_INVALID_EXTRA: usize = 50;
 const ABS_INVALID_ITEM_MODES: [usize; 4] = [
     ABS_ITEM_EXCESS,
     ABS_ITEM_FOREIGN_LIBRARY,
@@ -1478,7 +1480,21 @@ async fn answer_provider(
     let body = match url.path() {
         "/abs/api/libraries" | "/api/libraries" => {
             assert!(url.query().is_none());
-            if mode >= 30 && !ABS_INVALID_ITEM_MODES.contains(&mode) {
+            if matches!(mode, ABS_ROOT_EXACT_CAP | ABS_ROOT_INVALID_EXTRA) {
+                let mut rows: Vec<_> = (0..254)
+                    .map(|i| json!({"id":format!("private-root-{i}"),"name":"Private fixture","mediaType":"book"}))
+                    .collect();
+                // Keep one eligible row at the cap, after all the unallowlisted rows.
+                rows.insert(
+                    0,
+                    json!({"id":"abs-sibling","name":"First by provider","mediaType":"podcast"}),
+                );
+                rows.push(json!({"id":"abs-root","name":"Last by provider","mediaType":"book"}));
+                if mode == ABS_ROOT_INVALID_EXTRA {
+                    rows.push(json!({"id":false,"name":"x".repeat(8192),"mediaType":"book"}));
+                }
+                json!({"libraries":rows})
+            } else if mode >= 30 && !ABS_INVALID_ITEM_MODES.contains(&mode) {
                 json!({"libraries":[{"id":"abs-podcasts","name":"Synthetic podcasts","mediaType":if mode==37 {"book"} else {"podcast"}},{"id":"abs-sibling","name":"Sibling podcasts","mediaType":"podcast"}]})
             } else {
                 json!({"libraries":[{"id":"abs-root","name":"Fiction","mediaType":"book"},{"id":"abs-hidden","name":"Hidden","mediaType":"book"}]})
@@ -1957,6 +1973,79 @@ fn app_send(client: &mut AppClient, id: u32, op: &str, body: Value, timeout_ms: 
 fn app_call(client: &mut AppClient, id: u32, op: &str, body: Value, timeout_ms: u32) -> Value {
     app_send(client, id, op, body, timeout_ms);
     app_read(client)
+}
+
+#[test]
+fn abs_root_discovery_enforces_provider_cap_on_both_transports() {
+    let (upstream, catalog) = provider_fixture();
+    let fixture = setup_with_catalogs("127.0.0.1", "127.0.0.1:0", None, Some(catalog));
+    let pair = session_pair(&fixture, library_acl());
+    let denied = session_pair(&fixture, acl());
+    let providers = browse(&fixture, &pair, "/v1/providers");
+    let provider = providers.body["providers"][0]["id"].as_str().unwrap();
+    let path = format!("/v1/providers/{provider}/libraries");
+    let mut client = app_connect(&fixture, &pair["accessToken"]);
+    app_read(&mut client);
+    let providers = app_call(&mut client, 1, "library.providers", json!({}), 5000);
+    let provider = &providers["body"]["providers"][0]["id"];
+    let mut other = app_connect(&fixture, &denied["accessToken"]);
+    app_read(&mut other);
+
+    upstream
+        .mode
+        .store(ABS_ROOT_INVALID_EXTRA, Ordering::SeqCst);
+    let calls = || upstream.calls.load(Ordering::SeqCst);
+    let before = calls();
+    assert_eq!(browse(&fixture, &denied, &path).status, 404);
+    let denied = app_call(
+        &mut other,
+        1,
+        "library.roots",
+        json!({"providerId":provider}),
+        5000,
+    );
+    assert_eq!(denied["code"], "not_found");
+    assert_eq!(calls(), before);
+    let response = browse(&fixture, &pair, &path);
+    assert_eq!(response.status, 503);
+    assert!(response.body.get("items").is_none());
+    assert_eq!(calls(), before + 1);
+    let reply = app_call(
+        &mut client,
+        2,
+        "library.roots",
+        json!({"providerId":provider}),
+        5000,
+    );
+    assert_eq!(reply["code"], "unavailable");
+    assert!(reply.get("body").is_none());
+    assert_eq!(calls(), before + 2);
+
+    upstream.mode.store(ABS_ROOT_EXACT_CAP, Ordering::SeqCst);
+    let verify = |body: &Value| {
+        let roots = body["items"].as_array().unwrap();
+        assert_eq!(roots.len(), 2);
+        assert!(roots
+            .iter()
+            .any(|root| root["title"] == "First by provider"));
+        assert!(roots.iter().any(|root| root["title"] == "Last by provider"));
+        assert!(roots[0]["id"].as_str().unwrap() < roots[1]["id"].as_str().unwrap());
+        assert_eq!(body.get("nextCursor"), Some(&Value::Null));
+    };
+    let response = browse(&fixture, &pair, &path);
+    assert_eq!(response.status, 200);
+    verify(&response.body);
+    assert_eq!(calls(), before + 3);
+    let reply = app_call(
+        &mut client,
+        3,
+        "library.roots",
+        json!({"providerId":provider}),
+        5000,
+    );
+    assert_eq!(reply["type"], "result");
+    verify(&reply["body"]);
+    assert_eq!(calls(), before + 4);
 }
 
 #[test]
