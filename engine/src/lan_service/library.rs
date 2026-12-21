@@ -144,11 +144,10 @@ impl LibraryAccount {
                                 abs::MediaType::Podcast => "podcast",
                                 abs::MediaType::Other => "other",
                             },
-                            title: item.title.filter(|title| {
-                                !nested
-                                    || item.media_type != abs::MediaType::Podcast
-                                    || !title.contains(root.id.as_str())
-                            }),
+                            // The enclosing provider library ID is private on
+                            // both transports, regardless of item kind or
+                            // whether nested navigation is negotiated.
+                            title: item.title.filter(|title| !title.contains(root.id.as_str())),
                             duration: None,
                             children: if navigation.is_some() {
                                 "available"
