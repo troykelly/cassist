@@ -28,7 +28,8 @@ socket2 = { version = "0.6.7", features = ["all"] }
 subtle = "=2.6.1"
 tokio = { version = "=1.54.2", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
-tokio-tungstenite = { version = "=0.30.0", default-features = false }
+# Use the standard RFC 6455 handshake over an explicitly authenticated stream.
+tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
 url = "2.5.9"
 x509-parser = "=0.18.1"
 zeroize = "=1.8.2"
