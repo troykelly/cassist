@@ -27,6 +27,7 @@ use tokio::{
 mod custody;
 
 pub(crate) use custody::run as run_custody;
+pub(crate) use custody::run_local_wave;
 
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()

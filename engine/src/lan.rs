@@ -211,6 +211,7 @@ pub struct AccessList {
     graphs: Vec<Box<str>>,
     graph_edits: Vec<Box<str>>,
     library_accounts: Vec<Box<str>>,
+    local_wave: Option<[u8; 16]>,
 }
 impl AccessList {
     pub fn new(
@@ -225,6 +226,7 @@ impl AccessList {
             graphs: ids(graphs, 16)?,
             graph_edits: ids(graph_edits, 16)?,
             library_accounts: Vec::new(),
+            local_wave: None,
         };
         if !result
             .graph_edits
@@ -241,6 +243,15 @@ impl AccessList {
     pub fn with_library_accounts(mut self, accounts: &[&str]) -> Result<Self, InvalidScope> {
         self.library_accounts = ids(accounts, 16)?;
         Ok(self)
+    }
+
+    /// The sole immutable local WAV slot on this service instance. No other
+    /// resource scopes are granted, and no alias is supplied by a request.
+    pub(crate) fn for_local_wave(instance: [u8; 16]) -> Self {
+        Self {
+            local_wave: Some(instance),
+            ..Self::new(&[], &[], &[], &[]).expect("empty ACL")
+        }
     }
     fn visible(&self, scope: Scope<'_>) -> bool {
         scope.targets.iter().all(|id| includes(&self.targets, id))
@@ -910,6 +921,43 @@ impl Drop for LanAuthority {
     }
 }
 
+#[test]
+fn local_wave_requires_exact_read_and_dies_with_redeemed_grant() {
+    let now = ClockSample::now().unwrap();
+    let mut authority = LanAuthority::start(now).unwrap();
+    let instance = [1; 16];
+    let nonce = Secret::from_raw(&[7; 32]);
+    for (permission, acl, allowed) in [
+        (Permission::Read, AccessList::for_local_wave(instance), true),
+        (
+            Permission::Control,
+            AccessList::for_local_wave(instance),
+            false,
+        ),
+        (Permission::Read, AccessList::for_local_wave([2; 16]), false),
+        (
+            Permission::Read,
+            AccessList::new(&[], &[], &[], &[])
+                .unwrap()
+                .with_library_accounts(&["local-wave"])
+                .unwrap(),
+            false,
+        ),
+    ] {
+        let grant = authority.issue(now, permission, acl).unwrap();
+        let receipt = authority.redeem(now, &grant.secret, &nonce).unwrap();
+        assert_eq!(
+            authority
+                .authenticate(now, &receipt.access_token)
+                .unwrap()
+                .local_wave(instance),
+            allowed
+        );
+        assert!(authority.revoke_grant_immediately(grant.id));
+        assert!(authority.authenticate(now, &receipt.access_token).is_err());
+    }
+}
+
 impl Authenticated<'_> {
     /// No stream can publish before this exact precommit reservation has
     /// transferred to resource ownership. Credential expiry applies only
@@ -995,6 +1043,10 @@ impl Authenticated<'_> {
 
     pub(crate) fn library_account(&self, alias: &str) -> bool {
         includes(&self.0.acl.library_accounts, alias)
+    }
+
+    pub(crate) fn local_wave(&self, instance: [u8; 16]) -> bool {
+        self.0.permission == Permission::Read && self.0.acl.local_wave == Some(instance)
     }
 
     pub(crate) fn binding_revision(&self) -> u64 {

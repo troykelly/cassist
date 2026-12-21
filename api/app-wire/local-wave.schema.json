@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.cassist.invalid/api/app-wire/local-wave.schema.json",
+  "title": "Cassist direct local WAVE metadata v1 payloads",
+  "$defs": {
+    "request": {
+      "type": "object",
+      "additionalProperties": false
+    },
+    "result": {
+      "type": "object",
+      "required": ["channels", "sampleRateHz", "frameCount"],
+      "properties": {
+        "channels": {"type": "integer", "minimum": 1, "maximum": 2},
+        "sampleRateHz": {"type": "integer", "minimum": 1, "maximum": 192000},
+        "frameCount": {"type": "integer", "minimum": 1, "maximum": 67108864}
+      },
+      "additionalProperties": false,
+      "if": {"required": ["channels"], "properties": {"channels": {"const": 2}}},
+      "then": {"properties": {"frameCount": {"maximum": 33554432}}}
+    }
+  }
+}

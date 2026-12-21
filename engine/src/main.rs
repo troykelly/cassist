@@ -34,6 +34,18 @@ fn main() -> std::process::ExitCode {
                         _ => Err(std::io::ErrorKind::InvalidInput.into()),
                     }
                 }
+                Some(mode) if mode == "--supervise-local-wave-read" => {
+                    match (args.next(), args.next()) {
+                        (Some(path), None) => {
+                            supervisor_entry::run_local_wave(std::path::Path::new(&path))
+                        }
+                        _ => Err(std::io::ErrorKind::InvalidInput.into()),
+                    }
+                }
+                Some(mode) if mode == "--foreground-local-wave-read" => match args.next() {
+                    None => foreground::run_local_wave(),
+                    Some(_) => Err(std::io::ErrorKind::InvalidInput.into()),
+                },
                 Some(mode) if mode == "--prepare-activation" => activation_prepare::run(args),
                 None => foreground::run(),
                 _ => Err(std::io::ErrorKind::InvalidInput.into()),

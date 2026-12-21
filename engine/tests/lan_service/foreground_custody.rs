@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Synthetic authorized owner, using the real outer and inner executable.
 use super::*;
+use crate::app_connect_headers_with_wave;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use nix::{
     sys::signal::{kill, Signal},
@@ -175,6 +176,14 @@ impl Drop for Manager {
 }
 impl Manager {
     fn start(path: &std::path::Path, queued: &[u8], stray: bool) -> Self {
+        Self::start_profile(path, queued, stray, None)
+    }
+    fn start_profile(
+        path: &std::path::Path,
+        queued: &[u8],
+        stray: bool,
+        source: Option<fs::File>,
+    ) -> Self {
         // Same trusted single-thread exec preparation as the legacy fixture,
         // but no prep counters on stdout: custody must not write there at all.
         const EXEC: &str = r#"
@@ -190,7 +199,8 @@ try:
         signal.signal(sig, signal.SIG_DFL)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, signals)
     if sys.argv[3] == 'stray': os.dup2(2, 3, inheritable=True)
-    os.execve(sys.argv[1], [sys.argv[1], '--supervise-read-custody', sys.argv[2]], {})
+    if sys.argv[4] == '--supervise-local-wave-read': os.dup2(1, 2, inheritable=True)
+    os.execve(sys.argv[1], [sys.argv[1], sys.argv[4], sys.argv[2]], {})
 except BaseException:
     os._exit(125)
 "#;
@@ -203,6 +213,11 @@ except BaseException:
             .unwrap();
         socket.write_all(queued).unwrap();
         let fd: OwnedFd = input.into();
+        let mode = if source.is_some() {
+            "--supervise-local-wave-read"
+        } else {
+            "--supervise-read-custody"
+        };
         let process = spawn_fixture(
             Command::new("/usr/bin/python3")
                 .env_clear()
@@ -216,8 +231,9 @@ except BaseException:
                 ])
                 .arg(path)
                 .arg(if stray { "stray" } else { "clean" })
+                .arg(mode)
                 .stdin(Stdio::from(fd))
-                .stdout(Stdio::piped())
+                .stdout(source.map_or_else(Stdio::piped, Stdio::from))
                 .stderr(Stdio::piped()),
         )
         .unwrap();
@@ -243,8 +259,11 @@ except BaseException:
         reply
     }
     fn ready(&mut self) -> Zeroizing<Vec<u8>> {
+        self.ready_code(0x80)
+    }
+    fn ready_code(&mut self, code: u8) -> Zeroizing<Vec<u8>> {
         let reply = self.receive();
-        assert!(reply.len() == 33 && reply[0] == 0x80);
+        assert!(reply.len() == 33 && reply[0] == code);
         self.engine = Some(self.child());
         Zeroizing::new(reply[1..].to_vec())
     }
@@ -273,15 +292,201 @@ except BaseException:
         );
         // Nonblocking diagnostic checks avoid hanging on any leaked writer.
         use nix::fcntl::{fcntl, FcntlArg, OFlag};
-        let stdout = self.process.0.stdout.as_mut().unwrap();
-        let flags = OFlag::from_bits_truncate(fcntl(stdout.as_fd(), FcntlArg::F_GETFL).unwrap());
-        fcntl(stdout.as_fd(), FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).unwrap();
-        assert_eq!(stdout.read(&mut [0]).unwrap(), 0);
+        if let Some(stdout) = self.process.0.stdout.as_mut() {
+            let flags =
+                OFlag::from_bits_truncate(fcntl(stdout.as_fd(), FcntlArg::F_GETFL).unwrap());
+            fcntl(stdout.as_fd(), FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).unwrap();
+            assert_eq!(stdout.read(&mut [0]).unwrap(), 0);
+        }
         let stderr = self.process.0.stderr.as_mut().unwrap();
         let flags = OFlag::from_bits_truncate(fcntl(stderr.as_fd(), FcntlArg::F_GETFL).unwrap());
         fcntl(stderr.as_fd(), FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).unwrap();
         assert_eq!(stderr.read(&mut [0]).unwrap(), 0);
     }
+}
+
+#[test]
+fn standalone_wave_custody_serves_only_the_explicit_snapshot() {
+    use nix::{
+        fcntl::{fcntl, FcntlArg, SealFlag},
+        sys::memfd::{memfd_create, MFdFlags},
+    };
+    use std::{
+        io::{Seek, SeekFrom},
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+
+    // Two stereo frames, PCM16, with an exact RIFF container extent.
+    const WAVE: &[u8] = b"RIFF\x2c\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x80\xbb\0\0\0\xee\x02\0\x04\0\x10\0data\x08\0\0\0\0\0\0\0\0\0\0\0";
+    fn source(seals: SealFlag, read_only: bool, malformed: bool) -> fs::File {
+        let mut write = fs::File::from(
+            memfd_create(
+                "synthetic",
+                MFdFlags::MFD_CLOEXEC | MFdFlags::MFD_ALLOW_SEALING,
+            )
+            .unwrap(),
+        );
+        write
+            .write_all(if malformed { &WAVE[..43] } else { WAVE })
+            .unwrap();
+        fcntl(&write, FcntlArg::F_ADD_SEALS(seals)).unwrap();
+        let mut inherited = if read_only {
+            fs::File::open(format!("/proc/self/fd/{}", write.as_raw_fd())).unwrap()
+        } else {
+            write
+        };
+        inherited.seek(SeekFrom::End(0)).unwrap();
+        inherited
+    }
+
+    let dir = Scratch::new();
+    let path = dir.0.join("public.casl");
+    let reservation = reserve();
+    let address = reservation.local_addr().unwrap();
+    let origin = format!("https://{address}");
+    let (leaf, key) = keypair("127.0.0.1");
+    let key = Zeroizing::new(key);
+    let pin = leaf_pin(&leaf);
+    fs::write(
+        &path,
+        activation_manifest(
+            address.to_string().as_bytes(),
+            origin.as_bytes(),
+            &leaf,
+            &URL_SAFE_NO_PAD.decode(&pin).unwrap(),
+        ),
+    )
+    .unwrap();
+    let mut startup = Zeroizing::new(Vec::with_capacity(3 + key.secret_der().len()));
+    startup.extend_from_slice(&((1 + key.secret_der().len()) as u16).to_be_bytes());
+    startup.push(3);
+    startup.extend_from_slice(key.secret_der());
+    let seals = SealFlag::F_SEAL_WRITE | SealFlag::F_SEAL_GROW | SealFlag::F_SEAL_SHRINK;
+    let port = reservation.release();
+    for (seals, read_only, malformed, stray) in [
+        (SealFlag::F_SEAL_GROW, true, false, false),
+        (seals, false, false, false),
+        (seals, true, true, false),
+        (seals, true, false, true),
+    ] {
+        Manager::start_profile(
+            &path,
+            &startup,
+            stray,
+            Some(source(seals, read_only, malformed)),
+        )
+        .finish(false);
+    }
+    let mutable = dir.0.join("ordinary");
+    fs::write(&mutable, WAVE).unwrap();
+    let path_only = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::fcntl::OFlag::O_PATH.bits())
+        .open(&mutable)
+        .unwrap();
+    for fd in [fs::File::open(&mutable).unwrap(), path_only] {
+        Manager::start_profile(&path, &startup, false, Some(fd)).finish(false);
+    }
+    for size in [0, 128 * 1024 * 1024 + 1] {
+        let writable = fs::File::from(
+            memfd_create(
+                "synthetic",
+                MFdFlags::MFD_CLOEXEC | MFdFlags::MFD_ALLOW_SEALING,
+            )
+            .unwrap(),
+        );
+        // Sparse size only; do not allocate/copy an oversized media body.
+        writable.set_len(size).unwrap();
+        fcntl(&writable, FcntlArg::F_ADD_SEALS(seals)).unwrap();
+        let readonly = fs::File::open(format!("/proc/self/fd/{}", writable.as_raw_fd())).unwrap();
+        drop(writable);
+        Manager::start_profile(&path, &startup, false, Some(readonly)).finish(false);
+    }
+    // A valid descriptor still cannot turn the ordinary custody credential
+    // grammar into the new mode, or invoke the old issue operation.
+    startup[2] = 1;
+    Manager::start_profile(&path, &startup, false, Some(source(seals, true, false))).finish(false);
+    startup[2] = 3;
+
+    let mut owner =
+        Manager::start_profile(&path, &startup, false, Some(source(seals, true, false)));
+    let ready = owner.ready_code(0x90);
+    owner.send(1, &ready);
+    owner.finish(false);
+
+    let mut owner =
+        Manager::start_profile(&path, &startup, false, Some(source(seals, true, false)));
+    let _ready = owner.ready_code(0x90);
+    owner.socket.shutdown(Shutdown::Write).unwrap();
+    owner.finish(false);
+
+    let mut owner =
+        Manager::start_profile(&path, &startup, false, Some(source(seals, true, false)));
+    let ready = owner.ready_code(0x90);
+    owner.send(5, &ready);
+    let issued = owner.receive();
+    assert!(issued.len() > 33 && issued[0] == 0x91);
+    owner.socket.shutdown(Shutdown::Write).unwrap();
+    owner.finish(false);
+
+    let fd = source(seals, true, false);
+    let metadata = fd.metadata().unwrap();
+    let source_identity = (metadata.dev(), metadata.ino());
+    let mut owner = Manager::start_profile(&path, &startup, false, Some(fd));
+    let ready = owner.ready_code(0x90);
+    for fd in [1, 2] {
+        assert_eq!(
+            fs::read_link(format!("/proc/{}/fd/{fd}", owner.process.0.id())).unwrap(),
+            PathBuf::from("/dev/null")
+        );
+    }
+    let child = owner.engine.as_ref().unwrap().pid;
+    for pid in [owner.process.0.id(), child.as_raw() as u32] {
+        for fd in fs::read_dir(format!("/proc/{pid}/fd")).unwrap() {
+            match fs::metadata(fd.unwrap().path()) {
+                Ok(target) => assert_ne!((target.dev(), target.ino()), source_identity),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+                Err(err) => panic!("synthetic FD observation failed: {:?}", err.kind()),
+            }
+        }
+    }
+    owner.send(5, &ready);
+    let issued = owner.receive();
+    assert!(issued.len() > 33 && issued[0] == 0x91);
+    let (envelope, challenge) = issued[1..].split_at(issued.len() - 33);
+    let envelope: Value = serde_json::from_slice(envelope).unwrap();
+    assert_eq!(envelope["spkiSha256"], pin);
+    let peer = Peer::new(address, leaf);
+    let pair_body = pairing(&envelope, NONCE);
+    let pair = peer.request(&pair_head(pair_body.len()), &pair_body);
+    assert_eq!(pair.status, 201);
+    assert_eq!(pair.body["permission"], "read");
+    let mut base_app = app_connect(&peer, &pair.body["accessToken"]);
+    assert_eq!(app_read(&mut base_app)["type"], "hello");
+    let rejected = app_call(&mut base_app, 1, "localwave.metadata.v1", json!({}), 1000);
+    assert_eq!(rejected["code"], "capability_unsupported");
+    base_app.close(None).unwrap();
+    let _ = base_app.read();
+    drop(base_app);
+    let mut app = app_connect_headers_with_wave(
+        &peer,
+        &pair.body["accessToken"],
+        (false, false),
+        (false, false),
+        ("", false),
+        true,
+    );
+    assert_eq!(app_read(&mut app)["type"], "hello");
+    let result = app_call(&mut app, 1, "localwave.metadata.v1", json!({}), 1000);
+    assert_eq!(
+        result["body"],
+        json!({"channels":2,"sampleRateHz":48_000,"frameCount":2})
+    );
+    owner.send(2, challenge);
+    assert_eq!(owner.receive().as_slice(), [0x82, 1]);
+    assert!(!std::path::Path::new(&format!("/proc/{child}")).exists());
+    owner.finish(true);
+    let _released = port.bind();
 }
 
 // Uses the existing outer rights checker's group. No nested watchdog/group

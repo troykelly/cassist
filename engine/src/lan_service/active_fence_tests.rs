@@ -46,6 +46,7 @@ fn stopped_run_closes_its_queued_listener_connection() {
         instance: URL_SAFE_NO_PAD.encode([0; 16]),
         sessions: None,
         library: None,
+        local_wave: None,
         authority: Mutex::new(authority),
         output_wake,
         app: ws::Registry::default(),
