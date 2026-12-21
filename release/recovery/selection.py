@@ -1,0 +1,275 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Private offline native selection experiment, deliberately not a dispatcher.
+
+Only a trusted, synchronous caller holding the release delivery and native
+root leases may use this module. A digest names independent proof; it is not
+proof of service quiescence or compatibility. No qualified producer of those
+proofs or consumer of this record exists yet. Never use this as activation or
+restore evidence, a launch path, or an authorization decision.
+"""
+
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass
+import json
+import os
+import sqlite3
+import stat
+import time
+
+from release.inventory import preflight as gate, staged
+from release.versions import Version
+from . import native, state
+
+_DIR = '.selection'
+_DB = 'selection.sqlite3'
+_LIMIT = 64 * 1024
+_APP = 0x43415350
+_SCHEMA = '''CREATE TABLE selection (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1), root TEXT NOT NULL,
+    target TEXT NOT NULL, channel TEXT NOT NULL, generation INTEGER NOT NULL,
+    authority TEXT NOT NULL, current TEXT NOT NULL, current_key TEXT NOT NULL,
+    previous TEXT, previous_key TEXT, decision TEXT NOT NULL,
+    proof TEXT NOT NULL)'''
+
+
+@dataclass(frozen=True, slots=True)
+class _Proof:
+    """Trusted observation, scoped to one direction, record and release turn.
+
+    quiescence/compatibility are externally verified evidence digests, not
+    caller flags. The trusted producer must fence service admission through
+    the complete write. Expiry alone cannot provide that fence.
+    """
+
+    root: str
+    target: str
+    channel: str
+    generation: int
+    coordinator_generation: int
+    before: str
+    after: str
+    direction: str
+    quiescence: str
+    compatibility: str
+    expires: int
+
+    def pin(self):
+        return gate.sha(json.dumps(asdict(self), sort_keys=True, separators=(',', ':')).encode('ascii'))
+
+
+@dataclass(frozen=True, slots=True)
+class _Record:
+    root: str
+    target: str
+    channel: str
+    generation: int
+    authority: str
+    current: str
+    current_key: str
+    previous: str | None
+    previous_key: str | None
+    decision: str
+    proof: str
+
+
+def _require(proof, message):
+    if not proof:
+        raise gate.Invalid(message)
+
+
+def _digest(value):
+    return gate.match(gate.HEX, value)
+
+
+def _authority(turn):
+    repository, authority = turn._store._config
+    return gate.sha(f'{repository}:{authority}'.encode('ascii'))
+
+
+def _slot(db, local, version, target, channel):
+    """Derive the slot from admitted immutable bytes and actual stage checkpoint."""
+    seq, binding, decision, forward = state._release(db, Version.parse(version))
+    _require(binding.channel == channel and target in native.TARGETS, 'selection scope mismatch')
+    manifest, = db.execute('SELECT manifest FROM releases WHERE seq = ?', (seq,)).fetchone()
+    _require(gate.sha(manifest) == binding.manifest_sha256, 'selection manifest mismatch')
+    op = state._operation(db, seq, binding, target, 'stage')
+    request = native._Request(op, gate.decode(manifest, 'manifest')['targets'][target]['artifacts']['binary'])
+    row = db.execute('SELECT state FROM targets WHERE release = ? AND name = ?', (seq, target)).fetchone()
+    _require(row in (('staged',), ('active',), ('unhealthy',), ('restored',)), 'slot lacks staged checkpoint')
+    roots = db.execute('SELECT evidence_sha256 FROM audit WHERE release=? AND event=?',
+                       (seq, f'{target}-sink')).fetchall()
+    _require(roots == [(local.identity(),)], 'slot root binding mismatch')
+    witness = db.execute("SELECT 1 FROM audit WHERE release=? AND target=? AND phase='stage' AND event='match' AND evidence_sha256=? LIMIT 1",
+                         (seq, target, request.evidence('match'))).fetchone()
+    _require(witness is not None, 'slot lacks exact stage observation')
+    local._verify(request)
+    return seq, request, decision, forward
+
+
+def _private_file(parent, name):
+    s = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    _require(stat.S_ISREG(s.st_mode) and s.st_uid == os.geteuid() and s.st_nlink == 1 and
+             stat.S_IMODE(s.st_mode) == 0o600 and 0 <= s.st_size <= _LIMIT,
+             'unsafe selection storage')
+    return s
+
+
+class _Selection:
+    """Single bounded row, no historical log, no executable selector.
+
+    Explicit provisioning only into a pre-existing empty private child of the
+    pinned native root. Once initialized, missing or interrupted provisioning
+    is a refusal, never an implicit reset. Directory must be protected from
+    non-cooperating writers and stale disk images. The SQLite rollback journal
+    is private, bounded by the page budget, and recovered by SQLite itself.
+    """
+
+    def __init__(self, slots):
+        _require(type(slots) is native.NativeSlots, 'expected native slots')
+        self.slots = slots
+
+    @contextmanager
+    def _open(self, turn, *, provision=None, expires=None):
+        _require(type(turn) is state._Delivery, 'expected live delivery turn')
+        turn._live()
+        with self.slots._open() as local:
+            child = os.open(_DIR, staged.DIRECTORY, dir_fd=local.root)
+            try:
+                s = os.fstat(child)
+                _require(s.st_uid == os.geteuid() and stat.S_IMODE(s.st_mode) == 0o700 and
+                         s.st_dev == os.fstat(local.root).st_dev, 'unsafe selection directory')
+                # No caller-supplied DB/file leaf and no traversal. SQLite uses
+                # the pinned child descriptor through trusted Linux procfs.
+                with os.scandir(child) as entries:
+                    names = set()
+                    for entry in entries:
+                        _require(entry.name in (_DB, _DB + '-journal'), 'foreign selection entry')
+                        names.add(entry.name)
+                        _private_file(child, entry.name)
+                if provision is not None:
+                    _require(not names, 'selection storage already exists')
+                    provision(local)
+                    fd = os.open(_DB, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=child)
+                    os.close(fd)
+                else:
+                    _require(_DB in names, 'selection storage missing')
+                original = _private_file(child, _DB)
+                uri = f'file:/proc/self/fd/{child}/{_DB}?mode=rw'
+                with closing(sqlite3.connect(uri, uri=True, timeout=0, isolation_level=None)) as db:
+                    db.execute('PRAGMA trusted_schema=OFF')
+                    db.execute('PRAGMA synchronous=EXTRA')
+                    if provision is not None:
+                        db.execute('PRAGMA page_size=4096')
+                    _require(db.execute('PRAGMA journal_mode').fetchone() == ('delete',), 'selection requires rollback journal')
+                    _require(db.execute('PRAGMA page_size').fetchone() == (4096,), 'selection page size mismatch')
+                    _require(db.execute('PRAGMA max_page_count=4').fetchone() == (4,), 'selection database too large')
+                    db.execute('BEGIN IMMEDIATE')
+                    try:
+                        yield local, db
+                        turn._live()
+                        local._check_root()
+                        _require(os.path.samestat(s, os.stat(_DIR, dir_fd=local.root, follow_symlinks=False)) and
+                                 os.path.samestat(original, _private_file(child, _DB)), 'selection storage replaced')
+                        _require(expires is None or int(time.time()) < expires, 'selection proof expired before commit')
+                        db.commit()
+                        os.fsync(child)
+                        local._check_root()
+                        os.fsync(local.root)
+                    except BaseException:
+                        db.rollback()
+                        raise
+            finally:
+                os.close(child)
+
+    @staticmethod
+    def _record(db, local, turn):
+        _require(db.execute('PRAGMA application_id').fetchone() == (_APP,) and
+                 db.execute('PRAGMA user_version').fetchone() == (1,), 'selection schema mismatch')
+        _require(db.execute('SELECT name, sql FROM sqlite_schema').fetchall() == [('selection', _SCHEMA)],
+                 'selection schema changed')
+        rows = db.execute('SELECT * FROM selection').fetchmany(2)
+        _require(len(rows) == 1 and rows[0][0] == 1, 'invalid selection row')
+        result = _Record(*rows[0][1:])
+        _require(result.root == local.identity() and result.authority == _authority(turn) and result.target in native.TARGETS and
+                 result.channel in gate.ENVIRONMENTS and type(result.generation) is int and 0 <= result.generation < (1 << 63)-1 and
+                 result.decision in ('initial', 'select', 'rollback') and _digest(result.proof), 'invalid selection binding')
+        for version in (result.current, result.previous):
+            if version is not None:
+                _require(isinstance(version, str) and len(version) <= 80 and Version.parse(version).channel == result.channel,
+                         'invalid selection version')
+        _require(result.current is not None and _digest(result.current_key) and
+                 ((result.generation == 0 and result.previous is None and result.previous_key is None and result.decision == 'initial') or
+                 (result.generation > 0 and result.previous is not None and _digest(result.previous_key) and
+                  result.current != result.previous and result.current_key != result.previous_key and result.decision != 'initial')),
+                 'invalid selection history')
+        return result
+
+    @staticmethod
+    def _proof(proof, *, local, coordinator, target, channel, generation, before, after, direction):
+        now = int(time.time())
+        _require(type(proof) is _Proof and all(_digest(p) and p != '0'*64 for p in (proof.quiescence, proof.compatibility)) and
+                 type(proof.expires) is int and now < proof.expires <= now + 60 and
+                 (proof.root, proof.target, proof.channel, proof.generation, proof.coordinator_generation,
+                  proof.before, proof.after, proof.direction) == (local.identity(), target, channel, generation,
+                  state._generation(coordinator), before, after, direction), 'stale or unscoped selection proof')
+
+    def initialize(self, turn, version, target, channel, proof):
+        # Only explicit private baseline provisioning. No launchable pointer;
+        # caller must independently know the baseline selection is appropriate.
+        key = None
+
+        def validate(local):
+            nonlocal key
+            with turn._store._transaction('ro') as coordinator:
+                state._require_no_admission(coordinator)
+                _, request, decision, _ = _slot(coordinator, local, version, target, channel)
+                key = request.key
+                pointer = turn._store.current(channel)
+                _require(decision == 'complete' and pointer == request.operation.binding,
+                         'initial selection requires current completed baseline')
+                self._proof(proof, local=local, coordinator=coordinator, target=target, channel=channel,
+                            generation=0, before='', after=version, direction='initial')
+        with self._open(turn, provision=validate, expires=proof.expires if type(proof) is _Proof else None) as (local, db):
+            db.execute(_SCHEMA)
+            db.execute(f'PRAGMA application_id={_APP}')
+            db.execute('PRAGMA user_version=1')
+            db.execute('INSERT INTO selection VALUES (1,?,?,?,?,?,?,?,?,?,?,?)',
+                       (local.identity(), target, channel, 0, _authority(turn), version, key, None, None, 'initial', proof.pin()))
+            return self._record(db, local, turn)
+
+    def inspect(self, turn):
+        # Never infer a release checkpoint from this row; prove both staged
+        # bytes independently before returning the private selection record.
+        with self._open(turn) as (local, db), turn._store._transaction('ro') as coordinator:
+            state._require_no_admission(coordinator)
+            rec = self._record(db, local, turn)
+            for version, key in ((rec.current, rec.current_key), (rec.previous, rec.previous_key)):
+                if version is not None:
+                    _, request, _, _ = _slot(coordinator, local, version, rec.target, rec.channel)
+                    _require(request.key == key, 'selection slot binding changed')
+            return rec
+
+    def change(self, turn, proof):
+        _require(type(proof) is _Proof, 'expected independent selection proof')
+        with self._open(turn, expires=proof.expires) as (local, db), turn._store._transaction('ro') as coordinator:
+            state._require_no_admission(coordinator)
+            rec = self._record(db, local, turn)
+            _require(proof.direction in ('select', 'rollback') and
+                     proof.before == rec.current and proof.after != rec.current, 'selection CAS mismatch')
+            _, old_request, old_decision, old_forward = _slot(coordinator, local, rec.current, rec.target, rec.channel)
+            _require(old_request.key == rec.current_key, 'selection slot binding changed')
+            new_seq, new_request, new_decision, _ = _slot(coordinator, local, proof.after, rec.target, rec.channel)
+            if proof.direction == 'rollback':
+                _require(rec.decision == 'select' and proof.after == rec.previous and new_request.key == rec.previous_key and
+                         old_decision == 'rollback' and not old_forward, 'rollback is not bound to the retained prior slot')
+            else:
+                pending = state._pending(coordinator, new_seq)
+                _require(Version.parse(rec.current) < Version.parse(proof.after) and new_decision == 'running' and
+                         pending is not None and pending[:2] == (rec.target, 'activate') and not pending[4],
+                         'selection requires newer current activation intent')
+            self._proof(proof, local=local, coordinator=coordinator, target=rec.target, channel=rec.channel,
+                        generation=rec.generation, before=rec.current, after=proof.after, direction=proof.direction)
+            db.execute('UPDATE selection SET generation=generation+1,previous=current,previous_key=current_key,'
+                       'current=?,current_key=?,decision=?,proof=? WHERE singleton=1',
+                       (proof.after, new_request.key, proof.direction, proof.pin()))
+            return self._record(db, local, turn)
