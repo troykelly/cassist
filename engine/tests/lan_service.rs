@@ -1420,6 +1420,17 @@ fn provider_fixture_parts() -> (Upstream, LibraryCatalog, String, CertificateDer
     )
 }
 
+const ABS_ITEM_EXCESS: usize = 45;
+const ABS_ITEM_FOREIGN_LIBRARY: usize = 46;
+const ABS_ITEM_DUPLICATE: usize = 47;
+const ABS_ITEM_WRONG_MEDIA: usize = 48;
+const ABS_INVALID_ITEM_MODES: [usize; 4] = [
+    ABS_ITEM_EXCESS,
+    ABS_ITEM_FOREIGN_LIBRARY,
+    ABS_ITEM_DUPLICATE,
+    ABS_ITEM_WRONG_MEDIA,
+];
+
 async fn answer_provider(
     tls: tokio_rustls::TlsAcceptor,
     socket: tokio::net::TcpStream,
@@ -1467,7 +1478,7 @@ async fn answer_provider(
     let body = match url.path() {
         "/abs/api/libraries" | "/api/libraries" => {
             assert!(url.query().is_none());
-            if mode >= 30 {
+            if mode >= 30 && !ABS_INVALID_ITEM_MODES.contains(&mode) {
                 json!({"libraries":[{"id":"abs-podcasts","name":"Synthetic podcasts","mediaType":if mode==37 {"book"} else {"podcast"}},{"id":"abs-sibling","name":"Sibling podcasts","mediaType":"podcast"}]})
             } else {
                 json!({"libraries":[{"id":"abs-root","name":"Fiction","mediaType":"book"},{"id":"abs-hidden","name":"Hidden","mediaType":"book"}]})
@@ -1502,6 +1513,13 @@ async fn answer_provider(
             assert_eq!(url.query(), Some("limit=100&page=0&minified=1"));
             if mode == 29 {
                 json!({"results":[{"id":"abs-item-private","libraryId":"abs-root","mediaType":"book","media":{"metadata":{"title":"Title abs-root"}}},{"id":"abs-item-public","libraryId":"abs-root","mediaType":"book","media":{"metadata":{"title":"Ordinary audiobook"}}}],"total":2,"limit":100,"page":0})
+            } else if ABS_INVALID_ITEM_MODES.contains(&mode) {
+                let count = if mode == ABS_ITEM_EXCESS { 101 } else { 2 };
+                let mut rows: Vec<_> = (0..count).map(|i| json!({"id":format!("abs-item-{}",if mode==ABS_ITEM_DUPLICATE {0} else {i}),"libraryId":if mode==ABS_ITEM_FOREIGN_LIBRARY && i==1 {"abs-hidden"} else {"abs-root"},"mediaType":if mode==ABS_ITEM_WRONG_MEDIA && i==1 {"podcast"} else {"book"},"media":{"metadata":{"title":"Story"}}})).collect();
+                if mode == ABS_ITEM_EXCESS {
+                    rows[100] = json!({"id":false,"media":{"metadata":{"title":"x".repeat(8192)}}});
+                }
+                json!({"results":rows,"total":count,"limit":100,"page":0})
             } else {
                 let total = if mode == 2 { 101 } else { 33 };
                 let rows:Vec<_> = (0..total.min(100)).map(|i| json!({"id":format!("abs-item-{i}"),"libraryId":"abs-root","mediaType":"book","media":{"metadata":{"title":if mode==1 && i==0 {"Updated"} else {"Story"}}}})).collect();
@@ -1939,6 +1957,82 @@ fn app_send(client: &mut AppClient, id: u32, op: &str, body: Value, timeout_ms: 
 fn app_call(client: &mut AppClient, id: u32, op: &str, body: Value, timeout_ms: u32) -> Value {
     app_send(client, id, op, body, timeout_ms);
     app_read(client)
+}
+
+#[test]
+fn abs_root_items_reject_excess_and_wrong_scope_on_both_transports() {
+    let (upstream, catalog) = provider_fixture();
+    let fixture = setup_with_catalogs("127.0.0.1", "127.0.0.1:0", None, Some(catalog));
+    let pair = session_pair(&fixture, library_acl());
+    let denied = session_pair(&fixture, acl());
+    let providers = browse(&fixture, &pair, "/v1/providers");
+    let provider = providers.body["providers"][0]["id"].as_str().unwrap();
+    let roots = browse(
+        &fixture,
+        &pair,
+        &format!("/v1/providers/{provider}/libraries"),
+    );
+    let root = roots.body["items"][0]["id"].as_str().unwrap();
+    let path = format!("/v1/library/items/{root}/children");
+    let mut client = app_connect(&fixture, &pair["accessToken"]);
+    app_read(&mut client);
+    let ws = app_call(&mut client, 1, "library.providers", json!({}), 5000);
+    let roots = app_call(
+        &mut client,
+        2,
+        "library.roots",
+        json!({"providerId":ws["body"]["providers"][0]["id"]}),
+        5000,
+    );
+    let root = &roots["body"]["items"][0]["id"];
+    let mut other = app_connect(&fixture, &denied["accessToken"]);
+    app_read(&mut other);
+    let before = upstream.calls.load(Ordering::SeqCst);
+    assert_eq!(browse(&fixture, &denied, &path).status, 404);
+    assert_eq!(
+        app_call(
+            &mut other,
+            1,
+            "library.children",
+            json!({"itemId":root}),
+            5000
+        )["code"],
+        "not_found"
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), before);
+
+    for (index, mode) in ABS_INVALID_ITEM_MODES.into_iter().enumerate() {
+        upstream.mode.store(mode, Ordering::SeqCst);
+        let before = upstream.calls.load(Ordering::SeqCst);
+        let response = browse(&fixture, &pair, &path);
+        assert_eq!(response.status, 503);
+        assert!(response.body.get("items").is_none());
+        let response = app_call(
+            &mut client,
+            3 + index as u32,
+            "library.children",
+            json!({"itemId":root}),
+            5000,
+        );
+        assert_eq!(response["code"], "unavailable");
+        assert!(response.get("body").is_none());
+        assert_eq!(upstream.calls.load(Ordering::SeqCst) - before, 4);
+    }
+    upstream.mode.store(0, Ordering::SeqCst);
+    let before = upstream.calls.load(Ordering::SeqCst);
+    let page = browse(&fixture, &pair, &path);
+    assert_eq!(page.status, 200);
+    assert_eq!(page.body["items"].as_array().unwrap().len(), 32);
+    let reply = app_call(
+        &mut client,
+        7,
+        "library.children",
+        json!({"itemId":root}),
+        5000,
+    );
+    assert_eq!(reply["type"], "result");
+    assert_eq!(reply["body"]["items"].as_array().unwrap().len(), 32);
+    assert_eq!(upstream.calls.load(Ordering::SeqCst) - before, 4);
 }
 
 #[test]
