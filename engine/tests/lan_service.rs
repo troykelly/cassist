@@ -342,6 +342,24 @@ fn app_connect_headers(
     (commands, command_echo): (bool, bool),
     (detail, detail_echo): (&str, bool),
 ) -> AppClient {
+    app_connect_headers_with_wave(
+        f,
+        token,
+        (offer, echo),
+        (commands, command_echo),
+        (detail, detail_echo),
+        false,
+    )
+}
+
+fn app_connect_headers_with_wave(
+    f: &Peer,
+    token: &Value,
+    (offer, echo): (bool, bool),
+    (commands, command_echo): (bool, bool),
+    (detail, detail_echo): (&str, bool),
+    wave: bool,
+) -> AppClient {
     use tokio_tungstenite::tungstenite::{protocol::Role, WebSocket};
     let mut tls = f.peer("127.0.0.1", &leaf_pin(&f.leaf)).unwrap();
     let mut head = app_head(token).replace("@host", &f.address.to_string());
@@ -352,6 +370,9 @@ fn app_connect_headers(
         head.insert_str(head.len() - 2, "Cassist-Session-Commands: 1\r\n");
     }
     head.insert_str(head.len() - 2, detail);
+    if wave {
+        head.insert_str(head.len() - 2, "Cassist-Local-Wave: 1\r\n");
+    }
     tls.write_all(head.as_bytes()).unwrap();
     tls.flush().unwrap();
     let mut reply = Vec::new();
@@ -374,6 +395,13 @@ fn app_connect_headers(
         reply.contains("Cassist-Library-Audio-Detail: 1\r\n"),
         detail_echo
     );
+    let mut wave_echo = reply.lines().filter_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("Cassist-Local-Wave")
+            .then_some(value)
+    });
+    assert_eq!(wave_echo.next(), wave.then_some(" 1"));
+    assert_eq!(wave_echo.next(), None);
     WebSocket::from_raw_socket(tls, Role::Client, None)
 }
 

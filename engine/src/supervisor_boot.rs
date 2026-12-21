@@ -177,6 +177,23 @@ pub(crate) fn validate(profile: &Profile<'_>) -> io::Result<()> {
 }
 
 pub(crate) fn bootstrap(profile: &Profile<'_>, key: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
+    bootstrap_version(profile, key, 1, &[])
+}
+
+pub(crate) fn bootstrap_local_wave(
+    profile: &Profile<'_>,
+    key: &[u8],
+    projection: &[u8; 14],
+) -> io::Result<Zeroizing<Vec<u8>>> {
+    bootstrap_version(profile, key, 3, projection)
+}
+
+fn bootstrap_version(
+    profile: &Profile<'_>,
+    key: &[u8],
+    version: u8,
+    suffix: &[u8],
+) -> io::Result<Zeroizing<Vec<u8>>> {
     if !(1..=FIELD_LIMIT).contains(&key.len()) {
         return Err(invalid());
     }
@@ -188,15 +205,16 @@ pub(crate) fn bootstrap(profile: &Profile<'_>, key: &[u8]) -> io::Result<Zeroizi
         profile.leaf,
         key,
     ];
-    let length = 1 + fields.iter().map(|f| 2 + f.len()).sum::<usize>();
+    let length = 1 + fields.iter().map(|f| 2 + f.len()).sum::<usize>() + suffix.len();
     // Reserve exactly once, avoiding secret copies in superseded allocations.
     let mut frame = Zeroizing::new(Vec::with_capacity(length + 2));
     frame.extend_from_slice(&(length as u16).to_be_bytes());
-    frame.push(1);
+    frame.push(version);
     for field in fields {
         frame.extend_from_slice(&(field.len() as u16).to_be_bytes());
         frame.extend_from_slice(field);
     }
+    frame.extend_from_slice(suffix);
     Ok(frame)
 }
 
@@ -210,6 +228,11 @@ impl Running {
     #[cfg_attr(test, allow(dead_code))]
     pub(crate) async fn issue_custody_read(&mut self) -> io::Result<Zeroizing<Vec<u8>>> {
         self.custody_rpc(&[0, 1, 1], 1047).await
+    }
+
+    #[cfg_attr(test, allow(dead_code))] // Integration harness includes this module by path.
+    pub(crate) async fn issue_custody_local_wave_read(&mut self) -> io::Result<Zeroizing<Vec<u8>>> {
+        self.custody_rpc(&[0, 1, 5], 1047).await
     }
 
     #[cfg_attr(test, allow(dead_code))]
@@ -257,7 +280,23 @@ impl Running {
         executable: &Path,
         spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
     ) -> io::Result<Self> {
+        Self::spawn_inner(executable, false, spawn)
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn spawn_local_wave(executable: &Path) -> io::Result<Self> {
+        Self::spawn_inner(executable, true, Command::spawn)
+    }
+
+    fn spawn_inner(
+        executable: &Path,
+        local_wave: bool,
+        spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
+    ) -> io::Result<Self> {
         let mut command = Command::new(executable);
+        if local_wave {
+            command.arg("--foreground-local-wave-read");
+        }
         command
             .env_clear()
             .current_dir("/")
@@ -282,6 +321,20 @@ impl Running {
         frame: Zeroizing<Vec<u8>>,
         before_ack: impl std::future::Future<Output = ()>,
     ) -> io::Result<()> {
+        self.ack_version(frame, before_ack, 0x80).await
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) async fn ack_local_wave(&mut self, frame: Zeroizing<Vec<u8>>) -> io::Result<()> {
+        self.ack_version(frame, std::future::ready(()), 0x90).await
+    }
+
+    async fn ack_version(
+        &mut self,
+        frame: Zeroizing<Vec<u8>>,
+        before_ack: impl std::future::Future<Output = ()>,
+        code: u8,
+    ) -> io::Result<()> {
         timeout(DEADLINE, async {
             self.input
                 .as_mut()
@@ -296,8 +349,23 @@ impl Running {
                 .ok_or_else(invalid)?
                 .read_exact(&mut reply)
                 .await?;
-            if reply != [0, 1, 0x80] {
+            if reply != [0, 1, code] {
                 return Err(invalid());
+            }
+            // The dedicated profile must not publish readiness when the
+            // private response pipe already carries trailing bytes or EOF.
+            if code == 0x90 {
+                let mut unexpected = [0];
+                match self
+                    .output
+                    .as_mut()
+                    .ok_or_else(invalid)?
+                    .try_read(&mut unexpected)
+                {
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => (),
+                    Err(err) => return Err(err),
+                    Ok(_) => return Err(invalid()),
+                }
             }
             Ok(())
         })

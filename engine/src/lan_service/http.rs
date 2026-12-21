@@ -515,7 +515,8 @@ pub(super) async fn serve<'a, S: AsyncRead + AsyncWrite + Unpin>(
         let admission = head
             .bearer
             .ok_or(Problem::Unauthenticated)
-            .and_then(|bearer| ws::Admission::new(state, bearer, watch, commands, handshake.3));
+            .and_then(|bearer| ws::Admission::new(state, bearer, watch, commands, handshake.3))
+            .map(|admission| admission.with_local_wave(handshake.local_wave_offered()));
         return match admission {
             Ok(admission) => {
                 handshake

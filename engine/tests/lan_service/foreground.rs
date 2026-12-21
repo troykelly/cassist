@@ -484,6 +484,72 @@ fn child_refuses_absent_invalid_or_stalled_authority() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn local_wave_child_requires_exact_profile_and_bootstrap_tuple() {
+    use supervisor_boot::{bootstrap, bootstrap_local_wave, Profile};
+
+    let reservation = reserve();
+    let address = reservation.local_addr().unwrap();
+    let origin = format!("https://{address}");
+    let (leaf, key) = keypair("127.0.0.1");
+    let key = Zeroizing::new(key);
+    let pin = base64::Engine::decode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        leaf_pin(&leaf),
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+    let profile = Profile {
+        executable: std::path::Path::new(env!("CARGO_BIN_EXE_cassist-engine")),
+        address,
+        origin: &origin,
+        leaf: leaf.as_ref(),
+        expected_pin: pin,
+    };
+    let legacy = bootstrap(&profile, key.secret_der()).unwrap();
+    let projection = [0, 2, 0, 0, 0xbb, 0x80, 0, 0, 0, 0, 0, 0, 0, 2];
+    let local = bootstrap_local_wave(&profile, key.secret_der(), &projection).unwrap();
+    let bad = bootstrap_local_wave(&profile, key.secret_der(), &[0; 14]).unwrap();
+    let mut surplus = Zeroizing::new(local.to_vec());
+    surplus.push(0);
+    let length = u16::try_from(surplus.len() - 2).unwrap();
+    surplus[..2].copy_from_slice(&length.to_be_bytes());
+
+    let spawn = |local: bool| {
+        let mut cmd = command();
+        if local {
+            cmd.arg("--foreground-local-wave-read");
+        }
+        Process(
+            spawn_fixture(cmd.stdin(Stdio::piped()).stdout(Stdio::piped())).unwrap(),
+            Lifetime::default(),
+        )
+    };
+    let port = reservation.release();
+    for (local_mode, frame) in [
+        (false, &local),
+        (true, &legacy),
+        (true, &bad),
+        (true, &surplus),
+    ] {
+        let mut child = spawn(local_mode);
+        child.send(frame);
+        assert_eq!(child.wait().code(), Some(1));
+        drop(port.bind());
+    }
+    let mut child = spawn(true);
+    child.send(&local);
+    assert_eq!(
+        child.receive("dedicated local-wave readiness").as_slice(),
+        [0x90]
+    );
+    child.send(&[0, 1, 4]);
+    assert!(child.wait().success());
+    let _released = port.bind();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn child_stops_on_either_parent_pipe_loss_and_body_stall() {
     for mode in 0..5 {
         let (_peer, mut child) = launch();

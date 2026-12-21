@@ -77,6 +77,47 @@ pub struct LocalService {
     worker: Option<JoinHandle<io::Result<()>>>,
 }
 
+/// Closed technical projection of one independently verified immutable PCM16
+/// WAV. This type validates only the scalar bounds, not descriptor provenance.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalWaveMetadata {
+    channels: u16,
+    sample_rate_hz: u32,
+    frame_count: u64,
+}
+
+impl LocalWaveMetadata {
+    pub fn new(channels: u16, sample_rate_hz: u32, frame_count: u64) -> Option<Self> {
+        if !(1..=2).contains(&channels) || !(1..=192_000).contains(&sample_rate_hz) {
+            return None;
+        }
+        let max_frames = (128 * 1024 * 1024) / (2 * u64::from(channels));
+        (1..=max_frames).contains(&frame_count).then_some(Self {
+            channels,
+            sample_rate_hz,
+            frame_count,
+        })
+    }
+}
+
+#[test]
+fn local_wave_projection_has_only_bounded_pcm_metadata() {
+    let stereo_limit = 128 * 1024 * 1024 / 4;
+    let metadata = LocalWaveMetadata::new(2, 192_000, stereo_limit).unwrap();
+    assert_eq!(
+        serde_json::to_value(metadata).unwrap(),
+        serde_json::json!({"channels": 2, "sampleRateHz": 192_000, "frameCount": stereo_limit})
+    );
+    assert!(LocalWaveMetadata::new(2, 192_000, stereo_limit + 1).is_none());
+    assert!(LocalWaveMetadata::new(1, 1, stereo_limit * 2).is_some());
+    assert!(LocalWaveMetadata::new(1, 0, 1).is_none());
+    assert!(LocalWaveMetadata::new(1, 192_001, 1).is_none());
+    assert!(LocalWaveMetadata::new(1, 48_000, 0).is_none());
+    assert!(LocalWaveMetadata::new(0, 48_000, 1).is_none());
+    assert!(LocalWaveMetadata::new(3, 48_000, 1).is_none());
+}
+
 struct State {
     identity: Identity,
     instance: String,
@@ -85,6 +126,7 @@ struct State {
     sessions: Option<Mutex<sessions::Sessions>>,
     app: ws::Registry,
     library: Option<library::Library>,
+    local_wave: Option<([u8; 16], LocalWaveMetadata)>,
 }
 
 impl State {
@@ -224,7 +266,7 @@ impl LocalService {
         // caller's moved key copy; the provider owns the loaded signing key.
         let key = Zeroizing::new(key);
         let (identity, tls) = Identity::configure(address, origin, leaf, &key)?;
-        Self::start_configured(listener, identity, tls, catalog, library)
+        Self::start_configured(listener, identity, tls, catalog, library, None)
     }
 
     /// Start the base service on a dedicated address provided by a trusted
@@ -235,7 +277,7 @@ impl LocalService {
         leaf: CertificateDer<'static>,
         key: PrivateKeyDer<'static>,
     ) -> io::Result<Self> {
-        Self::bind_configured(address, origin, leaf, key, None)
+        Self::bind_configured(address, origin, leaf, key, None, None)
     }
 
     /// Trusted owner only. Install a provisioned browse catalogue, with no
@@ -247,7 +289,19 @@ impl LocalService {
         key: PrivateKeyDer<'static>,
         library: LibraryCatalog,
     ) -> io::Result<Self> {
-        Self::bind_configured(address, origin, leaf, key, Some(library))
+        Self::bind_configured(address, origin, leaf, key, Some(library), None)
+    }
+
+    /// Trusted owner only. Install the validated scalar projection; this does
+    /// not issue a grant, enable browsing, or retain the WAV descriptor.
+    pub fn bind_with_local_wave(
+        address: SocketAddr,
+        origin: &str,
+        leaf: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        metadata: LocalWaveMetadata,
+    ) -> io::Result<Self> {
+        Self::bind_configured(address, origin, leaf, key, None, Some(metadata))
     }
 
     fn bind_configured(
@@ -256,11 +310,12 @@ impl LocalService {
         leaf: CertificateDer<'static>,
         key: PrivateKeyDer<'static>,
         library: Option<LibraryCatalog>,
+        local_wave: Option<LocalWaveMetadata>,
     ) -> io::Result<Self> {
         let key = Zeroizing::new(key);
         let (identity, tls) = Identity::configure(address, origin, leaf, &key)?;
         let listener = TcpListener::bind(address)?;
-        Self::start_configured(listener, identity, tls, None, library)
+        Self::start_configured(listener, identity, tls, None, library, local_wave)
     }
 
     fn start_configured(
@@ -269,6 +324,7 @@ impl LocalService {
         tls: TlsAcceptor,
         catalog: Option<SessionCatalog>,
         library: Option<LibraryCatalog>,
+        local_wave: Option<LocalWaveMetadata>,
     ) -> io::Result<Self> {
         let address = listener.local_addr()?;
         let mut instance = [0; 16];
@@ -286,6 +342,7 @@ impl LocalService {
                 .map(|catalog| sessions::Sessions::new(catalog, instance).map(Mutex::new))
                 .transpose()?,
             library: library.map(LibraryCatalog::into_inner),
+            local_wave: local_wave.map(|metadata| (instance, metadata)),
             authority: Mutex::new(authority),
             output_wake,
             app: ws::Registry::default(),
@@ -344,6 +401,13 @@ impl LocalService {
             id: grant.id,
             envelope: bytes,
         })
+    }
+
+    /// Trusted owner only, after independent explicit approval of this exact
+    /// local resource and recipient. The standard Read lifecycle still applies.
+    pub fn issue_local_wave_read(&self) -> Result<PairingHandoff, PairingError> {
+        let (instance, _) = self.state.local_wave.ok_or(PairingError::Unavailable)?;
+        self.issue_grant(Permission::Read, AccessList::for_local_wave(instance))
     }
 
     /// Trusted process owner only. Also revokes a controller whose reply was lost.

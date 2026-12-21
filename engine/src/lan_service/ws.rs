@@ -92,9 +92,15 @@ fn app_detail_deadline_is_not_restarted_for_write_or_flush() {
     );
 }
 
-pub(super) struct Handshake([u8; 24], pub(super) bool, pub(super) bool, pub(super) bool);
+pub(super) struct Handshake(
+    [u8; 24],
+    pub(super) bool,
+    pub(super) bool,
+    pub(super) bool,
+    bool,
+);
 impl Handshake {
-    const HEADERS: [&'static str; 8] = [
+    const HEADERS: [&'static str; 9] = [
         "Connection",
         "Upgrade",
         "Sec-WebSocket-Key",
@@ -103,15 +109,20 @@ impl Handshake {
         "Cassist-Session-Watch",
         "Cassist-Session-Commands",
         "Cassist-Library-Audio-Detail",
+        "Cassist-Local-Wave",
     ];
     pub(super) fn is_upgrade_header(name: &str) -> bool {
         Self::HEADERS
             .iter()
             .any(|key| name.eq_ignore_ascii_case(key))
     }
+    pub(super) fn local_wave_offered(&self) -> bool {
+        self.4
+    }
     pub(super) fn parse(headers: &[httparse::Header<'_>]) -> Result<Self, Problem> {
-        let mut values = [None; 8];
+        let mut values = [None; 9];
         let mut duplicate_detail = false;
+        let mut duplicate_local_wave = false;
         for field in headers {
             if let Some(index) = Self::HEADERS
                 .iter()
@@ -120,6 +131,10 @@ impl Handshake {
                 if values[index].replace(field.value).is_some() {
                     if index == 7 {
                         duplicate_detail = true;
+                        continue;
+                    }
+                    if index == 8 {
+                        duplicate_local_wave = true;
                         continue;
                     }
                     return Err(Problem::Invalid);
@@ -132,7 +147,7 @@ impl Handshake {
                 return Err(Problem::Invalid);
             }
         }
-        let [Some(connection), Some(upgrade), Some(key), Some(b"13"), Some(protocol), watch, commands, detail] =
+        let [Some(connection), Some(upgrade), Some(key), Some(b"13"), Some(protocol), watch, commands, detail, local_wave] =
             values
         else {
             return Err(Problem::Invalid);
@@ -154,6 +169,7 @@ impl Handshake {
             watch == Some(b"1"),
             commands == Some(b"1"),
             !duplicate_detail && detail == Some(b"1"),
+            !duplicate_local_wave && local_wave == Some(b"1"),
         ))
     }
     pub(super) async fn accept(
@@ -184,7 +200,13 @@ impl Handshake {
         } else {
             ""
         };
-        let reply = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {value}\r\nSec-WebSocket-Protocol: {SUBPROTOCOL}\r\n{watch}{commands}{detail}\r\n");
+        // An exact offer echoes syntax support, never access or availability.
+        let local_wave = if self.local_wave_offered() {
+            "Cassist-Local-Wave: 1\r\n"
+        } else {
+            ""
+        };
+        let reply = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {value}\r\nSec-WebSocket-Protocol: {SUBPROTOCOL}\r\n{watch}{commands}{detail}{local_wave}\r\n");
         stream.write_all(reply.as_bytes()).await?;
         stream.flush().await
     }
@@ -241,6 +263,7 @@ pub(super) struct Admission<'a> {
     watch: bool,
     commands: bool,
     pub(super) detail: bool,
+    local_wave: bool,
 }
 impl<'a> Admission<'a> {
     #[cfg(test)]
@@ -301,7 +324,13 @@ impl<'a> Admission<'a> {
             watch,
             commands,
             detail,
+            local_wave: false,
         })
+    }
+
+    pub(super) fn with_local_wave(mut self, offered: bool) -> Self {
+        self.local_wave = offered;
+        self
     }
     fn check(&self, state: &State) -> Result<(), Problem> {
         self.authorized(state, |_| Ok(()))
@@ -601,6 +630,7 @@ fn command_rejection(id: u32, problem: Problem) -> String {
 
 enum AppOperation {
     Capabilities,
+    LocalWave,
     Library(Browse),
     Detail(String),
     Watch(WatchScope),
@@ -617,6 +647,7 @@ struct Request {
 // and releases the shared no-wait browse permit without a detached worker.
 enum Ready {
     Reply(String),
+    LocalWave(super::LocalWaveMetadata),
     Library(String, Vec<Locator>, usize),
     Watch(WatchScope),
     Command(super::sessions::AppCommand),
@@ -650,6 +681,12 @@ async fn execute(
         Err(code) => return Some(Ready::Reply(error(id, code))),
         Ok(AppOperation::Watch(scope)) => return Some(Ready::Watch(scope)),
         Ok(AppOperation::Command(body)) => return Some(Ready::Command(body)),
+        Ok(AppOperation::LocalWave) => {
+            match admission.authorized(state, |user| local_wave(state, user)) {
+                Ok(metadata) => return Some(Ready::LocalWave(metadata)),
+                Err(problem) => problem,
+            }
+        }
         Ok(AppOperation::Capabilities) => match http::capabilities(state, &admission.bearer) {
             Ok(body) => {
                 let mut body = serde_json::to_value(body).expect("bounded capabilities");
@@ -713,6 +750,135 @@ async fn execute(
     };
     Some(Ready::Reply(error(id, code)))
 }
+
+fn local_wave(
+    state: &State,
+    user: &crate::lan::Authenticated<'_>,
+) -> Result<super::LocalWaveMetadata, Problem> {
+    state
+        .local_wave
+        .filter(|(instance, _)| user.local_wave(*instance))
+        .map(|(_, metadata)| metadata)
+        .ok_or(Problem::NotFound)
+}
+
+#[test]
+fn local_wave_offer_and_request_are_opt_in() {
+    let mut headers = vec![
+        httparse::Header {
+            name: "Connection",
+            value: b"upgrade",
+        },
+        httparse::Header {
+            name: "Upgrade",
+            value: b"websocket",
+        },
+        httparse::Header {
+            name: "Sec-WebSocket-Key",
+            value: b"AAECAwQFBgcICQoLDA0ODw==",
+        },
+        httparse::Header {
+            name: "Sec-WebSocket-Version",
+            value: b"13",
+        },
+        httparse::Header {
+            name: "Sec-WebSocket-Protocol",
+            value: SUBPROTOCOL.as_bytes(),
+        },
+    ];
+    let offered =
+        |headers: &[httparse::Header<'_>]| Handshake::parse(headers).unwrap().local_wave_offered();
+    assert!(!offered(&headers));
+    headers.push(httparse::Header {
+        name: "cassist-local-wave",
+        value: b"01",
+    });
+    assert!(!offered(&headers));
+    headers.last_mut().unwrap().value = b"1";
+    assert!(offered(&headers));
+    headers.push(httparse::Header {
+        name: "Cassist-Local-Wave",
+        value: b"1",
+    });
+    assert!(!offered(&headers));
+
+    let decode = |body, local_wave| {
+        let text = format!(
+            r#"{{"type":"request","id":1,"timeoutMs":500,"op":"localwave.metadata.v1","body":{body}}}"#
+        );
+        match request(
+            &text,
+            Instant::now(),
+            &mut 0,
+            false,
+            false,
+            false,
+            local_wave,
+        )
+        .unwrap()
+        {
+            Frame::Request(request) => request.operation,
+            _ => panic!("expected request"),
+        }
+    };
+    assert!(matches!(decode("{}", true), Ok(AppOperation::LocalWave)));
+    assert!(matches!(decode("{}", false), Err("capability_unsupported")));
+    assert!(matches!(
+        decode(r#"{"alias":"test"}"#, true),
+        Err("invalid_request")
+    ));
+}
+
+#[test]
+fn local_wave_revoke_between_projection_and_transport_denies_release() {
+    use crate::{
+        lan::Secret,
+        lan_service::{LocalService, LocalWaveMetadata},
+    };
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let origin = format!("https://{address}");
+    // Use the genuinely bound service once the test's temporary reservation retires.
+    drop(listener);
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let service = LocalService::bind_with_local_wave(
+        address,
+        &origin,
+        cert.cert.into(),
+        PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+        LocalWaveMetadata::new(2, 48_000, 2).unwrap(),
+    )
+    .unwrap();
+    let handoff = service.issue_local_wave_read().unwrap();
+    let envelope: Value = serde_json::from_slice(&handoff.envelope).unwrap();
+    let grant = Secret::parse(envelope["grant"].as_str().unwrap()).unwrap();
+    let nonce = Secret::parse(&URL_SAFE_NO_PAD.encode([77; 32])).unwrap();
+    let pair = service
+        .state
+        .authority()
+        .unwrap()
+        .redeem(ClockSample::now().unwrap(), &grant, &nonce)
+        .unwrap();
+    let state = &service.state;
+    let admission = Admission::new(state, pair.access_token, false, false, false)
+        .unwrap()
+        .with_local_wave(true);
+    let projected = admission
+        .authorized(state, |user| local_wave(state, user))
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(projected).unwrap(),
+        json!({"channels":2,"sampleRateHz":48000,"frameCount":2})
+    );
+    let deadline = Some(Instant::now() + Duration::from_secs(1));
+    // Same actual authority function is called on every transport poll_write
+    // (including vectored) and poll_flush. Before revocation it permits release.
+    drop(write_authority(state, &admission, deadline, None, None, None, true).unwrap());
+    assert!(service.revoke_grant(handoff.id).unwrap());
+    assert!(write_authority(state, &admission, deadline, None, None, None, true).is_err());
+}
+
 fn library_reply(id: u32, reply: LibraryReply) -> Ready {
     let text = serde_json::to_string(&Reply::Result {
         id,
@@ -740,6 +906,7 @@ fn request(
     watch: bool,
     commands: bool,
     detail: bool,
+    local_wave: bool,
 ) -> Result<Frame, CloseCode> {
     use serde::de::DeserializeSeed;
     if !text.trim_ascii_start().starts_with('{') {
@@ -811,6 +978,14 @@ fn request(
                 serde_json::from_str::<Empty>(value)
                     .map(|_| AppOperation::Capabilities)
                     .map_err(|_| "invalid_request")
+            } else if op == "localwave.metadata.v1" {
+                if local_wave {
+                    serde_json::from_str::<Empty>(value)
+                        .map(|_| AppOperation::LocalWave)
+                        .map_err(|_| "invalid_request")
+                } else {
+                    Err("capability_unsupported")
+                }
             } else if op == "session.watch" {
                 if watch {
                     serde_json::from_str::<WatchScope>(value)
@@ -862,6 +1037,7 @@ struct Timed<'a, S> {
     watch_fence: Option<ReleaseFence>,
     command_fence: Option<super::sessions::CommandFence>,
     library_fence: Option<usize>,
+    local_wave_fence: bool,
 }
 impl<S: AsyncRead + Unpin> AsyncRead for Timed<'_, S> {
     fn poll_read(
@@ -916,6 +1092,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Timed<'_, S> {
             this.watch_fence.as_ref(),
             this.command_fence.as_ref(),
             this.library_fence,
+            this.local_wave_fence,
         )?;
         Pin::new(&mut this.inner).poll_write(cx, buf)
     }
@@ -928,6 +1105,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Timed<'_, S> {
             this.watch_fence.as_ref(),
             this.command_fence.as_ref(),
             this.library_fence,
+            this.local_wave_fence,
         )?;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
@@ -944,6 +1122,7 @@ fn write_authority<'a>(
     watch: Option<&ReleaseFence>,
     command: Option<&super::sessions::CommandFence>,
     library_account: Option<usize>,
+    local_wave_fence: bool,
 ) -> io::Result<std::sync::MutexGuard<'a, crate::lan::LanAuthority>> {
     let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "app authority ended");
     let mut authority = state.authority().map_err(|_| denied())?;
@@ -957,7 +1136,7 @@ fn write_authority<'a>(
     {
         return Err(denied());
     }
-    if command.is_some() || library_account.is_some() {
+    if command.is_some() || library_account.is_some() || local_wave_fence {
         let user = authority
             .authenticate(now, &admission.bearer)
             .map_err(|_| denied())?;
@@ -975,6 +1154,9 @@ fn write_authority<'a>(
         }
         if let Some(account) = library_account {
             library::check_account(state, &user, account).map_err(|_| denied())?;
+        }
+        if local_wave_fence {
+            local_wave(state, &user).map_err(|_| denied())?;
         }
     } else {
         authority.maintain(now).map_err(|_| denied())?;
@@ -1017,6 +1199,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             watch_fence: None,
             command_fence: None,
             library_fence: None,
+            local_wave_fence: false,
         },
         Role::Server,
         Some(config),
@@ -1078,7 +1261,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 let code=match message {
                     Some(Ok(Message::Text(text)))=>{
                         let first=ws.get_mut().finish(); idle.activity(now);
-                        match request(text.as_str(),first,&mut last,admission.watch,admission.commands,admission.detail) {
+                        match request(text.as_str(),first,&mut last,admission.watch,admission.commands,admission.detail,admission.local_wave) {
                             Err(code)=>code,
                             Ok(Frame::Cancel(id))=>{
                                 if pending.as_ref().is_some_and(|r|r.id==id) {
@@ -1151,6 +1334,14 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 let result=if now>=request.deadline {error(request.id,"deadline_exceeded")} else { match ready {
                     None=>break,
                     Some(Ready::Reply(reply))=>reply,
+                    Some(Ready::LocalWave(metadata))=>{
+                        let body=serde_json::to_value(metadata).expect("fixed WAV metadata");
+                        let reply=serde_json::to_string(&Reply::Result{id:request.id,body}).expect("bounded WAV metadata");
+                        ws.get_mut().local_wave_fence=true;
+                        if !send(&mut ws,state,&admission,reply,release_deadline(request.deadline,Instant::now())).await {break;}
+                        ws.get_mut().local_wave_fence=false;
+                        continue;
+                    },
                     Some(Ready::Library(reply, staged, account))=>{
                         // Staged locators are not searchable while the result is
                         // flushing. A failed release closes the connection.

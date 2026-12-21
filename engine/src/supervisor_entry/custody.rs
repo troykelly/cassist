@@ -5,7 +5,7 @@ use super::{
     activation, check_inherited_fds_except, credential, invalid, read_public_file, stop,
     stop_child, Input, Running, Signals, DEADLINE,
 };
-use crate::supervisor_boot::{bootstrap, validate, Profile, FIELD_LIMIT};
+use crate::supervisor_boot::{bootstrap, bootstrap_local_wave, validate, Profile, FIELD_LIMIT};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cassist_engine::lan::{GrantId, Secret};
 use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout};
@@ -22,6 +22,9 @@ use zeroize::Zeroizing;
 const CHALLENGE: usize = 32;
 const REQUEST: usize = 1 + CHALLENGE;
 const MAX_ENVELOPE: usize = 1024;
+
+#[path = "local_wave.rs"]
+mod local_wave;
 
 fn cancelled() -> io::Error {
     io::ErrorKind::Interrupted.into()
@@ -142,7 +145,15 @@ struct Envelope<'a> {
 }
 
 fn grant<'a>(reply: &'a [u8], profile: &Profile<'_>) -> io::Result<(&'a [u8; 22], &'a [u8])> {
-    let reply = reply.strip_prefix(&[0x81]).ok_or_else(invalid)?;
+    grant_profile(reply, profile, 0x81)
+}
+
+fn grant_profile<'a>(
+    reply: &'a [u8],
+    profile: &Profile<'_>,
+    code: u8,
+) -> io::Result<(&'a [u8; 22], &'a [u8])> {
+    let reply = reply.strip_prefix(&[code]).ok_or_else(invalid)?;
     let (id, envelope) = reply.split_first_chunk::<22>().ok_or_else(invalid)?;
     GrantId::parse(std::str::from_utf8(id).map_err(|_| invalid())?).map_err(|_| invalid())?;
     // Closed envelope: matches the actual child serializer, with no ignored
@@ -220,23 +231,36 @@ async fn transactions(
     profile: &Profile<'_>,
     signals: &mut Signals,
     running: &mut Running,
+    local_wave: bool,
 ) -> io::Result<bool> {
     let ready = challenge(None)?;
-    let mut payload = Zeroizing::new([0x80; REQUEST]);
+    let mut payload = Zeroizing::new([if local_wave { 0x90 } else { 0x80 }; REQUEST]);
     payload[1..].copy_from_slice(&ready[..]);
     let child = Some(running.id());
     phase(signals, peer, true, child, peer.reply(&payload[..])).await?;
     match phase(signals, peer, false, child, peer.request(&ready)).await? {
         4 => return Ok(false),
-        1 => (),
+        1 if !local_wave => (),
+        5 if local_wave => (),
         _ => return Err(invalid()),
     }
-    let reply = phase(signals, peer, true, child, running.issue_custody_read()).await?;
-    let (id, envelope) = grant(&reply, profile)?;
+    let reply = phase(signals, peer, true, child, async {
+        if local_wave {
+            running.issue_custody_local_wave_read().await
+        } else {
+            running.issue_custody_read().await
+        }
+    })
+    .await?;
+    let (id, envelope) = if local_wave {
+        grant_profile(&reply, profile, 0x91)?
+    } else {
+        grant(&reply, profile)?
+    };
     let next = challenge(Some(&ready))?;
     let mut id = Zeroizing::new(*id);
     let mut out = Zeroizing::new(Vec::with_capacity(1 + envelope.len() + CHALLENGE));
-    out.push(0x81);
+    out.push(if local_wave { 0x91 } else { 0x81 });
     out.extend_from_slice(envelope);
     out.extend_from_slice(&next[..]);
     drop(reply);
@@ -254,16 +278,29 @@ async fn transactions(
 }
 
 pub(crate) fn run(path: &Path) -> io::Result<()> {
+    run_profile(path, false)
+}
+
+pub(crate) fn run_local_wave(path: &Path) -> io::Result<()> {
+    run_profile(path, true)
+}
+
+fn run_profile(path: &Path, allow_local_wave: bool) -> io::Result<()> {
     let input = credential()?;
     check_inherited_fds_except(input.0.as_fd().as_raw_fd())?;
+    let projection = if allow_local_wave {
+        Some(local_wave::take_projection()?)
+    } else {
+        None
+    };
     tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
         .build()?
-        .block_on(run_inner(path, input))
+        .block_on(run_inner(path, input, projection))
 }
 
-async fn run_inner(path: &Path, input: Input) -> io::Result<()> {
+async fn run_inner(path: &Path, input: Input, projection: Option<[u8; 14]>) -> io::Result<()> {
     let mut signals = Signals::new()?;
     let bytes = read_public_file(path, activation::MAX_MANIFEST)?;
     let profile = activation::decode(Path::new("/proc/self/exe"), &bytes)?;
@@ -282,29 +319,43 @@ async fn run_inner(path: &Path, input: Input) -> io::Result<()> {
                 return Err(invalid());
             }
             peer.read(&mut header[2..]).await?;
-            if header[2] != 1 {
+            if header[2] != if projection.is_some() { 3 } else { 1 } {
                 return Err(invalid());
             }
             let mut key = Zeroizing::new(vec![0; len - 1]);
             peer.read(&mut key).await?;
             peer.quiet()?;
-            bootstrap(&profile, &key)
+            match &projection {
+                Some(projection) => bootstrap_local_wave(&profile, &key, projection),
+                None => bootstrap(&profile, &key),
+            }
         }),
     )
     .await?;
     phase(&mut signals, &peer, true, None, async { peer.quiet() }).await?;
-    let mut running = Running::spawn(profile.executable, |command| command.spawn())?;
+    let mut running = if projection.is_some() {
+        Running::spawn_local_wave(profile.executable)?
+    } else {
+        Running::spawn(profile.executable, |command| command.spawn())?
+    };
     let child = Some(running.id());
     let result = async {
-        phase(
-            &mut signals,
-            &peer,
-            true,
-            child,
-            running.ack(frame, std::future::ready(())),
-        )
+        phase(&mut signals, &peer, true, child, async {
+            if projection.is_some() {
+                running.ack_local_wave(frame).await
+            } else {
+                running.ack(frame, std::future::ready(())).await
+            }
+        })
         .await?;
-        transactions(&peer, &profile, &mut signals, &mut running).await
+        transactions(
+            &peer,
+            &profile,
+            &mut signals,
+            &mut running,
+            projection.is_some(),
+        )
+        .await
     }
     .await;
     // No manager response is required for containment, including after a

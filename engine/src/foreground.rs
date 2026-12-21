@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+#[cfg(target_os = "linux")]
+use cassist_engine::lan_service::LocalWaveMetadata;
 use cassist_engine::{
     lan::{AccessList, ControllerId, GrantId, Permission},
     lan_service::LocalService,
@@ -28,6 +30,8 @@ pub(crate) fn run_socket_fixture(fd: std::os::fd::OwnedFd) -> io::Result<()> {
 }
 
 const VERSION: u8 = 1;
+#[cfg(target_os = "linux")]
+const LOCAL_WAVE_VERSION: u8 = 3;
 const MAX_BOOTSTRAP: usize = 17 * 1024;
 #[cfg(target_os = "linux")]
 #[path = "foreground/browse.rs"]
@@ -48,13 +52,18 @@ pub(super) fn run() -> io::Result<()> {
         return Err(invalid());
     }
     #[cfg(target_os = "linux")]
-    return run_pipes();
+    return run_pipes(false);
     #[cfg(target_os = "macos")]
     socket::run(io::stdin().as_fd().try_clone_to_owned()?)
 }
 
 #[cfg(target_os = "linux")]
-fn run_pipes() -> io::Result<()> {
+pub(super) fn run_local_wave() -> io::Result<()> {
+    run_pipes(true)
+}
+
+#[cfg(target_os = "linux")]
+fn run_pipes(local_wave: bool) -> io::Result<()> {
     let input = File::from(io::stdin().as_fd().try_clone_to_owned()?);
     let output = File::from(io::stdout().as_fd().try_clone_to_owned()?);
     let (a, b) = (input.metadata()?, output.metadata()?);
@@ -82,6 +91,7 @@ fn run_pipes() -> io::Result<()> {
                 pipe::Receiver::from_file(input)?,
                 pipe::Sender::from_file(output)?,
                 closed,
+                local_wave,
             )
             .await
         })
@@ -116,11 +126,19 @@ async fn frame(
 
 struct Foreground {
     service: LocalService,
-    read_scope: AccessList,
+    read_scope: Option<AccessList>,
 }
 
+#[cfg(any(target_os = "macos", test))]
 async fn bootstrap<const PIPE: bool>(
     input: &mut (impl AsyncRead + Unpin),
+) -> io::Result<Foreground> {
+    bootstrap_profile::<PIPE>(input, false).await
+}
+
+async fn bootstrap_profile<const PIPE: bool>(
+    input: &mut (impl AsyncRead + Unpin),
+    local_wave: bool,
 ) -> io::Result<Foreground> {
     let max = MAX_BOOTSTRAP;
     #[cfg(target_os = "linux")]
@@ -142,17 +160,17 @@ async fn bootstrap<const PIPE: bool>(
     }
     let read_scope = AccessList::new(&[], &[], &[], &[]).map_err(|_| invalid())?;
     let (service, read_scope) = match version {
-        VERSION if len <= MAX_BOOTSTRAP && fields.is_empty() => (
+        VERSION if !local_wave && len <= MAX_BOOTSTRAP && fields.is_empty() => (
             LocalService::bind(
                 address,
                 origin,
                 CertificateDer::from(leaf.to_vec()),
                 PrivatePkcs8KeyDer::from(key.to_vec()).into(),
             )?,
-            read_scope,
+            Some(read_scope),
         ),
         #[cfg(target_os = "linux")]
-        browse::VERSION if PIPE => {
+        browse::VERSION if PIPE && !local_wave => {
             let library = browse::catalog(fields)?;
             let read_scope = read_scope
                 .with_library_accounts(&[browse::ACCOUNT])
@@ -164,7 +182,27 @@ async fn bootstrap<const PIPE: bool>(
                 PrivatePkcs8KeyDer::from(key.to_vec()).into(),
                 library,
             )?;
-            (service, read_scope)
+            (service, Some(read_scope))
+        }
+        #[cfg(target_os = "linux")]
+        LOCAL_WAVE_VERSION if PIPE && local_wave && len <= MAX_BOOTSTRAP => {
+            let &[a, b, c, d, e, f, g, h, i, j, k, l, m, n] = fields else {
+                return Err(invalid());
+            };
+            let metadata = LocalWaveMetadata::new(
+                u16::from_be_bytes([a, b]),
+                u32::from_be_bytes([c, d, e, f]),
+                u64::from_be_bytes([g, h, i, j, k, l, m, n]),
+            )
+            .ok_or_else(invalid)?;
+            let service = LocalService::bind_with_local_wave(
+                address,
+                origin,
+                CertificateDer::from(leaf.to_vec()),
+                PrivatePkcs8KeyDer::from(key.to_vec()).into(),
+                metadata,
+            )?;
+            (service, None)
         }
         _ => return Err(invalid()),
     };
@@ -226,11 +264,12 @@ async fn serve_pipes(
     mut input: pipe::Receiver,
     mut output: pipe::Sender,
     closed: pipe::Sender,
+    local_wave: bool,
 ) -> io::Result<()> {
     let foreground = tokio::select! {
         biased;
         gone = reader_gone(&closed) => { gone?; return Err(invalid()); }
-        ready = timeout(DEADLINE, bootstrap::<true>(&mut input)) => ready.map_err(|_| expired())??,
+        ready = timeout(DEADLINE, bootstrap_profile::<true>(&mut input, local_wave)) => ready.map_err(|_| expired())??,
     };
     // All exits, including malformed frames and lost parent, cancel and join
     // the independent LAN worker before returning to main.
@@ -248,7 +287,10 @@ async fn commands<const ATOMIC: bool>(
     foreground: &Foreground,
 ) -> io::Result<()> {
     let service = &foreground.service;
-    reply::<ATOMIC>(output, 0x80, &[]).await?;
+    let local_wave = foreground.read_scope.is_none();
+    reply::<ATOMIC>(output, if local_wave { 0x90 } else { 0x80 }, &[]).await?;
+    #[cfg(target_os = "linux")]
+    let mut local_wave_issued = false;
     let mut bytes = [0; MAX_COMMAND];
     loop {
         // No idle timer in the healthy case.
@@ -260,12 +302,21 @@ async fn commands<const ATOMIC: bool>(
             .await
             .map_err(|_| expired())??;
         match &bytes[..len] {
-            [1] => {
-                if let Ok(handoff) =
-                    service.issue_grant(Permission::Read, foreground.read_scope.clone())
-                {
+            [1] if !local_wave => {
+                let scope = foreground.read_scope.as_ref().ok_or_else(invalid)?;
+                if let Ok(handoff) = service.issue_grant(Permission::Read, scope.clone()) {
                     let id = handoff.id.wire();
                     reply::<ATOMIC>(output, 0x81, &[id.as_bytes(), &handoff.envelope]).await?;
+                } else {
+                    reply::<ATOMIC>(output, 0xff, &[]).await?;
+                }
+            }
+            #[cfg(target_os = "linux")]
+            [5] if local_wave && !local_wave_issued => {
+                local_wave_issued = true;
+                if let Ok(handoff) = service.issue_local_wave_read() {
+                    let id = handoff.id.wire();
+                    reply::<ATOMIC>(output, 0x91, &[id.as_bytes(), &handoff.envelope]).await?;
                 } else {
                     reply::<ATOMIC>(output, 0xff, &[]).await?;
                 }
@@ -275,7 +326,7 @@ async fn commands<const ATOMIC: bool>(
                 let revoked = service.revoke_grant(id).map_err(|_| invalid())?;
                 reply::<ATOMIC>(output, 0x82, &[&[u8::from(revoked)]]).await?;
             }
-            [3, id @ ..] if id.len() == 22 => {
+            [3, id @ ..] if !local_wave && id.len() == 22 => {
                 let id = ControllerId::parse(text(id)?).map_err(|_| invalid())?;
                 let revoked = service.revoke_controller(id).map_err(|_| invalid())?;
                 reply::<ATOMIC>(output, 0x82, &[&[u8::from(revoked)]]).await?;
