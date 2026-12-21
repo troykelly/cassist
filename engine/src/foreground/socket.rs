@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::{bootstrap, commands, expired, invalid, DEADLINE};
+use super::{bootstrap, expired, invalid, supervise_commands, DEADLINE};
 use socket2::{Socket, Type};
 use std::{
     io,
@@ -37,7 +37,7 @@ pub(super) fn run(fd: OwnedFd) -> io::Result<()> {
             let foreground = timeout(DEADLINE, bootstrap::<false>(&mut input))
                 .await
                 .map_err(|_| expired())??;
-            let outcome = commands::<false>(&mut input, &mut output, &foreground).await;
-            outcome.and(foreground.service.shutdown())
+            supervise_commands::<false>(&mut input, &mut output, foreground, std::future::pending())
+                .await
         })
 }

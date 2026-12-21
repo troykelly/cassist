@@ -19,6 +19,85 @@ fn service() -> LocalService {
 }
 
 #[test]
+fn worker_terminal_is_sticky_and_owner_stop_still_joins() {
+    use std::{future::poll_fn, pin::Pin};
+    use tokio::io::{duplex, AsyncReadExt};
+
+    let mut service = service();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let (mut writer, mut reader) = duplex(1);
+    // Start and cancel an observer before the worker actually exits.
+    runtime.block_on(async {
+        tokio::select! {
+            biased;
+            () = service.terminated() => panic!("healthy worker terminated"),
+            () = std::future::ready(()) => (),
+        }
+        assert_eq!(poll_fn(|cx| service.poll_owner_write(Pin::new(&mut writer), cx, &[1])).await.unwrap(), 1);
+        // A full buffer returns Pending while release is open. This must
+        // not hold the gate while the owned worker goes terminal.
+        tokio::select! {
+            biased;
+            _ = poll_fn(|cx| service.poll_owner_write(Pin::new(&mut writer), cx, &[2])) => panic!("full writer must pend"),
+            () = std::future::ready(()) => (),
+        }
+    });
+    service.stop.take().unwrap().send(()).unwrap();
+    runtime.block_on(async {
+        for _ in 0..2 {
+            time::timeout(Duration::from_secs(2), service.terminated())
+                .await
+                .unwrap();
+        }
+        assert_eq!(reader.read_u8().await.unwrap(), 1);
+        let result = poll_fn(|cx| service.poll_owner_write(Pin::new(&mut writer), cx, &[2])).await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        drop(writer);
+        assert_eq!(reader.read(&mut [0]).await.unwrap(), 0);
+    });
+    assert!(service.issue_grant(Permission::Read, acl()).is_err());
+    assert_eq!(
+        service.with_owner_release(|| panic!("terminal release must not run")),
+        None::<()>
+    );
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn worker_terminal_survives_error_and_unwind() {
+    for panic in [false, true] {
+        let (terminal, mut ended) = watch::channel(());
+        let worker = thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            worker_main(runtime, terminal, &Mutex::new(true), async move {
+                assert!(!panic, "injected worker panic");
+                Err(io::Error::other("injected worker failure"))
+            })
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            assert!(time::timeout(Duration::from_secs(2), ended.changed())
+                .await
+                .unwrap()
+                .is_err());
+        });
+        if panic {
+            assert!(worker.join().is_err());
+        } else {
+            assert!(worker.join().unwrap().is_err());
+        }
+    }
+}
+
+#[test]
 fn stopped_run_closes_its_queued_listener_connection() {
     use std::{io::Read, net::TcpStream};
 
@@ -65,7 +144,11 @@ fn stopped_run_closes_its_queued_listener_connection() {
     stop.send(()).unwrap();
     // run's biased select checks stop before accept. Exercise its real
     // listener release and keep the runtime alive through the observation.
-    runtime.block_on(run(listener, tls, state, signal)).unwrap();
+    let release = Mutex::new(true);
+    runtime
+        .block_on(run(listener, tls, state, signal, &release))
+        .unwrap();
+    assert!(!*release.lock().unwrap());
     match queued.read(&mut [0]) {
         Ok(0) => (),
         Err(error) if error.kind() == io::ErrorKind::ConnectionReset => (),

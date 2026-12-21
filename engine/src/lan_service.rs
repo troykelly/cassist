@@ -30,7 +30,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{oneshot, Notify},
+    sync::{oneshot, watch, Notify},
     task::JoinSet,
     time::{self, Instant},
 };
@@ -75,6 +75,8 @@ pub struct LocalService {
     state: Arc<State>,
     stop: Option<oneshot::Sender<()>>,
     worker: Option<JoinHandle<io::Result<()>>>,
+    terminal: watch::Receiver<()>,
+    owner_release: Arc<Mutex<bool>>,
 }
 
 /// Closed technical projection of one independently verified immutable PCM16
@@ -357,16 +359,66 @@ impl LocalService {
             tokio::net::TcpListener::from_std(listener)?
         };
         let (stop, signal) = oneshot::channel();
+        let (terminal, terminated) = watch::channel(());
+        let owner_release = Arc::new(Mutex::new(true));
+        let worker_release = Arc::clone(&owner_release);
         let worker_state = Arc::clone(&state);
         let worker = thread::Builder::new()
             .name("cassist-lan-control".into())
-            .spawn(move || runtime.block_on(run(listener, tls, worker_state, signal)))?;
+            .spawn(move || {
+                worker_main(
+                    runtime,
+                    terminal,
+                    &worker_release,
+                    run(listener, tls, worker_state, signal, &worker_release),
+                )
+            })?;
         Ok(Self {
             address,
             state,
             stop: Some(stop),
             worker: Some(worker),
+            terminal: terminated,
+            owner_release,
         })
+    }
+
+    /// Observe termination, not readiness or a successful shutdown result.
+    /// The owner still must consume and join this service, and treat any
+    /// termination before an owner-requested stop as a failure.
+    #[doc(hidden)]
+    pub async fn terminated(&self) {
+        // The only sender never sends values. Its drop is persistent, so this
+        // also works before the first poll and after cancelled observations.
+        let _ = self.terminal.clone().changed().await;
+    }
+
+    /// Synchronous counterpart used at command boundaries. A terminal
+    /// observation stays terminal, including before the thread is joinable.
+    #[doc(hidden)]
+    pub fn is_terminated(&self) -> bool {
+        self.owner_release.lock().map_or(true, |open| !*open)
+    }
+
+    /// Order one private transport poll against worker retirement. Only a
+    /// nonblocking owner pipe or socket may be supplied as the writer.
+    #[doc(hidden)]
+    pub fn poll_owner_write(
+        &self,
+        output: std::pin::Pin<&mut impl tokio::io::AsyncWrite>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        self.with_owner_release(|| output.poll_write(cx, bytes))
+            .unwrap_or_else(|| std::task::Poll::Ready(Err(io::ErrorKind::InvalidData.into())))
+    }
+
+    fn with_owner_release<T>(&self, poll: impl FnOnce() -> T) -> Option<T> {
+        let open = self.owner_release.lock().ok()?;
+        if !*open {
+            return None;
+        }
+        Some(poll())
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -382,7 +434,8 @@ impl LocalService {
     ) -> Result<PairingHandoff, PairingError> {
         let mut authority = self.state.authority()?;
         let now = ClockSample::now()?;
-        if self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+        if self.is_terminated()
+            || self.worker.as_ref().is_none_or(JoinHandle::is_finished)
             || !self.state.identity.valid_at(now.unix_seconds)
         {
             return Err(PairingError::Unavailable);
@@ -397,10 +450,14 @@ impl LocalService {
         // Maximum origin: 8 + 253 + 6 bytes. This closed schema never exceeds 1 KiB.
         let mut bytes = Zeroizing::new(Vec::with_capacity(1024));
         serde_json::to_writer(&mut *bytes, &envelope).expect("fixed envelope into Vec");
-        Ok(PairingHandoff {
+        let handoff = self.with_owner_release(|| PairingHandoff {
             id: grant.id,
             envelope: bytes,
-        })
+        });
+        if handoff.is_none() {
+            authority.revoke_grant_immediately(grant.id);
+        }
+        handoff.ok_or(PairingError::Unavailable)
     }
 
     /// Trusted owner only, after independent explicit approval of this exact
@@ -481,6 +538,7 @@ impl LocalService {
     }
 
     fn join(&mut self) -> io::Result<()> {
+        close_owner_release(&self.owner_release);
         self.state.close_outputs();
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -500,11 +558,40 @@ impl Drop for LocalService {
     }
 }
 
+fn close_owner_release(release: &Mutex<bool>) {
+    *release
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+}
+
+struct CloseRelease<'a>(&'a Mutex<bool>);
+
+impl Drop for CloseRelease<'_> {
+    fn drop(&mut self) {
+        close_owner_release(self.0);
+    }
+}
+
+fn worker_main(
+    runtime: tokio::runtime::Runtime,
+    terminal: watch::Sender<()>,
+    owner_release: &Mutex<bool>,
+    work: impl std::future::Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    // Sender closure is a sticky terminal notification, even on unwind.
+    // Drop the runtime (including any cancelled tasks) before publishing it.
+    let _terminal = terminal;
+    let worker_runtime = runtime;
+    let _release = CloseRelease(owner_release);
+    worker_runtime.block_on(work)
+}
+
 async fn run(
     listener: tokio::net::TcpListener,
     tls: TlsAcceptor,
     state: Arc<State>,
     mut stop: oneshot::Receiver<()>,
+    owner_release: &Mutex<bool>,
 ) -> io::Result<()> {
     struct Close(Arc<State>);
     impl Drop for Close {
@@ -512,8 +599,13 @@ async fn run(
             self.0.close_outputs();
         }
     }
+    let release = CloseRelease(owner_release);
     let _close = Close(Arc::clone(&state));
     let mut tasks = JoinSet::new();
+    // On failure/unwind close owner output before the JoinSet or listener
+    // are destroyed. Keep the guard armed during setup, then move its drop
+    // position in front of the constructed JoinSet and output fence guard.
+    let release = release;
     let mut admissions = VecDeque::with_capacity(ADMISSIONS_PER_SECOND);
     let mut maintenance = time::interval(MAINTENANCE_INTERVAL);
     maintenance.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -578,6 +670,8 @@ async fn run(
             }
         }
     }
+    drop(release);
+    state.close_outputs();
     drop(listener);
     tasks.shutdown().await;
     Ok(())
