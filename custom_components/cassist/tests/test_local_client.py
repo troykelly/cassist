@@ -1,16 +1,10 @@
 """Synthetic loopback fixtures; no Home Assistant runtime or live host."""
 
 import asyncio
-import base64
 import hashlib
-import ipaddress
 import json
-import ssl
-import tempfile
 import traceback
 import unittest
-from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from unittest.mock import patch
 
 import h11
@@ -18,32 +12,20 @@ from asn1crypto.keys import PublicKeyAlgorithm
 from asn1crypto.x509 import Certificate
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.serialization import (
     Encoding,
-    NoEncryption,
-    PrivateFormat,
     PublicFormat,
 )
-from cryptography.x509.oid import NameOID
 from wsproto import ConnectionType, WSConnection, events
 
 from custom_components.cassist import client
 from custom_components.cassist._local_transport import _raw_spki
-
-
-def b64(raw):
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+from custom_components.cassist.tests.loopback_fixture import HELLO, INSTANCE, TOKEN, b64, leaf, server_context, standard_key
 
 
 GRANT = b64(b"g" * 32)
-TOKEN = b64(b"t" * 32)
-INSTANCE = b64(b"i" * 16)
 PRIVATE_MARKER = "synthetic-sensitive-backend-detail"
-HELLO = {
-    "type": "hello", "version": 1, "engineInstance": INSTANCE,
-    "connectionId": b64(b"c" * 16), "binding": "direct_tls", "maxInFlight": 1,
-}
 
 
 class Store:
@@ -74,18 +56,9 @@ class LocalClientTest(unittest.IsolatedAsyncioTestCase):
     def certificate(self, san="127.0.0.1", expired=False, alternate=False):
         key = (
             rsa.generate_private_key(public_exponent=65537, key_size=2048)
-            if alternate else ec.generate_private_key(ec.SECP256R1())
+            if alternate else standard_key()
         )
-        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
-        now = datetime.now(UTC)
-        cert = (
-            x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
-            .serial_number(x509.random_serial_number())
-            .not_valid_before(now - timedelta(days=2))
-            .not_valid_after(now + timedelta(days=-1 if expired else 1))
-            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address(san))]), critical=False)
-            .sign(key, hashes.SHA256())
-        )
+        cert = leaf(key, san, expired)
         standard = key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
         if alternate:
             # RSA's NULL key algorithm parameter is present in the normal
@@ -106,14 +79,7 @@ class LocalClientTest(unittest.IsolatedAsyncioTestCase):
             self.normalized_pin = b64(hashlib.sha256(standard).digest())
             standard = expected
         pin = b64(hashlib.sha256(standard).digest())
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.set_alpn_protocols(["http/1.1"])
-        with tempfile.TemporaryDirectory() as tmp:
-            certificate, private = Path(tmp) / "cert.pem", Path(tmp) / "key.pem"
-            certificate.write_bytes(cert.public_bytes(Encoding.PEM))
-            private.write_bytes(key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
-            context.load_cert_chain(certificate, private)
-        return context, pin
+        return server_context(cert, key), pin
 
     async def serve(self, handler):
         async def accepted(reader, writer):

@@ -166,13 +166,15 @@ for pattern, minimum in (("test_local_client.py", 20), ("test_core_lifecycle.py"
     if not result.wasSuccessful() or result.testsRun < minimum or result.skipped or result.expectedFailures:
         raise SystemExit(1)
 PY
-# A fresh process is necessary for Core to import custom_components from the
-# temporary config directory rather than reuse the client suite's import.
-"${clean[@]}" "$py" -I -B "$repo/custom_components/cassist/tests/test_core_manager.py"
+# Each manager case needs its own fresh interpreter so that Core imports
+# custom_components from that case's temporary config directory.
+manager_test=$repo/custom_components/cassist/tests/test_core_manager.py
+"${clean[@]}" "$py" -I -B "$manager_test" CoreManagerTest.test_cold_add_failed_publication_reload_and_remove_across_restart
+"${clean[@]}" "$py" -I -B "$manager_test" CoreManagerTest.test_warm_approved_tls_load_and_unload
 if [[ $1 = core ]]; then
   "${clean[@]}" "$scratch/venv/bin/ruff" check --no-cache --isolated \
     custom_components/cassist/__init__.py custom_components/cassist/_entry.py \
     custom_components/cassist/_local_transport.py custom_components/cassist/client.py \
     custom_components/cassist/tests/test_local_client.py custom_components/cassist/tests/test_core_lifecycle.py \
-    custom_components/cassist/tests/test_core_manager.py
+    custom_components/cassist/tests/test_core_manager.py custom_components/cassist/tests/loopback_fixture.py
 fi
