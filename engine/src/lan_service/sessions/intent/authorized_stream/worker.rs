@@ -566,12 +566,7 @@ fn idle_wait_is_pending_with_no_self_wake_until_fence_or_alarm() {
         let (_, _, idle_alarm) = real_alarm(5_000_000_000);
         #[cfg(not(target_os = "linux"))]
         let idle_alarm = tokio::time::Instant::now() + Duration::from_secs(5);
-        let mut idle = std::pin::pin!(wait(
-            &fence,
-            &mut captures,
-            &mut decoded,
-            idle_alarm
-        ));
+        let mut idle = std::pin::pin!(wait(&fence, &mut captures, &mut decoded, idle_alarm));
         assert!(idle.as_mut().poll(&mut cx).is_pending());
         tokio::time::sleep(Duration::from_millis(12)).await;
         assert_eq!(count.0.load(Ordering::Relaxed), 0);

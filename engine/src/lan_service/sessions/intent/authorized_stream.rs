@@ -207,7 +207,10 @@ impl<'a> Selected<'a> {
                 sink,
             )
             .map_err(Error::Stream)?;
-        let ready = self.work.ready(Instant::now()).map_err(|_| Error::Retired)?;
+        let ready = self
+            .work
+            .ready(Instant::now())
+            .map_err(|_| Error::Retired)?;
         Ok(Staged {
             registry: self.registry,
             ready: Some(ready),
