@@ -244,6 +244,10 @@ def cleanup_activation(proc, owned):
 
 
 def collect_activation(proc, deadline, ha_client=False):
+    return runtime_pass(collect_runtime(proc, deadline), ha_client)
+
+
+def collect_runtime(proc, deadline):
     output, errors = bytearray(), bytearray()
     with selectors.DefaultSelector() as selector:
         selector.register(proc.stdout, selectors.EVENT_READ, output)
@@ -261,7 +265,7 @@ def collect_activation(proc, deadline, ha_client=False):
                     key.data.extend(data)
                     require(len(key.data) <= RUNTIME_LIMIT)
     require(not errors)
-    return runtime_pass(output, ha_client)
+    return bytes(output)
 
 
 def run_activation(harness, private, ha_python=None, checkout=None):
@@ -271,14 +275,44 @@ def run_activation(harness, private, ha_python=None, checkout=None):
            "CASSIST_SYNTHETIC_POST_LINK_TEST": "1"}
     if ha_python is not None:
         env.update(CASSIST_SYNTHETIC_HA_PYTHON=str(ha_python), CASSIST_SYNTHETIC_HA_CHECKOUT=str(checkout))
-    proc = subprocess.Popen([str(harness), "--exact", ACTIVATION_TEST, "--test-threads=1", "--format=terse"],
-                            cwd=private, env=env,
+    command = [str(harness), "--exact", ACTIVATION_TEST, "--test-threads=1", "--format=terse"]
+    client_elapsed = run_runtime(command, private, env, deadline,
+                                 lambda proc: collect_activation(proc, deadline, ha_python is not None))
+    return int((time.monotonic() - start) * 1000), client_elapsed
+
+
+def eligible_exec_pass(output):
+    require(output == b"CASSIST_POST_LINK_ELIGIBLE_EXEC_OK\n")
+
+
+def run_eligible_exec(original, exe, expected, private, ha_python, checkout):
+    start = time.monotonic()
+    deadline = start + RUNTIME_TIMEOUT
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(private), "TMPDIR": str(private), "LANG": "C", "LC_ALL": "C"}
+    command = [str(ha_python), "-I", "-B", str(checkout / "release/rights/eligible_exec.py"),
+               str(checkout), str(original.fileno()), str(exe), expected[1]]
+    run_runtime(command, private, env, deadline,
+                lambda proc: eligible_exec_pass(collect_runtime(proc, deadline)), pass_fds=(original.fileno(),))
+    return int((time.monotonic() - start) * 1000)
+
+
+def run_runtime(command, private, env, deadline, collect, *, pass_fds=()):
+    proc = subprocess.Popen(command, cwd=private, env=env, pass_fds=pass_fds,
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             start_new_session=True)
     owned = True
     try:
-        client_elapsed = collect_activation(proc, deadline, ha_python is not None)
-        wait_until(lambda: terminal_leader(proc.pid), deadline)
+        result = collect(proc)
+        def successful_leader():
+            terminal = terminal_leader(proc.pid)
+            if terminal is None:
+                return False
+            # A failed helper may have lost its descendants. Refuse while
+            # the unreaped leader still pins the group for emergency cleanup.
+            require(terminal.si_code == os.CLD_EXITED and terminal.si_status == 0)
+            return True
+
+        wait_until(successful_leader, deadline)
         # Once the reap is attempted, do not signal even if it fails or is interrupted.
         owned = False
         try:
@@ -292,7 +326,7 @@ def run_activation(harness, private, ha_python=None, checkout=None):
     finally:
         proc.stdout.close()
         proc.stderr.close()
-    return int((time.monotonic() - start) * 1000), client_elapsed
+    return result
 
 
 def gnu_build_id(data, notes):
@@ -456,8 +490,14 @@ def main():
     parser.add_argument("--target", required=True, choices=TARGETS)
     parser.add_argument("--native-activation", action="store_true")
     parser.add_argument("--native-ha-client", action="store_true", help="require the synthetic Python client through Linux Read custody on native CI")
+    parser.add_argument("--native-eligible-exec", action="store_true",
+                        help="require the separate synthetic selected-FD exec witness on native CI")
     parser.add_argument("--commit")
     args = parser.parse_args()
+    if args.native_ha_client and not args.native_activation:
+        parser.error("--native-ha-client requires --native-activation")
+    if args.native_eligible_exec and not args.native_ha_client:
+        parser.error("--native-eligible-exec requires --native-activation and --native-ha-client")
     target = args.target
     stage = "private build directory"
     try:
@@ -549,12 +589,24 @@ def main():
                     require(executable_snapshot(original, exe) == expected and
                             executable_snapshot(test, harness) == expected_test and
                             git("rev-parse", "HEAD") == commit and not git("status", "--porcelain"))
+                    if args.native_eligible_exec:
+                        stage = "bounded synthetic eligible FD execution"
+                        eligible_dir = private / "eligible-exec"
+                        eligible_dir.mkdir(mode=0o700)
+                        eligible_ms = run_eligible_exec(original, exe, expected, eligible_dir, ha_python, root)
+                        stage = "executable and checkout continuity after eligible FD execution"
+                        require(executable_snapshot(original, exe) == expected and
+                                executable_snapshot(test, harness) == expected_test and
+                                git("rev-parse", "HEAD") == commit and not git("status", "--porcelain"))
                 evidence.update(scope="post-link-observation+synthetic-runtime", runtime_test=ACTIVATION_TEST,
                                 runtime_result="pass", runtime_exit_code=0, runtime_elapsed_ms=elapsed)
                 if args.native_ha_client:
                     evidence.update(runtime_ha_client="pass", runtime_ha_client_python="3.13.5",
                                     runtime_ha_client_profile="linux-read-custody-v1",
                                     runtime_ha_client_prepare_ms=prepare_ms, runtime_ha_client_elapsed_ms=client_ms)
+                if args.native_eligible_exec:
+                    evidence.update(runtime_eligible_exec="pass", runtime_eligible_exec_profile="linux-eligible-execveat-v1",
+                                    runtime_eligible_exec_elapsed_ms=eligible_ms)
             stage = "private build cleanup"
         print(json.dumps(evidence, sort_keys=True))
     except CleanupUnconfirmed:
