@@ -1472,7 +1472,11 @@ async fn answer_provider(
         }
         "/abs/api/libraries/abs-podcasts/items" => {
             assert_eq!(url.query(), Some("limit=100&page=0&minified=1"));
-            json!({"results":[{"id":"podcast-private","libraryId":"abs-podcasts","mediaType":"podcast","isMissing":false,"isInvalid":false,"media":{"metadata":{"title":"Synthetic podcast"}}},{"id":"missing-podcast","libraryId":"abs-podcasts","mediaType":"podcast","isMissing":true,"media":{"metadata":{"title":"Missing podcast"}}},{"id":"unknown-podcast","libraryId":"abs-podcasts","mediaType":"podcast","media":{"metadata":{"title":"Unknown podcast"}}}],"total":3,"limit":100,"page":0})
+            if mode == 40 {
+                json!({"results":[{"id":"podcast-private","libraryId":"abs-podcasts","mediaType":"podcast","isMissing":false,"isInvalid":false,"media":{"metadata":{"title":"Title abs-podcasts"}}},{"id":"ordinary-podcast","libraryId":"abs-podcasts","mediaType":"podcast","media":{"metadata":{"title":"Ordinary podcast"}}}],"total":2,"limit":100,"page":0})
+            } else {
+                json!({"results":[{"id":"podcast-private","libraryId":"abs-podcasts","mediaType":"podcast","isMissing":false,"isInvalid":false,"media":{"metadata":{"title":"Synthetic podcast"}}},{"id":"missing-podcast","libraryId":"abs-podcasts","mediaType":"podcast","isMissing":true,"media":{"metadata":{"title":"Missing podcast"}}},{"id":"unknown-podcast","libraryId":"abs-podcasts","mediaType":"podcast","media":{"metadata":{"title":"Unknown podcast"}}}],"total":3,"limit":100,"page":0})
+            }
         }
         "/abs/api/items/podcast-private" => {
             assert_eq!(url.query(), Some("expanded=1"));
@@ -1493,9 +1497,13 @@ async fn answer_provider(
         }
         "/abs/api/libraries/abs-root/items" | "/api/libraries/abs-root/items" => {
             assert_eq!(url.query(), Some("limit=100&page=0&minified=1"));
-            let total = if mode == 2 { 101 } else { 33 };
-            let rows:Vec<_> = (0..total.min(100)).map(|i| json!({"id":format!("abs-item-{i}"),"libraryId":"abs-root","mediaType":"book","media":{"metadata":{"title":if mode==1 && i==0 {"Updated"} else {"Story"}}}})).collect();
-            json!({"results": rows,"total":total,"limit":100,"page":0})
+            if mode == 29 {
+                json!({"results":[{"id":"abs-item-private","libraryId":"abs-root","mediaType":"book","media":{"metadata":{"title":"Title abs-root"}}},{"id":"abs-item-public","libraryId":"abs-root","mediaType":"book","media":{"metadata":{"title":"Ordinary audiobook"}}}],"total":2,"limit":100,"page":0})
+            } else {
+                let total = if mode == 2 { 101 } else { 33 };
+                let rows:Vec<_> = (0..total.min(100)).map(|i| json!({"id":format!("abs-item-{i}"),"libraryId":"abs-root","mediaType":"book","media":{"metadata":{"title":if mode==1 && i==0 {"Updated"} else {"Story"}}}})).collect();
+                json!({"results": rows,"total":total,"limit":100,"page":0})
+            }
         }
         "/emby/emby/System/Info/Public" | "/emby/System/Info/Public" => json!({"Id":"server-1"}),
         "/emby/emby/Users/user-1/Views" | "/emby/Users/user-1/Views" => {
@@ -1916,6 +1924,107 @@ fn app_call(client: &mut AppClient, id: u32, op: &str, body: Value, timeout_ms: 
 }
 
 #[test]
+fn abs_children_hide_enclosing_library_id_on_both_transports() {
+    let (upstream, catalog) = provider_fixture();
+    let fixture = setup_with_catalogs("127.0.0.1", "127.0.0.1:0", None, Some(catalog));
+    let pair = session_pair(&fixture, library_acl());
+    let providers = browse(&fixture, &pair, "/v1/providers");
+    let provider = providers.body["providers"][0]["id"].as_str().unwrap();
+    let roots_path = format!("/v1/providers/{provider}/libraries");
+    let mut client = app_connect_headers(
+        &fixture,
+        &pair["accessToken"],
+        (false, false),
+        (false, false),
+        ("Cassist-Library-Audio-Detail: 1\r\n", true),
+    );
+    app_read(&mut client);
+    let ws = app_call(&mut client, 1, "library.providers", json!({}), 5000);
+    let ws_provider = &ws["body"]["providers"][0]["id"];
+    for (index, (mode, root_title, root_raw, kind, ordinary)) in [
+        (29, "Fiction", "abs-root", "audiobook", "Ordinary audiobook"),
+        (
+            40,
+            "Synthetic podcasts",
+            "abs-podcasts",
+            "podcast",
+            "Ordinary podcast",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        upstream.mode.store(mode, Ordering::SeqCst);
+        let before = upstream.calls.load(Ordering::SeqCst);
+        let roots = browse(&fixture, &pair, &roots_path);
+        assert_eq!(roots.status, 200);
+        let root = roots.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["title"] == root_title)
+            .unwrap();
+        let page = browse(
+            &fixture,
+            &pair,
+            &format!(
+                "/v1/library/items/{}/children",
+                root["id"].as_str().unwrap()
+            ),
+        );
+        assert_eq!(page.status, 200);
+        let roots = app_call(
+            &mut client,
+            2 + 2 * index as u32,
+            "library.roots",
+            json!({"providerId":ws_provider}),
+            5000,
+        );
+        let root = roots["body"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["title"] == root_title)
+            .unwrap();
+        let ws_page = app_call(
+            &mut client,
+            3 + 2 * index as u32,
+            "library.children",
+            json!({"itemId":root["id"]}),
+            5000,
+        );
+        assert_eq!(ws_page["type"], "result");
+        for body in [&page.body, &ws_page["body"]] {
+            let items = body["items"].as_array().unwrap();
+            assert_eq!(items.len(), 2);
+            assert!(items
+                .iter()
+                .all(|row| row["kind"] == kind && row["selection"] == "unsupported"));
+            assert!(items.iter().any(|row| row["title"] == "Untitled"));
+            assert!(items.iter().any(|row| row["title"] == ordinary));
+            assert!(!body.to_string().contains(root_raw));
+            assert!(body["nextCursor"].is_null());
+        }
+        assert_eq!(upstream.calls.load(Ordering::SeqCst) - before, 6);
+        // HTTP never grants nested navigation; the existing negotiated socket
+        // still does, even when the eligible podcast's display title is hidden.
+        assert!(page.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["children"] == "unsupported"));
+        let items = ws_page["body"]["items"].as_array().unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .filter(|row| row["children"] == "available")
+                .count(),
+            if mode == 40 { 1 } else { 0 }
+        );
+    }
+}
+
+#[test]
 fn app_wss_abs_podcast_episodes_revalidate_exact_scope() {
     let (upstream, catalog) = provider_fixture();
     upstream.mode.store(30, Ordering::SeqCst);
@@ -2005,6 +2114,14 @@ fn app_wss_abs_podcast_episodes_revalidate_exact_scope() {
         .iter()
         .chain(tail)
         .any(|row| row["title"] == "Untitled"));
+    assert!(episodes
+        .iter()
+        .chain(tail)
+        .any(|row| row["title"] == "Synthetic episode"));
+    for page in [&first, &last] {
+        assert!(!page["body"].to_string().contains("abs-podcasts"));
+        assert!(!page["body"].to_string().contains("podcast-private"));
+    }
     assert!(last["body"]["nextCursor"].is_null());
     assert!(!first.to_string().contains("/private/"));
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 7);
