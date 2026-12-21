@@ -2,6 +2,7 @@
 """Fail-closed release inventory and structural evidence gate (no provider calls)."""
 
 import argparse
+from contextlib import contextmanager
 from functools import cache
 import hashlib
 import json
@@ -15,6 +16,10 @@ import sys
 from release.versions import Version
 
 
+DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+LEAF = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY
+MAX_REPORT_BYTES = 64 * 1024**2
+CHUNK_BYTES = 1024**2
 STEPS = ("delivery", "verification", "recovery")
 EVIDENCE_STEPS = ("prerequisites", "rights", "recovery", "delivery", "verification")
 MANIFEST_FIELDS = ("artifacts", "infrastructure_plans", "migration_checksums", "platform_mappings")
@@ -219,6 +224,40 @@ def candidate(commit, root=Path(__file__).resolve().parents[2]):
     return git("show", f"{commit}:{inventory_path}"), exists
 
 
+@contextmanager
+def open_directory(path):
+    """Open each component without following symbolic links."""
+    path = Path(path)
+    require(".." not in path.parts, "invalid directory path")
+    fd = os.open(path.anchor or ".", DIRECTORY)
+    try:
+        for part in path.parts[int(path.is_absolute()):]:
+            child = os.open(part, DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def fingerprint(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
+
+
+def stream_digest(stream, size, buffer, *, write=None):
+    digest = hashlib.sha256()
+    while size:
+        count = stream.readinto(buffer[:size])
+        require(count, "short payload")
+        chunk = buffer[:count]
+        digest.update(chunk)
+        if write is not None:
+            write(chunk)
+        size -= count
+    return digest.hexdigest()
+
+
 def read_regular(path, limit, *, dir_fd=None):
     """Bound the read and refuse symlinks and special files at the opened leaf."""
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY, dir_fd=dir_fd)
@@ -244,17 +283,46 @@ def record_report(blob, digest, manifest_pin, target, step):
     return record["report_sha256"]
 
 
-def evidence_records(directory):
+def verify_report(dir_fd, digest):
+    """Verify opaque report bytes through an already opened trusted directory."""
+    require(match(HEX, digest), "invalid report digest")
+    name = f"report.{digest}"
+    info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "unsafe report file")
+    require(0 <= info.st_size <= MAX_REPORT_BYTES, "report exceeds size limit")
+    before = fingerprint(info)
+    fd = os.open(name, LEAF, dir_fd=dir_fd)
+    try:
+        require(fingerprint(os.fstat(fd)) == before, "report changed before read")
+        with os.fdopen(fd, "rb", buffering=0, closefd=False) as stream:
+            buffer = memoryview(bytearray(max(1, min(CHUNK_BYTES, info.st_size))))
+            require(stream_digest(stream, info.st_size, buffer) == digest, "report digest mismatch")
+            require(not stream.read(1), "report grew during read")
+        require(fingerprint(os.fstat(fd)) == before ==
+                fingerprint(os.stat(name, dir_fd=dir_fd, follow_symlinks=False)), "report changed during read")
+    finally:
+        os.close(fd)
+
+
+def evidence_records(directory, reports=None):
+    """Construct the trusted lifecycle callback without changing record schemas.
+
+    Reports use the staged ``report.<sha256>`` name, in the record directory
+    by default. Keep both stores quiescent throughout validation.
+    """
     def has_record(digest, manifest_pin, target, step):
         if not match(HEX, digest):
             return False
         try:
-            dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
+            with open_directory(directory) as dir_fd:
                 blob = read_regular(digest, MAX_RECORD_BYTES, dir_fd=dir_fd)
-            finally:
-                os.close(dir_fd)
-            return bool(record_report(blob, digest, manifest_pin, target, step))
+                report = record_report(blob, digest, manifest_pin, target, step)
+                if reports is None:
+                    verify_report(dir_fd, report)
+                else:
+                    with open_directory(reports) as report_fd:
+                        verify_report(report_fd, report)
+            return True
         except (OSError, Invalid):
             return False
 
@@ -269,16 +337,17 @@ def main(argv=None):
     parser.add_argument("--manifest-sha256", required=True, help="independently persisted manifest SHA-256")
     parser.add_argument("--evidence", required=True, type=Path)
     parser.add_argument("--records", required=True, type=Path, help="trusted directory of content-addressed evidence")
+    parser.add_argument("--reports", type=Path, help="trusted directory of report.<sha256> files (default: --records)")
     args = parser.parse_args(argv)
     try:
         inventory, exists = candidate(args.commit)
         validate(inventory, read_regular(args.manifest, MAX_DOCUMENT_BYTES),
                  read_regular(args.evidence, MAX_DOCUMENT_BYTES), args.manifest_sha256,
-                 args.commit, args.phase, exists, evidence_records(args.records))
+                 args.commit, args.phase, exists, evidence_records(args.records, args.reports))
     except (Invalid, OSError, subprocess.CalledProcessError) as err:
         print(f"Inventory gate refused: {err}", file=sys.stderr)
         return 1
-    print(f"Inventory {args.phase} structural checks passed (not provider verification)")
+    print(f"Inventory {args.phase} structure and report bytes verified (not provider verification)")
     return 0
 
 
