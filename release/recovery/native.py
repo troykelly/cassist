@@ -7,13 +7,13 @@ import fcntl
 import hashlib
 import os
 from pathlib import Path
-import stat
 import struct
 import sys
 from typing import TYPE_CHECKING
 
 from release.inventory import preflight as gate, staged
 from .quarantine import _private
+from .sealed import publish, source_size
 
 if TYPE_CHECKING:
     from .state import Operation
@@ -43,7 +43,7 @@ class _Request:
         return gate.sha(f'linux-native-stage:{state}:{self.key}:{self.binary_sha256}'.encode('ascii'))
 
 
-def _consume(stage, name, request, *, reserve=None, write=None, sync=False):
+def _consume(stage, name, request, *, write=None, sync=False):
     digest = hashlib.sha256()
     with stage.payload_reader(name, request.binary_sha256, _MAX_BINARY) as (stream, size):
         header = stream.read(64)
@@ -51,8 +51,6 @@ def _consume(stage, name, request, *, reserve=None, write=None, sync=False):
         kind, machine, version = struct.unpack_from('<HHI', header, 16)
         gate.require(kind in (2, 3) and machine == TARGETS[request.target] and version == 1,
                      'wrong Linux binary header')
-        if reserve is not None:
-            reserve(size)
         digest.update(header)
         if write is not None:
             write(header)
@@ -138,43 +136,17 @@ class _LocalSlots:
         return Observation(request.operation, result, request.evidence(result.value))
 
     def submit(self, request, source):
-        # No named pending state, nor cleanup of unfamiliar paths. The last
-        # reference disposes the unlinked inode even on process death.
-        writer = os.open('.', os.O_WRONLY | os.O_TMPFILE, 0o600, dir_fd=self.root)
-        reader = None
-        try:
-            try:
-                def reserve(size):
-                    info = os.fstatvfs(self.root)
-                    rounded = ((size + info.f_frsize - 1) // info.f_frsize) * info.f_frsize
-                    gate.require(info.f_bavail * info.f_frsize >= rounded + self.config._reserve_bytes and
-                                 info.f_favail >= self.config._reserve_inodes, 'insufficient native slot capacity')
-                    os.posix_fallocate(writer, 0, size)
+        size = source_size(source.stage, request.name, _MAX_BINARY)
+        gate.require(size >= 64, 'not Linux ELF64')
 
-                def write(blob):
-                    rest = memoryview(blob)
-                    while rest:
-                        count = os.write(writer, rest)
-                        if not count:
-                            raise OSError('short native slot write')
-                        rest = rest[count:]
+        def populate(write):
+            _consume(source.stage, request.name, request, write=write)
+            source.check_current()
 
-                _consume(source.stage, request.name, request, reserve=reserve, write=write)
-                source.check_current()
-                os.fchmod(writer, 0o400)
-                os.fsync(writer)
-                info = os.fstat(writer)
-                reader = os.open(f'/proc/self/fd/{writer}', os.O_RDONLY)
-                gate.require(staged.fingerprint(os.fstat(reader)) == staged.fingerprint(info) and
-                             stat.S_ISREG(info.st_mode) and info.st_nlink == 0, 'invalid native temporary inode')
-                _private(info, 0o400)
-            finally:
-                os.close(writer)
+        def before_link():
+            source.check_current()
             self._check_root()
-            # Linux linkat(AT_SYMLINK_FOLLOW), anchored at the held root and
-            # guaranteed no-replace. No chmod/rename/unlink of any pre-existing slot.
-            os.link(f'/proc/self/fd/{reader}', request.key, dst_dir_fd=self.root, follow_symlinks=True)
-            self._verify(request, identity=(info.st_dev, info.st_ino))
-        finally:
-            if reader is not None:
-                os.close(reader)
+
+        identity = publish(self.root, request.key, populate, before_link, size=size,
+                           reserve_bytes=self.config._reserve_bytes, reserve_inodes=self.config._reserve_inodes)
+        self._verify(request, identity=identity)
