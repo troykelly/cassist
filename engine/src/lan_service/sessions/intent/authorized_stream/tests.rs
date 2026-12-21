@@ -913,6 +913,7 @@ fn event_worker_uses_real_nonblocking_udp_and_drains() {
         Composed::Finish,
         Composed::RevokeCredential,
         Composed::RetireRoute,
+        Composed::ExpireResource,
     ] {
         composed_service_worker(case);
     }
@@ -931,6 +932,7 @@ enum Composed {
     Finish,
     RevokeCredential,
     RetireRoute,
+    ExpireResource,
 }
 
 fn composed_service_worker(case: Composed) {
@@ -1036,7 +1038,10 @@ fn composed_service_worker(case: Composed) {
     )
     .unwrap();
     let fence = Arc::new(HandoffFence::default());
-    let expiry = now.monotonic + Duration::from_secs(30);
+    let held = matches!(case, Composed::ExpireResource);
+    const LEASE: Duration = Duration::from_secs(8);
+    const CLOSE_BOUND: Duration = Duration::from_secs(18);
+    let expiry = Instant::now() + if held { LEASE } else { Duration::from_secs(30) };
     let preparing = route
         .begin(
             state,
@@ -1148,14 +1153,65 @@ fn composed_service_worker(case: Composed) {
         .enable_time()
         .build()
         .unwrap();
-    let (end, cost) = running.run(
-        &mut clock,
-        &ptp,
-        &worker::FixtureSchedule::new(101_000_100),
-        inbox,
-        &runtime,
-    );
-    let expected = if cancelled {
+    let (end, cost) = if held {
+        // Keep the actual clock sender alive: expiry must close the fence
+        // through the real control-plane alarm, not through sender Drop.
+        let schedule = worker::FixtureSchedule::with_event_timeout(
+            101_000_100,
+            CLOSE_BOUND + Duration::from_secs(5),
+        );
+        let (entered, loaned) = std::sync::mpsc::sync_channel(1);
+        let (resume, release) = std::sync::mpsc::sync_channel(1);
+        std::thread::scope(|scope| {
+            let fence = &fence;
+            let owner = &owner;
+            let rx = &rx;
+            scope.spawn(move || {
+                loaned.recv_timeout(LEASE).unwrap();
+                assert!(Instant::now() < expiry);
+                assert!(!fence.revoked());
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    tokio::time::timeout(CLOSE_BOUND, sender.owner_closed())
+                        .await
+                        .unwrap();
+                });
+                assert!(Instant::now() >= expiry);
+                assert!(fence.is_drained());
+                assert!(owner.reserved_in_fixture());
+                {
+                    let sessions = state.sessions.as_ref().unwrap().lock().unwrap();
+                    assert_eq!(sessions.control.sessions[0].revision, 2);
+                    assert!(sessions.control.sessions[0].active.is_some());
+                }
+                assert_eq!(
+                    rx.recv(&mut [0; 205]).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                resume.send(()).unwrap();
+            });
+            running.run_with_decoder(&mut clock, &ptp, &schedule, inbox, &runtime, move |job| {
+                entered.send(()).unwrap();
+                release
+                    .recv_timeout(CLOSE_BOUND + Duration::from_secs(10))
+                    .unwrap();
+                job.decode()
+            })
+        })
+    } else {
+        let schedule = worker::FixtureSchedule::new(101_000_100);
+        let result = running.run(&mut clock, &ptp, &schedule, inbox, &runtime);
+        drop(sender);
+        result
+    };
+    let expected = if held {
+        assert!(matches!(end, worker::End::Retired), "{end:?}, {cost:?}");
+        assert_eq!((cost.decode_loans, cost.packets), (1, 0));
+        0
+    } else if cancelled {
         assert!(matches!(end, worker::End::Retired), "{end:?}, {cost:?}");
         assert_eq!((cost.packets, cost.captures), (0, 0));
         0

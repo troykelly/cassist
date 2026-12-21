@@ -161,15 +161,21 @@ pub(super) struct FixtureSchedule {
     now: std::cell::Cell<u64>,
     origin: u64,
     loan: std::cell::Cell<bool>,
+    event_timeout: Duration,
 }
 
 #[cfg(test)]
 impl FixtureSchedule {
     pub(super) fn new(origin: u64) -> Self {
+        Self::with_event_timeout(origin, Duration::from_secs(5))
+    }
+
+    pub(super) fn with_event_timeout(origin: u64, event_timeout: Duration) -> Self {
         Self {
             now: origin.into(),
             origin,
             loan: false.into(),
+            event_timeout,
         }
     }
 }
@@ -216,7 +222,7 @@ impl Schedule for FixtureSchedule {
                 Wake::Alarm
             },
             completion = decoded.recv() => Wake::Decode(completion),
-            _ = tokio::time::sleep(Duration::from_secs(5)) => {
+            _ = tokio::time::sleep(self.event_timeout) => {
                 panic!("synthetic worker missing expected event at {} (alarm {alarm})", self.now())
             },
         }

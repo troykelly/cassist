@@ -22,7 +22,16 @@ pub(super) fn begin<'a>(
     request: Capture<'_>,
     key: &str,
 ) -> Result<(Pending<'a>, Selected<'a>, Cancel<'a>), Problem> {
-    begin_with_fence(registry, sessions, user, request, key, Arc::default())
+    let expires = request.deadline;
+    begin_with_fence(
+        registry,
+        sessions,
+        user,
+        request,
+        key,
+        Arc::default(),
+        expires,
+    )
 }
 
 pub(super) fn begin_with_fence<'a>(
@@ -32,6 +41,7 @@ pub(super) fn begin_with_fence<'a>(
     mut request: Capture<'_>,
     key: &str,
     fence: Arc<HandoffFence>,
+    resource_deadline: Instant,
 ) -> Result<(Pending<'a>, Selected<'a>, Cancel<'a>), Problem> {
     let key = uuid(key).ok_or(Problem::Invalid)?;
     request.deadline = request.deadline.min(
@@ -127,7 +137,7 @@ pub(super) fn begin_with_fence<'a>(
         .changes
         .try_reserve((core::MAX_CHANGES - session.changes.len()).min(2))
         .map_err(|_| Problem::Unavailable)?;
-    user.register_output(&active.fence, basis.deadline)?;
+    user.register_output(&active.fence, basis.deadline, resource_deadline)?;
     Ok((
         Pending {
             registry,
