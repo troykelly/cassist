@@ -4,6 +4,7 @@ from dataclasses import asdict, replace
 import errno
 import json
 import os
+import stat
 import sys
 import time
 import unittest
@@ -11,7 +12,7 @@ from unittest.mock import patch
 
 from release.inventory import preflight as gate
 from release.inventory.test_preflight import digest, encoded
-from release.recovery import native, selection, state, test_state
+from release.recovery import eligibility, native, selection, state, test_state
 from release.recovery.test_native import payload
 
 
@@ -250,3 +251,109 @@ with store.delivery() as turn:
                 self.assertEqual(self.store.current('stable').version, self.old)
         self.assertEqual((self.root / old_key).read_bytes(), self.blob(1))
         self.assertEqual((self.root / new_key).read_bytes(), self.blob(2))
+
+    def test_exact_eligibility_survives_lease_loss_without_authority(self):
+        delivered = []
+
+        def consume(fd, scope):
+            delivered.append((fd, scope))
+            self.assertFalse(os.get_inheritable(fd))
+            self.assertEqual(os.read(fd, 1024), self.blob(1))
+            self.assertEqual(stat.S_IMODE(os.fstat(fd).st_mode), 0o500)
+
+        with self.store.delivery() as turn:
+            key = self.provision(turn)
+            slot = self.root / key
+            baseline = slot.stat()
+            intent = self.root / ('.eligible-' + key)
+            with self.assertRaisesRegex(gate.Invalid, 'authorized'):
+                eligibility._with_eligible(self.store_selection, turn, authorize=lambda _: False, consume=consume)
+            self.assertFalse(intent.exists())
+            eligibility._with_eligible(self.store_selection, turn, authorize=lambda s: s.slot_key == key, consume=consume)
+            self.assertEqual(eligibility._identity(slot.stat()), eligibility._identity(baseline))
+            self.assertEqual(self.store_selection.inspect(turn).current, self.old)
+            with self.assertRaisesRegex(gate.Invalid, 'permissions'):
+                with self.slots._open() as local, self.store._transaction('ro') as coordinator:
+                    selection._slot(coordinator, local, self.old, self.target, 'stable', verify=native._LocalSlots._verify)
+        fd, old_scope = delivered[0]
+        with self.assertRaises(OSError) as closed:
+            os.fstat(fd)
+        self.assertEqual(closed.exception.errno, errno.EBADF)
+        with self.reopen().delivery() as turn:
+            with self.assertRaisesRegex(gate.Invalid, 'authorized'):
+                eligibility._with_eligible(self.store_selection, turn, authorize=lambda s: s == old_scope, consume=consume)
+            eligibility._with_eligible(self.store_selection, turn, authorize=lambda s: s.lease != old_scope.lease,
+                                       consume=consume)
+        self.assertEqual(len(delivered), 2)
+
+    def test_unrecorded_or_replaced_executable_refuses(self):
+        with self.store.delivery() as turn:
+            key = self.provision(turn)
+            slot = self.root / key
+            slot.chmod(0o500)
+            with self.assertRaisesRegex(gate.Invalid, 'unrecorded'):
+                self.store_selection.inspect(turn)
+            slot.chmod(0o400)
+            eligibility._with_eligible(self.store_selection, turn, authorize=lambda _: True, consume=lambda *_: None)
+            # Keep the original inode allocated: replacement has identical bytes and mode.
+            old = self.path / 'old-inode'
+            slot.rename(old)
+            slot.write_bytes(self.blob(1))
+            slot.chmod(0o500)
+            with self.assertRaisesRegex(gate.Invalid, 'intent mismatch'):
+                self.store_selection.inspect(turn)
+
+    def test_intent_sync_failure_and_interrupted_chmod_reconcile(self):
+        with self.store.delivery() as turn:
+            key = self.provision(turn)
+            slot = self.root / key
+            initial = slot.stat()
+            intent = self.root / ('.eligible-' + key)
+            original = os.fsync
+
+            def fail_intent_directory(fd):
+                if intent.exists() and os.path.samestat(os.fstat(fd), self.root.stat()):
+                    raise OSError(errno.EIO, 'synthetic intent directory sync')
+                return original(fd)
+
+            denied = lambda *_: self.fail('handoff without confirmed eligibility')
+            with patch.object(eligibility.os, 'fsync', side_effect=fail_intent_directory):
+                with self.assertRaisesRegex(OSError, 'intent directory sync'):
+                    eligibility._with_eligible(self.store_selection, turn, authorize=lambda _: True, consume=denied)
+            self.assertTrue(intent.exists())
+            self.assertEqual(stat.S_IMODE(slot.stat().st_mode), 0o400)
+
+            def fail_eligible_inode(fd):
+                s = os.fstat(fd)
+                if os.path.samestat(s, initial) and stat.S_IMODE(s.st_mode) == 0o500:
+                    raise OSError(errno.EIO, 'synthetic eligible inode sync')
+                return original(fd)
+
+            with patch.object(eligibility.os, 'fsync', side_effect=fail_eligible_inode):
+                with self.assertRaisesRegex(OSError, 'eligible inode sync'):
+                    eligibility._with_eligible(self.store_selection, turn, authorize=lambda _: True, consume=denied)
+            self.assertEqual(stat.S_IMODE(slot.stat().st_mode), 0o500)
+        with self.reopen().delivery() as turn:
+            self.assertEqual(self.store_selection.inspect(turn).current, self.old)
+            with self.assertRaisesRegex(gate.Invalid, 'authorized'):
+                eligibility._with_eligible(self.store_selection, turn, authorize=lambda _: False, consume=denied)
+            self.assertEqual(eligibility._with_eligible(self.store_selection, turn, authorize=lambda _: True,
+                                                       consume=lambda fd, _: os.read(fd, 1024)), self.blob(1))
+
+    def test_outdated_selected_eligibility_cannot_redispatch(self):
+        with self.store.delivery() as turn:
+            old, new, select = self.prepare(turn)
+            self.store_selection.change(turn, select)
+            seen = []
+            eligibility._with_eligible(self.store_selection, turn, authorize=lambda s: s.phase == 'activate',
+                                       consume=lambda _, scope: seen.append(scope))
+            turn.fail(self.second[0].version, digest(b'synthetic failure'))
+            restore = self.proof(turn, generation=1, before=self.new, after=self.old, direction='rollback')
+            self.store_selection.change(turn, restore)
+            self.assertEqual(self.store_selection.inspect(turn).previous_key, new)
+            self.assertEqual(stat.S_IMODE((self.root / new).stat().st_mode), 0o500)
+            self.assertEqual(stat.S_IMODE((self.root / old).stat().st_mode), 0o400)
+            with self.assertRaisesRegex(gate.Invalid, 'undispatched intent'):
+                eligibility._with_eligible(self.store_selection, turn, authorize=lambda _: True,
+                                           consume=lambda *_: self.fail('rollback has no restore intent'))
+            self.assertEqual(len(seen), 1)

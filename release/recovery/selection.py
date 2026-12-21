@@ -8,7 +8,7 @@ proofs or consumer of this record exists yet. Never use this as activation or
 restore evidence, a launch path, or an authorization decision.
 """
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 import json
 import os
@@ -95,7 +95,7 @@ def _lease_pin(turn):
     return turn._selection_nonce
 
 
-def _slot(db, local, version, target, channel):
+def _slot(db, local, version, target, channel, *, verify):
     """Derive the slot from admitted immutable bytes and actual stage checkpoint."""
     seq, binding, decision, forward = state._release(db, Version.parse(version))
     _require(binding.channel == channel and target in native.TARGETS, 'selection scope mismatch')
@@ -111,7 +111,7 @@ def _slot(db, local, version, target, channel):
     witness = db.execute("SELECT 1 FROM audit WHERE release=? AND target=? AND phase='stage' AND event='match' AND evidence_sha256=? LIMIT 1",
                          (seq, target, request.evidence('match'))).fetchone()
     _require(witness is not None, 'slot lacks exact stage observation')
-    local._verify(request)
+    verify(local, request)
     return seq, request, decision, forward
 
 
@@ -138,10 +138,10 @@ class _Selection:
         self.slots = slots
 
     @contextmanager
-    def _open(self, turn, *, provision=None, expires=None):
+    def _open(self, turn, *, provision=None, expires=None, held=None):
         _require(type(turn) is state._Delivery, 'expected live delivery turn')
         turn._live()
-        with self.slots._open() as local:
+        with (self.slots._open() if held is None else nullcontext(held)) as local:
             child = os.open(_DIR, staged.DIRECTORY, dir_fd=local.root)
             try:
                 s = os.fstat(child)
@@ -233,7 +233,8 @@ class _Selection:
             nonlocal key
             with turn._store._transaction('ro') as coordinator:
                 state._require_no_admission(coordinator)
-                _, request, decision, _ = _slot(coordinator, local, version, target, channel)
+                _, request, decision, _ = _slot(coordinator, local, version, target, channel,
+                                                verify=native._LocalSlots._verify)
                 key = request.key
                 pointer = turn._store.current(channel)
                 _require(decision == 'complete' and pointer == request.operation.binding,
@@ -251,25 +252,32 @@ class _Selection:
     def inspect(self, turn):
         # Never infer a release checkpoint from this row; prove both staged
         # bytes independently before returning the private selection record.
+        from .eligibility import _verify_retained
+
         with self._open(turn) as (local, db), turn._store._transaction('ro') as coordinator:
             state._require_no_admission(coordinator)
             rec = self._record(db, local, turn)
             for version, key in ((rec.current, rec.current_key), (rec.previous, rec.previous_key)):
                 if version is not None:
-                    _, request, _, _ = _slot(coordinator, local, version, rec.target, rec.channel)
+                    _, request, _, _ = _slot(coordinator, local, version, rec.target, rec.channel,
+                                             verify=_verify_retained)
                     _require(request.key == key, 'selection slot binding changed')
             return rec
 
     def change(self, turn, proof):
+        from .eligibility import _verify_retained
+
         _require(type(proof) is _Proof, 'expected independent selection proof')
         with self._open(turn, expires=proof.expires) as (local, db), turn._store._transaction('ro') as coordinator:
             state._require_no_admission(coordinator)
             rec = self._record(db, local, turn)
             _require(proof.direction in ('select', 'rollback') and
                      proof.before == rec.current and proof.after != rec.current, 'selection CAS mismatch')
-            _, old_request, old_decision, old_forward = _slot(coordinator, local, rec.current, rec.target, rec.channel)
+            _, old_request, old_decision, old_forward = _slot(coordinator, local, rec.current, rec.target, rec.channel,
+                                                             verify=_verify_retained)
             _require(old_request.key == rec.current_key, 'selection slot binding changed')
-            new_seq, new_request, new_decision, _ = _slot(coordinator, local, proof.after, rec.target, rec.channel)
+            new_seq, new_request, new_decision, _ = _slot(coordinator, local, proof.after, rec.target, rec.channel,
+                                                         verify=_verify_retained)
             if proof.direction == 'rollback':
                 _require(rec.decision == 'select' and proof.after == rec.previous and new_request.key == rec.previous_key and
                          old_decision == 'rollback' and not old_forward, 'rollback is not bound to the retained prior slot')

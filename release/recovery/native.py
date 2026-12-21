@@ -44,29 +44,34 @@ class _Request:
 
 
 def _consume(stage, name, request, *, write=None, sync=False):
-    digest = hashlib.sha256()
     with stage.payload_reader(name, request.binary_sha256, _MAX_BINARY) as (stream, size):
-        header = stream.read(64)
-        gate.require(len(header) == 64 and header[:7] == b'\x7fELF\x02\x01\x01', 'not Linux ELF64')
-        kind, machine, version = struct.unpack_from('<HHI', header, 16)
-        gate.require(kind in (2, 3) and machine == TARGETS[request.target] and version == 1,
-                     'wrong Linux binary header')
-        digest.update(header)
-        if write is not None:
-            write(header)
-        remaining = size - len(header)
-        buffer = memoryview(bytearray(min(staged.CHUNK_BYTES, remaining)))
-        while remaining:
-            count = stream.readinto(buffer[:remaining])
-            gate.require(count, 'short Linux binary')
-            chunk = buffer[:count]
-            digest.update(chunk)
-            if write is not None:
-                write(chunk)
-            remaining -= count
-        gate.require(digest.hexdigest() == request.binary_sha256, 'wrong Linux binary digest')
+        _consume_stream(stream, size, request, write=write)
         if sync:
             os.fsync(stream.fileno())
+
+
+def _consume_stream(stream, size, request, *, write=None):
+    digest = hashlib.sha256()
+    header = stream.read(64)
+    gate.require(64 <= size <= _MAX_BINARY and len(header) == 64 and
+                 header[:7] == b'\x7fELF\x02\x01\x01', 'not bounded Linux ELF64')
+    kind, machine, version = struct.unpack_from('<HHI', header, 16)
+    gate.require(kind in (2, 3) and machine == TARGETS[request.target] and version == 1,
+                 'wrong Linux binary header')
+    digest.update(header)
+    if write is not None:
+        write(header)
+    remaining = size - len(header)
+    buffer = memoryview(bytearray(min(staged.CHUNK_BYTES, remaining)))
+    while remaining:
+        count = stream.readinto(buffer[:remaining])
+        gate.require(count, 'short Linux binary')
+        chunk = buffer[:count]
+        digest.update(chunk)
+        if write is not None:
+            write(chunk)
+        remaining -= count
+    gate.require(digest.hexdigest() == request.binary_sha256, 'wrong Linux binary digest')
 
 
 class NativeSlots:
