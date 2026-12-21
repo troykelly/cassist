@@ -48,6 +48,11 @@ pub struct Graph<'a> {
 }
 
 impl Owner {
+    #[allow(dead_code)] // Matched to the sender by private output composition.
+    pub(crate) fn destination(&self) -> std::net::SocketAddrV4 {
+        self.target.description().destination()
+    }
+
     #[cfg(test)]
     pub(crate) fn reserved_in_fixture(&self) -> bool {
         self.occupied.load(Ordering::Acquire)

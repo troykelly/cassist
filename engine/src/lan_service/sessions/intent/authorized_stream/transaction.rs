@@ -19,8 +19,19 @@ pub(super) fn begin<'a>(
     registry: &'a Registered<'a>,
     sessions: &mut Sessions,
     user: &Authenticated<'_>,
+    request: Capture<'_>,
+    key: &str,
+) -> Result<(Pending<'a>, Selected<'a>, Cancel<'a>), Problem> {
+    begin_with_fence(registry, sessions, user, request, key, Arc::default())
+}
+
+pub(super) fn begin_with_fence<'a>(
+    registry: &'a Registered<'a>,
+    sessions: &mut Sessions,
+    user: &Authenticated<'_>,
     mut request: Capture<'_>,
     key: &str,
+    fence: Arc<HandoffFence>,
 ) -> Result<(Pending<'a>, Selected<'a>, Cancel<'a>), Problem> {
     let key = uuid(key).ok_or(Problem::Invalid)?;
     request.deadline = request.deadline.min(
@@ -105,18 +116,18 @@ pub(super) fn begin<'a>(
     let basis = selected.work.lease.basis;
     let intent_generation = selected.work.lease.token.generation;
     let active = core::Active {
-        fence: Arc::new(HandoffFence::default()),
+        fence,
         entry: request.entry.to_owned(),
         generation: format!("g{next_revision}"),
         revision: next_revision,
     };
-    user.register_output(&active.fence, basis.deadline)?;
     let session = &mut sessions.control.sessions[index];
     // Two bounded history inserts: start, and exactly one terminal transition.
     session
         .changes
         .try_reserve((core::MAX_CHANGES - session.changes.len()).min(2))
         .map_err(|_| Problem::Unavailable)?;
+    user.register_output(&active.fence, basis.deadline)?;
     Ok((
         Pending {
             registry,

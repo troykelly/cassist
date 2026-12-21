@@ -13,6 +13,7 @@ use crate::{
 };
 use std::{io, sync::atomic::AtomicBool};
 
+mod composition;
 mod transaction;
 mod worker;
 

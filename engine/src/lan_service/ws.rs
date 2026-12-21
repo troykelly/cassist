@@ -311,11 +311,24 @@ impl<'a> Admission<'a> {
         state: &State,
         work: impl FnOnce(&crate::lan::Authenticated<'_>) -> Result<T, Problem>,
     ) -> Result<T, Problem> {
+        self.authorized_at(state, |user, _| work(user))
+    }
+    pub(super) fn authorized_at<T>(
+        &self,
+        state: &State,
+        work: impl FnOnce(&crate::lan::Authenticated<'_>, ClockSample) -> Result<T, Problem>,
+    ) -> Result<T, Problem> {
+        if !std::ptr::eq(self.registry, &state.app) {
+            return Err(Problem::Unauthenticated);
+        }
         if self.wake.invalid.load(Ordering::Acquire) || Instant::now() >= self.deadline {
             return Err(Problem::Unauthenticated);
         }
         let mut authority = state.authority()?;
         let now = ClockSample::now()?;
+        if self.wake.invalid.load(Ordering::Acquire) || now.monotonic >= self.deadline.into_std() {
+            return Err(Problem::Unauthenticated);
+        }
         if !state.identity.valid_at(now.unix_seconds) {
             return Err(Problem::Unavailable);
         }
@@ -325,7 +338,12 @@ impl<'a> Admission<'a> {
         {
             return Err(Problem::Unauthenticated);
         }
-        work(&user)
+        work(&user, now)
+    }
+
+    #[allow(dead_code)] // Private output composition; no inbound play dispatcher.
+    pub(super) fn connection_id(&self) -> [u8; 16] {
+        self.connection_id
     }
     async fn invalidated(&self) {
         if !self.wake.invalid.load(Ordering::Acquire) {
