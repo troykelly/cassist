@@ -215,8 +215,8 @@ checksum-pinned uv resolves the binary closure without installation or build;
 pip checks the complete exact hash-pinned selection and reports actual wheel
 origins and hashes. It checks the primary upstream wheel digests, installs
 that run's resolved wheels by hash, and runs the same synthetic direct-client
-tests in both profiles. It imports Core but
-starts no HA service, discovery, or integration.
+tests in both profiles. No HA server or discovery starts; the manager case
+loads just the fixture integration below.
 This checks compatibility with the resolved packages, not Marketplace
 installability, protected credential storage, or a release dependency lock.
 
@@ -246,6 +246,20 @@ in Core's setup error. Entry hooks use boolean success on Core 2026.10
 and `None` on Core 2026.11 and later. The tests supply temporary Core loader
 and migration metadata and injected volatile storage; they do not qualify a production
 config flow, manifest, persistent credential provider or Marketplace install.
+
+Each hosted profile runs four resolver checks, 20 direct-client tests, seven
+low-level lifecycle tests and one manager test in a fresh interpreter. The
+manager test copies the unmodified hooks and client into a temporary config
+directory and writes its own private manifest and minimal flow there. The
+filesystem loader and native entry manager take the cold add, reload, failed
+flow publication, final-write, reinitialization and remove paths. The cold
+add cannot borrow the caller's approval across the Core task boundary; one
+warm explicitly approved reload reaches the real client but stops at the
+empty store. Neither path dials. Core can publish and save a failed entry;
+the test checks empty data/options, no runtime authority, no reauth flow,
+and that the removed entry stays out of storage. There is no new dependency,
+server, fixture download, second build or uploaded artifact. The fixture is
+not a supported setup route or a working installable integration.
 
 The [Marketplace layout](https://contributors.home-assistant.io/marketplace/reference/repository-structure/)
 requires one integration in `custom_components/cassist/`. Add root `hacs.json`,
