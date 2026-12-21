@@ -19,7 +19,12 @@ from homeassistant.config_entries import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from homeassistant.helpers import device_registry, entity_registry, frame, issue_registry
+from homeassistant.helpers import (
+    device_registry,
+    entity_registry,
+    frame,
+    issue_registry,
+)
 
 DOMAIN = "cassist"
 HANDLE = "synthetic-manager-volatile-handle"
@@ -42,7 +47,6 @@ class AbsentCredential:
 
     async def load(self, handle):
         self.loads.append(handle)
-        return None
 
     async def save(self, credentials):
         raise AssertionError("entry setup must not save credentials")
