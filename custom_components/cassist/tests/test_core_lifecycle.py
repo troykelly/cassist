@@ -8,13 +8,23 @@ from types import MappingProxyType, ModuleType
 from unittest.mock import patch
 
 from homeassistant import loader
-from homeassistant.config_entries import HANDLERS, ConfigEntry, ConfigEntryState, ConfigFlow
+from homeassistant.config_entries import (
+    HANDLERS,
+    ConfigEntry,
+    ConfigEntryState,
+    ConfigFlow,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError
 
 from custom_components import cassist
 from custom_components.cassist import client
-from custom_components.cassist._entry import AUTH_REQUIRED, DOMAIN, VERIFICATION_FAILED, explicit_entry_verification
+from custom_components.cassist._entry import (
+    AUTH_REQUIRED,
+    DOMAIN,
+    VERIFICATION_FAILED,
+    explicit_entry_verification,
+)
 
 SNAPSHOT = client.CapabilityCheck("read", (), 0, 0, 32, 128)
 HANDLE = "synthetic-volatile-handle"
