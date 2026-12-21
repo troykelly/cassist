@@ -3,6 +3,7 @@
 //! recovery, authentication or physical presentation evidence in this module.
 
 pub use crate::network_pcm::Encoding;
+pub mod arrival;
 pub mod session;
 use crate::{fanout, network_pcm, Programme};
 use socket2::{Domain, Protocol, SockAddr, SockRef, Socket, Type};
@@ -599,6 +600,23 @@ impl Receiver {
         self.cursor = None;
         for slot in &mut self.slots {
             slot.present = false;
+        }
+    }
+
+    // Advance an already anchored cursor without decoding missed intervals.
+    // The arrival scheduler bounds count below the window before calling.
+    fn discard(&mut self, count: usize) {
+        debug_assert!(count < self.slots.len());
+        if let Some(cursor) = &mut self.cursor {
+            for _ in 0..count {
+                self.slots[cursor.slot].present = false;
+                cursor.slot = (cursor.slot + 1) % self.slots.len();
+            }
+            cursor.preroll = None;
+            cursor.sequence = cursor.sequence.wrapping_add(count as u16);
+            cursor.timestamp = cursor
+                .timestamp
+                .wrapping_add((count * self.format.frames) as u32);
         }
     }
 

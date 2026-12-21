@@ -64,6 +64,28 @@ and does not signal a shared clock. Choose and test the clock reference and
 offset mapping together with SDP and RTCP support; do not signal PTP or another
 traceable clock without measuring and proving it.
 
+### Generic L16 receiver schedule
+
+`rtp::arrival::Arrival` wraps a configured multicast join and its L16 reorder
+window. A local monotonic sample on the first accepted datagram starts a bounded
+preroll. Later deadlines use a fixed origin and rational frame-to-time mapping,
+not the arrival time of each packet. The owner services a due pull before more
+ingress and handles silence and skipped intervals as gaps. A late pull returns
+only the current interval; it never decodes or sends a burst to catch up. A
+stall at least one window long closes ingress and clears all buffered positions.
+An explicit rejoin drops queued datagrams and permits a new ingress sequence
+mapping without resetting the local deadlines. Clock errors are reported; the
+owner must stop serving the failed timing path.
+
+This is an unshared, free-running receive schedule. It adds no audio backend,
+sender authorization, discovery, clock recovery, or sync qualification. The
+deterministic tests use explicit monotonic samples and no sockets. The separate
+ignored Linux multicast test is opt-in on a verified private network namespace
+with only `lo`: the caller supplies the parent network namespace identity in
+`CASSIST_SYNTHETIC_PARENT_NETNS`. The test refuses missing isolation before
+opening sockets and uses IPv4 loopback, an exact group/peer and TTL 0. Its PCM
+checks at the receiver are not real-time or physical presentation measurements.
+
 ## Bounds and evidence
 
 - Maximum UDP payload: 1232 bytes, including the RTP header and options. This
