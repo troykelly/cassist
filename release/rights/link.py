@@ -31,7 +31,7 @@ RUNTIME_LIMIT = 8192
 RUNTIME_TIMEOUT = 120
 CLEANUP_TIMEOUT = 3
 ACTIVATION_WITNESS = b"CASSIST_POST_LINK_ACTIVATION_OK\n"
-HA_CLIENT_WITNESS = rb"CASSIST_POST_LINK_HA_CLIENT_OK ([0-9]{1,5})\n"
+HA_CLIENT_WITNESS = rb"CASSIST_POST_LINK_HA_CUSTODY_OK ([0-9]{1,5})\n"
 
 
 class Refused(ValueError):
@@ -455,7 +455,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", required=True, choices=TARGETS)
     parser.add_argument("--native-activation", action="store_true")
-    parser.add_argument("--native-ha-client", action="store_true", help="require the synthetic Python client witness on native CI")
+    parser.add_argument("--native-ha-client", action="store_true", help="require the synthetic Python client through Linux Read custody on native CI")
     parser.add_argument("--commit")
     args = parser.parse_args()
     target = args.target
@@ -553,6 +553,7 @@ def main():
                                 runtime_result="pass", runtime_exit_code=0, runtime_elapsed_ms=elapsed)
                 if args.native_ha_client:
                     evidence.update(runtime_ha_client="pass", runtime_ha_client_python="3.13.5",
+                                    runtime_ha_client_profile="linux-read-custody-v1",
                                     runtime_ha_client_prepare_ms=prepare_ms, runtime_ha_client_elapsed_ms=client_ms)
             stage = "private build cleanup"
         print(json.dumps(evidence, sort_keys=True))
