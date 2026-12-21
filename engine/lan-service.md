@@ -207,6 +207,13 @@ Descendant navigation, selection, search, details, playback integration, artwork
 and progress are not enabled. Display fields are allowlisted; unsafe or absent
 titles render as `Untitled`, and every `artworkId` is null.
 
+For Emby, direct child titles on HTTPS and paired WSS also fall back to
+`Untitled` when they contain the enclosing root ID. This matches the literal,
+case-sensitive ancestor checks for nested music rows and Audio detail. A short
+opaque ID can match incidental text (for example, `1` in `1984`); the service
+withholds the title rather than guess where an identifier ends. This does not
+change the row's identity, navigation or detail eligibility.
+
 Provider work has two in-flight grants globally, no wait queue, a three-second
 request deadline inside the listener deadline, and the adapter's own transport
 and response-size limits. Each child request fetches roots once and a single
