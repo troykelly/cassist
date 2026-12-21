@@ -15,7 +15,12 @@ or drop all outstanding media grants when discarding or replacing the account.
   No HTTP downgrade, redirects, proxies, runtime DNS, credential query fields,
   auto-login, or retry. Bearer credentials are only request headers. The parser
   ignores server paths, enclosures and `contentUrl` rather than forwarding them.
-- `GET /api/libraries`; `GET /api/libraries/:id/items` with `minified=1`, `limit`
+- `GET /api/libraries` accepts at most 256 library models, in provider order.
+  The decoder rejects an extra row before decoding it, even if that row would
+  not be visible to the operator. The existing LAN allowlist and opaque-ID
+  ordering still apply after successful discovery. Like item pages, discovery
+  still receives the complete framed response up to the transport budget.
+- `GET /api/libraries/:id/items` with `minified=1`, `limit`
   1–100 and zero-based `page`. Item pages carry a total and next index; offset
   pagination is not a snapshot across provider edits. Bad/inconsistent pages
   are errors, not empty results. The ordinary item-page decoder constructs at
