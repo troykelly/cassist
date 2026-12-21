@@ -1,11 +1,13 @@
 //! One-shot composition for a prequalified, immutable local WAV and fixed
 //! route. This is downstream of manager authentication and provisioning.
 use super::{transaction::Pending, worker::Schedule, *};
+#[cfg(test)]
+use crate::session::reservation::Decoded;
 use crate::{
     broadcast_clock::ptp::{self, window::Budget},
     lan_service::ws,
     rtp::MulticastSender,
-    session::reservation::{DecodeJob, Decoded, HandoffFence},
+    session::reservation::{DecodeJob, HandoffFence},
 };
 use std::{net::SocketAddr, num::NonZeroU64, sync::TryLockError};
 
