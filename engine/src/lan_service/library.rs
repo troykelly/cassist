@@ -188,7 +188,11 @@ impl LibraryAccount {
                                 .map(DetailTarget::Direct),
                             raw: item.reference.id().as_str().into(),
                             kind: emby_kind(item.reference.kind()),
-                            title: item.name,
+                            // Match nested browse and detail: even short opaque root IDs
+                            // can suppress incidental text; don't infer token boundaries.
+                            title: item
+                                .name
+                                .filter(|name| !name.contains(root.reference.id().as_str())),
                             duration: item
                                 .runtime_ticks
                                 .map(|n| n / 10_000)

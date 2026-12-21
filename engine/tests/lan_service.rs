@@ -1362,7 +1362,10 @@ fn provider_fixture_parts() -> (Upstream, LibraryCatalog, String, CertificateDer
             "Music",
             LibraryAdapter::Emby {
                 client: Arc::new(emby),
-                roots: vec![emby::Id::new("emby-root").unwrap()],
+                roots: vec![
+                    emby::Id::new("emby-root").unwrap(),
+                    emby::Id::new("1").unwrap(),
+                ],
             },
         )
         .unwrap(),
@@ -1514,6 +1517,8 @@ async fn answer_provider(
             };
             if mode == 16 {
                 json!({"Items":[],"TotalRecordCount":0})
+            } else if mode == 42 {
+                json!({"Items":[{"Id":"1","Name":"Music library","Type":kind,"IsFolder":true}],"TotalRecordCount":1})
             } else {
                 json!({"Items":[{"Id":"emby-root","Name":"Music library","Type":kind,"IsFolder":true}],"TotalRecordCount":1})
             }
@@ -1550,6 +1555,19 @@ async fn answer_provider(
                     row
                 }).collect();
                 json!({"Items":items,"TotalRecordCount":total})
+            } else if mode == 42 {
+                assert_eq!(parent, "1");
+                json!({"Items":[
+                    {"Id":"song-a","Name":"Music 1984","Type":"Audio","ParentId":"1"},
+                    {"Id":"song-b","Name":"Music 2004","Type":"Audio","ParentId":"1"}
+                ],"TotalRecordCount":2})
+            } else if mode == 41 {
+                assert_eq!(parent, "emby-root");
+                json!({"Items":[
+                    {"Id":"emby-child","Name":"Song emby-root mix","Type":"Audio","ParentId":"emby-root"},
+                    {"Id":"emby-folder","Name":"emby-root","Type":"Folder","IsFolder":true,"ParentId":"emby-root"},
+                    {"Id":"emby-artist","Name":"Music 1984","Type":"MusicArtist","ParentId":"emby-root"}
+                ],"TotalRecordCount":3})
             } else if matches!(mode, 9 | 10) {
                 assert_eq!(parent, "emby-root");
                 let items: Vec<_> = (0..100).map(|i| json!({"Id":format!("emby-test-{mode}-{i}"),"Name":"Song","Type":"Audio","ParentId":"emby-root"})).collect();
@@ -2162,6 +2180,109 @@ fn app_wss_abs_podcast_episodes_revalidate_exact_scope() {
         assert!(reply.get("body").is_none());
         assert_eq!(upstream.calls.load(Ordering::SeqCst) - before, count);
     }
+}
+
+#[test]
+fn emby_children_hide_root_id_with_and_without_navigation_and_detail() {
+    let (upstream, catalog) = provider_fixture();
+    upstream.mode.store(41, Ordering::SeqCst);
+    let fixture = setup_with_catalogs("127.0.0.1", "127.0.0.1:0", None, Some(catalog));
+    let pair = session_pair(&fixture, library_acl());
+    let calls = || upstream.calls.load(Ordering::SeqCst);
+    let verify = |page: &Value, navigation: &str, detail: bool| {
+        let rows = page["items"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        let row = |kind: &str| rows.iter().find(|item| item["kind"] == kind).unwrap();
+        assert_eq!(row("song")["title"], "Untitled");
+        assert_eq!(row("folder")["title"], "Untitled");
+        assert_eq!(row("artist")["title"], "Music 1984");
+        assert_eq!(row("folder")["children"], navigation);
+        if detail {
+            assert_eq!(page["detailItemIds"], json!([row("song")["id"]]));
+        } else {
+            assert!(page.get("detailItemIds").is_none());
+        }
+    };
+    let providers = browse(&fixture, &pair, "/v1/providers");
+    let provider = providers.body["providers"][1]["id"].as_str().unwrap();
+    let roots = browse(
+        &fixture,
+        &pair,
+        &format!("/v1/providers/{provider}/libraries"),
+    );
+    assert_eq!(calls(), 2);
+    let root = roots.body["items"][0]["id"].as_str().unwrap();
+    let page = browse(
+        &fixture,
+        &pair,
+        &format!("/v1/library/items/{root}/children"),
+    );
+    assert_eq!(page.status, 200);
+    verify(&page.body, "unsupported", false);
+    assert_eq!(calls(), 6);
+    for detail in [false, true] {
+        let before = calls();
+        let offer = if detail {
+            "Cassist-Library-Audio-Detail: 1\r\n"
+        } else {
+            ""
+        };
+        let mut client = app_connect_headers(
+            &fixture,
+            &pair["accessToken"],
+            (false, false),
+            (false, false),
+            (offer, detail),
+        );
+        app_read(&mut client);
+        let capabilities = app_call(&mut client, 1, "engine.capabilities", json!({}), 5000);
+        assert_eq!(
+            capabilities["body"]["features"]["libraryAudioDetail"] == "available",
+            detail
+        );
+        let providers = app_call(&mut client, 2, "library.providers", json!({}), 5000);
+        assert_eq!(calls(), before);
+        let roots = app_call(
+            &mut client,
+            3,
+            "library.roots",
+            json!({"providerId":providers["body"]["providers"][1]["id"]}),
+            5000,
+        );
+        assert_eq!(calls() - before, 2);
+        let page = app_call(
+            &mut client,
+            4,
+            "library.children",
+            json!({"itemId":roots["body"]["items"][0]["id"]}),
+            5000,
+        );
+        assert_eq!(page["type"], "result");
+        verify(&page["body"], "available", detail);
+        assert_eq!(calls() - before, 6);
+    }
+
+    // Even a single digit is opaque, not a number with token boundaries.
+    upstream.mode.store(42, Ordering::SeqCst);
+    let before = calls();
+    let roots = browse(
+        &fixture,
+        &pair,
+        &format!("/v1/providers/{provider}/libraries"),
+    );
+    assert_eq!(calls() - before, 2);
+    let root = roots.body["items"][0]["id"].as_str().unwrap();
+    let page = browse(
+        &fixture,
+        &pair,
+        &format!("/v1/library/items/{root}/children"),
+    );
+    assert_eq!(page.status, 200);
+    let rows = page.body["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|row| row["title"] == "Untitled"));
+    assert!(rows.iter().any(|row| row["title"] == "Music 2004"));
+    assert_eq!(calls() - before, 6);
 }
 
 #[test]
