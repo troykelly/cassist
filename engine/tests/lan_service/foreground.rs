@@ -683,15 +683,6 @@ fn supervisor_activation_boots_matching_child_and_restart_discards_authority() {
         serde_json::from_slice::<Value>(&grant[23..]).unwrap()
     };
     let (mut child, port) = boot(reservation);
-    let ha_elapsed = ha_python.zip(ha_checkout).map(|(python, checkout)| {
-        // Same verified release executable and supervised child, separate
-        // synthetic grant so the existing Rust lifecycle checks are unchanged.
-        let grant = rt.block_on(child.test_issue_read_grant()).unwrap();
-        assert!(grant.len() > 23 && grant[0] == 0x81);
-        let elapsed = exercise_ha_client(&python, &checkout, &grant[23..]);
-        drop(grant);
-        elapsed
-    });
     let handoff = issue(&mut child);
     let pending = issue(&mut child);
     let original = pairing(&handoff, NONCE);
@@ -715,11 +706,14 @@ fn supervisor_activation_boots_matching_child_and_restart_discards_authority() {
     let _reusable = port.bind();
     if post_link {
         exercise_production_supervisor(true);
+        let ha_elapsed = ha_python
+            .zip(ha_checkout)
+            .map(|(python, checkout)| custody::exercise_post_link_ha(&python, &checkout));
         // A fixed stdout witness bypasses libtest's print-macro capture and
         // does not create a file even if the assertion flag is set elsewhere.
         let mut output = io::stdout().lock();
         if let Some(elapsed) = ha_elapsed {
-            writeln!(output, "CASSIST_POST_LINK_HA_CLIENT_OK {elapsed}").unwrap();
+            writeln!(output, "CASSIST_POST_LINK_HA_CUSTODY_OK {elapsed}").unwrap();
         }
         output
             .write_all(b"CASSIST_POST_LINK_ACTIVATION_OK\n")

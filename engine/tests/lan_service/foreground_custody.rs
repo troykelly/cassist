@@ -284,6 +284,81 @@ except BaseException:
     }
 }
 
+// Uses the existing outer rights checker's group. No nested watchdog/group
+// or detached descendant. All executable selection stays compile-time bound.
+pub(super) fn exercise_post_link_ha(python: &std::ffi::OsStr, checkout: &std::ffi::OsStr) -> u128 {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Handoff<'a> {
+        version: u8,
+        origin: &'a str,
+        spki_sha256: &'a str,
+        grant: &'a str,
+    }
+
+    let dir = Scratch::new();
+    let path = dir.0.join("public.casl");
+    let reservation = reserve();
+    let address = reservation.local_addr().unwrap();
+    let origin = format!("https://{address}");
+    let (leaf, key) = keypair("127.0.0.1");
+    let key = Zeroizing::new(key);
+    let pin = leaf_pin(&leaf);
+    fs::write(
+        &path,
+        activation_manifest(
+            address.to_string().as_bytes(),
+            origin.as_bytes(),
+            &leaf,
+            &URL_SAFE_NO_PAD.decode(&pin).unwrap(),
+        ),
+    )
+    .unwrap();
+    let mut startup = Zeroizing::new(Vec::with_capacity(3 + key.secret_der().len()));
+    startup.extend_from_slice(&((1 + key.secret_der().len()) as u16).to_be_bytes());
+    startup.push(1);
+    startup.extend_from_slice(key.secret_der());
+    let port = reservation.release();
+    let mut owner = Manager::start(&path, &startup, false);
+    drop(startup);
+    drop(key);
+
+    let ready = owner.ready();
+    owner.send(1, &ready);
+    drop(ready);
+    let issued = owner.receive();
+    assert!(
+        issued.len() > 33 && issued[0] == 0x81,
+        "custody issue reply"
+    );
+    let (envelope, challenge) = issued[1..].split_at(issued.len() - 33);
+    let handoff: Handoff<'_> = serde_json::from_slice(envelope)
+        .unwrap_or_else(|_| panic!("synthetic custody envelope shape"));
+    assert!(
+        handoff.version == 1
+            && handoff.origin == origin
+            && handoff.spki_sha256 == pin
+            && cassist_engine::lan::Secret::parse(handoff.grant).is_ok(),
+        "synthetic custody identity mismatch"
+    );
+    let elapsed = exercise_ha_client(python, checkout, envelope);
+
+    owner.send(2, challenge);
+    drop(issued);
+    assert!(
+        owner.receive().as_slice() == [0x82, 1],
+        "custody terminal confirmation"
+    );
+    let child = owner.engine.as_ref().unwrap().pid;
+    assert!(
+        !std::path::Path::new(&format!("/proc/{child}")).exists(),
+        "custody child not reaped"
+    );
+    owner.finish(true);
+    let _released = port.bind();
+    elapsed
+}
+
 #[test]
 fn real_read_custody_lifetime() {
     // Run as a private single-test process: subreaping must not affect any
