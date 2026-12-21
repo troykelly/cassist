@@ -18,7 +18,15 @@ or drop all outstanding media grants when discarding or replacing the account.
 - `GET /api/libraries`; `GET /api/libraries/:id/items` with `minified=1`, `limit`
   1–100 and zero-based `page`. Item pages carry a total and next index; offset
   pagination is not a snapshot across provider edits. Bad/inconsistent pages
-  are errors, not empty results. `GET /api/items/:id?expanded=1` yields podcast
+  are errors, not empty results. The ordinary item-page decoder constructs at
+  most the requested number of summary models (1–100), using the trusted
+  request bound rather than a returned limit or array size hint. Detecting an
+  extra element fails as malformed before decoding that element. Valid-sized
+  responses still require complete JSON and matching scope, count and page
+  metadata; the 2 MiB transport budget applies even to malformed responses.
+  This bounds model count, not total process memory: the body, owned labels
+  and IDs, model/vector storage and subsequent projection still coexist.
+  `GET /api/items/:id?expanded=1` yields podcast
   episodes. Expanded selection and progress reads also send `include=progress`
   and, for a podcast, `episode=:episodeId`. The item identity, selected episode
   and returned progress scope must match. Accept only explicit nullable

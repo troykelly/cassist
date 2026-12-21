@@ -1,5 +1,5 @@
 use super::*;
-use serde::de::{self, DeserializeOwned};
+use serde::de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 
 const MAX_LIBRARIES: usize = 256;
 const MAX_ENTRIES: usize = 4096;
@@ -53,14 +53,155 @@ pub(super) fn page_value<'de, D: de::Deserializer<'de>>(decoder: D) -> Result<u3
     }
 }
 
-#[derive(Deserialize)]
 struct PageWire {
     results: Vec<SummaryItem>,
     total: u32,
-    #[serde(deserialize_with = "page_value")]
     page: u32,
-    #[serde(deserialize_with = "page_value")]
     limit: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct PageNumber(#[serde(deserialize_with = "page_value")] u32);
+
+// The trusted request limit, not the response's echoed limit or a size hint,
+// bounds the number of SummaryItem models that the decoder can construct.
+struct ItemRows(usize);
+
+impl<'de> DeserializeSeed<'de> for ItemRows {
+    type Value = Vec<SummaryItem>;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ItemRows {
+    type Value = Vec<SummaryItem>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "at most {} item rows", self.0)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        while items.len() < self.0 {
+            match seq.next_element()? {
+                Some(item) => items.push(item),
+                None => return Ok(items),
+            }
+        }
+        // Detect an additional element without constructing its model or
+        // walking its contents. An in-bounds sequence must end normally.
+        let _ = seq.next_element_seed(RejectItem)?;
+        Ok(items)
+    }
+}
+
+struct RejectItem;
+impl<'de> DeserializeSeed<'de> for RejectItem {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, _: D) -> Result<(), D::Error> {
+        Err(de::Error::custom("item row limit"))
+    }
+}
+
+struct ItemPage(usize);
+
+impl<'de> DeserializeSeed<'de> for ItemPage {
+    type Value = PageWire;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_struct("PageWire", &["results", "total", "page", "limit"], self)
+    }
+}
+
+impl<'de> Visitor<'de> for ItemPage {
+    type Value = PageWire;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an ABS item page")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<PageWire, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "lowercase")]
+        enum Field {
+            Results,
+            Total,
+            Page,
+            Limit,
+            #[serde(other)]
+            Other,
+        }
+        let (mut results, mut total, mut page, mut limit) = (None, None, None, None);
+        while let Some(field) = map.next_key()? {
+            match field {
+                Field::Results => {
+                    if results.is_some() {
+                        return Err(de::Error::duplicate_field("results"));
+                    }
+                    results = Some(map.next_value_seed(ItemRows(self.0))?);
+                }
+                Field::Total => {
+                    if total.is_some() {
+                        return Err(de::Error::duplicate_field("total"));
+                    }
+                    total = Some(map.next_value()?);
+                }
+                Field::Page => {
+                    if page.is_some() {
+                        return Err(de::Error::duplicate_field("page"));
+                    }
+                    page = Some(map.next_value::<PageNumber>()?.0);
+                }
+                Field::Limit => {
+                    if limit.is_some() {
+                        return Err(de::Error::duplicate_field("limit"));
+                    }
+                    limit = Some(map.next_value::<PageNumber>()?.0);
+                }
+                Field::Other => {
+                    map.next_value::<de::IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(PageWire {
+            results: results.ok_or_else(|| de::Error::missing_field("results"))?,
+            total: total.ok_or_else(|| de::Error::missing_field("total"))?,
+            page: page.ok_or_else(|| de::Error::missing_field("page"))?,
+            limit: limit.ok_or_else(|| de::Error::missing_field("limit"))?,
+        })
+    }
+
+    // As with the previous derived struct, accept its positional sequence
+    // representation too. The same row bound and required fields apply.
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<PageWire, A::Error> {
+        Ok(PageWire {
+            results: seq
+                .next_element_seed(ItemRows(self.0))?
+                .ok_or_else(|| de::Error::invalid_length(0, &self))?,
+            total: seq
+                .next_element()?
+                .ok_or_else(|| de::Error::invalid_length(1, &self))?,
+            page: seq
+                .next_element::<PageNumber>()?
+                .ok_or_else(|| de::Error::invalid_length(2, &self))?
+                .0,
+            limit: seq
+                .next_element::<PageNumber>()?
+                .ok_or_else(|| de::Error::invalid_length(3, &self))?
+                .0,
+        })
+    }
+}
+
+fn decode_item_page(body: &[u8], limit: u32) -> Result<PageWire, serde_json::Error> {
+    let mut d = serde_json::Deserializer::from_slice(body);
+    let page = ItemPage(limit as usize).deserialize(&mut d)?;
+    d.end()?;
+    Ok(page)
 }
 
 #[derive(Deserialize)]
@@ -75,7 +216,7 @@ struct SummaryItem {
 }
 
 pub(super) fn page(body: &[u8], library: &Id, page: u32, limit: u32) -> Result<Page, Error> {
-    let wire: PageWire = decode(body)?;
+    let wire = decode_item_page(body, limit).map_err(|_| Error::Malformed)?;
     let offset = u64::from(page) * u64::from(limit);
     let expected = (u64::from(wire.total).saturating_sub(offset)).min(u64::from(limit));
     if wire.page != page || wire.limit != limit || wire.results.len() as u64 != expected {
@@ -102,6 +243,112 @@ pub(super) fn page(body: &[u8], library: &Id, page: u32, limit: u32) -> Result<P
         total: wire.total,
         next_page: (offset + expected < u64::from(wire.total)).then(|| page + 1),
     })
+}
+
+#[cfg(test)]
+mod item_page_tests {
+    use super::*;
+
+    const FIRST: &str = r#"{"id":"book-1","libraryId":"lib-1","mediaType":"book","media":{"metadata":{"title":"Story"}}}"#;
+
+    #[test]
+    fn item_page_rejects_excess_before_deserializing_extra_row() {
+        // The second element is syntactically unfinished, not a valid model.
+        // Both the lying echoed limit and its placement are irrelevant. Using a
+        // typed or IgnoredAny extra-element decode would fail with a different
+        // parser error rather than the row-bound diagnostic.
+        for prefix in [r#"{"limit":100,"results":["#, r#"{"results":["#] {
+            let raw = format!("{prefix}{FIRST},{{\"id\":");
+            let error = decode_item_page(raw.as_bytes(), 1).err().unwrap();
+            assert!(error.to_string().starts_with("item row limit"));
+            let library = Id::new("lib-1").unwrap();
+            assert_eq!(
+                page(raw.as_bytes(), &library, 0, 1).err(),
+                Some(Error::Malformed)
+            );
+        }
+        let rows = std::iter::repeat_n(FIRST, MAX_PAGE_SIZE as usize)
+            .collect::<Vec<_>>()
+            .join(",");
+        let raw = format!("{{\"results\":[{rows},{{\"id\":");
+        assert!(decode_item_page(raw.as_bytes(), MAX_PAGE_SIZE)
+            .err()
+            .unwrap()
+            .to_string()
+            .starts_with("item row limit"));
+        let oversized = format!(
+            r#"{{"results":[{FIRST},{{"id":false,"media":{{"metadata":{{"title":"{}"}}}}}}],"total":2,"page":0,"limit":1}}"#,
+            "x".repeat(8192)
+        );
+        assert!(decode_item_page(oversized.as_bytes(), 1)
+            .err()
+            .unwrap()
+            .to_string()
+            .starts_with("item row limit"));
+    }
+
+    #[test]
+    fn item_page_preserves_in_bounds_validation_and_full_parse() {
+        let library = Id::new("lib-1").unwrap();
+        let valid = format!(
+            r#"{{"limit":"1","page":"0","total":2,"results":[{FIRST}],"ignored":{{"x":[1]}}}}"#
+        );
+        let first = page(valid.as_bytes(), &library, 0, 1).unwrap();
+        assert_eq!(first.next_page, Some(1));
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(first.items[0].id.as_str(), "book-1");
+        assert_eq!(first.items[0].title.as_deref(), Some("Story"));
+        for raw in [
+            format!("{valid} true"),
+            valid.replace(r#""x":[1]"#, r#""x":["#),
+            valid.replace(r#""total":2"#, r#""total":2,"total":2"#),
+            valid.replace(r#""limit":"1"#, r#""limit":"1","limit":1"#),
+            valid.replace(r#""page":"0"#, r#""page":"0","page":0"#),
+            format!(r#"{{"total":1,"page":0,"limit":1,"results":[{FIRST}],"results":[]}}"#),
+            format!(r#"{{"total":1,"page":0,"limit":1,"results":[{FIRST}"#),
+            format!(r#"{{"total":1,"page":0,"limit":1,"results":[{FIRST},]}}"#),
+            format!(r#"{{"total":1,"page":0,"results":[{FIRST}]}}"#),
+            valid.replace(r#""id":"book-1"#, r#""id":"book-1","id":"book-2"#),
+            valid.replace(r#""title":"Story"#, r#""title":"Story","title":"Changed"#),
+            valid.replace("lib-1", "lib-2"),
+            valid.replace(r#""limit":"1"#, r#""limit":"2"#),
+            valid.replace(r#""page":"0"#, r#""page":"1"#),
+            valid.replace(r#""total":2"#, r#""total":0"#),
+        ] {
+            assert_eq!(
+                page(raw.as_bytes(), &library, 0, 1).err(),
+                Some(Error::Malformed)
+            );
+        }
+        let duplicate = format!(r#"{{"total":2,"page":0,"limit":2,"results":[{FIRST},{FIRST}]}}"#);
+        assert_eq!(
+            page(duplicate.as_bytes(), &library, 0, 2).err(),
+            Some(Error::Malformed)
+        );
+        let empty = br#"{"results":[],"total":0,"page":0,"limit":1}"#;
+        assert!(page(empty, &library, 0, 1).unwrap().items.is_empty());
+        let positional = format!(r#"[[{FIRST}],1,"0","1"]"#);
+        assert_eq!(
+            page(positional.as_bytes(), &library, 0, 1)
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
+        let extra = format!(r#"[[{FIRST}],1,"0","1",null]"#);
+        assert_eq!(
+            page(extra.as_bytes(), &library, 0, 1).err(),
+            Some(Error::Malformed)
+        );
+        let exact_rows = (0..MAX_PAGE_SIZE)
+            .map(|i| FIRST.replace("book-1", &format!("book-{i}")))
+            .collect::<Vec<_>>()
+            .join(",");
+        let exact = format!(r#"{{"results":[{exact_rows}],"total":100,"page":0,"limit":100}}"#);
+        let full = page(exact.as_bytes(), &library, 0, MAX_PAGE_SIZE).unwrap();
+        assert_eq!(full.items.len(), MAX_PAGE_SIZE as usize);
+        assert_eq!(full.next_page, None);
+    }
 }
 
 #[derive(Deserialize)]
