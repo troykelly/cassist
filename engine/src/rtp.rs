@@ -831,6 +831,11 @@ pub struct MulticastSender {
 }
 
 impl MulticastSender {
+    #[allow(dead_code)] // Matched to transmit metadata by private output composition.
+    pub(crate) fn destination(&self) -> Option<SocketAddr> {
+        self.destination.as_socket()
+    }
+
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }

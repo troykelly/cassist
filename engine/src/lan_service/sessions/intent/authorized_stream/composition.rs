@@ -1,0 +1,366 @@
+//! One-shot composition for a prequalified, immutable local WAV and fixed
+//! route. This is downstream of manager authentication and provisioning.
+use super::{transaction::Pending, worker::Schedule, *};
+use crate::{
+    broadcast_clock::ptp::{self, window::Budget},
+    lan_service::ws,
+    rtp::MulticastSender,
+    session::reservation::HandoffFence,
+};
+use std::{net::SocketAddr, num::NonZeroU64, sync::TryLockError};
+
+pub(super) enum Sink {
+    Fixed(MulticastSender),
+    #[cfg(test)]
+    Loopback(std::net::UdpSocket),
+}
+
+impl Sink {
+    fn matches(&self, owner: &Owner) -> bool {
+        match self {
+            Self::Fixed(sender) => {
+                sender.destination() == Some(SocketAddr::V4(owner.destination()))
+            }
+            #[cfg(test)]
+            Self::Loopback(socket) => socket.peer_addr().is_ok_and(|peer| peer.ip().is_loopback()),
+        }
+    }
+
+    fn send(&self, datagram: Datagram<'_>) -> io::Result<()> {
+        match self {
+            Self::Fixed(sender) => sender.send_packed(datagram),
+            #[cfg(test)]
+            Self::Loopback(socket) => {
+                let mut packet = [0; 204];
+                if datagram.header().len() + datagram.payload().len() != packet.len() {
+                    return Err(io::Error::other("not one L16 stereo packet"));
+                }
+                let split = datagram.header().len();
+                packet[..split].copy_from_slice(datagram.header());
+                packet[split..].copy_from_slice(datagram.payload());
+                if socket.send(&packet)? != packet.len() {
+                    return Err(io::Error::other("incomplete UDP"));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Construct before starting the service and move the returned catalog into
+/// it. The owner retains the exact catalog source, not just its spelling.
+pub(super) struct Route<'a> {
+    registered: Registered<'a>,
+    source: SourceRef,
+    sink: Sink,
+}
+
+impl<'a> Route<'a> {
+    pub(super) fn new(
+        aliases: [&'a str; 3],
+        wave: &'a LocalWave,
+        owner: &'a Owner,
+        nodes: (NodeId, NodeId),
+        generations: Generations,
+        sink: Sink,
+    ) -> Result<(SessionCatalog, Self), Problem> {
+        if !sink.matches(owner) {
+            return Err(Problem::InvalidState);
+        }
+        let registered = Registered::new(aliases, wave, owner, nodes, generations)?;
+        let catalog =
+            SessionCatalog::new(&[aliases[1]], &[aliases[0]]).map_err(|_| Problem::Invalid)?;
+        let source = catalog.source(aliases[0]).ok_or(Problem::Invalid)?.clone();
+        Ok((
+            catalog,
+            Self {
+                registered,
+                source,
+                sink,
+            },
+        ))
+    }
+
+    fn check_catalog(&self, sessions: &Sessions) -> Result<(), Problem> {
+        if !sessions
+            .catalog
+            .source(self.source.id())
+            .is_some_and(|source| source.same(&self.source))
+        {
+            return Err(Problem::InvalidState);
+        }
+        Ok(())
+    }
+
+    pub(super) fn begin<'r>(
+        &'r mut self,
+        state: &'r State,
+        admission: &ws::Admission<'_>,
+        request: Request<'_>,
+        lease: ResourceLease<'r>,
+    ) -> Result<Preparing<'r>, Problem> {
+        let binding = socket_binding(state, admission)?;
+        let (pending, selected, _) = admission.authorized_at(state, |user, now| {
+            let mut sessions = try_sessions(state)?;
+            self.check_catalog(&sessions)?;
+            if now.monotonic >= lease.expires
+                || now.monotonic >= request.deadline
+                || lease.fence.revoked()
+            {
+                return Err(Problem::Unavailable);
+            }
+            transaction::begin_with_fence(
+                &self.registered,
+                &mut sessions,
+                user,
+                Capture {
+                    binding,
+                    session: request.session,
+                    entry: request.entry,
+                    if_match: request.if_match,
+                    generations: self.registered.generations,
+                    now: now.monotonic,
+                    deadline: request.deadline.min(lease.expires).min(user.deadline()),
+                },
+                request.key,
+                Arc::clone(lease.fence),
+            )
+        })?;
+        Ok(Preparing {
+            route: self,
+            state,
+            binding,
+            pending,
+            selected,
+            lease,
+            retire: Retire(lease.fence),
+        })
+    }
+}
+
+pub(super) struct Request<'a> {
+    pub(super) session: &'a str,
+    pub(super) entry: &'a str,
+    pub(super) if_match: &'a str,
+    pub(super) key: &'a str,
+    pub(super) deadline: Instant,
+}
+
+/// Caller must independently monitor delegation, route and expiry and revoke
+/// this exact fence, including while the owner is blocked off-lock. This
+/// owner also checks the expiry at begin, commit, and at every actual send.
+#[derive(Clone, Copy)]
+pub(super) struct ResourceLease<'a> {
+    pub(super) fence: &'a Arc<HandoffFence>,
+    pub(super) expires: Instant,
+}
+
+struct Retire<'a>(&'a Arc<HandoffFence>);
+
+impl Drop for Retire<'_> {
+    fn drop(&mut self) {
+        self.0.revoke();
+    }
+}
+
+fn socket_binding(state: &State, admission: &ws::Admission<'_>) -> Result<Binding, Problem> {
+    let mut decoded = [0; 18];
+    match URL_SAFE_NO_PAD.decode_slice(&state.instance, &mut decoded) {
+        Ok(16) => Ok(Binding {
+            instance: decoded[..16].try_into().expect("exact instance width"),
+            socket: admission.connection_id(),
+        }),
+        _ => Err(Problem::Unavailable),
+    }
+}
+
+fn try_sessions(state: &State) -> Result<std::sync::MutexGuard<'_, Sessions>, Problem> {
+    state
+        .sessions
+        .as_ref()
+        .ok_or(Problem::CapabilityUnsupported)?
+        .try_lock()
+        .map_err(|e| match e {
+            TryLockError::WouldBlock => Problem::RateLimited,
+            TryLockError::Poisoned(_) => Problem::Unavailable,
+        })
+}
+
+pub(super) struct Preparing<'a> {
+    route: &'a Route<'a>,
+    state: &'a State,
+    binding: Binding,
+    pending: Pending<'a>,
+    selected: Selected<'a>,
+    lease: ResourceLease<'a>,
+    retire: Retire<'a>,
+}
+
+pub(super) struct Output<'a, 'o> {
+    pub(super) control: &'o ProcessingControl,
+    pub(super) render: &'o mut ProcessingRender,
+    pub(super) output: &'o mut SessionOutput,
+    pub(super) cancelled: &'a AtomicBool,
+    pub(super) scratch: &'o mut [f32; 96],
+    pub(super) frame: u64,
+    pub(super) budget: Budget,
+    pub(super) gap: NonZeroU64,
+    pub(super) ssrc: u32,
+    pub(super) sequence: u16,
+}
+
+#[cfg_attr(test, derive(Debug))]
+pub(super) enum StartError {
+    Problem(Problem),
+    Stage(Error),
+}
+
+impl<'a> Preparing<'a> {
+    /// No service lock is held during preparation; the same socket is checked
+    /// again on commit. A dropped/failed claim closes the exact resource fence.
+    pub(super) fn stage_and_commit<'o>(
+        self,
+        admission: &ws::Admission<'_>,
+        output: Output<'a, 'o>,
+        clock: &mut BroadcastClock,
+        schedule: &impl Schedule,
+        #[cfg(test)] after_stage: impl FnOnce(),
+    ) -> Result<Running<'a, 'o, impl FnMut(Datagram<'_>) -> io::Result<()> + 'a>, StartError> {
+        let Self {
+            route,
+            state,
+            binding,
+            pending,
+            selected,
+            lease,
+            retire,
+        } = self;
+        let expires = lease.expires;
+        let sink = &route.sink;
+        let mut staged = selected
+            .stage(
+                Preflight {
+                    output: output.output,
+                    control: output.control,
+                    render: output.render,
+                    clock,
+                    scratch: output.scratch,
+                    frame: output.frame,
+                    cancelled: output.cancelled,
+                    stream: StreamStart {
+                        fence: lease.fence,
+                        budget: output.budget,
+                        min_gap_ns: output.gap,
+                        ssrc: output.ssrc,
+                        sequence: output.sequence,
+                    },
+                },
+                || (Instant::now(), schedule.now()),
+                move |datagram| {
+                    if Instant::now() >= expires {
+                        return Err(io::Error::other("resource lease expired"));
+                    }
+                    sink.send(datagram)
+                },
+            )
+            .map_err(StartError::Stage)?;
+        #[cfg(test)]
+        after_stage();
+        let (published, release) = admission
+            .authorized_at(state, |user, now| {
+                let mut sessions = try_sessions(state)?;
+                let fresh = socket_binding(state, admission)?;
+                if fresh != binding || now.monotonic >= expires {
+                    return Err(Problem::Unauthenticated);
+                }
+                pending.commit(
+                    &mut staged,
+                    &route.registered,
+                    &mut sessions,
+                    user,
+                    fresh,
+                    clock,
+                    (now.monotonic, schedule.now()),
+                )
+            })
+            .map_err(StartError::Problem)?;
+        Ok(Running {
+            published,
+            release: Some(release),
+            cleanup: Cleanup { state, retire },
+            binding,
+            route,
+        })
+    }
+}
+
+/// Field order is teardown order: drop the exact publication and its intent
+/// lease before reconciling the canonical session. No LAN locks survive commit.
+pub(super) struct Running<'a, 'o, SendPacket: FnMut(Datagram<'_>) -> io::Result<()>> {
+    published: Published<'a, 'o, SendPacket>,
+    release: Option<transaction::Release<'a>>,
+    cleanup: Cleanup<'a>,
+    binding: Binding,
+    route: &'a Route<'a>,
+}
+
+impl<'a, SendPacket: FnMut(Datagram<'_>) -> io::Result<()>> Running<'a, '_, SendPacket> {
+    pub(super) fn receipt(
+        &mut self,
+        admission: &ws::Admission<'_>,
+    ) -> Result<transaction::PrivateReceipt, Problem> {
+        let release = self.release.take().ok_or(Problem::Unavailable)?;
+        let state = self.cleanup.state;
+        admission.authorized_at(state, |user, now| {
+            let sessions = try_sessions(state)?;
+            let binding = socket_binding(state, admission)?;
+            if binding != self.binding {
+                return Err(Problem::Unauthenticated);
+            }
+            release.receipt(
+                &self.route.registered,
+                &sessions,
+                user,
+                binding,
+                now.monotonic,
+            )
+        })
+    }
+
+    /// A receipt release is optional; the result of releasing it does not
+    /// alter the committed resource lifetime. Run or drop only on the trusted
+    /// owner thread, never inside an authority or session lock.
+    pub(super) fn run(
+        self,
+        clock: &mut BroadcastClock,
+        ptp: &ptp::Admission,
+        schedule: &impl Schedule,
+        captures: worker::ClockInbox,
+        runtime: &tokio::runtime::Runtime,
+    ) -> (worker::End, worker::Cost) {
+        let Self {
+            published, cleanup, ..
+        } = self;
+        let result = worker::run(published, clock, ptp, schedule, captures, runtime);
+        drop(cleanup);
+        result
+    }
+}
+
+struct Cleanup<'a> {
+    state: &'a State,
+    retire: Retire<'a>,
+}
+
+impl Drop for Cleanup<'_> {
+    fn drop(&mut self) {
+        self.retire.0.revoke();
+        let _ = self.state.retire_output(self.retire.0);
+        // Off all service guards, after the worker and decoder loan join.
+        if let Some(sessions) = &self.state.sessions {
+            if let Ok(mut sessions) = sessions.lock() {
+                transaction::reconcile(&mut sessions, Instant::now());
+            }
+        }
+    }
+}

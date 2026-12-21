@@ -909,8 +909,14 @@ fn event_worker_uses_real_nonblocking_udp_and_drains() {
     // Deterministic deadline choices are not OS scheduling evidence. The real
     // timer/select contract has its own idle-wait test; the ignored cost probe
     // below still exercises real elapsed time end to end, with no retry.
+    for case in [
+        Composed::Finish,
+        Composed::RevokeCredential,
+        Composed::RetireRoute,
+    ] {
+        composed_service_worker(case);
+    }
     for fault in [
-        Forecast::Worker,
         Forecast::WorkerStalled,
         Forecast::WorkerClockLoss,
         Forecast::WorkerExpiry,
@@ -919,6 +925,270 @@ fn event_worker_uses_real_nonblocking_udp_and_drains() {
     ] {
         run(fault);
     }
+}
+
+enum Composed {
+    Finish,
+    RevokeCredential,
+    RetireRoute,
+}
+
+fn composed_service_worker(case: Composed) {
+    use crate::lan_service::{ws, LocalService};
+    use crate::session::reservation::HandoffFence;
+    use composition::{Output, Request, ResourceLease, Route, Sink, StartError};
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    use std::net::{TcpListener, UdpSocket};
+
+    let raw: Vec<i16> = (-147..147).collect();
+    let wave = Fixture::new(&wave(2, &raw)).open().unwrap();
+    let (mut clock, ptp, owner, control, mut render) = fixture();
+    let mut output = session_output_at(48, START);
+    let aborted = AtomicBool::new(false);
+    let g = 1.try_into().unwrap();
+    let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    rx.set_nonblocking(true).unwrap();
+    let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    tx.set_nonblocking(true).unwrap();
+    tx.connect(rx.local_addr().unwrap()).unwrap();
+    let (catalog, mut route) = Route::new(
+        ["source", "target", "graph"],
+        &wave,
+        &owner,
+        (SOURCE, TAP),
+        Generations {
+            source: g,
+            target: g,
+            graph: g,
+            roster: g,
+            route: g,
+            clock: g,
+        },
+        Sink::Loopback(tx),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("https://{}", listener.local_addr().unwrap());
+    let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let service = LocalService::start_with_sessions(
+        listener,
+        &origin,
+        certificate.cert.into(),
+        PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()).into(),
+        catalog,
+    )
+    .unwrap();
+    let state = &service.state;
+    let grant = service
+        .issue_grant(
+            crate::lan::Permission::Control,
+            AccessList::new(&["target"], &["source"], &["graph"], &[]).unwrap(),
+        )
+        .unwrap();
+    let envelope: serde_json::Value = serde_json::from_slice(&grant.envelope).unwrap();
+    let secret = Secret::parse(envelope["grant"].as_str().unwrap()).unwrap();
+    let now = ClockSample::now().unwrap();
+    let (pair, id, entry, revision) = {
+        let mut authority = state.authority().unwrap();
+        let pair = authority
+            .redeem(
+                now,
+                &secret,
+                &Secret::parse(&URL_SAFE_NO_PAD.encode([8; 32])).unwrap(),
+            )
+            .unwrap();
+        let user = authority.authenticate(now, &pair.access_token).unwrap();
+        let mut guard = state.sessions.as_ref().unwrap().lock().unwrap();
+        let sessions = &mut *guard;
+        let id = sessions
+            .control
+            .create(0, SessionAuthority::new(pair.controller_id), now.monotonic)
+            .unwrap()
+            .id
+            .clone();
+        let s = sessions
+            .control
+            .edit(
+                0,
+                Edit::Enqueue {
+                    source: sessions.catalog.source("source").unwrap(),
+                    before: None,
+                },
+                now.monotonic,
+            )
+            .unwrap();
+        let entry = s.queue[0].id.clone();
+        let revision = tag(
+            &id,
+            pair.controller_id,
+            s.revision,
+            user.binding_revision(),
+            true,
+        );
+        (pair, id, entry, revision)
+    };
+    let admission = ws::Admission::new(
+        state,
+        Secret::parse(pair.access_token.expose()).unwrap(),
+        false,
+        true,
+        false,
+    )
+    .unwrap();
+    let fence = Arc::new(HandoffFence::default());
+    let expiry = now.monotonic + Duration::from_secs(30);
+    let preparing = route
+        .begin(
+            state,
+            &admission,
+            Request {
+                session: &id,
+                entry: &entry,
+                if_match: &revision,
+                key: "00000000-0000-4000-8000-000000000001",
+                deadline: expiry,
+            },
+            ResourceLease {
+                fence: &fence,
+                expires: expiry,
+            },
+        )
+        .unwrap();
+    let mut bytes = [0; 205];
+    let mut scratch = [0.; 96];
+    let schedule = worker::FixtureSchedule::new(NOW);
+    let running = preparing.stage_and_commit(
+        &admission,
+        Output {
+            control: &control,
+            render: &mut render,
+            output: &mut output,
+            cancelled: &aborted,
+            scratch: &mut scratch,
+            frame: 1,
+            budget: BUDGET,
+            gap: 1_100_000.try_into().unwrap(),
+            ssrc: 7,
+            sequence: 65534,
+        },
+        &mut clock,
+        &schedule,
+        || {
+            assert_eq!(
+                rx.recv(&mut bytes).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert!(state
+                .sessions
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .control
+                .sessions[0]
+                .active
+                .is_none());
+            if matches!(case, Composed::RevokeCredential) {
+                assert!(service.revoke_grant(grant.id).unwrap());
+            }
+        },
+    );
+    if matches!(case, Composed::RevokeCredential) {
+        assert!(matches!(
+            running,
+            Err(StartError::Problem(Problem::Unauthenticated))
+        ));
+        assert!(fence.is_drained());
+        assert!(!owner.reserved_in_fixture());
+        assert_eq!(
+            state
+                .sessions
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .control
+                .sessions[0]
+                .revision,
+            1
+        );
+        assert_eq!(
+            rx.recv(&mut bytes).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        return;
+    }
+    let mut running = running.unwrap();
+    assert_eq!(running.receipt(&admission).unwrap().revision, 2);
+    // Controller revocation after commit must not revoke the independent owner.
+    assert!(service.revoke_grant(grant.id).unwrap());
+    assert!(!fence.revoked());
+    let (sender, inbox) = worker::clock_slot(&fence);
+    assert!(sender.submit(Capture {
+        epoch: ptp.epoch(),
+        source: clock_source(),
+        servo: Servo::LockedFollower,
+        ptp_timescale: true,
+        time_traceable: true,
+        frequency_traceable: true,
+        hardware_timestamping: true,
+        before_ns: 101_000_000,
+        after_ns: 101_000_100,
+        frame: 4848,
+        phc_tai_ns: 1_101_000_000,
+        offset_ns: -50,
+        clock_error_ns: 100.try_into().unwrap(),
+        latch_error_ns: 50.try_into().unwrap(),
+    }));
+    let cancelled = matches!(case, Composed::RetireRoute);
+    if cancelled {
+        assert!(fence.revoke());
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let (end, cost) = running.run(
+        &mut clock,
+        &ptp,
+        &worker::FixtureSchedule::new(101_000_100),
+        inbox,
+        &runtime,
+    );
+    let expected = if cancelled {
+        assert!(matches!(end, worker::End::Retired), "{end:?}, {cost:?}");
+        assert_eq!((cost.packets, cost.captures), (0, 0));
+        0
+    } else {
+        assert!(matches!(end, worker::End::Finished), "{end:?}, {cost:?}");
+        assert_eq!((cost.packets, cost.captures), (3, 1));
+        3
+    };
+    assert!(cost.polls < 20);
+    for i in 0..expected {
+        let n = rx.recv(&mut bytes).unwrap();
+        assert_eq!(n, 204);
+        let p = Packet::parse(&bytes[..n]).unwrap();
+        assert_eq!(p.sequence, 65534u16.wrapping_add(i as u16));
+        assert_eq!(p.timestamp, 48_000 + START as u32 + 17 + 48 * i as u32);
+        assert!(p
+            .payload
+            .iter()
+            .copied()
+            .eq(raw[2 + 96 * i..2 + 96 * (i + 1)]
+                .iter()
+                .flat_map(|s| s.to_be_bytes())));
+    }
+    assert_eq!(
+        rx.recv(&mut bytes).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(fence.is_drained());
+    assert!(!owner.reserved_in_fixture());
+    let sessions = state.sessions.as_ref().unwrap().lock().unwrap();
+    assert_eq!(sessions.control.sessions[0].revision, 3);
+    assert!(sessions.control.sessions[0].active.is_none());
+    assert!(matches!(sessions.receipts[0].kind, Committed::Started(2)));
 }
 
 #[test]
