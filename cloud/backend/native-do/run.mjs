@@ -11,12 +11,14 @@ import {setTimeout as sleep} from 'node:timers/promises';
 import {once} from 'node:events';
 import { checkPrivateIngress } from './edge-client.mjs';
 import { appUpgrade } from './app-client.mjs';
+import { startEnginePeer } from './engine-peer.mjs';
 import { bindEngineCapabilities, encodeEngineResult, ENGINE_PROTOCOL } from '../remote-browse-wss/engine-wire.mjs';
 import {binaryHash, compatibilityDate, runtimeVersion, schemaHash} from './pin.mjs';
 
-const [binary, schema] = process.argv.slice(2);
+const [binary, schema, rustPeer] = process.argv.slice(2);
 assert.ok(process.platform === 'linux' && ['x64','arm64'].includes(process.arch), 'Linux x64/ARM64 only');
-assert.ok(process.argv.length===4 && isAbsolute(binary) && isAbsolute(schema), 'supply absolute verified binary and schema paths');
+assert.ok([4,5].includes(process.argv.length) && isAbsolute(binary) && isAbsolute(schema) &&
+  (rustPeer === undefined || isAbsolute(rustPeer)), 'supply absolute verified runtime and fixture paths');
 assert.equal(createHash('sha256').update(await readFile(schema)).digest('hex'),schemaHash,'official schema');
 async function validateBinary() {
   const bytes = await readFile(binary);
@@ -66,6 +68,7 @@ const config :Workerd.Config = (
 const scratch = await mkdtemp(join(tmpdir(),'cassist-workerd-'));
 const sockets = new Set();
 let child, exited;
+let rust;
 function event(target,type,signal=AbortSignal.timeout(3000)) {
   return new Promise((resolve,reject)=>{
     function finish(error, value) {
@@ -364,12 +367,65 @@ try {
   assert.deepEqual((await Promise.all(fenced)).map(e=>e.code),[1008,1008]);
   console.log('native capabilities application bytes and SQL',JSON.stringify({idleAppFrames:0,idleEngineFrames:0,warm:warmTrace,
     firstPostIdle:coldTrace,freshUpgradeSql:freshUpgrades.sql,explicitRebind:rebound}));
+  if (rustPeer !== undefined) {
+    const allocation=await request(`/rust/allocate?expires=${Date.now()+40_000}`,post);
+    assert.deepEqual(allocation.result,[true,'applied','applied','applied']);
+    const [engineProof,appProof]=allocation.proofs[0];
+    rust=await startEnginePeer({binary:rustPeer,scratch,targetPort:port,env,
+      install:{...allocation.bindings[0],proof:engineProof}});
+    const app=new WebSocket(`ws://${local}/rust/app`,{protocols:['cassist.app.v1'],headers:{authorization:`Bearer ${appProof}`}});
+    sockets.add(app);
+    assert.equal((await message(app)).type,'hello');
+    const upgrades=await request('/rust/observe');
+    assert.deepEqual(upgrades.sql,[['UPDATE','registration',2,1],['UPDATE','registration',2,1]]);
+    const readRust=async id=>{
+      const before=rust.counts();
+      const frame=JSON.stringify({type:'request',id,op:'engine.capabilities',timeoutMs:2000,body:{}});
+      const result=event(app,'message');
+      app.send(frame);
+      const raw=(await result).data, reply=JSON.parse(raw);
+      assert.equal(reply.type,'result');
+      assert.equal(reply.id,id);
+      assert.deepEqual([reply.body.maxSessions,reply.body.maxQueueEntries],[32,128]);
+      assert.deepEqual([reply.body.targetSetIds,reply.body.graphIds],[[],[]]);
+      assert.ok(Object.values(reply.body.features).every(state=>state==='unsupported'));
+      const wire=rust.counts().map((value,index)=>value-before[index]);
+      assert.ok(wire.every(n=>n>0 && n<=1024));
+      return {appIn:bytes(frame),appOut:bytes(raw),wire};
+    };
+    const warmResult=await readRust(1), used=await request('/rust/observe');
+    assert.deepEqual(used.sql,[]);
+    const traceObserved=trace(warmResult,used);
+    const priorWire=rust.counts(), idleMessages=[];
+    const seen=({data})=>idleMessages.push(bytes(data));
+    app.addEventListener('message',seen);
+    await sleep(13_000);
+    app.removeEventListener('message',seen);
+    assert.deepEqual(idleMessages,[]);
+    assert.deepEqual(rust.counts(),priorWire);
+    const coldRust=await readRust(2), wake=await request('/rust/observe');
+    assert.notEqual(wake.born,used.born);
+    assert.equal(wake.fetches,1);
+    assert.deepEqual(wake.sql,[['SELECT','registration',1,0],['SELECT','tenant',1,0]]);
+    const coldObserved=trace(coldRust,wake);
+    const [closed,retired]=await Promise.all([event(app,'close'),request('/rust/disconnect',post)]);
+    assert.equal(closed.code,1008);
+    assert.equal(retired.result,'applied');
+    await rust.finish();
+    await rust.close();
+    rust=undefined;
+    console.log('native Rust capabilities round trip and revocation',JSON.stringify({idleAppFrames:0,idleWireBytes:[0,0],warm:traceObserved,cold:coldObserved}));
+  }
   console.log(`workerd ${process.arch}: opaque upgrade and lease burn, indexed SQL, alarm rollback/consumption, native idle socket recovery, and two-registration revocation passed`);
 } finally {
-  for (const socket of sockets) socket.close();
-  if (child && child.exitCode === null && child.signalCode === null) {
-    child.kill('SIGKILL');
-    await exited;
+  try {
+    if (rust) await rust.close();
+  } finally {
+    for (const socket of sockets) socket.close();
+    if (child && child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL');
+      await exited;
+    }
+    await rm(scratch,{recursive:true,force:true});
   }
-  await rm(scratch,{recursive:true,force:true});
 }

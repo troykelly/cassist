@@ -139,7 +139,28 @@ jobs:
           set -euo pipefail
           test "$(uname -m)" = x86_64
           node_path=$(command -v node)
-          env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" "$node_path" cloud/backend/native-do/acquire.mjs
+          # Reuse the same-job debug libtest artifact from bin/check; select
+          # through Cargo's structured output, never PATH or a stale deps glob.
+          test -x /usr/bin/openssl
+          peer_json=$(mktemp)
+          trap 'rm -- "$peer_json"' EXIT
+          cargo test --locked --offline -p cassist-engine --lib --no-run --message-format=json > "$peer_json"
+          peer=$("$node_path" --input-type=module - "$peer_json" <<'JS'
+          import assert from 'node:assert/strict';
+          import {readFileSync,realpathSync,statSync} from 'node:fs';
+          import {resolve,sep} from 'node:path';
+          const root=realpathSync(resolve(process.env.CARGO_TARGET_DIR??'target'));
+          const manifest=resolve('engine/Cargo.toml');
+          const records=readFileSync(process.argv[2],'utf8').trim().split('\n').map(JSON.parse);
+          const peers=records.filter(row=>row.reason==='compiler-artifact' && row.manifest_path===manifest &&
+            row.target.name==='cassist_engine' && row.target.kind.includes('lib') && row.profile.test===true && row.executable!==null);
+          assert.equal(peers.length,1);
+          const path=peers[0].executable;
+          assert.ok(path===realpathSync(path) && path.startsWith(root+sep) && statSync(path).isFile());
+          console.log(path);
+          JS
+          )
+          env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" "$node_path" cloud/backend/native-do/acquire.mjs "$peer"
       - name: Check Java transport against the Rust LAN service
         run: android/check-library-engine engine all
       - name: ShellCheck
