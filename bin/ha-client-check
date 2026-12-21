@@ -151,9 +151,8 @@ PY
 # second index resolution, not network traffic.
 "${pip[@]}" install --no-index --only-binary=:all: --require-hashes --no-deps -r "$scratch/resolution.txt"
 "${pip[@]}" check
-# Exercise both the standalone client and real Core entry lifecycle on the
-# installed interpreter. Only the lifecycle test supplies private synthetic
-# loader metadata; no production integration manifest or flow is qualified.
+# Exercise the standalone client and real Core lifecycle on the installed
+# interpreter. All integration metadata in these tests is private and synthetic.
 cd -- "$repo"
 "${clean[@]}" "$py" -B -c 'from homeassistant.core import HomeAssistant; assert HomeAssistant'
 "${clean[@]}" "$py" -B - <<'PY'
@@ -167,9 +166,13 @@ for pattern, minimum in (("test_local_client.py", 20), ("test_core_lifecycle.py"
     if not result.wasSuccessful() or result.testsRun < minimum or result.skipped or result.expectedFailures:
         raise SystemExit(1)
 PY
+# A fresh process is necessary for Core to import custom_components from the
+# temporary config directory rather than reuse the client suite's import.
+"${clean[@]}" "$py" -I -B "$repo/custom_components/cassist/tests/test_core_manager.py"
 if [[ $1 = core ]]; then
   "${clean[@]}" "$scratch/venv/bin/ruff" check --no-cache --isolated \
     custom_components/cassist/__init__.py custom_components/cassist/_entry.py \
     custom_components/cassist/_local_transport.py custom_components/cassist/client.py \
-    custom_components/cassist/tests/test_local_client.py custom_components/cassist/tests/test_core_lifecycle.py
+    custom_components/cassist/tests/test_local_client.py custom_components/cassist/tests/test_core_lifecycle.py \
+    custom_components/cassist/tests/test_core_manager.py
 fi
