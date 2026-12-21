@@ -48,6 +48,23 @@ The private worker now drives that publication with a single scoped decoder,
 one loan and one completion slot. It sleeps on a capture, completion, drain
 event or one absolute packet/observation deadline. No repeating render timer,
 catch-up burst, alternate clock, network retry or detached decoder is used.
+The private Linux composition reads checked `CLOCK_MONOTONIC` in the
+collector's time namespace for semantic checks, including the recheck before
+handoff. A bounded (50 µs maximum) monotonic/`Instant` bracket converts the
+next absolute sleep or the existing authority preparation deadline, not media
+timestamps. The lower edge makes the sleep no earlier than the logical target
+and the preparation cutoff no later than the authority deadline. A timer wake
+does not authorize egress: the owner rechecks the clock and packet window.
+Regression, failed reads or unusable brackets cannot produce a send right.
+This adds no timer, queue, allocation, clock device or network I/O. Each
+converted sleep samples the system's monotonic clock twice around one `Instant`
+read. Each event wake and timing handoff uses a checked direct monotonic read.
+The 50 µs cutoff deliberately trades availability for bounded conversion:
+preemption can retire an otherwise healthy route. The historical synthetic
+clock cost probe does not measure these Linux clock calls or scheduling latency.
+Linux `CLOCK_MONOTONIC` and `Instant` do not measure suspended time;
+the trusted owner and collector still have to fence on suspend/resume,
+namespace or scheduler replacement, and stale or lost qualified captures.
 The nonblocking loopback fixture checks real RTP bytes and ownership teardown;
 clock captures and budgets in it are synthetic and establish neither physical
 timing nor receiver presentation. Controller-only revocation cannot stop an

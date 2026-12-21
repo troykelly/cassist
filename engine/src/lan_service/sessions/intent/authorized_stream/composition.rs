@@ -219,14 +219,17 @@ pub(super) enum StartError {
 impl<'a> Preparing<'a> {
     /// No service lock is held during preparation; the same socket is checked
     /// again on commit. A dropped/failed claim closes the exact resource fence.
+    #[cfg(any(target_os = "linux", test))]
     pub(super) fn stage_and_commit<'o>(
         self,
         admission: &ws::Admission<'_>,
         output: Output<'a, 'o>,
         clock: &mut BroadcastClock,
-        schedule: &impl Schedule,
+        #[cfg(test)] schedule: &impl Schedule,
         #[cfg(test)] after_stage: impl FnOnce(),
     ) -> Result<Running<'a, 'o, impl FnMut(Datagram<'_>) -> io::Result<()> + 'a>, StartError> {
+        #[cfg(not(test))]
+        let schedule = worker::Monotonic::new();
         let Self {
             route,
             state,
@@ -256,7 +259,8 @@ impl<'a> Preparing<'a> {
                         sequence: output.sequence,
                     },
                 },
-                || (Instant::now(), schedule.now()),
+                || schedule.sample(),
+                || schedule.now(),
                 move |datagram| {
                     if Instant::now() >= expires {
                         return Err(io::Error::other("resource lease expired"));
@@ -281,7 +285,7 @@ impl<'a> Preparing<'a> {
                     user,
                     fresh,
                     clock,
-                    (now.monotonic, schedule.now()),
+                    (now.monotonic, schedule.now().ok_or(Problem::Unavailable)?),
                 )
             })
             .map_err(StartError::Problem)?;
@@ -291,6 +295,8 @@ impl<'a> Preparing<'a> {
             cleanup: Cleanup { state, retire },
             binding,
             route,
+            #[cfg(all(target_os = "linux", not(test)))]
+            schedule,
         })
     }
 }
@@ -303,6 +309,8 @@ pub(super) struct Running<'a, 'o, SendPacket: FnMut(Datagram<'_>) -> io::Result<
     cleanup: Cleanup<'a>,
     binding: Binding,
     route: &'a Route<'a>,
+    #[cfg(all(target_os = "linux", not(test)))]
+    schedule: worker::Monotonic,
 }
 
 impl<'a, SendPacket: FnMut(Datagram<'_>) -> io::Result<()>> Running<'a, '_, SendPacket> {
@@ -331,6 +339,26 @@ impl<'a, SendPacket: FnMut(Datagram<'_>) -> io::Result<()>> Running<'a, '_, Send
     /// A receipt release is optional; the result of releasing it does not
     /// alter the committed resource lifetime. Run or drop only on the trusted
     /// owner thread, never inside an authority or session lock.
+    #[cfg(all(target_os = "linux", not(test)))]
+    pub(super) fn run(
+        mut self,
+        clock: &mut BroadcastClock,
+        ptp: &ptp::Admission,
+        mut captures: worker::ClockInbox,
+        runtime: &tokio::runtime::Runtime,
+    ) -> (worker::End, worker::Cost) {
+        worker::run_with_decoder(
+            &mut self.published,
+            clock,
+            ptp,
+            &self.schedule,
+            &mut captures,
+            runtime,
+            DecodeJob::decode,
+        )
+    }
+
+    #[cfg(test)]
     pub(super) fn run(
         self,
         clock: &mut BroadcastClock,
@@ -344,6 +372,7 @@ impl<'a, SendPacket: FnMut(Datagram<'_>) -> io::Result<()>> Running<'a, '_, Send
 
     // Keep the publication in self so its stream and intent lease drop before
     // Cleanup, including on unwind. Only the private test exercises a held loan.
+    #[cfg(test)]
     pub(super) fn run_with_decoder(
         mut self,
         clock: &mut BroadcastClock,

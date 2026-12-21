@@ -140,17 +140,18 @@ impl<'a> Selected<'a> {
     pub(super) fn stage<'o, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
         self,
         input: Preflight<'a, 'o, '_>,
-        monotonic: impl Fn() -> (Instant, u64),
+        sample: impl Fn() -> Option<(Instant, u64, u64)>,
+        monotonic: impl Fn() -> Option<u64>,
         sink: Sink,
     ) -> Result<Staged<'a, 'o, Sink>, Error> {
-        let (now, now_ns) = monotonic();
+        let (now, lower, now_ns) = sample().ok_or(Error::Retired)?;
         let basis = &self.work.lease.basis;
         let remaining = basis
             .deadline
             .checked_duration_since(now)
             .ok_or(Error::Retired)?;
         let budget = u64::try_from(remaining.as_nanos()).map_err(|_| Error::Retired)?;
-        let deadline = now_ns.checked_add(budget).ok_or(Error::Retired)?;
+        let deadline = lower.checked_add(budget).ok_or(Error::Retired)?;
         let mut retired = false;
         let (source, tap) = self.registry.nodes;
         let ready = self
@@ -174,18 +175,22 @@ impl<'a> Selected<'a> {
             .map_err(Error::Reservation)?;
         let ready = ready
             .preroll(input.scratch, || {
-                let (now, ns) = monotonic();
-                if now >= basis.deadline || self.work.lease.token.is_cancelled() {
+                let ns = monotonic();
+                if ns.is_none()
+                    || Instant::now() >= basis.deadline
+                    || self.work.lease.token.is_cancelled()
+                {
                     retired = true;
                 }
                 if retired {
                     deadline
                 } else {
-                    ns
+                    ns.unwrap_or(deadline)
                 }
             })
             .map_err(Error::Reservation)?;
-        let (now, ns) = monotonic();
+        let ns = monotonic().ok_or(Error::Retired)?;
+        let now = Instant::now();
         if retired || now >= basis.deadline || self.work.lease.token.is_cancelled() {
             return Err(Error::Retired);
         }
@@ -202,7 +207,7 @@ impl<'a> Selected<'a> {
                 sink,
             )
             .map_err(Error::Stream)?;
-        let ready = self.work.ready(monotonic().0).map_err(|_| Error::Retired)?;
+        let ready = self.work.ready(Instant::now()).map_err(|_| Error::Retired)?;
         Ok(Staged {
             registry: self.registry,
             ready: Some(ready),
