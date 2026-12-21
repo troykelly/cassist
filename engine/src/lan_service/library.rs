@@ -19,6 +19,7 @@ use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 const PAGE: usize = 32;
+const MAX_ROOTS: usize = 64;
 const UPSTREAM_WINDOW: u32 = 100;
 const CURSOR_AGE: u64 = 300;
 pub(super) const PROVIDER_DEADLINE: Duration = Duration::from_secs(3);
@@ -49,7 +50,7 @@ impl LibraryAccount {
             LibraryAdapter::Audiobookshelf { roots, .. } => roots.len(),
             LibraryAdapter::Emby { roots, .. } => roots.len(),
         };
-        if !(1..=64).contains(&count) {
+        if !(1..=MAX_ROOTS).contains(&count) {
             return Err(InvalidScope);
         }
         let roots: Vec<&str> = match &adapter {
@@ -363,6 +364,34 @@ impl Library {
         json!({"providers":rows})
     }
 
+    // Reject only impossible continuations. These untrusted fields cannot select
+    // provider work or authorize a page. Use public ceilings, not account sizes.
+    fn admit_page(
+        &self,
+        after: Option<&str>,
+        at: Instant,
+        limit: usize,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>, Problem> {
+        if let Some(after) = after {
+            let mut raw = [0; 42];
+            if after.len() != 56 || URL_SAFE_NO_PAD.decode_slice(after, &mut raw).ok() != Some(42) {
+                return Err(Problem::CursorExpired);
+            }
+            let issued = u64::from_be_bytes(raw[..8].try_into().expect("fixed cursor"));
+            let start = usize::from(u16::from_be_bytes([raw[8], raw[9]]));
+            let now = at.saturating_duration_since(self.epoch).as_secs();
+            if issued > now
+                || now - issued >= CURSOR_AGE
+                || start == 0
+                || start >= limit
+                || !start.is_multiple_of(PAGE)
+            {
+                return Err(Problem::CursorExpired);
+            }
+        }
+        self.active.try_acquire().map_err(|_| Problem::RateLimited)
+    }
+
     fn page(
         &self,
         query: PageQuery<'_>,
@@ -485,6 +514,78 @@ impl Locator {
             self.target,
             LocatorTarget::Navigation(Navigation::Podcast { .. })
         )
+    }
+}
+
+#[test]
+fn cursor_admission_checks_grid_before_permits_and_page_rechecks_age() {
+    let library = Library {
+        key: Zeroizing::new([0; 32]),
+        accounts: Vec::new(),
+        epoch: Instant::now(),
+        active: tokio::sync::Semaphore::new(1),
+    };
+    let view = View {
+        controller: ControllerId::parse("AAAAAAAAAAAAAAAAAAAAAA").unwrap(),
+        revision: 1,
+        connection: None,
+    };
+    let page = |after: Option<&str>, now| {
+        let rows = (0..33)
+            .map(|i| {
+                Row {
+                    raw: i.to_string(),
+                    title: None,
+                    kind: "library",
+                    duration: None,
+                    children: "available",
+                    detail: None,
+                    navigation: None,
+                }
+                .project(i.to_string(), "provider", "alias")
+            })
+            .collect();
+        library.page(
+            PageQuery {
+                view,
+                provider: "provider",
+                scope: "provider",
+                after,
+                now,
+                detail: false,
+                account: 0,
+            },
+            rows,
+        )
+    };
+    let first = page(None, 1).unwrap();
+    let after = first.body["nextCursor"].as_str();
+    assert!(after.is_some());
+    let at = |seconds| library.epoch + Duration::from_secs(seconds);
+    let _held = library.admit_page(after, at(300), MAX_ROOTS).unwrap();
+    assert!(page(after, 300).is_ok());
+    assert!(matches!(page(after, 301), Err(Problem::CursorExpired)));
+    for now in [0, 301] {
+        assert!(matches!(
+            library.admit_page(after, at(now), MAX_ROOTS),
+            Err(Problem::CursorExpired)
+        ));
+    }
+    for (limit, allowed) in [
+        (MAX_ROOTS, &[32u16][..]),
+        (UPSTREAM_WINDOW as usize, &[32, 64, 96][..]),
+    ] {
+        for start in 0u16..=128 {
+            let mut raw = [0; 42];
+            raw[8..10].copy_from_slice(&start.to_be_bytes());
+            let token = URL_SAFE_NO_PAD.encode(raw);
+            let result = library.admit_page(Some(&token), at(0), limit);
+            if allowed.contains(&start) {
+                assert!(matches!(result, Err(Problem::RateLimited)));
+            } else {
+                assert!(matches!(result, Err(Problem::CursorExpired)));
+            }
+        }
     }
 }
 
@@ -682,7 +783,7 @@ pub(super) async fn nested_children(
         .accounts
         .get(locator.account)
         .ok_or(Problem::NotFound)?;
-    recheck(state, bearer, view, configured)?;
+    let at = recheck(state, bearer, view, configured)?;
     let LocatorTarget::Navigation(navigation) = &locator.target else {
         return Err(Problem::NotFound);
     };
@@ -691,7 +792,8 @@ pub(super) async fn nested_children(
             unreachable!()
         };
         return podcast_page(
-            state, bearer, view, library, configured, &locator, root, item, after, deadline, detail,
+            state, bearer, view, library, configured, &locator, root, item, after, at, deadline,
+            detail,
         )
         .await;
     };
@@ -701,10 +803,7 @@ pub(super) async fn nested_children(
     if !roots.contains(path.root_id()) {
         return Err(Problem::NotFound);
     }
-    let _permit = library
-        .active
-        .try_acquire()
-        .map_err(|_| Problem::RateLimited)?;
+    let _permit = library.admit_page(after, at, UPSTREAM_WINDOW as usize)?;
     let deadline = deadline.min(tokio::time::Instant::now() + PROVIDER_DEADLINE);
     if tokio::time::Instant::now() >= deadline {
         return Err(Problem::Unavailable);
@@ -806,6 +905,7 @@ async fn podcast_page(
     root: &abs::Id,
     item: &abs::Id,
     after: Option<&str>,
+    at: Instant,
     deadline: tokio::time::Instant,
     detail: bool,
 ) -> Result<LibraryReply, Problem> {
@@ -815,10 +915,8 @@ async fn podcast_page(
     if !roots.contains(root) {
         return Err(Problem::NotFound);
     }
-    let _permit = library
-        .active
-        .try_acquire()
-        .map_err(|_| Problem::RateLimited)?;
+    // The bounded episode decoder also caps this listing at 100 rows.
+    let _permit = library.admit_page(after, at, UPSTREAM_WINDOW as usize)?;
     let check = || -> Result<(), Problem> {
         recheck(state, bearer, view, configured)?;
         if tokio::time::Instant::now() >= deadline {
@@ -1103,7 +1201,7 @@ pub(super) async fn dispatch_scoped(
     deadline: Option<tokio::time::Instant>,
     detail: bool,
 ) -> Result<LibraryReply, Problem> {
-    let (library, view, account, scope, after, children) = {
+    let (library, view, account, scope, after, children, at) = {
         let mut authority = state.authority()?;
         let now = ClockSample::now()?;
         if !state.identity.valid_at(now.unix_seconds) {
@@ -1139,12 +1237,15 @@ pub(super) async fn dispatch_scoped(
             id,
             after,
             kind == RefKind::Root,
+            now.monotonic,
         )
     };
-    let _permit = library
-        .active
-        .try_acquire()
-        .map_err(|_| Problem::RateLimited)?;
+    let limit = if children {
+        UPSTREAM_WINDOW as usize
+    } else {
+        MAX_ROOTS
+    };
+    let _permit = library.admit_page(after.as_deref(), at, limit)?;
     let configured = &library.accounts[account];
     let provider = library.reference(view, account, RefKind::Provider, "", &configured.alias);
     let check_deadline = || {
@@ -1226,13 +1327,14 @@ fn recheck(
     bearer: &Secret,
     view: View,
     configured: &LibraryAccount,
-) -> Result<(), Problem> {
+) -> Result<Instant, Problem> {
     let mut authority = state.authority()?;
     let now = ClockSample::now()?;
     if !state.identity.valid_at(now.unix_seconds) {
         return Err(Problem::Unavailable);
     }
-    check_view(&authority.authenticate(now, bearer)?, view, configured)
+    check_view(&authority.authenticate(now, bearer)?, view, configured)?;
+    Ok(now.monotonic)
 }
 fn check_view(
     user: &Authenticated<'_>,
