@@ -19,6 +19,7 @@ pub mod graph;
 pub mod lan;
 pub mod lan_service;
 mod network_pcm;
+pub mod private_engine;
 pub mod processing;
 pub mod rtp;
 pub mod session;

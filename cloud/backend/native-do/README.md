@@ -28,6 +28,18 @@ workerd fixture are disposed by the existing child/scratch cleanup.
 Handler and SQL counters are instance-local; this is observed peer silence and
 first-wake work, not continuous metering across discarded instances.
 
+The mandatory hosted step additionally runs the exact ignored Rust engine test
+from the same job's locked `cassist-engine` libtest artifact. The Rust client
+does its own TLS and WebSocket handshakes, using a fresh synthetic CA and
+leaf and the existing codec. A fixed loopback TLS shim forwards plaintext
+WebSocket bytes to a separate synthetic owner in the same workerd process.
+The hosted test requires the actual engine limits, read projection, zero hot
+SQL, 13 seconds with no app frames or forwarded socket bytes, natural cold
+wake on the very same socket (two keyed reads, no writes), and owner revocation
+and teardown. The count-only Rust trace reports app payload bytes and both
+directions of plaintext WebSocket bytes, not TCP/TLS records or billing.
+No test executable or private fixture material crosses jobs or is uploaded.
+
 ## SQL-authoritative settlement trace
 
 The local settlement fixture uses the index's separate virgin schema and

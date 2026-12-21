@@ -19,7 +19,8 @@ const app = (expires,lease,entitlement=1) => ({authority:opaque('person'),lease,
   member:true,role:opaque('reader'),deviceApproved:true,sessionLive:true,entitlement,optedIn:true,canRead:true,expires});
 const deny = () => new Response(null,{status:403});
 const protocol = leg => leg === 'app' ? 'cassist.app.v1' : ENGINE_PROTOCOL;
-const describe = (scope,grant) => ({route:scope.route,generation:grant.generation,instance:grant.instance,
+const describe = (scope,grant) => ({environment,tenant,registration:scope.registration,
+  route:scope.route,generation:grant.generation,instance:grant.instance,
   lease:grant.lease,expires:grant.expires});
 
 export class NativeRelay extends DurableObject {
@@ -56,6 +57,11 @@ export class NativeRelay extends DurableObject {
     const url = new URL(request.url);
     const expires = Number(url.searchParams.get('expires'));
     let result, proofs, bindings;
+    if (url.pathname === '/rust/engine' || url.pathname === '/rust/app') {
+      const leg = url.pathname === '/rust/engine' ? 'engine' : 'app';
+      if (request.headers.get('upgrade') !== 'websocket' || request.headers.get('sec-websocket-protocol') !== protocol(leg)) return deny();
+      return this.owner.upgrade(scope.registrations[0].registration,{leg,request});
+    }
     if (url.pathname === '/allocate' && request.method === 'POST') {
       // Entirely synthetic. Minted credentials never leave loopback; only
       // commitments from this known fixture allocation enter owner SQLite.
@@ -91,6 +97,10 @@ export class NativeRelay extends DurableObject {
       await this.ctx.storage.setAlarm(at);
       result = at;
     } else if (url.pathname === '/replay' && request.method === 'POST') result = this.revoke();
+    else if (url.pathname === '/rust/disconnect' && request.method === 'POST') {
+      const r = scope.registrations[0];
+      result = this.owner.applyRegistration({environment,tenant,...r,revision:2,engine:null,apps:[]});
+    }
     else if (url.pathname === '/observe') result = 'observed';
     else return new Response(null,{status:404});
     const sql = this.sql.splice(0), handlers = this.handlers.splice(0);
@@ -158,6 +168,13 @@ export default {fetch(request,env) {
     return new Response(null,{status:404});
   }
   if (path === '/sql' || path === '/egress') return env.SQL.getByName('native-sql').fetch(request);
+  if (['/rust/allocate','/rust/observe'].includes(path)) {
+    const child=new URL(request.url);
+    child.pathname=path.slice('/rust'.length);
+    return env.RELAY.getByName('native-rust-relay').fetch(new Request(child,request));
+  }
+  if (['/rust/engine','/rust/app','/rust/disconnect'].includes(path))
+    return env.RELAY.getByName('native-rust-relay').fetch(request);
   if (['/allocate','/replace','/upgrade','/arm','/replay','/observe'].includes(path))
     return env.RELAY.getByName('native-relay').fetch(request);
   return new Response(null,{status:404});

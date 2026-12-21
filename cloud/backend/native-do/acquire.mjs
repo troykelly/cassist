@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {mkdir, mkdtemp, readFile, writeFile, rm} from 'node:fs/promises';
-import {dirname, join} from 'node:path';
+import {dirname, isAbsolute, join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {execFileSync} from 'node:child_process';
 import {gunzipSync} from 'node:zlib';
@@ -13,7 +13,8 @@ import {archives, archiveUrl, schemaHash, version} from './pin.mjs';
 import {portalArchives} from '../../customer/native-pins.mjs';
 
 assert.equal(process.platform,'linux');
-assert.equal(process.argv.length,2,'acquire.mjs takes no arguments');
+const [rustPeer]=process.argv.slice(2);
+assert.ok(process.argv.length===2 || (process.argv.length===3 && isAbsolute(rustPeer)),'optional absolute same-job Rust fixture');
 const maximum = 192*1024*1024;
 const temp = await mkdtemp(join(tmpdir(),'cassist-workerd-package-'));
 const minimalEnv = {HOME:temp,TMPDIR:temp,LANG:'C',PATH:'/usr/bin:/bin'};
@@ -64,7 +65,7 @@ try {
     }
     console.log(`verified fixture archive ${spec.name}@${spec.version ?? version}`);
   }
-  execFileSync(process.execPath,[fileURLToPath(new URL('run.mjs',import.meta.url)),join(temp,'workerd'),join(temp,'workerd.capnp')],
+  execFileSync(process.execPath,[fileURLToPath(new URL('run.mjs',import.meta.url)),join(temp,'workerd'),join(temp,'workerd.capnp'),...(rustPeer?[rustPeer]:[])],
     {env:minimalEnv,stdio:'inherit'});
   execFileSync(process.execPath,[fileURLToPath(new URL('../../customer/native-run.mjs',import.meta.url)),temp],
     {env:minimalEnv,stdio:'inherit',timeout:60_000});
