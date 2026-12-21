@@ -162,14 +162,26 @@ impl Arrival {
     /// Poll at most one datagram, after sampling the local monotonic clock.
     /// Acceptance time is a user-space observation, not a kernel timestamp.
     pub fn receive(&mut self, now: Instant) -> io::Result<Ingress> {
+        self.poll(now, |ingress, receiver| {
+            ingress.map(|ingress| ingress.receive(receiver)).transpose()
+        })
+    }
+
+    fn poll(
+        &mut self,
+        now: Instant,
+        receive: impl FnOnce(
+            Option<&mut MulticastReceiver>,
+            &mut Receiver,
+        ) -> io::Result<Option<Receive>>,
+    ) -> io::Result<Ingress> {
         self.timeline.observe(now)?;
         if self.deadline()?.is_some_and(|deadline| now >= deadline) {
             return Ok(Ingress::Due);
         }
-        let Some(ingress) = &mut self.ingress else {
+        let Some(received) = receive(self.ingress.as_mut(), &mut self.receiver)? else {
             return Ok(Ingress::Detached);
         };
-        let received = ingress.receive(&mut self.receiver)?;
         if received == Receive::Accepted {
             self.timeline.accepted(now)?;
         }
@@ -245,6 +257,77 @@ mod tests {
         .unwrap()
     }
 
+    fn socketless(format: L16) -> Arrival {
+        Arrival {
+            group: group(9),
+            peer: (Ipv4Addr::LOCALHOST, 10).into(),
+            ingress: None,
+            receiver: Receiver::new(format, 4, Some(7)).unwrap(),
+            timeline: Timeline::new(format, 1),
+        }
+    }
+
+    fn feed(arrival: &mut Arrival, now: Instant, bytes: &[u8]) -> Ingress {
+        arrival
+            .poll(now, |_, receiver| {
+                Ok(Some(match receiver.insert(bytes) {
+                    Ok(()) => Receive::Accepted,
+                    Err(err) => Receive::Dropped(err),
+                }))
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn rejected_packets_cannot_start_or_shift_the_arrival_clock() {
+        let sample = Instant::now();
+        let interval = Duration::from_millis(1);
+        let format = L16::new(98, 48_000, 1, 48).unwrap();
+        let mut arrival = socketless(format);
+        let mut tx = packetizer(format);
+        tx.push(0..48, &[0.25; 48], |bytes| {
+            let mut invalid = bytes.to_vec();
+            for (index, xor, error) in [
+                (0, 128, Error::Datagram),
+                (1, 1, Error::Payload),
+                (11, 1, Error::ForeignSource),
+            ] {
+                invalid[index] ^= xor;
+                assert_eq!(
+                    feed(&mut arrival, sample, &invalid),
+                    Ingress::Datagram(Receive::Dropped(error))
+                );
+                assert_eq!(arrival.deadline().unwrap(), None);
+                invalid[index] ^= xor;
+            }
+            assert_eq!(
+                feed(&mut arrival, sample + interval, bytes),
+                Ingress::Datagram(Receive::Accepted)
+            );
+        })
+        .unwrap();
+        let due = sample + 2 * interval;
+        assert_eq!(arrival.deadline().unwrap(), Some(due));
+        arrival.detach();
+        tx.push(48..96, &[0.75; 48], |bytes| {
+            assert_eq!(
+                feed(&mut arrival, sample + interval, bytes),
+                Ingress::Datagram(Receive::Accepted)
+            );
+        })
+        .unwrap();
+        assert_eq!(arrival.deadline().unwrap(), Some(due));
+        let mut pcm = [0.0; 48];
+        assert_eq!(
+            arrival.pull(due, &mut pcm).unwrap(),
+            Pull::Due {
+                skipped: 0,
+                playout: Playout::Audio
+            }
+        );
+        assert_eq!(pcm, [0.75; 48]);
+    }
+
     #[test]
     fn fractional_deadlines_do_not_accumulate_rounding() {
         let sample = Instant::now();
@@ -274,13 +357,7 @@ mod tests {
         let sample = Instant::now();
         let interval = Duration::from_millis(1);
         let format = L16::new(98, 48_000, 1, 48).unwrap();
-        let mut arrival = Arrival {
-            group: group(9),
-            peer: (Ipv4Addr::LOCALHOST, 10).into(),
-            ingress: None,
-            receiver: Receiver::new(format, 4, Some(7)).unwrap(),
-            timeline: Timeline::new(format, 1),
-        };
+        let mut arrival = socketless(format);
         let mut pcm = [0.0; 48];
         assert_eq!(
             arrival.pull(sample, &mut pcm).unwrap(),
@@ -289,10 +366,12 @@ mod tests {
         let mut tx = packetizer(format);
         for (position, value) in [(0, 0.25), (48, 0.5), (96, 0.75)] {
             tx.push(position..position + 48, &[value; 48], |bytes| {
-                arrival.receiver.insert(bytes).unwrap();
+                assert_eq!(
+                    feed(&mut arrival, sample, bytes),
+                    Ingress::Datagram(Receive::Accepted)
+                );
             })
             .unwrap();
-            arrival.timeline.accepted(sample).unwrap();
         }
         let start = sample + interval;
         assert_eq!(arrival.pull(sample, &mut pcm).unwrap(), Pull::Early(start));
@@ -357,6 +436,9 @@ mod tests {
         let tx = group
             .sender((Ipv4Addr::LOCALHOST, 0).into(), 0, true)
             .unwrap();
+        let foreign = group
+            .sender((Ipv4Addr::LOCALHOST, 0).into(), 0, true)
+            .unwrap();
         let format = L16::new(98, 48_000, 1, 48).unwrap();
         let mut arrival = Arrival::join(group, tx.local_addr().unwrap(), format, 4, 2, 7).unwrap();
         let mut packetizer = packetizer(format);
@@ -366,19 +448,33 @@ mod tests {
             arrival.receive(now).unwrap(),
             Ingress::Datagram(Receive::Idle)
         );
-        packetizer
-            .push(0..48, &[0.25; 48], |bytes| tx.send(bytes).unwrap())
-            .unwrap();
-        let until = now + Duration::from_secs(1);
-        let accepted = loop {
-            let sample = Instant::now();
-            assert!(sample < until, "isolated multicast receive timed out");
-            match arrival.receive(sample).unwrap() {
-                Ingress::Datagram(Receive::Accepted) => break sample,
-                Ingress::Datagram(Receive::Idle) => thread::sleep(Duration::from_millis(1)),
-                event => panic!("unexpected ingress result {event:?}"),
+        let poll = |arrival: &mut Arrival, clock: &dyn Fn() -> Instant| {
+            let until = Instant::now() + Duration::from_secs(1);
+            loop {
+                assert!(
+                    Instant::now() < until,
+                    "isolated multicast receive timed out"
+                );
+                let sample = clock();
+                match arrival.receive(sample).unwrap() {
+                    Ingress::Datagram(Receive::Idle) => thread::sleep(Duration::from_millis(1)),
+                    event => break (sample, event),
+                }
             }
         };
+        packetizer
+            .push(0..48, &[0.25; 48], |bytes| {
+                foreign.send(bytes).unwrap();
+                assert_eq!(
+                    poll(&mut arrival, &Instant::now).1,
+                    Ingress::Datagram(Receive::Dropped(Error::ForeignSource))
+                );
+                assert_eq!(arrival.deadline().unwrap(), None);
+                tx.send(bytes).unwrap();
+            })
+            .unwrap();
+        let (accepted, event) = poll(&mut arrival, &Instant::now);
+        assert_eq!(event, Ingress::Datagram(Receive::Accepted));
         let first = accepted + Duration::from_millis(2);
         // Use real acceptance and explicit clock samples for pull, not a wall
         // sleep pretending to demonstrate scheduling or audible playback.
@@ -411,5 +507,22 @@ mod tests {
             }
         );
         assert_eq!(pcm, [0.0; 48]);
+        let next_deadline = arrival.deadline().unwrap();
+        packetizer
+            .push(96..144, &[0.75; 48], |bytes| tx.send(bytes).unwrap())
+            .unwrap();
+        assert_eq!(
+            poll(&mut arrival, &|| next).1,
+            Ingress::Datagram(Receive::Accepted)
+        );
+        assert_eq!(arrival.deadline().unwrap(), next_deadline);
+        assert_eq!(
+            arrival.pull(next_deadline.unwrap(), &mut pcm).unwrap(),
+            Pull::Due {
+                skipped: 0,
+                playout: Playout::Audio
+            }
+        );
+        assert_eq!(pcm, [0.75; 48]);
     }
 }
