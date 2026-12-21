@@ -75,7 +75,8 @@ export function bindEngineCapabilities({binding, socket, wallClock, monotonicClo
   function close() {
     if (!live) return;
     live = false;
-    try { socket.close(1008); } catch { /* already gone */ }
+    // Browser/WHATWG clients may only originate application codes or 1000.
+    try { socket.close(4008); } catch { /* already gone */ }
   }
   function clock() {
     const wall = wallClock(), mono = monotonicClock();

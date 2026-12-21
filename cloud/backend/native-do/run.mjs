@@ -348,10 +348,10 @@ try {
   assert.deepEqual(alarm.sql,[['SELECT','tenant',1,0],['UPDATE','tenant',2,1],['SELECT','registration',1,0],['SELECT','registration',1,0]]);
   const replay = await request('/replay',post);
   assert.deepEqual([replay.result,replay.sql],['duplicate',[]]);
-  const oldClosed = event(blueEngine.socket,'close');
-  const replacement = await request(`/replace?expires=${expires}`,post);
+  const [oldClosed,replacement] = await Promise.all([event(blueEngine.socket,'close'),
+    request(`/replace?expires=${expires}`,post)]);
   assert.deepEqual(replacement.result,['applied','applied']);
-  assert.equal((await oldClosed).code,1008);
+  assert.equal(oldClosed.code,1008);
   await open(1,'engine',{deny:true}); // Old proof does not revive registration.
   const fresh = await connectEngine(1,replacement.proofs[0][0],replacement.bindings[0]);
   const freshApp = await open(1,'app',{proof:replacement.proofs[0][1]});

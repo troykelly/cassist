@@ -56,14 +56,14 @@ function fixture(work = (_,release)=>release(limits)) {
   return {peer,clock,sends,closes};
 }
 
-test('only a fresh contiguous socket lifetime can respond; duplicates close without replay',()=>{
+test('tickets increase within a socket lifetime; duplicates close without replay',()=>{
   const a = fixture(), b = fixture();
   const frame = encodeEngineRead(binding,1,1000);
   assert.equal(a.peer.receive(frame),true);
   assert.equal(a.sends[0],encodeEngineResult(binding,1,limits));
   assert.equal(a.peer.receive(frame),false);
   assert.equal(a.peer.receive(encodeEngineRead(binding,2,1000)),false);
-  assert.deepEqual(a.closes,[1008]);
+  assert.deepEqual(a.closes,[4008]);
   assert.equal(a.sends.length,1);
   assert.equal(b.peer.receive(encodeEngineRead({...binding,lease:'2_synthetic_other_lease'},1,1000)),false);
   assert.deepEqual(b.sends,[]);
@@ -77,7 +77,7 @@ test('local owner denial, expiry, clock reversal and callback retention fail clo
     assert.equal(f.peer.receive(request),false);
     await Promise.resolve();
     assert.deepEqual(f.sends,[]);
-    assert.deepEqual(f.closes,[1008]);
+    assert.deepEqual(f.closes,[4008]);
   }
   const f = fixture((_b,send)=>{assert.equal(send(limits),true); assert.equal(send(limits),false);return true;});
   assert.equal(f.peer.receive(request),true);

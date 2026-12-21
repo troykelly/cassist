@@ -25,6 +25,8 @@ trace reports application payload bytes in each direction and the native SQL
 counts. It does not count WebSocket/TLS framing, platform heartbeat internals,
 attachment persistence billing, or cost in a hosted tenant. The Node peer and
 workerd fixture are disposed by the existing child/scratch cleanup.
+Handler and SQL counters are instance-local; this is observed peer silence and
+first-wake work, not continuous metering across discarded instances.
 
 ## SQL-authoritative settlement trace
 
