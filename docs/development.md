@@ -233,6 +233,19 @@ witness, and adds no extra Rust build, uploaded artifacts or local network
 checks. This is not an owner handoff issuer, persistent connection, HA
 config flow or physical-device qualification.
 
+Both installed HA profiles also exercise real Core config-entry setup and
+unload against the non-UI lifecycle hooks under the `ConfigEntry` lock.
+An explicit caller must await entry setup in the approval's owning task,
+not start it indirectly via component bootstrap. The scope consumes an
+already authorized, entry-bound store/handle only once;
+no grant provisioning, automatic retry, reconnect, polling or reauth flow
+is started. A successful load retains only the sanitized capability
+snapshot in Core runtime data, which Core deletes on unload. Failure and
+cancellation retain no snapshot, and backend details are not propagated
+in Core's setup error. The tests supply temporary Core loader and migration
+metadata and injected volatile storage; they do not qualify a production
+config flow, manifest, persistent credential provider or Marketplace install.
+
 The [Marketplace layout](https://contributors.home-assistant.io/marketplace/reference/repository-structure/)
 requires one integration in `custom_components/cassist/`. Add root `hacs.json`,
 a versioned manifest, brands and release checks with the [first functional

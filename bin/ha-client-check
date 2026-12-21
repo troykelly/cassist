@@ -151,23 +151,25 @@ PY
 # second index resolution, not network traffic.
 "${pip[@]}" install --no-index --only-binary=:all: --require-hashes --no-deps -r "$scratch/resolution.txt"
 "${pip[@]}" check
-# Import actual Core, without starting it, then execute the synthetic client
-# suite on that interpreter. No integration manifest or plugin fixture is
-# needed or qualified.
+# Exercise both the standalone client and real Core entry lifecycle on the
+# installed interpreter. Only the lifecycle test supplies private synthetic
+# loader metadata; no production integration manifest or flow is qualified.
 cd -- "$repo"
 "${clean[@]}" "$py" -B -c 'from homeassistant.core import HomeAssistant; assert HomeAssistant'
 "${clean[@]}" "$py" -B - <<'PY'
 import unittest
 
-suite = unittest.defaultTestLoader.discover("custom_components/cassist/tests", "test_local_client.py")
-if suite.countTestCases() < 15:
-    raise SystemExit("expected client test suite missing")
-result = unittest.TextTestRunner(verbosity=1).run(suite)
-if not result.wasSuccessful() or result.testsRun < 15 or result.skipped or result.expectedFailures:
-    raise SystemExit(1)
+for pattern, minimum in (("test_local_client.py", 20), ("test_core_lifecycle.py", 6)):
+    suite = unittest.defaultTestLoader.discover("custom_components/cassist/tests", pattern)
+    if suite.countTestCases() < minimum:
+        raise SystemExit("expected HA test suite missing")
+    result = unittest.TextTestRunner(verbosity=1).run(suite)
+    if not result.wasSuccessful() or result.testsRun < minimum or result.skipped or result.expectedFailures:
+        raise SystemExit(1)
 PY
 if [[ $1 = core ]]; then
   "${clean[@]}" "$scratch/venv/bin/ruff" check --no-cache --isolated \
+    custom_components/cassist/__init__.py custom_components/cassist/_entry.py \
     custom_components/cassist/_local_transport.py custom_components/cassist/client.py \
-    custom_components/cassist/tests/test_local_client.py
+    custom_components/cassist/tests/test_local_client.py custom_components/cassist/tests/test_core_lifecycle.py
 fi
