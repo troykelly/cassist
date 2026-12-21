@@ -65,7 +65,7 @@ class SelectionTests(unittest.TestCase):
     def proof(self, turn, *, generation, before, after, direction):
         with self.slots._open() as local, turn._store._transaction('ro') as db:
             return selection._Proof(local.identity(), self.target, 'stable', generation, state._generation(db),
-                                    before, after, direction, digest(b'synthetic quiescence fixture'),
+                                    selection._lease_pin(turn), before, after, direction, digest(b'synthetic quiescence fixture'),
                                     digest(b'synthetic compatibility fixture'), int(time.time()) + 60)
 
     def provision(self, turn):
@@ -184,6 +184,9 @@ class SelectionTests(unittest.TestCase):
                     self.store_selection.change(turn, proof)
         with self.reopen().delivery() as turn:
             self.assertEqual(self.store_selection.inspect(turn), baseline)
+            with self.assertRaisesRegex(gate.Invalid, 'stale'):
+                self.store_selection.change(turn, proof)
+            proof = self.proof(turn, generation=0, before=self.old, after=self.new, direction='select')
             self.assertEqual(self.store_selection.change(turn, proof).generation, 1)
             with self.assertRaisesRegex(gate.Invalid, 'CAS'):
                 self.store_selection.change(turn, proof)
@@ -225,7 +228,11 @@ else:
         return original(fd)
     selection.os.fsync = interrupted
 with store.delivery() as turn:
-    adapter.change(turn, selection._Proof(**json.loads(payload)))
+    data = json.loads(payload)
+    data.update(lease=selection._lease_pin(turn))
+    proof = selection._Proof(**data)
+    print(proof.pin(), flush=True)
+    adapter.change(turn, proof)
 '''
         with self.store.delivery() as turn:
             old_key, new_key, proof = self.prepare(turn)
@@ -238,7 +245,8 @@ with store.delivery() as turn:
                 if phase == 'before':
                     self.assertEqual(result, initial)
                 else:
-                    self.assertEqual((result.current, result.previous, result.proof), (self.new, self.old, proof.pin()))
+                    self.assertEqual((result.current, result.previous, result.proof),
+                                     (self.new, self.old, run.stdout.decode().strip()))
                 self.assertEqual(self.store.current('stable').version, self.old)
         self.assertEqual((self.root / old_key).read_bytes(), self.blob(1))
         self.assertEqual((self.root / new_key).read_bytes(), self.blob(2))

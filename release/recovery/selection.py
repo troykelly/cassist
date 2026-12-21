@@ -12,6 +12,7 @@ from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 import json
 import os
+import secrets
 import sqlite3
 import stat
 import time
@@ -46,6 +47,7 @@ class _Proof:
     channel: str
     generation: int
     coordinator_generation: int
+    lease: str
     before: str
     after: str
     direction: str
@@ -84,6 +86,13 @@ def _digest(value):
 def _authority(turn):
     repository, authority = turn._store._config
     return gate.sha(f'{repository}:{authority}'.encode('ascii'))
+
+
+def _lease_pin(turn):
+    turn._live()
+    if not hasattr(turn, '_selection_nonce'):
+        turn._selection_nonce = secrets.token_hex(32)
+    return turn._selection_nonce
 
 
 def _slot(db, local, version, target, channel):
@@ -139,7 +148,9 @@ class _Selection:
                 _require(s.st_uid == os.geteuid() and stat.S_IMODE(s.st_mode) == 0o700 and
                          s.st_dev == os.fstat(local.root).st_dev, 'unsafe selection directory')
                 # No caller-supplied DB/file leaf and no traversal. SQLite uses
-                # the pinned child descriptor through trusted Linux procfs.
+                # the child descriptor through trusted Linux procfs. The VFS
+                # may canonicalize this into a pathname, so the tree must stay
+                # protected and stationary; these checks are not sandboxing.
                 with os.scandir(child) as entries:
                     names = set()
                     for entry in entries:
@@ -205,13 +216,13 @@ class _Selection:
         return result
 
     @staticmethod
-    def _proof(proof, *, local, coordinator, target, channel, generation, before, after, direction):
+    def _proof(proof, *, turn, local, coordinator, target, channel, generation, before, after, direction):
         now = int(time.time())
         _require(type(proof) is _Proof and all(_digest(p) and p != '0'*64 for p in (proof.quiescence, proof.compatibility)) and
                  type(proof.expires) is int and now < proof.expires <= now + 60 and
-                 (proof.root, proof.target, proof.channel, proof.generation, proof.coordinator_generation,
+                 (proof.root, proof.target, proof.channel, proof.generation, proof.coordinator_generation, proof.lease,
                   proof.before, proof.after, proof.direction) == (local.identity(), target, channel, generation,
-                  state._generation(coordinator), before, after, direction), 'stale or unscoped selection proof')
+                  state._generation(coordinator), _lease_pin(turn), before, after, direction), 'stale or unscoped selection proof')
 
     def initialize(self, turn, version, target, channel, proof):
         # Only explicit private baseline provisioning. No launchable pointer;
@@ -227,7 +238,7 @@ class _Selection:
                 pointer = turn._store.current(channel)
                 _require(decision == 'complete' and pointer == request.operation.binding,
                          'initial selection requires current completed baseline')
-                self._proof(proof, local=local, coordinator=coordinator, target=target, channel=channel,
+                self._proof(proof, turn=turn, local=local, coordinator=coordinator, target=target, channel=channel,
                             generation=0, before='', after=version, direction='initial')
         with self._open(turn, provision=validate, expires=proof.expires if type(proof) is _Proof else None) as (local, db):
             db.execute(_SCHEMA)
@@ -268,7 +279,7 @@ class _Selection:
                          pending is not None and pending[:2] == (rec.target, 'activate') and not pending[4] and
                          (pending[2] is None or time.time() >= pending[2]),
                          'selection requires newer current activation intent')
-            self._proof(proof, local=local, coordinator=coordinator, target=rec.target, channel=rec.channel,
+            self._proof(proof, turn=turn, local=local, coordinator=coordinator, target=rec.target, channel=rec.channel,
                         generation=rec.generation, before=rec.current, after=proof.after, direction=proof.direction)
             db.execute('UPDATE selection SET generation=generation+1,previous=current,previous_key=current_key,'
                        'current=?,current_key=?,decision=?,proof=? WHERE singleton=1',
