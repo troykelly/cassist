@@ -50,6 +50,7 @@ pub enum StreamError {
     MissedCadence,
     DecodeLate,
     Decode(file_source::Error),
+    MonotonicLost,
     ForeignCompletion,
     Closed,
 }
@@ -337,7 +338,15 @@ impl<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>> Stream<'a, '_, '_, Sink> {
     pub fn poll(
         &mut self,
         clock: &mut BroadcastClock,
-        now_ns: impl FnMut() -> u64,
+        mut now_ns: impl FnMut() -> u64,
+    ) -> Result<StreamPoll, StreamError> {
+        self.poll_checked(clock, || Some(now_ns()))
+    }
+
+    pub(crate) fn poll_checked(
+        &mut self,
+        clock: &mut BroadcastClock,
+        now_ns: impl FnMut() -> Option<u64>,
     ) -> Result<StreamPoll, StreamError> {
         let mut state = self.state.take().ok_or(StreamError::Closed)?;
         let result = state.poll(clock, now_ns);
@@ -361,7 +370,7 @@ impl<Sink: FnMut(Datagram<'_>) -> io::Result<()>> Active<'_, '_, '_, Sink> {
     fn poll(
         &mut self,
         clock: &mut BroadcastClock,
-        mut now_ns: impl FnMut() -> u64,
+        mut now_ns: impl FnMut() -> Option<u64>,
     ) -> Result<StreamPoll, StreamError> {
         let commit = StreamError::Commit;
         if !self.fence.live() {
@@ -369,7 +378,7 @@ impl<Sink: FnMut(Datagram<'_>) -> io::Result<()>> Active<'_, '_, '_, Sink> {
         }
         let route = self.run._lease.owner;
         let epoch = route.target.epoch();
-        let now = now_ns();
+        let now = now_ns().ok_or(StreamError::MonotonicLost)?;
         if self.first.is_none() {
             if let Slot::Ready { frame, frames, .. } = &self.slot {
                 if *frame != self.content {
@@ -438,13 +447,13 @@ impl<Sink: FnMut(Datagram<'_>) -> io::Result<()>> Active<'_, '_, '_, Sink> {
         let sampler = RefCell::new(now_ns);
         let mut sent = None;
         let mut failure = None;
-        let r = self.adapter.poll_fenced(
+        let r = self.adapter.poll_fenced_checked(
             self.output,
             clock,
             || sampler.borrow_mut()(),
             |data, clock| {
                 let result = (|| {
-                    let now = sampler.borrow_mut()();
+                    let now = sampler.borrow_mut()().ok_or(StreamError::MonotonicLost)?;
                     let fresh =
                         window::packet_window(clock, epoch, now, self.programme, self.budget)
                             .map_err(StreamError::Timing)?;

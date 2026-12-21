@@ -219,6 +219,14 @@ impl BroadcastClock {
         Ok(())
     }
 
+    /// Invalidate the exact binding when the owner cannot read monotonic time.
+    /// Do not invent a timestamp or advance an unrelated epoch.
+    pub(crate) fn monotonic_lost(&mut self, epoch: Epoch) -> Result<(), Error> {
+        self.check_epoch(epoch)?;
+        self.fail(Error::Monotonic);
+        Ok(())
+    }
+
     pub fn observe(&mut self, now_ns: u64, sample: Observation) -> Result<Status, Error> {
         self.observe_binding(now_ns, sample, false)
     }

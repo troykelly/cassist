@@ -271,6 +271,7 @@ enum Forecast {
     Cancel,
     Revoke,
     Expired,
+    BeforeCompletion,
     GraphDenied,
     SourceDenied,
     TargetDenied,
@@ -281,6 +282,9 @@ enum Forecast {
     WorkerExpiry,
     WorkerLate,
     WorkerRevokedBeforeStart,
+    WorkerEarlyAlarm,
+    WorkerRepeatedEarlyAlarm,
+    MonotonicLostAtSend,
 }
 
 fn run(fault: Forecast) {
@@ -301,6 +305,9 @@ fn run_with_schedule(fault: Forecast, real_time: bool) {
             | Forecast::WorkerExpiry
             | Forecast::WorkerLate
             | Forecast::WorkerRevokedBeforeStart
+            | Forecast::WorkerEarlyAlarm
+            | Forecast::WorkerRepeatedEarlyAlarm
+            | Forecast::MonotonicLostAtSend
     );
     let raw: Vec<i16> = (-147..147).collect();
     let wave = Fixture::new(&wave(2, &raw)).open().unwrap();
@@ -451,7 +458,15 @@ fn run_with_schedule(fault: Forecast, real_time: bool) {
                     sequence: 65534,
                 },
             },
-            || (now.monotonic, NOW),
+            || Some((now.monotonic, NOW, NOW)),
+            || Some(NOW),
+            || {
+                if matches!(fault, Forecast::BeforeCompletion) {
+                    now.monotonic + Duration::from_nanos(1)
+                } else {
+                    now.monotonic
+                }
+            },
             |data| {
                 let i = sends.get();
                 assert!(i < 3);
@@ -539,7 +554,7 @@ fn run_with_schedule(fault: Forecast, real_time: bool) {
     };
     let mut sessions = sessions.into_inner().unwrap();
     assert_eq!(sends.get(), 0);
-    assert_eq!(dirty(), accepted);
+    assert_eq!(dirty(), accepted, "{fault:?}");
     assert_eq!(sessions.receipts.len(), 1);
     assert_eq!(
         sessions.control.sessions[0].revision,
@@ -555,8 +570,10 @@ fn run_with_schedule(fault: Forecast, real_time: bool) {
                 Forecast::Revoke | Forecast::BindingChanged =>
                     matches!(result, Err(Problem::Unauthenticated)),
                 Forecast::Stale => matches!(result, Err(Problem::StaleRevision)),
-                Forecast::Cancel | Forecast::Expired | Forecast::ClockLost =>
-                    matches!(result, Err(Problem::Unavailable)),
+                Forecast::Cancel
+                | Forecast::Expired
+                | Forecast::BeforeCompletion
+                | Forecast::ClockLost => matches!(result, Err(Problem::Unavailable)),
                 Forecast::Replaced => matches!(result, Err(Problem::InvalidState)),
                 _ => false,
             },
@@ -645,6 +662,8 @@ fn run_with_schedule(fault: Forecast, real_time: bool) {
             | Forecast::WorkerExpiry
             | Forecast::WorkerLate
             | Forecast::WorkerRevokedBeforeStart
+            | Forecast::WorkerEarlyAlarm
+            | Forecast::WorkerRepeatedEarlyAlarm
     ) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -661,14 +680,23 @@ fn run_with_schedule(fault: Forecast, real_time: bool) {
         // Drive a chosen synthetic event schedule, independent of host timer
         // resolution and decoder thread scheduling; the UDP socket stays real.
         let origin_ns = match fault {
-            Forecast::Worker => 101_000_100,
+            Forecast::Worker | Forecast::WorkerEarlyAlarm | Forecast::WorkerRepeatedEarlyAlarm => {
+                101_000_100
+            }
             Forecast::WorkerLate => 160_000_000,
             Forecast::WorkerExpiry => 300_000_001,
             _ => NOW,
         };
-        let anchor = worker::FixtureSchedule::new(origin_ns);
+        let anchor = worker::FixtureSchedule::new(origin_ns).with_early_alarms(match fault {
+            Forecast::WorkerEarlyAlarm => 1,
+            Forecast::WorkerRepeatedEarlyAlarm => 2,
+            _ => 0,
+        });
         let epoch = ptp.epoch();
-        if matches!(fault, Forecast::Worker) {
+        if matches!(
+            fault,
+            Forecast::Worker | Forecast::WorkerEarlyAlarm | Forecast::WorkerRepeatedEarlyAlarm
+        ) {
             // The capture is already available at this synthetic start time.
             // Never race a sleeping producer against the worker's deadline.
             assert!(sender.submit(Capture {
@@ -754,7 +782,7 @@ fn run_with_schedule(fault: Forecast, real_time: bool) {
                     },
                 )
             } else if real_time {
-                let anchor = worker::Monotonic::new(Instant::now(), origin_ns);
+                let anchor = worker::ProbeSchedule::new(Instant::now(), origin_ns);
                 worker::run(published, &mut clock, &ptp, &anchor, captures, &runtime)
             } else {
                 worker::run(published, &mut clock, &ptp, &anchor, captures, &runtime)
@@ -762,7 +790,7 @@ fn run_with_schedule(fault: Forecast, real_time: bool) {
             outcome
         });
         match fault {
-            Forecast::Worker => {
+            Forecast::Worker | Forecast::WorkerEarlyAlarm => {
                 assert!(matches!(end, worker::End::Finished), "{end:?}, {cost:?}");
                 assert_eq!(cost.packets, 3);
                 assert_eq!(cost.captures, 1);
@@ -800,6 +828,10 @@ fn run_with_schedule(fault: Forecast, real_time: bool) {
                 assert_eq!(cost.packets, 0);
             }
             Forecast::WorkerRevokedBeforeStart => assert!(matches!(end, worker::End::Retired)),
+            Forecast::WorkerRepeatedEarlyAlarm => {
+                assert!(matches!(end, worker::End::InvalidAlarm), "{end:?}");
+                assert_eq!(cost.packets, 0);
+            }
             _ => unreachable!(),
         }
         assert!(cost.polls < 20, "{cost:?}");
@@ -832,6 +864,29 @@ fn run_with_schedule(fault: Forecast, real_time: bool) {
         assert!(!owner.reserved_in_fixture());
         transaction::reconcile(&mut sessions, now.monotonic);
         assert_eq!(sessions.control.sessions[0].revision, 3);
+        return;
+    }
+    if matches!(fault, Forecast::MonotonicLostAtSend) {
+        let reads = Cell::new(0);
+        let at = win.earliest_ns();
+        assert!(matches!(
+            published.stream.poll_checked(&mut clock, || {
+                let read = reads.get();
+                reads.set(read + 1);
+                (read < 3).then_some(at)
+            }),
+            Err(crate::session::reservation::StreamError::MonotonicLost)
+        ));
+        assert_eq!(reads.get(), 4);
+        assert_eq!(sends.get(), 0);
+        assert_eq!(
+            rx.recv(&mut [0u8; 205]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(published);
+        drop(staged);
+        assert!(fence.is_drained());
+        assert!(output.checkpoint().is_none());
         return;
     }
     assert_eq!(
@@ -923,6 +978,9 @@ fn event_worker_uses_real_nonblocking_udp_and_drains() {
         Forecast::WorkerExpiry,
         Forecast::WorkerLate,
         Forecast::WorkerRevokedBeforeStart,
+        Forecast::WorkerEarlyAlarm,
+        Forecast::WorkerRepeatedEarlyAlarm,
+        Forecast::MonotonicLostAtSend,
     ] {
         run(fault);
     }
@@ -1271,6 +1329,7 @@ fn real_authorized_wav_stream_and_fail_closed_publication() {
         Forecast::Cancel,
         Forecast::Revoke,
         Forecast::Expired,
+        Forecast::BeforeCompletion,
         Forecast::GraphDenied,
         Forecast::SourceDenied,
         Forecast::TargetDenied,

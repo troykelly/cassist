@@ -105,6 +105,16 @@ impl SessionRtp {
         output: &mut SessionOutput,
         clock: &mut BroadcastClock,
         mut now_ns: impl FnMut() -> u64,
+        emit: impl FnMut(Datagram<'_>, &mut BroadcastClock) -> io::Result<()>,
+    ) -> Result<PackedPoll, Error> {
+        self.poll_fenced_checked(output, clock, || Some(now_ns()), emit)
+    }
+
+    pub(crate) fn poll_fenced_checked(
+        &mut self,
+        output: &mut SessionOutput,
+        clock: &mut BroadcastClock,
+        mut now_ns: impl FnMut() -> Option<u64>,
         mut emit: impl FnMut(Datagram<'_>, &mut BroadcastClock) -> io::Result<()>,
     ) -> Result<PackedPoll, Error> {
         if self.closed {
@@ -128,13 +138,15 @@ impl SessionRtp {
         &mut self,
         output: &mut SessionOutput,
         clock: &mut BroadcastClock,
-        now_ns: &mut impl FnMut() -> u64,
+        now_ns: &mut impl FnMut() -> Option<u64>,
         emit: &mut impl FnMut(Datagram<'_>, &mut BroadcastClock) -> io::Result<()>,
     ) -> Result<PackedPoll, Error> {
         let mut first = self.framing.head - (self.framing.filled / 4) as u64;
         let route = self.route;
         let mut qualify = |clock: &mut BroadcastClock, start, last| {
-            let now = now_ns();
+            let now = now_ns().ok_or(aes67_sdp::Error::Clock(
+                crate::broadcast_clock::Error::Monotonic,
+            ))?;
             route.rtp_start(clock, now, start, 0, 0)?;
             route.rtp_start(clock, now, last, 0, 0)?;
             Ok::<_, aes67_sdp::Error>(())
