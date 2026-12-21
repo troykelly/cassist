@@ -26,6 +26,10 @@ mod unix_socket;
 mod browse;
 
 #[cfg(target_os = "linux")]
+#[path = "foreground_custody.rs"]
+mod custody;
+
+#[cfg(target_os = "linux")]
 #[path = "../../src/supervisor_boot.rs"]
 mod supervisor_boot;
 

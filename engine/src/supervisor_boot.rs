@@ -21,7 +21,7 @@ use tokio::{
 use x509_parser::parse_x509_certificate;
 use zeroize::Zeroizing;
 
-const FIELD_LIMIT: usize = 8192;
+pub(crate) const FIELD_LIMIT: usize = 8192;
 pub(crate) const DEADLINE: Duration = Duration::from_secs(2);
 
 /// Coherent immutable input from the independently authorized administrative
@@ -76,7 +76,7 @@ fn expired() -> io::Error {
 }
 
 /// Holds both private anonymous pipes and owns the exact child process.
-/// There's intentionally no production API for grant issuance or forwarding.
+/// Custody can perform only the typed Read issue and exact-ID revoke.
 pub(crate) struct Running {
     child: Child,
     input: Option<pipe::Sender>,
@@ -135,19 +135,7 @@ pub(crate) async fn prepare(
         profile,
         mut credential,
     } = authorization;
-    if !profile.executable.is_absolute()
-        || profile.address.port() == 0
-        || !(1..=267).contains(&profile.origin.len())
-        || !(1..=FIELD_LIMIT).contains(&profile.leaf.len())
-    {
-        return Err(invalid());
-    }
-    let ([], leaf) = parse_x509_certificate(profile.leaf).map_err(|_| invalid())? else {
-        return Err(invalid());
-    };
-    if Sha256::digest(leaf.public_key().raw).as_slice() != profile.expected_pin {
-        return Err(invalid());
-    }
+    validate(&profile)?;
 
     // EOF delimits exactly one PKCS#8 blob. Read one extra byte to distinguish
     // overflow, without unbounded growth or a provider-dribbled per-read timeout.
@@ -167,7 +155,29 @@ pub(crate) async fn prepare(
     .await
     .map_err(|_| expired())??;
     drop(credential);
-    if !(1..=FIELD_LIMIT).contains(&len) {
+    let frame = bootstrap(&profile, &key[..len])?;
+    Ok((profile.executable, frame))
+}
+
+pub(crate) fn validate(profile: &Profile<'_>) -> io::Result<()> {
+    if !profile.executable.is_absolute()
+        || profile.address.port() == 0
+        || !(1..=267).contains(&profile.origin.len())
+        || !(1..=FIELD_LIMIT).contains(&profile.leaf.len())
+    {
+        return Err(invalid());
+    }
+    let ([], leaf) = parse_x509_certificate(profile.leaf).map_err(|_| invalid())? else {
+        return Err(invalid());
+    };
+    if Sha256::digest(leaf.public_key().raw).as_slice() != profile.expected_pin {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub(crate) fn bootstrap(profile: &Profile<'_>, key: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
+    if !(1..=FIELD_LIMIT).contains(&key.len()) {
         return Err(invalid());
     }
 
@@ -176,7 +186,7 @@ pub(crate) async fn prepare(
         address.as_bytes(),
         profile.origin.as_bytes(),
         profile.leaf,
-        &key[..len],
+        key,
     ];
     let length = 1 + fields.iter().map(|f| 2 + f.len()).sum::<usize>();
     // Reserve exactly once, avoiding secret copies in superseded allocations.
@@ -187,12 +197,62 @@ pub(crate) async fn prepare(
         frame.extend_from_slice(&(field.len() as u16).to_be_bytes());
         frame.extend_from_slice(field);
     }
-    drop(key);
-
-    Ok((profile.executable, frame))
+    Ok(frame)
 }
 
 impl Running {
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    // Typed child operations only. The manager protocol never chooses these bytes.
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) async fn issue_custody_read(&mut self) -> io::Result<Zeroizing<Vec<u8>>> {
+        self.custody_rpc(&[0, 1, 1], 1047).await
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) async fn revoke_custody_read(&mut self, id: &[u8; 22]) -> io::Result<()> {
+        let mut frame = Zeroizing::new([0; 25]);
+        frame[..3].copy_from_slice(&[0, 23, 2]);
+        frame[3..].copy_from_slice(id);
+        if *self.custody_rpc(&frame[..], 2).await? != [0x82, 1] {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    async fn custody_rpc(
+        &mut self,
+        frame: &[u8],
+        max_reply: usize,
+    ) -> io::Result<Zeroizing<Vec<u8>>> {
+        timeout(DEADLINE, async {
+            self.input
+                .as_mut()
+                .ok_or_else(invalid)?
+                .write_all(frame)
+                .await?;
+            let output = self.output.as_mut().ok_or_else(invalid)?;
+            let len = usize::from(output.read_u16().await?);
+            if !(1..=max_reply).contains(&len) {
+                return Err(invalid());
+            }
+            let mut reply = Zeroizing::new(vec![0; len]);
+            output.read_exact(&mut reply).await?;
+            let mut unexpected = Zeroizing::new([0; 1]);
+            match output.try_read(&mut unexpected[..]) {
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => (),
+                Err(err) => return Err(err),
+                Ok(_) => return Err(invalid()),
+            }
+            Ok(reply)
+        })
+        .await
+        .map_err(|_| expired())?
+    }
+
     pub(crate) fn spawn(
         executable: &Path,
         spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
