@@ -96,7 +96,6 @@ _STATES = {"unsupported", "unavailable", "available"}
 _ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _PROTOCOL = "cassist.app.v1"
 _IO_TIMEOUT = 5
-_PAIR_WINDOW = 60
 
 
 def _fields(value: object, required: set[str]) -> bool:
@@ -229,13 +228,13 @@ async def _pair_reply(reader, wire):
                 or headers.get(b"connection", b"").lower() != b"close"
             ):
                 raise ProtocolFailure
-            response = (event.status_code, headers.get(b"retry-after"))
+            response = event.status_code
         elif isinstance(event, h11.Data) and response is not None:
             body.extend(event.data)
         elif isinstance(event, h11.EndOfMessage) and response is not None:
             if wire.trailing_data[0]:
                 raise ProtocolFailure
-            return (*response, bytes(body))
+            return response, bytes(body)
         else:
             raise ProtocolFailure
 
@@ -271,10 +270,11 @@ def _valid_credentials(credentials: object) -> bool:
 
 
 async def pair(handoff: bytes, store: CredentialStore) -> str:
-    """Redeem an authenticated envelope and save a binding before returning.
+    """Send at most one redemption for an authenticated envelope per call.
 
-    Do not use an interrupted exchange as permission to issue another grant.
-    Cancellation propagates; callers must treat it as potentially post-send.
+    Return only after saving the binding. This client never retries, even on
+    Retry-After. Cancellation propagates; callers must treat it as potentially
+    post-send. Uncertainty does not authorize another call or a fresh grant.
     """
     try:
         if type(handoff) is not bytes or len(handoff) > 1024:
@@ -289,64 +289,43 @@ async def pair(handoff: bytes, store: CredentialStore) -> str:
     except (ValueError, _NonObjectJSON, RecursionError):
         raise InvalidHandoff() from None
 
-    loop = asyncio.get_running_loop()
-    first_send = None
-    for attempt in range(2):
-        writer = None
-        delay = 0
-        try:
-            stop = loop.time() + _IO_TIMEOUT
-            if first_send is not None:
-                stop = min(stop, first_send + _PAIR_WINDOW)
-            async with asyncio.timeout_at(stop):
-                reader, writer = await open_pinned(origin, pin)
-                wire = h11.Connection(h11.CLIENT, max_incomplete_event_size=4096)
-                packet = wire.send(h11.Request(method=b"POST", target=b"/v1/pairing", headers=[
-                    (b"Host", origin.authority.encode("ascii")), (b"Connection", b"close"),
-                    (b"Content-Type", b"application/json"), (b"Content-Length", str(len(payload)).encode("ascii")),
-                ])) + wire.send(h11.Data(data=payload)) + wire.send(h11.EndOfMessage())
-                if first_send is None:
-                    first_send = loop.time()
-                if loop.time() >= first_send + _PAIR_WINDOW:
-                    raise PairingUncertain
-                writer.write(packet)
-                await writer.drain()
-                status, retry, raw = await _pair_reply(reader, wire)
-                if status == 201:
-                    credentials = _receipt(raw, origin, pin)
-                    break
+    writer = None
+    possibly_sent = False
+    try:
+        async with asyncio.timeout(_IO_TIMEOUT):
+            reader, writer = await open_pinned(origin, pin)
+            wire = h11.Connection(h11.CLIENT, max_incomplete_event_size=4096)
+            packet = wire.send(h11.Request(method=b"POST", target=b"/v1/pairing", headers=[
+                (b"Host", origin.authority.encode("ascii")), (b"Connection", b"close"),
+                (b"Content-Type", b"application/json"), (b"Content-Length", str(len(payload)).encode("ascii")),
+            ])) + wire.send(h11.Data(data=payload)) + wire.send(h11.EndOfMessage())
+            possibly_sent = True  # Even a failed write can leave bytes queued.
+            writer.write(packet)
+            await writer.drain()
+            status, raw = await _pair_reply(reader, wire)
+            if status == 201:
+                credentials = _receipt(raw, origin, pin)
+            elif status == 403:
                 problem = _json(raw)
-                if type(problem.get("status")) is not int or problem["status"] != status:
-                    raise PairingUncertain
-                if status == 403 and problem.get("type") == "/problems/invalid_pairing_grant":
-                    if attempt:
-                        raise PairingUncertain
-                    raise PairingRejected
-                expected = {429: "/problems/rate_limited", 503: "/problems/unavailable"}.get(status)
                 if (
-                    expected is None or problem.get("type") != expected
-                    or not retry or not re.fullmatch(rb"[1-9][0-9]{0,2}", retry)
+                    _fields(problem, {"type", "title", "status"})
+                    and problem["type"] == "/problems/invalid_pairing_grant"
+                    and problem["title"] == "Invalid pairing grant"
+                    and type(problem["status"]) is int and problem["status"] == 403
                 ):
-                    raise PairingUncertain
-                delay = int(retry)
-        except IdentityMismatch:
-            if first_send is not None:
-                raise PairingUncertain() from None
-            raise
-        except (OSError, TimeoutError):
-            if first_send is None:
-                raise Unavailable() from None
-        except h11.RemoteProtocolError:
+                    raise PairingRejected
+                raise PairingUncertain
+            else:
+                raise PairingUncertain
+    except (OSError, TimeoutError):
+        if possibly_sent:
             raise PairingUncertain() from None
-        except (ValueError, _NonObjectJSON, RecursionError, ProtocolFailure):
-            raise PairingUncertain() from None
-        finally:
-            if writer is not None:
-                writer.transport.abort()
-        if attempt or loop.time() + delay >= first_send + _PAIR_WINDOW:
-            raise PairingUncertain
-        if delay:
-            await asyncio.sleep(delay)
+        raise Unavailable() from None
+    except (h11.RemoteProtocolError, ValueError, _NonObjectJSON, RecursionError, ProtocolFailure):
+        raise PairingUncertain() from None
+    finally:
+        if writer is not None:
+            writer.transport.abort()
     try:
         async with asyncio.timeout(_IO_TIMEOUT):
             handle = await store.save(credentials)
