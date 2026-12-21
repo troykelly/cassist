@@ -36,21 +36,34 @@ pub(super) fn libraries(body: &[u8]) -> Result<Vec<Library>, Error> {
     Ok(libraries)
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum PageValue<'a> {
-    Number(u32),
-    String(&'a str),
-}
-
 pub(super) fn page_value<'de, D: de::Deserializer<'de>>(decoder: D) -> Result<u32, D::Error> {
-    match PageValue::deserialize(decoder)? {
-        PageValue::Number(value) => Ok(value),
-        PageValue::String(value) if value.bytes().all(|c| c.is_ascii_digit()) => {
-            value.parse().map_err(de::Error::custom)
+    // An untagged enum buffers a whole array or object before rejecting it.
+    // Dispatch directly and retain the original borrowed decimal-string grammar.
+    struct Scalar;
+    impl<'de> de::Visitor<'de> for Scalar {
+        type Value = u32;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a page number or decimal string")
         }
-        _ => Err(de::Error::custom("invalid page value")),
+
+        fn visit_u64<E: de::Error>(self, value: u64) -> Result<u32, E> {
+            u32::try_from(value).map_err(|_| E::custom("invalid page value"))
+        }
+
+        fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<u32, E> {
+            if !value.bytes().all(|c| c.is_ascii_digit()) {
+                return Err(E::custom("invalid page value"));
+            }
+            value.parse().map_err(|_| E::custom("invalid page value"))
+        }
+
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<u32, E> {
+            // Escaped JSON strings use transient scratch. Do not echo their contents.
+            Err(E::custom("invalid page value"))
+        }
     }
+    decoder.deserialize_any(Scalar)
 }
 
 struct PageWire {
@@ -662,4 +675,94 @@ pub(super) fn selection(
     let layout = Layout::new(rate, &meta.track_spans, &meta.chapter_spans)?;
     abs_progress::Progress::new(layout, remote)?;
     Ok((meta, remote))
+}
+
+#[cfg(test)]
+mod page_scalar_tests {
+    use super::*;
+
+    #[test]
+    fn page_scalar_matches_previous_json_grammar() {
+        // Only run the buffering reference decoder on these small fixed inputs.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Previous<'a> {
+            Number(u32),
+            String(&'a str),
+        }
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        struct Current(#[serde(deserialize_with = "page_value")] u32);
+
+        for (raw, expected) in [
+            ("0", Some(0)),
+            (" 100 ", Some(100)),
+            ("4294967295", Some(u32::MAX)),
+            (r#""4294967295""#, Some(u32::MAX)),
+            (r#""00000000000000000000000000000042""#, Some(42)),
+            (r#""0""#, Some(0)),
+            ("4294967296", None),
+            (r#""4294967296""#, None),
+            ("18446744073709551616", None),
+            ("-1", None),
+            ("-0", None),
+            ("1.0", None),
+            ("1e0", None),
+            ("01", None),
+            (r#""""#, None),
+            (r#""+1""#, None),
+            (r#""-0""#, None),
+            (r#"" 1""#, None),
+            (r#""１""#, None),
+            (r#""\u0031""#, None),
+            ("null", None),
+            ("true", None),
+            ("[0]", None),
+            ("{}", None),
+        ] {
+            let old = match serde_json::from_slice::<Previous<'_>>(raw.as_bytes()) {
+                Ok(Previous::Number(n)) => Some(n),
+                Ok(Previous::String(s)) if s.bytes().all(|c| c.is_ascii_digit()) => s.parse().ok(),
+                _ => None,
+            };
+            assert_eq!(old, expected, "previous: {raw}");
+            assert_eq!(
+                decode::<Current>(raw.as_bytes()).ok().map(|v| v.0),
+                expected,
+                "current: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn page_scalar_rejects_containers_before_reading_their_contents() {
+        use std::io::Read;
+
+        // A lazy, valid JSON container near the transport cap. Stop even a
+        // regressed decoder after 16 bytes instead of allocating the whole tree.
+        for (start, end) in [(r#"[""#, r#""]"#), (r#"{"x":""#, r#""}"#)] {
+            let mut reader = start
+                .as_bytes()
+                .chain(std::io::repeat(b'x').take(2_000_000))
+                .chain(end.as_bytes())
+                .take(16);
+            let error =
+                page_value(&mut serde_json::Deserializer::from_reader(&mut reader)).unwrap_err();
+            assert!(error.is_data());
+            assert!(16 - reader.limit() <= 2);
+        }
+
+        let library = Id::new("lib").unwrap();
+        for raw in [
+            r#"{"page":[0,"#,
+            r#"{"results":[],"total":0,"page":0,"limit":{"x":"#,
+            r#"[[],0,{},1]"#,
+            r#"[[],0,0,[1]]"#,
+        ] {
+            assert_eq!(
+                page(raw.as_bytes(), &library, 0, 1).err(),
+                Some(Error::Malformed)
+            );
+        }
+    }
 }
