@@ -159,7 +159,9 @@ def _require_unheld(db, published, target, channel, *, failed=None):
         if exposed:
             proven = (decision, condition, last) == ('restored', 'restored', ('restore', 'match'))
         elif issued:
-            proven = (decision, condition, last) == ('restored', 'staged', ('activate', 'quiescent'))
+            # QUIESCENT cleared the intent and excludes a late write. Whatever
+            # was decided later, another activation records a new intent first.
+            proven = (condition, last) == ('staged', ('activate', 'quiescent'))
         else:
             # An eligibility handoff can precede its permit. It needs the slot
             # selected, and a selected release is only left through rollback or
@@ -468,11 +470,10 @@ class _Selection:
                          pending is not None and pending[:2] == (rec.target, 'activate') and not pending[4] and
                          (pending[2] is None or time.time() >= pending[2]),
                          'selection requires newer current activation intent')
-                # A superseded release after the published one has only forward-
-                # only successors until one completes, so the running release
-                # is its successor and can never need this slot as a baseline.
-                _require((old_seq == published and old_decision == 'complete') or
-                         (new_forward and old_decision == 'superseded' and old_seq > published),
+                # Forward-only is never cleared and a failed forward-only release
+                # cannot enter rollback, so nothing can return to the slot that
+                # it replaces. That also frees a stranded or misdirected row.
+                _require((old_seq == published and old_decision == 'complete') or new_forward,
                          'selection must replace the published release')
             self._proof(proof, turn=turn, local=local, coordinator=coordinator, target=rec.target, channel=rec.channel,
                         generation=rec.generation, before=rec.current, after=proof.after, direction=proof.direction)

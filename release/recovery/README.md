@@ -121,8 +121,9 @@ baseline. Every change needs a fresh proof for the exact record, coordinator
 generation and lease, and is a compare-and-set in one durable SQLite commit.
 
 - **Select** replaces only the published, `complete` release. The one exception
-  is a forward-only successor replacing its superseded predecessor (directly or
-  through unselected successors), because that chain can never roll back.
+  is a running release that is forward-only, normally a forward successor. It
+  may replace any older selected slot: forward-only is never cleared, so it
+  cannot roll back to what it replaced.
 - **Rollback** goes only to the published, `complete` release, even if the row's
   `previous` names another. Every later release of the channel, other than the
   one rolling back, must be proven not to hold the target.
@@ -134,25 +135,34 @@ generation and lease, and is a compare-and-set in one durable SQLite commit.
   not know which roots exist, so an omitted selection is not detected.
 - **`repair_baseline()`** returns a stranded row to the published release: a
   selected release that was restored without a selection rollback, or a row
-  older than the published release. It can run while a newer release is
-  admitted but has not issued its activation. Repeating it verifies the row and
+  older than the published release. It can run while a newer release is open,
+  if that release is clear as defined below. Repeating it verifies the row and
   writes nothing. `repair_no_effect()` remains for a caller that holds the exact
   quiescence receipt.
 
-Repair and rollback read the coordinator's audit and target states. A later
-release is clear only if its restore was observed `MATCH`, its issued activation
-was observed `QUIESCENT`, or it never issued one and is not itself rolling back
-or waiting to go forward. Anything else refuses: resolve the operation first.
-These are recorded observations, not a new look at the host.
+Repair and rollback read the coordinator's audit and target states. A release
+later than the published one is clear only in one of these cases:
+
+- It was exposed, its restore was then observed `MATCH`, and it is closed as
+  `restored`.
+- It was never exposed, and its last activation record is `QUIESCENT`. What was
+  decided afterwards does not matter, but a new activation intent does.
+- It has no activation observation, and it is not itself in `rollback` or
+  `forward`.
+
+Anything else refuses. Resolve the operation and close the release, or, if it is
+forward-only, continue it or admit its successor. These are recorded
+observations, not a new look at the host.
 
 Rows written before these rules need no migration, and the schema is unchanged:
 
 | Existing row | What happens |
 | --- | --- |
-| Restored release still selected | `repair_baseline()`, before or after the next admission |
+| Restored release still selected | `repair_baseline()`, before or after the next admission, while every later release is clear. A running forward-only release may also be selected over it |
 | Newer release selected over a restored one, still running | It may complete and become the baseline. If it fails, rollback goes to the published release, not to `previous` |
 | Rolled back to a restored release, newer release still in rollback | `repair_baseline()` once its activation is resolved and any restore is undispatched or resolved. The row stays a `rollback` of the same release, so its restore handoff can continue |
-| Either of the last two, with every release closed | `repair_baseline()` |
+| Rolled back to a restored release, newer release then made forward-only | `repair_baseline()` if the newer release was never exposed and its activation is `QUIESCENT`. Otherwise repair refuses, and the newer release (if it continues) or its forward-only successor is selected over the row |
+| Any of these, with every later release closed as `restored` | `repair_baseline()` |
 
 No automation calls these methods yet. The audit has no index for the evidence
 query, so each rollback or repair scans it once; no steady-state work is added.
@@ -315,7 +325,10 @@ delivery evidence, the other targets or the atomic completion decision.
 
 Run `python3 -B -m unittest -v release.recovery.test_state release.recovery.test_quarantine
 release.recovery.test_native release.recovery.test_selection` on one line from the repository
-root. Fixtures use no credentials, provider calls or network. They cover lease
+root. The selection tests include a seeded exploration of both channels. It tries
+every selection call in each reached state and requires a legal way back to a
+published selection. It samples histories; it is not a proof. Most selection
+tests skip disk syncs, which no test here can observe; fault tests keep them. Fixtures use no credentials, provider calls or network. They cover lease
 contention across processes, process exit before checkpoint, pointer transaction
 interruption, skipped matching work, durable delay, conflict, rollback,
 mixed channels, forward-only failure, supersession and incomplete inventory.
