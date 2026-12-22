@@ -61,17 +61,42 @@ tools/private-install/private_install.py uninstall
   or `--aplay` if those programs are not on `PATH`.
 - **upgrade** installs the commit now checked out and keeps the settings.
 - **rollback** returns to the previous version and its settings. Running it
-  again goes forward again. It does not need the sound device.
+  again goes forward again. It does not need the sound device. It changes the
+  installed player, not your checkout.
 - **status** changes nothing. It exits 0 only when the player is healthy. It
   explains any interrupted change and which command settles it. It also reports
   an edited service file and any other file that changes the service. Such a file
   makes `status` fail only if it clearly removes protection. Settings that the
   tool does not know are reported as not confirmed.
-- **uninstall** removes the service and files this tool created, and nothing else.
+- **uninstall** removes the service, command and files this tool created, and
+  nothing else.
 
 Exit codes: 0 success, 1 failed or unhealthy, 2 refused, 130 interrupted. A
 refusal comes before the requested change, but a run that has already passed its
 checks may first repair what an interrupted run left behind.
+
+## Controlling the player
+
+`install` adds the command `~/.local/bin/cassist-engine`, a link to the installed
+program, so the commands in [the player guide](local-player.md) work as written:
+
+```sh
+cassist-engine player status
+```
+
+The link always leads to the current version, also after `upgrade` and `rollback`.
+Both put it back if it is missing. If something else has that name, the tool
+leaves it alone, finishes the install and prints the full path to use. It does
+the same if it cannot add the link. A link with the full path of this install's
+`current` program counts as the tool's own, even if you made it, so `uninstall`
+removes it. The install records where its link is, so `uninstall` finds it even
+if `HOME` has changed. If that place cannot be read, `uninstall` still finishes
+and says how to check it by hand. It stops only if its own link is there and
+cannot be removed, and says what to do.
+
+If `~/.local/bin` is not on your `PATH`, or another program with that name comes
+first, the tool says so and prints the full path. It never edits shell profiles.
+`status` repeats this advice.
 
 ## If something goes wrong
 
@@ -110,8 +135,14 @@ lists what is left and says how to finish.
 
 If the active version is missing or damaged, the tool does not start it. If the
 earlier version is intact, `rollback` uses it, without an exception. Otherwise
-check out that commit or a newer one and run `install`, which builds it again
-and needs the owner's exception, or run `uninstall`.
+run `install` from this checkout or a newer one, which replaces it and needs the
+owner's exception, or run `uninstall`.
+
+Always manage an install with the tool from the checkout that made it, or a newer
+one. Commits from before `fea4435cf206` cannot manage an install made since: they
+call its record damaged. To go back to one of them, first run `uninstall` with the
+newer tool: uninstalling with an older one may leave things behind. The current
+tool says so when a newer version wrote the record.
 
 If the install record is damaged or missing, run `uninstall`. If the service file
 proves that the data folder is its own, it removes the install as usual. If not,
@@ -140,6 +171,7 @@ the player runs needs a service restart after it returns.
 | --- | --- |
 | Versions, settings and lock | `~/.local/share/cassist-private-player/` |
 | Service | `~/.config/systemd/user/cassist-player.service` |
+| Command | `~/.local/bin/cassist-engine`, a link to `current/cassist-engine` in the data folder |
 
 `XDG_DATA_HOME` and `XDG_CONFIG_HOME` are respected. The service file names the
 data folder that owns it. A run with another data folder is refused, as is any
