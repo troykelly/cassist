@@ -171,6 +171,7 @@ class NoAnswer(Refused):
 class NoRecord(Refused):
     """The install folder is there, but its record is damaged or missing."""
     started = False  # Whether the record says that an uninstall has started.
+    unit = command = None  # Paths from the record, if it has any that can be used.
 
     def __init__(self, what):
         super().__init__(f'{what} Nothing was changed. If this tool made that folder, run uninstall: it removes what '
@@ -181,8 +182,10 @@ class NoRecord(Refused):
 class NewerRecord(NoRecord):
     """The record has parts that this version does not know."""
 
-    def __init__(self, what, started):
-        self.started = started
+    def __init__(self, what, state):
+        self.started = state.get('pending') == UNINSTALL
+        # Where it says its files are. What is found there must still prove to be ours.
+        self.unit, self.command = (state[name] if valid_path(state.get(name)) else None for name in ('unit', 'command'))
         self.what = f'{what} This version may leave things that only the newer one knows about.'
         Refused.__init__(self, f'{what} Nothing was changed. Use the tool from the checkout that made it, or a newer '
                          'one. If you no longer have it, uninstall with this one removes what it can prove is its own, '
@@ -429,6 +432,7 @@ class Installer:
         self.command = Path(self.home or '/') / '.local/bin' / BINARY
         self.removing = False
         self.proven = False  # Whether a service file of ours names this install folder.
+        self.newer_command = None  # From the record of a newer version.
         self.lock_fd = None
         self.held = {}
         self.given_up = None
@@ -577,7 +581,7 @@ class Installer:
                 return dict(EMPTY)
             if isinstance(state, dict) and newer(state):
                 raise NewerRecord(f'The install record {shown(str(self.state_file))} was written by a newer version '
-                                  'of this tool.', state.get('pending') == UNINSTALL)
+                                  'of this tool.', state)
             raise NoRecord(f'The install record {shown(str(self.state_file))} is damaged.')
         if not any_unit and state['unit'] is not None and real(state['unit']) != real(self.unit):
             raise Refused(f'This install put its service in {shown(state["unit"])}, but this run would use '
@@ -1635,7 +1639,7 @@ class Installer:
     def commands(self):
         """Where our link can be: the recorded place, and the usual one for this HOME."""
         try:
-            recorded = self.load(any_unit=True)['command']
+            recorded = self.load(any_unit=True)['command'] or self.newer_command
         except Refused:
             recorded = None
         return list(dict.fromkeys([*([Path(recorded)] if recorded else []), self.command]))
@@ -2133,7 +2137,7 @@ class Installer:
         try:
             recorded = self.load(any_unit=True)['unit']
         except NoRecord as error:
-            recorded = self.prove(error, problems)
+            recorded = self.prove(error, problems) or error.unit
         if recorded:
             self.unit = Path(recorded)  # Where the install put it, whatever this shell says now.
         if problems:
@@ -2167,6 +2171,9 @@ class Installer:
         that an uninstall has started. Returns the service file's path, if there is one.
         """
         what = record.what
+        if record.unit:
+            self.unit = Path(record.unit)
+        self.newer_command = record.command
         self.refuse_mounts()  # Never suggest deleting a folder with a drive in it.
         steps = []
         try:

@@ -918,6 +918,41 @@ class PrivateInstallTest(unittest.TestCase):
                 self.installer().uninstall()
             self.assert_removed()
 
+    def test_a_newer_record_says_where_its_files_are(self):
+        self.install()
+        elsewhere = self.world / 'elsewhere'
+        command = elsewhere / 'bin/cassist-engine'
+        moved = elsewhere / 'systemd/user'
+        command.parent.mkdir(parents=True)
+        os.rename(self.command, command)
+        os.rename(self.home / '.config/systemd', elsewhere / 'systemd')
+        (moved / 'default.target.wants' / UNIT).unlink()
+        (moved / 'default.target.wants' / UNIT).symlink_to(moved / UNIT)
+        (self.state / 'fragment').write_text(str(moved / UNIT))
+        self.save_world('moved newer')
+        for pending in (None, 'uninstall'):
+            for loaded in (True, False):
+                self.load_world('moved newer')
+                self.newer_record(unit=str(moved / UNIT), command=str(command), pending=pending)
+                if not loaded:  # systemd does not know it any more, so only the record says where it is.
+                    for name in ('fragment', 'loaded', 'active'):
+                        (self.state / name).unlink()
+                with self.subTest(pending=pending, loaded=loaded):
+                    self.installer().uninstall()
+                    self.assertEqual([path for path in elsewhere.rglob('*') if 'cassist' in path.name], [])
+                    self.assertFalse(self.root.exists() or (self.state / 'active').exists())
+        # What is there now is not ours, or the paths cannot be used: nothing there is touched.
+        self.load_world('moved newer')
+        self.newer_record(unit=str(moved / UNIT), command=str(command))
+        (moved / UNIT).write_text('[Service]\nExecStart=/bin/true\n')
+        self.refuse('not created by this tool', lambda: self.installer().uninstall())
+        self.assertTrue(command.is_symlink() and (moved / UNIT).exists())
+        self.load_world('moved newer')
+        self.newer_record(unit='relative', command='/a\0b')
+        for name in ('fragment', 'loaded', 'active'):
+            (self.state / name).unlink()
+        self.refuse('No service file proves', lambda: self.installer().uninstall())
+
     def test_interrupted_uninstall_of_a_newer_record(self):
         self.install()
         self.newer_record()
