@@ -3,7 +3,7 @@
 
 use super::{
     audio::{Command, Error, Opener, Player, State},
-    library::{Library, Selection},
+    library::{Library, Listing, Selection},
     protocol::{
         current_user, socket_directory, Request, Response, Skipped, StatusReport, COMMAND_LIMIT,
         IO_LIMIT, MAX_REQUEST, SOCKET,
@@ -16,7 +16,7 @@ use std::{
     io,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError},
     time::Duration,
 };
 use tokio::{
@@ -44,16 +44,27 @@ pub(super) struct Shared {
     /// read the status, neither of which waits.
     player: Mutex<Option<Player>>,
     left_open: LeftOpen,
+    /// Held by the one storage call that closes what was left open.
+    closing: Mutex<()>,
     user: u32,
     /// Tests hold this for writing to make closing a refused file hang.
     #[cfg(test)]
     pub(super) hang_closing: tokio::sync::RwLock<()>,
 }
 
-/// Files of refused plays that found no thread to close them. The next call to
-/// storage does it before it opens anything. So at most one is here for each
-/// storage slot and each connection, which are what kept them open until then.
-struct LeftOpen(Mutex<Vec<Command>>);
+/// Files of refused plays that found no thread to close them. A later call to
+/// storage does it before it opens anything.
+struct LeftOpen(Mutex<Vec<LeftOpenFile>>);
+
+struct LeftOpenFile {
+    command: Command,
+    /// What limits the threads that close files, if this many wait already. They
+    /// do if closing one of them hangs. So there can never be more than one for
+    /// each storage slot and connection beyond that.
+    kept: Option<Box<dyn Send>>,
+}
+
+const MAX_LEFT_OPEN: usize = LIBRARY_CALLS + MAX_CONNECTIONS;
 
 impl Drop for LeftOpen {
     /// The process is ending and closes them. Doing it here might never return.
@@ -85,6 +96,7 @@ impl Shared {
             library_calls: Arc::new(Semaphore::new(LIBRARY_CALLS)),
             player: Mutex::new(Some(player)),
             left_open: LeftOpen(Mutex::new(Vec::new())),
+            closing: Mutex::new(()),
             user,
             #[cfg(test)]
             hang_closing: tokio::sync::RwLock::new(()),
@@ -99,17 +111,17 @@ impl Shared {
     ///
     /// The answer goes to the caller alone. If that has given up, nothing is done
     /// with it. It is then dropped with no lock held: on this thread, or by a
-    /// caller that gives up in the very moment between answer and wake-up. An
-    /// answer that holds a file should hold the slot too, until it is closed.
+    /// caller that gives up in the very moment between answer and wake-up. So an
+    /// answer that holds a file must leave closing it to [`Self::close`].
     ///
     /// This is a thread of its own, not one of Tokio's. That pool queues calls
     /// for which no thread can start, some of them behind one that hangs, and a
     /// runtime waits for its pool when it is dropped. Here a call has either
     /// begun or it never will, and nobody waits for it but the caller.
     ///
-    /// Files that were left open are closed first. That can hang as well, even
-    /// if the refused play was somebody else's. It then costs this one call and
-    /// its slot, like any other hung call.
+    /// Files that were left open are closed first, unless another call is at it.
+    /// That can hang as well, even if the refused play was somebody else's. It
+    /// then costs this one call and its slot, like any other hung call.
     pub(super) fn call_storage<T: Send + 'static>(
         self: &Arc<Self>,
         call: impl FnOnce(&Arc<Self>, OwnedSemaphorePermit) -> T + Send + 'static,
@@ -143,21 +155,43 @@ impl Shared {
         });
         if started.is_err() {
             if let Some((command, kept)) = offer.take() {
-                self.lock_left_open().push(command);
-                // Only now, or there could be more of them than is said above.
-                drop(kept);
+                self.leave_open(command, kept);
             }
         }
     }
 
-    /// One at a time, so that one that hangs does not keep the others open.
-    fn close_left_open(&self) {
-        while let Some(command) = self.next_left_open() {
-            self.close_here(command);
+    fn leave_open<K: Send + 'static>(&self, command: Command, kept: K) {
+        let mut files = self.lock_left_open();
+        if files.len() >= MAX_LEFT_OPEN {
+            let kept: Option<Box<dyn Send>> = Some(Box::new(kept));
+            files.push(LeftOpenFile { command, kept });
+        } else {
+            let file = LeftOpenFile {
+                command,
+                kept: None,
+            };
+            files.push(file);
+            drop(files);
+            drop(kept);
         }
     }
 
-    fn next_left_open(&self) -> Option<Command> {
+    /// Only one call does this at a time, and the others go on without it. So if
+    /// closing hangs, it costs that call, however many files there are.
+    fn close_left_open(&self) {
+        let _closing = match self.closing.try_lock() {
+            Ok(closing) => closing,
+            // One that panicked does it no more.
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
+        while let Some(file) = self.next_left_open() {
+            self.close_here(file.command);
+            drop(file.kept);
+        }
+    }
+
+    fn next_left_open(&self) -> Option<LeftOpenFile> {
         self.lock_left_open().pop()
     }
 
@@ -167,7 +201,7 @@ impl Shared {
         drop(command);
     }
 
-    fn lock_left_open(&self) -> MutexGuard<'_, Vec<Command>> {
+    fn lock_left_open(&self) -> MutexGuard<'_, Vec<LeftOpenFile>> {
         let files = &self.left_open.0;
         files.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -432,13 +466,11 @@ async fn execute(
         }
         Request::Play { path } => {
             // If this wait is given up, the choice is dropped, not played late.
-            match library_call(shared, move |library| library.select(&path)).await? {
-                Selection::Track(track) => Command::Play(track),
-                Selection::Folder(folder, left_out) => {
-                    listing = left_out;
-                    Command::PlayFolder(folder)
-                }
-            }
+            let chosen = choose(shared, path).ok_or("library_busy")?;
+            let chosen = chosen.await.unwrap_or(Err("server_io"))?;
+            let (command, left_out) = chosen.take();
+            listing = left_out;
+            command
         }
         Request::Next {} => Command::Next,
         Request::Previous {} => Command::Previous,
@@ -486,8 +518,50 @@ async fn carry_out(
     }
 }
 
-/// Whoever awaits this acts on the result, and nobody else can. So a `play` that
-/// was given up never starts, however late storage answers.
+/// What a client asked to play, opened, with the storage slot that it took. If
+/// the client has gone, its file is closed on a thread of its own, never on the
+/// one that serves all clients.
+struct Chosen {
+    opened: Option<(Command, OwnedSemaphorePermit)>,
+    listing: Option<Listing>,
+    shared: Arc<Shared>,
+}
+
+impl Chosen {
+    fn take(mut self) -> (Command, Option<Listing>) {
+        let (command, _slot) = self.opened.take().expect("only taken here or on drop");
+        (command, self.listing.take())
+    }
+}
+
+impl Drop for Chosen {
+    fn drop(&mut self) {
+        if let Some((command, slot)) = self.opened.take() {
+            self.shared.close(command, slot);
+        }
+    }
+}
+
+/// Whoever awaits this hands the result over, and nobody else can. So a `play`
+/// that was given up never starts, however late storage answers.
+fn choose(
+    shared: &Arc<Shared>,
+    path: String,
+) -> Option<oneshot::Receiver<Result<Chosen, &'static str>>> {
+    shared.call_storage(move |shared, slot| {
+        let (command, listing) = match shared.library.select(&path)? {
+            Selection::Track(track) => (Command::Play(track), None),
+            Selection::Folder(folder, left_out) => (Command::PlayFolder(folder), left_out),
+        };
+        Ok(Chosen {
+            opened: Some((command, slot)),
+            listing,
+            shared: Arc::clone(shared),
+        })
+    })
+}
+
+/// For results that hold no file.
 async fn library_call<T: Send + 'static>(
     shared: &Arc<Shared>,
     call: impl FnOnce(&Library) -> Result<T, &'static str> + Send + 'static,
@@ -766,5 +840,63 @@ mod tests {
             drop(close);
             until_free(&shared, 4).await;
         });
+    }
+
+    /// The client gives up when storage has answered but nobody has looked yet.
+    /// Closing the file hangs, which must not reach the thread that serves all.
+    #[test]
+    fn an_answer_that_comes_too_late_does_not_stop_the_server() {
+        let scratch = Scratch::new();
+        std::fs::write(scratch.0.join("1.flac"), "").unwrap();
+        let shared = Shared::idle(&scratch.0);
+        let path = scratch.0.join(SOCKET);
+        let body = async {
+            for threads in [true, false] {
+                let hang = shared.hang_closing.write().await;
+                let answered = choose(&shared, "1.flac".into()).unwrap();
+                while answered.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                NO_THREADS.set(!threads);
+                drop(answered);
+                NO_THREADS.set(false);
+                // The file is still open: closing hangs, or was left for later.
+                let left_open = shared.count_left_open();
+                let free = shared.library_calls.available_permits();
+                assert_eq!((left_open, free), if threads { (0, 3) } else { (1, 4) });
+                let status = answer(send(&path, &json!({ "command": "status" })).await).await;
+                assert_eq!(status["status"]["state"], "stopped");
+                let stop = answer(send(&path, &json!({ "command": "stop" })).await).await;
+                assert_eq!(stop, json!({}));
+                drop(hang);
+                until_free(&shared, 4).await;
+                let list = answer(send(&path, &json!({ "command": "list", "path": null })).await);
+                assert!(list.await["listing"].is_object());
+                assert_eq!(shared.count_left_open(), 0);
+            }
+        };
+        serve_while(&path, &shared, body);
+    }
+
+    #[test]
+    fn a_panic_while_closing_leaves_the_rest_to_the_next_call() {
+        let scratch = Scratch::new();
+        std::fs::write(scratch.0.join("1.flac"), "").unwrap();
+        let shared = Shared::idle(&scratch.0);
+        let track = shared.library.track("1.flac").ok().unwrap();
+        NO_THREADS.set(true);
+        shared.close(Command::Play(track), ());
+        NO_THREADS.set(false);
+        std::thread::scope(|scope| {
+            let closing = scope.spawn(|| {
+                let _closing = shared.closing.lock().unwrap();
+                panic!("ends while closing on purpose");
+            });
+            assert!(closing.join().is_err());
+        });
+        assert_eq!(shared.count_left_open(), 1);
+        let list = library_call(&shared, |library| library.list(None));
+        assert!(runtime().block_on(list).is_ok());
+        assert_eq!(shared.count_left_open(), 0);
     }
 }

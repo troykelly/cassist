@@ -224,7 +224,8 @@ or that the system has no thread to spare. The other commands still work.
   commands can return `player_busy` until it recovers. If it blocks the player's
   own thread, for example while closing a track, sound stops too. If the system had no
   thread to spare when a `play` was refused, its file is closed by the next `list` or
-  `play`, whoever sends it. That one can then hang too, but not those after it.
+  `play`, whoever sends it. That one can then hang too. Others still work meanwhile:
+  only one request at a time closes such files.
 
 ## Access
 

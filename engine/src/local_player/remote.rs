@@ -1254,33 +1254,75 @@ mod tests {
     }
 
     #[test]
-    fn a_file_left_open_that_hangs_costs_one_call() {
+    fn files_left_open_that_hang_cost_one_call() {
         run(|rig| async move {
             rig.file("1.flac");
             let root = Entry::root();
             let track = rig.entry(&root, "1").await;
-            let first = rig.remote.prepare(&track, ()).await.unwrap();
-            let second = rig.remote.prepare(&track, ()).await.unwrap();
+            let mut prepared = Vec::new();
+            for _ in 0..4 {
+                prepared.push(rig.remote.prepare(&track, ()).await.unwrap());
+            }
             NO_THREADS.set(true);
-            drop((first, second));
+            drop(prepared);
             NO_THREADS.set(false);
-            assert_eq!(rig.remote.shared.count_left_open(), 2);
+            let shared = &rig.remote.shared;
+            assert_eq!((shared.count_left_open(), rig.free_slots()), (4, 4));
 
-            // The next two calls each meet one of them, and nobody after that.
-            let hang = rig.remote.shared.hang_closing.write().await;
-            for free in [3, 2] {
-                let meets = rig.remote.browse(&root, ());
-                assert!(timeout(Duration::from_millis(20), meets).await.is_err());
-                assert_eq!(rig.free_slots(), free);
-                until("not met", || {
-                    rig.remote.shared.count_left_open() == free - 2
-                })
-                .await;
-            }
-            for _ in 0..3 {
+            let hang = shared.hang_closing.write().await;
+            let closes = rig.remote.browse(&root, ());
+            assert!(timeout(Duration::from_millis(20), closes).await.is_err());
+            until("not begun", || shared.count_left_open() == 3).await;
+            // More often than there are slots, and none of them is lost.
+            for _ in 0..5 {
                 rig.browse(&root).await;
+                drop(rig.remote.prepare(&root, ()).await.unwrap());
             }
-            assert_eq!(rig.count_open("1.flac"), 2);
+            until("still counted", || rig.free_slots() == 3).await;
+            assert_eq!(shared.count_left_open(), 3);
+            assert_eq!(rig.count_open("1.flac"), 4);
+            drop(hang);
+            until("still open", || {
+                (rig.count_open("1.flac"), rig.free_slots()) == (0, 4)
+            })
+            .await;
+            assert_eq!(shared.count_left_open(), 0);
+        });
+    }
+
+    /// While closing hangs, refused plays may go on finding no thread.
+    #[test]
+    fn files_left_open_are_limited() {
+        run(|rig| async move {
+            rig.file("1.flac");
+            let root = Entry::root();
+            let track = rig.entry(&root, "1").await;
+            let leave_open = async || {
+                let prepared = rig.remote.prepare(&track, ()).await.unwrap();
+                NO_THREADS.set(true);
+                drop(prepared);
+                NO_THREADS.set(false);
+            };
+            let shared = &rig.remote.shared;
+            leave_open().await;
+            let hang = shared.hang_closing.write().await;
+            let closes = rig.remote.browse(&root, ());
+            assert!(timeout(Duration::from_millis(20), closes).await.is_err());
+            until("not begun", || shared.count_left_open() == 0).await;
+            // Twelve give their slot back. The next ones keep it.
+            for (left_open, free) in
+                (1..=12)
+                    .map(|count| (count, 3))
+                    .chain([(13, 2), (14, 1), (15, 0)])
+            {
+                leave_open().await;
+                assert_eq!(
+                    (shared.count_left_open(), rig.free_slots()),
+                    (left_open, free)
+                );
+            }
+            let refused = rig.remote.prepare(&track, ()).await.err();
+            assert_eq!(refused, Some(LibraryError::Busy));
             drop(hang);
             until("still open", || {
                 (rig.count_open("1.flac"), rig.free_slots()) == (0, 4)
