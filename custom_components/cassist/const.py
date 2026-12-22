@@ -1,15 +1,23 @@
-"""Fixed names shared by the integration; no Home Assistant import."""
+"""Fixed names and times shared by the integration; no Home Assistant import."""
 
 from __future__ import annotations
 
-from typing import Final
+DOMAIN = "cassist"
+TITLE = "Cassist player"
+CONF_PAIRING = "pairing"
 
-DOMAIN: Final = "cassist"
+# Placeholders in strings.json. They are commands, so they are never translated.
+COMMANDS = {
+    "pair_command": "cassist-engine player pair",
+    "paired_command": "cassist-engine player paired",
+    "unpair_command": "cassist-engine player unpair",
+    "stop_command": "cassist-engine player stop",
+}
+EXAMPLE_ADDRESS = "https://192.0.2.10:8443"
 
-# Placeholders in strings.json. They are commands and an address, so they are
-# never translated.
-EXAMPLE_ADDRESS: Final = "https://player.example:8443"
-PAIR_COMMAND: Final = "cassist-engine player pair"
-PAIRED_COMMAND: Final = "cassist-engine player paired"
-UNPAIR_COMMAND: Final = "cassist-engine player unpair"
-STOP_COMMAND: Final = "cassist-engine player stop"
+REQUEST_SECONDS = 5
+RECONNECT_SECONDS = (2, 4, 8, 16, 32, 60)
+LIVE_SECONDS = 60
+QUIET_SECONDS = 60
+REMINDER_SECONDS = 7 * 86400
+PERSON_SECONDS = 5
