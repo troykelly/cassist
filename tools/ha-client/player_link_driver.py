@@ -18,6 +18,10 @@ LIMIT = 20
 # Without a watch, the engine closes a silent connection after 60 seconds.
 IDLE = 65
 MANY = 1000
+# At the 12 browse requests in a second that the link allows itself, the 32 pages
+# below take 2 seconds or more. Without a pace they took 1 second against a fake
+# engine. A slow machine can hide a missing pace here, but never fail a kept one.
+PACED = 1.5
 STEPS = ("code", "paired", "linked", "linked-again", "browsed", "many-pages", "playing",
          "paused", "sought", "resumed", "next", "stale", "stopped", "viewer", "idle",
          "woken", "quiet", "restarted")
@@ -129,7 +133,8 @@ async def exercise(modules, code, address, view_only):
     done()
 
     # 16 pages each time, and no pause between them: the link itself has to keep
-    # the pace that the contract asks for.
+    # the pace that the contract asks for. That all pages arrive does not show it,
+    # because the link asks again once if the engine refuses. The time does.
     async def whole(folder):
         first = page = await player.browse(folder)
         items = list(first.items)
@@ -139,10 +144,12 @@ async def exercise(modules, code, address, view_only):
             items.extend(page.items)
         return first, items
 
+    begun = asyncio.get_running_loop().time()
     first, items = await whole(many.id)
     require([item.title for item in items] == [f"{n:04}" for n in range(1, MANY + 1)])
     require(len({item.id for item in items}) == MANY)
     again, same = await whole(many.id)
+    require(asyncio.get_running_loop().time() - begun >= PACED)
     require([item.id for item in same] == [item.id for item in items])
     # Another folder ends the cursors of this one.
     await player.browse(album.id)
