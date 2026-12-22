@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 
 const NO_PLAYER: &str = "\
 No player is running for this user.
-Run this as the user who started it.";
+Start the player, or run this as the user who started it.";
 const NO_RUNTIME: &str = "\
 This command cannot look for a player: this login has no private runtime folder.
 Log in directly as the user who started the player, without sudo or su.
@@ -207,9 +207,9 @@ fn pair_text(
     clock: Option<String>,
 ) -> String {
     let control = if view_only {
-        "It cannot control the player."
+        "It cannot control the player.\nA pairing usually lasts 30 days."
     } else {
-        "It can also control the player."
+        "It can also control the player.\nA pairing usually lasts 30 days."
     };
     // Room for everything, so that growing leaves no copy of the code behind.
     let mut text = String::with_capacity(4 * 1024);
@@ -223,9 +223,9 @@ fn pair_text(
     if new_key {
         text.push_str(
             "\
-No device has been paired with this player's current key.
-If you paired devices before, the player's state folder may be missing or empty.
-Check that first, or pair them all again.
+The player has no record of an earlier pairing. That is normal the first time.
+If you paired devices before, check that the player was started with its old
+state folder. If that folder is lost, pair those devices again.
 
 ",
         );
@@ -317,7 +317,8 @@ fn clock_wrong(zone: &Zone, now: u64) -> String {
     format!(
         "\
 This computer's clock seems to be wrong. It says {}{utc}.
-Correct it before you pair a device.",
+Correct the date and time, then run the pair command.
+Until then, the player refuses to pair a device.",
         show(zone, now)
     )
 }
@@ -326,9 +327,9 @@ fn health_text(name: &str, zone: &Zone, now: u64) -> Cow<'static, str> {
     Cow::Borrowed(match name {
         "unsaved_removal" => {
             "\
-A removal is not saved. If the player restarts, the device may be paired again.
-Run this again in a minute. If this note stays, remove the device
-again with its old ID: cassist-engine player unpair ID"
+A removal is not saved. If the player restarts, the removed device may be paired
+again. Run this again in a minute. If this note stays, run the unpair command
+again with the ID that you removed."
         }
         "storage_full" => {
             "\
@@ -441,7 +442,8 @@ fn refused(command: Command, error: &str) -> String {
         "lan_off" => {
             return "\
 Network control of this player is off, so it cannot be used from other devices.
-To turn it on, start the player with the options --state and --lan-address."
+To turn it on, start the player with the options --state FOLDER and
+--lan-address ADDRESS:PORT."
                 .into()
         }
         "lan_starting" => {
@@ -470,6 +472,13 @@ Start it again. Then run this again."
             return "\
 The player did not understand this command. It may be an older version.
 Restart the player. Then run this again."
+                .into()
+        }
+        // Until the service offers the player to paired devices.
+        "lan_player_not_offered" => {
+            return "\
+This version of the player cannot be used from other devices yet.
+No code was made."
                 .into()
         }
         "pairing_no_place" => {
@@ -568,7 +577,8 @@ fn lan_reason(reason: &str) -> Option<(Cow<'static, str>, Step)> {
     const PRIVATE: &str = "\
 Only you may have access to it: mode 0700 for the folder, 0600 for its files.";
     const BACKUP: &str = "\
-Restore the folder from a backup. Afterwards, check the list of pairings:
+Restore the folder from a backup. Without one, use a new, empty state folder
+and pair your devices again. After a restore, check the list of pairings:
 devices that you removed since that backup may be paired again.";
     const CLOCK: &str = "Correct the date and time.";
     const DISK: &str = "Check the disk with the player's state folder.";

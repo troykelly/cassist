@@ -25,7 +25,7 @@ const DAY: u64 = 24 * 60 * 60;
 const FUTURE: u64 = 4_000_000_000;
 const NO_PLAYER: &str = "\
 No player is running for this user.
-Run this as the user who started it.
+Start the player, or run this as the user who started it.
 ";
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -175,6 +175,7 @@ fn pair_says_what_is_shared_before_the_code() {
             "\
 A device that you pair sees the names of your music folders and files.
 {control}
+A pairing usually lasts 30 days.
 
 Enter this address on the device:
 
@@ -206,14 +207,14 @@ fn pair_warns_about_a_new_key_and_a_wrong_clock() {
     let clock = stdout.find("This computer's clock seems to be wrong. It says ");
     let key = stdout.find(
         "\
-No device has been paired with this player's current key.
-If you paired devices before, the player's state folder may be missing or empty.
-Check that first, or pair them all again.
+The player has no record of an earlier pairing. That is normal the first time.
+If you paired devices before, check that the player was started with its old
+state folder. If that folder is lost, pair those devices again.
 ",
     );
     let secret = stdout.find(&code());
     assert!(clock.is_some() && clock < key && key < secret, "{stdout}");
-    assert!(stdout.contains("\nCorrect it before you pair a device.\n"));
+    assert!(stdout.contains("\nUntil then, the player refuses to pair a device.\n"));
 }
 
 #[test]
@@ -314,9 +315,9 @@ fn paired_explains_each_problem() {
         (
             "unsaved_removal",
             "\
-A removal is not saved. If the player restarts, the device may be paired again.
-Run this again in a minute. If this note stays, remove the device
-again with its old ID: cassist-engine player unpair ID",
+A removal is not saved. If the player restarts, the removed device may be paired
+again. Run this again in a minute. If this note stays, run the unpair command
+again with the ID that you removed.",
         ),
         (
             "storage_full",
@@ -466,7 +467,8 @@ fn refusals_say_what_to_do_next() {
             json!({"error": "lan_off"}),
             "\
 Network control of this player is off, so it cannot be used from other devices.
-To turn it on, start the player with the options --state and --lan-address.
+To turn it on, start the player with the options --state FOLDER and
+--lan-address ADDRESS:PORT.
 ",
         ),
         (
@@ -500,6 +502,13 @@ Then restart the player.
 Network control of this player is not running.
 For a reason this command does not know: new_reason
 Restart the player. If this stays, look at the player's own messages.
+",
+        ),
+        (
+            json!({"error": "lan_player_not_offered"}),
+            "\
+This version of the player cannot be used from other devices yet.
+No code was made.
 ",
         ),
         (

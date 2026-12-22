@@ -73,9 +73,30 @@ out, standard error says how many and why, in a line that begins with
 
 With network control on, the player's `serve` command has the options `--state` and
 `--lan-address`. You can then pair a device, such as Home Assistant, that may control
-the player or only view it. **In this version a paired device cannot use the player yet:**
-pairing works, but the player does not offer its network controls. The installer does not
-turn network control on. Run these as the user who started the player:
+the player or only view it. **Network control is of no use yet:** this version does not
+offer the player to other devices, so `pair` makes no code and says:
+
+```text
+This version of the player cannot be used from other devices yet.
+No code was made.
+```
+
+The other commands below already work. The installer does not turn network control on.
+
+To turn network control on, make a private folder once, and add two options to the
+`serve` command:
+
+```sh
+mkdir -m 700 -p "$HOME/cassist-state"
+cassist-engine player serve --library /srv/music --device default \
+  --ffmpeg /usr/bin/ffmpeg --aplay /usr/bin/aplay \
+  --state "$HOME/cassist-state" --lan-address 192.168.1.20:8443
+```
+
+Use this computer's own private address, and a port from 1024 up. `ip -4 address` lists
+its addresses.
+
+Run these as the user who started the player:
 
 ```sh
 cassist-engine player pair                  # a code for a device that may control
@@ -87,11 +108,13 @@ cassist-engine player unpair 3              # remove the pairing with ID 3
 They print sentences instead of short error categories. The answer goes to standard
 output, and anything that went wrong to standard error with a non-zero exit status.
 
-`pair` prints the address and one code. All values here are made up:
+Once the player is offered to other devices, `pair` prints the address and one code. All
+values here are made up:
 
 ```text
 A device that you pair sees the names of your music folders and files.
 It can also control the player.
+A pairing usually lasts 30 days.
 
 Enter this address on the device:
 
@@ -108,9 +131,9 @@ With `--view-only`, the second line is `It cannot control the player.` The code 
 shown once and cannot be shown again. Run `pair` again for another one. It is kept out
 of errors and of the player's messages, but your terminal may keep what it showed.
 
-Before the code, `pair` also says if this computer's clock seems to be wrong, or if no
-device was ever paired with the player's current key. The second is normal the first
-time. Later, it can mean that the state folder is missing or empty.
+Before the code, `pair` also says if this computer's clock seems to be wrong, or if the
+player has no record of an earlier pairing. That is normal the first time. Later, it can
+mean that the state folder is missing or empty.
 
 `paired` lists the pairings, newest first:
 
@@ -162,12 +185,13 @@ If the commands cannot work, they say why and what to do. The most common answer
 
 ```text
 No player is running for this user.
-Run this as the user who started it.
+Start the player, or run this as the user who started it.
 ```
 
 ```text
 Network control of this player is off, so it cannot be used from other devices.
-To turn it on, start the player with the options --state and --lan-address.
+To turn it on, start the player with the options --state FOLDER and
+--lan-address ADDRESS:PORT.
 ```
 
 ```text
@@ -203,9 +227,6 @@ Network control of this player is on.
 Its address is:
 https://192.168.1.20:8443
 ```
-
-Keep the player's address the same, for example with a reservation in your router. With
-a new address, every device must be paired again.
 
 ### Different versions
 

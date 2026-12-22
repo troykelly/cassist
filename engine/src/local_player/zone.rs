@@ -208,11 +208,11 @@ struct Change {
 
 enum Day {
     /// From 1. Never counts 29 February.
-    OfCommonYear(i64),
+    CommonYear(i64),
     /// From 0.
-    OfYear(i64),
+    Ordinal(i64),
     /// The fifth week means the last one. Weekday 0 is Sunday.
-    OfMonth { month: i64, week: i64, weekday: i64 },
+    Weekday { month: i64, week: i64, weekday: i64 },
 }
 
 impl Rule {
@@ -264,12 +264,12 @@ impl Change {
     fn at(&self, year: i64) -> i64 {
         let new_year = days(year, 1, 1);
         let day = match self.day {
-            Day::OfYear(day) => new_year + day,
-            Day::OfCommonYear(day) => {
+            Day::Ordinal(day) => new_year + day,
+            Day::CommonYear(day) => {
                 let leap = days(year, 3, 1) - days(year, 2, 1) == 29;
                 new_year + day - 1 + i64::from(leap && day >= 60)
             }
-            Day::OfMonth {
+            Day::Weekday {
                 month,
                 week,
                 weekday,
@@ -337,15 +337,15 @@ fn change(rest: &mut &str) -> Option<Change> {
         let month = number(rest, 1..=12)?;
         let week = skip(rest, '.').then(|| number(rest, 1..=5))??;
         let weekday = skip(rest, '.').then(|| number(rest, 0..=6))??;
-        Day::OfMonth {
+        Day::Weekday {
             month,
             week,
             weekday,
         }
     } else if skip(rest, 'J') {
-        Day::OfCommonYear(number(rest, 1..=365)?)
+        Day::CommonYear(number(rest, 1..=365)?)
     } else {
-        Day::OfYear(number(rest, 0..=365)?)
+        Day::Ordinal(number(rest, 0..=365)?)
     };
     let time = if skip(rest, '/') {
         clock(rest)?
