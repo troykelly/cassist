@@ -322,6 +322,16 @@ class ConnectionTest(RuntimeCase):
         self.assertEqual((self.links, self.time.timers), (0, []))
         self.assertEqual(await self.flags(), (True, True))
 
+    async def test_platforms_that_fail_to_load_leave_nothing_behind(self):
+        self.forward.side_effect = ValueError("synthetic")
+        self.entry = await self.add_entry()
+        with self.assertLogs(level="ERROR"):
+            await self.set_up(self.entry)
+        self.assertIs(self.entry.state, ConfigEntryState.SETUP_ERROR)
+        self.assertEqual((self.links, self.time.timers), (0, []))
+        self.assertNotIn(EVENT_HOMEASSISTANT_STOP, self.hass.bus.async_listeners())
+        self.assertEqual(await self.flags(), (True, True))
+
     async def failed_unload(self):
         player = await self.live()
         with patch.object(self.hass.config_entries, "async_unload_platforms", AsyncMock(return_value=False)):
