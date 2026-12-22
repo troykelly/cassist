@@ -1,9 +1,23 @@
 # Private install on one owner machine
 
-**Do not run this on a real machine yet.** The [release policy](releases.md)
-currently allows deployment only through a GitHub Release. This tool is not a
-release, so it needs the owner's explicit exception for one named machine.
-No exception is recorded here. Until one is, use only the stub tests below.
+**This cannot be used on a real machine yet.** The [release policy](releases.md)
+allows deployment only through a GitHub Release. This tool is not a release, so
+it needs the owner's exception for one named machine. No exception exists today.
+
+`install`, `upgrade` and `rollback` refuse to run unless
+`tools/private-install/owner-exception.json` is committed, is identical on
+`origin/main` and in the commit being installed, and names this machine:
+
+| Field | Value |
+| --- | --- |
+| `schema` | `1` |
+| `machine` | The one-way value the refusal prints for this machine, not its machine ID |
+| `owner` | Who granted the exception |
+| `decision` | Where the decision and its limits are recorded |
+
+Only the owner can grant it, and it needs the usual review. `status` and
+`uninstall` work without it. This guards against mistakes. It is not a security
+boundary: anyone who can edit the tool or the local Git data can get past it.
 
 The tool builds the committed engine and runs its local player as a service for
 one ordinary user. It uploads nothing, opens no network listener, and needs no
@@ -12,7 +26,7 @@ account. It never uses `sudo` and never writes to the music folder.
 ## What the machine needs
 
 - 64-bit Linux on arm64 or x86_64, with systemd and a normal user login.
-- Python 3.10 or newer, git, a C compiler, and the exact Rust version pinned in
+- Python 3.10 or newer, git, `busctl` (part of systemd), a C compiler, and the exact Rust version pinned in
   [the CI workflow](../.github/workflows/scaffold.yml). The tool does not install them.
 - `ffmpeg` and `aplay`, a readable music folder, and a working ALSA device.
 - A clean checkout of the commit to install, with no untracked files.
@@ -70,8 +84,20 @@ change this, because it affects all of that user's services.
 | Versions, settings and lock | `~/.local/share/cassist-private-player/` |
 | Service | `~/.config/systemd/user/cassist-player.service` |
 
-`XDG_DATA_HOME` and `XDG_CONFIG_HOME` are respected; systemd must use the same
-`XDG_CONFIG_HOME`. Each version is stored by commit with its SHA-256 digest. At
+`XDG_DATA_HOME` and `XDG_CONFIG_HOME` are respected. The service file names the
+data folder that owns it. A run with another data folder is refused, as is any
+service that this tool did not create, on disk or loaded in systemd. The install
+also records its service file, and systemd must look for services in that same
+folder. If either does not match, nothing is changed.
+
+The music folder must not overlap any folder where files are removed: the two
+above and all of `$XDG_RUNTIME_DIR`, which the system empties at logout. Links
+and bind mounts are resolved first. The tool also refuses to work while anything
+is mounted inside a folder it manages.
+
+`$XDG_RUNTIME_DIR/cassist` is shared with a player started by hand, so neither
+systemd nor this tool ever removes it. The tool refuses to install while such a
+player is running. Each version is stored by commit with its SHA-256 digest. At
 most three are kept, always including the active and rollback versions. Rust's
 shared download cache is not removed by uninstall.
 

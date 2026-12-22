@@ -2,6 +2,8 @@
 """Offline tests with a stub engine, stub system commands and a temporary home."""
 
 from contextlib import redirect_stderr, redirect_stdout
+import fcntl
+import hashlib
 import io
 import json
 import os
@@ -14,17 +16,18 @@ import subprocess
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 import private_install
-from private_install import Failed, Installer, Refused, UNIT, quote, unit_text
+from private_install import EXCEPTION_FILE, Failed, Installer, Refused, UNIT, quote, unit_text
 
-TOOLS = ('git', 'sh', 'cat', 'cp', 'rm', 'mkdir', 'grep', 'chmod', 'sleep')
+TOOLS = ('git', 'sh', 'cat', 'cp', 'rm', 'mkdir', 'grep', 'chmod', 'sleep', 'sed')
 STUBS = {
     # A user manager reduced to files: loaded unit, enabled, active, pid.
     'systemctl': r'''
 echo "$*" >> "$S/calls"
 shift
-unit=$XDG_CONFIG_HOME/systemd/user/cassist-player.service
+unit=$CONFIG/systemd/user/cassist-player.service
 verb=$1
 if [ -e "$S/fail-$verb" ]; then echo "synthetic $verb failure" >&2; exit 1; fi
 pid=$(cat "$S/pid")
@@ -43,6 +46,16 @@ case $verb in
     [ -x "$ROOT/current/cassist-engine" ] || { echo "cannot execute" >&2; exit 1; }
     : > "$S/active" ;;
   show)
+    if [ "$3" = ExecStart ]; then
+      if [ -e "$S/loaded" ]; then
+        path=$(sed -n 's/%%/%/g; s/^ExecStart=:"\([^"]*\)" .*/\1/p' "$S/loaded")
+        echo "{ path=$path ; argv[]=$path player serve ; ignore_errors=no ; pid=0 }"
+      fi
+      exit
+    fi
+    if [ -e "$S/fragment" ]; then echo LoadState=loaded; echo "FragmentPath=$(cat "$S/fragment")"
+    elif [ -e "$S/loaded" ]; then echo LoadState=loaded; echo "FragmentPath=$unit"
+    else echo LoadState=not-found; echo FragmentPath=; fi
     if [ -e "$S/active" ]; then
       if grep -q crashloop "$ROOT/current/cassist-engine"; then echo $((pid + 1)) > "$S/pid"; fi
       echo ActiveState=active; echo "MainPID=$pid"
@@ -51,6 +64,7 @@ case $verb in
     then echo NeedDaemonReload=yes; else echo NeedDaemonReload=no; fi ;;
   *) echo "unexpected $verb" >&2; exit 64 ;;
 esac''',
+    'busctl': 'cat "$S/unit-path"',
     'cargo': r'''
 if [ "$1" = --version ]; then echo "cargo 1.2.3 (stub)"; exit; fi
 echo "$* toolchain=$RUSTUP_TOOLCHAIN flags=${RUSTFLAGS-unset}" >> "$S/cargo"
@@ -113,13 +127,22 @@ class PrivateInstallTest(unittest.TestCase):
             (cls.stubs / tool).symlink_to(shutil.which(tool))
         for name, body in STUBS.items():
             path = cls.stubs / name
-            path.write_text(f'#!/bin/sh\nS={shlex.quote(str(cls.state))}\nROOT={shlex.quote(str(cls.root))}\n{body}\n')
+            path.write_text(f'#!/bin/sh\nS={shlex.quote(str(cls.state))}\nROOT={shlex.quote(str(cls.root))}\n'
+                            f'CONFIG={shlex.quote(str(cls.home / ".config"))}\n{body}\n')
             path.chmod(0o755)
-        for name, text in {'pid': '100', 'manager': 'running', 'linger': 'yes', 'rust': '1.2.3'}.items():
+        for name, text in {'pid': '100', 'manager': 'running', 'linger': 'yes', 'rust': '1.2.3',
+                           'machine-id': 'synthetic-machine', 'mountinfo': '1 0 0:1 / / rw - synthetic none rw',
+                           'unit-path': json.dumps({'type': 'as', 'data': ['/etc/systemd/user', str(cls.unit.parent)]}),
+                           }.items():
             (cls.state / name).write_text(text + '\n')
         (cls.music / 'song.flac').write_bytes(b'synthetic music')
         cls.git('init', '--quiet')
         (cls.checkout / '.github/workflows/scaffold.yml').write_text("env:\n  RUSTUP_TOOLCHAIN: '1.2.3'\n")
+        cls.exception = cls.checkout / EXCEPTION_FILE
+        cls.exception.parent.mkdir(parents=True)
+        cls.exception.write_text(json.dumps({
+            'schema': 1, 'owner': 'Synthetic Owner', 'decision': 'synthetic test record',
+            'machine': hashlib.sha256(b'cassist private install\nsynthetic-machine').hexdigest()}))
         cls.commits = {}
         for label, state, code in (('one', 'idle', 0), ('two', 'idle', 0), ('three', 'idle', 0), ('four', 'idle', 0),
                                    ('five', 'idle', 0), ('unhealthy', 'error', 1), ('crashloop', 'idle', 0)):
@@ -129,6 +152,7 @@ class PrivateInstallTest(unittest.TestCase):
             cls.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
                     '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', label)
             cls.commits[label] = cls.git('rev-parse', 'HEAD').strip()
+        cls.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
         cls.git('checkout', '--quiet', '--detach', cls.commits['one'])
         cls.save_world('fresh')
 
@@ -153,6 +177,7 @@ class PrivateInstallTest(unittest.TestCase):
         tool = Installer(self.checkout, **{'env': self.env, 'system': 'Linux', 'machine': 'aarch64',
                                            'uid': 1000, 'bits': 64, **options})
         tool.poll_seconds, tool.health_seconds = 0.001, 0.2
+        tool.machine_id, tool.mountinfo = self.state / 'machine-id', self.state / 'mountinfo'
         tool.output, tool.steps = [], []
 
         def step(name):
@@ -431,8 +456,8 @@ class PrivateInstallTest(unittest.TestCase):
     def test_files_from_someone_else_are_refused(self):
         self.unit.parent.mkdir(parents=True)
         self.unit.write_text('[Service]\nExecStart=/bin/true\n')
-        self.refuse('not created by this tool', self.install)
-        self.assertIn('Nothing to remove', self.uninstall_output())
+        for call in (self.install, lambda: self.installer().uninstall(), lambda: self.installer().status()):
+            self.refuse('not created by this tool', call)
         self.assertTrue(self.unit.exists())
         self.unit.unlink()
         self.root.mkdir(parents=True)
@@ -441,6 +466,157 @@ class PrivateInstallTest(unittest.TestCase):
         self.refuse('no install record', lambda: self.installer().uninstall())
         (self.root / 'state.json').write_text('{}')
         self.refuse('damaged', self.install)
+
+    def commands(self, **options):
+        return {'install': lambda: self.install(self.installer(**options)),
+                **{name: (lambda name=name: getattr(self.installer(**options), name)())
+                   for name in ('upgrade', 'rollback', 'status', 'uninstall')}}
+
+    def test_another_data_folder_cannot_touch_the_service(self):
+        self.install()
+        self.upgrade_to('two')
+        other = self.world / 'other data'
+        self.use('unhealthy')  # A failed install would once have removed the working service.
+        calls = (self.state / 'calls').read_text()
+        for name, call in self.commands(env={**self.env, 'XDG_DATA_HOME': str(other)}).items():
+            with self.subTest(name):
+                self.refuse('belongs to the install in|not installed', call)
+                self.assertFalse(other.exists())
+        self.assertNotRegex((self.state / 'calls').read_text()[len(calls):], 'stop|disable|restart|reload|enable')
+        self.assert_running('two', 'one')
+        # The same folder under another name is still the same install.
+        other.symlink_to(self.data)
+        self.assertTrue(self.installer(env={**self.env, 'XDG_DATA_HOME': str(other)}).status())
+
+    def test_a_loaded_service_from_another_install_is_not_stopped(self):
+        self.install()
+        self.unit.unlink()  # systemd still runs it, but the file no longer says whose it is.
+        env = {**self.env, 'XDG_DATA_HOME': str(self.world / 'other')}
+        for call in (lambda: self.install(self.installer(env=env)), lambda: self.installer(env=env).uninstall()):
+            self.refuse('loaded service .* belongs to', call)
+        (self.state / 'loaded').unlink()
+        self.refuse('cannot identify', lambda: self.installer().uninstall())
+        self.assertTrue((self.state / 'active').exists())
+        (self.state / 'fragment').write_text('/etc/systemd/user/' + UNIT)
+        self.refuse('did not create', lambda: self.installer().uninstall())
+        self.assertTrue((self.state / 'active').exists())
+
+    def test_runs_with_different_data_folders_exclude_each_other(self):
+        self.unit.parent.mkdir(parents=True)
+        fd = os.open(self.unit.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.data.mkdir(parents=True)
+            self.refuse('another data folder', self.install)
+        finally:
+            os.close(fd)
+
+    def test_another_config_folder_is_refused_and_does_not_block_uninstall(self):
+        env = {**self.env, 'XDG_CONFIG_HOME': str(self.world / 'other config')}
+        self.refuse('does not look for services', lambda: self.install(self.installer(env=env)))
+        self.install()
+        self.upgrade_to('two')
+        for name, call in self.commands(env=env).items():
+            with self.subTest(name):
+                self.refuse('XDG_CONFIG_HOME used to install', call)
+        self.assert_running('two', 'one')
+        (self.state / 'unit-path').write_text('not JSON')
+        self.refuse('did not say', lambda: self.installer().uninstall())
+        (self.state / 'unit-path').write_text(json.dumps({'data': [str(self.unit.parent)]}))
+        self.installer().uninstall()
+        self.assert_removed()
+
+    def test_library_may_not_overlap_anything_that_is_removed(self):
+        runtime = self.world / 'run'
+        link = self.world / 'link'
+        self.install()
+        for folder in (runtime, runtime / 'cassist', runtime / 'cassist/albums', self.root, self.root / 'versions',
+                       self.unit.parent, self.unit.parent / 'music', self.home / '.config', self.world):
+            folder.mkdir(parents=True, exist_ok=True)
+            link.unlink(missing_ok=True)
+            link.symlink_to(folder)
+            for library in (folder, link):
+                with self.subTest(library):
+                    self.refuse('overlaps', lambda: self.install(library=str(library)))
+        self.assert_running('one')
+
+    def test_library_may_not_overlap_through_a_bind_mount(self):
+        table = self.state / 'mountinfo'
+        base = table.read_text()
+        for source in (self.root / 'versions', self.world / 'run/cassist', self.home):
+            with self.subTest(source):
+                escaped = [str(path).replace(' ', '\\040') for path in (source, self.music)]
+                table.write_text(f'{base}2 1 0:1 {escaped[0]} {escaped[1]} rw - synthetic none rw\n')
+                self.refuse('overlaps', self.install)
+        table.write_text(f'{base}2 1 0:2 / {escaped[1]} rw - synthetic none rw\n')
+        self.install()
+        table.write_text('')
+        self.refuse('mounted drives could not be read', self.install)
+
+    def test_library_with_the_same_inode_overlaps(self):
+        tool, real_stat = self.installer(), os.stat
+        same = {str(self.music): str(self.world / 'run')}
+        with unittest.mock.patch('os.stat', lambda path, *a, **k: real_stat(same.get(str(path), path), *a, **k)):
+            self.assertTrue(tool.within(self.music, self.world / 'run', tool.mounts()))
+        self.assertFalse(tool.within(self.music, self.world / 'run', tool.mounts()))
+
+    def test_a_mount_inside_a_managed_folder_blocks_every_change(self):
+        self.install()
+        self.upgrade_to('two')
+        table = self.state / 'mountinfo'
+        base = table.read_text()
+        for place in (self.root / 'build', self.world / 'run/cassist'):
+            table.write_text(f'{base}2 1 0:2 / {str(place).replace(" ", chr(92) + "040")} rw - synthetic none rw\n')
+            for name in ('install', 'upgrade', 'rollback', 'uninstall'):
+                with self.subTest(place=place, name=name):
+                    self.refuse('Something is mounted', self.commands()[name])
+        table.write_text(base)
+        self.assert_running('two', 'one')
+
+    def test_a_hand_started_player_is_left_alone(self):
+        folder = self.world / 'run/cassist'
+        folder.mkdir(mode=0o700)
+        (folder / 'player.sock').touch()
+        fd = os.open(folder, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.refuse('did not start is running', self.install)
+        finally:
+            os.close(fd)
+        self.install()  # The lock went with its player.
+        self.assertIn('RuntimeDirectoryPreserve=yes', self.unit.read_text().splitlines())
+        self.installer().uninstall()
+        self.assertTrue((folder / 'player.sock').exists())
+
+    def test_without_an_owner_exception_nothing_is_deployed(self):
+        good = self.exception.read_text()
+        self.install()
+        self.upgrade_to('two')
+        self.save_world('permitted')
+        other = json.dumps({**json.loads(good), 'machine': '0' * 64})
+        for pattern, text, merged in (('No owner exception', None, True), ('No owner exception', good, False),
+                                      ('another machine', other, True), ('differs', other, False),
+                                      ('not valid', '{}', True), ('not valid', '[', True)):
+            self.load_world('permitted')
+            for ref, content in (('refs/remotes/origin/main', text if merged else None if text == good else good),
+                                 ('HEAD', text)):
+                if content is None:
+                    self.git('rm', '--quiet', '--ignore-unmatch', '--cached', EXCEPTION_FILE)
+                    self.exception.unlink(missing_ok=True)
+                else:
+                    self.exception.parent.mkdir(exist_ok=True)
+                    self.exception.write_text(content)
+                    self.git('add', '.')
+                self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c',
+                         'commit.gpgsign=false', 'commit', '--quiet', '--allow-empty', '-m', 'record')
+                if ref != 'HEAD':
+                    self.git('update-ref', ref, 'HEAD')
+            for name in ('install', 'upgrade', 'rollback'):
+                with self.subTest(pattern=pattern, merged=merged, name=name):
+                    self.refuse(pattern, self.commands()[name])
+            self.assertTrue(self.installer().status())
+            self.installer().uninstall()
+            self.assert_removed()
 
     # Awkward paths
 

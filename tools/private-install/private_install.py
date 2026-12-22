@@ -3,8 +3,8 @@
 """Put this checkout's local player on one owner machine, for one user.
 
 Read docs/private-install.md first. docs/releases.md currently allows deployment
-only through a GitHub Release, so do not run this on a real machine until the
-owner's exception for that named machine is recorded.
+only through a GitHub Release, so install, upgrade and rollback refuse to run
+unless a reviewed record on main names the owner's exception for this machine.
 """
 
 import argparse
@@ -26,15 +26,19 @@ import tarfile
 import time
 
 UNIT = 'cassist-player.service'
+RUNTIME = 'cassist'  # The player's folder below XDG_RUNTIME_DIR.
 UNIT_HEADER = '# Created by cassist tools/private-install. Changes here are overwritten.\n'
 BINARY = 'cassist-engine'
 TARGETS = {'aarch64': 'aarch64-unknown-linux-gnu', 'arm64': 'aarch64-unknown-linux-gnu',
            'x86_64': 'x86_64-unknown-linux-gnu'}
 PIN_FILE = '.github/workflows/scaffold.yml'
+# The owner's exception. Absent until the owner grants one and it is reviewed.
+EXCEPTION_FILE = 'tools/private-install/owner-exception.json'
+EXCEPTION_KEYS = {'schema', 'machine', 'owner', 'decision'}
 SETTINGS = ('library', 'device', 'ffmpeg', 'aplay')
 COMMIT = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})\Z')
 KEEP = 3  # Active, rollback and one more.
-EMPTY = {'schema': 1, 'active': None, 'previous': None, 'pending': None}
+EMPTY = {'schema': 1, 'unit': None, 'active': None, 'previous': None, 'pending': None}
 UNINSTALL = 'uninstall'
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 # A build must not pick up compiler flags or wrappers from the caller's shell.
@@ -80,6 +84,11 @@ def quote(value):
     return '"' + ''.join(escaped) + '"'
 
 
+def unit_header(root):
+    """Names the install folder that owns the unit, so no other one can claim it."""
+    return f'{UNIT_HEADER}# Install folder: {json.dumps(str(root))}\n'
+
+
 def unit_text(binary, entry):
     words = ['player', 'serve']
     for name in SETTINGS:
@@ -90,7 +99,9 @@ def unit_text(binary, entry):
     # other programs. The library is listed too, in case it is under /tmp; '-'
     # tolerates an unmounted drive. Devices stay visible for the sound card.
     library = quote('-' + entry['library'])
-    return UNIT_HEADER + f'''[Unit]
+    # systemd must never delete the runtime folder: a player started by hand uses
+    # the same one, and anything else in it is not ours.
+    return unit_header(binary.parents[1]) + f'''[Unit]
 Description=Cassist local player (private install)
 StartLimitIntervalSec=120
 StartLimitBurst=5
@@ -103,8 +114,9 @@ RestartSec=5
 TimeoutStartSec=30
 TimeoutStopSec=15
 KillMode=control-group
-RuntimeDirectory=cassist
+RuntimeDirectory={RUNTIME}
 RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 UMask=0077
 TasksMax=128
 NoNewPrivileges=yes
@@ -147,11 +159,17 @@ def valid_entry(entry):
             and bool(COMMIT.match(entry['commit'])))
 
 
+def real(path):
+    return Path(os.path.realpath(path))
+
+
 class Installer:
     poll_seconds = 1.0
     health_seconds = 45.0
     healthy_checks = 3
     build_seconds = 6 * 3600
+    machine_id = Path('/etc/machine-id')
+    mountinfo = Path('/proc/self/mountinfo')
 
     def __init__(self, checkout, env=None, system=None, machine=None, uid=None, bits=None):
         self.env = {key: value for key, value in (os.environ if env is None else env).items()
@@ -170,7 +188,6 @@ class Installer:
         self.build_dir = self.root / 'build'
         self.lock_file = self.root / 'lock'
         self.unit = self.base('XDG_CONFIG_HOME', '.config') / 'systemd/user' / UNIT
-        self.finished_uninstall = False
         self.lock_fd = None
 
     def base(self, variable, fallback):
@@ -227,8 +244,8 @@ class Installer:
             raise Failed(f'systemctl --user {" ".join(args)} failed: {err.strip()[-500:]}')
 
     def service(self):
-        code, out, _ = self.systemctl('show', '-p', 'ActiveState', '-p', 'MainPID',
-                                      '-p', 'NeedDaemonReload', UNIT, timeout=10)
+        names = ('LoadState', 'ActiveState', 'MainPID', 'NeedDaemonReload', 'FragmentPath')
+        code, out, _ = self.systemctl('show', *(word for name in names for word in ('-p', name)), UNIT, timeout=10)
         return dict(line.split('=', 1) for line in out.splitlines() if '=' in line) if code == 0 else {}
 
     def git(self, *args):
@@ -291,13 +308,17 @@ class Installer:
         except (OSError, ValueError):
             state = None
         if (not isinstance(state, dict) or set(state) != set(EMPTY) or state['schema'] != 1
+                or not (state['unit'] is None or isinstance(state['unit'], str))
                 or not all(state[key] is None or valid_entry(state[key]) for key in ('active', 'previous'))
                 or not (state['pending'] in (None, UNINSTALL) or valid_entry(state['pending']))):
             raise Refused(f'The install record {shown(str(self.state_file))} is damaged. Nothing was changed.')
+        if state['unit'] is not None and real(state['unit']) != real(self.unit):
+            raise Refused(f'This install put its service in {shown(state["unit"])}, but this run would use '
+                          f'{shown(str(self.unit))}. Run it again with the XDG_CONFIG_HOME used to install.')
         return state
 
     def save(self, **changes):
-        state = {**self.load(), **changes}
+        state = {**self.load(), 'unit': str(self.unit), **changes}
         self.write(self.state_file, json.dumps(state, indent=1, sort_keys=True).encode() + b'\n')
         return state
 
@@ -325,19 +346,80 @@ class Installer:
                 if not same:
                     continue
                 self.lock_fd = fd
-                yield
-                if self.finished_uninstall:
-                    self.step('remove folder')
-                    self.unlink(self.lock_file)
-                    try:
-                        os.rmdir(self.root)
-                    except OSError as error:
-                        if error.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
-                            raise
+                with self.unit_folder_locked():
+                    yield
+                self.leave_no_empty_root()
                 return
+            except Refused:
+                self.leave_no_empty_root()
+                raise
             finally:
+                self.lock_fd = None
                 os.close(fd)
         raise Refused('Another run of this tool keeps changing the install folder. Try again.')
+
+    @contextmanager
+    def unit_folder_locked(self):
+        """Runs with different data folders share one unit file, so they need one lock."""
+        self.unit.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.unit.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Refused('Another run of this tool, with another data folder, is still working. '
+                              'Wait for it to finish.') from None
+            yield
+        finally:
+            os.close(fd)
+
+    def leave_no_empty_root(self):
+        """With the lock held: without an install record, the folder has no purpose."""
+        try:
+            if (os.path.lexists(self.state_file)
+                    or not os.path.samestat(os.fstat(self.lock_fd), os.lstat(self.lock_file))):
+                return
+        except (OSError, TypeError):
+            return  # We do not hold this folder's lock.
+        self.step('remove folder')
+        self.unlink(self.lock_file)
+        try:
+            os.rmdir(self.root)
+        except OSError as error:
+            if error.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
+                raise
+
+    # Permission. This guards against mistakes; anyone who can edit this file or
+    # the local git refs can get past it. It is not a security boundary.
+
+    def require_exception(self):
+        try:
+            identity = self.machine_id.read_bytes().strip()
+        except OSError:
+            identity = b''
+        if not identity:
+            raise Refused('This machine has no readable machine ID, so no owner exception can name it.')
+        # A one-way value: the repository is public and a machine ID is private.
+        key = hashlib.sha256(b'cassist private install\n' + identity).hexdigest()
+        advice = ('docs/releases.md allows deployment only through a GitHub Release. The owner must grant an '
+                  f'exception, recorded in {EXCEPTION_FILE} and merged to main after review. '
+                  f'This machine is {key}.')
+        copies = [self.git('show', f'{commit}:{EXCEPTION_FILE}') for commit in ('refs/remotes/origin/main', 'HEAD')]
+        if any(code != 0 for code, _, _ in copies):
+            raise Refused(f'No owner exception is recorded on both main and this commit. {advice}')
+        if copies[0][1] != copies[1][1]:
+            raise Refused(f'The owner exception in this commit differs from the one on main. {advice}')
+        try:
+            record = json.loads(copies[0][1])
+        except ValueError:
+            record = None
+        if (not isinstance(record, dict) or set(record) != EXCEPTION_KEYS or type(record['schema']) is not int
+                or record['schema'] != 1
+                or not all(isinstance(record[name], str) and record[name].strip()
+                           for name in EXCEPTION_KEYS - {'schema'})):
+            raise Refused(f'The recorded owner exception is not valid. {advice}')
+        if record['machine'] != key:
+            raise Refused(f'The recorded owner exception names another machine. {advice}')
 
     # Preflight: read-only, and collects every problem before refusing.
 
@@ -372,15 +454,129 @@ class Installer:
         return []
 
     def ours(self):
-        """True if our unit file exists, False if absent; refuse another owner's."""
+        """True if our unit file exists, False if absent; refuse one that is not from this install folder."""
         try:
-            if stat.S_ISREG(os.lstat(self.unit).st_mode):
-                with open(self.unit, 'rb') as stream:
-                    if stream.read(len(UNIT_HEADER)) == UNIT_HEADER.encode():
-                        return True
+            if not stat.S_ISREG(os.lstat(self.unit).st_mode):
+                raise Refused(f'{shown(str(self.unit))} already exists and was not created by this tool.')
+            with open(self.unit, 'rb') as stream:
+                lines = stream.read(65536).split(b'\n')
         except FileNotFoundError:
             return False
-        raise Refused(f'{shown(str(self.unit))} already exists and was not created by this tool.')
+        owner = None
+        prefix = b'# Install folder: '
+        if len(lines) > 2 and lines[0] + b'\n' == UNIT_HEADER.encode() and lines[1].startswith(prefix):
+            try:
+                owner = json.loads(lines[1][len(prefix):])
+            except ValueError:
+                pass
+        if not isinstance(owner, str):
+            raise Refused(f'{shown(str(self.unit))} already exists and was not created by this tool. '
+                          'Move it away first if you do not need it.')
+        self.same_root(owner, 'The service file')
+        return True
+
+    def same_root(self, owner, what):
+        if '\0' in owner or real(owner) != real(self.root):
+            raise Refused(f'{what} {UNIT} belongs to the install in {shown(owner)}, not to '
+                          f'{shown(str(self.root))}. Run this again with the XDG_DATA_HOME used to install it.')
+
+    def guard(self):
+        """Refuse unless the unit, on disk and in systemd, is absent or belongs to this install folder.
+
+        Call before anything that writes, stops or removes. Returns whether the unit file exists.
+        """
+        for _, _, mountpoint in self.mounts():
+            for place in (self.root, Path(self.env.get('XDG_RUNTIME_DIR') or '/run') / RUNTIME):
+                if mountpoint == real(place) or real(place) in mountpoint.parents:
+                    raise Refused(f'Something is mounted at {shown(str(mountpoint))}, inside a folder this tool '
+                                  'manages. Unmount it first, so that its files cannot be removed.')
+        present = self.ours()
+        # systemd must look where we write, or enable, disable and removal go wrong.
+        code, out, _ = self.run(['busctl', '--user', '--json=short', 'get-property', 'org.freedesktop.systemd1',
+                                 '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager', 'UnitPath'], 10)
+        try:
+            folders = [real(path) for path in json.loads(out)['data']] if code == 0 else []
+        except (ValueError, KeyError, TypeError):
+            folders = []
+        if not folders:
+            raise Refused('Your systemd user manager did not say (through busctl) where it looks for services.')
+        if real(self.unit.parent) not in folders:
+            raise Refused(f'Your systemd user manager does not look for services in {shown(str(self.unit.parent))}. '
+                          'Its XDG_CONFIG_HOME is different; use the same value here.')
+        service = self.service()
+        if 'LoadState' not in service or 'ActiveState' not in service:
+            raise Refused(f'Your systemd user manager did not describe {UNIT}.')
+        stopped = service['ActiveState'] in ('inactive', 'failed')
+        fragment = service.get('FragmentPath')
+        if fragment and real(fragment) != real(self.unit):
+            raise Refused(f'systemd already has {UNIT} from {shown(fragment)}, which this tool did not create.')
+        code, out, _ = self.systemctl('show', '-p', 'ExecStart', '--value', UNIT, timeout=10)
+        program = re.match(r'\{ path=(.*?) ; argv\[\]=', out, re.S)
+        if code == 0 and program:
+            if not program[1].endswith(f'/current/{BINARY}'):
+                raise Refused(f'The {UNIT} loaded in systemd runs {shown(program[1])}, which is not this install.')
+            self.same_root(program[1][:-len(f'/current/{BINARY}')], 'The loaded service')
+        elif service['LoadState'] == 'masked' or not stopped:
+            raise Refused(f'systemd has a {service["LoadState"]} {UNIT} that this tool cannot identify as its own. '
+                          f'If it is yours, check it with: systemctl --user status {UNIT}')
+        return present
+
+    def mounts(self):
+        """[(device, folder within that filesystem, mount point)], in mount order."""
+        def path(field):
+            return Path(os.fsdecode(re.sub(rb'\\([0-7]{3})', lambda match: bytes([int(match[1], 8)]), field)))
+        try:
+            rows = [line.split(b' ') for line in self.mountinfo.read_bytes().splitlines()]
+            result = [(row[2], path(row[3]), path(row[4])) for row in rows]
+        except (OSError, IndexError):
+            result = []
+        if not result:
+            raise Refused('The list of mounted drives could not be read, so folders cannot be compared safely.')
+        return result
+
+    def within(self, inner, outer, mounts):
+        """Whether inner is outer or below it: by name, by inode, or through a bind mount."""
+        def identity(path):
+            try:
+                info = os.stat(path)
+                return info.st_dev, info.st_ino
+            except OSError:
+                return None
+
+        def origin(path):
+            device, base, mountpoint = max(
+                (mount for mount in mounts if mount[2] == path or mount[2] in path.parents),
+                key=lambda mount: len(mount[2].parts), default=(None, Path('/'), Path('/')))
+            return device, base / path.relative_to(mountpoint)
+        inner, outer = real(inner), real(outer)
+        if inner == outer or outer in inner.parents:
+            return True
+        wanted = identity(outer)
+        if wanted and any(identity(path) == wanted for path in (inner, *inner.parents)):
+            return True
+        (device, place), (other, above) = origin(inner), origin(outer)
+        return device is not None and device == other and (place == above or above in place.parents)
+
+    def hand_started(self):
+        """Whether a player outside our service holds the lock on the socket folder."""
+        if self.service().get('ActiveState') == 'active':
+            return False  # The lock is our own player's; it allows only one.
+        try:
+            fd = os.open(Path(self.env.get('XDG_RUNTIME_DIR') or '/run') / RUNTIME,
+                         os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+        return False
+
+    def refuse_hand_started(self):
+        if self.hand_started():
+            raise Refused('A player that this tool did not start is running, and only one can. Stop it first.')
 
     def setting_problems(self, entry):
         problems = []
@@ -410,13 +606,19 @@ class Installer:
         except OSError as error:
             problems.append(f'The music folder {shown(library)} cannot be read: {error.strerror}.')
         else:
-            music = Path(os.path.realpath(library))
-            for path in (self.root, self.unit.parent, Path(self.env.get('XDG_RUNTIME_DIR') or '/run')):
-                place = Path(os.path.realpath(path))
-                if place == music or music in place.parents or self.root_contains(music):
-                    problems.append(f'The music folder {shown(library)} overlaps {shown(str(path))}, where this '
-                                    'tool writes. Choose the folder that holds only music.')
-                    break
+            # Everything this tool or systemd may remove. logind empties the whole
+            # runtime folder at logout.
+            places = (self.root, self.unit.parent, Path(self.env.get('XDG_RUNTIME_DIR') or '/run'),
+                      Path(f'/run/user/{self.uid}'))
+            try:
+                mounts = self.mounts()
+                for path in places:
+                    if self.within(library, path, mounts) or self.within(path, library, mounts):
+                        problems.append(f'The music folder {shown(library)} overlaps {shown(str(path))}, where files '
+                                        'are written and removed. Choose the folder that holds only music.')
+                        break
+            except Refused as error:
+                problems += error.problems
         device = entry['device']
         if not device or device.startswith('-') or not device.isprintable():
             problems.append('The audio device name is empty or unusable.')
@@ -429,10 +631,6 @@ class Installer:
                 problems.append(f'The audio device {shown(device)} could not be opened: '
                                 + shown(' '.join(err.split())[:300] or f'aplay exit {code}'))
         return problems
-
-    def root_contains(self, path):
-        root = Path(os.path.realpath(self.root))
-        return root == path or root in path.parents
 
     def source_problems(self):
         """Check the checkout and toolchain; sets commit, pin and build environment."""
@@ -477,9 +675,13 @@ class Installer:
 
     def preflight(self, entry, source=False):
         problems = self.machine_problems()
+        checks = [self.load, self.ours]
         if self.system == 'Linux':
-            problems += self.manager_problems()
-        for check in (self.load, self.ours):
+            manager = self.manager_problems()
+            problems += manager
+            if not manager:
+                checks = [self.load, self.guard, self.refuse_hand_started]
+        for check in checks:
             try:
                 check()
             except Refused as error:
@@ -622,11 +824,12 @@ class Installer:
             time.sleep(self.poll_seconds)
 
     def apply(self, entry):
-        self.ours()
+        self.guard()
+        self.refuse_hand_started()
         self.switch(entry['commit'])
-        self.unit.parent.mkdir(parents=True, exist_ok=True)
         self.write(self.unit, unit_text(self.current / BINARY, entry).encode())
         self.manage('daemon-reload')
+        self.guard()  # systemd must now have loaded this file, not another one.
         self.manage('enable', UNIT)
         self.systemctl('reset-failed', UNIT)
         self.manage('restart', UNIT)
@@ -643,23 +846,18 @@ class Installer:
                 and self.systemctl('is-enabled', UNIT)[0] == 0 and not self.healthy(entry))
 
     def remove_service(self):
-        try:
-            present = self.ours()
-        except Refused as error:
-            self.say(f'{error} It was left alone.')
-        else:
-            if present:
-                self.manage('disable', '--now', UNIT)
-            # Also covers a run interrupted after the unit file was removed.
-            self.systemctl('stop', UNIT)
-            if self.service().get('ActiveState') not in ('inactive', 'failed'):
-                raise Failed('The player service did not stop, so nothing it uses was removed.')
-            self.step('remove unit')
-            self.unlink(self.unit.with_name(f'.{UNIT}.tmp'))
-            if self.unlink(self.unit):
-                sync_directory(self.unit.parent)
-            self.manage('daemon-reload')
-            self.systemctl('reset-failed', UNIT)
+        if self.guard():
+            self.manage('disable', '--now', UNIT)
+        # Also covers a run interrupted after the unit file was removed.
+        self.systemctl('stop', UNIT)
+        if self.service().get('ActiveState') not in ('inactive', 'failed'):
+            raise Failed('The player service did not stop, so nothing it uses was removed.')
+        self.step('remove unit')
+        self.unlink(self.unit.with_name(f'.{UNIT}.tmp'))
+        if self.unlink(self.unit):
+            sync_directory(self.unit.parent)
+        self.manage('daemon-reload')
+        self.systemctl('reset-failed', UNIT)
         self.step('remove current')
         self.unlink(self.root / '.current.tmp')
         if self.current.is_symlink():
@@ -734,6 +932,7 @@ class Installer:
         self.preflight(settings, source=True)
         entry = {**settings, 'commit': self.commit}
         with self.locked():
+            self.guard()
             self.unchanged(expected)
             self.recover()
             state = self.load()
@@ -756,6 +955,7 @@ class Installer:
             raise Refused('Another run changed the install while this one was checking. Try again.')
 
     def install(self, library, device, ffmpeg=None, aplay=None):
+        self.require_exception()
         def tool(name, given):
             found = given or shutil.which(name, path=self.env.get('PATH', ''))
             return os.path.abspath(found) if found else ''
@@ -769,10 +969,12 @@ class Installer:
         return state
 
     def upgrade(self):
+        self.require_exception()
         state = self.installed()
         self.deploy({name: state['active'][name] for name in SETTINGS}, state)
 
     def rollback(self):
+        self.require_exception()
         state = self.installed()
         target = state['previous']
         if not target:
@@ -781,6 +983,7 @@ class Installer:
             raise Refused(f'The earlier version {target["commit"][:12]} is missing or damaged.')
         self.preflight(target)
         with self.locked():
+            self.guard()
             self.unchanged(state)
             self.recover()
             self.activate(target)
@@ -789,6 +992,7 @@ class Installer:
     def status(self):
         """Read-only. True only when the installed player is healthy."""
         state = self.load()
+        self.ours()
         if state['pending']:
             self.say('A run is in progress or was interrupted. If none is running, repeat the last command.')
         active = state['active']
@@ -837,17 +1041,14 @@ class Installer:
         if problems:
             raise Refused(*problems)
         self.load()
-        try:
-            unit = self.ours()
-        except Refused:
-            unit = False
+        unit = self.guard()
         if not self.root.exists() and not unit:
             self.say('Nothing to remove.')
             return
         with self.locked():
+            self.guard()
             self.save(pending=UNINSTALL)
             self.remove_files()
-            self.finished_uninstall = True
         self.say('The player was removed. Your music folder was not touched.')
 
     def explain_linger(self):
