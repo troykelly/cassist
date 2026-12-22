@@ -44,8 +44,9 @@ and the value must be exactly `1`.
   player is running or whether this client may use it. There is no capability field.
 - The extension is independent of `Cassist-Session-Watch`. By itself it enables the
   `watchEvent`, `watchEnd`, `watchAck` and `watchClose` envelopes for a player watch.
-- An engine that echoes the header announces `maxInFlight` of at least 2, so that a
-  slow browse cannot block `stop`.
+- An engine that echoes the header announces `maxInFlight: 4`: one browse, one command,
+  one `stop` and one other request, such as a watch. It keeps the place for `stop` free
+  of everything else, so nothing slow can block it.
 
 ## Rights
 
@@ -84,7 +85,7 @@ four watches per controller and 64 per engine. Excess gets `rate_limited`.
 | `track.title` | File name without its folder or extension |
 | `track.positionMs` | Position rendered when sampled. It stays at 7 days if a track is longer |
 | `track.sampleAgeMs` | Age of that sample when the message was serialized, on the engine's monotonic clock |
-| `track.durationMs` | Duration, or null if unknown or longer than 7 days |
+| `track.durationMs` | Duration the file states. Null if it states none, if it is not read yet, or if it is longer than 7 days. It can arrive in a later event |
 | `queue` | Null for a single file. Otherwise `position` from 1, `length`, and `truncated` if the folder holds more files than the queue |
 | `skipped` | Null if nothing was skipped. Otherwise `count`, and the `lastTitle` tried with its `lastError` |
 | `error` | An [error name](#player-error-names) when `state` is `failed`, otherwise null |
@@ -94,17 +95,33 @@ that [player status](../../docs/local-player.md#use) gives them. So `skipped` ca
 remain after a folder ends.
 
 **What causes an event.** A change of any field except `positionMs` and
-`sampleAgeMs` does. So does a `seek` that the player took, from any client, because
-other clients cannot know of the jump. The passing of time never does: position alone
-causes no event. When comparing snapshots, leave out those two fields but count a
-seek since the last one as a change.
+`sampleAgeMs` does. So does a **jump**: anything that makes the position differ from
+what a client would estimate. The jumps are:
+
+- a `seek` that the player took, from any client;
+- a pause or a resume that took effect, even if the other one followed before the next
+  snapshot, so that `state` looks unchanged; and
+- content that starts to advance after a [stall](#what-the-player-must-signal) of more
+  than 1 second. One stall causes one event, at its end and not while it lasts.
+
+The passing of time never causes an event, and neither does steady progress. No field
+reports a jump: the new snapshot, with its new position, is the message. When the
+engine compares snapshots it leaves out `positionMs` and `sampleAgeMs`, but counts any
+jump since the last snapshot of this watch as a change. It reads the count of jumps in
+the same step as the snapshot, so that none falls between two snapshots.
+
+**Sampling.** The engine takes the position when it captures a snapshot for sending,
+also during a stall, when the position stands still. `sampleAgeMs` is at most 5,000.
+If a snapshot would be older when it is serialized, the engine captures a new one. It
+must not send a smaller age than the true one.
 
 **Showing progress.** While `state` is `playing`, a client may estimate the position
 as `positionMs + sampleAgeMs` plus the time since it received the message, on its own
 monotonic clock and no further than a known duration. In any other state the position
-stands still. This is only an estimate. Silence while the player waits for a file or
-for decoding, including up to 5 minutes after a far seek in an MP3 file, is not
-reported. The next snapshot corrects it. Never poll or register again to refresh it.
+stands still. This is only an estimate. While the player waits for a file or for
+decoding, which can take 5 minutes after a far seek in an MP3 file, the estimate runs
+ahead. The event at the end of the stall corrects it. Never poll or register again to
+refresh the position.
 
 **Presentation is not claimed.** The position counts audio that the engine rendered,
 not audio that was heard. No field confirms sound, or that a pause is audible.
@@ -120,6 +137,14 @@ the player itself is started again.
 - It stays the same through `pause`, `resume`, `seek` and failure, and while a file
   that is already shown is being opened.
 - It may rise by more than 1. The size of a step has no meaning.
+
+### Malformed messages
+
+There is one rule for every message from the engine that breaks this contract, such as
+an unknown field, an incoherent snapshot or a gap in the sequence. The client does not
+use or acknowledge it. It closes the connection, drops all player state, treats any
+unanswered command as unknown, and may [reconnect](#reconnection) after the usual
+delay. A duplicate or older event is not malformed; the client ignores it.
 
 ### End of a watch
 
@@ -143,7 +168,9 @@ the player itself is started again.
 
 The player compares `trackInstance` in the same step that performs the seek. A
 comparison made earlier could be out of date. A mismatch is rejected with
-`stale_track` and changes nothing.
+`stale_track` and changes nothing. If several reasons apply to a seek, the first of
+`invalid_position`, `not_active` and `stale_track` is given. So a seek after the music
+has ended gets `not_active`, whatever instance it names.
 
 ### Outcomes
 
@@ -181,15 +208,59 @@ therefore always gets `deadline_exceeded`. After handover nothing can be undone:
   `unknown`.
 - After handover, the engine sends `accepted`, `rejected` or `unknown`, and never an
   `error`. If the player has not answered 250 ms before the deadline, the engine sends
-  `unknown`. `cancel` is ignored.
+  `unknown`. `cancel` has no effect.
 
-The client also treats a lost, late or malformed reply, and a lost connection, as
-unknown. **An unknown command is never sent again**, by client or engine, on this or
+Replies and events are independent and can arrive in either order. `accepted` does not
+update the snapshot: a client shows what the latest snapshot says, and does not take
+an event as the answer to a command.
+
+### Cancelling a command
+
+In the base protocol a cancelled request may stay unanswered, and the client drops any
+reply to it. **`localplayer.command` is an exception.** While the connection and the
+controller's authority last, the engine sends exactly one final reply to every
+`localplayer.command`, cancelled or not. The client keeps a cancelled command pending
+and uses that reply:
+
+- `cancelled` means that the command was stopped before handover and had no effect.
+- Any other reply means what it always means. The cancel came too late, or the command
+  had already ended.
+- No reply by the original deadline means unknown.
+
+`localplayer.watch` and `localplayer.browse` follow the base rule.
+
+### Stop
+
+`stop` does not wait for a `play` and is never refused because of one. When a `stop`
+passes its own checks, the engine does the following in one step with its handover:
+
+- If a `play` from the same controller has not been handed over, the engine drops it.
+  That `play` never reaches the player, and its reply is the error `cancelled`, even
+  though the client did not cancel it. The two replies can arrive in either order.
+- If the `play` was already handed over, the player takes the `stop` after it.
+
+A `stop` that is refused, for example with `forbidden`, drops nothing. A `play` from
+another controller is not affected and can start after the `stop`. The client need not
+cancel anything first.
+
+### Unknown outcomes
+
+The client also treats a lost, late or malformed reply, and a lost connection, as an
+unknown outcome. **An unknown command is never sent again**, by client or engine, on this or
 another connection. The client reads the status instead: it closes its watch if it
-has one and registers a new one, once, for a fresh snapshot. That snapshot shows the
+has one and registers a new one, once and without delay, for a fresh snapshot. That snapshot shows the
 present state. It does not prove what became of the command, which may still take
-effect and then causes an event. A new command needs a new cause, such as a user
-action or a newly triggered automation, and that fresh snapshot.
+effect and then causes an event.
+
+After an unknown outcome the client shows the uncertainty. The next command needs that
+fresh snapshot and a **new explicit decision**:
+
+- A user action is one.
+- An automation is one only if its trigger has nothing to do with this player, such as
+  a time or a door. This needs a [change to existing wording](#existing-wording-to-change).
+- An automation is not one if it was triggered by that snapshot, by any player state or
+  availability that follows from the unknown command, or by the reconnection. That
+  would be an automatic retry.
 
 There is no idempotency key, because nothing is ever replayed. Commands from several
 clients, and from the command line, take effect in the order the player receives
@@ -243,12 +314,25 @@ lost between them. If the folder changes meanwhile, the pages do not show it: a 
 file is missing, and playing a removed one gets `not_found`. To see the change, browse
 again without a cursor.
 
-Each connection has one held list, of at most 320 KiB. It counts towards the base
-payload budget of the connection. It ends 5 minutes after its first page, when the
-connection ends, or when a browse without a cursor succeeds. Its cursors then get
-`cursor_expired`, and so does a cursor that is unknown or names another folder. The
-client drops the pages it has and may start again when the user asks. A cursor can be
-used again while it is valid and gives the same page.
+Each connection has at most one held list, of at most 320 KiB. It counts towards the
+base payload budget of 512 KiB for the connection, which two lists would exceed. It
+ends:
+
+- when a browse without a cursor is **admitted**, before any storage is read. Admitted
+  means that it passed the checks of negotiation, body and right, and was not refused
+  with `rate_limited`. So the old cursors are lost even if that browse then fails;
+- 5 minutes after its first page; or
+- when the connection ends.
+
+Its cursors then get `cursor_expired`, and so does a cursor that is unknown or names
+another folder. The client drops the pages it has and may start again when the user
+asks. A cursor can be used again while it is valid and gives the same page.
+
+**A client must fetch the pages of a folder in one serialized run:** one page after the
+other, to the last one it wants, before it browses anything else. An integration that
+serves several users or dashboards over its one connection must queue their browsing.
+Otherwise each new folder ends the cursors of the one before. A folder has at most 16
+pages.
 
 Browse uses only the codes `invalid_request`, `capability_unsupported`, `not_found`, `cursor_expired`, `rate_limited`, `unavailable`, `deadline_exceeded` and `cancelled`.
 
@@ -262,9 +346,10 @@ abandons the call, drops its late answer, and keeps counting it until it returns
   limit of four storage calls also applies.
 - Storage is never read while the engine holds an authority lock or on the render
   path, nor to answer a watch, a cursor or any command other than `play`.
-- So `pause`, `resume`, `next`, `previous`, `stop` and `seek` still reach the player.
-  To stop music while a `play` is still waiting, the client cancels that `play`, waits
-  for its reply, and then sends `stop`.
+- So [`stop`](#stop) always reaches the player at once. The other commands do too,
+  unless the client's own `play` is still waiting. Then they get `rate_limited`, until
+  that `play` is answered or cancelled.
+- A browse that was abandoned keeps no list and issues no identifiers.
 - If storage blocks the player's own thread, commands become `unknown`.
 
 A folder that takes longer to read than the request deadline cannot be browsed.
@@ -281,8 +366,8 @@ The [base bounds](README.md#bounds-and-lifecycle) apply. In addition:
 | Title | 255 UTF-8 bytes |
 | Snapshot message | 4 KiB |
 | Request deadline | `timeoutMs`, 1 to 5,000 ms; clients should use 5,000 for `play` and browse |
-| Requests in progress per connection | One browse and one command; excess gets `rate_limited` |
-| Commands handed over and unanswered per controller | One, across reconnects; excess gets `rate_limited` |
+| Requests in progress per connection | One browse, one command, one `stop` and one other; excess gets `rate_limited` |
+| Commands handed over and unanswered per controller | One, and one `stop`, across reconnects; excess gets `rate_limited` |
 | Identifiers | 4,096 per controller, for four controllers |
 | Names stored with identifiers | 2 MiB per controller |
 | Held lists | One per connection, 320 KiB, for 5 minutes |
@@ -298,7 +383,8 @@ is shown, and identifiers in a page that differ from each other and the folder's
 
 ### Player error names
 
-This table covers every error name in the player today. **Unknown** in the command
+This table covers every error name in the player today, and `track_changed`, which is
+being added for a seek that names its track instance. **Unknown** in the command
 column is the outcome. "Never" means that the name belongs to the command-line
 client, the private socket or startup, and must not reach the wire.
 
@@ -309,6 +395,7 @@ client, the private socket or startup, and must not reach the wire.
 | `shutting_down` | error `unavailable` | `unavailable` | never |
 | `not_active` | rejected `not_active` | never | never |
 | `invalid_position` | rejected `invalid_position` | never | never |
+| `track_changed` | rejected `stale_track` | never | never |
 | `nothing_playable` | rejected `nothing_playable` | never | never |
 | `library_busy` | rejected `library_busy` | `rate_limited` | never |
 | `library_io` | rejected `library_io` | `unavailable` | same name |
@@ -328,7 +415,8 @@ client, the private socket or startup, and must not reach the wire.
 | `runtime_directory_missing`, `runtime_directory_refused`, `socket_refused`, `socket_unavailable`, `user_unavailable` | never | never | never |
 
 `player_busy` stays unknown even though it can also mean that the player's queue was
-full, because the name does not tell the two apart. `player_unavailable` and
+full, because the name does not tell the two apart. It is to be split later into
+"nothing happened" and "unknown". `player_unavailable` and
 `server_io` can also follow a handover. A name that arrives where the table says
 "never", or that is new, is an engine fault: it becomes unknown for a command,
 `unavailable` for browse and `internal` in a snapshot.
@@ -392,25 +480,46 @@ had a live watch is not retried.
 - Wait 2 seconds before the first attempt, then 4, 8, 16, 32 and from then on 60. Add
   a random 0 to 50% to each delay. If the engine gave `Retry-After` or `retryAfterMs`,
   wait at least that long; add the random part to whichever is longer.
+- There is one sequence of delays, for upgrades and for watch registrations alike. An
+  upgrade with the registration that follows it is one attempt. After a failed
+  registration, the next one may use the same connection if it is still open. The
+  engine closes a connection without a watch after 60 seconds, which can be shorter
+  than the delay. That close is expected: it is no failed attempt, and neither resets
+  nor shortens the delay. A client should close the connection itself if the delay is
+  60 seconds or more.
 - Make one attempt at a time. Return to 2 seconds only after a watch has been live for
   60 seconds. The number of attempts has no limit, but their rate does.
 - Use only the same pinned origin and credential. Never fall back to cloud or HTTP.
 - After each successful upgrade, check the hello, register one watch, and replace all
   old state with its snapshot. Never replay a command, event, acknowledgement or cursor.
-- **Stop**, and wait for the user or trusted local administration, on: `401`; a
-  certificate, pin, protocol or engine instance mismatch; a missing echo;
-  `not_found`; or when the user disables the player.
+- **Stop**, and wait for the user or trusted local administration, on: `401`; a wrong
+  certificate, origin or pin; an upgrade reply or hello that breaks the base protocol;
+  a missing echo; `not_found`; or when the user disables the player.
 
-The same delays apply between watch registrations on a connection that is still open.
-A connection that never had a player watch gives no permission to reconnect. Reconnecting to
-refresh a position, or to keep a connection busy, is polling and remains forbidden.
+**A new engine instance is no reason to stop.** An engine gets a new `engineInstance`
+whenever it restarts, [even if the bearer survives](../v1/README.md#atomic-ordering-and-bounded-retries).
+If the certificate, origin and pin verify, the engine accepts the
+bearer, and only the instance in the hello differs, it is the same paired engine after
+a restart. The client then:
+
+1. discards every identifier, cursor, track instance, watch and snapshot;
+2. treats commands without a reply as unknown, and does not send them again;
+3. adopts the new instance for this pairing; and
+4. registers a watch as usual.
+
+The pin and the bearer prove the engine, not the instance. If either fails, the client
+stops and adopts nothing.
+
+A connection that never had a player watch gives no permission to reconnect.
+Reconnecting to refresh a position, or to keep a connection busy, is polling and
+remains forbidden.
 
 ### Existing wording to change
 
 These sentences are quoted from the current documents, which this change leaves alone.
-The first two conflict with the rules above. The third does not, but needs a limit.
-Until they are changed, they win and no client may reconnect by itself under this
-extension.
+All of them conflict with the rules above. They must be changed before an engine may
+echo the header. Until then they win: no client may reconnect by itself or adopt a new
+instance, and after an unknown outcome only a user action permits a new command.
 
 > [engine/lan-service.md, about line 167](../../engine/lan-service.md#native-app-wss)
 > This is not a reconnect trigger: clients must not add background reconnects, polling, or keepalive workarounds.
@@ -430,13 +539,35 @@ Home Assistant client retries only under the
 > [README.md, about line 8](README.md#authenticated-binding-before-hello)
 > On a mismatch with a previously verified known instance, close and reacquire trusted state, not a cloud fallback.
 
-Proposed: append "Automatic reconnection stops at such a mismatch."
+Proposed: "On a mismatch with a previously verified known instance, close and reacquire
+trusted state, not a cloud fallback. The one exception is a restarted engine whose
+certificate, origin, pin and bearer all verify, under the
+[local player reconnection rules](local-player.md#reconnection)."
+
+> [api/v1/README.md, about line 27](../v1/README.md#bootstrap-and-authority)
+> Older v1 receipts may omit it and remain credential-only; an instance-bound startup must not adopt its expectation from the hello it needs to check.
+
+Proposed: append "A client that already verified this pairing once may adopt the
+instance of a restarted engine under the local player reconnection rules." Link the
+last four words to the section above.
+
+> [README.md, about line 30](README.md#bounds-and-lifecycle)
+> A result already released cannot be recalled; client must drop all replies to locally cancelled IDs.
+
+Proposed: append "A negotiated extension can except an operation, as the
+[local player](local-player.md#cancelling-a-command) does for its commands."
+
+> [docs/ws-routing.md, about lines 67 to 69](../../docs/ws-routing.md#select-exactly-one-route-per-app-and-engine)
+> If unresolved, show uncertainty and require a new explicit decision, not an automatic retry.
+
+Proposed: append "For the local player, an automation whose trigger is independent of
+that player counts as an explicit decision. One triggered by the reconciling state or
+by the reconnection does not."
 
 ## Versions
 
-- All objects are closed in both directions. A client that receives an unknown field,
-  state, error name or reason treats the message as malformed. It then closes the watch
-  or, for a command, treats the outcome as unknown.
+- All objects are closed in both directions. An unknown field, state, error name or
+  reason makes a message [malformed](#malformed-messages).
 - So any new field, value or command needs a new version. A later version uses a header
   name of its own. A client can then offer both on one upgrade, and the engine echoes
   the one it chose.
@@ -456,29 +587,63 @@ The contract asks for these. They must exist before an engine may echo the heade
 - **A place to run.** The player is its own process with a private socket that
   [must not be proxied](../../docs/local-player.md#decisions) to an app. It must run
   inside the engine process that serves the paired connection.
-- **Change notification.** Player status can only be asked for. Watching needs an
-  event from the player, not a timer that reads its status.
+- **Change notification**, as [set out below](#what-the-player-must-signal).
 - **Track instance**, and a seek that compares it in the player's own thread.
 - **Identifiers, pages and held lists.** `list` takes paths, returns all entries at
   once, and sorts by bytes rather than in playing order.
 - **The local-player right**, its grant, and a choice for the operator to give it.
-- **At least two requests in progress** on one connection. The
-  [LAN service](../../engine/lan-service.md#native-app-wss) allows one today. Also a
-  `cancel` that is ignored after handover, and TCP keepalive.
+- **Four requests in progress** on one connection. The
+  [LAN service](../../engine/lan-service.md#native-app-wss) allows one today. Also the
+  rules for cancelled commands and for `stop`, and TCP keepalive.
 
 These gaps do not block the contract, but clients should know them:
 
-- `durationMs` is always null for now: the player does not learn durations.
-- Buffering, and names that were left out of a listing, are not reported.
-- The engine forgets all pairings when it restarts. A client then gets `401` and must
-  be paired again, so reconnection cannot survive an engine restart.
-- An engine accepts two app connections in total. A client that watches all day keeps
-  one of them.
+- **An automation cannot start a chosen folder yet.** Identifiers cannot be stored, and
+  version 1 has no lasting reference to a folder or favourite. A user has to browse.
+- There is no volume or mute, no artwork, and no artist, album or other tag. A track has
+  only the title from its file name.
+- `durationMs` stays null for files that state no length, such as raw AAC.
+- A stall is not shown while it lasts, and neither are names left out of a listing.
+- The engine forgets all pairings when it restarts. A client then gets `401`, stops and
+  must be paired again. Lasting pairings are separate work. They must keep the
+  local-player right too: a restored pairing without it gets `not_found`, which also
+  stops the client. Only then does reconnection survive an engine restart.
+- An engine accepts two app connections in total, and a client that watches all day
+  keeps one. More are needed before general use, as a separate change.
+
+### What the player must signal
+
+The engine needs one event that wakes it, and one count that it can read in the same
+step as the status. The event must fire when any of these changes:
+
+| Signal | Changes when |
+| --- | --- |
+| State, track title, queue, skips, error, duration, track instance | Their value changes |
+| Jump count: seek | The player accepts a seek. A refused seek does not count |
+| Jump count: pause and resume | The state really changes from `playing` to `paused` or back. A repeated pause does not count |
+| Jump count: end of a stall | Content is rendered again after more than 1 second of stall |
+
+The jump count only rises, for as long as the player runs. It may be several counts, if
+all of them are read in the same step. It is needed because the state after a pause and
+a resume equals the state before.
+
+**Stall** is the time, while the state is `playing`, in which the player renders no
+content because it waits for a file, for the decoder, or for an output that takes
+nothing for more than 1 second. The ordinary wait for a full output buffer is not a
+stall. Time before the first content of a playback, or after a seek or resume, counts;
+time while paused does not. Shorter stalls add up: the player keeps the sum since the
+jump count last rose or a track instance began, and raises the count when content is
+next rendered with a sum over 1 second. So an estimate stays within about 1 second
+once content advances. This must not add work for each audio block beyond comparing a
+time, and must not wake anyone during the stall.
+
+Player work in progress signals the first two rows. It does not yet count a pause and
+resume, or the end of a stall.
 
 ## Verification
 
 The [app-wire tests](tests/check) check the schema, every example, message sizes, the
-rules that the schema cannot express, and that the table of error names matches the
-player's source. They run no engine, socket, player or storage. An implementation must
+rules that the schema cannot express, and the whole table of error names, also against
+the player's source. They run no engine, socket, player or storage. An implementation must
 separately prove handover, revocation races, hung storage, vanished clients and
 reconnection with real connections.

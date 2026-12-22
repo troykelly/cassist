@@ -21,8 +21,77 @@ OPERATIONS = {'watchRequest': 'localplayer.watch', 'commandRequest': 'localplaye
 WATCH_ENVELOPES = {'watchEvent', 'watchEnd', 'watchAck', 'watchClose'}
 
 
+UNKNOWN = '**unknown**'
+NEVER = ('never', 'never', 'never')
+SAME = 'same name'
+# Command, browse and snapshot, for each error name of the player.
+OUTCOMES = {
+    'player_busy': (UNKNOWN, '`unavailable`', 'never'),
+    'timed_out': (UNKNOWN, '`unavailable`', 'never'),
+    'player_unavailable': (UNKNOWN, '`unavailable`', 'never'),
+    'server_io': (UNKNOWN, '`unavailable`', 'never'),
+    'internal': (UNKNOWN, '`unavailable`', SAME),
+    'shutting_down': ('error `unavailable`', '`unavailable`', 'never'),
+    'not_active': ('rejected `not_active`', 'never', 'never'),
+    'invalid_position': ('rejected `invalid_position`', 'never', 'never'),
+    'track_changed': ('rejected `stale_track`', 'never', 'never'),
+    'nothing_playable': ('rejected `nothing_playable`', 'never', 'never'),
+    'library_busy': ('rejected `library_busy`', '`rate_limited`', 'never'),
+    'library_io': ('rejected `library_io`', '`unavailable`', SAME),
+    'not_found': ('rejected `not_found`', '`not_found`', SAME),
+    'path_refused': ('rejected `not_found`', '`not_found`', SAME),
+    'permission_denied': ('rejected `permission_denied`', '`not_found`', SAME),
+    'not_a_regular_file': ('rejected `not_a_regular_file`', '`not_found`', SAME),
+    'unsupported_type': ('rejected `unsupported_type`', '`not_found`', SAME),
+    'unsupported_kernel': ('rejected `unsupported_kernel`', '`unavailable`', SAME),
+    'list_truncated': ('never', 'no error; sets `truncated`', 'never'),
+    **dict.fromkeys(('decoder_failed', 'decoder_unavailable', 'output_failed', 'output_unavailable'),
+                    ('never', 'never', SAME)),
+    **dict.fromkeys((
+        'malformed_request', 'request_too_large', 'request_timed_out', 'invalid_arguments',
+        'invalid_response', 'client_io', 'busy', 'not_running', 'wrong_user', 'already_running',
+        'library_unavailable', 'unsupported_device', 'shutdown_incomplete',
+        'runtime_directory_missing', 'runtime_directory_refused', 'socket_refused',
+        'socket_unavailable', 'user_unavailable'), NEVER),
+}
+
+
 def validate(name, value):
     Draft202012Validator({**DOC, '$ref': f'#/$defs/{name}'}, registry=REGISTRY).validate(value)
+
+
+def body_of(name, frame):
+    return frame if name in WATCH_ENVELOPES else frame['body']
+
+
+def refusals(name, value):
+    """Names each schema rule that refuses a value, with the place it refuses.
+
+    Of a `oneOf`, only the branch that the value means counts: the one that has
+    its `kind` or `outcome`, or that is not null.
+    """
+    def named(error):
+        if error.validator != 'oneOf':
+            place = '.'.join(map(str, error.absolute_path)) or 'body'
+            detail = ''
+            if error.validator == 'required':
+                detail = ' ' + re.match(r"'(\w+)' is a required", error.message)[1]
+            return {f'{error.validator}{detail} at {place}'}
+        branches = {}
+        for inner in error.context:
+            branches.setdefault(inner.schema_path[0], []).append(inner)
+        meant = [set().union(*map(named, inner)) for inner in branches.values()
+                 if not any(is_other(error, one) for one in inner)]
+        return set.intersection(*meant) if meant else {
+            f"oneOf at {'.'.join(map(str, error.absolute_path)) or 'body'}"}
+
+    def is_other(parent, inner):
+        place = list(inner.absolute_path)[len(parent.absolute_path):]
+        return (inner.validator == 'type' and not place and inner.validator_value == 'null'
+                or inner.validator in ('const', 'enum') and place in (['kind'], ['outcome']))
+
+    errors = Draft202012Validator({**DOC, '$ref': f'#/$defs/{name}'}, registry=REGISTRY).iter_errors(value)
+    return set().union(*map(named, errors))
 
 
 def meaning(name, value):
@@ -97,6 +166,46 @@ class LocalPlayer(unittest.TestCase):
                         parse(json.dumps(case['frame']).encode(), server=group['sender'] == 'engine')
                     with self.assertRaises(ValidationError):
                         receive(name, case['frame'])
+                    # Exactly this rule, so that no example is refused by accident.
+                    self.assertEqual(refusals(name, body_of(name, case['frame'])), {case['rule']})
+
+    def test_every_required_field_is_required(self):
+        optional = {('browseRequest', 'id'), ('browseRequest', 'cursor')}
+        tried = set()
+
+        def walk(name, whole, node, path):
+            if isinstance(node, list):
+                for index, item in enumerate(node):
+                    walk(name, whole, item, [*path, index])
+            if not isinstance(node, dict):
+                return
+            for key in list(node):
+                if (name, key) not in optional:
+                    kept = dict(node)
+                    del node[key]
+                    place = '.'.join(map(str, path)) or 'body'
+                    with self.subTest(name=name, place=place, key=key):
+                        self.assertEqual(refusals(name, whole), {f'required {key} at {place}'})
+                    tried.add((frozenset(kept), key))
+                    node.clear()
+                    node.update(kept)
+                walk(name, whole, node[key], [*path, key])
+
+        for name, group in EXAMPLES.items():
+            for case in copy.deepcopy(group['valid']):
+                body = body_of(name, case['frame'])
+                walk(name, body, body, [])
+
+        def required(node):
+            if isinstance(node, list):
+                for item in node:
+                    yield from required(item)
+            elif isinstance(node, dict):
+                if node.get('type') == 'object' and 'properties' in node:
+                    yield from ((frozenset(node['properties']), key) for key in node['required'])
+                for item in node.values():
+                    yield from required(item)
+        self.assertEqual(set(required(DOC['$defs'])) - tried, set())
 
     def test_every_object_is_closed_and_every_value_bounded(self):
         def walk(node, path):
@@ -179,31 +288,27 @@ class LocalPlayer(unittest.TestCase):
             if path.name != 'tests.rs':
                 source = path.read_text().split('mod tests {')[0]
                 used |= set(re.findall(r'"([a-z]+(?:_[a-z]+)+|busy|internal)"', source))
-        rows = table('### Player error names')
-        mapped = [name for row in rows for name in re.findall(r'`(\w+)`', row[0])]
-        self.assertEqual(sorted(mapped), sorted(used))
-        self.assertTrue({'player_busy', 'timed_out', 'decoder_failed'} <= used)
+        stated = {}
+        for names, *outcome in table('### Player error names'):
+            for name in re.findall(r'`(\w+)`', names):
+                self.assertNotIn(name, stated)
+                stated[name] = tuple(outcome)
+        self.assertEqual(stated, OUTCOMES)
+        # A name still being added to the player may be mapped before it exists.
+        self.assertEqual(used - set(stated), set())
+        self.assertLessEqual(set(stated) - used, {'track_changed'})
 
         reasons = set(DOC['$defs']['commandResult']['oneOf'][1]['properties']['reason']['enum'])
+        self.assertEqual({command.split('`')[1] for command, _, _ in stated.values()
+                          if command.startswith('rejected')}, reasons)
+        self.assertEqual({row[0] for row in table('The fixed reasons are:\n')} -
+                         {'`not_a_regular_file`, `unsupported_type`'},
+                         {f'`{reason}`' for reason in reasons - {'not_a_regular_file', 'unsupported_type'}})
+        self.assertEqual({name for name, outcome in stated.items() if outcome[2] == 'same name'},
+                         set(DOC['$defs']['playbackError']['enum']))
         codes = set(re.findall(r'`(\w+)`', TEXT.split('Browse uses only the codes ')[1].split('.')[0]))
-        stated = {}
-        for name_cell, command, browse, snapshot in rows:
-            for name in re.findall(r'`(\w+)`', name_cell):
-                stated[name] = (command, browse, snapshot)
-                rejected = re.match(r'rejected `(\w+)`', command)
-                if rejected:
-                    self.assertIn(rejected[1], reasons, name)
-                error = re.match(r'`(\w+)`', browse)
-                if error:
-                    self.assertIn(error[1], codes, name)
-                self.assertEqual(snapshot == 'same name',
-                                 name in DOC['$defs']['playbackError']['enum'], name)
-        for name in ('player_busy', 'timed_out'):
-            self.assertEqual(stated[name][0], '**unknown**')
-        # Every reason has a source: a player name, or the track check itself.
-        self.assertEqual(reasons, {'stale_track'} | {
-            found[1] for command, _, _ in stated.values()
-            if (found := re.match(r'rejected `(\w+)`', command))})
+        self.assertLessEqual({browse.strip('`') for _, browse, _ in stated.values()
+                              if browse.startswith('`')}, codes)
 
     def test_documented_limits_match_the_schema(self):
         defs = DOC['$defs']
