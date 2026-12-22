@@ -245,6 +245,8 @@ It does **not** protect against
   service until the service restarts;
 - faults in Linux or systemd.
 
+A crash of the player writes no core file, because its memory could hold secrets.
+
 What this rests on: the settings and the check were run with systemd 257, on a test
 system without control groups, a sound card or a sound server. Systemd 252, as in
 Debian 12, should behave the same according to its source, but nobody has run it.

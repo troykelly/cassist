@@ -1389,8 +1389,8 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertTrue(os.access(self.home, os.W_OK))  # So a refusal below comes from the check.
 
         def check(root='/proc', library='/proc', mount='/proc', ffmpeg=good, aplay=good, home='/proc',
-                  run=str(self.world / 'run'), sound='pulse pipewire-0'):
-            script = private_install.CHECK
+                  run=str(self.world / 'run'), sound='pulse pipewire-0', core=0):
+            script = f'ulimit -c {core}; {private_install.CHECK}'
             for real, stand_in, times in (
                     ('/proc/self/status', status, 2), ('/proc/self/net/unix', sockets, 2),
                     ('/proc/self/mountinfo', mounts, 1), ('/proc/self/uid_map', users, 1),
@@ -1452,6 +1452,7 @@ class PrivateInstallTest(unittest.TestCase):
         sockets.write_text('Num RefCount Protocol Flags Type St Inode Path\n')
         self.assertEqual(check(ffmpeg=bad), 73)
         self.assertEqual(check(aplay=bad), 74)
+        self.assertEqual(check(core='-S 0'), 91)  # The hard limit counts: the player could raise the other.
         self.assertEqual(check(sound='pulse'), 77)  # What this device does not need must not be there.
         for name in ('pulse', 'pipewire-0'):
             (self.world / 'run' / name).rmdir()
@@ -1777,13 +1778,14 @@ class PrivateInstallTest(unittest.TestCase):
                 self.assertIn('Nothing to do', '\n'.join(self.install(allow_sound_server=True).output))
 
     def player_runs(self, status='NoNewPrivs:\t1\nSeccomp:\t2\n', users='1000 1000 1\n', network='own', root='ro',
-                    bare=()):
+                    bare=(), core='0                    0                    bytes'):
         """What /proc says of the running stub player."""
         process = self.state / 'proc' / (self.state / 'pid').read_text().strip()
         shutil.rmtree(process, ignore_errors=True)
         (process / 'ns').mkdir(parents=True)
         (process / 'status').write_text(status)
         (process / 'uid_map').write_text(users)
+        (process / 'limits').write_text(f'Limit  Soft Limit  Hard Limit  Units\nMax core file size        {core}\n')
         if network == 'own':
             (process / 'ns/net').touch()
         else:
@@ -1806,6 +1808,7 @@ class PrivateInstallTest(unittest.TestCase):
         for name, how in (('NoNewPrivileges', {'status': 'NoNewPrivs:\t0\nSeccomp:\t2\n'}),
                           ('SystemCallFilter', {'status': 'NoNewPrivs:\t1\nSeccomp:\t0\n'}),
                           ('PrivateUsers', {'users': '0 0 4294967295\n'}), ('PrivateNetwork', {'network': 'outside'}),
+                          ('LimitCORE', {'core': '0                    unlimited            bytes'}),
                           ('ProtectSystem', {'root': 'rw'}), ('TemporaryFileSystem', {'bare': ('/dev',)})):
             self.player_runs(**how)
             with self.subTest(name):
@@ -3347,7 +3350,7 @@ class RealProtectionTest(unittest.TestCase):
                  ('PrivateNetwork', 'yes'): ['private-network=yes'],
                  ('RestrictAddressFamilies', 'AF_UNIX'): ['address-families=1', 'address-families-allow-list=yes'],
                  ('SystemCallArchitectures', 'native'): ['syscall-archs=0'],
-                 ('SystemCallErrorNumber', 'EPERM'): ['syscall-errno=1'],
+                 ('SystemCallErrorNumber', 'EPERM'): ['syscall-errno=1'], ('LimitCORE', '0'): ['limit-CORE=0'],
                  ('RuntimeDirectory', 'cassist'): ['directories-RuntimeDirectory=0700 cassist:no:no']}
         elsewhere = {'Type', 'ExecStart', 'Restart', 'RestartSec', 'TimeoutStartSec', 'TimeoutStopSec',
                      'KillMode', 'RuntimeDirectoryMode', 'TasksMax'}  # For the manager, or used above.
@@ -3429,6 +3432,7 @@ class RealProtectionTest(unittest.TestCase):
                 ('TemporaryFileSystem', '/run', 82), ('TemporaryFileSystem', '/dev:', 81),
                 ('RestrictAddressFamilies', '', 86), ('RestrictNamespaces', '', 87),
                 ('LockPersonality', '', 71), ('RestrictSUIDSGID', '', 85),
+                ('LimitCORE', '', 91),
                 ('SystemCallFilter', '~io_uring', 75), ('SystemCallFilter', '~shmget', 88)):
             with self.subTest(name=name, start=start):
                 self.assertEqual(self.start(change=without_line(name, start))[0], code)

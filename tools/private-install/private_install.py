@@ -67,6 +67,9 @@ IO_URING = ('io_uring_setup', 'io_uring_enter', 'io_uring_register')
 # would need them, and it is refused.
 IPC = ('shmget', 'shmat', 'shmdt', 'shmctl', 'semget', 'semop', 'semtimedop', 'semctl', 'msgget', 'msgsnd', 'msgrcv',
        'msgctl', 'mq_open', 'mq_unlink', 'mq_timedsend', 'mq_timedreceive', 'mq_notify', 'mq_getsetattr')
+# LimitCORE keeps the player's memory, which can hold the key for network control, out
+# of core files. It does not stop a crash handler that the kernel pipes dumps to; the
+# player itself prevents those once it has a key.
 # The service's protection, except the lines for its music folder and its sound. The
 # order matters: the first SystemCallFilter line decides that only listed calls are
 # allowed, and the others take some away. The other way round, everything else would
@@ -84,6 +87,7 @@ SANDBOX = ('NoNewPrivileges=yes', 'PrivateUsers=yes', 'ProtectSystem=strict', 'P
            'TemporaryFileSystem=/dev:mode=0755,ro', 'TemporaryFileSystem=/dev/shm:mode=0700',
            'BindPaths=/dev/null /dev/zero /dev/full /dev/random /dev/urandom',
            'LockPersonality=yes', 'RestrictSUIDSGID=yes', 'RestrictNamespaces=yes', 'RestrictAddressFamilies=AF_UNIX',
+           'LimitCORE=0',
            'SystemCallArchitectures=native', 'SystemCallFilter=@system-service',
            'SystemCallFilter=~' + ' '.join(IO_URING), 'SystemCallFilter=~' + ' '.join(IPC),
            'SystemCallErrorNumber=EPERM')
@@ -105,14 +109,14 @@ RELIED_ON = {
         'RestrictNamespaces', 'RuntimeDirectoryPreserve')},
     'TemporaryFileSystem': (),  # See in_place().
     'ProtectSystem': ('strict',), 'ProtectHome': ('read-only', 'yes', 'tmpfs'),
-    'RestrictAddressFamilies': ('AF_UNIX',), 'KillMode': ('control-group', 'mixed')}
+    'LimitCORE': ('0',), 'RestrictAddressFamilies': ('AF_UNIX',), 'KillMode': ('control-group', 'mixed')}
 HIDDEN = ('/tmp', '/var/tmp', '/run', '/dev', '/dev/shm')  # With %t, the folders that are empty for the service.
 # Settings in other files that cannot weaken the protection. Anything not known
 # here is reported as unconfirmed, never as safe.
 HARMLESS = {'Description', 'Documentation', 'StartLimitIntervalSec', 'StartLimitInterval', 'StartLimitBurst',
             'TimeoutSec', 'TimeoutStartSec', 'TimeoutStopSec', 'TimeoutAbortSec', 'TimeoutStopFailureMode',
             'RestartSec', 'Nice', 'OOMScoreAdjust', 'CPUWeight', 'CPUQuota', 'IOWeight', 'MemoryHigh', 'MemoryMax',
-            'MemoryLimit', 'TasksMax', 'LimitCORE', 'LimitNOFILE', 'SyslogIdentifier'}
+            'MemoryLimit', 'TasksMax', 'LimitNOFILE', 'SyslogIdentifier'}
 OLD_NAMES = {'ReadWriteDirectories': 'ReadWritePaths', 'ReadOnlyDirectories': 'ReadOnlyPaths'}
 CLEARING_REMOVES = {'ReadOnlyPaths', 'ExecStart', 'SystemCallFilter', 'SystemCallArchitectures'}
 # Groups that bring denied calls back when another file allows them again.
@@ -170,6 +174,7 @@ CHECK = '; '.join((
     'grep -q "^Num" /proc/self/net/unix && ! grep -q " [/@]" /proc/self/net/unix || exit 79',
     'grep -Eq "^[0-9]+ [0-9]+ [^ ]+ [^ ]+ / ro[, ]" /proc/self/mountinfo || exit 83',
     'read -r a b c < /proc/self/uid_map && [ "$c" = 1 ] || exit 84',
+    '[ "$(ulimit -Hc)" = 0 ] || exit 91',
     'grep -q "^NoNewPrivs:.*1$" /proc/self/status || exit 85',
     'grep -q "^Seccomp:.*2$" /proc/self/status || exit 71',
     'timeout -k 1 15 python3 -I -S -c "$7" >/dev/null 2>&1; c=$?; '
@@ -208,6 +213,7 @@ CHECK_FAILURES = {
     88: 'the service could reach other programs through shared memory',
     89: 'its protection could not be tested, because python3 is missing or does not work there',
     90: 'the service lacks devices that every program needs, such as /dev/null',
+    91: 'a crash of the player could write its memory to disk',
     126: 'the player or another program of the service cannot be run (exit {})',
     127: 'the player or another program of the service is missing (exit {})',
     203: 'the service could not run its program (exit {})',
@@ -219,7 +225,7 @@ CHECK_FAILURES = {
     230: 'systemd could not lock the execution domain of the service (exit {})',
     232: 'systemd could not limit the network access of the service (exit {})',
     233: 'systemd could not prepare the runtime folder (exit {})'}
-NOT_PROTECTED = {70, 71, 75, 76, 77, 78, 79, *range(81, 91), 217, 225, 226, 227, 228, 230, 232}
+NOT_PROTECTED = {70, 71, 75, 76, 77, 78, 79, *range(81, 92), 217, 225, 226, 227, 228, 230, 232}
 NEED_NAMESPACES = {70, 76, 77, 78, 79, 81, 82, 83, 84, 217, 225, 226}  # Perhaps user namespaces are not allowed.
 # The player's answers that prove neither health nor failure.
 BUSY = {'player_busy', 'library_busy', 'busy', 'timed_out', 'request_timed_out'}
@@ -1792,6 +1798,7 @@ class Installer:
             status = dict(line.split(':', 1) for line in (process / 'status').read_text().splitlines() if ':' in line)
             users = (process / 'uid_map').read_text().split()
             network = os.stat(process / 'ns/net').st_ino == os.stat('/proc/self/ns/net').st_ino
+            limits = (process / 'limits').read_text()
             rows = [line.split(' ') for line in (process / 'mountinfo').read_text().splitlines()]
             mounts = {row[4]: (row[5].split(','), row[row.index('-') + 1]) for row in rows}  # The last one shows.
         except (OSError, ValueError, IndexError):
@@ -1800,6 +1807,7 @@ class Installer:
         weak = [name for name, missing in (
             ('NoNewPrivileges', status.get('NoNewPrivs', '').strip() != '1'),
             ('SystemCallFilter', status.get('Seccomp', '').strip() != '2'),
+            ('LimitCORE', not re.search(r'^Max core file size +0 +0 ', limits, re.M)),
             ('PrivateUsers', users[2:3] != ['1']), ('PrivateNetwork', network),
             ('ProtectSystem', 'ro' not in mounts.get('/', ([], ''))[0]),
             ('TemporaryFileSystem', any(mounts.get(path, ([], ''))[1] != 'tmpfs' for path in (*HIDDEN, run))))
