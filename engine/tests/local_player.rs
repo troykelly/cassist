@@ -762,6 +762,36 @@ fn skips_files_that_change_before_their_turn() {
 }
 
 #[test]
+fn refuses_a_folder_replaced_by_a_symlink_between_files() {
+    let fixture = Fixture::started();
+    for index in 1..=3 {
+        fixture.track(&format!("album/{index}.flac"), LONG);
+    }
+    fixture.accept(&["play", "album"]);
+    fixture.wait_for_signal();
+
+    // The same playable files, now reached through a link out of the library.
+    let album = fixture.path("library/album");
+    fs::rename(&album, fixture.path("outside")).unwrap();
+    symlink(fixture.path("outside"), &album).unwrap();
+    fixture.accept(&["next"]);
+    fixture.wait("end of folder", |fixture| {
+        fixture.status()["state"] == "stopped"
+    });
+    let mut expected = stopped();
+    expected["skippedTracks"] = json!(2);
+    expected["lastSkipped"] = json!({
+        "track": "album/3.flac",
+        "error": "path_refused",
+    });
+    assert_eq!(fixture.status(), expected);
+    assert_eq!(fixture.lines("ffmpeg.log").len(), 1);
+    let runs = fixture.runs(0);
+    assert_eq!((runs.len(), runs[0].start), (1, 0), "{runs:?}");
+    fixture.refuse(&["play", "album"], "path_refused");
+}
+
+#[test]
 fn reports_a_truncated_folder() {
     let fixture = Fixture::started();
     for index in 0..1_025 {

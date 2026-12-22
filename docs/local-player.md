@@ -97,7 +97,8 @@ Some trouble ends the queue as `failed` instead of skipping through it:
 - A decoder stall, as defined under [Failures](#failures), in a file that has
   produced audio since `play`, `next`, `previous` or the queue started it. A seek
   does not start it again. `status` keeps the file and position, so it can be played
-  again.
+  again. So one damaged file that hangs `ffmpeg` after some audio ends the whole
+  album.
 - A second decoder stall with no audio since the first. The first is skipped like any
   bad file, because one damaged file can stall `ffmpeg`. Two in a row suggest storage
   that hangs. Files skipped for other reasons, `next` and `previous` do not count as

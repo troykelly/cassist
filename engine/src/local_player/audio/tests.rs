@@ -1008,6 +1008,65 @@ fn bad_tracks_are_skipped_and_reported() {
 }
 
 #[test]
+fn a_search_backwards_turns_round_at_the_start() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    let album = rig.album(&[Some(0), None, Some(0), Some(480_000)]);
+    player.play_folder(album).unwrap();
+    speaker.expect(0..5_000);
+    assert_at(&player, 4, 4);
+    assert_eq!(rig.started("decoders").len(), 3);
+    player.previous().unwrap();
+    speaker.seek(5_000, 0);
+    speaker.expect(1..5_000);
+    assert_at(&player, 4, 4);
+    // The third file, the first, then onwards: the third again and the last.
+    // The missing one is tried both ways, but never has a decoder.
+    assert_eq!(rig.started("decoders").len(), 3 + 4);
+    let status = player.status();
+    assert_eq!((status.state, status.skipped), (State::Playing, 3));
+    let last = Some(("album/2".to_owned(), "decoder_failed"));
+    assert_eq!(status.last_skipped, last);
+}
+
+/// The output cannot finish, because nobody reads the last of the folder.
+#[test]
+fn moves_still_work_while_the_last_audio_drains() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    for forwards in [true, false] {
+        let _ = fs::remove_file(rig.0.join("decoders"));
+        let mut speaker = Speaker::open(&rig);
+        // More than the FIFO holds, but no more than the pipes together.
+        let album = rig.album(&[Some(1_000), Some(17_000)]);
+        player.play_folder(album).unwrap();
+        // The last decoder is reaped in the same step that starts the drain.
+        Stuck::wait("not draining", || {
+            rig.started("decoders").len() == 2 && rig.alive("decoders") == 0
+        });
+        assert_at(&player, 2, 2);
+        assert_eq!(rig.alive("outputs"), 1);
+        if forwards {
+            player.next().unwrap();
+            let status = player.status();
+            assert_eq!((status.state, status.track), (State::Stopped, None));
+            assert_eq!(status.queue, None);
+        } else {
+            player.previous().unwrap();
+            assert_eq!(player.status().state, State::Playing);
+            let heard = speaker.until(&player, State::Stopped);
+            // What had left the old output, then the whole folder again.
+            let folder = || (0..1_000).chain(0..17_000);
+            let before = heard.len() - folder().count();
+            assert_heard(&heard[..before], folder().take(before), "before");
+            assert_heard(&heard[before..], folder(), "again");
+        }
+        rig.assert_no_children();
+    }
+}
+
+#[test]
 fn a_folder_of_bad_tracks_fails_after_trying_each_once() {
     let rig = Rig::new();
     let player = rig.player(STEADY);
@@ -1279,6 +1338,28 @@ fn a_few_stuck_opens_do_not_block_other_folders() {
     player.play_folder(rig.album(&[Some(5_000)])).unwrap();
     let heard = speaker.until(&player, State::Stopped);
     assert_heard(&heard, 0..5_000, "released");
+}
+
+#[test]
+fn a_position_for_a_file_that_does_not_open_is_not_kept() {
+    let rig = Rig::new();
+    let stuck = Stuck::new(&rig);
+    let opener = Arc::clone(&stuck.opener);
+    let player = Player::start_with(rig.config("default"), opener, STEADY).unwrap();
+    let mut speaker = Speaker::open(&rig);
+    let mut album = rig.album(&[None, Some(5_000)]);
+    album.names[0] = "0.stuck".into();
+    player.play_folder(album).unwrap();
+    Stuck::wait("not opened", || stuck.entered.load(Ordering::Relaxed) == 1);
+    player.seek(50).unwrap();
+    assert_eq!(player.status().rendered_position_ms, 50);
+    stuck.release();
+    // The next file starts at its beginning.
+    let heard = speaker.until(&player, State::Stopped);
+    assert_heard(&heard, 0..5_000, "next file");
+    let status = player.status();
+    let last = Some(("album/0.stuck".to_owned(), "not_found"));
+    assert_eq!((status.skipped, status.last_skipped), (1, last));
 }
 
 #[test]
