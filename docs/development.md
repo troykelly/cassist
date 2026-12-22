@@ -268,6 +268,9 @@ It also runs the tests of the [local player](home-assistant.md):
 | `test_player_wire.py`, `test_player_link.py` | 9, 48 | The connection, against a fake engine made from the contract's examples |
 | `test_texts.py` | 7 | One text for each outcome, all from `strings.json` |
 | `test_media_player.py`, `test_sensor.py` | 23, 6 | The entities on a real Core, over a synthetic runtime |
+| `test_guard.py`, `test_runtime.py`, `test_repairs.py` | 12, 39, 13 | Reconnecting, the quiet minute, repairs and the reminder, with a clock that only the test moves |
+| `test_storage.py`, `test_config_flow.py` | 26, 33 | The pairing file and the pairing window |
+| `test_end_to_end.py` | 9 | All parts together on a real Core, from pairing to removal, against the fake engine |
 | `test_plugin_setup.py` | 1 | Core loads the real manifest and platforms. Plugin profile only |
 
 `bin/ha-client-check` names every test file with its smallest number of tests.

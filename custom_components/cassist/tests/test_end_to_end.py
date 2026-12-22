@@ -1,0 +1,337 @@
+"""The whole integration on a real Core, against the fake engine.
+
+Core's own loader, flows, repairs, registries and storage run here, with the
+real manifest. Nothing between our modules is replaced; only the runtime's
+clock is moved by the test. The engine is still the fake one, so this proves
+nothing about the real engine, a browser or the frontend.
+"""
+
+import asyncio
+import base64
+import json
+import logging
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from homeassistant import bootstrap, loader
+from homeassistant.auth import auth_manager_from_config
+from homeassistant.config_entries import (
+    SOURCE_RECONFIGURE,
+    SOURCE_USER,
+    ConfigEntries,
+    ConfigEntryState,
+)
+from homeassistant.core import Context, HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.setup import async_setup_component
+
+from custom_components.cassist import runtime
+from custom_components.cassist.const import DOMAIN
+from custom_components.cassist.tests.fake_engine import FakeEngine
+from custom_components.cassist.tests.runtime_fixture import DAY, FakeTime
+
+PLAYER = "media_player.cassist_player"
+STATUS = "sensor.cassist_player_status"
+APPROVAL = "sensor.cassist_player_approval_ends"
+
+
+class EndToEndTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.config = self.enterContext(tempfile.TemporaryDirectory())
+        self.engine = await self.enterAsyncContext(FakeEngine())
+        self.codes = []
+        self.logged = []
+        handler = logging.Handler()
+        handler.emit = lambda record: self.logged.append(handler.format(record))
+        logger = logging.getLogger(f"custom_components.{DOMAIN}")
+        level = logger.level
+        logger.addHandler(handler)
+        logger.setLevel(logging.DEBUG)
+        self.addCleanup(logger.setLevel, level)
+        self.addCleanup(logger.removeHandler, handler)
+        real = runtime.Surroundings
+        self.enterContext(patch.object(runtime, "Surroundings", lambda *_: real(
+            lambda: self.time.now, self.time.call_later, lambda: self.time.wall, lambda: 0.0)))
+        self.hass = None
+        self.addAsyncCleanup(self.stop)
+        await self.boot()
+
+    # Home Assistant
+
+    async def boot(self):
+        """Start Core on the same directory, without its web server."""
+        self.time = FakeTime()
+        self.time.wall = time.time()
+        self.hass = hass = HomeAssistant(self.config)
+        hass.config.skip_pip = True
+        loader.async_setup(hass)
+        hass.config_entries = ConfigEntries(hass, {})
+        await bootstrap.async_load_base_functionality(hass)
+        hass.auth = await auth_manager_from_config(hass, [], [])
+        self.assertTrue(await async_setup_component(hass, "repairs", {}))
+        self.assertTrue(await async_setup_component(hass, DOMAIN, {}))
+        # The same person before and after a restart; the first one is the owner.
+        self.person = (await hass.auth.async_get_owner()
+                       or await hass.auth.async_create_user("Synthetic person"))
+
+    async def stop(self):
+        if self.hass is not None:
+            hass, self.hass = self.hass, None
+            await hass.async_stop(force=True)
+            await self.engine.until(lambda: self.engine.connections == 0)
+
+    async def restart(self):
+        await self.stop()
+        await self.boot()
+
+    async def until(self, condition):
+        """Wait for loopback work, never for time to pass."""
+        async with asyncio.timeout(5):
+            while not condition():
+                await asyncio.sleep(0)
+
+    def state(self, entity_id=PLAYER):
+        return state.state if (state := self.hass.states.get(entity_id)) else None
+
+    async def shows(self, status):
+        await self.until(lambda: self.state(STATUS) == status)
+
+    def stored(self):
+        path = Path(self.config, ".storage", "cassist.pairings")
+        return json.loads(path.read_text(encoding="utf-8"))["data"]
+
+    def issues(self):
+        return {issue.translation_key: issue for issue in ir.async_get(self.hass).issues.values()
+                if issue.domain == DOMAIN and issue.active}
+
+    # The pairing window
+
+    async def start_flow(self, entry=None):
+        context = {"source": SOURCE_USER} if entry is None else {
+            "source": SOURCE_RECONFIGURE, "entry_id": entry.entry_id}
+        return await self.hass.config_entries.flow.async_init(DOMAIN, context=context)
+
+    async def submit(self, flow_id):
+        """Fill in the form, and follow the progress like the frontend."""
+        flows = self.hass.config_entries.flow
+        self.codes.append(self.engine.code())
+        result = await flows.async_configure(
+            flow_id, {"address": self.engine.origin, "code": self.codes[-1]})
+        if result["type"] is FlowResultType.SHOW_PROGRESS:
+            await self.hass.async_block_till_done()
+            result = await flows.async_configure(flow_id)
+        await self.hass.async_block_till_done()
+        return result
+
+    async def pair(self):
+        form = await self.start_flow()
+        self.assertEqual(form["step_id"], "user")
+        result = await self.submit(form["flow_id"])
+        self.assertIs(result["type"], FlowResultType.CREATE_ENTRY)
+        await self.shows("working")
+        return result["result"]
+
+    async def fix(self, kind):
+        """Open a repair and select its button."""
+        data = self.hass.data["repairs"]
+        flows = data["flow_manager"] if isinstance(data, dict) else data.flow_manager
+        form = await flows.async_init(DOMAIN, context={"issue_id": self.issues()[kind].issue_id})
+        self.assertEqual(form["step_id"], "confirm")
+        result = await flows.async_configure(form["flow_id"], {})
+        await self.hass.async_block_till_done()
+        return result
+
+    # The player
+
+    async def call(self, service, *, person=True, response=False, **data):
+        context = Context(user_id=self.person.id) if person else Context()
+        return await self.hass.services.async_call(
+            "media_player", service, {"entity_id": PLAYER, **data}, blocking=True,
+            context=context, return_response=response)
+
+    async def refused(self, key, service, **options):
+        with self.assertRaises(HomeAssistantError) as failure:
+            await self.call(service, **options)
+        self.assertEqual(failure.exception.translation_key, key)
+
+    def sent(self):
+        return [command["kind"] for command in self.engine.commands]
+
+    async def block(self):
+        """One command without a confirmed outcome."""
+        self.engine.answer({"outcome": "unknown"})
+        await self.refused("command_unconfirmed", "media_next_track")
+        await self.engine.settled()
+        await self.shows("unconfirmed")
+
+    async def play(self):
+        await self.engine.publish(
+            self.engine.example("watchEvent", "A bad file was skipped")["snapshot"])
+        await self.engine.settled()
+        await self.until(lambda: self.state() == "playing")
+
+    # Tests
+
+    async def test_pair_browse_and_play(self):
+        entry = await self.pair()
+        self.assertEqual(entry.unique_id, self.engine.pin)
+        self.assertEqual(self.state(), "idle")
+        root = (await self.call("browse_media", response=True))[PLAYER].as_dict()
+        self.assertEqual(root["title"], "Music on this player")
+        track = root["children"][-1]
+        self.assertEqual(track["title"], "02 Synthetic tone")
+        choice = {"media_content_id": track["media_content_id"], "media_content_type": "music"}
+        await self.refused("automation_cannot_choose", "play_media", person=False, **choice)
+        self.assertEqual(self.sent(), [])
+        await self.call("play_media", **choice)
+        self.assertEqual(self.engine.commands, [{"kind": "play", "id": "U" * 21 + "A"}])
+        await self.play()
+        await self.shows("skipped")
+
+        # Only the pairing file holds the token, and nothing holds the code.
+        await self.stop()
+        grant = json.loads(base64.urlsafe_b64decode(self.codes[0] + "=="))["grant"]
+        token, = self.engine._tokens
+        for path in Path(self.config).rglob("*"):
+            if path.is_file():
+                text = path.read_text(encoding="utf-8", errors="replace")
+                self.assertFalse(grant in text or self.codes[0] in text, path.name)
+                self.assertEqual(token in text, path.name == "cassist.pairings", path.name)
+        for secret in (grant, token, self.codes[0], self.engine.pin, self.engine.origin,
+                       "Synthetic tone", "U" * 21):
+            self.assertNotIn(secret, "\n".join(self.logged))
+
+    async def test_unknown_outcome_until_a_person_stops(self):
+        await self.pair()
+        await self.play()
+        await self.block()
+        self.assertEqual(self.state(), "playing")
+        for service in ("media_pause", "media_stop"):
+            await self.refused("automation_refused", service, person=False)
+        await self.call("media_stop")
+        await self.shows("skipped")
+        await self.call("media_pause", person=False)
+        self.assertEqual(self.sent(), ["next", "stop", "pause"])
+
+    async def test_the_quiet_minute_ends_by_itself(self):
+        await self.pair()
+        await self.play()
+        await self.block()
+        self.time.advance(59)
+        await self.refused("automation_refused", "media_stop", person=False)
+        self.time.advance(1)
+        await self.shows("skipped")
+        await self.call("media_stop", person=False)
+        self.assertEqual(self.sent(), ["next", "stop"])
+
+    async def test_home_assistant_restarts_in_the_quiet_minute(self):
+        entry = await self.pair()
+        kept = er.async_get(self.hass).async_get(PLAYER).id
+        await self.play()
+        await self.block()
+        await self.restart()
+        await self.shows("unconfirmed")
+        self.assertEqual(er.async_get(self.hass).async_get(PLAYER).id, kept)
+        await self.refused("automation_refused", "media_stop", person=False)
+        await self.call("media_stop")
+        await self.shows("skipped")
+        # The block is over, so a clean restart must not bring it back.
+        await self.restart()
+        await self.shows("skipped")
+        self.assertEqual(self.sent(), ["next", "stop"])
+        self.assertIsNotNone(self.hass.config_entries.async_get_entry(entry.entry_id))
+
+    async def test_the_engine_restarts(self):
+        await self.pair()
+        root = (await self.call("browse_media", response=True))[PLAYER]
+        await self.engine.restart()
+        await self.shows("reconnecting")
+        self.assertEqual(self.state(), "unavailable")
+        self.assertNotEqual(self.state(APPROVAL), "unavailable")
+        self.time.advance(2)
+        await self.shows("working")
+        self.assertEqual(self.state(), "idle")
+        await self.refused("item_gone", "play_media", media_content_id=root.media_content_id,
+                           media_content_type="music")
+        self.assertEqual((self.sent(), self.engine.upgrades), ([], 3))
+
+    async def test_a_removed_pairing_is_replaced_and_the_entities_stay(self):
+        entry = await self.pair()
+        old, = self.stored()["pairings"]
+        kept = {e.id for e in er.async_entries_for_config_entry(er.async_get(self.hass), entry.entry_id)}
+        await self.engine.restart(keep_pairings=False)
+        await self.shows("reconnecting")
+        self.time.advance(2)
+        await self.shows("pair_again")
+        await self.until(self.hass.config_entries.flow.async_progress)
+        window, = self.hass.config_entries.flow.async_progress()
+        self.assertEqual(window["step_id"], "reauth_removed")
+        upgrades = self.engine.upgrades
+        self.time.advance(3600)
+        self.assertEqual(self.engine.upgrades, upgrades)  # only a person goes on
+
+        result = await self.submit(window["flow_id"])
+        self.assertEqual(result["reason"], "reauth_successful")
+        await self.shows("working")
+        self.assertEqual(
+            {e.id for e in er.async_entries_for_config_entry(er.async_get(self.hass), entry.entry_id)}, kept)
+        self.time.advance(60)
+        await self.until(lambda: old not in self.stored()["pairings"])
+        self.assertEqual(self.stored()["pairings"].keys(), {entry.data["pairing"]})
+
+    async def test_a_lost_pairing_leaves_a_repair_until_it_is_done(self):
+        self.engine.pairing = "lose_reply"
+        form = await self.start_flow()
+        result = await self.submit(form["flow_id"])
+        self.assertEqual((result["type"], result["reason"]), (FlowResultType.ABORT, "pairing_uncertain"))
+        self.assertEqual(self.issues().keys(), {"pairing_uncertain"})
+        await self.restart()
+        self.engine.pairing = "accept"
+        await self.start_flow()  # loads Cassist, as after "Add integration"
+        self.assertEqual(self.issues().keys(), {"pairing_uncertain"})
+        self.assertIs((await self.fix("pairing_uncertain"))["type"], FlowResultType.CREATE_ENTRY)
+        self.assertEqual((self.issues(), self.stored()["attempts"]), ({}, {}))
+        await self.restart()
+        await self.start_flow()
+        self.assertEqual(self.issues(), {})
+        self.assertEqual(self.engine.pairings, 1)  # the code was sent once
+
+    async def test_the_reminder_leads_to_a_new_pairing(self):
+        entry = await self.pair()
+        first = entry.data["pairing"]
+        self.time.advance(23 * DAY - 60)
+        self.assertEqual(self.issues(), {})
+        self.time.advance(120)
+        self.assertEqual(self.issues().keys(), {"approval_ending"})
+        result = await self.fix("approval_ending")
+        self.assertEqual(result["reason"], "pair_again")
+        window, = self.hass.config_entries.flow.async_progress()
+        self.assertEqual((result["next_flow"][1], window["step_id"]), (window["flow_id"], "reconfigure"))
+        # The new approval starts now, so the runtime's date is today's again.
+        self.time.wall -= 23 * DAY
+        result = await self.submit(window["flow_id"])
+        self.assertEqual(result["reason"], "reconfigure_successful")
+        await self.shows("working")
+        self.assertNotEqual(entry.data["pairing"], first)
+        self.assertEqual(self.issues(), {})
+
+    async def test_removing_the_player_deletes_its_token(self):
+        entry = await self.pair()
+        self.assertEqual(len(self.stored()["pairings"]), 1)
+        await self.hass.config_entries.async_remove(entry.entry_id)
+        await self.hass.async_block_till_done()
+        self.assertEqual((self.stored()["pairings"], self.stored()["attempts"]), ({}, {}))
+        await self.engine.until(lambda: self.engine.connections == 0)
+        self.assertIsNone(er.async_get(self.hass).async_get(PLAYER))
+        self.assertIs(entry.state, ConfigEntryState.NOT_LOADED)
+        self.assertEqual(self.issues(), {})
+
+
+if __name__ == "__main__":
+    unittest.main()
