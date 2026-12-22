@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import hmac
 import ipaddress
+import re
 import ssl
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -77,6 +78,33 @@ def _verify_peer(tls: ssl.SSLObject, origin: Origin, pin: bytes) -> None:
         raise IdentityMismatch() from None
 
 
+_ALERT_NAMES = {  # alerts whose OpenSSL name does not contain "ALERT"
+    "TLSV1_UNSUPPORTED_EXTENSION", "TLSV1_CERTIFICATE_UNOBTAINABLE", "TLSV1_UNRECOGNIZED_NAME",
+    "TLSV1_BAD_CERTIFICATE_STATUS_RESPONSE", "TLSV1_BAD_CERTIFICATE_HASH_VALUE",
+}
+
+
+def _peer_gave_up(error: ssl.SSLError) -> bool:
+    """Whether the peer ended the handshake, rather than failed a check of ours.
+
+    Our own checks run after the handshake, or fail with another reason, such
+    as a bad signature. OpenSSL reports the alert N of a peer as reason 1000 + N,
+    and Python shows only that number if the alert has no name. Python before
+    3.14 does not even show it: such an alert then stays a wrong identity.
+
+    Any peer can send an alert, also a wrong one, for example because it asks
+    for a client certificate. So this never confirms an identity. It only means
+    that nothing was sent, as when the peer hangs up.
+    """
+    if isinstance(error, (ssl.SSLEOFError, ssl.SSLZeroReturnError)):
+        return True
+    reason = getattr(error, "reason", None)
+    if reason is not None:
+        return reason in _ALERT_NAMES or re.match(r"(?:SSLV3|TLSV1|TLSV13)_ALERT_", reason) is not None
+    number = re.search(r"\(0x([0-9a-f]{1,8})\)", str(error))
+    return number is not None and 1000 <= int(number[1], 16) & 0x7FFFFF <= 1255
+
+
 async def open_pinned(origin: Origin, pin: bytes) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     # A brand-new context, no session input, no early-data API and no app
     # bytes until the exact stream's full handshake and leaf checks complete.
@@ -95,7 +123,11 @@ async def open_pinned(origin: Origin, pin: bytes) -> tuple[asyncio.StreamReader,
             ssl_handshake_timeout=5,
             ssl_shutdown_timeout=1,
         )
-    except ssl.SSLError:
+    except ssl.SSLError as error:
+        if _peer_gave_up(error):
+            # For example because it restarts. That says nothing about its
+            # identity, and nothing was sent.
+            raise ConnectionResetError() from None
         raise IdentityMismatch() from None
     try:
         _verify_peer(writer.get_extra_info("ssl_object"), origin, pin)

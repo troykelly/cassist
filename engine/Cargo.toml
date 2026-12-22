@@ -37,7 +37,7 @@ zune-core = { version = "=0.5.5", default-features = false }
 zune-jpeg = { version = "=0.5.17", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "=0.32.0", default-features = false, features = ["event", "fs", "signal", "time"] }
+nix = { version = "=0.32.0", default-features = false, features = ["event", "fs", "process", "signal", "time"] }
 # Encodes certificates. The engine signs them itself. Its features must be those of the
 # tests below: with others, building the tests would build the released engine again.
 rcgen = { version = "=0.14.12", default-features = false, features = ["ring"] }
