@@ -35,8 +35,10 @@ const FIXED_COST: usize = 400;
 /// full tables need about as much.
 const MAX_TOTAL: usize = 12 * 1024 * 1024;
 /// A controller does not lose its newest identifiers to others as long as it has
-/// no more than this. The longest list, 1,024 names of 255 bytes, needs less.
+/// no more than this. The longest list needs less, with its folder and their paths.
 const KEPT: usize = 1024 * 1024;
+const LONGEST_LIST: usize = (1024 + 1) * (64 + 255 + FIXED_COST) + 2 * (4096 + 16);
+const _: () = assert!(LONGEST_LIST <= KEPT);
 // So there is always room for one full controller beside all others.
 const _: () =
     assert!((MAX_CONTROLLERS - 1) * KEPT + MAX_BYTES + MAX_IDENTIFIERS * FIXED_COST <= MAX_TOTAL);
@@ -425,7 +427,7 @@ impl<V: Stored> Identifiers<V> {
         })
     }
 
-    /// While connected, a controller does not lose its identifiers to another.
+    /// While connected, a controller keeps its newest identifiers, see `KEPT`.
     pub(super) fn connect(&self, controller: ControllerId) {
         self.lock().connected.push(controller);
     }

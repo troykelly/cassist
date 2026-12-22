@@ -104,36 +104,83 @@ fn a_change_of_any_field_is_an_event() {
     }
 }
 
+fn controller(n: u8) -> ControllerId {
+    ControllerId::parse(&URL_SAFE_NO_PAD.encode([n; 16])).unwrap()
+}
+
+/// A watch that has sent its first snapshot.
+fn started(watches: &Arc<Watches>, n: u8) -> Option<Place> {
+    let mut place = watches.open(controller(n), 1)?;
+    place.start();
+    Some(place)
+}
+
 #[test]
-fn watches_are_limited_for_a_controller_and_for_the_engine() {
-    let controller = |n: u8| ControllerId::parse(&URL_SAFE_NO_PAD.encode([n; 16])).unwrap();
-    let watches = Watches::default();
-    let mut open = Vec::new();
-    for n in 0..2 {
-        for _ in 0..4 {
-            open.push(watches.open(controller(n)).unwrap());
-        }
-        assert!(watches.open(controller(n)).is_none());
+fn eight_connections_can_have_watches_and_each_has_one_seat() {
+    let watches = Arc::<Watches>::default();
+    let mut open: Vec<_> = (0..8).map(|n| started(&watches, n).unwrap()).collect();
+    assert!(started(&watches, 8).is_none());
+    // Further watches of a connection need no further seat.
+    let more: Vec<_> = std::iter::from_fn(|| started(&watches, 0)).collect();
+    assert_eq!(more.len(), 3);
+    drop(more);
+    assert!(started(&watches, 8).is_none());
+
+    // One that never started keeps nothing.
+    drop(open.pop());
+    watches.end(|id, _| id == controller(7));
+    drop(watches.open(controller(8), 1).unwrap());
+    assert!(started(&watches, 9).is_some());
+}
+
+#[test]
+fn a_seat_is_kept_for_its_own_controller_for_a_while() {
+    let watches = Arc::<Watches>::default();
+    let mut open: Vec<_> = (0..8).map(|n| started(&watches, n).unwrap()).collect();
+    drop(open.pop());
+    // However often it starts again, it has one seat.
+    for _ in 0..20 {
+        assert!(started(&watches, 8).is_none());
+        drop(started(&watches, 7).unwrap());
     }
-    assert_eq!(open.len(), MAX_WATCHES);
-    assert!(watches.open(controller(2)).is_none());
-    // The first one, which belongs to controller 0.
-    drop(open.swap_remove(0));
-    assert!(watches.open(controller(1)).is_none());
-    let other = watches.open(controller(2)).unwrap();
-    assert!(watches.open(controller(0)).is_none());
-    drop(other);
-    assert!(watches.open(controller(0)).is_some());
+    assert_eq!(watches.lock().len(), 8);
+    assert!(watches.open(controller(7), 2).is_none(), "another binding");
+
+    // An attempt that fails does not make it longer.
+    let until = |watches: &Watches| watches.lock().iter().find_map(|seat| seat.until);
+    let before = until(&watches);
+    assert!(before.unwrap() <= Instant::now() + Duration::from_secs(5));
+    drop(watches.open(controller(7), 1).unwrap());
+    assert_eq!(until(&watches), before);
+    for seat in &mut *watches.lock() {
+        seat.until = seat.until.map(|_| Instant::now());
+    }
+    drop(started(&watches, 8).unwrap());
+    assert!(started(&watches, 7).is_none(), "now it is kept for another");
+}
+
+#[test]
+fn nothing_is_kept_for_a_binding_that_has_ended() {
+    let watches = Arc::<Watches>::default();
+    let ended = |id, revision| (id, revision) == (controller(7), 1);
+    let mut open: Vec<_> = (0..8).map(|n| started(&watches, n).unwrap()).collect();
+    // While its connection still has the watch, and later without one.
+    watches.end(ended);
+    assert!(started(&watches, 8).is_none());
+    drop(open.pop());
+    drop(started(&watches, 7).unwrap());
+    assert!(started(&watches, 8).is_none());
+    watches.end(ended);
+    assert!(started(&watches, 8).is_some());
 }
 
 #[test]
 fn a_watch_is_ready_after_a_change_an_acknowledgement_and_a_second() {
     const SHORT: Duration = Duration::from_millis(50);
-    let watches = Watches::default();
-    let controller = ControllerId::parse(&"A".repeat(22)).unwrap();
+    let watches = Arc::<Watches>::default();
     let player = Sender::new(());
     let signal = Box::new(Signal(player.subscribe()));
-    let place = watches.open(controller).unwrap();
+    let place = watches.open(controller(0), 1).unwrap();
     let mut watch = Watch::new([0; 16], signal, (event(), true), place);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()

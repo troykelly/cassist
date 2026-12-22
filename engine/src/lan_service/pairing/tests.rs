@@ -434,7 +434,7 @@ fn a_revocation_closes_sockets_while_the_disk_hangs() {
         .unwrap();
     assert!(open.is_invalidated());
     assert_eq!(slots.available_permits(), 0);
-    drop(open); // Only two sockets fit.
+    drop(open);
     assert!(!player_socket.is_invalidated());
 
     // No slot is left. Only the save is missing.
@@ -1174,8 +1174,8 @@ fn a_client_that_vanished_loses_its_connection_despite_its_watch() {
     // The device can connect again, and have a watch.
     let bearer = Secret::parse(&token).unwrap();
     assert!(ws::Admission::new(&service.state, bearer, false, false, false).is_ok());
-    let watches = service.state.app.player_watches();
-    let all: Vec<_> = std::iter::from_fn(|| watches.open(id)).collect();
+    let watches = service.state.app.watches();
+    let all: Vec<_> = std::iter::from_fn(|| watches.open(id, 0)).collect();
     assert_eq!(all.len(), 4);
     drop(all);
     service.shutdown().unwrap();

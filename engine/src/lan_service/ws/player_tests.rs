@@ -1670,8 +1670,8 @@ fn a_revocation_ends_a_player_watch_without_another_event() {
         peer.gone().await;
     });
     // The count of open watches is right again.
-    let watches = rig.service.state.app.player_watches();
-    let all: Vec<_> = std::iter::from_fn(|| watches.open(rig.pair.controller_id)).collect();
+    let watches = rig.service.state.app.watches();
+    let all: Vec<_> = std::iter::from_fn(|| watches.open(rig.pair.controller_id, 0)).collect();
     assert_eq!(all.len(), 4);
 }
 
@@ -1718,8 +1718,8 @@ fn a_message_about_the_player_needs_the_right_when_it_is_written() {
 #[test]
 fn too_many_player_watches_are_refused() {
     let (rig, _events) = Rig::new();
-    let watches = rig.service.state.app.player_watches();
-    let mut open: Vec<_> = std::iter::from_fn(|| watches.open(rig.pair.controller_id)).collect();
+    let watches = rig.service.state.app.watches();
+    let mut open: Vec<_> = std::iter::from_fn(|| watches.open(rig.pair.controller_id, 0)).collect();
     rig.connect(async |peer| {
         peer.request(1, "localplayer.watch", "{}").await;
         peer.code(1, "rate_limited").await;
@@ -1841,7 +1841,10 @@ fn one_connection_stays_free_of_watches() {
     let mut watching: Vec<_> = (100..108)
         .map(|nonce| {
             let admission = connect(nonce).ok().unwrap();
-            let place = state.app.player_watches().open(admission.controller);
+            let place = state
+                .app
+                .watches()
+                .open(admission.controller, admission.revision);
             (place.unwrap(), admission)
         })
         .collect();
@@ -1856,4 +1859,32 @@ fn one_connection_stays_free_of_watches() {
         drop(watching.pop());
         peer.watch(3).await;
     });
+}
+
+/// A session watch may be silent as well, so it takes one of the same seats.
+#[test]
+fn a_ninth_connection_gets_no_session_watch() {
+    use crate::lan_service::active_fence_tests::pair_with;
+    let (rig, _events) = Rig::with(Permission::Control, engine());
+    let state: &State = &rig.service.state;
+    let connect = |nonce: u8| {
+        let (_, pair) = pair_with(&rig.service, nonce, engine());
+        Admission::new(state, pair.access_token, true, false, false)
+    };
+    let connections: Vec<_> = (100..109).map(|n| connect(n).ok().unwrap()).collect();
+    let watch = |n: usize| ActiveWatch::register(state, &connections[n], WatchScope::List {});
+    let mut open: Vec<_> = (0..8).map(|n| watch(n).ok().unwrap().0).collect();
+    assert!(matches!(watch(8), Err(Problem::RateLimited)));
+    // One that has a seat can have its second watch.
+    drop(watch(0).ok().unwrap());
+    // This one had not started, so nothing is kept for it.
+    drop(open.pop());
+    assert!(watch(8).is_ok());
+    // A registration that fails gives its seat back.
+    let gone = WatchScope::Detail {
+        session_id: "A".repeat(22),
+    };
+    let failed = ActiveWatch::register(state, &connections[8], gone);
+    assert!(matches!(failed, Err(Problem::NotFound)));
+    assert!(watch(7).is_ok());
 }
