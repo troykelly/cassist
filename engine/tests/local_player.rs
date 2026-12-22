@@ -15,8 +15,9 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    net::Shutdown,
+    net::{Shutdown, TcpListener, TcpStream},
     ops::Range,
+    os::fd::OwnedFd,
     os::unix::{
         ffi::OsStringExt,
         fs::{symlink, DirBuilderExt, PermissionsExt},
@@ -40,7 +41,7 @@ const LONG: &str = "288000000";
 /// however that happens. Optionally ignores SIGCHLD, as some parents do.
 const LAUNCH: &str = r#"
 import ctypes, os, signal, sys
-parent, children, *command = sys.argv[1:]
+parent, children, passed, *command = sys.argv[1:]
 PR_SET_PDEATHSIG = 1
 if ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0) != 0:
     sys.exit(1)
@@ -48,6 +49,13 @@ if os.getppid() != int(parent):
     sys.exit(1)
 if children == "ignore-children":
     signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+if passed:
+    # As systemd does it: from 3 on, inherited, and for this process alone.
+    os.dup2(0, 3)
+    null = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(null, 0)
+    os.close(null)
+    os.environ.update(LISTEN_PID=str(os.getpid()), LISTEN_FDS="1", LISTEN_FDNAMES=passed)
 os.execv(command[0], command)
 "#;
 
@@ -73,6 +81,12 @@ def log(name, line):
 def hang():
     while True:
         time.sleep(1)
+def is_socket(number):
+    try:
+        return os.readlink("/proc/self/fd/" + number).startswith("socket:")
+    except OSError:
+        return False
+log("sockets", " ".join(filter(is_socket, os.listdir("/proc/self/fd"))))
 log("pids", str(os.getpid()))
 "#;
 
@@ -125,6 +139,8 @@ struct Fixture {
     server: Option<Child>,
     /// Further options for the server.
     options: Vec<String>,
+    /// Passed to the next server as systemd does it, under this name.
+    passed: Cell<Option<(TcpListener, &'static str)>>,
     _serial: MutexGuard<'static, ()>,
 }
 
@@ -144,6 +160,7 @@ impl Fixture {
             root,
             server: None,
             options: Vec::new(),
+            passed: Cell::new(None),
             _serial: serial,
         };
         private.create(fixture.path("run")).unwrap();
@@ -196,10 +213,15 @@ impl Fixture {
     }
 
     fn spawn_server(&self, children: &str, device: &str) -> Child {
+        let (stdin, name) = match self.passed.take() {
+            Some((listener, name)) => (OwnedFd::from(listener).into(), name),
+            None => (Stdio::null(), ""),
+        };
         Command::new("/usr/bin/python3")
             .args(["-ISB", "-c", LAUNCH])
             .arg(std::process::id().to_string())
             .arg(children)
+            .arg(name)
             .arg(env!("CARGO_BIN_EXE_cassist-engine"))
             .args(["player", "serve", "--library"])
             .arg(self.path("library"))
@@ -210,7 +232,7 @@ impl Fixture {
             .arg(self.path("aplay"))
             .args(&self.options)
             .env("XDG_RUNTIME_DIR", self.path("run"))
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -941,7 +963,7 @@ fn plays_and_says_that_network_control_is_not_there_yet() {
     let mut fixture = Fixture::idle();
     let state = fixture.path("state");
     fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
-    fixture.options = ["--lan-listener", "systemd", "--state"]
+    fixture.options = ["--lan-address", "127.0.0.1:8443", "--state"]
         .map(String::from)
         .into();
     fixture.options.push(state.to_str().unwrap().into());
@@ -951,6 +973,35 @@ fn plays_and_says_that_network_control_is_not_there_yet() {
     assert!(status.success());
     assert_eq!(stderr, "lan_unavailable\n");
     assert_eq!(fs::read_dir(state).unwrap().count(), 0);
+}
+
+/// Nothing serves the network yet, so the player gives the listener up.
+#[test]
+fn takes_the_listener_of_systemd_from_every_child_and_plays() {
+    const LAN: &[&str] = &["--lan-listener", "systemd", "--state", "/nonexistent"];
+    for (options, passed, said) in [
+        (&[][..], Some("cassist-lan"), ""),
+        (LAN, Some("cassist-lan"), "lan_unavailable\n"),
+        (LAN, Some("other"), "lan_listener_invalid\n"),
+        (LAN, None, "lan_listener_not_passed\n"),
+    ] {
+        let mut fixture = Fixture::idle();
+        fixture.options = options.iter().map(ToString::to_string).collect();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        fixture.passed = Cell::new(passed.map(|name| (listener, name)));
+        fixture.start();
+        fixture.play_long_track();
+        let sockets = fixture.lines("sockets");
+        assert!(sockets.len() >= 2, "{sockets:?}");
+        assert!(sockets.iter().all(String::is_empty), "{sockets:?}");
+        // The server held the last copy.
+        let refused = TcpStream::connect(address).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+        let (status, stderr) = fixture.signal_server(Signal::SIGTERM);
+        assert!(status.success());
+        assert_eq!(stderr, said);
+    }
 }
 
 #[test]

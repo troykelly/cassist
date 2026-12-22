@@ -7,6 +7,7 @@ mod audio;
 mod client;
 mod identity;
 mod library;
+mod listener;
 mod protocol;
 pub(crate) mod remote;
 mod server;
@@ -35,11 +36,19 @@ fn dispatch(mut args: impl Iterator<Item = OsString>) -> Result<(), Cow<'static,
     let command = args.next().ok_or(USAGE)?;
     let command = command.to_str().ok_or(USAGE)?;
     if command == "serve" {
+        // Before anything that can start a thread or a child, and always.
+        let passed = listener::take();
         let options = serve_options(args)?;
-        if options.lan.is_some() {
+        if let Some(lan) = &options.lan {
             // Playback goes on without it. The owner must not believe it is on.
-            eprintln!("lan_unavailable");
+            let reason = match (&lan.listener, &passed) {
+                (LanListener::Systemd, Err(category)) => *category,
+                (LanListener::Systemd, Ok(None)) => "lan_listener_not_passed",
+                _ => "lan_unavailable",
+            };
+            eprintln!("{reason}");
         }
+        drop(passed);
         server::run(options)?;
         return Ok(());
     }
@@ -154,13 +163,17 @@ fn lan_options(
     Ok(Some(LanOptions { state, listener }))
 }
 
-/// One address that the LAN service can listen on, and that a certificate can
-/// name. It accepts the same ones, and refuses all others later.
 fn lan_address(value: &OsStr) -> Result<SocketAddr, &'static str> {
-    let address: SocketAddr = value
+    let address = value
         .to_str()
         .and_then(|value| value.parse().ok())
         .ok_or("lan_address_invalid")?;
+    private_address(address)
+}
+
+/// One address that the LAN service can listen on, and that a certificate can
+/// name. It accepts the same ones, and refuses all others later.
+fn private_address(address: SocketAddr) -> Result<SocketAddr, &'static str> {
     let private = match address.ip() {
         IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
         // A link-local one means nothing without the name of an interface.

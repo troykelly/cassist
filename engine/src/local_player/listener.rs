@@ -1,0 +1,158 @@
+//! The TCP listener that systemd opens and passes to the player. The service
+//! may not create network sockets, so neither the player nor `ffmpeg` can.
+
+use super::private_address;
+use socket2::{Protocol, SockRef, Type};
+use std::{
+    net::TcpListener,
+    os::fd::OwnedFd,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+/// `FileDescriptorName=` in the socket unit.
+const NAME: &str = "cassist-lan";
+/// systemd passes descriptors from this number on.
+const FIRST: u32 = 3;
+const INVALID: &str = "lan_listener_invalid";
+
+/// Takes whatever systemd passed, or `None` if that is nothing. An error
+/// concerns only network control: the player must start all the same.
+///
+/// Call this first, before any thread or child exists, also without network
+/// control: a passed descriptor is inherited by every child until it is taken.
+/// It works once, because the numbers can belong to something else later.
+pub(super) fn take() -> Result<Option<TcpListener>, &'static str> {
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    if TAKEN.swap(true, Ordering::Relaxed) {
+        return Err(INVALID);
+    }
+    let variable = |name| std::env::var(name).ok();
+    let count = count(
+        variable("LISTEN_PID").as_deref(),
+        variable("LISTEN_FDS").as_deref(),
+        std::process::id(),
+    )?;
+    // The crate takes the numbers on trust. Owning one that is not open would
+    // later close a descriptor of someone else.
+    let end = FIRST.checked_add(count).ok_or(INVALID)?;
+    if !(FIRST..end).all(|number| Path::new(&format!("/proc/self/fd/{number}")).is_symlink()) {
+        return Err(INVALID);
+    }
+    // Whatever is refused from here on is closed.
+    let mut passed = sd_listen_fds::get().map_err(|_| INVALID)?;
+    let Some((name, inherited)) = passed.pop() else {
+        return Ok(None);
+    };
+    if !passed.is_empty() {
+        return Err(INVALID);
+    }
+    check(name.as_deref(), inherited.into_std()).map(Some)
+}
+
+/// How many descriptors were passed to this process, not to a parent of it.
+fn count(pid: Option<&str>, count: Option<&str>, own: u32) -> Result<u32, &'static str> {
+    let (Some(pid), Some(count)) = (pid, count) else {
+        return Ok(0);
+    };
+    if pid.parse::<u32>().map_err(|_| INVALID)? != own {
+        return Ok(0);
+    }
+    count.parse().map_err(|_| INVALID)
+}
+
+fn check(name: Option<&str>, inherited: OwnedFd) -> Result<TcpListener, &'static str> {
+    // systemd clears close-on-exec. The copy has it, and the original goes.
+    let own = inherited.try_clone().map_err(|_| INVALID)?;
+    drop(inherited);
+    let socket = SockRef::from(&own);
+    let listens = socket.r#type().is_ok_and(|kind| kind == Type::STREAM)
+        && socket.protocol().is_ok_and(|it| it == Some(Protocol::TCP))
+        && socket.is_listener().unwrap_or(false);
+    if name != Some(NAME) || !listens {
+        return Err(INVALID);
+    }
+    let listener = TcpListener::from(own);
+    private_address(listener.local_addr().map_err(|_| INVALID)?)?;
+    Ok(listener)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nix::fcntl::{fcntl, FcntlArg, FdFlag};
+    use std::{
+        net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
+        os::{
+            linux::net::SocketAddrExt,
+            unix::net::{SocketAddr as UnixAddress, UnixListener},
+        },
+    };
+
+    fn listener(address: Ipv4Addr) -> TcpListener {
+        TcpListener::bind((address, 0)).unwrap()
+    }
+
+    /// The only test that may call it. Nothing is passed to a test program.
+    #[test]
+    fn takes_only_once() {
+        assert!(matches!(take(), Ok(None)));
+        assert_eq!(take().unwrap_err(), INVALID);
+    }
+
+    #[test]
+    fn counts_only_what_is_meant_for_this_process() {
+        for (pid, passed, expected) in [
+            (None, None, Ok(0)),
+            (None, Some("1"), Ok(0)),
+            (Some("7"), None, Ok(0)),
+            (Some("8"), Some("1"), Ok(0)),
+            (Some("7"), Some("0"), Ok(0)),
+            (Some("7"), Some("2"), Ok(2)),
+            (Some("7"), Some(""), Err(INVALID)),
+            (Some("7"), Some("-1"), Err(INVALID)),
+            (Some("7"), Some("4294967296"), Err(INVALID)),
+            (Some("seven"), Some("1"), Err(INVALID)),
+        ] {
+            assert_eq!(count(pid, passed, 7), expected, "{pid:?} {passed:?}");
+        }
+    }
+
+    #[test]
+    fn keeps_the_listener_and_hides_it_from_children() {
+        let passed = listener(Ipv4Addr::LOCALHOST);
+        let address = passed.local_addr().unwrap();
+        fcntl(&passed, FcntlArg::F_SETFD(FdFlag::empty())).unwrap();
+        let taken = check(Some(NAME), passed.into()).unwrap();
+        assert_eq!(taken.local_addr().unwrap(), address);
+        let flags = fcntl(&taken, FcntlArg::F_GETFD).unwrap();
+        assert!(FdFlag::from_bits_retain(flags).contains(FdFlag::FD_CLOEXEC));
+        let client = TcpStream::connect(address).unwrap();
+        let (_, peer) = taken.accept().unwrap();
+        assert_eq!(client.local_addr().unwrap(), peer);
+    }
+
+    #[test]
+    fn refuses_anything_but_one_private_tcp_listener_with_its_name() {
+        let refused = |name, fd: OwnedFd| check(name, fd).unwrap_err();
+        for name in [None, Some(""), Some("other")] {
+            let passed = listener(Ipv4Addr::LOCALHOST);
+            assert_eq!(refused(name, passed.into()), INVALID, "{name:?}");
+        }
+        let open = listener(Ipv4Addr::LOCALHOST);
+        let connected = TcpStream::connect(open.local_addr().unwrap()).unwrap();
+        assert_eq!(refused(Some(NAME), connected.into()), INVALID);
+        let datagrams = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        assert_eq!(refused(Some(NAME), datagrams.into()), INVALID);
+        let name = format!("cassist-listener-{}", std::process::id());
+        let abstract_name = UnixAddress::from_abstract_name(name).unwrap();
+        let local = UnixListener::bind_addr(&abstract_name).unwrap();
+        assert_eq!(refused(Some(NAME), local.into()), INVALID);
+        let everywhere = listener(Ipv4Addr::UNSPECIFIED);
+        assert!(matches!(everywhere.local_addr(), Ok(SocketAddr::V4(_))));
+        assert_eq!(
+            refused(Some(NAME), everywhere.into()),
+            "lan_address_not_private"
+        );
+    }
+}
