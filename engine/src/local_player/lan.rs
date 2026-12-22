@@ -211,6 +211,17 @@ struct Running {
 }
 
 impl Running {
+    /// Why the service cannot be used, until it has started again.
+    fn trouble(&self) -> Option<&'static str> {
+        if self.service.is_terminated() {
+            Some(SERVICE_ENDED)
+        } else if !self.service.certificate_fits() {
+            Some(CLOCK_WRONG)
+        } else {
+            None
+        }
+    }
+
     /// Blocks for a few seconds at most, unless the service itself hangs.
     fn shut_down(self, log: &Log) {
         let Some(service) = Arc::into_inner(self.service) else {
@@ -330,10 +341,7 @@ impl Lan {
         loop {
             let begun = Instant::now();
             let category = match self.start().await {
-                Ok(running) => {
-                    self.watch(running).await;
-                    SERVICE_ENDED
-                }
+                Ok(running) => self.watch(running).await,
                 Err(category) => category,
             };
             self.fail(category);
@@ -419,18 +427,23 @@ impl Lan {
         }
     }
 
-    /// Returns once the service has ended by itself, and is shut down.
-    async fn watch(&self, running: Running) {
+    /// Returns why the service has to start again, once it is shut down.
+    async fn watch(&self, running: Running) -> &'static str {
         let service = Arc::clone(&running.service);
         *self.lock() = Phase::Running(running);
-        service.terminated().await;
+        let category = tokio::select! {
+            () = service.terminated() => SERVICE_ENDED,
+            // The clock was changed after the certificate was made.
+            () = service.certificate_unfit() => CLOCK_WRONG,
+        };
         drop(service);
-        let phase = std::mem::replace(&mut *self.lock(), Phase::Failed(SERVICE_ENDED));
+        let phase = std::mem::replace(&mut *self.lock(), Phase::Failed(category));
         if let Phase::Running(running) = phase {
-            self.log.say(SERVICE_ENDED);
+            self.log.say(category);
             let log = self.log.clone();
             let _ = on_a_thread(move || running.shut_down(&log)).await;
         }
+        category
     }
 
     /// Shows a failure, and logs it unless it is the same as before.
@@ -495,10 +508,10 @@ impl Lan {
         let (state, reason) = match &*self.lock() {
             Phase::Starting => ("starting", None),
             Phase::Failed(category) => ("failed", Some((*category).to_owned())),
-            Phase::Running(running) if running.service.is_terminated() => {
-                ("failed", Some(SERVICE_ENDED.to_owned()))
-            }
-            Phase::Running(_) => ("running", None),
+            Phase::Running(running) => match running.trouble() {
+                Some(category) => ("failed", Some(category.to_owned())),
+                None => ("running", None),
+            },
             Phase::Stopped => return None,
         };
         Some(LanReport {
@@ -517,10 +530,10 @@ impl Lan {
             Phase::Starting => Err("lan_starting".into()),
             Phase::Failed(category) => Err(Refusal::failed(category)),
             Phase::Stopped => Err("shutting_down".into()),
-            Phase::Running(running) if running.service.is_terminated() => {
-                Err(Refusal::failed(SERVICE_ENDED))
-            }
-            Phase::Running(running) => work(running),
+            Phase::Running(running) => match running.trouble() {
+                Some(category) => Err(Refusal::failed(category)),
+                None => work(running),
+            },
         }
     }
 

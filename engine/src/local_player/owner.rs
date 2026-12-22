@@ -742,7 +742,7 @@ Usually, this computer has got a new address.",
             ),
         ),
         "identity_clock_wrong" => (
-            "This computer's clock is not set.",
+            "This computer's clock is not set, or was just corrected.",
             Retries("Correct the date and time, or wait until this computer has set them."),
         ),
         "pairing_clock_ahead" => (

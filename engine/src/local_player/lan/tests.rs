@@ -1142,3 +1142,29 @@ fn keeps_the_pairings_until_the_clock_fits_them() {
     });
     assert!(may_pass(CLOCK_AHEAD));
 }
+
+/// As when the clock was days ahead at the start, and was corrected later.
+#[test]
+fn starts_again_when_its_certificate_is_no_longer_valid() {
+    let home = Arc::new(Home::new());
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let token = paired_device(&home, &lan, false).await;
+            let key = fs::read(home.path("identity/key.der")).unwrap();
+            // Told at once, and not only when the service notices.
+            service(&lan).pretend_certificate_unfit();
+            assert_eq!(reason(&lan).as_deref(), Some(CLOCK_WRONG));
+            let failed = json!({"error": "lan_failed", "reason": CLOCK_WRONG});
+            assert_eq!(seen(&lan.pair(false)), failed);
+            // Nobody connects, and it starts again all the same.
+            until_running(&lan).await;
+            assert_eq!(asked(&home, &token).await, 200);
+            assert_eq!(numbers(&lan), [1]);
+            assert_eq!(fs::read(home.path("identity/key.der")).unwrap(), key);
+        })
+        .await;
+    });
+    assert_eq!(home.said.lines(), ["identity_key_created", CLOCK_WRONG]);
+}

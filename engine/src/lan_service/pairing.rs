@@ -23,7 +23,7 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use tokio::{
-    sync::{watch, Semaphore},
+    sync::{watch, Notify, Semaphore},
     time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
@@ -187,9 +187,36 @@ pub(super) struct Pairings {
     /// The pairings that are being saved: at most one for each grant.
     saves: Mutex<Vec<Weak<Save>>>,
     failed_pairing: Mutex<Option<RedeemError>>,
+    /// Told while the certificate is not valid by the clock.
+    unfit: Notify,
+    /// Tests set this, as they cannot change the clock.
+    #[cfg(test)]
+    pretend_unfit: std::sync::atomic::AtomicBool,
+}
+
+/// Called with the regular maintenance. Requests are refused while the
+/// certificate is not valid, for example if it was made while the clock was
+/// ahead. Only a new start can replace it.
+pub(super) fn check_certificate(state: &State) {
+    if let Some(pairings) = &state.pairings {
+        if !pairings.certificate_fits(state) {
+            pairings.unfit.notify_one();
+        }
+    }
 }
 
 impl Pairings {
+    fn certificate_fits(&self, state: &State) -> bool {
+        #[cfg(test)]
+        if self
+            .pretend_unfit
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return false;
+        }
+        ClockSample::now().is_ok_and(|now| state.identity.valid_at(now.unix_seconds))
+    }
+
     fn note_pairing(&self, result: Result<(), RedeemError>) {
         // This one is about the request, not about the player.
         if result == Err(PairingError::InvalidGrant.into()) {
@@ -459,6 +486,28 @@ impl LocalService {
         Self::listen_with_pairings(listener()?, state, tls)
     }
 
+    /// Whether the certificate is valid now. If not, every request is refused.
+    pub(crate) fn certificate_fits(&self) -> bool {
+        let pairings = self.state.pairings.as_ref();
+        pairings.is_none_or(|pairings| pairings.certificate_fits(&self.state))
+    }
+
+    /// Returns once the certificate is not valid. That can take a second to
+    /// notice. Start the service again then, with a new one for the same key.
+    pub(crate) async fn certificate_unfit(&self) {
+        match &self.state.pairings {
+            Some(pairings) => pairings.unfit.notified().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pretend_certificate_unfit(&self) {
+        let pairings = self.state.pairings.as_ref().unwrap();
+        let unfit = &pairings.pretend_unfit;
+        unfit.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Whether paired devices can use the player. Until then, give nobody a
     /// code: the device would be paired, and could do nothing.
     pub(crate) fn offers_player(&self) -> bool {
@@ -677,6 +726,9 @@ fn open(
         revokes: Arc::new(Semaphore::new(REVOKE_SLOTS)),
         saves: Mutex::default(),
         failed_pairing: Mutex::default(),
+        unfit: Notify::new(),
+        #[cfg(test)]
+        pretend_unfit: false.into(),
     });
     Ok(Arc::new(state))
 }
