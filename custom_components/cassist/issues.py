@@ -94,9 +94,11 @@ def leftover(hass: HomeAssistant, attempt: str, name: str | None) -> None:
 
     async def saved(_now: datetime) -> None:
         pending.pop(attempt, None)
-        # Core only logs a failed write. Without proof the mark stays, and the
-        # next setup or flow raises the repair again.
-        if await hass.async_add_executor_job(_is_saved, hass, attempt):
+        # Gone already: the owner selected "Done" in Core's own step. Otherwise
+        # look, because Core only logs a failed write. Without proof the mark
+        # stays, and the next setup or flow raises the repair again.
+        issue = ir.async_get(hass).async_get_issue(DOMAIN, f"leftover_{attempt}")
+        if issue is None or await hass.async_add_executor_job(_is_saved, hass, attempt):
             await _forget(hass, attempt)
 
     pending[attempt] = async_call_later(
@@ -134,7 +136,6 @@ def _is_saved(hass: HomeAssistant, attempt: str) -> bool:
 async def _forget(hass: HomeAssistant, attempt: str) -> None:
     try:
         await PairingFile.get(hass).end_attempt(attempt)
-        await tidy(hass)
     except StorageFailed:
         # The mark stays, so the repair can come back. That is the safe side.
         pass

@@ -1,0 +1,473 @@
+"""The runtime with the real link and a fake engine; not the real engine."""
+
+import asyncio
+import unittest
+from dataclasses import replace
+from unittest.mock import patch
+
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+
+from custom_components.cassist import _player_link, client, runtime
+from custom_components.cassist._local_transport import IdentityMismatch
+from custom_components.cassist._player_types import Command, Refused, Reply, RequestFailed
+from custom_components.cassist.const import DOMAIN
+from custom_components.cassist.runtime import Access
+from custom_components.cassist.storage import PairingFile, StorageFailed
+from custom_components.cassist.tests.fake_engine import HOLD
+from custom_components.cassist.tests.runtime_fixture import RuntimeCase
+
+REAUTH = ConfigEntry.async_start_reauth  # before the fixture replaces it
+PAUSE, STOP, NEXT = Command("pause"), Command("stop"), Command("next")
+
+
+class ConnectionTest(RuntimeCase):
+    async def retry_delay(self):
+        """Wait until the next attempt is planned; return its delay."""
+        await self.until(lambda: "retry" in self.player._timers and not self.player._trying)
+        return round(self.player._timers["retry"].when - self.time.now, 3)
+
+    async def test_setup_loads_the_platforms_and_goes_live(self):
+        player = await self.live()
+        self.assertIs(self.entry.state, ConfigEntryState.LOADED)
+        self.forward.assert_awaited_once_with(self.entry, runtime.PLATFORMS)
+        self.assertEqual(player.instance, self.engine.instance)
+        self.assertIsNotNone(player.snapshot)
+        self.assertFalse(player.unconfirmed)
+        self.assertEqual(self.issues(), set())
+
+    async def test_events_reach_the_subscribers_until_they_leave(self):
+        player = await self.live()
+        calls = []
+        leave = player.subscribe(lambda: calls.append(player.snapshot.state))
+        frame = self.engine.example("watchEvent", "A bad file was skipped")
+        await self.engine.publish(frame["snapshot"])
+        await self.engine.settled()
+        self.assertEqual(calls, [frame["snapshot"]["state"]])
+        leave()
+        await self.engine.drop()
+        await self.until(lambda: player.access is Access.WAITING)
+        self.assertEqual(len(calls), 1)
+
+    async def test_nothing_is_sent_while_nothing_happens(self):
+        await self.live()
+        self.time.advance(20 * 86400)
+        await self.idle()
+        self.assertEqual((self.links, self.engine.commands), (1, []))
+        self.assertEqual(self.waits(), [3 * 86400])  # only the reminder
+
+    async def test_delays_grow_to_a_cap_with_a_random_part(self):
+        await self.live()
+        self.engine.upgrade = "503"
+        await self.engine.drop()
+        delays = [await self.retry_delay()]
+        for _ in range(6):
+            self.time.advance(delays[-1])
+            delays.append(await self.retry_delay())
+        self.assertEqual(delays, [2, 4, 8, 16, 32, 60, 60])
+        self.player._around = replace(self.around, chance=lambda: 1.0)
+        self.time.advance(60)
+        self.assertEqual(await self.retry_delay(), 90)
+
+    async def test_retry_after_is_the_least_delay(self):
+        await self.live()
+        self.engine.upgrade, self.engine.retry_after = "429", 300
+        await self.engine.drop()
+        self.time.advance(await self.retry_delay())
+        self.assertEqual(await self.retry_delay(), 300)
+
+    async def test_the_delay_starts_over_only_after_a_live_minute(self):
+        player = await self.live()
+        for live_for, expected in ((0, 2), (59, 4), (60, 2)):
+            self.time.advance(live_for)
+            await self.engine.drop()
+            self.assertEqual(await self.retry_delay(), expected)
+            self.assertIsNone(player.snapshot)
+            self.time.advance(expected)
+            await self.until(lambda: player.access is Access.LIVE)
+
+    async def test_an_ended_watch_uses_the_same_connection_after_the_delay(self):
+        player = await self.live()
+        for code, delay in (("resync_required", 2), ("unavailable", 4)):
+            with self.subTest(code=code):
+                await self.engine.end_watch(code)
+                self.assertEqual(await self.retry_delay(), delay)
+                self.assertIs(player.access, Access.WAITING)
+                self.time.advance(delay)
+                await self.until(lambda: player.access is Access.LIVE)
+                self.assertEqual(self.links, 1)
+
+    async def test_an_idle_close_neither_counts_nor_shortens_the_delay(self):
+        player = await self.live()
+        await self.engine.end_watch("unavailable")
+        self.assertEqual(await self.retry_delay(), 2)
+        await self.engine.drop()
+        await self.until(lambda: player._link is None)
+        self.assertEqual((await self.retry_delay(), player._failures), (2, 1))
+
+    async def test_a_new_instance_is_the_same_player(self):
+        player = await self.live()
+        await self.engine.restart()
+        self.time.advance(await self.retry_delay())
+        await self.until(lambda: player.access is Access.LIVE)
+        self.assertEqual(player.instance, self.engine.instance)
+
+    async def test_a_player_that_was_never_live_is_not_tried_again(self):
+        self.engine.upgrade = "503"
+        self.entry = await self.add_entry(watched=False)
+        player = await self.set_up(self.entry)
+        await self.until(lambda: player.access is Access.WAITING)
+        self.time.advance(3600)
+        await self.idle()
+        self.assertEqual((self.links, self.engine.connections), (1, 0))
+        self.assertIs(self.entry.state, ConfigEntryState.LOADED)
+
+    async def test_the_first_live_watch_permits_reconnecting(self):
+        await self.live(watched=False)
+        await self.idle()
+        self.assertEqual(await self.flags(), (True, False))
+        await self.engine.drop()
+        self.assertEqual(await self.retry_delay(), 2)
+
+    async def test_final_answers_stop_for_good(self):
+        def mismatch(*_):
+            raise IdentityMismatch
+
+        cases = (
+            ("401", None, 30, Access.REMOVED, set(), True),
+            ("401", None, -1, Access.EXPIRED, set(), True),
+            ("no_echo", None, 30, Access.UPDATE_NEEDED, {"update_needed"}, False),
+            ("double_echo", None, 30, Access.UPDATE_NEEDED, {"update_needed"}, False),
+            ("accept", mismatch, 30, Access.NOT_CONFIRMED, {"not_confirmed"}, False),
+        )
+        for upgrade, failing, days, access, repairs, reauth in cases:
+            with self.subTest(upgrade=upgrade, access=access):
+                self.reauth.reset_mock()
+                self.engine.upgrade = upgrade
+                self.entry = await self.add_entry(days=days)
+                with patch.object(_player_link, "open_link", failing or _player_link.open_link):
+                    player = await self.set_up(self.entry)
+                    await self.until(lambda player=player, access=access: player.access is access)
+                attempts = self.links
+                self.time.advance(3600)
+                await self.idle()
+                self.assertEqual(self.links, attempts)
+                self.assertEqual(self.issues(), repairs)
+                self.assertEqual(self.reauth.called, reauth)
+                await self.unload(self.entry)
+                self.assertEqual(self.issues(), set())
+
+    async def test_a_reload_that_works_withdraws_the_request_for_a_code(self):
+        self.reauth.side_effect = lambda *a: REAUTH(self.entry, *a)
+        self.engine.upgrade = "401"
+        self.entry = await self.add_entry()
+        self.player = await self.set_up(self.entry)
+        await self.until(lambda: self.player.access is Access.REMOVED)
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.issues(), {"config_entry_reauth"})
+        await self.unload(self.entry)
+        self.engine.upgrade = "accept"
+        self.player = await self.set_up(self.entry)
+        await self.until(lambda: self.player.access is Access.LIVE)
+        await self.hass.async_block_till_done()
+        self.assertEqual((self.issues(), self.hass.config_entries.flow.async_progress()), (set(), []))
+
+    async def test_a_right_that_ends_drops_everything(self):
+        player = await self.live()
+        await self.engine.end_watch("not_found")
+        await self.until(lambda: player.access is Access.REMOVED)
+        self.assertIsNone(player.snapshot)
+        self.reauth.assert_called_once()
+        await self.until(lambda: self.engine.connections == 0)
+        self.assertNotIn("retry", player._timers)
+
+    async def test_unload_leaves_nothing_behind(self):
+        for state in ("live", "waiting", "connecting"):
+            with self.subTest(state=state):
+                player = await self.live()
+                if state != "live":
+                    self.engine.upgrade = "hang" if state == "connecting" else "accept"
+                    await self.engine.drop()
+                    delay = await self.retry_delay()
+                    if state == "connecting":
+                        self.time.advance(delay)
+                        await self.idle()
+                        self.assertTrue(player._trying)
+                self.assertTrue(await self.unload(self.entry))
+                self.assertEqual((self.time.timers, player._tasks, player._link), ([], set(), None))
+                await self.until(lambda: self.engine.connections == 0)
+                self.assertNotIn(EVENT_HOMEASSISTANT_STOP, self.hass.bus.async_listeners())
+                self.assertIs(self.entry.state, ConfigEntryState.NOT_LOADED)
+                self.engine.upgrade = "accept"
+
+    async def test_a_missing_or_unreadable_record(self):
+        entry = await self.add_entry()
+        with patch.object(PairingFile, "pairing", side_effect=StorageFailed), self.assertLogs(level="ERROR"):
+            await self.set_up(entry)
+        self.assertIs(entry.state, ConfigEntryState.SETUP_ERROR)
+        self.reauth.assert_not_called()
+        await self.pairings.delete(entry.data["pairing"])
+        with self.assertLogs(level="WARNING"):
+            await self.set_up(entry)
+        self.assertIs(entry.state, ConfigEntryState.SETUP_ERROR)
+        self.reauth.assert_called_once()
+        self.assertEqual(self.links, 0)
+
+    async def test_unused_tokens_go_after_a_live_minute_and_not_before(self):
+        old = (await self.add_entry()).data["pairing"]
+        self.hass.config_entries._entries.clear()
+        await self.live()
+        self.time.advance(59)
+        await self.hass.async_block_till_done()
+        self.assertIsNotNone(await self.pairings.pairing(old))
+        self.time.advance(1)
+        await self.until(lambda: not self.player._tasks)
+        self.assertIsNone(await self.pairings.pairing(old))
+        self.assertIsNotNone(await self.pairings.pairing(self.entry.data["pairing"]))
+
+    async def test_removal_deletes_the_token(self):
+        await self.live()
+        await self.unload(self.entry)
+        async with self.entry.setup_lock:
+            await self.entry.async_remove(self.hass)
+        self.assertIsNone(await self.pairings.pairing(self.entry.data["pairing"]))
+
+
+class CommandTest(RuntimeCase):
+    async def unknown(self, command=NEXT, **options):
+        """A command whose reply does not come in time."""
+        self.engine.answer(None)
+        sent = len(self.engine.commands)
+        task = asyncio.create_task(self.player.command(command, person=True, **options))
+        await self.until(lambda: len(self.engine.commands) > sent)
+        self.expire()
+        self.assertEqual(await task, Reply("unknown"))
+
+    async def fresh(self):
+        await self.until(lambda: not self.player._guard.needs_snapshot)
+
+    async def refused(self, command, *, person):
+        with self.assertRaises(Refused) as refusal:
+            await self.player.command(command, person=person)
+        return refusal.exception.key
+
+    async def test_replies_pass_through(self):
+        player = await self.live()
+        self.engine.answer({"outcome": "accepted"}, {"outcome": "rejected", "reason": "stale_track"}, {"code": "forbidden"})
+        self.assertEqual(await player.command(PAUSE, person=False), Reply("accepted"))
+        self.assertEqual(await player.command(PAUSE, person=False), Reply("rejected", "stale_track"))
+        self.assertEqual(await player.command(PAUSE, person=False), Reply("error", "forbidden"))
+        self.assertFalse(player.unconfirmed)
+
+    async def test_an_unknown_command_is_never_sent_again(self):
+        player = await self.live()
+        await self.unknown()
+        self.assertTrue(player.unconfirmed)
+        self.assertIs(player.access, Access.LIVE)  # Stop stays within reach
+        self.assertIsNotNone(player.snapshot)
+        await self.fresh()
+        self.assertEqual(self.links, 1)  # a new watch on the same connection
+        self.time.advance(60)
+        await self.idle()
+        self.assertFalse(player.unconfirmed)
+        self.assertEqual([command["kind"] for command in self.engine.commands], ["next"])
+
+    async def test_automations_are_refused_and_not_kept(self):
+        player = await self.live()
+        await self.unknown()
+        for command in (PAUSE, STOP):
+            self.assertEqual(await self.refused(command, person=False), "automation_refused")
+        await self.fresh()
+        self.time.advance(59)
+        for command in (PAUSE, STOP):
+            self.assertEqual(await self.refused(command, person=False), "automation_refused")
+        self.time.advance(1)
+        self.assertEqual(await player.command(PAUSE, person=False), Reply("accepted"))
+        self.assertEqual([command["kind"] for command in self.engine.commands], ["next", "pause"])
+
+    async def test_a_persons_stop_does_not_wait_for_the_snapshot(self):
+        player = await self.live()
+        with patch.object(self.engine, "_watch", self.silence):
+            await self.unknown()
+            self.assertEqual(await self.refused(PAUSE, person=True), "still_checking")
+            self.assertEqual(await player.command(STOP, person=True), Reply("accepted"))
+            self.assertTrue(player.unconfirmed)
+
+    async def silence(self, *_):
+        """A watch request that gets no answer."""
+
+    async def test_a_persons_accepted_command_ends_the_minute(self):
+        player = await self.live()
+        await self.unknown()
+        await self.fresh()
+        self.assertEqual(await player.command(PAUSE, person=True), Reply("accepted"))
+        self.assertFalse(player.unconfirmed)
+        self.assertNotIn("quiet", player._timers)
+
+    async def test_a_lost_connection_waits_and_needs_a_new_minute(self):
+        player = await self.live()
+        self.engine.answer(HOLD)
+        task = asyncio.create_task(player.command(NEXT, person=False))
+        await self.until(lambda: self.engine.commands)
+        await self.engine.drop()
+        self.assertEqual(await task, Reply("unknown"))
+        self.assertIs(player.access, Access.WAITING)
+        await self.idle()
+        self.assertEqual(self.links, 1)  # not at once: the usual delay
+        self.assertEqual(await player.command(STOP, person=True), Reply("not_sent"))
+        self.time.advance(2)
+        await self.until(lambda: player.access is Access.LIVE)
+        self.time.advance(59)
+        self.assertTrue(player.unconfirmed)
+        self.time.advance(1)
+        self.assertFalse(player.unconfirmed)
+        self.assertEqual(len(self.engine.commands), 1)
+
+    async def test_a_cancelled_script_does_not_lose_the_outcome(self):
+        player = await self.live()
+        self.engine.answer(HOLD)
+        script = asyncio.create_task(player.command(NEXT, person=False))
+        await self.until(lambda: self.engine.commands)
+        script.cancel()
+        await asyncio.wait([script])
+        self.assertTrue(script.cancelled())
+        self.expire()
+        await self.until(lambda: player.unconfirmed)
+
+    async def test_a_second_command_is_not_sent_but_stop_is(self):
+        player = await self.live()
+        self.engine.answer(HOLD)
+        first = asyncio.create_task(player.command(NEXT, person=True))
+        await self.until(lambda: self.engine.commands)
+        self.assertEqual(await player.command(PAUSE, person=True), Reply("error", "rate_limited"))
+        stops = await asyncio.gather(*(player.command(STOP, person=True) for _ in range(2)))
+        self.assertEqual(stops, [Reply("accepted")] * 2)
+        await self.engine.release()
+        self.assertEqual(await first, Reply("accepted"))
+        self.assertEqual([command["kind"] for command in self.engine.commands], ["next", "stop"])
+
+    async def test_a_restart_during_a_block_starts_blocked(self):
+        await self.live()
+        self.assertEqual(await self.flags(), (True, False))
+        await self.unknown()
+        await self.unload(self.entry)
+        self.assertEqual(await self.flags(), (True, False))
+        self.player = await self.set_up(self.entry)
+        self.assertTrue(self.player.unconfirmed)
+        await self.until(lambda: self.player.access is Access.LIVE)
+        self.assertEqual(await self.refused(STOP, person=False), "automation_refused")
+        self.time.advance(60)
+        self.assertFalse(self.player.unconfirmed)
+
+    async def test_a_clean_unload_starts_without_a_block(self):
+        await self.live()
+        await self.unload(self.entry)
+        self.assertEqual(await self.flags(), (True, True))
+        self.player = await self.set_up(self.entry)
+        self.assertFalse(self.player.unconfirmed)
+
+    async def test_an_unload_with_an_open_command_is_not_clean(self):
+        player = await self.live()
+        self.engine.answer(HOLD)
+        task = asyncio.create_task(player.command(NEXT, person=True))
+        await self.until(lambda: self.engine.commands)
+        await self.unload(self.entry)
+        self.assertEqual(await task, Reply("unknown"))
+        self.assertEqual(await self.flags(), (True, False))
+        self.assertEqual((player._tasks, self.time.timers), (set(), []))
+
+    async def test_home_assistant_stopping_is_a_clean_end(self):
+        player = await self.live()
+        self.hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+        await self.hass.async_block_till_done()
+        self.assertEqual(await self.flags(), (True, True))
+        self.assertEqual((player._tasks, self.time.timers), (set(), []))
+        self.assertTrue(await self.unload(self.entry))
+
+    async def test_a_command_answered_not_found_ends_access(self):
+        player = await self.live()
+        self.engine.answer({"code": "not_found"})
+        self.assertEqual(await player.command(PAUSE, person=True), Reply("error", "not_found"))
+        self.assertIs(player.access, Access.REMOVED)
+        self.reauth.assert_called_once()
+
+
+class BrowseTest(RuntimeCase):
+    async def test_all_pages_are_joined(self):
+        player = await self.live()
+        page, items = await player.browse_folder(None)
+        pages = self.engine.folders[None]
+        self.assertEqual(page.id, pages[0]["id"])
+        self.assertEqual([item.id for item in items], [item["id"] for part in pages for item in part["items"]])
+
+    async def test_runs_wait_for_each_other_and_only_five_fit(self):
+        player = await self.live()
+        runs = [asyncio.create_task(player.browse_folder(None)) for _ in range(5)]
+        await asyncio.sleep(0)
+        with self.assertRaises(Refused) as refusal:
+            await player.browse_folder(None)
+        self.assertEqual(refusal.exception.key, "browse_busy")
+        results = await asyncio.gather(*runs)
+        self.assertTrue(all(result == results[0] for result in results))
+        await player.browse_folder(None)
+
+    async def test_a_slow_folder_ends_before_twenty_seconds(self):
+        player = await self.live()
+        browse = player._link.browse
+
+        async def slow(*arguments):
+            self.time.now += 16
+            return await browse(*arguments)
+
+        with patch.object(player._link, "browse", slow), self.assertRaises(Refused) as refusal:
+            await player.browse_folder(None)
+        self.assertEqual(refusal.exception.key, "browse_slow")
+        self.assertIs(player.access, Access.LIVE)
+
+    async def test_errors_and_a_lost_connection(self):
+        player = await self.live()
+        with self.assertRaises(RequestFailed) as failure:
+            await player.browse_folder("U" * 21 + "Q")
+        self.assertEqual(failure.exception.code, "not_found")
+        self.assertIs(player.access, Access.LIVE)
+        await self.engine.drop()
+        await self.until(lambda: player.access is Access.WAITING)
+        with self.assertRaises(RequestFailed) as failure:
+            await player.browse_folder(None)
+        self.assertEqual(failure.exception.code, "lost")
+
+    async def test_a_cancelled_caller_does_not_block_the_next_one(self):
+        player = await self.live()
+        gone = asyncio.create_task(player.browse_folder(None))
+        await asyncio.sleep(0)
+        gone.cancel()
+        _, items = await player.browse_folder(None)
+        self.assertTrue(items)
+        self.assertTrue(gone.cancelled())
+
+
+class PrivacyTest(RuntimeCase):
+    async def test_an_unexpected_error_shows_only_its_type(self):
+        async def broken(*_):
+            raise ValueError("synthetic-sensitive-detail")
+
+        self.entry = await self.add_entry()
+        with patch.object(_player_link, "open_link", broken), self.assertLogs("custom_components.cassist") as logs:
+            player = await self.set_up(self.entry)
+            await self.until(lambda: player.access is Access.WAITING)
+        self.assertNotIn("synthetic-sensitive-detail", "".join(logs.output))
+        self.assertIn("ValueError", "".join(logs.output))
+
+    async def test_an_entry_without_data_keeps_the_older_path(self):
+        self.assertIs(client.ClientError, client.Unavailable.__mro__[1])
+        entry = await self.add_entry()
+        object.__setattr__(entry, "data", {})
+        with patch.object(runtime, "async_setup_player") as new, self.assertLogs(level="ERROR"):
+            await self.set_up(entry)
+        new.assert_not_called()
+        self.assertIs(entry.state, ConfigEntryState.SETUP_ERROR)
+        self.assertEqual(entry.domain, DOMAIN)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -58,7 +58,7 @@ BROWSE_SECONDS = 20
 BROWSE_PAGES = 16
 BROWSE_WAITING = 4
 # Any other error says that the engine does not follow the contract.
-_WATCH_LATER = {"lost", "unavailable", "rate_limited", "deadline_exceeded", "cancelled"}
+_WATCH_LATER = {"lost", "resync_required", "unavailable", "rate_limited", "deadline_exceeded", "cancelled"}
 _COMMAND_ERRORS = {"unavailable", "rate_limited", "deadline_exceeded", "cancelled", "forbidden"}
 
 type Attempt = Literal["ok", "not_confirmed", "no_answer"]
@@ -456,11 +456,13 @@ class PlayerRuntime:
     async def _send(self, link: _player_link.PlayerLink, command: Command) -> Reply:
         epoch = self._guard.sent()
         self._arm_quiet()
+        ending = False
         try:
             reply = await link.command(command)
         except asyncio.CancelledError:
             # Only stop() and Core's shutdown cancel this task. Whoever waits
             # must still hear that the command may take effect.
+            ending = True
             reply = Reply("unknown")
         except Exception as error:  # noqa: BLE001
             _LOGGER.error("Unexpected %s while sending a command", type(error).__name__)
@@ -468,7 +470,9 @@ class PlayerRuntime:
         if reply.outcome == "unknown":
             self._guard.unknown()
             self._arm_quiet()
-            if self.access is Access.LIVE and self._link is link and not self._trying and not self._stopped:
+            # The link may have called lost() just before; then the usual delay
+            # applies, and access is not LIVE any more.
+            if self.access is Access.LIVE and self._link is link and not self._trying and not ending:
                 # Once and at once, on this connection. The old snapshot stays
                 # until then, so that Stop stays within reach.
                 self._start_attempt()
@@ -617,9 +621,10 @@ async def async_setup_player(
     handle = entry.data.get(CONF_PAIRING)
     try:
         stored = await pairings.pairing(handle) if isinstance(handle, str) else None
-        if stored is not None and stored.settled:
+        if stored is not None:
             # Until a clean end, a restart must assume an open command. If this
-            # cannot be saved, no command may be sent at all.
+            # cannot be saved, no command may be sent at all. A new token has
+            # the flag of the old one until this first write.
             await pairings.set_flags(handle, settled=False)
     except StorageFailed:
         # Not ConfigEntryNotReady: Core would plan attempts of its own.
