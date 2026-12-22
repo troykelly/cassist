@@ -197,6 +197,29 @@ built from and checked against the selected SDK stubs in private scratch; it is
 not reused or distributed. The step installs nothing and uploads no APK, key,
 system image, or worktree files.
 
+## LAN listener under systemd
+
+The [hosted listener check](../.github/workflows/lan-listener.yml) runs the installer's
+own service file in the systemd user manager of two Ubuntu runners (24.04 and 26.04).
+A small program lies where the installer puts the player, so its findings come from
+the running main process, not only from the check at the start. The test covers:
+
+- the protection: a network of its own with nothing in it, and no way to other
+  programs' sockets, terminals or shared memory, or to write to the home, install or
+  music folder;
+- a TCP listener that systemd passes to the service, and a start without one;
+- stopping, crashing, and a start that must fail because a protection is missing.
+
+It needs no secrets and refuses to run anywhere else.
+
+Ubuntu 24.04 and later limit user namespaces through AppArmor, and the player's
+service needs one. So the first step runs the installer's own check on the unchanged
+runner and requires a refusal that names AppArmor. The run page shows that text as a
+warning: **the player cannot be installed there as the system is**. Only then does the
+job lift the limit on its throwaway machine. A pass does not show that the
+installer works on a stock Ubuntu 24.04 or later, and it covers neither Debian,
+Raspberry Pi OS, a sound card, sound nor the engine itself.
+
 ## Home Assistant
 
 `bin/ha-setup` installs isolated environments with uv; the test plugin pins an

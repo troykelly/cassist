@@ -1,0 +1,407 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: Apache-2.0
+"""A listener passed by a real systemd user manager to the service file that the installer writes.
+
+Usage: test_listener.py Stock      what the installer says on this system as it is
+       test_listener.py Listener   the listener, where the sandbox can be applied
+
+The service file is the installer's own text with its own commands. A small program lies where the
+installer puts the player, so everything it reports was measured in the running main process. A
+drop-in adds only the socket unit and shortens the pause before a restart.
+
+Runs only on a throwaway GitHub runner. Apart from the installer's own short check it touches
+only units named cassist-probe-* and the player's runtime folder. docs/development.md says what
+this proves.
+"""
+import ctypes, importlib.util, json, os, platform, pty, shlex, shutil
+import signal, socket, subprocess, sys, tempfile, time, unittest, unittest.mock
+from pathlib import Path
+
+PAYLOAD = Path(__file__).with_name('probe_payload.py').resolve()
+NAME = f'cassist-probe-{os.getpid()}'
+RUN = Path(os.environ.get('XDG_RUNTIME_DIR', '/nonexistent'))
+UNITS = RUN / 'systemd/user'
+
+
+def load(path):
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+private_install = load(Path(__file__).resolve().parents[1] / 'private_install.py')
+probe = load(PAYLOAD)
+quote = private_install.quote
+OWN = RUN / private_install.RUNTIME  # The only place where the service can leave its report.
+# Runners have no sound card, and a service that plays directly must not start without one.
+CARD = Path('/dev/snd').is_dir()
+SOUND = 'direct' if CARD else 'pulse'
+SEEN = {private_install.RUNTIME, *private_install.SOUND[SOUND][1]}  # What the service may see in the runtime folder.
+
+
+def without(name, *words):
+    """Drop-in lines that take away the installer's lines of this name that contain one of the words."""
+    lines = [line for line in private_install.SANDBOX if line.startswith(name + '=')]
+    kept = [line for line in lines if not any(word in line for word in words)]
+    assert len(kept) < len(lines), f'{name} has no such line any more'
+    return [f'{name}=', *kept]
+
+
+def installer_check():
+    """Run the check that the installer makes before a build. Return its refusal, or ''."""
+    said = []
+
+    class Installer(private_install.Installer):
+        def say(self, message):
+            said.append(message)
+
+    with tempfile.TemporaryDirectory(dir=Path.home()) as folder:
+        library = Path(folder, 'music')
+        library.mkdir()
+        entry = {'library': str(library), 'mount': '', 'sound': SOUND, 'ffmpeg': '/bin/true', 'aplay': '/bin/true'}
+        environment = {**os.environ, 'XDG_DATA_HOME': f'{folder}/data'}
+        installer = Installer(Path(__file__).resolve().parents[3], environment)
+        installer.root.mkdir(parents=True)  # As in a real install. The check says nothing about a missing one.
+        try:
+            installer.rehearse(entry)
+        except private_install.Refused as error:
+            return str(error)
+    if said:  # It could not test the service. That is no answer.
+        raise AssertionError(said)
+    return ''
+
+
+def restricted():
+    """Whether AppArmor keeps an ordinary user from using user namespaces, as Ubuntu does since 24.04."""
+    try:
+        return Path('/proc/sys/kernel/apparmor_restrict_unprivileged_userns').read_text().strip() == '1'
+    except FileNotFoundError:
+        return False
+
+
+def note(kind, text):
+    """Show it on the page of the workflow run, not only in the log."""
+    system = platform.freedesktop_os_release()['PRETTY_NAME']
+    print(f'::{kind} title={system}::{text}', flush=True)
+
+
+def systemctl(*words, check=True):
+    return subprocess.run(['systemctl', '--user', *words], check=check, capture_output=True, text=True,
+                          timeout=60).stdout.strip()
+
+
+def state(kind):
+    return systemctl('show', '-p', 'ActiveState', '--value', f'{NAME}.{kind}')
+
+
+def until(what, limit=20):
+    end = time.monotonic() + limit
+    while time.monotonic() < end:
+        value = what()
+        if value:
+            return value
+        time.sleep(.1)
+    raise AssertionError(f'not within {limit} s: {systemctl("status", NAME + ".*", check=False)}')
+
+
+class Stock(unittest.TestCase):
+    """Before the workflow changes the system.
+
+    The installer uses one text for several causes, so this alone does not prove that AppArmor is
+    the reason. Listener starts with the same check, after only that limit was lifted.
+    """
+
+    def test_the_installer_says_clearly_whether_its_sandbox_works_here(self):
+        refusal = installer_check()
+        if restricted():
+            self.assertIn('AppArmor limits user namespaces', refusal,
+                          'The limit is on, but the installer did not name it.')
+            self.assertIn('were not weakened', refusal)
+            reasons = [private_install.CHECK_FAILURES[code].format(code) for code in private_install.NEED_NAMESPACES]
+            self.assertTrue(any(reason in refusal for reason in reasons), refusal)
+            note('warning', f'The player cannot be installed on this system as it is. The installer says: {refusal}')
+        else:
+            self.assertEqual(refusal, '')
+            note('notice', 'The sandbox of the player works on this system as it is.')
+
+
+class Listener(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        refusal = installer_check()
+        if refusal:
+            raise AssertionError(refusal)
+
+    def setUp(self):
+        self.outside = tempfile.TemporaryDirectory(dir='/tmp')  # Must not be visible in the service.
+        self.addCleanup(self.outside.cleanup)
+        self.install = tempfile.TemporaryDirectory(dir=Path.home())  # Stands in for the install folder.
+        self.addCleanup(self.install.cleanup)
+        self.library = Path(self.install.name, 'music')
+        self.library.mkdir()
+        self.report_path = OWN / f'{NAME}.json'
+        self.given = {'write': [], 'connect': [], 'open': [], 'memory': -1}
+        with socket.create_server(('127.0.0.1', 0)) as free:
+            self.port = free.getsockname()[1]
+        self.addCleanup(self.remove)
+
+    def remove(self):
+        for kind in ('socket', 'service'):
+            systemctl('stop', f'{NAME}.{kind}', check=False)
+            (UNITS / f'{NAME}.{kind}').unlink(missing_ok=True)
+        shutil.rmtree(UNITS / f'{NAME}.service.d', ignore_errors=True)
+        systemctl('daemon-reload')
+        systemctl('reset-failed', f'{NAME}.*', check=False)
+        self.report_path.unlink(missing_ok=True)
+
+    def units(self, address='127.0.0.1', part_of=True, stdin='null', with_socket=True, wants=True, changes=(),
+              library=None, sound=SOUND):
+        """Write the installer's service file, a drop-in with only what this test needs, and the socket unit."""
+        folder = UNITS / f'{NAME}.service.d'
+        folder.mkdir(parents=True, exist_ok=True)
+        if with_socket:
+            (UNITS / f'{NAME}.socket').write_text('\n'.join((
+                '[Unit]', f'PartOf={NAME}.service' if part_of else '',
+                '[Socket]', f'ListenStream={address}:{self.port}', 'FreeBind=yes', 'Accept=no', 'Backlog=32',
+                'FileDescriptorName=cassist-lan', '')))
+        ffmpeg = '/usr/bin/ffmpeg' if os.path.exists('/usr/bin/ffmpeg') else '/bin/true'
+        entry = {'library': library or str(self.library), 'mount': '', 'device': 'default', 'sound': sound,
+                 'ffmpeg': ffmpeg, 'aplay': '/bin/true'}
+        binary = Path(self.install.name, 'current', private_install.BINARY)
+        binary.parent.mkdir(exist_ok=True)
+        words = ('/usr/bin/python3', '-B', str(PAYLOAD), str(self.report_path), json.dumps(self.given))
+        binary.write_text(f'#!/bin/sh\nexec {shlex.join(words)}\n')
+        binary.chmod(0o700)
+        (UNITS / f'{NAME}.service').write_text(private_install.unit_text(binary, entry))
+        (folder / 'test.conf').write_text('\n'.join((
+            '[Unit]', f'Wants={NAME}.socket' if wants else '', f'After={NAME}.socket',
+            '[Service]', 'RestartSec=2', f'StandardInput={stdin}', *changes, '')))
+        systemctl('daemon-reload')
+
+    def start(self):
+        self.report_path.unlink(missing_ok=True)
+        systemctl('restart', f'{NAME}.service')
+        return self.report()
+
+    def report(self):
+        until(self.report_path.exists)
+        return json.loads(self.report_path.read_text())
+
+    def ask(self, limit=20):
+        """The process that answers. A connection closed without an answer is an error."""
+        with socket.create_connection(('127.0.0.1', self.port), limit) as client:
+            answer = client.recv(32)
+        self.assertRegex(answer, rb'^[1-9][0-9]*\n$')
+        return int(answer)
+
+    def refused(self):
+        with self.assertRaises(ConnectionRefusedError):
+            self.ask(2)
+
+    def test_passed_to_the_player(self):
+        self.units()
+        report = self.start()
+        self.assertEqual((report['listen_fds'], report['names'], report['listening']), (1, 'cassist-lan', 1))
+        self.assertEqual(report['child_after'], [])
+        self.assertEqual(self.ask(), report['pid'])
+        self.assertEqual(str(report['pid']), systemctl('show', '-p', 'MainPID', '--value', f'{NAME}.service'))
+        accepted = json.loads(self.report_path.read_text())['accepted']
+        self.assertTrue(accepted.pop('cloexec'))
+        self.assertEqual(set(accepted.values()), {'ok'})
+
+    def outside_sockets(self):
+        """Sockets of other programs that answer this user, by the way they would be reached."""
+        found = {'in /tmp': [f'{self.outside.name}/other'], 'without a file': [f'@{NAME}']}
+        for (address,) in found.values():
+            other = socket.socket(socket.AF_UNIX)
+            self.addCleanup(other.close)
+            other.bind(address.replace('@', '\0', 1))
+            other.listen()
+        rows = [line.split() for line in Path('/proc/net/unix').read_text().splitlines()[1:]]
+        # Flag 10000: it listens. Other kinds, such as the log's, are not connected to.
+        paths = sorted({row[7] for row in rows
+                        if len(row) == 8 and row[3] == '00010000' and row[7].startswith('/run/')})
+        own = f'{RUN}/'
+        found['in the runtime folder'] = [path for path in paths if path.startswith(own)
+                                          and path[len(own):].partition('/')[0] not in SEEN]
+        found['in /run'] = [path for path in paths if not path.startswith(own)]
+        found = {place: [path for path in items if probe.attempt(lambda: probe.connect(path)) == 'ok']
+                 for place, items in found.items()}
+        for place, items in found.items():
+            self.assertTrue(items, f'Nothing answers {place}, so nothing would be proven.')
+        return found
+
+    def shared_memory(self):
+        """A System V segment of this user, as other programs have."""
+        libc = ctypes.CDLL(None, use_errno=True)
+        number = libc.shmget(0, 4096, 0o1600)  # A new private one.
+        self.assertGreaterEqual(number, 0)
+        self.addCleanup(libc.shmctl, number, 0, None)  # Removes it.
+        self.assertEqual(probe.attempt(lambda: probe.attach(number)), 'ok')
+        return number
+
+    def test_the_running_player_is_protected(self):
+        """Everything here is measured in the main process. That the check at the start passed is not enough."""
+        sockets = self.outside_sockets()
+        read_only = [str(Path.home()), self.install.name, str(self.library), str(RUN)]
+        for folder in read_only:
+            self.assertEqual(probe.attempt(lambda: probe.create_in(folder)), 'ok', folder)
+        terminal, device = pty.openpty()  # Like a terminal in which the owner works.
+        self.addCleanup(os.close, terminal)
+        self.addCleanup(os.close, device)
+        terminals = [os.ttyname(device), '/dev/ptmx']
+        for path in terminals:
+            self.assertEqual(probe.attempt(lambda: probe.open_device(path)), 'ok', path)
+        self.given = {'write': [*read_only, str(OWN)], 'connect': sum(sockets.values(), []), 'open': terminals,
+                      'memory': self.shared_memory()}
+        self.units()
+        report = self.start()
+
+        def claim(name, value, good):
+            with self.subTest(name):
+                print('PASS' if good else 'FAIL', f'{name}: {value}', flush=True)
+                self.assertTrue(good, value)
+
+        for name, number in report['namespaces'].items():  # Not ipc: what matters there is tested below.
+            claim(f'own {name} namespace', number, number != os.stat(f'/proc/self/ns/{name}').st_ino)
+        for place, paths in sockets.items():
+            results = {path: report['connect'][path] for path in paths}
+            # Any other error, such as a busy program, proves nothing.
+            refusal = 'ECONNREFUSED' if place == 'without a file' else 'ENOENT'
+            claim(f'no socket {place}', results, set(results.values()) == {refusal})
+        claim('no terminals', report['open'], set(report['open'].values()) == {'ENOENT'})
+        claim('no shared memory of others', report['memory'], report['memory'] == 'EPERM')
+        claim('read-only home, install, music and runtime folders', report['write'],
+              report['write'] == {**dict.fromkeys(read_only, 'EROFS'), str(OWN): 'ok'})
+        names = set(report['runtime_folder'])
+        claim('runtime folder with only what is needed', sorted(names), {private_install.RUNTIME} <= names <= SEEN)
+        for folder, (identity, names) in report['temporary'].items():
+            claim(f'own empty {folder}', names, not names and identity != probe.folder_identity(folder))
+        claim('only local sockets', report['socket'], report['socket'] == {
+            'AF_UNIX': 'ok', 'AF_INET': 'EAFNOSUPPORT', 'AF_INET6': 'EAFNOSUPPORT'})
+        claim('system call filter', report['seccomp'], report['seccomp'] == '2')
+        limit = Path('/proc/sys/kernel/io_uring_disabled')  # Not 0: the kernel may be the reason for EPERM.
+        print('kernel.io_uring_disabled:', limit.read_text().strip() if limit.exists() else 'not known')
+        claim('no io_uring', report['uring_inet'], report['uring_inet'] == 'EPERM')
+        if 'ffmpeg_tcp' in report:
+            claim('no network for ffmpeg', report['ffmpeg_tcp'],
+                  'Address family not supported' in report['ffmpeg_tcp'][1])
+
+    def test_the_installer_can_read_what_is_in_force(self):
+        """It judges other files by what systemd reports, and each version words that itself."""
+        self.units()
+        self.start()
+        for name in (*private_install.RELIED_ON, 'SystemCallFilter'):
+            with self.subTest(name):
+                value = systemctl('show', '--all', '-p', name, '--value', f'{NAME}.service')
+                self.assertIs(private_install.in_place(name, value, str(RUN)), True, value[:300])
+
+    def test_a_missing_protection_stops_the_start(self):
+        """The check in the service file refuses, and the installer gives the right reason.
+
+        Not here: 84. systemd makes a user namespace by itself for the other lines.
+        """
+        installer = private_install.Installer('/')
+        cases = [
+            (70, ['ProtectHome=no'], {}),
+            (71, ['SystemCallFilter=', 'SystemCallFilter=~' + ' '.join(
+                (*private_install.IO_URING, *private_install.IPC))], {}),
+            (71, ['LockPersonality=no'], {}),
+            (72, [], {'library': f'{self.library}/gone'}),
+            (75, without('SystemCallFilter', 'io_uring_setup'), {}),
+            (76, ['ReadOnlyPaths=', 'ReadWritePaths=' + quote(str(self.library))], {}),
+            (77, ['BindReadOnlyPaths=%t/systemd'], {}),
+            (78, without('TemporaryFileSystem', '=/tmp:'), {}),
+            (79, ['PrivateNetwork=no'], {}),
+            (81, without('TemporaryFileSystem', '=/dev:'), {}),
+            (82, ['BindReadOnlyPaths=/run/systemd'], {}),
+            (83, ['ProtectSystem=no'], {}),
+            (85, ['RestrictSUIDSGID=no'], {}),
+            (86, ['RestrictAddressFamilies='], {}),
+            (87, ['RestrictNamespaces=no'], {}),
+            (88, without('SystemCallFilter', 'shmget'), {}),
+            (89, ['SystemCallErrorNumber='], {}),
+            (90, ['BindPaths='], {})]
+        if not CARD:
+            cases.append((80, [], {'sound': 'direct'}))
+        for code, changes, entry in cases:
+            with self.subTest(code, changes=changes):
+                self.units(changes=['Restart=no', *changes], **entry)
+                self.report_path.unlink(missing_ok=True)
+                systemctl('restart', f'{NAME}.service', check=False)
+                until(lambda: state('service') == 'failed')
+                self.assertFalse(self.report_path.exists())
+                with unittest.mock.patch.object(private_install, 'UNIT', f'{NAME}.service'):
+                    self.assertIn(private_install.CHECK_FAILURES[code], installer.start_failure())
+
+    def test_starts_without_a_usable_socket(self):
+        self.units()
+        with socket.create_server(('127.0.0.1', self.port)):
+            self.assertEqual(self.start()['listen_fds'], 0)
+            self.assertEqual((state('service'), state('socket')), ('active', 'failed'))
+        self.assertEqual(self.start()['listen_fds'], 1)  # An ordinary restart repairs it.
+
+    def test_starts_without_a_socket_unit(self):
+        self.units(with_socket=False)
+        self.assertEqual(self.start()['listen_fds'], 0)
+
+    def test_foreign_address_gives_no_error(self):
+        self.units(address='192.0.2.77')
+        self.assertEqual(self.start()['address'][0], '192.0.2.77')
+
+    def test_stop_with_part_of_also_closes_the_port(self):
+        self.units()
+        self.start()
+        systemctl('stop', f'{NAME}.service')
+        until(lambda: state('socket') == 'inactive')
+        self.refused()
+        self.assertEqual(state('service'), 'inactive')
+
+    def test_without_part_of_a_connection_starts_a_stopped_player(self):
+        self.units(part_of=False)
+        first = self.start()['pid']
+        systemctl('stop', f'{NAME}.service')
+        self.report_path.unlink()
+        answered = self.ask()
+        self.assertNotEqual(answered, first)
+        self.assertEqual(answered, self.report()['pid'])
+
+    def test_crash(self):
+        """The pause before a restart is not cut short, and the port works again afterwards."""
+        self.units()
+        first = self.start()['pid']
+        self.report_path.unlink()
+        os.kill(first, signal.SIGKILL)
+        began = time.monotonic()
+        until(lambda: state('service') == 'activating')
+        try:
+            print('waiting client got', self.ask())
+        except (ConnectionError, AssertionError) as error:  # Any of these is allowed. What follows is not.
+            print('waiting client got no answer:', type(error).__name__)
+        until(lambda: state('service') == 'active')
+        self.assertGreater(time.monotonic() - began, 1.5)
+        answered = self.ask()
+        self.assertNotEqual(answered, first)
+        self.assertEqual(answered, self.report()['pid'])
+
+    def test_stdin_socket_depends_on_the_socket(self):
+        """Records why StandardInput=socket was not chosen."""
+        self.units(stdin='socket', with_socket=False, wants=False)
+        systemctl('start', f'{NAME}.service', check=False)
+        time.sleep(3)
+        self.assertFalse(self.report_path.exists())
+        self.assertNotEqual(state('service'), 'active')
+        print('no socket:', systemctl('show', '-p', 'ActiveState,SubState,Result,NRestarts', f'{NAME}.service'))
+        self.units(stdin='socket')  # The same service starts once there is one.
+        self.assertTrue(self.start()['stdin_is_socket'])
+
+
+if __name__ == '__main__':
+    if os.environ.get('GITHUB_ACTIONS') != 'true' or os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted':
+        sys.exit('Runs only on a GitHub-hosted runner.')
+    print(subprocess.run(['systemctl', '--version'], capture_output=True, text=True).stdout.splitlines()[0])
+    if systemctl('is-system-running', '--wait', check=False) not in ('running', 'degraded'):
+        sys.exit('No systemd user manager. This is a failure, not a skip.')
+    unittest.main(verbosity=2)
