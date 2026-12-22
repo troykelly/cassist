@@ -7,7 +7,8 @@ directly on your network. It needs no account and no cloud.
 **Not released yet.** The integration needs Home Assistant 2026.10.4 or newer and
 a player that can be paired. This page describes what it does once both exist.
 Install it only from a published release, or earlier if the owner of this project has
-explicitly allowed it for your Home Assistant.
+explicitly allowed it for your Home Assistant. For that case, see
+[a private trial by hand](#a-private-trial-by-hand).
 
 **Pairing needs a player version that supports network control, with network control
 switched on.** If `cassist-engine player pair` gives no code, it says why: follow what it
@@ -108,3 +109,85 @@ cassist-engine player unpair 3    # removes the pairing with ID 3
 What Cassist adds to the diagnostics file is the state of the connection and the player,
 counts and delays: no titles, addresses, codes or keys. Home Assistant adds facts about
 itself and its open repairs. Those can contain the name that you gave the player.
+
+## A private trial by hand
+
+**This is not a release.** Do it only if the owner of this project has allowed it for your
+Home Assistant, in writing and for one exact commit. There are no automatic updates.
+
+### Before you start
+
+- Make a backup of Home Assistant, and keep a copy of it somewhere else.
+- Home Assistant must reach the address and port that you give the player with
+  `--lan-address`. If the music computer has a firewall, allow that TCP port from your
+  home network only. **Never forward the port in your router**, and never open it to the
+  internet.
+- The service of the [private installer](private-install.md) cannot be reached over the
+  network yet. For now, start the player as the
+  [player's guide](local-player.md#pairing-devices) shows. It then runs without the
+  protection of that service, and only while its terminal is open.
+- Home Assistant needs the internet at the first start with Cassist, because it downloads
+  the Python packages that Cassist needs.
+
+### Install or update
+
+Run this in the configuration folder of Home Assistant, the one with
+`configuration.yaml`. Put the whole number of the allowed commit in the first line:
+
+```sh
+COMMIT=PUT-THE-COMMIT-HERE
+mkdir cassist-new &&
+curl -fL -o cassist-new/cassist.tar.gz "https://github.com/troykelly/cassist/archive/$COMMIT.tar.gz" &&
+tar -xzf cassist-new/cassist.tar.gz -C cassist-new &&
+rm -r "cassist-new/cassist-$COMMIT/custom_components/cassist/tests" &&
+echo "$COMMIT" > "cassist-new/cassist-$COMMIT/custom_components/cassist/installed-commit.txt" &&
+mkdir -p custom_components &&
+rm -rf custom_components/cassist &&
+mv "cassist-new/cassist-$COMMIT/custom_components/cassist" custom_components/ &&
+rm -r cassist-new && echo "Installed $COMMIT"
+```
+
+It replaces the old files only after the new ones have arrived. If it does not end with
+`Installed`, nothing may have changed: delete the folder `cassist-new` and try again.
+Then restart Home Assistant completely. An update keeps your pairing.
+
+To see which commit is installed, run `cat custom_components/cassist/installed-commit.txt`
+in the same folder. Home Assistant shows version 0.0.0 for every commit.
+
+| Home Assistant | Configuration folder | Restart |
+| --- | --- | --- |
+| Operating System | `/config`, for example in the app Terminal & SSH | In the settings of Home Assistant |
+| Container | The folder on your computer that the container sees as `/config` | Restart the container. A new container downloads the Python packages again |
+| Core in a Python environment | Usually `.homeassistant` in the home folder of its user | Restart its service |
+
+The files must be readable for the user that runs Home Assistant.
+
+**Begin with a view-only pairing**, with `cassist-engine player pair --view-only`. When
+the title and status look right, [pair again](#pair-again) with control.
+
+### Remove
+
+**Remove the player first, then the files.** Only Cassist itself can delete its key.
+
+1. Go to **Settings > Devices & services > Cassist**, open the three dots next to the
+   player and select **Delete**. Do this for every Cassist player.
+2. Delete the folder `custom_components/cassist`, and restart Home Assistant.
+3. On the music computer, remove the pairing, as shown under
+   [Old pairings stay on the player](#old-pairings-stay-on-the-player).
+
+If you deleted the files first, Home Assistant reports "Integration cassist not found":
+
+- **The player is still listed in Home Assistant:** do not select "Remove previous
+  configurations". Install the same commit again, restart, and then follow the three steps
+  above.
+- **You have removed it already:** the key is still in the file `cassist.pairings` in the
+  folder `.storage`, and no message says so. Remove the pairing on the music computer. The
+  key is useless then, also in backups. If no Cassist player is left, you may delete that
+  one file while Home Assistant is stopped. Change nothing else in `.storage`.
+
+### What was tried
+
+Installing, updating and both orders of removal were tried with Home Assistant Core
+2026.12.2 and 2026.10.4, in a Python environment and with a test player. Not tried:
+Operating System, Container, the download of the Python packages, a browser, two separate
+computers, and real sound.
