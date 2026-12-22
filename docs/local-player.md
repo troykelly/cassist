@@ -106,7 +106,8 @@ cassist-engine player unpair 3              # remove the pairing with ID 3
 ```
 
 They print sentences instead of short error categories. The answer goes to standard
-output, and anything that went wrong to standard error with a non-zero exit status.
+output, and anything that went wrong to standard error with a non-zero exit status. A
+closed standard output, as with `>&-` in a shell, is not noticed: nothing is shown.
 
 Once the player is offered to other devices, `pair` prints the address and one code. All
 values here are made up:
@@ -140,9 +141,9 @@ Later, it can mean that the state folder is missing or empty.
 ```text
 Pairings, newest first:
 
-ID  Access     Paired                          Ends
-12  control    5 minutes ago (2026-12-22 UTC)  in 29 days (2027-01-21 UTC)
-3   view only  21 days ago (2026-12-01 UTC)    in 9 days (2026-12-31 UTC)
+ID  Access     Paired                           Ends
+12  control    5 minutes ago (2026-12-22 UTC)   in 29 days (2027-01-21 UTC)
+3   view only  21 days ago (2026-12-01 UTC)     in 9 days (2026-12-31 UTC)
 
 ID 12 was paired with the newest code.
 To remove a pairing, use its ID. For ID 12, run:
@@ -156,8 +157,10 @@ a device was paired, they are wrong too: `in the future` means that the clock wa
 then, or is behind now. A pairing that has ended leaves the list.
 
 If the player says that the clock is wrong although it is right, the clock was far ahead
-before, and the saved pairings hold that time. Then begin a new list of pairings, as
-described below for a new address.
+before, and the saved pairings hold that time. This does not end by itself while the
+player runs, and a short stop does not help. Begin a new list of pairings, as described
+below for a new address. Pairings made after such a clock was corrected can also end
+earlier than the list says, by up to 23 days.
 
 A pairing keeps its ID, and no other pairing gets it while the saved pairings exist.
 IDs start again after the state folder is emptied or an older copy of it is restored.
@@ -233,7 +236,8 @@ control does not start, even if no device was ever paired. There are two ways ou
    mv -T "$HOME/cassist-state/pairings" "$HOME/cassist-state/pairings-old"
    ```
 
-   Change nothing else in the state folder. Its folder `identity` holds the player's key.
+   If `pairings-old` already exists, use another unused name. Change nothing else in the
+   state folder. Its folder `identity` holds the player's key.
 
 Network control never holds up the music. If it fails, the player plays on, says why in
 `status` and in its log, and tries again by itself if waiting can help. With network

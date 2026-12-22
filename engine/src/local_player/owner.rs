@@ -245,7 +245,7 @@ fn paired_text(pairings: &[PairingEntry], health: &[String], now: u64) -> String
         let width = |entry: &PairingEntry| entry.number.to_string().len();
         let width = pairings.iter().map(width).max().unwrap_or(0).max(2);
         let mut row = |id: &str, access: &str, paired: &str, ends: &str| {
-            let _ = writeln!(text, "{id:<width$}  {access:<9}  {paired:<30}  {ends}");
+            let _ = writeln!(text, "{id:<width$}  {access:<9}  {paired:<31}  {ends}");
         };
         row("ID", "Access", "Paired", "Ends");
         for entry in pairings {
@@ -344,9 +344,16 @@ fn describe(entry: &PairingEntry, now: u64) -> String {
     format!("{}, paired {age}, {date} UTC", access(entry))
 }
 
+/// Correcting the clock is not enough if it was far ahead before: the player's
+/// own time never goes back, and the difference stays while the player runs.
+const CLOCK_WAS_AHEAD: &str = "\
+If they are already right, the clock was ahead before. Then stop the player,
+rename the folder \"pairings\" in its state folder to an unused name, such as
+\"pairings-old\", start the player, and pair every device again.";
+
 fn clock_wrong(now: u64) -> String {
     let clock = clock_now(now);
-    format!("{clock}\nUntil then, the player refuses to pair a device.")
+    format!("{clock}\nUntil then, the player refuses to pair a device.\n{CLOCK_WAS_AHEAD}")
 }
 
 fn clock_now(now: u64) -> String {
@@ -491,7 +498,12 @@ Network control of this player is still starting.
 Wait a few seconds. Then run this again."
                 .into()
         }
-        "clock_behind" => return format!("{}\nNo code was made.", clock_now(unix_now())),
+        "clock_behind" => {
+            return format!(
+                "{}\n{CLOCK_WAS_AHEAD}\nNo code was made.",
+                clock_now(unix_now())
+            )
+        }
         "lan_failed" => return lan_failed("lan_unavailable"),
         "lan_unavailable" => {
             return "\
@@ -628,16 +640,19 @@ devices that you removed since that backup may be paired again.";
     let (cause, step) = match reason {
         "lan_address_missing" => (
             "This computer does not have the address that the player should use.",
-            Retries(
+            Follow(
                 "\
-Check the network. If your router has given this computer a new address:
+Check the network. The player tries again by itself. If your router has given
+this computer a new address:
 1. To keep the pairings, give it the old one again, for example with a
-   reservation in your router. All pairings work again.
+   reservation in your router. All pairings work again, and the player turns
+   network control on by itself.
 2. Only if you cannot do that: every device must be paired again.
    Stop the player. In the folder that the option --state names, rename the
-   folder \"pairings\" to \"pairings-old\". Change nothing else there: the folder
-   \"identity\" holds the player's key. Then start the player
-   with the new address.",
+   folder \"pairings\" to an unused name, such as \"pairings-old\". Change nothing
+   else there: the folder \"identity\" holds the player's key. Then start the
+   player with the new address.
+To check, run: cassist-engine player status",
             ),
         ),
         "lan_port_in_use" => (
@@ -721,8 +736,9 @@ Usually, this computer has got a new address.",
    address and port. All pairings work again.
 2. Only if you cannot do that: every device must be paired again.
    Stop the player. In the folder that the option --state names, rename the
-   folder \"pairings\" to \"pairings-old\". Change nothing else there: the folder
-   \"identity\" holds the player's key. Then start the player.",
+   folder \"pairings\" to an unused name, such as \"pairings-old\". Change nothing
+   else there: the folder \"identity\" holds the player's key. Then start the
+   player.",
             ),
         ),
         "identity_clock_wrong" => (
@@ -737,10 +753,11 @@ Usually, this computer has got a new address.",
             "The time in the saved pairings is far ahead of this computer's clock.",
             Restart(
                 "\
-Correct the date and time. If they are right, the clock was wrong before. Then
-every device must be paired again: stop the player. In the folder that the
-option --state names, rename the folder \"pairings\" to \"pairings-old\". Change
-nothing else there.",
+Check the date and time, and correct them if they are wrong. If they were
+already right, the clock was wrong before. Then every device must be paired
+again: stop the player. In the folder that the option --state names, rename the
+folder \"pairings\" to an unused name, such as \"pairings-old\". Change nothing
+else there.",
             ),
         ),
         "identity_no_space" | "pairing_save_no_space" => (
@@ -937,6 +954,13 @@ mod tests {
                 NOW + 30 * DAY - 5 * MINUTE,
                 true,
             ),
+            entry(
+                7,
+                true,
+                NOW - 59 * MINUTE,
+                NOW + 30 * DAY - 59 * MINUTE,
+                false,
+            ),
             entry(3, false, NOW - 21 * DAY, NOW + 9 * DAY, false),
         ];
         assert_eq!(
@@ -944,9 +968,10 @@ mod tests {
             "\
 Pairings, newest first:
 
-ID  Access     Paired                          Ends
-12  control    5 minutes ago (2026-12-22 UTC)  in 29 days (2027-01-21 UTC)
-3   view only  21 days ago (2026-12-01 UTC)    in 9 days (2026-12-31 UTC)
+ID  Access     Paired                           Ends
+12  control    5 minutes ago (2026-12-22 UTC)   in 29 days (2027-01-21 UTC)
+7   control    59 minutes ago (2026-12-22 UTC)  in 29 days (2027-01-21 UTC)
+3   view only  21 days ago (2026-12-01 UTC)     in 9 days (2026-12-31 UTC)
 
 ID 12 was paired with the newest code.
 To remove a pairing, use its ID. For ID 12, run:

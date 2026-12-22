@@ -25,6 +25,13 @@ No player is running for this user.
 Start the player, or run this as the user who started it.
 ";
 
+const CORRECT_CLOCK: &str = "Correct the date and time, then run the pair command.\n";
+const CLOCK_WAS_AHEAD: &str = "\
+If they are already right, the clock was ahead before. Then stop the player,
+rename the folder \"pairings\" in its state folder to an unused name, such as
+\"pairings-old\", start the player, and pair every device again.
+";
+
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
 struct Home(PathBuf);
@@ -215,15 +222,12 @@ fn a_wrong_clock_gives_no_code() {
     for answer in [json!({"error": "clock_behind"}), pair(false, true)] {
         let (status, stdout, stderr) = run(&["pair"], &answer);
         assert_eq!((status, stdout.as_str()), (Some(1), ""));
-        let lines: Vec<_> = stderr.lines().collect();
-        assert_eq!(lines.len(), 3, "{stderr}");
-        assert!(lines[0].starts_with("This computer's clock seems to be wrong. It says 20"));
+        let (clock, rest) = stderr.split_once('\n').unwrap();
+        assert!(clock.starts_with("This computer's clock seems to be wrong. It says 20"));
+        assert!(clock.ends_with(" UTC."));
         assert_eq!(
-            lines[1..],
-            [
-                "Correct the date and time, then run the pair command.",
-                "No code was made."
-            ]
+            rest,
+            format!("{CORRECT_CLOCK}{CLOCK_WAS_AHEAD}No code was made.\n")
         );
     }
 }
@@ -275,7 +279,7 @@ fn paired_shows_age_and_time_left() {
     assert!(lines[3].ends_with(" days (2096-10-02 UTC)"));
     assert_eq!(
         lines[4],
-        "3   view only  in the future (2096-10-02 UTC)  ended (2020-09-13 UTC)"
+        "3   view only  in the future (2096-10-02 UTC)   ended (2020-09-13 UTC)"
     );
 }
 
@@ -356,6 +360,8 @@ To try again with a new code, run: cassist-engine player pair",
     }
     let stdout = accepted(&["paired"], &paired(&[], &["clock_behind"]));
     assert!(stdout.contains("\nThis computer's clock seems to be wrong. It says "));
+    let refused = "Until then, the player refuses to pair a device.\n";
+    assert!(stdout.ends_with(&format!("{CORRECT_CLOCK}{refused}{CLOCK_WAS_AHEAD}")));
     // Repeating the removal does not help before the restart.
     let both = ["unsaved_removal", "restart_needed"];
     let stdout = accepted(&["paired"], &paired(&[], &both));
@@ -504,8 +510,9 @@ Usually, this computer has got a new address.
    address and port. All pairings work again.
 2. Only if you cannot do that: every device must be paired again.
    Stop the player. In the folder that the option --state names, rename the
-   folder \"pairings\" to \"pairings-old\". Change nothing else there: the folder
-   \"identity\" holds the player's key. Then start the player.
+   folder \"pairings\" to an unused name, such as \"pairings-old\". Change nothing
+   else there: the folder \"identity\" holds the player's key. Then start the
+   player.
 ",
         ),
         (
@@ -747,15 +754,17 @@ Wait a few seconds. Then run this again.
             "\
 Network control of this player is not running.
 This computer does not have the address that the player should use.
-Check the network. If your router has given this computer a new address:
+Check the network. The player tries again by itself. If your router has given
+this computer a new address:
 1. To keep the pairings, give it the old one again, for example with a
-   reservation in your router. All pairings work again.
+   reservation in your router. All pairings work again, and the player turns
+   network control on by itself.
 2. Only if you cannot do that: every device must be paired again.
    Stop the player. In the folder that the option --state names, rename the
-   folder \"pairings\" to \"pairings-old\". Change nothing else there: the folder
-   \"identity\" holds the player's key. Then start the player
-   with the new address.
-The player tries again by itself. To check, run: cassist-engine player status
+   folder \"pairings\" to an unused name, such as \"pairings-old\". Change nothing
+   else there: the folder \"identity\" holds the player's key. Then start the
+   player with the new address.
+To check, run: cassist-engine player status
 Its address is:
 https://192.168.1.20:8443
 ",
