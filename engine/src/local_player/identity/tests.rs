@@ -689,6 +689,7 @@ fn a_new_certificate_keeps_the_pairing_store() {
             identity.leaf.clone(),
             identity.key().clone_key(),
             pairings,
+            None,
         )
         .unwrap();
         // Only a file that names the key can refuse another one.

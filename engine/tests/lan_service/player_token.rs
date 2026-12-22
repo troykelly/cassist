@@ -179,7 +179,7 @@ fn only_capabilities(f: &Fixture) {
 }
 
 #[test]
-fn a_local_player_offer_changes_no_byte_yet() {
+fn only_an_exact_local_player_offer_is_echoed() {
     let (_upstream, f) = full_fixture();
     let player = session_pair(&f, AccessList::for_local_player());
     let other = session_pair(&f, session_acl(true));
@@ -203,17 +203,26 @@ fn a_local_player_offer_changes_no_byte_yet() {
                 assert!(Instant::now() < limit, "the slot stays taken");
                 thread::sleep(Duration::from_millis(20));
             };
-            assert_eq!(reply, format!("{UPGRADED}\r\n"), "{offer:?}");
-            assert_eq!(app_read(&mut client)["maxInFlight"], 1);
+            // Whether or not the controller has the right. This engine has no player,
+            // but on Linux it could have one.
+            let negotiated = offer == one && cfg!(target_os = "linux");
+            let echo = if negotiated { one } else { "" };
+            assert_eq!(reply, format!("{UPGRADED}{echo}\r\n"), "{offer:?}");
+            let (places, answers) = if negotiated {
+                (4, ["not_found", "not_found", "invalid_request"])
+            } else {
+                (1, ["capability_unsupported"; 3])
+            };
+            assert_eq!(app_read(&mut client)["maxInFlight"], places);
             let operations = [
                 "localplayer.watch",
                 "localplayer.browse",
                 "localplayer.command",
             ];
-            for (id, op) in (1..).zip(operations) {
+            for (id, (op, code)) in (1..).zip(operations.into_iter().zip(answers)) {
                 assert_eq!(
                     app_call(&mut client, id, op, json!({}), 5000),
-                    json!({"type":"error","id":id,"code":"capability_unsupported"})
+                    json!({"type":"error","id":id,"code":code})
                 );
             }
             client.close(None).unwrap();

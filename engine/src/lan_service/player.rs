@@ -29,7 +29,7 @@ const MAX_IDENTIFIERS: usize = 4096;
 /// The names of one controller.
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 /// What an identifier costs apart from its name: its places in four tables, which
-/// can be half empty, and its allocations. Calculated, not measured.
+/// can be half empty or a little more, and its allocations. Calculated, not measured.
 const FIXED_COST: usize = 400;
 /// All identifiers of the engine, with their fixed cost. Four controllers with
 /// full tables need about as much.
@@ -348,11 +348,15 @@ impl<V: Stored> Set<V> {
         self.bytes + self.slots.len() * FIXED_COST
     }
 
-    /// Tables do not shrink by themselves, and `FIXED_COST` allows for half.
+    /// Tables do not shrink by themselves. They keep room for the next page and for
+    /// the marks that removed entries leave, or each page could make them grow and
+    /// shrink again. So one can have up to about 2.5 times the places it needs.
     fn shrink(&mut self) {
-        if self.slots.len() * 2 < self.slots.capacity() {
-            self.slots.shrink_to_fit();
-            self.names.shrink_to_fit();
+        let count = self.slots.len();
+        if count * 2 < self.slots.capacity() {
+            let room = count + count / 4 + pages::ITEMS + 1;
+            self.slots.shrink_to(room);
+            self.names.shrink_to(room);
         }
     }
 }

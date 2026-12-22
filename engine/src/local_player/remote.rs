@@ -6,7 +6,7 @@
 //! controller belong to the caller.
 #![allow(
     dead_code,
-    reason = "the LAN service uses it, but no command starts that with a player yet"
+    reason = "the LAN service uses most of it, and tests the rest"
 )]
 
 use super::{

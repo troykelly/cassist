@@ -1,0 +1,425 @@
+//! The whole way of a paired device: the real server process, the code that its
+//! owner gets from the real command, and a client that knows nothing else.
+//!
+//! The client is the test's own. It shows that the engine keeps to its contract,
+//! not that a product does.
+use super::*;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use rustls::{
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider},
+    pki_types::{CertificateDer, ServerName, UnixTime},
+    CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme,
+    StreamOwned,
+};
+use sha2::{Digest, Sha256};
+use std::{io, net::SocketAddr, sync::Arc};
+use tokio_tungstenite::tungstenite::{self, protocol::Role, Message, WebSocket};
+
+type Tls = StreamOwned<ClientConnection, TcpStream>;
+
+/// Accepts one key, whatever the certificate says, as a paired device does.
+#[derive(Debug)]
+struct Pinned(String, Arc<CryptoProvider>);
+
+impl ServerCertVerifier for Pinned {
+    fn verify_server_cert(
+        &self,
+        leaf: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let (_, parsed) = x509_parser::parse_x509_certificate(leaf).unwrap();
+        let pin = URL_SAFE_NO_PAD.encode(Sha256::digest(parsed.public_key().raw));
+        if pin != self.0 {
+            return Err(CertificateError::ApplicationVerificationFailure.into());
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        leaf: &CertificateDer<'_>,
+        signed: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        let algorithms = &self.1.signature_verification_algorithms;
+        verify_tls12_signature(message, leaf, signed, algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        leaf: &CertificateDer<'_>,
+        signed: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        let algorithms = &self.1.signature_verification_algorithms;
+        verify_tls13_signature(message, leaf, signed, algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.1.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// What a device learns from the code, and from nothing else.
+struct Engine {
+    address: SocketAddr,
+    pin: String,
+    grant: String,
+}
+
+impl Engine {
+    fn from_code(code: &str) -> Self {
+        let envelope = URL_SAFE_NO_PAD.decode(code).unwrap();
+        let envelope: Value = serde_json::from_slice(&envelope).unwrap();
+        assert_eq!(envelope["version"], 1);
+        let text = |name: &str| envelope[name].as_str().unwrap().to_owned();
+        let origin = text("origin");
+        Self {
+            address: origin.strip_prefix("https://").unwrap().parse().unwrap(),
+            pin: text("spkiSha256"),
+            grant: text("grant"),
+        }
+    }
+
+    fn connect(&self, pin: &str) -> io::Result<Tls> {
+        #[allow(deprecated, reason = "match the server's classical provider")]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut config = ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Pinned(pin.into(), provider)))
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let mut socket = TcpStream::connect_timeout(&self.address, LIMIT)?;
+        socket.set_read_timeout(Some(LIMIT))?;
+        socket.set_write_timeout(Some(LIMIT))?;
+        let name = ServerName::from(self.address.ip());
+        let mut client = ClientConnection::new(Arc::new(config), name).unwrap();
+        while client.is_handshaking() {
+            client.complete_io(&mut socket)?;
+        }
+        Ok(StreamOwned::new(client, socket))
+    }
+
+    /// The status and the body of the answer to one request.
+    fn request(&self, request: &str, headers: &str, body: &str) -> (u16, String) {
+        let mut tls = self.connect(&self.pin).unwrap();
+        let host = self.address;
+        write!(
+            tls,
+            "{request} HTTP/1.1\r\nHost: {host}\r\n{headers}\r\n{body}"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        tls.read_to_string(&mut answer).unwrap();
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, body.to_owned())
+    }
+
+    fn pair(&self) -> (u16, Value) {
+        let nonce = URL_SAFE_NO_PAD.encode([7; 32]);
+        let body = json!({"grant": self.grant, "retryNonce": nonce}).to_string();
+        let headers = format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        let (status, answer) = self.request("POST /v1/pairing", &headers, &body);
+        (status, serde_json::from_str(&answer).unwrap())
+    }
+
+    fn capabilities(&self, token: &str) -> u16 {
+        let headers = format!("Authorization: Bearer {token}\r\n");
+        self.request("GET /v1/capabilities", &headers, "").0
+    }
+
+    /// The app socket, with the player extension that the reply must confirm.
+    fn open(&self, token: &str) -> Device {
+        let mut tls = self.connect(&self.pin).unwrap();
+        write!(
+            tls,
+            "GET /v1/app HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Protocol: cassist.app.v1\r\nCassist-Local-Player: 1\r\n\
+             Authorization: Bearer {token}\r\n\r\n",
+            self.address
+        )
+        .unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            tls.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8(head).unwrap();
+        assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
+        assert_eq!(head.matches("\r\nCassist-Local-Player: 1\r\n").count(), 1);
+        let mut device = Device {
+            socket: WebSocket::from_raw_socket(tls, Role::Client, None),
+            last: 0,
+            watch: Value::Null,
+            sequence: 0,
+            shown: Value::Null,
+        };
+        let hello = device.read();
+        assert_eq!(hello["type"], "hello");
+        assert_eq!(hello["maxInFlight"], 4);
+        device
+    }
+}
+
+/// One connection, and what the player last showed on it.
+struct Device {
+    socket: WebSocket<Tls>,
+    last: u64,
+    watch: Value,
+    sequence: u64,
+    shown: Value,
+}
+
+impl Device {
+    fn read(&mut self) -> Value {
+        let message = self.socket.read().unwrap();
+        serde_json::from_str(message.to_text().unwrap()).unwrap()
+    }
+
+    fn say(&mut self, message: &Value) {
+        let text = Message::Text(message.to_string().into());
+        self.socket.send(text).unwrap();
+    }
+
+    fn show(&mut self, sequence: u64, snapshot: &mut Value) {
+        self.sequence = sequence;
+        self.shown = snapshot.take();
+        let watch = &self.watch;
+        self.say(&json!({"type": "watchAck", "watchId": watch, "sequence": sequence}));
+    }
+
+    /// Takes one event and acknowledges it. None is left out or repeated.
+    fn event(&mut self, mut message: Value) {
+        assert_eq!(message["type"], "watchEvent", "{message}");
+        assert_eq!(message["watchId"], self.watch);
+        assert_eq!(message["sequence"], self.sequence + 1);
+        self.show(self.sequence + 1, &mut message["snapshot"]);
+    }
+
+    /// The body of the result. Events can come before it.
+    fn ask(&mut self, op: &str, body: &Value) -> Value {
+        self.last += 1;
+        let id = self.last;
+        self.say(&json!({
+            "type": "request", "id": id, "op": op, "timeoutMs": 5000, "body": body,
+        }));
+        loop {
+            let mut message = self.read();
+            if message["type"] == "watchEvent" {
+                self.event(message);
+                continue;
+            }
+            assert_eq!(message["type"], "result", "{op}: {message}");
+            assert_eq!(message["id"], id);
+            return message["body"].take();
+        }
+    }
+
+    fn start_watch(&mut self) {
+        let mut body = self.ask("localplayer.watch", &json!({}));
+        assert_eq!(body["sequence"], 0);
+        self.watch = body["watchId"].take();
+        self.show(0, &mut body["snapshot"]);
+    }
+
+    fn command(&mut self, command: &Value) {
+        let body = self.ask("localplayer.command", command);
+        assert_eq!(body, json!({"outcome": "accepted"}), "{command}");
+    }
+
+    /// Never asks again: the player has to tell by itself.
+    fn until(&mut self, what: &str, ready: impl Fn(&Value) -> bool) {
+        let limit = Instant::now() + LIMIT;
+        while !ready(&self.shown) {
+            assert!(Instant::now() < limit, "timed out: {what}: {}", self.shown);
+            let message = self.read();
+            self.event(message);
+        }
+    }
+
+    fn position(&self) -> u64 {
+        self.shown["track"]["positionMs"].as_u64().unwrap()
+    }
+
+    /// The engine ends the connection by itself, not this side by its time limit.
+    fn assert_ended(mut self) {
+        loop {
+            match self.socket.read() {
+                Ok(Message::Close(_)) => return,
+                // An event may still have been on its way.
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(error)) => {
+                    let kind = error.kind();
+                    let waited = [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut];
+                    assert!(!waited.contains(&kind), "the connection stays open");
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+/// The code that the owner gets on standard output.
+fn code(fixture: &Fixture, address: &str) -> String {
+    let (made, stdout, stderr) = fixture.client(&["pair"]);
+    assert!(made, "{stderr}");
+    assert!(stdout.lines().any(|line| line == address));
+    let code = stdout.lines().max_by_key(|line| line.len()).unwrap();
+    code.to_owned()
+}
+
+/// `seek_ms` lies far behind what plays until then, also at the stub's speed.
+///
+/// Steady progress causes no event, so the device learns the position only from the
+/// events of its own commands. That sound comes out is seen from the owner's side.
+fn pair_and_control(mut fixture: Fixture, address: &str, seek_ms: u64) {
+    fixture.wait("network control", |fixture| {
+        fixture.status()["lan"]["state"] == "running"
+    });
+    let code = code(&fixture, address);
+    let engine = Engine::from_code(&code);
+    assert_eq!(format!("https://{}", engine.address), address);
+
+    // Another key than the one in the code gets not even the grant.
+    let other = URL_SAFE_NO_PAD.encode([7; 32]);
+    assert!(engine.connect(&other).is_err());
+    let (status, receipt) = engine.pair();
+    assert_eq!(status, 201);
+    assert_eq!(receipt["permission"], "control");
+    let token = receipt["accessToken"].as_str().unwrap().to_owned();
+    let (_, listed, _) = fixture.client(&["paired"]);
+    assert!(!listed.contains(&token) && !listed.contains(&engine.grant));
+    assert_eq!(engine.capabilities(&token), 200);
+
+    let mut device = engine.open(&token);
+    device.start_watch();
+    assert_eq!(device.shown["state"], "stopped");
+    assert_eq!(device.shown["controlAllowed"], true);
+    let root = device.ask("localplayer.browse", &json!({}));
+    let album = &root["items"][0];
+    assert_eq!(
+        (&album["title"], &album["kind"]),
+        (&json!("album"), &json!("folder"))
+    );
+    let inside = device.ask("localplayer.browse", &json!({"id": album["id"]}));
+    let items = inside["items"].as_array().unwrap();
+    let titles: Vec<_> = items.iter().map(|item| &item["title"]).collect();
+    assert_eq!(titles, ["1 first", "2 second"]);
+
+    device.command(&json!({"kind": "play", "id": album["id"]}));
+    device.until("the first track", |shown| {
+        shown["state"] == "playing" && shown["track"]["title"] == "1 first"
+    });
+    assert_eq!(
+        device.shown["queue"],
+        json!({"position": 1, "length": 2, "truncated": false})
+    );
+    fixture.wait("sound", |fixture| fixture.position() > 0);
+    let begun = fixture.position();
+    fixture.wait("progress", |fixture| fixture.position() > begun);
+    // Silence comes first, and a real decoder gives other samples than the stub.
+    fixture.wait("sound at the output", |fixture| {
+        fs::read(fixture.path("heard")).is_ok_and(|heard| heard.iter().any(|&byte| byte != 0))
+    });
+
+    device.command(&json!({"kind": "pause"}));
+    device.until("a pause", |shown| shown["state"] == "paused");
+    let paused = device.position();
+    assert!(begun < paused && paused < seek_ms, "{begun} {paused}");
+    assert_eq!(fixture.status()["state"], "paused");
+
+    let instance = device.shown["track"]["trackInstance"].clone();
+    let seek = json!({"kind": "seek", "positionMs": seek_ms, "trackInstance": instance});
+    device.command(&seek);
+    device.until("the new position", |shown| {
+        shown["track"]["positionMs"].as_u64() >= Some(seek_ms)
+    });
+    assert_eq!(device.shown["state"], "paused");
+    device.command(&json!({"kind": "resume"}));
+    device.until("a resume", |shown| shown["state"] == "playing");
+    fixture.wait("sound after the seek", |fixture| {
+        fixture.position() > seek_ms
+    });
+    device.command(&json!({"kind": "pause"}));
+    device.until("a second pause", |shown| shown["state"] == "paused");
+    assert!(device.position() > seek_ms);
+    assert_eq!(device.shown["track"]["trackInstance"], instance);
+
+    device.command(&json!({"kind": "next"}));
+    device.until("the next track", |shown| {
+        shown["track"]["title"] == "2 second"
+    });
+    assert_eq!(device.shown["queue"]["position"], 2);
+    let next = &device.shown["track"]["trackInstance"];
+    assert!(next.as_u64() > instance.as_u64());
+    // The device must not seek in what no longer plays.
+    let late = device.ask("localplayer.command", &seek);
+    assert_eq!(
+        late,
+        json!({"outcome": "rejected", "reason": "stale_track"})
+    );
+
+    device.command(&json!({"kind": "stop"}));
+    device.until("silence", |shown| shown["state"] == "stopped");
+    assert_eq!(device.shown["track"], Value::Null);
+    fixture.wait("tools to end", Fixture::children_gone);
+
+    // At once, and without a question to the device.
+    let (removed, stdout, stderr) = fixture.client(&["unpair", "1"]);
+    assert!(removed, "{stdout}{stderr}");
+    device.assert_ended();
+    assert_eq!(engine.capabilities(&token), 401);
+    // The code was used, so it is worth nothing now.
+    assert_eq!(engine.pair().0, 403);
+
+    let (status, log) = fixture.signal_server(Signal::SIGTERM);
+    assert!(status.success());
+    // So no secret and no name either.
+    assert_eq!(log, "identity_key_created\n");
+}
+
+#[test]
+fn a_device_pairs_and_controls_the_running_player() {
+    let (fixture, address) = networked();
+    for name in ["1 first", "2 second"] {
+        fixture.track(&format!("album/{name}.flac"), LONG);
+    }
+    pair_and_control(fixture, &address, 3_600_000);
+}
+
+/// Real files and a real decoder. Only the sound card is missing.
+#[test]
+#[ignore = "needs /usr/bin/ffmpeg with a FLAC encoder"]
+fn a_device_controls_real_ffmpeg() {
+    const FFMPEG: &str = "/usr/bin/ffmpeg";
+    let (fixture, address) = networked();
+    fs::remove_file(fixture.path("ffmpeg")).unwrap();
+    symlink(FFMPEG, fixture.path("ffmpeg")).unwrap();
+    let album = fixture.path("library/album");
+    fs::create_dir(&album).unwrap();
+    for (name, tone) in [("1 first", 200), ("2 second", 300)] {
+        let made = Command::new(FFMPEG)
+            .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg(format!(
+                "sine=frequency={tone}:sample_rate=8000:duration=1200"
+            ))
+            .arg(album.join(format!("{name}.flac")))
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
+    pair_and_control(fixture, &address, 900_000);
+}

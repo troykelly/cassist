@@ -32,6 +32,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "local_player/network.rs"]
+mod network;
+
 const LIMIT: Duration = Duration::from_secs(20);
 const DEVICE: &str = "stub-device";
 /// 100 minutes at 48 kHz: ten minutes even at the stub output's speed.
@@ -990,8 +993,7 @@ fn networked() -> (Fixture, String) {
     (fixture, format!("https://{address}"))
 }
 
-/// No device can use the player yet, so nobody gets a code. The commit that
-/// changes this turns the first part into a test of the code.
+/// A code is shown once, and nowhere else.
 #[test]
 fn answers_the_owner_while_music_plays() {
     let (mut fixture, address) = networked();
@@ -1002,12 +1004,24 @@ fn answers_the_owner_while_music_plays() {
     let expected = json!({"state": "running", "address": address});
     assert_eq!(fixture.status()["lan"], expected);
 
-    for options in [&["pair"][..], &["pair", "--view-only"]] {
-        let (paired, stdout, stderr) = fixture.client(options);
-        assert!(!paired);
-        assert_eq!(stdout, "");
-        assert!(!stderr.is_empty());
+    let mut codes = Vec::new();
+    for (options, control) in [
+        (&["pair"][..], "It can also control the player."),
+        (&["pair", "--view-only"], "It cannot control the player."),
+    ] {
+        let (made, stdout, stderr) = fixture.client(options);
+        assert!(made, "{stderr}");
+        assert_eq!(stderr, "");
+        assert!(stdout.contains(control));
+        assert!(stdout.lines().any(|line| line == address));
+        // No sentence is as long as a code.
+        let mut long = stdout.lines().filter(|line| line.len() > 150);
+        codes.push(long.next().expect("a code").to_owned());
+        assert_eq!(long.next(), None);
     }
+    assert_ne!(codes[0], codes[1]);
+    let status = fixture.status().to_string();
+    assert!(codes.iter().all(|code| !status.contains(code)));
     assert!(fixture.client(&["paired"]).0);
     // Nobody is paired, so there is nothing to remove.
     assert!(!fixture.client(&["unpair", "1"]).0);
