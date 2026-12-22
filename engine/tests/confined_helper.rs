@@ -350,6 +350,9 @@ fn what_cannot_be_limited_is_not_started() {
         .output()
         .unwrap();
     assert_eq!(missing.status.code(), NOT_STARTED);
+    // How the player asks whether this system can limit a helper at all.
+    let asked = decoder("no-lifeline").arg("/").output().unwrap();
+    assert_eq!(asked.status.code(), NOT_STARTED);
     // The process that was started is the one that ends.
     let killed = decoder("no-lifeline")
         .args([PERL, "-e", "kill 'ABRT', $$; print 'alive'"])

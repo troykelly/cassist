@@ -1028,10 +1028,7 @@ impl Owner {
     fn trouble(&mut self, error: Error) {
         let stalled = error == Error::DecoderStalled;
         // With limits that may not work, it can still be only this file.
-        let one = matches!(
-            error,
-            Error::DecoderFailed | Error::DecoderLimitsUnclear | Error::DecoderLimitsFailed
-        );
+        let one = matches!(error, Error::DecoderFailed | Error::DecoderLimits);
         let index = match &mut self.queue {
             Some(queue) if one || stalled && !queue.reached && !queue.stalled => {
                 queue.stalled |= stalled;

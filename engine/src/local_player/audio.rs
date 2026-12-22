@@ -46,6 +46,17 @@ pub(super) struct Helpers {
     pub(super) lifelines: Arc<Mutex<Vec<OwnedFd>>>,
 }
 
+/// What a trial of the limits showed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Trial {
+    /// Every format can be decoded with them.
+    Work,
+    /// They failed, perhaps only this time.
+    Unclear,
+    /// This system can never limit a helper.
+    NotPossible,
+}
+
 /// Whether `ffmpeg` runs with limits, and what is known about that. See `confine`.
 /// Each of these only ever turns true.
 #[derive(Default)]
@@ -54,16 +65,13 @@ pub(super) struct Limits {
     pub(super) wanted: AtomicBool,
     /// A trial showed that every format can be decoded with them.
     pub(super) work: AtomicBool,
-    /// A trial showed that `ffmpeg` cannot work with them.
+    /// This system can never limit a helper. Nothing else takes the limits away: a
+    /// failure can come from a busy computer, or from a helper that was taken over.
     pub(super) refused: AtomicBool,
     /// No key lies open. Only then can they be given up.
     pub(super) shut: AtomicBool,
-    /// The trial told nothing, and is not repeated any more.
-    pub(super) given_up: AtomicBool,
     /// One bit for each format that was heard with them.
     heard: AtomicU8,
-    /// Shared with every decoder that has them, to count those.
-    decoders: Arc<()>,
 }
 
 impl Limits {
@@ -72,29 +80,14 @@ impl Limits {
         given(&self.wanted) && !(given(&self.refused) && given(&self.shut))
     }
 
-    /// Whether a trial showed anything.
-    pub(super) fn is_known(&self) -> bool {
-        self.work.load(Ordering::SeqCst) || self.refused.load(Ordering::SeqCst)
-    }
-
-    pub(super) fn is_decoding(&self) -> bool {
-        Arc::strong_count(&self.decoders) > 1
-    }
-
     fn hear(&self, format: Format) {
         self.heard.fetch_or(1 << format as u8, Ordering::Relaxed);
     }
 
-    /// Why a file of this format may have failed that is not damaged.
-    fn blame(&self, format: Format) -> Option<Error> {
-        let given = |flag: &AtomicBool| flag.load(Ordering::SeqCst);
-        if given(&self.work) || self.heard.load(Ordering::Relaxed) & (1 << format as u8) != 0 {
-            None
-        } else if given(&self.refused) || given(&self.given_up) {
-            Some(Error::DecoderLimitsFailed)
-        } else {
-            Some(Error::DecoderLimitsUnclear)
-        }
+    /// Whether a file of this format may have failed only because of them.
+    fn may_be_why(&self, format: Format) -> bool {
+        let heard = self.heard.load(Ordering::Relaxed) & (1 << format as u8) != 0;
+        !heard && !self.work.load(Ordering::SeqCst)
     }
 }
 
@@ -186,10 +179,8 @@ pub(super) enum Error {
     UnsupportedDevice,
     DecoderUnavailable,
     DecoderFailed,
-    /// Perhaps only because of its limits. The player finds out by itself.
-    DecoderLimitsUnclear,
-    /// Because of its limits, which cannot be given up.
-    DecoderLimitsFailed,
+    /// Perhaps only because of its limits.
+    DecoderLimits,
     /// No audio in time. Reported as a failure, but it may be the storage.
     DecoderStalled,
     OutputUnavailable,
@@ -210,8 +201,7 @@ impl Error {
             Self::InvalidPosition => "invalid_position",
             Self::UnsupportedDevice => "unsupported_device",
             Self::DecoderUnavailable => "decoder_unavailable",
-            Self::DecoderLimitsUnclear => "decoder_limits_unclear",
-            Self::DecoderLimitsFailed => "decoder_limits_failed",
+            Self::DecoderLimits => "decoder_limits",
             Self::DecoderFailed | Self::DecoderStalled => "decoder_failed",
             Self::OutputUnavailable => "output_unavailable",
             Self::OutputFailed => "output_failed",
@@ -224,4 +214,4 @@ impl Error {
 pub(super) use board::Changes;
 pub(super) use handover::{Command, Completion, Refusal};
 pub(super) use linux::{Player, MAX_POSITION_MS};
-pub(super) use process::can_decode_confined;
+pub(super) use process::try_limits;

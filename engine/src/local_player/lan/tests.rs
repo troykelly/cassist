@@ -21,7 +21,6 @@ const QUICK: Timing = Timing {
     longest_pause: Duration::from_millis(100),
     patience: Duration::from_secs(20),
     look_again: Duration::from_millis(20),
-    trial_pause: Duration::from_millis(5),
 };
 const IMPATIENT: Timing = Timing {
     patience: Duration::from_millis(100),
@@ -32,7 +31,7 @@ const IMPATIENT: Timing = Timing {
 const FREE: System = System {
     protect: || Ok(()),
     // The test program cannot start itself as a launcher.
-    can_confine: |_| Some(true),
+    try_limits: |_| Trial::Work,
     ..SYSTEM
 };
 
@@ -735,7 +734,7 @@ fn a_claimed_state_folder_stays_closed_while_the_service_runs() {
 
         // Without limits for the helpers, the folder is left alone.
         let system = System {
-            can_confine: |_| Some(false),
+            try_limits: |_| Trial::NotPossible,
             ..FREE
         };
         let third = home.player(runtime, system);
@@ -751,18 +750,15 @@ fn a_claimed_state_folder_stays_closed_while_the_service_runs() {
         drop(helpers);
 
         // Now it is free, and each of these keeps it shut and locked for its helpers.
-        for (can_confine, device, category) in [
+        for (try_limits, device, category) in [
             (
-                (|_| Some(false)) as fn(&Path) -> Option<bool>,
+                (|_| Trial::NotPossible) as fn(&Path) -> Trial,
                 "plughw:0",
                 HELPERS_NOT_PROTECTED,
             ),
-            (|_| Some(true), "default", SOUND_NOT_DIRECT),
+            (|_| Trial::Work, "default", SOUND_NOT_DIRECT),
         ] {
-            let system = System {
-                can_confine,
-                ..FREE
-            };
+            let system = System { try_limits, ..FREE };
             let lan = home.player(runtime, system);
             let helpers = lan.claim(&audio(device)).await;
             assert_eq!(count(&helpers), 2);
@@ -819,11 +815,11 @@ fn a_helper_of_a_player_with_a_slow_disk_keeps_the_next_one_out() {
     static HANGS: AtomicBool = AtomicBool::new(true);
     let home = Home::new();
     let hang = System {
-        can_confine: |_| {
+        try_limits: |_| {
             while HANGS.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            Some(true)
+            Trial::Work
         },
         ..FREE
     };
@@ -860,20 +856,13 @@ fn a_helper_of_a_player_with_a_slow_disk_keeps_the_next_one_out() {
     });
 }
 
-/// Only a clear answer takes the limits away, because there can be a key.
+/// A trial can fail because the computer is busy, or because a helper that is left
+/// uses up what `ffmpeg` needs. That must never take the limits away.
 #[test]
-fn keeps_the_limits_if_the_trial_tells_nothing() {
-    static TRIALS: AtomicU32 = AtomicU32::new(0);
+fn a_trial_that_fails_keeps_the_limits_and_network_control_off() {
     let home = Home::new();
-    let unknown = System {
-        can_confine: |_| {
-            TRIALS.fetch_add(1, Ordering::Relaxed);
-            None
-        },
-        ..FREE
-    };
-    let second_try = System {
-        can_confine: |_| (TRIALS.fetch_add(1, Ordering::Relaxed) == 3).then_some(true),
+    let unclear = System {
+        try_limits: |_| Trial::Unclear,
         ..FREE
     };
     let unprotected = System {
@@ -881,69 +870,18 @@ fn keeps_the_limits_if_the_trial_tells_nothing() {
         ..FREE
     };
     block_on(async {
-        for (system, failure) in [
-            (unknown, Some(HELPERS_UNCLEAR)),
-            (second_try, None),
-            (unprotected, Some(NOT_PROTECTED)),
-        ] {
-            let lan = home.player(&home.runtime.0, system);
-            let helpers = lan.claim(&audio("plughw:0")).await;
-            assert!(helpers.limits.apply());
-            assert_eq!(claim_failure(&lan), failure);
-        }
-    });
-    assert_eq!(TRIALS.load(Ordering::Relaxed), 4);
-}
-
-/// The computer is not busy any more, or it stays so.
-#[test]
-fn finds_out_later_whether_the_limits_work() {
-    static TRIALS: AtomicU32 = AtomicU32::new(0);
-    fn answers(trial: u32, answer: Option<bool>) -> Option<bool> {
-        (TRIALS.fetch_add(1, Ordering::Relaxed) + 1 == trial)
-            .then_some(answer)
-            .flatten()
-    }
-    /// The trial, how often it is made, whether the limits stay, and the reason.
-    type Case = (fn(&Path) -> Option<bool>, u32, bool, &'static str);
-    let cases: [Case; 3] = [
-        (|_| answers(4, Some(false)), 4, false, HELPERS_NOT_PROTECTED),
-        (|_| answers(4, Some(true)), 4, true, HELPERS_UNCLEAR),
-        (
-            |_| answers(0, None),
-            2 + super::TRIALS,
-            true,
-            HELPERS_UNCLEAR,
-        ),
-    ];
-    let home = Home::new();
-    let gives_up = AtomicBool::new(false);
-    block_on(async {
-        for (can_confine, trials, limited, shown) in cases {
-            TRIALS.store(0, Ordering::Relaxed);
-            let system = System {
-                can_confine,
-                ..FREE
-            };
+        for (system, failure) in [(unclear, HELPERS_UNCLEAR), (unprotected, NOT_PROTECTED)] {
             let lan = Arc::new(home.player(&home.runtime.0, system));
             let helpers = lan.claim(&audio("plughw:0")).await;
-            assert!(helpers.limits.apply());
-            let limits = &helpers.limits;
+            assert_eq!(count(&helpers), 2);
             with_running(&lan, async {
-                until("an end", || {
-                    limits.is_known() || limits.given_up.load(Ordering::SeqCst)
-                })
-                .await;
-                sleep(QUICK.longest_pause).await;
-                assert_eq!(limits.apply(), limited);
-                assert_eq!(reason(&lan).as_deref(), Some(shown));
+                until_failed(&lan, failure).await;
+                sleep(QUICK.longest_pause * 2).await;
+                assert!(helpers.limits.apply());
             })
             .await;
-            assert_eq!(TRIALS.load(Ordering::Relaxed), trials);
-            gives_up.store(limits.given_up.load(Ordering::SeqCst), Ordering::Relaxed);
         }
     });
-    assert!(gives_up.into_inner());
     assert!(!home.path("identity").exists());
 }
 
@@ -952,7 +890,7 @@ fn finds_out_later_whether_the_limits_work() {
 fn a_key_that_lies_open_keeps_the_limits() {
     let home = Home::new();
     let system = System {
-        can_confine: |_| Some(false),
+        try_limits: |_| Trial::NotPossible,
         ..FREE
     };
     block_on(async {

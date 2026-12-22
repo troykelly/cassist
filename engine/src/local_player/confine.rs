@@ -39,6 +39,9 @@ pub(super) const THIS_PROGRAM: &str = "/proc/self/exe";
 /// player has no lock at all.
 const NO_LIFELINE: &str = "no-lifeline";
 
+/// This system can never limit a helper. Nothing else ends like this, and a helper
+/// cannot bring it about.
+const NOT_POSSIBLE: i32 = 124;
 /// The helper was not limited, and so was not started.
 const NOT_CONFINED: i32 = 125;
 /// It was limited, but its program cannot be run.
@@ -64,7 +67,20 @@ pub(super) fn decoder_arguments(lifelines: &[RawFd]) -> [String; 5] {
 
 /// Whether the launcher gave up, so that the helper never ran.
 pub(super) fn did_not_start(status: ExitStatus) -> bool {
-    matches!(status.code(), Some(NOT_CONFINED | NOT_STARTED))
+    matches!(
+        status.code(),
+        Some(NOT_POSSIBLE | NOT_CONFINED | NOT_STARTED)
+    )
+}
+
+/// Whether this system can never limit a helper.
+pub(super) fn is_not_possible(status: ExitStatus) -> bool {
+    status.code() == Some(NOT_POSSIBLE)
+}
+
+/// Whether it had its limits, but there is no such program, or it cannot be run.
+pub(super) fn has_no_program(status: ExitStatus) -> bool {
+    status.code() == Some(NOT_STARTED)
 }
 
 /// Takes the kind of helper, the player's process number, the lifelines with
@@ -117,8 +133,19 @@ fn prepare(mut args: impl Iterator<Item = OsString>) -> Option<Command> {
         _ => return None,
     };
     // This also sets `no_new_privs`, so no setuid program can shed the filter.
-    seccompiler::apply_filter(&filter).ok()?;
-    Some(program)
+    match seccompiler::apply_filter(&filter) {
+        Ok(()) => Some(program),
+        // The kernel refuses such a filter. Too little memory has other errors.
+        Err(seccompiler::Error::Seccomp(error))
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ENOSYS | libc::EINVAL | libc::EPERM)
+            ) =>
+        {
+            std::process::exit(NOT_POSSIBLE)
+        }
+        Err(_) => None,
+    }
 }
 
 /// Closes whatever the player let slip, except for the standard streams.
@@ -209,7 +236,7 @@ const OLDER: &[libc::c_long] = &[];
 fn decoder_filter(lifelines: &[RawFd]) -> Option<BpfProgram> {
     // The numbers above were checked for these two only.
     if !cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) {
-        return None;
+        std::process::exit(NOT_POSSIBLE);
     }
     let mut rules = BTreeMap::new();
     for call in PLAIN.iter().chain(OLDER) {

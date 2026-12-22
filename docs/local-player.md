@@ -287,26 +287,28 @@ another `XDG_RUNTIME_DIR`. If it cannot be made, network control stays off and s
 `lan_lock_unavailable`.
 
 With network control on, `ffmpeg` runs with limits: it can read files and decode, but not
-write, use the network, start programs, or reach the player. If this system or its
-`ffmpeg` cannot run like that, network control stays off and says
-`lan_helpers_not_protected`. The music then plays without limits, and so it does whenever
-the player starts without `--state`. A damaged music file could then read a key that is
-already there, so treat that key as exposed and make a new one before you use network
-control again. `aplay` has no such limits yet.
+write, use the network, start programs, or reach the player. `aplay` has no such limits yet.
 
-If the computer is too busy to show whether the limits work, `ffmpeg` keeps them, and network
-control stays off until the next start: `lan_helpers_unclear`. The player tries again up to
-six times, while nothing is being decoded. Until it knows, a track can fail with
-`decoder_limits_unclear`: play it again a minute later. If it never finds out, the error is
-`decoder_limits_failed`.
+At its start, the player tries this out with its own samples of silence. If that fails,
+network control stays off until the next start: `lan_helpers_unclear`. The computer may just
+have been busy. `ffmpeg` keeps its limits all the same, because a program that a music file
+took over could make the trial fail on purpose. If `ffmpeg` really does not work with them,
+tracks fail with `decoder_limits`. Then use the `ffmpeg` of your distribution, or start the
+player without `--state` and `--lan-address` to hear music at once.
 
-There is one case in which no music plays: `ffmpeg` does not work with the limits, and the
-player cannot close a state folder that holds a key. `status` then says
-`lan_key_unprotected` and how to get music back.
+Only a system that can never limit a program plays music without limits although `--state` is
+given: `lan_helpers_not_protected`. That is any processor other than 64-bit ARM and x86-64, or
+a kernel or container that refuses such a filter. If the player cannot close a state folder
+with a key there, no music plays at all, and `status` says `lan_key_unprotected` and how to
+get music back.
 
-If you start the player by hand, a helper without limits can outlive it, hide, and remove the
-locks. So restart the computer before you turn network control on for the first time, and
-after `lan_helpers_not_protected`. The installed service does not need this, because systemd
+**Without limits, a damaged music file can read a key that is already there.** That goes for
+every start without `--state`, and for `lan_helpers_not_protected`. Treat that key as exposed,
+and make a new one before you use network control again.
+
+If you start the player by hand, a helper without limits can also outlive it, hide, and remove
+the locks. So restart the computer before you turn network control on for the first time, and
+again after a start without limits. The installed service does not need this, because systemd
 ends all its processes together. That has not been tested on a real machine yet.
 
 Network control works only if the player uses a sound card directly, with a `--device`

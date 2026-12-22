@@ -7,7 +7,7 @@
 //! log. The service can end and start again while the player runs.
 
 use super::{
-    audio::{self, can_decode_confined, Helpers, Limits},
+    audio::{self, try_limits, Helpers, Limits, Trial},
     identity::{self, Access, Folder},
     protocol::{LanAnswer, LanReport, PairCode, PairingEntry, RemovalSave, Response},
     server::thread_builder,
@@ -108,13 +108,7 @@ struct Timing {
     patience: Duration,
     /// How often to see whether the state folder is still closed.
     look_again: Duration,
-    /// Before the trial of `ffmpeg` is repeated. Each further pause is twice as
-    /// long, and there are `TRIALS` of them.
-    trial_pause: Duration,
 }
-
-/// With the pauses, over about ten minutes.
-const TRIALS: u32 = 6;
 
 const TIMING: Timing = Timing {
     claim: Duration::from_secs(5),
@@ -122,7 +116,6 @@ const TIMING: Timing = Timing {
     longest_pause: Duration::from_secs(60),
     patience: Duration::from_secs(20),
     look_again: Duration::from_secs(60),
-    trial_pause: Duration::from_secs(10),
 };
 
 /// Failures that can end without the owner. All others wait for a restart.
@@ -150,15 +143,15 @@ fn may_pass(category: &str) -> bool {
 struct System {
     /// Keeps the key out of core dumps, and away from debuggers.
     protect: fn() -> nix::Result<()>,
-    /// Whether `ffmpeg` runs with its limits. `None` if that could not be told.
-    can_confine: fn(&Path) -> Option<bool>,
+    /// Whether `ffmpeg` works with its limits.
+    try_limits: fn(&Path) -> Trial,
     /// The clock, in Unix seconds. `None` if it is before 1970.
     now: fn() -> Option<u64>,
 }
 
 const SYSTEM: System = System {
     protect: || nix::sys::prctl::set_dumpable(false),
-    can_confine: |ffmpeg| can_decode_confined(ffmpeg, CHECK_LIMIT),
+    try_limits: |ffmpeg| try_limits(ffmpeg, CHECK_LIMIT),
     now: || ClockSample::now().ok().map(|now| now.unix_seconds),
 };
 
@@ -235,15 +228,9 @@ pub(super) struct Lan {
     /// The state folder, for as long as the player runs, or why there is none.
     claimed: OnceLock<Result<Arc<Folder>, &'static str>>,
     /// How `ffmpeg` runs since `claim`.
-    tried: OnceLock<Tried>,
+    limits: OnceLock<Arc<Limits>>,
     /// Locked only for steps that never wait for the disk.
     phase: Mutex<Phase>,
-}
-
-struct Tried {
-    ffmpeg: PathBuf,
-    limits: Arc<Limits>,
-    lifelines: Arc<Mutex<Vec<OwnedFd>>>,
 }
 
 enum Phase {
@@ -387,7 +374,7 @@ impl Lan {
             moved_with: Arc::default(),
             barrier: None,
             claimed: OnceLock::new(),
-            tried: OnceLock::new(),
+            limits: OnceLock::new(),
             phase: Mutex::new(Phase::Starting),
         }
     }
@@ -400,8 +387,8 @@ impl Lan {
     ///
     /// Returns how the helpers have to run from now on. `ffmpeg` gets limits also
     /// if the folder cannot be used now, because there can be a key in it. It runs
-    /// without them only if a trial showed that it does not work with them, and no
-    /// key lies open.
+    /// without them only if this system can never limit a helper, and no key lies
+    /// open.
     pub(super) async fn claim(&self, audio: &audio::Config) -> Helpers {
         const WAITING: u8 = 0;
         const OPENING: u8 = 1;
@@ -435,17 +422,17 @@ impl Lan {
         };
         let keep_barrier = keep.clone();
         let claim = move || {
-            // Music depends on this too. Once more, because the computer can be busy
-            // at its start.
-            let trial = (system.can_confine)(&ffmpeg);
-            let trial = trial.or_else(|| (system.can_confine)(&ffmpeg));
-            note(&tried, trial);
+            let trial = (system.try_limits)(&ffmpeg);
+            tried.work.store(trial == Trial::Work, Ordering::SeqCst);
+            tried
+                .refused
+                .store(trial == Trial::NotPossible, Ordering::SeqCst);
             let opened = || {
                 protected.map_err(|_| NOT_PROTECTED)?;
                 match trial {
-                    Some(true) => {}
-                    Some(false) => return Err(HELPERS_NOT_PROTECTED),
-                    None => return Err(HELPERS_UNCLEAR),
+                    Trial::Work => {}
+                    Trial::NotPossible => return Err(HELPERS_NOT_PROTECTED),
+                    Trial::Unclear => return Err(HELPERS_UNCLEAR),
                 }
                 alone?;
                 let locked = Instant::now() + limit;
@@ -477,7 +464,8 @@ impl Lan {
             if let Some(lifeline) = lifeline {
                 keep(lifeline);
             }
-            // Only after the locks are there.
+            // Only after the locks are there. This is the only moment in a run at which
+            // the limits can go.
             tried.shut.store(shut, Ordering::SeqCst);
             match shut {
                 true => result,
@@ -513,61 +501,14 @@ impl Lan {
             Err(category) => result.and(Err(category)),
         };
         let _ = self.claimed.set(result);
-        let _ = self.tried.set(Tried {
-            ffmpeg: audio.ffmpeg.clone(),
-            limits: Arc::clone(&limits),
-            lifelines: Arc::clone(&lifelines),
-        });
+        let _ = self.limits.set(Arc::clone(&limits));
         Helpers { limits, lifelines }
-    }
-
-    /// Finds out whether `ffmpeg` works with its limits, if the start did not show
-    /// it. Until then, a track that fails may have failed because of them. Never
-    /// while something is decoded with them, which needs the computer.
-    async fn repeat_trial(&self) {
-        let Some(tried) = self.tried.get() else {
-            return;
-        };
-        let limits = &tried.limits;
-        let mut pause = self.timing.trial_pause;
-        for _ in 0..TRIALS {
-            if limits.is_known() {
-                return;
-            }
-            sleep(pause).await;
-            while limits.is_decoding() {
-                sleep(pause).await;
-            }
-            pause *= 2;
-            let (ffmpeg, can_confine) = (tried.ffmpeg.clone(), self.system.can_confine);
-            let trial = on_a_thread(move || can_confine(&ffmpeg)).await;
-            let trial = trial.ok().flatten();
-            if trial == Some(false) && !limits.shut.load(Ordering::SeqCst) {
-                // The start may not have come that far.
-                let state = self.state.clone();
-                let (limits, lifelines) = (Arc::clone(limits), Arc::clone(&tried.lifelines));
-                let shut = on_a_thread(move || {
-                    let keep = move |lifeline| lock(&lifelines).push(lifeline);
-                    let (lifeline, shut) = identity::keep_shut(&state, keep.clone());
-                    lifeline.into_iter().for_each(keep);
-                    limits.shut.store(shut, Ordering::SeqCst);
-                });
-                let _ = timeout(self.timing.claim, shut).await;
-            }
-            note(limits, trial);
-            if trial == Some(false) {
-                self.log.say(self.explain(HELPERS_NOT_PROTECTED));
-            }
-        }
-        if !limits.is_known() {
-            limits.given_up.store(true, Ordering::SeqCst);
-        }
     }
 
     /// The reason to show. What is known about the limits can change after a start
     /// has failed, and matters most if it keeps the music from playing.
     fn explain(&self, category: &'static str) -> &'static str {
-        let limits = self.tried.get().map(|tried| &tried.limits);
+        let limits = self.limits.get();
         match limits.filter(|limits| limits.refused.load(Ordering::SeqCst)) {
             Some(limits) if limits.apply() => KEY_OPEN,
             Some(_) => HELPERS_NOT_PROTECTED,
@@ -600,14 +541,10 @@ impl Lan {
     /// Keeps the service running. Never returns: abort it, and then call `stop`.
     /// `player` is the only link of this process, and lent to each service here.
     pub(super) async fn run(self: Arc<Self>, player: Arc<PlayerLink>) {
-        tokio::join!(self.serve(&player), self.repeat_trial());
-    }
-
-    async fn serve(&self, player: &Arc<PlayerLink>) {
         let mut pause = self.timing.first_pause;
         loop {
             let begun = Instant::now();
-            let category = match self.start(player).await {
+            let category = match self.start(&player).await {
                 Ok(running) => self.watch(running).await,
                 Err(category) => category,
             };
@@ -1085,14 +1022,6 @@ fn is_direct(device: &str) -> bool {
 
 fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn note(limits: &Limits, trial: Option<bool>) {
-    match trial {
-        Some(true) => limits.work.store(true, Ordering::SeqCst),
-        Some(false) => limits.refused.store(true, Ordering::SeqCst),
-        None => {}
-    }
 }
 
 /// The player always claims the state folder first.

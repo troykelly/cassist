@@ -1012,16 +1012,11 @@ fn a_failure_names_the_limits_only_while_they_can_be_the_reason() {
     let limits = Limits::default();
     assert!(!limits.apply());
     limits.wanted.store(true, Ordering::SeqCst);
-    assert_eq!(
-        limits.blame(Format::Flac),
-        Some(Error::DecoderLimitsUnclear)
-    );
+    assert!(limits.apply() && limits.may_be_why(Format::Flac));
     limits.hear(Format::Flac);
-    assert_eq!(limits.blame(Format::Flac), None);
-    limits.given_up.store(true, Ordering::SeqCst);
-    assert_eq!(limits.blame(Format::Wav), Some(Error::DecoderLimitsFailed));
+    assert!(!limits.may_be_why(Format::Flac) && limits.may_be_why(Format::Wav));
     limits.work.store(true, Ordering::SeqCst);
-    assert_eq!(limits.blame(Format::Wav), None);
+    assert!(!limits.may_be_why(Format::Wav));
 }
 
 #[test]

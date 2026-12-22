@@ -1067,9 +1067,10 @@ fn answers_the_owner_while_music_plays() {
     assert_eq!(log, "identity_key_created\n");
 }
 
-/// Without limits, it could reach the key. Music does not need them.
+/// It could fail because of a helper that was taken over, so it keeps its limits.
+/// The way back to music is a start without the state folder.
 #[test]
-fn a_decoder_that_cannot_be_limited_keeps_network_control_off() {
+fn a_decoder_that_fails_with_its_limits_keeps_them() {
     let (mut fixture, _) = networked();
     let (status, _) = fixture.signal_server(Signal::SIGTERM);
     assert!(status.success());
@@ -1080,12 +1081,20 @@ fn a_decoder_that_cannot_be_limited_keeps_network_control_off() {
     fs::write(fixture.path("ffmpeg"), format!("{STUB}{FFMPEG}")).unwrap();
     fixture.start();
     fixture.wait("the failure", |fixture| {
-        fixture.status()["lan"]["reason"] == "lan_helpers_not_protected"
+        fixture.status()["lan"]["reason"] == "lan_helpers_unclear"
     });
-    fixture.play_long_track();
-    assert_eq!(fixture.lines("ffmpeg.log").len(), 1);
+    fixture.track("long.flac", LONG);
+    fixture.accept(&["play", "long.flac"]);
+    fixture.wait("the track to fail", |fixture| {
+        fixture.status()["error"] == "decoder_limits"
+    });
+    assert!(fixture.heard(0).iter().all(Option::is_none));
     // Shut for the helpers all the same.
     assert_eq!(fs::metadata(&state).unwrap().mode() & 0o7777, 0o400);
+    fixture.signal_server(Signal::SIGTERM);
+    fixture.options.clear();
+    fixture.start();
+    fixture.play_long_track();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(!state.join("identity/key.der").exists());
 }

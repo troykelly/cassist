@@ -357,7 +357,8 @@ If they are already right, the clock was ahead before. Then:
    With the installer's service: systemctl --user stop cassist-player
    Otherwise: press Ctrl+C in the terminal where it runs.
    The command \"player stop\" only ends the music and is not enough.
-2. In its state folder, rename the folder \"pairings\" to an unused name, such as
+2. Open its state folder with: chmod 700 FOLDER
+   In it, rename the folder \"pairings\" to an unused name, such as
    \"pairings-old\".
 3. Start the player, and pair every device again.
    With the installer's service: systemctl --user start cassist-player";
@@ -717,37 +718,57 @@ To check, run: cassist-engine player status",
         ),
         "lan_helpers_not_protected" => (
             "\
-ffmpeg does not work with the player's limits here, so music plays without them.
-If there is already a key in the player's state folder, treat it as exposed from
-now on: a damaged music file could have read it.",
+This computer's system cannot limit what ffmpeg may do, so music plays without
+these limits. If there is already a key in the player's state folder, treat it
+as exposed from now on: a damaged music file could have read it.",
             Follow(
                 "\
-1. Install the ffmpeg package of your distribution, if you use another one.
-2. Restart this computer. That ends every program that may be left over.
-3. Before you use network control again, make a new key: start the player with a
-   new, empty state folder, and pair every device again.",
+Network control cannot be used on this system. It needs 64-bit Linux on an ARM
+or Intel/AMD processor, and a container must allow programs to limit themselves.
+Once that is so:
+1. Restart this computer. That ends every program that may be left over.
+2. Make a new key: start the player with a new, empty state folder. On each
+   device, remove the player, then pair it as a new one.",
             ),
         ),
         "lan_key_unprotected" => (
             "\
-No music plays. ffmpeg does not work with the player's limits here, and the
-player could not close its state folder. Without limits, a damaged music file
-could read the player's key there.",
+No music plays. This system cannot limit what ffmpeg may do, and the player
+could not close its state folder. Without limits, a damaged music file could
+read the player's key there.",
             Follow(
                 "\
 To hear music again at once:
-1. Stop the player.
-2. Move the state folder to a place that only you can read, or have it belong to
-   you again, on a disk with an ordinary Linux file system, such as ext4.
-3. Start the player, without network control if you do not need it now.",
+1. Stop the player itself.
+   With the installer's service: systemctl --user stop cassist-player
+   Otherwise: press Ctrl+C in the terminal where it runs.
+   The command \"player stop\" only ends the music and is not enough.
+2. Move the state folder away, to a disk with an ordinary Linux file system,
+   such as ext4. It has to belong to you, with mode 0700.
+3. Start the player without the options --state and --lan-address, or give it
+   that folder in its new place.
+   With the installer's service: systemctl --user start cassist-player",
             ),
         ),
         "lan_helpers_unclear" => (
             "\
-This computer was too busy to show if ffmpeg works with the player's limits.
-Music plays with them. If a track fails with decoder_limits_unclear, wait a
-minute and play it again: the player keeps trying to find out.",
-            Restart("Network control stays off until the next start."),
+At its start, the player could not show that ffmpeg works with its limits. This
+computer may just have been too busy. Music plays with these limits, and network
+control stays off until the next start.",
+            Follow(
+                "\
+1. Stop the player itself.
+   With the installer's service: systemctl --user stop cassist-player
+   Otherwise: press Ctrl+C in the terminal where it runs.
+   The command \"player stop\" only ends the music and is not enough.
+2. Wait until this computer is less busy, and start the player.
+   With the installer's service: systemctl --user start cassist-player
+If tracks still fail with decoder_limits, ffmpeg may not work with these limits.
+Use the ffmpeg package of your distribution. Or, to hear music at once, start
+the player without the options --state and --lan-address. The key in the state
+folder then counts as exposed: before you use network control again, restart this
+computer, and start the player with a new, empty state folder.",
+            ),
         ),
         "lan_sound_not_direct" => (
             "\
