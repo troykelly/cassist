@@ -720,6 +720,49 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(sum(start <= at < start + 1 for at in sent), module._MAX_MESSAGES)
         self.assertGreater(len(sent), 40)
 
+    async def test_room_for_two_unknown_outcomes_at_once(self):
+        link = await self.link(watching=True)
+        with patch.object(link._messages.pace, "sent", wraps=link._messages.pace.sent) as sent:
+            await asyncio.sleep(1)  # the messages of link() are over
+            started = time.monotonic()
+            for _ in range(module._PACE_MESSAGES - 1):
+                self.assertEqual(await link.command(Command("next")), ACCEPTED)
+            self.engine.answer(HOLD)
+            both = [asyncio.ensure_future(link.command(Command(kind))) for kind in ("next", "stop")]
+            await self.engine.until(lambda: self.engine.commands[-1]["kind"] == "stop")
+            for number in list(link._requests):
+                link._expire(number)  # as if their 5 s were over
+            self.assertEqual(await asyncio.gather(*both), [UNKNOWN, UNKNOWN])
+            # The runtime then watches twice, and events can follow.
+            for _ in range(2):
+                await link.watch()
+                await self.engine.settled()
+            for _ in range(2):
+                await self.engine.publish(self.snapshot())
+                await self.engine.settled()
+            self.assertLess(time.monotonic() - started, 0.9)
+        self.assertEqual(sent.call_count - 1, module._MAX_MESSAGES)  # a stop does not count
+        self.assertEqual(self.events.losses, 0)
+
+    async def test_no_browse_is_sent_after_its_time(self):
+        link = await self.link()
+        late = asyncio.get_running_loop().time() - 1
+        failure = RequestFailed("deadline_exceeded")
+        for earliest in (0.0, late):
+            with self.assertRaises(RequestFailed) as raised:
+                await link._turn(earliest, late, failure)
+            self.assertIs(raised.exception, failure)
+        # The same for a whole browse: the loop is blocked while it waits to repeat.
+        self.engine.browse_limit = 0
+        with patch.object(module, "REQUEST_SECONDS", 1.2):
+            browse = asyncio.ensure_future(link.browse(FOLDER))
+            await self.engine.until(lambda: self.engine._connection().browses)
+            await link.command(Command("next"))  # The refusal came before this reply.
+            time.sleep(1.3)  # noqa: ASYNC251 - blocking the loop is the point
+            await self.fails(browse, "rate_limited")
+        await link.command(Command("next"))
+        self.assertEqual(self.engine._connection().browses, 1)
+
     async def test_rate_limited_page_is_asked_for_once_more(self):
         folder, = self.large_folders(1, pages=3)
         link = await self.link()
@@ -876,7 +919,7 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
                     # What follows a browse at once was never held back.
                     self.assertLessEqual(sum(start <= at < start + 1 - 1e-9 for at in messages), module._PACE_MESSAGES + others)
                 # Not slower than it has to be.
-                self.assertLess(clock(), 200 / min(12, 18 / (1 + others)) + 2)
+                self.assertLess(clock(), 200 / min(12, module._PACE_MESSAGES / (1 + others)) + 2)
 
     # Bytes and memory
 
