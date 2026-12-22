@@ -255,7 +255,7 @@ run `chmod 700` before you go back to it.
 
 If the disk hangs in the very moment in which the player has the folder open at its start,
 the music waits until it answers. This protects the key. In all other cases, a problem
-with the folder does not hold up the music for more than about 20 seconds.
+with the folder does not hold up the music for more than about 25 seconds.
 
 A helper program that a damaged music file took over could outlive the player. So every
 helper keeps two locks: one on the state folder, and one on the folder `helpers` beside the
@@ -269,8 +269,24 @@ With network control on, `ffmpeg` runs with limits: it can read files and decode
 write, use the network, start programs, or reach the player. If this system or its
 `ffmpeg` cannot run like that, network control stays off and says
 `lan_helpers_not_protected`. The music then plays without limits, and so it does whenever
-the player starts without `--state`. A damaged music file could then reach a key that is
-already there. `aplay` has no such limits yet.
+the player starts without `--state`. A damaged music file could then read a key that is
+already there, so treat that key as exposed and make a new one before you use network
+control again. `aplay` has no such limits yet.
+
+If the computer is too busy to show whether the limits work, `ffmpeg` keeps them, and network
+control stays off until the next start: `lan_helpers_unclear`. The player tries again up to
+six times, while nothing is being decoded. Until it knows, a track can fail with
+`decoder_limits_unclear`: play it again a minute later. If it never finds out, the error is
+`decoder_limits_failed`.
+
+There is one case in which no music plays: `ffmpeg` does not work with the limits, and the
+player cannot close a state folder that holds a key. `status` then says
+`lan_key_unprotected` and how to get music back.
+
+If you start the player by hand, a helper without limits can outlive it, hide, and remove the
+locks. So restart the computer before you turn network control on for the first time, and
+after `lan_helpers_not_protected`. The installed service does not need this, because systemd
+ends all its processes together. That has not been tested on a real machine yet.
 
 Network control works only if the player uses a sound card directly, with a `--device`
 that begins with `plughw:`. With PulseAudio, PipeWire or `default` it stays off and says

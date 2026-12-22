@@ -289,6 +289,45 @@ fn a_helper_gets_no_other_open_file_and_keeps_its_lifeline() {
     assert_eq!(text(&output), expected);
 }
 
+/// A known gap, not a protection: a helper without limits can free the locks for
+/// everybody who shares them, and stay. So the docs ask for a restart of the
+/// computer after such a run. With limits, it cannot.
+#[test]
+fn only_a_helper_without_limits_can_free_the_locks_of_all() {
+    let scratch = Scratch::new();
+    let paths = ["state", "runtime"].map(|name| scratch.path(name));
+    let locks = paths.each_ref().map(|path| {
+        let lock = File::create(path).unwrap();
+        lock.try_lock_shared().unwrap();
+        pass_on(&lock);
+        lock
+    });
+    let is_free = || {
+        paths
+            .each_ref()
+            .map(|path| File::open(path).unwrap().try_lock().is_ok())
+    };
+    let numbers = locks.each_ref().map(|lock| lock.as_raw_fd().to_string());
+    let calls = numbers
+        .each_ref()
+        .map(|number| format!("unlock,{},{number},{}", libc::SYS_flock, libc::LOCK_UN))
+        .join(";");
+    let run = |mut helper: Command| {
+        let output = helper.args([PERL, "-e", CALLS]).arg(&calls).output();
+        text(&output.unwrap()).to_owned()
+    };
+    let unknown = libc::ENOSYS;
+    assert_eq!(
+        run(decoder(&numbers.join(","))),
+        format!("unlock {unknown}\nunlock {unknown}\n")
+    );
+    assert_eq!(is_free(), [false, false]);
+    assert_eq!(run(Command::new("/usr/bin/env")), "unlock 0\nunlock 0\n");
+    // The player still has both open, and would not notice.
+    assert_eq!(is_free(), [true, true]);
+    drop(locks);
+}
+
 #[test]
 fn what_cannot_be_limited_is_not_started() {
     let scratch = Scratch::new();
@@ -438,11 +477,10 @@ fn a_helper_that_escapes_the_player_keeps_the_lock() {
     std::thread::sleep(Duration::from_millis(300));
 
     let next = File::open(&path).unwrap();
-    // Otherwise this kernel is stricter, and the lock is free rightly.
-    if kill(helper, None).is_ok() {
-        assert!(next.try_lock().is_err());
-        kill(helper, Signal::SIGKILL).unwrap();
-    }
+    // On a stricter kernel, this would show nothing, and must not look as if.
+    kill(helper, None).expect("the helper should have outlived the player");
+    assert!(next.try_lock().is_err());
+    kill(helper, Signal::SIGKILL).unwrap();
     let deadline = Instant::now() + LIMIT;
     while next.try_lock().is_err() {
         assert!(Instant::now() < deadline, "the lock is never free");

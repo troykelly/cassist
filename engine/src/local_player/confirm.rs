@@ -38,7 +38,7 @@ pub(super) struct Challenge {
 impl Challenge {
     pub(super) fn new(directory: &Path) -> io::Result<(Self, Question)> {
         let mut random = [0; RANDOM_BYTES];
-        getrandom::fill(&mut random).map_err(io::Error::other)?;
+        getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
         let digits: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
         let confirm = format!("{PREFIX}{digits}");
         let path = directory.join(&confirm);

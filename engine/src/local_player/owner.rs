@@ -660,7 +660,10 @@ fn lan_reason(reason: &str) -> Option<(Cow<'static, str>, Step)> {
 
     const PRIVATE: &str = "\
 Only you may have access to it: mode 0700 for the folder, 0600 for its files.
-Its folders \"identity\" and \"pairings\" may hold no other folders.";
+To look inside, stop the player and run: chmod 700 FOLDER
+If there is a folder in its folders \"identity\" or \"pairings\", move it out.
+Mount nothing in it, and give the folder's real path, not a link to it.
+Until this is solved, a damaged music file could reach the player's key.";
     const BACKUP: &str = "\
 Restore the folder from a backup. Without one, use a new, empty state folder
 and pair your devices again. After a restore, check the list of pairings:
@@ -708,14 +711,37 @@ To check, run: cassist-engine player status",
         ),
         "lan_helpers_not_protected" => (
             "\
-The player could not limit what ffmpeg may do. Music plays, but until the next
-start, a damaged music file could reach a key that is already in the player's
-state folder.",
-            Restart(
+ffmpeg does not work with the player's limits here, so music plays without them.
+If there is already a key in the player's state folder, treat it as exposed from
+now on: a damaged music file could have read it.",
+            Follow(
                 "\
-Play only files that you trust for now. Then install the ffmpeg package of
-your distribution, if you use another one.",
+1. Install the ffmpeg package of your distribution, if you use another one.
+2. Restart this computer. That ends every program that may be left over.
+3. Before you use network control again, make a new key: start the player with a
+   new, empty state folder, and pair every device again.",
             ),
+        ),
+        "lan_key_unprotected" => (
+            "\
+No music plays. ffmpeg does not work with the player's limits here, and the
+player could not close its state folder. Without limits, a damaged music file
+could read the player's key there.",
+            Follow(
+                "\
+To hear music again at once:
+1. Stop the player.
+2. Move the state folder to a place that only you can read, or have it belong to
+   you again, on a disk with an ordinary Linux file system, such as ext4.
+3. Start the player, without network control if you do not need it now.",
+            ),
+        ),
+        "lan_helpers_unclear" => (
+            "\
+This computer was too busy to show if ffmpeg works with the player's limits.
+Music plays with them. If a track fails with decoder_limits_unclear, wait a
+minute and play it again: the player keeps trying to find out.",
+            Restart("Network control stays off until the next start."),
         ),
         "lan_sound_not_direct" => (
             "\
@@ -768,7 +794,8 @@ The systemd socket needs exactly one ListenStream= with an address and a port.",
                 "\
 Stop any other player that uses it, and any ffmpeg or aplay that is left over
 from an earlier one. If there is none, check the disk with that folder, and
-every network drive that this computer uses.",
+every network drive that this computer uses. The computer can also have been too
+busy. Then it is enough to start the player again.",
             ),
         ),
         "lan_lock_unavailable" => (
@@ -872,7 +899,7 @@ mod tests {
     use super::*;
 
     /// All that can stop the network part.
-    const REASONS: [&str; 48] = [
+    const REASONS: [&str; 50] = [
         "lan_address_missing",
         "lan_port_in_use",
         "lan_listener_failed",
@@ -883,6 +910,8 @@ mod tests {
         "lan_service_ended",
         "lan_process_not_protected",
         "lan_helpers_not_protected",
+        "lan_helpers_unclear",
+        "lan_key_unprotected",
         "lan_sound_not_direct",
         "lan_unavailable",
         "lan_lock_unavailable",

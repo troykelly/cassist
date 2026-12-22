@@ -6,7 +6,15 @@
 //! position reported here is what was *rendered*: up to about a third of a
 //! second of it can still be queued in the output pipe, `aplay` and ALSA.
 
-use std::{fs::File, os::fd::OwnedFd, path::PathBuf, sync::Arc};
+use std::{
+    fs::File,
+    os::fd::OwnedFd,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicU8, Ordering},
+        Arc, Mutex,
+    },
+};
 
 mod anchor;
 mod board;
@@ -31,11 +39,63 @@ pub(super) struct Config {
 /// How helper programs run. By default as without network control.
 #[derive(Default)]
 pub(super) struct Helpers {
-    /// `ffmpeg` runs with limits. See `confine`.
-    pub(super) confined: bool,
+    pub(super) limits: Arc<Limits>,
     /// Shared locks. Every helper inherits them while this exists, with or without
-    /// limits. The next player opens its state folder only once all are gone.
-    pub(super) lifelines: Vec<OwnedFd>,
+    /// limits. The next player opens its state folder only once all are gone. One
+    /// can come late, for the helpers from then on. None is ever taken out.
+    pub(super) lifelines: Arc<Mutex<Vec<OwnedFd>>>,
+}
+
+/// Whether `ffmpeg` runs with limits, and what is known about that. See `confine`.
+/// Each of these only ever turns true.
+#[derive(Default)]
+pub(super) struct Limits {
+    /// Always, once the player was started with network control.
+    pub(super) wanted: AtomicBool,
+    /// A trial showed that every format can be decoded with them.
+    pub(super) work: AtomicBool,
+    /// A trial showed that `ffmpeg` cannot work with them.
+    pub(super) refused: AtomicBool,
+    /// No key lies open. Only then can they be given up.
+    pub(super) shut: AtomicBool,
+    /// The trial told nothing, and is not repeated any more.
+    pub(super) given_up: AtomicBool,
+    /// One bit for each format that was heard with them.
+    heard: AtomicU8,
+    /// Shared with every decoder that has them, to count those.
+    decoders: Arc<()>,
+}
+
+impl Limits {
+    pub(super) fn apply(&self) -> bool {
+        let given = |flag: &AtomicBool| flag.load(Ordering::SeqCst);
+        given(&self.wanted) && !(given(&self.refused) && given(&self.shut))
+    }
+
+    /// Whether a trial showed anything.
+    pub(super) fn is_known(&self) -> bool {
+        self.work.load(Ordering::SeqCst) || self.refused.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn is_decoding(&self) -> bool {
+        Arc::strong_count(&self.decoders) > 1
+    }
+
+    fn hear(&self, format: Format) {
+        self.heard.fetch_or(1 << format as u8, Ordering::Relaxed);
+    }
+
+    /// Why a file of this format may have failed that is not damaged.
+    fn blame(&self, format: Format) -> Option<Error> {
+        let given = |flag: &AtomicBool| flag.load(Ordering::SeqCst);
+        if given(&self.work) || self.heard.load(Ordering::Relaxed) & (1 << format as u8) != 0 {
+            None
+        } else if given(&self.refused) || given(&self.given_up) {
+            Some(Error::DecoderLimitsFailed)
+        } else {
+            Some(Error::DecoderLimitsUnclear)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +186,10 @@ pub(super) enum Error {
     UnsupportedDevice,
     DecoderUnavailable,
     DecoderFailed,
+    /// Perhaps only because of its limits. The player finds out by itself.
+    DecoderLimitsUnclear,
+    /// Because of its limits, which cannot be given up.
+    DecoderLimitsFailed,
     /// No audio in time. Reported as a failure, but it may be the storage.
     DecoderStalled,
     OutputUnavailable,
@@ -146,6 +210,8 @@ impl Error {
             Self::InvalidPosition => "invalid_position",
             Self::UnsupportedDevice => "unsupported_device",
             Self::DecoderUnavailable => "decoder_unavailable",
+            Self::DecoderLimitsUnclear => "decoder_limits_unclear",
+            Self::DecoderLimitsFailed => "decoder_limits_failed",
             Self::DecoderFailed | Self::DecoderStalled => "decoder_failed",
             Self::OutputUnavailable => "output_unavailable",
             Self::OutputFailed => "output_failed",

@@ -30,7 +30,7 @@ use super::{
     length,
     linux::Timing,
     process::decoder_command,
-    Config, Error, Folder, Format, Opener, Player, State, Status, Track,
+    Config, Error, Folder, Format, Limits, Opener, Player, State, Status, Track,
 };
 
 /// Only reached by a broken build; no test passes by waiting this long.
@@ -1004,6 +1004,24 @@ fn child_failures_are_reported_and_recovered() {
         drop(speaker);
         assert_recovers(&rig, &player);
     }
+}
+
+/// A file is only called damaged if its format is known to work with the limits.
+#[test]
+fn a_failure_names_the_limits_only_while_they_can_be_the_reason() {
+    let limits = Limits::default();
+    assert!(!limits.apply());
+    limits.wanted.store(true, Ordering::SeqCst);
+    assert_eq!(
+        limits.blame(Format::Flac),
+        Some(Error::DecoderLimitsUnclear)
+    );
+    limits.hear(Format::Flac);
+    assert_eq!(limits.blame(Format::Flac), None);
+    limits.given_up.store(true, Ordering::SeqCst);
+    assert_eq!(limits.blame(Format::Wav), Some(Error::DecoderLimitsFailed));
+    limits.work.store(true, Ordering::SeqCst);
+    assert_eq!(limits.blame(Format::Wav), None);
 }
 
 #[test]

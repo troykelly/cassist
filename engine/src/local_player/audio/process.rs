@@ -14,11 +14,11 @@ use std::{
     io::{self, Read, Write},
     os::{
         fd::{AsFd, AsRawFd, RawFd},
-        unix::process::CommandExt,
+        unix::process::{CommandExt, ExitStatusExt},
     },
     path::Path,
     process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
-    sync::Arc,
+    sync::{Arc, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -28,6 +28,7 @@ use nix::sys::wait::WaitStatus;
 use nix::{
     errno::Errno,
     fcntl::{fcntl, FcntlArg, OFlag},
+    libc,
     sys::{
         epoll::{Epoll, EpollEvent, EpollFlags},
         memfd::{memfd_create, MFdFlags},
@@ -37,7 +38,7 @@ use nix::{
     unistd::Pid,
 };
 
-use super::{Config, Error, Format};
+use super::{Config, Error, Format, Limits};
 use crate::local_player::confine;
 
 pub(super) const OUTPUT_TOKEN: u64 = 1;
@@ -155,8 +156,9 @@ fn confined_decoder_command(
 }
 
 /// Whether this system can limit `ffmpeg`, and it then decodes every format. The
-/// samples hold a moment of silence. Blocks for `limit` at most.
-pub(super) fn can_decode_confined(ffmpeg: &Path, limit: Duration) -> bool {
+/// samples hold a moment of silence. Blocks for `limit` at most. `None` if that
+/// was too short, or if nothing could be started.
+pub(in crate::local_player) fn can_decode_confined(ffmpeg: &Path, limit: Duration) -> Option<bool> {
     const SAMPLES: [(Format, &[u8]); 5] = [
         (Format::Flac, include_bytes!("silence/silence.flac")),
         (Format::Mp3, include_bytes!("silence/silence.mp3")),
@@ -175,13 +177,11 @@ pub(super) fn can_decode_confined(ffmpeg: &Path, limit: Duration) -> bool {
         Ok((Process(Some(child)), decoded))
     };
     // All at once, as each of them mostly waits. Whatever is left is killed.
-    let Ok(mut running) = SAMPLES
+    let running = SAMPLES
         .into_iter()
         .map(start)
-        .collect::<Result<Vec<_>, _>>()
-    else {
-        return false;
-    };
+        .collect::<Result<Vec<_>, _>>();
+    let mut running = running.ok()?;
     let end = Instant::now() + limit;
     while Instant::now() < end {
         let mut waiting = Vec::new();
@@ -190,16 +190,19 @@ pub(super) fn can_decode_confined(ffmpeg: &Path, limit: Duration) -> bool {
             match process.exit_status() {
                 Ok(None) => waiting.push((process, decoded)),
                 Ok(Some(status)) if status.success() && has_audio() => {}
-                _ => return false,
+                // Killed from outside, for example because memory was short.
+                Ok(Some(status)) if status.signal() == Some(libc::SIGKILL) => return None,
+                Ok(Some(_)) => return Some(false),
+                Err(_) => return None,
             }
         }
         if waiting.is_empty() {
-            return true;
+            return Some(true);
         }
         running = waiting;
         thread::sleep(Duration::from_millis(5));
     }
-    false
+    None
 }
 
 fn with_decoder_arguments(
@@ -268,6 +271,9 @@ pub(super) struct Decoder {
     process: Process,
     stdout: ChildStdout,
     watched: bool,
+    format: Format,
+    /// If it was started with them, and what counts it.
+    limits: Option<(Arc<Limits>, Arc<()>)>,
 }
 
 impl Decoder {
@@ -278,9 +284,15 @@ impl Decoder {
         format: Format,
         position_ms: u64,
     ) -> Result<Self, Error> {
-        let prepared = if config.helpers.confined {
-            let lifelines = config.helpers.lifelines.iter().map(AsRawFd::as_raw_fd);
-            let lifelines: Vec<RawFd> = lifelines.collect();
+        let limits = &config.helpers.limits;
+        let limits = limits
+            .apply()
+            .then(|| (Arc::clone(limits), Arc::clone(&limits.decoders)));
+        let prepared = if limits.is_some() {
+            let lifelines = config.helpers.lifelines.lock();
+            let lifelines = lifelines.unwrap_or_else(PoisonError::into_inner);
+            // They stay open, so the numbers stay right without the lock.
+            let lifelines: Vec<RawFd> = lifelines.iter().map(AsRawFd::as_raw_fd).collect();
             confined_decoder_command(&config.ffmpeg, &lifelines, file, format, position_ms)
         } else {
             decoder_command(&config.ffmpeg, file, format, position_ms)
@@ -297,6 +309,28 @@ impl Decoder {
             process,
             stdout,
             watched: false,
+            format,
+            limits,
+        })
+    }
+
+    /// It has supplied audio.
+    pub(super) fn heard(&self) {
+        if let Some((limits, _)) = &self.limits {
+            limits.hear(self.format);
+        }
+    }
+
+    /// Why it ended without all of its audio. `status` is `None` if unknown.
+    pub(super) fn failure(&self, status: Option<ExitStatus>) -> Error {
+        let Some((limits, _)) = &self.limits else {
+            return Error::DecoderFailed;
+        };
+        // Otherwise the launcher could not start it with its limits.
+        let started = !status.is_some_and(confine::did_not_start);
+        limits.blame(self.format).unwrap_or(match started {
+            true => Error::DecoderFailed,
+            false => Error::DecoderUnavailable,
         })
     }
 

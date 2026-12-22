@@ -1130,8 +1130,8 @@ syswrite(STDOUT, pack('f<*', (0.5, 0.5) x $done));
 struct Stayed(Pid);
 
 impl Stayed {
-    /// Also `None` if this kernel ends it with its player.
-    fn after(fixture: &mut Fixture) -> Option<Self> {
+    /// Fails if this kernel ends it with its player: nothing would be shown then.
+    fn after(fixture: &mut Fixture) -> Self {
         let marker = fixture.path("stays");
         let marker = marker.as_os_str().as_encoded_bytes();
         let find = || {
@@ -1153,7 +1153,8 @@ impl Stayed {
         let helper = find().unwrap();
         fixture.signal_server(Signal::SIGKILL);
         std::thread::sleep(Duration::from_millis(300));
-        kill(helper.0, None).is_ok().then_some(helper)
+        kill(helper.0, None).expect("the helper should have outlived the player");
+        helper
     }
 
     fn end(self) {
@@ -1202,17 +1203,25 @@ syswrite(STDOUT, pack('f<*', 0.5, 0.5));
 
     fixture.start();
     fixture.wait("network control", running);
-    let Some(first) = Stayed::after(&mut fixture) else {
-        return;
-    };
+    let first = Stayed::after(&mut fixture);
     fixture.start();
     fixture.wait("the refusal beside the first helper", not_ready);
     first.end();
-    let second = Stayed::after(&mut fixture).expect("another helper that stays");
+    let second = Stayed::after(&mut fixture);
     fixture.start();
     fixture.wait("the refusal beside the second helper", not_ready);
     let state = fs::metadata(fixture.path("state")).unwrap();
     assert_eq!(state.mode() & 0o7777, 0o400);
+    // Nor does one make a first key beside it.
+    fixture.signal_server(Signal::SIGTERM);
+    let state = fixture.path("state");
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    for folder in ["identity", "pairings"] {
+        fs::remove_dir_all(state.join(folder)).unwrap();
+    }
+    fixture.start();
+    fixture.wait("the refusal to make a key", not_ready);
+    assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
     second.end();
     fixture.signal_server(Signal::SIGTERM);
     fixture.start();

@@ -73,6 +73,7 @@ OUTCOMES = {
         'storage_slow', 'unsaved_removal', 'owner_not_confirmed', 'state_directory_not_closed', 'lan_helpers_not_protected',
         'state_directory_entered', 'state_directory_opened', 'state_directory_not_ready', 'lan_sound_not_direct',
         'confirmation_unavailable', 'lan_lock_unavailable',
+        'decoder_limits_failed', 'decoder_limits_unclear', 'lan_helpers_unclear', 'lan_key_unprotected',
         'address_changed', 'identity_key_created', 'lan_service_failed', 'pairing_directory_in_use', 'pairing_save_unconfirmed',
         ), NEVER),
 }

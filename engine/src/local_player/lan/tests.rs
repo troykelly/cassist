@@ -21,6 +21,7 @@ const QUICK: Timing = Timing {
     longest_pause: Duration::from_millis(100),
     patience: Duration::from_secs(20),
     look_again: Duration::from_millis(20),
+    trial_pause: Duration::from_millis(5),
 };
 const IMPATIENT: Timing = Timing {
     patience: Duration::from_millis(100),
@@ -31,7 +32,7 @@ const IMPATIENT: Timing = Timing {
 const FREE: System = System {
     protect: || Ok(()),
     // The test program cannot start itself as a launcher.
-    can_confine: |_| true,
+    can_confine: |_| Some(true),
     ..SYSTEM
 };
 
@@ -698,8 +699,8 @@ fn a_claimed_state_folder_stays_closed_while_the_service_runs() {
         let runtime = &home.runtime.0;
         let lan = Arc::new(home.player(runtime, FREE));
         let helpers = lan.claim(&audio("plughw:0")).await;
-        assert!(helpers.confined);
-        assert_eq!(helpers.lifelines.len(), 2);
+        assert!(helpers.limits.apply());
+        assert_eq!(count(&helpers), 2);
         assert_eq!(mode(), 0o400);
         with_running(&lan, async {
             until_running(&lan).await;
@@ -723,8 +724,8 @@ fn a_claimed_state_folder_stays_closed_while_the_service_runs() {
         let held = lan.claimed.get().unwrap().clone().unwrap();
         let limited = second.claim(&audio("plughw:0")).await;
         // Its helpers keep the next one out all the same.
-        assert!(limited.confined);
-        assert_eq!(limited.lifelines.len(), 2);
+        assert!(limited.limits.apply());
+        assert_eq!(count(&limited), 2);
         assert_eq!(
             second.claimed.get().unwrap().as_ref().err(),
             Some(&STATE_NOT_READY)
@@ -734,13 +735,13 @@ fn a_claimed_state_folder_stays_closed_while_the_service_runs() {
 
         // Without limits for the helpers, the folder is left alone.
         let system = System {
-            can_confine: |_| false,
+            can_confine: |_| Some(false),
             ..FREE
         };
         let third = home.player(runtime, system);
         let unlimited = third.claim(&audio("plughw:0")).await;
-        assert!(!unlimited.confined);
-        assert_eq!(unlimited.lifelines.len(), 2);
+        assert!(!unlimited.limits.apply());
+        assert_eq!(count(&unlimited), 2);
         let failed = third.claimed.get().unwrap().as_ref().err();
         assert_eq!(failed, Some(&HELPERS_NOT_PROTECTED));
         // The lock lasts as long as a helper holds the lifeline.
@@ -752,11 +753,11 @@ fn a_claimed_state_folder_stays_closed_while_the_service_runs() {
         // Now it is free, and each of these keeps it shut and locked for its helpers.
         for (can_confine, device, category) in [
             (
-                (|_| false) as fn(&Path) -> bool,
+                (|_| Some(false)) as fn(&Path) -> Option<bool>,
                 "plughw:0",
                 HELPERS_NOT_PROTECTED,
             ),
-            (|_| true, "default", SOUND_NOT_DIRECT),
+            (|_| Some(true), "default", SOUND_NOT_DIRECT),
         ] {
             let system = System {
                 can_confine,
@@ -764,14 +765,19 @@ fn a_claimed_state_folder_stays_closed_while_the_service_runs() {
             };
             let lan = home.player(runtime, system);
             let helpers = lan.claim(&audio(device)).await;
-            assert_eq!(helpers.lifelines.len(), 2);
-            assert_eq!(helpers.confined, category == SOUND_NOT_DIRECT);
+            assert_eq!(count(&helpers), 2);
+            assert_eq!(helpers.limits.apply(), category == SOUND_NOT_DIRECT);
             assert_eq!(lan.claimed.get().unwrap().as_ref().err(), Some(&category));
             assert_eq!(folder(), Err(IDENTITY_IN_USE));
             assert_eq!(mode(), 0o400);
         }
         assert_eq!(folder(), Ok(()));
     });
+}
+
+/// How many locks the helpers get that start now.
+fn count(helpers: &Helpers) -> usize {
+    helpers.lifelines.lock().unwrap().len()
 }
 
 /// What a claim that failed says, or `None`.
@@ -817,7 +823,7 @@ fn a_helper_of_a_player_with_a_slow_disk_keeps_the_next_one_out() {
             while HANGS.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            true
+            Some(true)
         },
         ..FREE
     };
@@ -827,7 +833,7 @@ fn a_helper_of_a_player_with_a_slow_disk_keeps_the_next_one_out() {
         let slow = home.player(runtime, hang);
         let stays = slow.claim(&device).await;
         assert_eq!(claim_failure(&slow), Some(STATE_NOT_READY));
-        assert_eq!(stays.lifelines.len(), 1);
+        assert_eq!(count(&stays), 1);
         drop(slow);
         // Nobody has the lock of the folder itself.
         assert_eq!(unclaimed(&home.scratch.0, home.owner).map(drop), Ok(()));
@@ -838,7 +844,125 @@ fn a_helper_of_a_player_with_a_slow_disk_keeps_the_next_one_out() {
         let last = home.player(runtime, FREE);
         last.claim(&device).await;
         assert_eq!(claim_failure(&last), None);
+        drop(last);
+
+        // The disk answers after the music has begun. The helpers from then on
+        // have the lock of the folder too, whatever the runtime folder is.
+        let late = home.player(runtime, hang);
+        let helpers = late.claim(&device).await;
+        assert_eq!(count(&helpers), 1);
         HANGS.store(false, Ordering::Relaxed);
+        until("the late lock", || count(&helpers) == 2).await;
+        let elsewhere = Scratch::new();
+        let next = home.player(&elsewhere.0, FREE);
+        next.claim(&device).await;
+        assert_eq!(claim_failure(&next), Some(STATE_NOT_READY));
+    });
+}
+
+/// Only a clear answer takes the limits away, because there can be a key.
+#[test]
+fn keeps_the_limits_if_the_trial_tells_nothing() {
+    static TRIALS: AtomicU32 = AtomicU32::new(0);
+    let home = Home::new();
+    let unknown = System {
+        can_confine: |_| {
+            TRIALS.fetch_add(1, Ordering::Relaxed);
+            None
+        },
+        ..FREE
+    };
+    let second_try = System {
+        can_confine: |_| (TRIALS.fetch_add(1, Ordering::Relaxed) == 3).then_some(true),
+        ..FREE
+    };
+    let unprotected = System {
+        protect: || Err(Errno::EPERM),
+        ..FREE
+    };
+    block_on(async {
+        for (system, failure) in [
+            (unknown, Some(HELPERS_UNCLEAR)),
+            (second_try, None),
+            (unprotected, Some(NOT_PROTECTED)),
+        ] {
+            let lan = home.player(&home.runtime.0, system);
+            let helpers = lan.claim(&audio("plughw:0")).await;
+            assert!(helpers.limits.apply());
+            assert_eq!(claim_failure(&lan), failure);
+        }
+    });
+    assert_eq!(TRIALS.load(Ordering::Relaxed), 4);
+}
+
+/// The computer is not busy any more, or it stays so.
+#[test]
+fn finds_out_later_whether_the_limits_work() {
+    static TRIALS: AtomicU32 = AtomicU32::new(0);
+    fn answers(trial: u32, answer: Option<bool>) -> Option<bool> {
+        (TRIALS.fetch_add(1, Ordering::Relaxed) + 1 == trial)
+            .then_some(answer)
+            .flatten()
+    }
+    let cases: [(fn(&Path) -> Option<bool>, u32, bool, &str); 3] = [
+        (|_| answers(4, Some(false)), 4, false, HELPERS_NOT_PROTECTED),
+        (|_| answers(4, Some(true)), 4, true, HELPERS_UNCLEAR),
+        (
+            |_| answers(0, None),
+            2 + super::TRIALS,
+            true,
+            HELPERS_UNCLEAR,
+        ),
+    ];
+    let home = Home::new();
+    let gives_up = AtomicBool::new(false);
+    block_on(async {
+        for (can_confine, trials, limited, shown) in cases {
+            TRIALS.store(0, Ordering::Relaxed);
+            let system = System {
+                can_confine,
+                ..FREE
+            };
+            let lan = Arc::new(home.player(&home.runtime.0, system));
+            let helpers = lan.claim(&audio("plughw:0")).await;
+            assert!(helpers.limits.apply());
+            let limits = &helpers.limits;
+            with_running(&lan, async {
+                until("an end", || {
+                    limits.is_known() || limits.given_up.load(Ordering::SeqCst)
+                })
+                .await;
+                sleep(QUICK.longest_pause).await;
+                assert_eq!(limits.apply(), limited);
+                assert_eq!(reason(&lan).as_deref(), Some(shown));
+            })
+            .await;
+            assert_eq!(TRIALS.load(Ordering::Relaxed), trials);
+            gives_up.store(limits.given_up.load(Ordering::SeqCst), Ordering::Relaxed);
+        }
+    });
+    assert!(gives_up.into_inner());
+    assert!(!home.path("identity").exists());
+}
+
+/// The only case in which `ffmpeg` keeps limits that do not work.
+#[test]
+fn a_key_that_lies_open_keeps_the_limits() {
+    let home = Home::new();
+    let system = System {
+        can_confine: |_| Some(false),
+        ..FREE
+    };
+    block_on(async {
+        let lan = home.player(&home.runtime.0, system);
+        let helpers = lan.claim(&audio("plughw:0")).await;
+        assert!(!helpers.limits.apply());
+        // Whatever else went wrong, this matters more.
+        lan.fail(STATE_NOT_READY);
+        assert_eq!(reason(&lan).as_deref(), Some(HELPERS_NOT_PROTECTED));
+        helpers.limits.shut.store(false, Ordering::SeqCst);
+        assert!(helpers.limits.apply());
+        assert_eq!(reason(&lan).as_deref(), Some(KEY_OPEN));
     });
 }
 
@@ -852,8 +976,8 @@ fn without_the_lock_in_the_runtime_folder_nothing_is_opened() {
         let lan = home.lan(home.passed(), QUICK);
         let helpers = lan.claim(&audio("plughw:0")).await;
         assert_eq!(claim_failure(&lan), Some(NO_LOCK));
-        assert!(helpers.confined);
-        assert_eq!(helpers.lifelines.len(), 1);
+        assert!(helpers.limits.apply());
+        assert_eq!(count(&helpers), 1);
     });
     assert!(!home.path("identity").exists());
 }
@@ -881,6 +1005,7 @@ fn takes_a_port_as_soon_as_it_is_free() {
         held,
         owner,
         said,
+        runtime: _runtime,
     } = home;
     drop(held);
     block_on(async {
