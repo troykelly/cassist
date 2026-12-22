@@ -994,7 +994,15 @@ enum Composed {
     ExpireResource,
     #[cfg(target_os = "linux")]
     Seek(SeekCase),
+    #[cfg(target_os = "linux")]
+    Url(UrlCase),
 }
+
+#[cfg(target_os = "linux")]
+#[path = "url_tests.rs"]
+mod url_tests;
+#[cfg(target_os = "linux")]
+use url_tests::UrlCase;
 
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1222,7 +1230,32 @@ fn composed_service_worker(case: Composed) {
     use std::net::{TcpListener, UdpSocket};
 
     #[cfg(target_os = "linux")]
-    let seek_attempt = matches!(case, Composed::Seek(_));
+    let url_case = match case {
+        Composed::Url(case) => Some(case),
+        _ => None,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let url_attempt = false;
+    #[cfg(target_os = "linux")]
+    let url_attempt = url_case.is_some();
+    // Queue for the shared body slot before any grant or lease starts to age.
+    #[cfg(target_os = "linux")]
+    let _serial_retention =
+        url_attempt.then(|| crate::url_source::URL_WAVE_TEST_LOCK.blocking_lock());
+    #[cfg(target_os = "linux")]
+    let url_accepted = matches!(url_case, Some(UrlCase::Accept | UrlCase::ExpireAfterAccept));
+    #[cfg(target_os = "linux")]
+    let url_stopped = url_case.and_then(|case| match case {
+        UrlCase::Retire => Some(1),
+        UrlCase::ExpireAfterAccept => Some(3),
+        _ => None,
+    });
+    #[cfg(not(target_os = "linux"))]
+    let url_stopped: Option<usize> = None;
+    #[cfg(not(target_os = "linux"))]
+    let url_accepted = false;
+    #[cfg(target_os = "linux")]
+    let seek_attempt = matches!(case, Composed::Seek(_) | Composed::Url(_));
     #[cfg(not(target_os = "linux"))]
     let seek_attempt = false;
     #[cfg(target_os = "linux")]
@@ -1247,9 +1280,13 @@ fn composed_service_worker(case: Composed) {
     // must decode a third packet [193,241) from the new selection.
     let raw: Vec<i16> = (if seek_attempt { -241..241 } else { -147..147 }).collect();
     let pcm = wave(2, &raw);
-    let ordinary = (!seek_attempt).then(|| Fixture::new(&pcm).open().unwrap());
     #[cfg(target_os = "linux")]
-    let sealed = seek_attempt.then(|| sealed_seek_wave(&pcm));
+    let sealed_required = seek_attempt && url_case != Some(UrlCase::Unsealed);
+    #[cfg(not(target_os = "linux"))]
+    let sealed_required = false;
+    let ordinary = (!sealed_required).then(|| Fixture::new(&pcm).open().unwrap());
+    #[cfg(target_os = "linux")]
+    let sealed = sealed_required.then(|| sealed_seek_wave(&pcm));
     #[cfg(target_os = "linux")]
     let wave = sealed
         .as_ref()
@@ -1265,21 +1302,34 @@ fn composed_service_worker(case: Composed) {
     let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
     tx.set_nonblocking(true).unwrap();
     tx.connect(rx.local_addr().unwrap()).unwrap();
-    let (catalog, mut route) = Route::new(
-        ["source", "target", "graph"],
-        wave,
-        &owner,
-        (SOURCE, TAP),
-        Generations {
-            source: g,
-            target: g,
-            graph: g,
-            roster: g,
-            route: g,
-            clock: g,
-        },
-        Sink::Loopback(tx),
-    )
+    let generations = Generations {
+        source: g,
+        target: g,
+        graph: g,
+        roster: g,
+        route: g,
+        clock: g,
+    };
+    let (catalog, mut route) = if url_attempt {
+        Route::new_with_sources(
+            ["source", "target", "graph"],
+            wave,
+            &owner,
+            (SOURCE, TAP),
+            generations,
+            Sink::Loopback(tx),
+            Some("url"),
+        )
+    } else {
+        Route::new(
+            ["source", "target", "graph"],
+            wave,
+            &owner,
+            (SOURCE, TAP),
+            generations,
+            Sink::Loopback(tx),
+        )
+    }
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -1287,7 +1337,14 @@ fn composed_service_worker(case: Composed) {
     let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     let leaf = certificate.cert.into();
     let key = PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()).into();
-    let acl = AccessList::new(&["target"], &["source"], &["graph"], &[]).unwrap();
+    let sources = ["source", "url"];
+    let acl = AccessList::new(
+        &["target"],
+        &sources[..1 + usize::from(url_attempt)],
+        &["graph"],
+        &[],
+    )
+    .unwrap();
     fn start_service(
         listener: TcpListener,
         origin: &str,
@@ -1329,7 +1386,7 @@ fn composed_service_worker(case: Composed) {
     let (state_owner, service, grant_id, secret) =
         start_service(listener, &origin, leaf, key, catalog, acl);
     let state = &state_owner;
-    let (pair, id, entry, revision) = {
+    let (pair, id, entry, revision, url_entry) = {
         let mut authority = state.authority().unwrap();
         let now = ClockSample::now().unwrap();
         let pair = authority
@@ -1360,6 +1417,21 @@ fn composed_service_worker(case: Composed) {
             )
             .unwrap();
         let entry = s.queue[0].id.clone();
+        if url_attempt {
+            sessions
+                .control
+                .edit(
+                    0,
+                    Edit::Enqueue {
+                        source: sessions.catalog.source("url").unwrap(),
+                        before: None,
+                    },
+                    now.monotonic,
+                )
+                .unwrap();
+        }
+        let s = &sessions.control.sessions[0];
+        let url_entry = s.queue.get(1).map(|e| e.id.clone());
         let revision = tag(
             &id,
             pair.controller_id,
@@ -1367,7 +1439,7 @@ fn composed_service_worker(case: Composed) {
             user.binding_revision(),
             true,
         );
-        (pair, id, entry, revision)
+        (pair, id, entry, revision, url_entry)
     };
     let admission = ws::Admission::new(
         state,
@@ -1464,7 +1536,10 @@ fn composed_service_worker(case: Composed) {
         return;
     }
     let mut running = running.unwrap();
-    assert_eq!(running.receipt(&admission).unwrap().revision, 2);
+    assert_eq!(
+        running.receipt(&admission).unwrap().revision,
+        2 + u64::from(url_attempt)
+    );
     // Controller revocation after commit must not revoke the independent owner.
     if let Some(service) = &service {
         assert!(service.revoke_grant(grant_id).unwrap());
@@ -1543,6 +1618,32 @@ fn composed_service_worker(case: Composed) {
                 job.decode()
             })
         })
+    } else if url_attempt {
+        #[cfg(not(target_os = "linux"))]
+        unreachable!();
+        #[cfg(target_os = "linux")]
+        {
+            let result = url_tests::drive(
+                url_case.unwrap(),
+                running,
+                &mut clock,
+                &ptp,
+                inbox,
+                &runtime,
+                &admission,
+                state,
+                &id,
+                &entry,
+                url_entry.as_deref().unwrap(),
+                &fence,
+                expiry,
+                grant_id,
+                &rx,
+                &raw,
+            );
+            drop(sender);
+            result
+        }
     } else if seek_attempt {
         #[cfg(not(target_os = "linux"))]
         unreachable!();
@@ -1653,7 +1754,16 @@ fn composed_service_worker(case: Composed) {
         drop(sender);
         result
     };
-    let expected = if held {
+    #[cfg(not(target_os = "linux"))]
+    let _ = url_entry;
+    let expected = if let Some(packets) = url_stopped {
+        assert!(matches!(end, worker::End::Retired), "{end:?}, {cost:?}");
+        assert_eq!(
+            (cost.packets, cost.captures),
+            (packets.try_into().unwrap(), 1)
+        );
+        packets
+    } else if held {
         assert!(matches!(end, worker::End::Retired), "{end:?}, {cost:?}");
         assert_eq!((cost.decode_loans, cost.packets), (1, 0));
         0
@@ -1674,7 +1784,9 @@ fn composed_service_worker(case: Composed) {
         1
     } else {
         assert!(matches!(end, worker::End::Finished), "{end:?}, {cost:?}");
-        let packets = if seek_accepted {
+        let packets = if url_accepted {
+            5
+        } else if seek_accepted {
             4
         } else if seek_attempt {
             5
@@ -1694,14 +1806,21 @@ fn composed_service_worker(case: Composed) {
         let p = Packet::parse(&bytes[..n]).unwrap();
         assert_eq!(p.sequence, 65534u16.wrapping_add(i as u16));
         assert_eq!(p.timestamp, 48_000 + START as u32 + 17 + 48 * i as u32);
-        let source_frame = 1 + 48 * (i + usize::from(seek_accepted && i > 0));
-        assert!(p
-            .payload
-            .iter()
-            .copied()
-            .eq(raw[2 * source_frame..2 * source_frame + 96]
-                .iter()
+        if url_accepted && i >= 2 {
+            let source_frame = 97 + 48 * (i - 2);
+            assert!(p.payload.iter().copied().eq((1000 + 2 * source_frame as i16
+                ..1000 + 2 * source_frame as i16 + 96)
                 .flat_map(|s| s.to_be_bytes())));
+        } else {
+            let source_frame = 1 + 48 * (i + usize::from(seek_accepted && i > 0));
+            assert!(p
+                .payload
+                .iter()
+                .copied()
+                .eq(raw[2 * source_frame..2 * source_frame + 96]
+                    .iter()
+                    .flat_map(|s| s.to_be_bytes())));
+        }
     }
     assert_eq!(
         rx.recv(&mut bytes).unwrap_err().kind(),
@@ -1711,11 +1830,13 @@ fn composed_service_worker(case: Composed) {
     assert!(!owner.reserved_in_fixture());
     let sessions = state.sessions.as_ref().unwrap().lock().unwrap();
     let session = &sessions.control.sessions[0];
-    let terminal = if seek_accepted { 4 } else { 3 };
+    let terminal = 3 + u64::from(seek_accepted || url_accepted) + u64::from(url_attempt);
     assert_eq!(session.revision, terminal);
     assert!(session.active.is_none());
     assert!(session.changes.iter().map(|&(rev, _)| rev).eq(0..=terminal));
-    assert!(matches!(sessions.receipts[0].kind, Committed::Started(2)));
+    assert!(
+        matches!(sessions.receipts[0].kind, Committed::Started(v) if v == 2 + u64::from(url_attempt))
+    );
 }
 
 #[test]

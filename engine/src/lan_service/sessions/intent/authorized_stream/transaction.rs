@@ -1,4 +1,4 @@
-//! Internal start, same-source seek and terminal commits. No LAN dispatcher.
+//! Internal start, seek, source switch and terminal commits. No LAN dispatcher.
 use super::*;
 use crate::session::reservation::HandoffFence;
 use std::sync::Arc;
@@ -15,6 +15,7 @@ pub(super) struct Pending<'a> {
     intent_generation: u64,
     next_revision: u64,
     active: core::Active,
+    resource_deadline: Instant,
 }
 
 /// On the authority→Sessions path. Only a scoped request can consume a key.
@@ -150,6 +151,7 @@ pub(super) fn begin_with_fence<'a>(
             intent_generation,
             next_revision,
             active,
+            resource_deadline,
         },
         selected,
         cancel,
@@ -258,6 +260,7 @@ impl<'a> Pending<'a> {
                 stream: staged.stream.take().expect("checked isolated stream"),
                 fence,
                 _lease: lease,
+                resource_deadline: self.resource_deadline,
             },
             Release {
                 registry: live,
@@ -310,6 +313,18 @@ impl<'a> Release<'a> {
             Some(&session.authority),
             true,
         )?;
+        if let (Some(active), Some(url)) = (&session.active, &live.url) {
+            // A start receipt never changes its historical refs or revision.
+            // But releasing it cannot bypass the currently selected URL graph
+            // scope (including the exact instance-local catalog identity).
+            if !session
+                .queue
+                .iter()
+                .any(|entry| entry.id == active.entry && entry.source.same(&url.local))
+            {
+                live.authorize_url_entry(url, session, &active.entry, sessions, user)?;
+            }
+        }
         Ok(PrivateReceipt {
             revision: self.revision,
         })
@@ -351,13 +366,27 @@ impl SeekPlan {
         now: Instant,
         deadline: Instant,
     ) -> Result<Seek<'a>, Problem> {
+        let seek = self.bind(live, published, user, now, deadline)?;
+        let index = seek.check(&published.fence, sessions, user, binding, now)?;
+        reserve_transition_history(&mut sessions.control.sessions[index])?;
+        Ok(seek)
+    }
+
+    fn bind<'a, Sink>(
+        self,
+        live: &'a Registered<'a>,
+        published: &Published<'a, '_, Sink>,
+        user: &Authenticated<'_>,
+        now: Instant,
+        deadline: Instant,
+    ) -> Result<Seek<'a>, Problem> {
         if !std::ptr::eq(published._lease.token.slot, &live.intent) {
             return Err(Problem::InvalidState);
         }
         let basis = published._lease.basis;
         // The only constructor for Published commits exactly basis.revision+1.
         let started = basis.revision.checked_add(1).ok_or(Problem::Unavailable)?;
-        let seek = Seek {
+        Ok(Seek {
             plan: self,
             live,
             basis,
@@ -369,15 +398,16 @@ impl SeekPlan {
                 .ok_or(Problem::Unavailable)?
                 .min(deadline)
                 .min(user.deadline()),
-        };
-        let index = seek.check(&published.fence, sessions, user, binding, now)?;
-        let changes = &mut sessions.control.sessions[index].changes;
-        // Seek and terminal both fit without new allocation after the claim.
-        changes
-            .try_reserve((core::MAX_CHANGES - changes.len()).min(2))
-            .map_err(|_| Problem::Unavailable)?;
-        Ok(seek)
+        })
     }
+}
+
+fn reserve_transition_history(session: &mut core::Session) -> Result<(), Problem> {
+    let changes = &mut session.changes;
+    // The content transition and terminal both fit without allocation after claim.
+    changes
+        .try_reserve((core::MAX_CHANGES - changes.len()).min(2))
+        .map_err(|_| Problem::Unavailable)
 }
 
 #[must_use]
@@ -486,6 +516,146 @@ impl Seek<'_> {
             Some(refs),
         );
         Ok(self.plan.next_revision)
+    }
+}
+
+/// A single trusted local→URL selection, not an edit of the active queue.
+/// Strings required for canonical publication are allocated off-lock.
+#[must_use]
+pub(super) struct SwitchPlan {
+    revision: SeekPlan,
+    old_generation: String,
+    to_entry: String,
+}
+
+impl SwitchPlan {
+    pub(super) fn new(expected_revision: u64, to_entry: &str) -> Result<Self, Problem> {
+        if !core::valid_id(to_entry) {
+            return Err(Problem::Invalid);
+        }
+        Ok(Self {
+            revision: SeekPlan::new(expected_revision)?,
+            old_generation: format!("g{expected_revision}"),
+            to_entry: to_entry.to_owned(),
+        })
+    }
+
+    /// Consume the exact policy only for the live owner and session named by
+    /// the grant. No HTTP work or independent source authority is minted here.
+    #[allow(clippy::too_many_arguments)] // exact grant, owner, guards and clocks
+    pub(super) fn authorize<'a, Sink>(
+        self,
+        grant: UrlGrant,
+        live: &'a Registered<'a>,
+        published: &Published<'a, '_, Sink>,
+        sessions: &mut Sessions,
+        user: &Authenticated<'_>,
+        binding: Binding,
+        now: Instant,
+        deadline: Instant,
+    ) -> Result<(Switch<'a>, FixedHttpsWave), Problem> {
+        if grant.session != published._lease.basis.session
+            || now >= published.resource_deadline
+            || grant.valid_through < published.resource_deadline
+        {
+            return Err(Problem::Unavailable);
+        }
+        let seek = self.revision.bind(
+            live,
+            published,
+            user,
+            now,
+            deadline.min(published.resource_deadline),
+        )?;
+        let switch = Switch {
+            seek,
+            old_generation: self.old_generation,
+            to_entry: self.to_entry,
+            registration: grant.registration,
+        };
+        let index = switch.check(&published.fence, sessions, user, binding, now)?;
+        reserve_transition_history(&mut sessions.control.sessions[index])?;
+        Ok((switch, grant.policy))
+    }
+}
+
+#[must_use]
+pub(super) struct Switch<'a> {
+    // Reuse the original start-basis check: this vertical only permits a
+    // transition from the starting local entry, never another URL switch.
+    seek: Seek<'a>,
+    old_generation: String,
+    to_entry: String,
+    registration: Arc<UrlRegistration>,
+}
+
+impl Switch<'_> {
+    pub(super) fn deadline(&self) -> Instant {
+        self.seek.deadline()
+    }
+
+    fn check(
+        &self,
+        fence: &Arc<HandoffFence>,
+        sessions: &Sessions,
+        user: &Authenticated<'_>,
+        binding: Binding,
+        now: Instant,
+    ) -> Result<usize, Problem> {
+        let index = self.seek.check(fence, sessions, user, binding, now)?;
+        let session = &sessions.control.sessions[index];
+        if self.seek.basis.entry.matches(&self.to_entry)
+            || session
+                .active
+                .as_ref()
+                .is_none_or(|a| a.generation != self.old_generation)
+        {
+            return Err(Problem::InvalidState);
+        }
+        self.seek.live.authorize_url_entry(
+            &self.registration,
+            session,
+            &self.to_entry,
+            sessions,
+            user,
+        )?;
+        Ok(index)
+    }
+
+    /// Authority→try_sessions held, paired with the same launch's physically
+    /// staged switch result. The stream claim rechecks time, cancellation,
+    /// old mapping and fence; on error nothing may have been applied. Once
+    /// the claim wins all remaining canonical mutations are infallible.
+    pub(super) fn commit(
+        self,
+        fence: &Arc<HandoffFence>,
+        sessions: &mut Sessions,
+        user: &Authenticated<'_>,
+        binding: Binding,
+        now: Instant,
+        apply: impl FnOnce(Instant) -> Result<(), Problem>,
+    ) -> Result<u64, Problem> {
+        let index = self.check(fence, sessions, user, binding, now)?;
+        let session = &mut sessions.control.sessions[index];
+        let capacity = session.changes.len() + (core::MAX_CHANGES - session.changes.len()).min(2);
+        if session.changes.capacity() < capacity {
+            return Err(Problem::Unavailable);
+        }
+        apply(self.deadline())?;
+        let active = session.active.as_mut().expect("checked active");
+        active.entry = self.to_entry;
+        active.generation = self.seek.plan.generation;
+        let revision = self.seek.plan.next_revision;
+        session.record(revision, now);
+        let refs = Sessions::refs(session);
+        sessions.watches.changed(
+            &session.id,
+            &session.authority,
+            None,
+            Some(refs),
+            Some(refs),
+        );
+        Ok(revision)
     }
 }
 

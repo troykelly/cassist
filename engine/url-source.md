@@ -16,6 +16,11 @@ multicast and unspecified pins are rejected; scoped addresses are not supported.
 A pin must be reapproved when infrastructure changes. This is deliberately not
 a DNS refresh, library integration or cloud fallback.
 
+The private `FixedHttpsWave` importer reuses this transport under a stricter
+contract: one HTTPS origin, no redirects, private headers or query, and one
+complete fixed-length WAV within size, duration and time limits. See the
+[live switch contract](../docs/linux-playback-handoff.md#private-switch-from-sealed-file-to-fixed-https-wav).
+
 ## HTTP and confidentiality
 
 - Use [WHATWG URL](https://url.spec.whatwg.org/) parsing and joining, plus explicit

@@ -211,7 +211,9 @@ fn sealed_seek_preroll_has_two_exact_blocks_and_is_bound_to_one_selection() {
     assert!(!staged.matches(&foreign.wave().bind(old, SEEK_BLOCK_FRAMES)));
     let (selected, blocks) = staged.into_parts(new);
     assert_eq!(selected.epoch, new);
-    assert!(std::ptr::eq(selected.source, source));
+    assert!(
+        matches!(selected.source, SelectionSource::Borrowed(wave) if std::ptr::eq(wave, source))
+    );
     for (index, pair) in blocks
         .iter()
         .flat_map(|block| block.as_chunks::<2>().0)

@@ -10,8 +10,12 @@ use crate::{
         output::SessionOutput,
         reservation::{self, Graph, Owner, Stream, StreamError, StreamStart},
     },
+    url_source::FixedHttpsWave,
 };
-use std::{io, sync::atomic::AtomicBool};
+use std::{
+    io,
+    sync::{atomic::AtomicBool, Arc},
+};
 
 mod composition;
 mod transaction;
@@ -29,6 +33,25 @@ pub(super) struct Registered<'a> {
     nodes: (NodeId, NodeId),
     generations: Generations,
     intent: Slot,
+    url: Option<Arc<UrlRegistration>>,
+}
+
+/// Catalog lineage and the exact single prospective URL binding for this
+/// owner. Distinct registrations cannot lend each other grants, even if they
+/// were configured with identical alias strings.
+struct UrlRegistration {
+    local: SourceRef,
+    source: SourceRef,
+}
+
+/// One owning policy already resolved by the trusted composition; it is
+/// consumed even on denial. No request can supply a URL or create a grant.
+#[must_use]
+pub(super) struct UrlGrant {
+    registration: Arc<UrlRegistration>,
+    session: Id,
+    policy: FixedHttpsWave,
+    valid_through: Instant,
 }
 
 impl<'a> Registered<'a> {
@@ -52,6 +75,44 @@ impl<'a> Registered<'a> {
             nodes,
             generations,
             intent: Slot::default(),
+            url: None,
+        })
+    }
+
+    pub(super) fn with_url(
+        mut self,
+        catalog: &SessionCatalog,
+        alias: &str,
+    ) -> Result<Self, Problem> {
+        let local = catalog.source(self.source_alias).ok_or(Problem::Invalid)?;
+        let source = catalog.source(alias).ok_or(Problem::Invalid)?;
+        if self.url.is_some()
+            || local.same(source)
+            || !catalog
+                .targets
+                .iter()
+                .any(|target| target.as_ref() == self.target_alias)
+        {
+            return Err(Problem::Invalid);
+        }
+        self.url = Some(Arc::new(UrlRegistration {
+            local: local.clone(),
+            source: source.clone(),
+        }));
+        Ok(self)
+    }
+
+    pub(super) fn url_grant(
+        &self,
+        session: &str,
+        policy: FixedHttpsWave,
+        valid_through: Instant,
+    ) -> Result<UrlGrant, Problem> {
+        Ok(UrlGrant {
+            registration: Arc::clone(self.url.as_ref().ok_or(Problem::InvalidState)?),
+            session: Id::new(session)?,
+            policy,
+            valid_through,
         })
     }
 
@@ -75,18 +136,62 @@ impl<'a> Registered<'a> {
     ) -> Result<(), Problem> {
         if sessions.catalog.source_for_scope(source).map(SourceRef::id) != Some(self.source_alias)
             || sessions.catalog.targets.get(target).map(AsRef::as_ref) != Some(self.target_alias)
+            || self.url.as_ref().is_some_and(|url| {
+                !sessions
+                    .catalog
+                    .source_for_scope(source)
+                    .is_some_and(|r| r.same(&url.local))
+            })
         {
             return Err(Problem::NotFound);
         }
+        self.authorize_graph(self.source_alias, user)
+    }
+
+    fn authorize_graph(&self, source: &str, user: &Authenticated<'_>) -> Result<(), Problem> {
         user.authorize(Operation::ReadGraph {
             graph: self.graph_alias,
             scope: Scope {
                 targets: &[self.target_alias],
-                sources: &[self.source_alias],
+                sources: &[source],
                 graphs: &[self.graph_alias],
             },
         })?;
         Ok(())
+    }
+
+    /// The canonical prospective queue entry must still name the exact
+    /// configured source and catalog, not another instance's equal alias.
+    fn authorize_url_entry(
+        &self,
+        registration: &Arc<UrlRegistration>,
+        session: &core::Session,
+        entry: &str,
+        sessions: &Sessions,
+        user: &Authenticated<'_>,
+    ) -> Result<(), Problem> {
+        if !self
+            .url
+            .as_ref()
+            .is_some_and(|r| Arc::ptr_eq(r, registration))
+            || sessions
+                .catalog
+                .targets
+                .get(session.target)
+                .map(AsRef::as_ref)
+                != Some(self.target_alias)
+            || !sessions
+                .catalog
+                .source_for_scope(registration.source.scope())
+                .is_some_and(|r| r.same(&registration.source))
+            || !session
+                .queue
+                .iter()
+                .any(|e| e.id == entry && e.source.same(&registration.source))
+        {
+            return Err(Problem::InvalidState);
+        }
+        self.authorize_graph(registration.source.id(), user)
     }
 
     pub(super) fn capture(
@@ -235,6 +340,7 @@ pub(super) struct Published<'a, 'o, Sink> {
     pub(super) stream: Stream<'a, 'o, 'o, Sink>,
     fence: std::sync::Arc<crate::session::reservation::HandoffFence>,
     _lease: Lease<'a>,
+    resource_deadline: Instant,
 }
 
 #[cfg(test)]

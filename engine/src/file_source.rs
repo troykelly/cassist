@@ -311,7 +311,7 @@ impl LocalWave {
 
     fn bind(&self, epoch: ContentEpoch, max_frames: usize) -> WaveSelection<'_> {
         WaveSelection {
-            source: self,
+            source: SelectionSource::Borrowed(self),
             epoch,
             max_frames: MAX_READ_FRAMES.min(max_frames),
         }
@@ -434,9 +434,52 @@ impl<'a, 'b> PrerolledWave<'a, 'b> {
 /// Binds reads from one source to the content epoch created at selection.
 /// Old in-flight reads retain the old epoch so the renderer will reject them.
 pub struct WaveSelection<'a> {
-    source: &'a LocalWave,
+    source: SelectionSource<'a>,
     epoch: ContentEpoch,
     max_frames: usize,
+}
+
+/// A privately collected immutable body and its one process-wide slot.
+/// Unlike a sealed file, this proof establishes completed HTTP collection,
+/// not kernel seals, provider identity, or permission to play.
+pub(crate) struct RetainedUrlWave {
+    wave: LocalWave,
+    // Body is dropped before the capacity slot is released.
+    _slot: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl RetainedUrlWave {
+    pub(crate) fn from_collected(body: crate::url_source::CollectedWave) -> Result<Self, Error> {
+        let (bytes, slot) = body.into_parts();
+        let wave = LocalWave::from_authorized_memory(bytes)?;
+        if wave.channels() != 2 || wave.frames() < 2 * SEEK_BLOCK_FRAMES as u64 {
+            return Err(Error::Unsupported);
+        }
+        Ok(Self { wave, _slot: slot })
+    }
+}
+
+#[derive(Clone)]
+enum SelectionSource<'a> {
+    Borrowed(&'a LocalWave),
+    Url(std::sync::Arc<RetainedUrlWave>),
+}
+
+impl SelectionSource<'_> {
+    fn wave(&self) -> &LocalWave {
+        match self {
+            Self::Borrowed(wave) => wave,
+            Self::Url(body) => &body.wave,
+        }
+    }
+
+    fn same(&self, other: &SelectionSource<'_>) -> bool {
+        match (self, other) {
+            (Self::Borrowed(a), SelectionSource::Borrowed(b)) => std::ptr::eq(*a, *b),
+            (Self::Url(a), SelectionSource::Url(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 const SEEK_BLOCK_FRAMES: usize = 48;
@@ -453,7 +496,7 @@ pub(crate) struct SeekPreroll<'a> {
 
 impl<'a> SeekPreroll<'a> {
     pub(crate) fn matches(&self, live: &WaveSelection<'_>) -> bool {
-        std::ptr::eq(self.basis.source, live.source)
+        self.basis.source.same(&live.source)
             && self.basis.epoch == live.epoch
             && self.basis.max_frames == live.max_frames
     }
@@ -467,31 +510,101 @@ impl<'a> SeekPreroll<'a> {
         self,
         epoch: ContentEpoch,
     ) -> (WaveSelection<'a>, [[f32; SEEK_BLOCK_SAMPLES]; 2]) {
-        let selection = self.basis.source.bind(epoch, self.basis.max_frames);
+        let selection = WaveSelection {
+            epoch,
+            ..self.basis
+        };
         (selection, self.blocks)
     }
 }
 
 impl<'a> WaveSelection<'a> {
-    pub(crate) fn check_seek(&self, frame: u64) -> Result<u64, Error> {
-        if !self.source.is_sealed() {
-            return Err(Error::Unsupported);
-        }
-        if self.source.channels() != 2 || self.source.sample_rate().get() != 48_000 {
-            return Err(Error::DomainMismatch);
-        }
-        let second = frame
-            .checked_add(SEEK_BLOCK_FRAMES as u64)
-            .ok_or(Error::InvalidPosition)?;
-        if second
-            .checked_add(SEEK_BLOCK_FRAMES as u64)
-            .is_none_or(|end| end > self.source.frames())
-        {
-            return Err(Error::InvalidPosition);
-        }
-        Ok(second)
+    pub(crate) fn is_sealed_local(&self) -> bool {
+        matches!(&self.source, SelectionSource::Borrowed(wave) if wave.is_sealed())
     }
 
+    pub(crate) fn check_seek(&self, frame: u64) -> Result<u64, Error> {
+        if !self.is_sealed_local() {
+            return Err(Error::Unsupported);
+        }
+        check_two_blocks(self.source.wave(), frame)
+    }
+
+    pub(crate) fn stage_url_switch(
+        &self,
+        candidate: std::sync::Arc<RetainedUrlWave>,
+        frame: u64,
+        cancel: &AtomicBool,
+        live: impl FnMut() -> bool,
+    ) -> Result<UrlSwitchPreroll<'a>, Error> {
+        if !self.is_sealed_local() {
+            return Err(Error::Unsupported);
+        }
+        let blocks = stage_two_blocks(&candidate.wave, self.max_frames, frame, cancel, live)?;
+        Ok(UrlSwitchPreroll {
+            basis: self.bound_clone(),
+            candidate,
+            frame,
+            blocks,
+        })
+    }
+}
+
+/// Proof of two exact decoded blocks from B and the old selection against
+/// which B was prepared. The owner checks independent authority and the
+/// canonical entry; source identity alone does not grant a cutover.
+pub(crate) struct UrlSwitchPreroll<'a> {
+    basis: WaveSelection<'a>,
+    candidate: std::sync::Arc<RetainedUrlWave>,
+    frame: u64,
+    blocks: [[f32; SEEK_BLOCK_SAMPLES]; 2],
+}
+
+impl<'a> UrlSwitchPreroll<'a> {
+    pub(crate) fn matches_old(&self, live: &WaveSelection<'_>) -> bool {
+        self.basis.source.same(&live.source)
+            && self.basis.epoch == live.epoch
+            && self.basis.max_frames == live.max_frames
+    }
+
+    pub(crate) fn frame(&self) -> u64 {
+        self.frame
+    }
+
+    /// Only the existing physical owner may install this after its live
+    /// source, authority, deadline and output-fence checks.
+    pub(crate) fn into_parts(
+        self,
+        epoch: ContentEpoch,
+    ) -> (WaveSelection<'a>, [[f32; SEEK_BLOCK_SAMPLES]; 2]) {
+        (
+            WaveSelection {
+                source: SelectionSource::Url(self.candidate),
+                epoch,
+                max_frames: self.basis.max_frames,
+            },
+            self.blocks,
+        )
+    }
+}
+
+fn check_two_blocks(wave: &LocalWave, frame: u64) -> Result<u64, Error> {
+    if wave.channels() != 2 || wave.sample_rate().get() != 48_000 {
+        return Err(Error::DomainMismatch);
+    }
+    let second = frame
+        .checked_add(SEEK_BLOCK_FRAMES as u64)
+        .ok_or(Error::InvalidPosition)?;
+    if second
+        .checked_add(SEEK_BLOCK_FRAMES as u64)
+        .is_none_or(|end| end > wave.frames())
+    {
+        return Err(Error::InvalidPosition);
+    }
+    Ok(second)
+}
+
+impl<'a> WaveSelection<'a> {
     /// Stage off render, from this exact sealed source, without issuing PCM
     /// to the output. The flag is cooperative, not an authority fence.
     #[cfg(all(test, target_os = "linux"))]
@@ -509,28 +622,39 @@ impl<'a> WaveSelection<'a> {
         cancel: &AtomicBool,
         eligible: impl Fn() -> bool,
     ) -> Result<SeekPreroll<'a>, Error> {
-        let second = self.check_seek(frame)?;
-        let mut blocks = [[0.0; SEEK_BLOCK_SAMPLES]; 2];
-        for (at, block) in [frame, second].into_iter().zip(&mut blocks) {
-            if !eligible() {
-                return Err(Error::Cancelled);
-            }
-            let samples = self
-                .source
-                .decode(at, self.max_frames, block, Some(cancel))?;
-            if samples.len() != SEEK_BLOCK_SAMPLES {
-                return Err(Error::NoPreroll);
-            }
-        }
-        if cancel.load(Ordering::Acquire) || !eligible() {
-            return Err(Error::Cancelled);
-        }
+        self.check_seek(frame)?;
+        let blocks =
+            stage_two_blocks(self.source.wave(), self.max_frames, frame, cancel, eligible)?;
         Ok(SeekPreroll {
             basis: self.bound_clone(),
             frame,
             blocks,
         })
     }
+}
+
+fn stage_two_blocks(
+    wave: &LocalWave,
+    max_frames: usize,
+    frame: u64,
+    cancel: &AtomicBool,
+    mut eligible: impl FnMut() -> bool,
+) -> Result<[[f32; SEEK_BLOCK_SAMPLES]; 2], Error> {
+    let second = check_two_blocks(wave, frame)?;
+    let mut blocks = [[0.0; SEEK_BLOCK_SAMPLES]; 2];
+    for (at, block) in [frame, second].into_iter().zip(&mut blocks) {
+        if !eligible() {
+            return Err(Error::Cancelled);
+        }
+        let samples = wave.decode(at, max_frames, block, Some(cancel))?;
+        if samples.len() != SEEK_BLOCK_SAMPLES {
+            return Err(Error::NoPreroll);
+        }
+    }
+    if cancel.load(Ordering::Acquire) || !eligible() {
+        return Err(Error::Cancelled);
+    }
+    Ok(blocks)
 }
 
 impl WaveSelection<'_> {
@@ -540,7 +664,7 @@ impl WaveSelection<'_> {
 
     pub(crate) fn bound_clone(&self) -> Self {
         Self {
-            source: self.source,
+            source: self.source.clone(),
             epoch: self.epoch,
             max_frames: self.max_frames,
         }
@@ -553,6 +677,7 @@ impl WaveSelection<'_> {
     ) -> Result<Option<Input<'a>>, Error> {
         let samples = self
             .source
+            .wave()
             .decode(frame, self.max_frames, dst, Some(cancel))?;
         Ok((!samples.is_empty()).then_some(Input {
             epoch: self.epoch,
@@ -566,7 +691,10 @@ impl WaveSelection<'_> {
     /// a short final block has exactly the remaining frames. On error or EOF
     /// the destination is unchanged. Fill any programme gap with separate silence.
     pub fn read<'a>(&self, frame: u64, dst: &'a mut [f32]) -> Result<Option<Input<'a>>, Error> {
-        let samples = self.source.decode(frame, self.max_frames, dst, None)?;
+        let samples = self
+            .source
+            .wave()
+            .decode(frame, self.max_frames, dst, None)?;
         Ok((!samples.is_empty()).then_some(Input {
             epoch: self.epoch,
             start_frame: frame,

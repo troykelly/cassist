@@ -3,14 +3,17 @@
 use super::*;
 use crate::{
     broadcast_clock::ptp::{Admission, Capture},
+    file_source::RetainedUrlWave,
     session::reservation::{
-        DecodeJob, Decoded, HandoffFence, SeekApply, SeekReady, SeekWork, StreamPoll,
+        DecodeJob, Decoded, HandoffFence, SeekApply, SeekReady, SeekWork, StreamPoll, SwitchGate,
+        SwitchWork,
     },
+    url_source::FixedHttpsWave,
 };
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
@@ -94,6 +97,14 @@ pub(super) trait Schedule {
     fn seek_prepared(&self, _result: Result<(), &Problem>) {}
     #[cfg(test)]
     fn seek_staged(&self, _ready: bool) {}
+    #[cfg(test)]
+    fn url_stage_observer(&self) -> Option<std::sync::mpsc::Sender<bool>> {
+        None
+    }
+    #[cfg(test)]
+    fn url_owner_took_observer(&self) -> Option<std::sync::mpsc::Sender<()>> {
+        None
+    }
     #[cfg(test)]
     fn before_seek_apply(&self) {}
     #[cfg(test)]
@@ -253,9 +264,127 @@ pub(super) struct Cost {
 
 pub(super) struct SeekOnce<'a, Commit> {
     pub(super) programme: u64,
-    pub(super) work: SeekWork<'a>,
+    pub(super) work: MappingWork<'a>,
     pub(super) deadline: Instant,
     pub(super) commit: Commit,
+}
+
+pub(super) enum MappingWork<'a> {
+    Seek(SeekWork<'a>),
+    Url {
+        work: SwitchWork<'a>,
+        policy: FixedHttpsWave,
+        gate: Arc<SwitchGate>,
+    },
+}
+
+impl<'a> MappingWork<'a> {
+    fn gate(&self) -> Option<Arc<SwitchGate>> {
+        match self {
+            Self::Seek(_) => None,
+            Self::Url { gate, .. } => Some(Arc::clone(gate)),
+        }
+    }
+
+    fn stage(
+        self,
+        cancel: &AtomicBool,
+        fence: &HandoffFence,
+        deadline: Instant,
+        escrow: &Mutex<Option<Arc<RetainedUrlWave>>>,
+        parked: &OnceLock<tokio::runtime::Runtime>,
+    ) -> Result<SeekReady<'a>, ()> {
+        match self {
+            Self::Seek(work) => work.stage(cancel, deadline).map_err(|_| ()),
+            Self::Url { work, policy, gate } => {
+                let cancelled =
+                    || cancel.load(Ordering::Acquire) || fence.revoked() || !gate.pending();
+                if cancelled() || Instant::now() >= deadline {
+                    return Err(());
+                }
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_io()
+                    .enable_time()
+                    .build()
+                    .map_err(|_| ())?;
+                // Park before any waker exists, so every later return, error
+                // or unwind leaves the driver to the caller's teardown.
+                let runtime = parked.get_or_init(|| runtime);
+                // The owner signals this separate pending-only gate on
+                // retirement. It remains the sole physical fence waiter.
+                let body = runtime
+                    .block_on(policy.retain(deadline, gate.cancelled()))
+                    .map_err(|_| ())?;
+                if cancelled() || Instant::now() >= deadline {
+                    return Err(());
+                }
+                let ready = work
+                    .stage(Arc::clone(&body), cancel, deadline)
+                    .map_err(|_| ())?;
+                if cancelled() || Instant::now() >= deadline {
+                    return Err(());
+                }
+                // Keep one reference outside the owner and result slot. A
+                // rejected or installed body must never be finally freed in
+                // a packet callback, even if the publisher has exited.
+                *escrow.lock().map_err(|_| ())? = Some(body);
+                Ok(ready)
+            }
+        }
+    }
+}
+
+fn take_locked<T>(slot: &Mutex<Option<T>>) -> Option<T> {
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
+
+/// Helper thread only, after publishing a staged body. Exactly one side takes
+/// the result slot. While the owner has it, `escrow` must outlive every value
+/// on the paced stack, so only `settled` permits its release. Cancellation or
+/// expiry before that takes the parked result here and frees the body at once.
+fn reclaim_staged<T, B>(
+    runtime: &tokio::runtime::Runtime,
+    gate: &SwitchGate,
+    mut settled: tokio::sync::oneshot::Receiver<()>,
+    deadline: Instant,
+    slot: &Mutex<Option<T>>,
+    escrow: &Mutex<Option<B>>,
+    #[cfg(test)] owner_took: Option<&std::sync::mpsc::Sender<()>>,
+) {
+    let retired = runtime.block_on(async {
+        tokio::select! {
+            biased;
+            _ = &mut settled => false,
+            _ = gate.cancelled() => true,
+            _ = tokio::time::sleep_until(deadline.into()) => true,
+        }
+    });
+    if retired {
+        // A no-op if already cancelled, or if the owner has just claimed.
+        gate.cancel();
+        if let Some(parked) = take_locked(slot) {
+            drop(parked);
+            drop(take_locked(escrow));
+            return;
+        }
+        // The owner took the candidate. It may be claiming or dropping it now.
+        // Tests signal from inside this wait, so no signal exists without it
+        // and an escrow released any earlier is visible to the receiver.
+        #[cfg(test)]
+        let settled = async {
+            if let Some(owner_took) = owner_took {
+                let _ = owner_took.send(());
+            }
+            settled.await
+        };
+        let _ = runtime.block_on(settled);
+    }
+    if !gate.installed() {
+        drop(take_locked(slot));
+        drop(take_locked(escrow));
+    }
 }
 
 fn take_ready<T>(result: &std::sync::Mutex<Option<T>>) -> Option<T> {
@@ -475,24 +604,38 @@ where
         return (End::CollectorLost, cost);
     }
     let cancel_seek = AtomicBool::new(false);
+    let switch_gate = seek.as_ref().and_then(|seek| seek.work.gate());
+    // Dropped only after the scoped decoder, result and owner teardown, even
+    // during unwind. No access on the paced path.
+    let escrow = Mutex::new(None);
+    // The gate and settle wakers each own a handle to the helper's runtime.
+    // Keep that runtime past the scope, or a wake on the paced thread could
+    // drop the last handle and close its descriptors there. Dropped here, on
+    // the owner thread, only after `block_on` and both helpers have returned.
+    let helper_runtime = OnceLock::new();
     let result = std::thread::scope(|scope| {
         // On unwind the owner must stop before the scoped join: this closes
         // even a loan retained by the decoder and wakes the clock producer.
         struct Close<'f, 'b, 'a, 'o, Sink: FnMut(Datagram<'_>) -> io::Result<()>> {
             fence: &'f HandoffFence,
             cancel_seek: &'f AtomicBool,
+            switch_gate: Option<&'f SwitchGate>,
             owner: &'b mut Published<'a, 'o, Sink>,
         }
         impl<Sink: FnMut(Datagram<'_>) -> io::Result<()>> Drop for Close<'_, '_, '_, '_, Sink> {
             fn drop(&mut self) {
                 self.fence.revoke();
                 self.cancel_seek.store(true, Ordering::Release);
+                if let Some(gate) = self.switch_gate {
+                    gate.cancel();
+                }
                 self.owner.stream.stop();
             }
         }
         let close = Close {
             fence: &fence,
             cancel_seek: &cancel_seek,
+            switch_gate: switch_gate.as_deref(),
             owner,
         };
         let owner = &mut *close.owner;
@@ -515,14 +658,34 @@ where
         // the loan is retained through final scoped teardown.
         #[cfg(test)]
         let mut release_publisher = None;
+        // Closing this one-shot after the poll returns tells the URL helper
+        // that no rejected staged value remains on the paced stack. A body
+        // still parked in the slot does not wait for this signal. On
+        // unwind the poll and pending slot handle drop before this sender.
+        let mut settled = None;
         let mut pending = seek.and_then(|seek| {
             let result = Arc::new(std::sync::Mutex::new(None));
             let publish = Arc::clone(&result);
             let cancel = &cancel_seek;
             let work = seek.work;
             let deadline = seek.deadline;
+            let escrow = &escrow;
+            let helper_runtime = &helper_runtime;
+            let fence = &*fence;
+            let release = switch_gate.as_ref().map(|gate| {
+                let (notifier, settled) = tokio::sync::oneshot::channel::<()>();
+                (Arc::clone(gate), notifier, settled)
+            });
+            let (settle, reclaim) = match release {
+                Some((gate, notifier, settled)) => (Some(notifier), Some((gate, settled))),
+                None => (None, None),
+            };
             #[cfg(test)]
             let hold = monotonic.hold_seek_publication();
+            #[cfg(test)]
+            let observed = monotonic.url_stage_observer();
+            #[cfg(test)]
+            let owner_took = monotonic.url_owner_took_observer();
             #[cfg(test)]
             let ready = (monotonic.seek_wait_ready() || hold).then(std::sync::mpsc::channel);
             #[cfg(test)]
@@ -532,7 +695,8 @@ where
             std::thread::Builder::new()
                 .name("cassist-wav-seek".into())
                 .spawn_scoped(scope, move || {
-                    let staged = work.stage(cancel, deadline);
+                    let staged = work.stage(cancel, fence, deadline, escrow, helper_runtime);
+                    let staged_ok = staged.is_ok();
                     let Ok(mut slot) = publish.lock() else { return };
                     #[cfg(test)]
                     if let Some(release) = hold_until {
@@ -542,16 +706,32 @@ where
                         let _ = release.recv_timeout(Duration::from_secs(5));
                         return;
                     }
-                    #[cfg(test)]
-                    let staged_ok = staged.is_ok();
                     *slot = Some(staged);
                     drop(slot);
+                    #[cfg(test)]
+                    if let Some(observed) = observed {
+                        let _ = observed.send(staged_ok);
+                    }
                     #[cfg(test)]
                     if let Some(ready) = ready_to_notify {
                         let _ = ready.send(staged_ok);
                     }
+                    let reclaim = reclaim.filter(|_| staged_ok);
+                    if let Some(((gate, settled), runtime)) = reclaim.zip(helper_runtime.get()) {
+                        reclaim_staged(
+                            runtime,
+                            &gate,
+                            settled,
+                            deadline,
+                            &publish,
+                            escrow,
+                            #[cfg(test)]
+                            owner_took.as_ref(),
+                        );
+                    }
                 })
                 .ok()?;
+            settled = settle;
             #[cfg(test)]
             {
                 if let Some(ready) = ready_to_wait {
@@ -650,6 +830,8 @@ where
                             #[cfg(test)]
                             drop(release_publisher.take());
                             cancel_seek.store(true, Ordering::Release);
+                            // A refusal is signalled after this poll, so the
+                            // helper is not woken inside A's send window.
                             let candidate: SeekReady<'a> = staged?.ok()?;
                             (programme == wanted).then_some((candidate, commit))
                         },
@@ -657,6 +839,14 @@ where
                 } else {
                     owner.stream.poll_checked(clock, || monotonic.now())
                 };
+                if pending.is_none() {
+                    if let Some(settle) = settled.take() {
+                        if let Some(gate) = &switch_gate {
+                            gate.cancel();
+                        }
+                        drop(settle);
+                    }
+                }
                 match polled {
                     Ok(StreamPoll::Sent) => {
                         cost.packets += 1;
@@ -682,7 +872,12 @@ where
         #[cfg(test)]
         drop(release_publisher.take());
         cancel_seek.store(true, Ordering::Release);
+        if let Some(gate) = &switch_gate {
+            gate.cancel();
+        }
         owner.stream.stop();
+        drop(pending);
+        drop(settled);
         captures.events.close();
         invalidate(clock, admission, monotonic);
         drop(jobs);
@@ -690,6 +885,65 @@ where
         result
     });
     (result, cost)
+}
+
+#[cfg(test)]
+#[test]
+fn staged_body_is_reclaimed_unless_the_owner_already_took_it() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+    };
+    let far = Instant::now() + Duration::from_secs(60);
+    // Parked: neither cancellation nor expiry waits for the live settle sender.
+    for (cancelled, deadline) in [(true, far), (false, Instant::now())] {
+        let gate = SwitchGate::default();
+        assert!(!cancelled || gate.cancel());
+        let (_settle, settled) = tokio::sync::oneshot::channel();
+        let (slot, escrow) = (Mutex::new(Some(())), Mutex::new(Some(())));
+        reclaim_staged(&runtime(), &gate, settled, deadline, &slot, &escrow, None);
+        assert!(!gate.pending());
+        assert!(slot.lock().unwrap().is_none() && escrow.lock().unwrap().is_none());
+    }
+    // Taken by the owner: retain the escrow until its poll has settled, and
+    // past it if that poll installed the body, even when the deadline fires.
+    for installed in [false, true] {
+        let gate = SwitchGate::default();
+        let deadline = if installed {
+            assert!(gate.claim_in_fixture());
+            Instant::now()
+        } else {
+            assert!(gate.cancel());
+            far
+        };
+        let (settle, settled) = tokio::sync::oneshot::channel();
+        let (slot, escrow) = (Mutex::new(None::<()>), Mutex::new(Some(())));
+        let (owner_took, observed) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let helper = scope.spawn(|| {
+                let runtime = runtime();
+                reclaim_staged(
+                    &runtime,
+                    &gate,
+                    settled,
+                    deadline,
+                    &slot,
+                    &escrow,
+                    Some(&owner_took),
+                );
+            });
+            observed
+                .recv_timeout(Duration::from_secs(5))
+                .expect("helper must wait for the owner to settle");
+            assert!(escrow.lock().unwrap().is_some());
+            drop(settle);
+            helper.join().unwrap();
+        });
+        assert_eq!(gate.installed(), installed);
+        assert_eq!(escrow.lock().unwrap().is_some(), installed);
+    }
 }
 
 #[cfg(test)]
