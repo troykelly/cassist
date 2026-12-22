@@ -126,7 +126,6 @@ if stall:
 /// one limits its decoder so much that Python cannot start. With limits, it can
 /// write to no log either.
 const CONFINED_FFMPEG: &str = r#"#!/usr/bin/perl
-exit 0 if $ARGV[0] eq '-version';
 my $root = $0 =~ s{/[^/]*$}{}r;
 my $sockets = join ' ', grep { (readlink "/proc/self/fd/$_" // '') =~ /^socket:/ } 0 .. 99;
 for (['sockets', $sockets], ['pids', $$], ['ffmpeg.log', "@ARGV"]) {
@@ -136,7 +135,8 @@ for (['sockets', $sockets], ['pids', $$], ['ffmpeg.log', "@ARGV"]) {
 my %arg = map { $ARGV[$_] => $ARGV[$_ + 1] } 0 .. $#ARGV - 1;
 open(my $track, '<', $arg{'-i'} =~ s/^file://r) or exit 1;
 my $end = <$track>;
-$end =~ /^\d+$/ or exit 1;
+# A real sample, with which the player tries out its decoder.
+$end = 1 if $end !~ /^\d+$/;
 my $frame = int(($arg{'-ss'} // 0) * 48000 + 0.5);
 binmode STDOUT;
 while ($frame < $end) {

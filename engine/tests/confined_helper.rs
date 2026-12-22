@@ -182,6 +182,11 @@ fn a_helper_cannot_do_what_opens_the_key() {
         ("limits", libc::SYS_prlimit64, vec![player, "7", "0", "0"]),
         // F_SETOWN, and TIOCSTI, which types into the owner's terminal.
         ("signal by file", libc::SYS_fcntl, vec!["0", "8", player]),
+        (
+            "signal by terminal",
+            libc::SYS_fcntl,
+            vec!["0", "4", "8192"],
+        ),
         ("type", libc::SYS_ioctl, vec!["0", "21522", "a"]),
         // PR_SET_PDEATHSIG and PR_SET_DUMPABLE, and unlocking.
         (
@@ -206,7 +211,7 @@ fn a_helper_cannot_do_what_opens_the_key() {
         calls.push(parts.join(","));
         expected.push_str(&format!("{name} {error}\n"));
     }
-    let output = decoder("-")
+    let output = decoder("no-lifeline")
         .args([PERL, "-e", CALLS])
         .arg(calls.join(";"))
         .output()
@@ -288,21 +293,25 @@ fn what_cannot_be_limited_is_not_started() {
         output.status.code()
     };
     // Not measured yet, unknown, not the parent, and no such open file.
-    assert_eq!(run(helper("output", this, "-")), NOT_CONFINED);
-    assert_eq!(run(helper("other", this, "-")), NOT_CONFINED);
-    assert_eq!(run(helper("decoder", 1, "-")), NOT_CONFINED);
-    for lifeline in ["2", "900", "x", ""] {
+    assert_eq!(run(helper("output", this, "no-lifeline")), NOT_CONFINED);
+    assert_eq!(run(helper("other", this, "no-lifeline")), NOT_CONFINED);
+    assert_eq!(run(helper("decoder", 1, "no-lifeline")), NOT_CONFINED);
+    // Number 3 is what the launcher itself opens next.
+    for lifeline in ["2", "3", "900", "x", "", "-"] {
         assert_eq!(run(helper("decoder", this, lifeline)), NOT_CONFINED);
     }
-    let missing = decoder("-").arg(scratch.path("missing")).output().unwrap();
+    let missing = decoder("no-lifeline")
+        .arg(scratch.path("missing"))
+        .output()
+        .unwrap();
     assert_eq!(missing.status.code(), NOT_STARTED);
     // The process that was started is the one that ends.
-    let killed = decoder("-")
+    let killed = decoder("no-lifeline")
         .args([PERL, "-e", "kill 'ABRT', $$; print 'alive'"])
         .output()
         .unwrap();
     assert_eq!(text(&killed), "alive");
-    let mut child = decoder("-")
+    let mut child = decoder("no-lifeline")
         .args([
             PERL,
             "-e",
@@ -388,6 +397,53 @@ fn a_helper_ends_with_the_player_before_the_lock_is_free() {
     }
 }
 
+/// The death signal is lost if a thread starts another program. Then the lock is
+/// all that tells the next player that somebody is left.
+#[test]
+fn a_helper_that_escapes_the_player_keeps_the_lock() {
+    let scratch = Scratch::new();
+    let path = scratch.path("lifeline");
+    let locked = File::create(&path).unwrap();
+    locked.try_lock().unwrap();
+    pass_on(&locked);
+    let number = locked.as_raw_fd().to_string();
+    let escape = r#"use threads; $| = 1;
+        threads->create(sub { exec '/usr/bin/perl', '-e',
+            '$| = 1; print "$$\n"; my $end = time + 30; 1 while time < $end' })->join"#;
+    let mut player = Command::new("/bin/sh")
+        .args(["-c", r#""$@" & wait"#, "sh"])
+        .args([
+            "/bin/sh",
+            "-c",
+            r#"exec "$0" player confined-helper decoder "$PPID" "$@""#,
+        ])
+        .args([ENGINE, &number, PERL, "-e", escape])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let stdout = player.stdout.take().unwrap();
+    BufReader::new(stdout).read_line(&mut line).unwrap();
+    let helper = Pid::from_raw(line.trim().parse().unwrap());
+    drop(locked);
+    player.kill().unwrap();
+    player.wait().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+
+    let next = File::open(&path).unwrap();
+    // Otherwise this kernel is stricter, and the lock is free rightly.
+    if kill(helper, None).is_ok() {
+        assert!(next.try_lock().is_err());
+        kill(helper, Signal::SIGKILL).unwrap();
+    }
+    let deadline = Instant::now() + LIMIT;
+    while next.try_lock().is_err() {
+        assert!(Instant::now() < deadline, "the lock is never free");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 #[ignore = "needs /usr/bin/ffmpeg with FLAC, MP3 and AAC encoders"]
 fn real_ffmpeg_decodes_the_same_when_confined() {
@@ -431,7 +487,7 @@ fn real_ffmpeg_decodes_the_same_when_confined() {
             assert!(output.status.success(), "{name}: {:?}", output.status);
             output.stdout
         };
-        let mut confined = decoder("-");
+        let mut confined = decoder("no-lifeline");
         confined.arg("/usr/bin/ffmpeg");
         let plain = decode(Command::new("/usr/bin/ffmpeg"));
         assert!(plain.len() > 500_000, "{name}");

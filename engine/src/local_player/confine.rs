@@ -26,9 +26,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     os::{fd::RawFd, unix::process::CommandExt},
-    path::Path,
-    process::{Command, ExitStatus, Stdio},
-    time::{Duration, Instant},
+    process::{Command, ExitStatus},
 };
 
 /// The first argument after `player`. Not for owners, so it is in no help.
@@ -37,8 +35,8 @@ pub(super) const MODE: &str = "confined-helper";
 /// Even if its file was replaced or removed since the player started.
 pub(super) const THIS_PROGRAM: &str = "/proc/self/exe";
 
-/// How long `ffmpeg` may take to say its version.
-const CHECK_LIMIT: Duration = Duration::from_secs(3);
+/// Instead of the number of a lifeline. Never while a key can be in reach.
+const NO_LIFELINE: &str = "no-lifeline";
 
 /// The helper was not limited, and so was not started.
 const NOT_CONFINED: i32 = 125;
@@ -48,7 +46,7 @@ const NOT_STARTED: i32 = 126;
 /// What comes before the path of `ffmpeg`. Must be used by the process that
 /// starts it, on a thread that outlives it.
 pub(super) fn decoder_arguments(lifeline: Option<RawFd>) -> [String; 5] {
-    let lifeline = lifeline.map_or_else(|| "-".to_owned(), |number| number.to_string());
+    let lifeline = lifeline.map_or_else(|| NO_LIFELINE.to_owned(), |number| number.to_string());
     let player = std::process::id().to_string();
     [
         "player".into(),
@@ -64,41 +62,12 @@ pub(super) fn did_not_start(status: ExitStatus) -> bool {
     matches!(status.code(), Some(NOT_CONFINED | NOT_STARTED))
 }
 
-/// Whether this system can limit a helper, and this `ffmpeg` runs like that.
-/// Blocks for a few seconds at most.
-pub(super) fn works(ffmpeg: &Path) -> bool {
-    let started = Command::new(THIS_PROGRAM)
-        .args(decoder_arguments(None))
-        .arg(ffmpeg)
-        .arg("-version")
-        .env_clear()
-        .current_dir("/")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-    let Ok(mut child) = started else {
-        return false;
-    };
-    let end = Instant::now() + CHECK_LIMIT;
-    while Instant::now() < end {
-        match child.try_wait() {
-            Ok(None) => std::thread::sleep(Duration::from_millis(2)),
-            Ok(Some(status)) => return status.success(),
-            Err(_) => return false,
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    false
-}
-
-/// Takes the kind of helper, the player's process number, the lifeline or `-`,
+/// Takes the kind of helper, the player's process number, the lifeline,
 /// and then the program with its arguments.
 ///
 /// The lifeline is an open file that the player has locked and passes on. The
 /// lock lasts until the player and all its helpers are gone, however they end,
-/// because the helper can neither close it nor unlock it.
+/// because the helper can neither close its last copy nor unlock it.
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> ! {
     let code = match prepare(args) {
         // Only returns if it failed.
@@ -116,15 +85,19 @@ fn prepare(mut args: impl Iterator<Item = OsString>) -> Option<Command> {
     let player = Pid::from_raw(args.next()?.to_str()?.parse().ok()?);
     let lifeline = args.next()?;
     let lifeline = match lifeline.to_str()? {
-        "-" => None,
+        NO_LIFELINE => None,
         number => Some(number.parse::<RawFd>().ok().filter(|number| *number > 2)?),
     };
     let mut program = Command::new(args.next()?);
     program.args(args);
 
-    // It belongs to the thread that started this. That is the player's own,
-    // which lives as long as the player does. If the player has gone already,
-    // this process has another parent by now, and no signal would come.
+    // This ends an ordinary helper with the player. One that was taken over can
+    // escape it: it starts a thread, and another program from there. So only the
+    // lifeline shows that no helper is left.
+    //
+    // The signal comes when the thread ends that started this, which is the
+    // player's own. If the player has gone already, this process has another
+    // parent by now, and no signal would come.
     prctl::set_pdeathsig(Signal::SIGKILL).ok()?;
     if getppid() != player {
         return None;
@@ -142,12 +115,13 @@ fn prepare(mut args: impl Iterator<Item = OsString>) -> Option<Command> {
 
 /// Closes whatever the player let slip, except for the standard streams.
 fn close_all_but(lifeline: Option<RawFd>) -> Option<()> {
+    // Before the folder below is opened, which could get that very number.
+    if let Some(number) = lifeline {
+        std::fs::symlink_metadata(format!("/proc/self/fd/{number}")).ok()?;
+    }
     let mut open = Vec::new();
     for entry in std::fs::read_dir("/proc/self/fd").ok()? {
         open.push(entry.ok()?.file_name().to_str()?.parse::<RawFd>().ok()?);
-    }
-    if lifeline.is_some_and(|lifeline| !open.contains(&lifeline)) {
-        return None;
     }
     for number in open {
         if number > 2 && Some(number) != lifeline {
@@ -282,6 +256,10 @@ fn decoder_filter(lifeline: Option<RawFd>) -> Option<BpfProgram> {
         libc::F_SETFL,
     ] {
         let mut conditions = vec![equal(1, command)?];
+        if command == libc::F_SETFL {
+            // On a terminal, it sends signals to whatever runs there.
+            conditions.push(masked(2, libc::O_ASYNC, 0)?);
+        }
         conditions.extend(other_than(lifeline)?);
         descriptors.push(SeccompRule::new(conditions).ok()?);
     }

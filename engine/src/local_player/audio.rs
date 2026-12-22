@@ -30,7 +30,8 @@ pub(super) struct Config {
 }
 
 pub(super) struct Confined {
-    /// Every helper inherits it, `aplay` too.
+    /// Every helper inherits it, `aplay` too. `None` only if the state folder
+    /// could not be locked, and network control is off.
     pub(super) lifeline: Option<OwnedFd>,
 }
 
@@ -154,3 +155,4 @@ impl Error {
 pub(super) use board::Changes;
 pub(super) use handover::{Command, Completion, Refusal};
 pub(super) use linux::{Player, MAX_POSITION_MS};
+pub(super) use process::can_decode_confined;

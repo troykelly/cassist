@@ -7,8 +7,7 @@
 //! log. The service can end and start again while the player runs.
 
 use super::{
-    audio::Confined,
-    confine,
+    audio::{can_decode_confined, Confined},
     identity::{self, Access, Folder},
     protocol::{LanAnswer, LanReport, PairCode, PairingEntry, RemovalSave, Response},
     server::thread_builder,
@@ -69,6 +68,8 @@ const STATE_OPENED: &str = "state_directory_opened";
 /// is just being opened then.
 const CLAIM_LIMIT: Duration = Duration::from_secs(5);
 const CLAIM_PAUSE: Duration = Duration::from_millis(50);
+/// How long `ffmpeg` may take for a moment of silence in every format.
+const CHECK_LIMIT: Duration = Duration::from_secs(4);
 /// A device could not use the player, so nobody is paired. The player always lends
 /// itself to the service, so this protects only against a fault here.
 const NOT_OFFERED: &str = "lan_player_not_offered";
@@ -141,7 +142,7 @@ struct System {
 
 const SYSTEM: System = System {
     protect: || nix::sys::prctl::set_dumpable(false),
-    can_confine: confine::works,
+    can_confine: |ffmpeg| can_decode_confined(ffmpeg, CHECK_LIMIT),
     now: || ClockSample::now().ok().map(|now| now.unix_seconds),
 };
 
@@ -399,7 +400,7 @@ impl Lan {
                 }
             }
         }));
-        let mut result = timeout(CLAIM_LIMIT, &mut claimed).await;
+        let mut result = timeout(CLAIM_LIMIT + CHECK_LIMIT, &mut claimed).await;
         if result.is_err() {
             // It ends at its next look, unless it has begun or the disk hangs.
             turn(&step, TOO_LATE);

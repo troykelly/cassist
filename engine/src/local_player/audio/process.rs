@@ -13,7 +13,7 @@ use std::{
     fs::File,
     io::{self, Read, Write},
     os::{
-        fd::{AsFd, AsRawFd},
+        fd::{AsFd, AsRawFd, RawFd},
         unix::process::CommandExt,
     },
     path::Path,
@@ -30,13 +30,14 @@ use nix::{
     fcntl::{fcntl, FcntlArg, OFlag},
     sys::{
         epoll::{Epoll, EpollEvent, EpollFlags},
+        memfd::{memfd_create, MFdFlags},
         signal::{killpg, Signal},
         wait::{waitid, Id, WaitPidFlag},
     },
     unistd::Pid,
 };
 
-use super::{Config, Confined, Error, Format};
+use super::{Config, Error, Format};
 use crate::local_player::confine;
 
 pub(super) const OUTPUT_TOKEN: u64 = 1;
@@ -140,18 +141,65 @@ pub(super) fn decoder_command(
 
 /// The same with the limits of `confine`, by way of this very program.
 fn confined_decoder_command(
-    config: &Config,
-    confined: &Confined,
+    ffmpeg: &Path,
+    lifeline: Option<RawFd>,
     file: &File,
     format: Format,
     position_ms: u64,
 ) -> io::Result<Command> {
     let mut command = command(Path::new(confine::THIS_PROGRAM));
-    let lifeline = confined.lifeline.as_ref().map(AsRawFd::as_raw_fd);
     command
         .args(confine::decoder_arguments(lifeline))
-        .arg(&config.ffmpeg);
+        .arg(ffmpeg);
     with_decoder_arguments(command, file, format, position_ms)
+}
+
+/// Whether this system can limit `ffmpeg`, and it then decodes every format. The
+/// samples hold a moment of silence. Blocks for `limit` at most.
+pub(super) fn can_decode_confined(ffmpeg: &Path, limit: Duration) -> bool {
+    const SAMPLES: [(Format, &[u8]); 5] = [
+        (Format::Flac, include_bytes!("silence/silence.flac")),
+        (Format::Mp3, include_bytes!("silence/silence.mp3")),
+        (Format::Mp4, include_bytes!("silence/silence.m4a")),
+        (Format::Aac, include_bytes!("silence/silence.aac")),
+        (Format::Wav, include_bytes!("silence/silence.wav")),
+    ];
+    let start = |(format, sample): (Format, &[u8])| -> io::Result<(Process, File)> {
+        let memory = |name: &str| memfd_create(name, MFdFlags::MFD_CLOEXEC).map(File::from);
+        let input = memory("sample")?;
+        (&input).write_all(sample)?;
+        let decoded = memory("decoded")?;
+        let child = confined_decoder_command(ffmpeg, None, &input, format, 0)?
+            .stdout(decoded.try_clone()?)
+            .spawn()?;
+        Ok((Process(Some(child)), decoded))
+    };
+    // All at once, as each of them mostly waits. Whatever is left is killed.
+    let Ok(mut running) = SAMPLES
+        .into_iter()
+        .map(start)
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return false;
+    };
+    let end = Instant::now() + limit;
+    while Instant::now() < end {
+        let mut waiting = Vec::new();
+        for (mut process, decoded) in running {
+            let has_audio = || decoded.metadata().is_ok_and(|file| file.len() > 0);
+            match process.exit_status() {
+                Ok(None) => waiting.push((process, decoded)),
+                Ok(Some(status)) if status.success() && has_audio() => {}
+                _ => return false,
+            }
+        }
+        if waiting.is_empty() {
+            return true;
+        }
+        running = waiting;
+        thread::sleep(Duration::from_millis(5));
+    }
+    false
 }
 
 fn with_decoder_arguments(
@@ -232,7 +280,10 @@ impl Decoder {
     ) -> Result<Self, Error> {
         let prepared = match &config.confined {
             None => decoder_command(&config.ffmpeg, file, format, position_ms),
-            Some(confined) => confined_decoder_command(config, confined, file, format, position_ms),
+            Some(confined) => {
+                let lifeline = confined.lifeline.as_ref().map(AsRawFd::as_raw_fd);
+                confined_decoder_command(&config.ffmpeg, lifeline, file, format, position_ms)
+            }
         };
         let mut child = prepared
             .and_then(|mut command| command.spawn())
