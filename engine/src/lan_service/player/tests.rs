@@ -51,6 +51,17 @@ impl Stored for Item {
     }
 }
 
+/// No name is the root, and a folder ends with a slash.
+impl Named for Item {
+    fn title(&self) -> Option<&str> {
+        let name = self.name.trim_end_matches('/');
+        (!name.is_empty()).then_some(name)
+    }
+    fn is_folder(&self) -> bool {
+        self.name.is_empty() || self.name.ends_with('/')
+    }
+}
+
 type Items = Identifiers<Item>;
 
 fn controller(n: u8) -> ControllerId {

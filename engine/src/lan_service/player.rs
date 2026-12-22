@@ -7,6 +7,7 @@
 
 use crate::lan::ControllerId;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     hash::Hash,
@@ -15,6 +16,7 @@ use std::{
 
 pub(super) mod flight;
 pub(super) mod orders;
+pub(super) mod pages;
 #[cfg(test)]
 pub(super) mod tests;
 
@@ -22,15 +24,27 @@ const MAX_CONTROLLERS: usize = 4;
 const MAX_IDENTIFIERS: usize = 4096;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 
-/// Stands in for the player's own type, which comes later. Nothing can be
-/// stored until then.
+/// Stands in for the player's own type, which comes later. Nothing makes one
+/// until then.
 #[cfg(not(test))]
 #[derive(PartialEq, Eq, Hash)]
-pub(super) enum Entry {}
+pub(super) struct Entry(());
 #[cfg(not(test))]
 impl Stored for Entry {
     fn memory(&self) -> Memory {
-        match *self {}
+        Memory {
+            own: 0,
+            shared: None,
+        }
+    }
+}
+#[cfg(not(test))]
+impl Named for Entry {
+    fn title(&self) -> Option<&str> {
+        None
+    }
+    fn is_folder(&self) -> bool {
+        true
     }
 }
 #[cfg(test)]
@@ -60,6 +74,13 @@ pub(super) trait Stored: Eq + Hash {
     fn memory(&self) -> Memory;
 }
 
+/// What a client may see of a value.
+pub(super) trait Named {
+    /// `None` only for the root of the library.
+    fn title(&self) -> Option<&str>;
+    fn is_folder(&self) -> bool;
+}
+
 /// 128 random bits. It says nothing about the value.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(test, derive(Debug))]
@@ -74,6 +95,19 @@ impl Identifier {
         let mut id = [0; 16];
         (text.len() == 22 && URL_SAFE_NO_PAD.decode_slice(text, &mut id).ok() == Some(16))
             .then_some(Self(id))
+    }
+}
+
+impl<'de> Deserialize<'de> for Identifier {
+    fn deserialize<D: Deserializer<'de>>(text: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(text)?;
+        Self::parse(&text).ok_or_else(|| D::Error::custom("identifier"))
+    }
+}
+
+impl Serialize for Identifier {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(&self.wire())
     }
 }
 

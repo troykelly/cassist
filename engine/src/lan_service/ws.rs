@@ -3,9 +3,10 @@ use super::{
     http::{self, Problem},
     library::{self, Browse, LibraryReply, Locator},
     player::{
-        flight::{self, Done, Flight, Job, Outcome, Place, Refusal, Stage},
+        flight::{self, Control, Done, Flight, Job, Outcome, Place, Refusal, Stage},
         orders::{Controllers, Denied, Slot},
-        Entry as PlayerEntry, Identifiers,
+        pages::Pages,
+        Entry as PlayerEntry, Identifier, Identifiers,
     },
     sessions::watch::{self, ReleaseFence, Subscription, WatchScope},
     ws_library, State,
@@ -1113,7 +1114,8 @@ fn request(
     let kind: String = serde_json::from_str(fields.get("type").ok_or(CloseCode::Protocol)?.get())
         .map_err(|_| CloseCode::Protocol)?;
     if matches!(kind.as_str(), "watchAck" | "watchClose") {
-        if !watch {
+        // Either extension has watches.
+        if !(watch || player) {
             return Err(CloseCode::Protocol);
         }
         let field = |name| fields.get(name).map(|r| r.get()).ok_or(CloseCode::Protocol);
@@ -1380,19 +1382,30 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     state: &State,
     admission: Admission<'_>,
 ) {
-    // The echo of the offer turns the player on, and comes last.
-    serve_with(stream, state, admission, None).await;
+    // The echo of the offer turns the extension on, and comes last.
+    serve_with(stream, state, admission, Extension::Off).await;
 }
 
-/// Four requests at once need an exact offer, the `local_player` right and a
-/// player. Every other connection has one, as before.
+/// Whether this engine negotiates the player extension with those who offer it.
+pub(super) enum Extension<'a> {
+    Off,
+    /// `None` if the engine has no player. The client cannot tell.
+    #[cfg_attr(not(test), allow(dead_code, reason = "comes with the echo"))]
+    On(Option<&'a dyn flight::Player>),
+}
+
+/// A connection that negotiated the extension has up to four requests at once,
+/// whatever its rights. Every other one has one, as before.
 pub(super) async fn serve_with<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     state: &State,
     admission: Admission<'_>,
-    player: Option<&dyn flight::Player>,
+    extension: Extension<'_>,
 ) {
-    let player = player.filter(|_| admission.local_player && admission.only_player);
+    let player = match extension {
+        Extension::On(player) if admission.local_player => Some(player),
+        _ => None,
+    };
     let config = WebSocketConfig::default()
         .read_buffer_size(512)
         .write_buffer_size(0)
@@ -1442,7 +1455,7 @@ pub(super) async fn serve_with<S: AsyncRead + AsyncWrite + Unpin>(
         let orders = state.app.controllers().get(admission.controller);
         let flight = Flight::new(orders);
         // Boxed, so that other connections do not carry its size.
-        Box::pin(serve_player(ws, state, &admission, player, flight)).await;
+        Box::pin(serve_player(ws, state, &admission, player, flight, IDLE)).await;
         return;
     }
     let mut last = 0;
@@ -1657,7 +1670,7 @@ impl<'a> Base<'a> {
                 Some(Ready::Reply(reply)) => reply,
                 Some(Ready::LocalWave(metadata)) => {
                     let body = serde_json::to_value(metadata).expect("fixed WAV metadata");
-                    let reply = serde_json::to_string(&Reply::Result { id: id, body })
+                    let reply = serde_json::to_string(&Reply::Result { id, body })
                         .expect("bounded WAV metadata");
                     ws.get_mut().local_wave_fence = true;
                     if !send(
@@ -1712,7 +1725,7 @@ impl<'a> Base<'a> {
                     }) {
                         Ok(receipt) => {
                             let result = serde_json::to_string(&Reply::Result {
-                                id: id,
+                                id,
                                 body: receipt.body,
                             })
                             .expect("bounded receipt");
@@ -1745,7 +1758,7 @@ impl<'a> Base<'a> {
                             Ok((watch, snapshot)) => {
                                 let body = json!({"watchId":watch.encode_id(),"sequence":0,"snapshot":snapshot});
                                 registered = Some((index, watch));
-                                serde_json::to_string(&Reply::Result { id: id, body })
+                                serde_json::to_string(&Reply::Result { id, body })
                                     .expect("bounded snapshot")
                             }
                             Err(Problem::NotFound) => error(id, "not_found"),
@@ -1849,12 +1862,20 @@ enum End {
 
 /// `Err` ends the connection.
 type Open = Result<(), End>;
+type PlayerJob<'a> = Job<'a, Option<Ready>>;
+type PlayerFlight<'a> = Flight<'a, Option<Ready>>;
 
-/// A command that the player did not get.
-enum NotHanded<'a> {
+/// What the player may be given.
+enum Command {
+    Control(Control),
+    Play(Box<dyn flight::Prepared>),
+}
+
+enum HandedOver {
+    Taken(flight::Answer),
     /// An earlier `stop` has no answer yet.
-    Waits(Job<'a>),
-    Failed(u32, &'static str),
+    Waits,
+    Failed(&'static str),
     Ended,
 }
 
@@ -1862,8 +1883,9 @@ async fn serve_player<'a, S: AsyncRead + AsyncWrite + Unpin>(
     mut ws: WebSocketStream<Timed<'a, S>>,
     state: &'a State,
     admission: &'a Admission<'a>,
-    player: &'a dyn flight::Player,
-    flight: Flight<'a>,
+    player: Option<&'a dyn flight::Player>,
+    flight: PlayerFlight<'a>,
+    idle: Duration,
 ) {
     // Drops every request before the last write, which may wait.
     let end = PlayerSocket {
@@ -1872,6 +1894,8 @@ async fn serve_player<'a, S: AsyncRead + AsyncWrite + Unpin>(
         admission,
         player,
         flight,
+        base: Base::new(state, admission, idle),
+        pages: None,
     }
     .run()
     .await;
@@ -1886,31 +1910,44 @@ async fn serve_player<'a, S: AsyncRead + AsyncWrite + Unpin>(
     };
 }
 
-/// The loop of a player connection. It starts no task: a call that outlives it
-/// belongs to the player, and keeps only the controller's `Orders`.
+/// The loop of a connection with the player extension. It starts no task: a call
+/// that outlives it belongs to the player, and keeps only the controller's
+/// `Orders` and its own memory.
 struct PlayerSocket<'s, 'a, S> {
     ws: &'s mut WebSocketStream<Timed<'a, S>>,
     state: &'a State,
     admission: &'a Admission<'a>,
-    player: &'a dyn flight::Player,
-    flight: Flight<'a>,
+    player: Option<&'a dyn flight::Player>,
+    flight: PlayerFlight<'a>,
+    base: Base<'a>,
+    /// The list whose pages the client can still ask for.
+    pages: Option<Pages>,
 }
 
 impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
     async fn run(mut self) -> End {
         let orders = std::sync::Arc::clone(self.flight.orders());
         let mut last = 0;
-        let mut idle = Instant::now() + IDLE;
         let mut per_second = 0;
         let mut second = Instant::now();
         loop {
+            let idle = self.base.idle_deadline();
+            let watch_due = self.base.watch_deadline();
             let due = self.flight.due();
+            let pages_end = self.pages.as_ref().map(Pages::until);
             let stop_waits = self.flight.stop_waits();
             let open = tokio::select! {
                 biased;
                 () = self.admission.invalidated() => Err(End::Silent),
-                () = time::sleep_until(idle) => Err(End::Silent),
+                () = when_due(idle) => Err(End::Silent),
+                () = when_due(watch_due) => {
+                    or_end(self.base.end_late_watches(self.ws).await)
+                }
                 () = when_due(due) => self.expire().await,
+                () = when_due(pages_end) => {
+                    self.pages = None;
+                    Ok(())
+                }
                 () = orders.stop_answered(), if stop_waits => self.hand_over_stops().await,
                 message = self.ws.next() => {
                     let now = Instant::now();
@@ -1922,12 +1959,12 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
                     if per_second > 32 || self.admission.check(self.state).is_err() {
                         return End::Silent;
                     }
-                    if matches!(message, Some(Ok(Message::Text(_)))) {
-                        idle = now + IDLE;
-                    }
                     self.message(message, &mut last, now).await
                 }
                 (job, done) = self.flight.done() => self.finish(job, done).await,
+                index = watch_changed(&self.base.watches) => {
+                    or_end(self.base.watch_event(self.ws, index).await)
+                }
             };
             if let Err(end) = open {
                 return end;
@@ -1939,11 +1976,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
     /// connection.
     async fn reply(&mut self, message: String) -> Open {
         let limit = Instant::now() + SEND_TIME;
-        if send(self.ws, self.state, self.admission, message, limit).await {
-            Ok(())
-        } else {
-            Err(End::Silent)
-        }
+        or_end(send(self.ws, self.state, self.admission, message, limit).await)
     }
 
     async fn fail(&mut self, id: u32, code: &'static str) -> Open {
@@ -1965,11 +1998,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
                 let limit = now + SEND_TIME;
                 let started = self.ws.get_ref().started;
                 let limit = started.map_or(limit, |first| limit.min(first + FRAME_TIME));
-                return if flush_now(self.ws, limit).await {
-                    Ok(())
-                } else {
-                    Err(End::Silent)
-                };
+                return or_end(flush_now(self.ws, limit).await);
             }
             Some(Ok(Message::Close(_))) => return Err(End::Answer),
             Some(Ok(_)) | Some(Err(tungstenite::Error::Protocol(_))) => {
@@ -1980,6 +2009,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
             _ => return Err(End::Silent),
         };
         let first = self.ws.get_mut().finish();
+        self.base.idle.activity(now);
         let extensions = Extensions::of(self.admission, true);
         match request(text.as_str(), first, last, extensions).map_err(End::Close)? {
             Frame::Cancel(id) => {
@@ -1992,42 +2022,36 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
             Frame::Request(Request {
                 id,
                 deadline,
-                operation,
-            }) => match operation {
-                Err(code) => self.fail(id, code).await,
-                Ok(AppOperation::Player(operation)) => self.admit(id, deadline, operation).await,
-                Ok(operation) => self.admit_base(id, deadline, operation).await,
-            },
-            // No watch exists yet that they could name.
-            Frame::Ack(..) | Frame::Close(_) => Err(End::Close(CloseCode::Protocol)),
+                operation: Ok(AppOperation::Player(operation)),
+            }) => self.admit(id, deadline, operation).await,
+            Frame::Request(Request {
+                id,
+                operation: Err(code),
+                ..
+            }) => self.fail(id, code).await,
+            Frame::Request(request) => self.admit_base(request, now).await,
+            Frame::Ack(id, sequence) => {
+                or_end(self.base.acknowledge(self.ws, id, sequence, now).await)
+            }
+            Frame::Close(id) => {
+                self.base.close_watch(id);
+                Ok(())
+            }
         }
     }
 
-    /// An operation of the base protocol. This controller may only read its
-    /// capabilities, so the answer is always a finished reply.
-    async fn admit_base(&mut self, id: u32, deadline: Instant, operation: AppOperation) -> Open {
-        let memory = self.flight.reserve(Place::Other);
-        if !self.flight.is_free(Place::Other) || memory.is_none() {
-            return self.fail(id, "rate_limited").await;
-        }
-        let request = Request {
-            id,
-            deadline,
-            operation: Ok(operation),
+    /// An operation of the base protocol checks its own rights.
+    async fn admit_base(&mut self, request: Request, now: Instant) -> Open {
+        let Some(memory) = self.flight.admit_base(self.admission.only_player) else {
+            return self.fail(request.id, "rate_limited").await;
         };
-        let work = execute(self.state, self.admission, request, None);
-        let work = async move {
-            match work.await {
-                Some(Ready::Reply(reply)) => Some(reply),
-                _ => None,
-            }
-        };
+        let Pending { id, deadline, work } = self.base.start(request, now);
         let job = Job {
             id,
             deadline,
             number: 0,
-            stage: Stage::Base(Box::pin(work)),
-            _memory: memory,
+            stage: Stage::Base(work),
+            _memory: Some(memory),
         };
         self.flight.put(Place::Other, job);
         Ok(())
@@ -2035,79 +2059,145 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
 
     /// The body is valid. Then come the right, the permission and the limits.
     async fn admit(&mut self, id: u32, deadline: Instant, operation: flight::Operation) -> Open {
+        use flight::Operation as Asked;
         let needed = match operation {
-            flight::Operation::Command(..) => Operation::ControlLocalPlayer,
-            flight::Operation::Watch | flight::Operation::Browse(_) => Operation::ReadLocalPlayer,
+            Asked::Play(_) | Asked::Control(_) => Operation::ControlLocalPlayer,
+            Asked::Watch | Asked::Browse(_) | Asked::Page(..) => Operation::ReadLocalPlayer,
         };
         let allowed = self.admission.authorized(self.state, |user| {
             user.authorize(needed).map_err(Problem::from)
         });
-        match allowed {
-            Ok(_) => {}
-            Err(Problem::Unauthenticated) => return Err(End::Silent),
-            Err(problem) => return self.fail(id, problem_code(problem)).await,
+        if matches!(allowed, Err(Problem::Unauthenticated)) {
+            return Err(End::Silent);
+        }
+        // The same answer as without the right, whatever the permission.
+        let Some(player) = self.player else {
+            return self.fail(id, "not_found").await;
+        };
+        if let Err(problem) = allowed {
+            return self.fail(id, problem_code(problem)).await;
         }
         match operation {
-            flight::Operation::Watch => {
-                let memory = self.flight.reserve(Place::Other);
-                if !self.flight.is_free(Place::Other) || memory.is_none() {
-                    return self.fail(id, "rate_limited").await;
-                }
-                let job = Job {
-                    id,
-                    deadline,
-                    number: 0,
-                    stage: Stage::Reading(self.player.watch()),
-                    _memory: memory,
-                };
-                self.flight.put(Place::Other, job);
-                Ok(())
-            }
-            flight::Operation::Browse(body) => self.admit_browse(id, deadline, body).await,
-            flight::Operation::Command(flight::Kind::Stop, body) => {
-                self.admit_stop(id, deadline, body).await
-            }
-            flight::Operation::Command(kind, body) => {
-                self.admit_command(id, deadline, kind, body).await
-            }
+            // Part 2b. It never waits, so it needs no place.
+            Asked::Watch => self.fail(id, "unavailable").await,
+            Asked::Browse(folder) => self.admit_browse(id, deadline, player, folder).await,
+            Asked::Page(folder, cursor) => self.next_page(id, folder, cursor).await,
+            Asked::Play(entry) => self.admit_play(id, deadline, player, entry).await,
+            Asked::Control(Control::Stop) => self.admit_stop(id, deadline).await,
+            Asked::Control(control) => self.admit_control(id, deadline, control).await,
         }
     }
 
-    async fn admit_browse(&mut self, id: u32, deadline: Instant, body: Box<str>) -> Open {
+    fn resolve(&self, id: Identifier) -> Option<std::sync::Arc<PlayerEntry>> {
+        let Admission {
+            controller,
+            revision,
+            ..
+        } = *self.admission;
+        let identifiers = self.state.app.identifiers();
+        identifiers.resolve(controller, revision, id)
+    }
+
+    async fn admit_browse(
+        &mut self,
+        id: u32,
+        deadline: Instant,
+        player: &dyn flight::Player,
+        folder: Option<Identifier>,
+    ) -> Open {
+        if self.flight.browse_waits() {
+            return self.fail(id, "rate_limited").await;
+        }
+        // Admitted, so the old cursors end now, also if this fails. The new list
+        // needs the memory of the old one.
+        self.pages = None;
         let number = self.flight.orders().number();
-        let memory = self.flight.reserve(Place::Browse);
-        let call = if memory.is_some() && self.flight.is_free(Place::Browse) {
-            self.flight.call(Slot::Browse, number)
-        } else {
-            None
+        let root;
+        let known;
+        let entry = match folder {
+            None => {
+                root = player.root();
+                &root
+            }
+            Some(folder) => match self.resolve(folder) {
+                Some(entry) => {
+                    known = entry;
+                    &*known
+                }
+                None => return self.fail(id, "not_found").await,
+            },
         };
-        let Some(call) = call else {
+        let Some((call, memory)) = self.flight.call_storage(Slot::Browse, number) else {
             return self.fail(id, "rate_limited").await;
         };
         let job = Job {
             id,
             deadline,
             number,
-            stage: Stage::Reading(self.player.browse(body, call)),
-            _memory: memory,
+            stage: Stage::Browsing(player.browse(entry, call)),
+            _memory: Some(memory),
         };
         self.flight.put(Place::Browse, job);
         Ok(())
     }
 
-    async fn admit_stop(&mut self, id: u32, deadline: Instant, body: Box<str>) -> Open {
+    /// Needs neither storage nor more memory, so it is answered at once.
+    async fn next_page(&mut self, id: u32, folder: Identifier, cursor: Identifier) -> Open {
+        if !self.flight.is_free(Place::Browse) {
+            return self.fail(id, "rate_limited").await;
+        }
+        let now = Instant::now();
+        let first = self
+            .pages
+            .as_ref()
+            .and_then(|pages| pages.find(folder, cursor, now));
+        match first {
+            Some(first) => self.page(id, first).await,
+            None => self.fail(id, "cursor_expired").await,
+        }
+    }
+
+    /// Sends one page of the held list.
+    async fn page(&mut self, id: u32, first: usize) -> Open {
+        let (state, admission) = (self.state, self.admission);
+        let Some(pages) = &mut self.pages else {
+            return self.fail(id, "cursor_expired").await;
+        };
+        let mut entries = Some(pages.entries(first));
+        // Nothing is issued after a revocation. What the table gives back, and
+        // entries that were not issued, are dropped after unlocking.
+        let issued = admission.authorized(state, |user| {
+            user.authorize(Operation::ReadLocalPlayer)?;
+            let entries = entries.take().expect("issued once");
+            let identifiers = state.app.identifiers();
+            Ok(identifiers.issue(admission.controller, admission.revision, entries))
+        });
+        let result = match issued {
+            Ok((ids, _discarded)) => ids.ok().and_then(|ids| pages.result(id, first, &ids)),
+            Err(Problem::Unauthenticated) => return Err(End::Silent),
+            Err(problem) => return self.fail(id, problem_code(problem)).await,
+        };
+        if pages.is_only_one() {
+            self.pages = None;
+        }
+        match result.filter(|result| result.len() <= MAX_RESULT_BODY) {
+            Some(result) => self.reply(result).await,
+            None => self.fail(id, "unavailable").await,
+        }
+    }
+
+    async fn admit_stop(&mut self, id: u32, deadline: Instant) -> Open {
         // First, and not undone if the `stop` itself then fails.
         let number = self.flight.orders().stop();
         let dropped = self.flight.drop_play();
         let failure = if Instant::now() + flight::HANDOVER_TIME > deadline {
             Some("deadline_exceeded")
         } else if let Some(place) = self.flight.place_for_stop() {
-            let command = self.player.command(flight::Kind::Stop, body);
             let job = Job {
                 id,
                 deadline,
                 number,
-                stage: Stage::Waiting(command),
+                stage: Stage::Waiting,
                 _memory: None,
             };
             self.flight.put(place, job);
@@ -2126,36 +2216,59 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
         }
     }
 
-    async fn admit_command(
-        &mut self,
-        id: u32,
-        deadline: Instant,
-        kind: flight::Kind,
-        body: Box<str>,
-    ) -> Open {
+    /// Why a command other than `stop` cannot be admitted now.
+    fn refuse_command(&self, deadline: Instant) -> Option<&'static str> {
         if Instant::now() + flight::HANDOVER_TIME > deadline {
-            return self.fail(id, "deadline_exceeded").await;
+            Some("deadline_exceeded")
+        } else if self.flight.command_waits() {
+            Some("rate_limited")
+        } else {
+            None
         }
-        let memory = self.flight.reserve(Place::Command);
-        if self.flight.command_waits() || memory.is_none() {
+    }
+
+    async fn admit_control(&mut self, id: u32, deadline: Instant, control: Control) -> Open {
+        if let Some(code) = self.refuse_command(deadline) {
+            return self.fail(id, code).await;
+        }
+        let Some(memory) = self.flight.reserve_command() else {
             return self.fail(id, "rate_limited").await;
-        }
+        };
         let number = self.flight.orders().number();
-        let job = |stage| Job {
+        let job = Job {
             id,
             deadline,
             number,
-            stage,
-            _memory: memory,
+            stage: Stage::Waiting,
+            _memory: Some(memory),
         };
-        if kind != flight::Kind::Play {
-            let job = job(Stage::Waiting(self.player.command(kind, body)));
-            return self.hand_over_command(job).await;
+        self.hand_over_command(job, Command::Control(control)).await
+    }
+
+    async fn admit_play(
+        &mut self,
+        id: u32,
+        deadline: Instant,
+        player: &dyn flight::Player,
+        entry: Identifier,
+    ) -> Open {
+        if let Some(code) = self.refuse_command(deadline) {
+            return self.fail(id, code).await;
         }
-        let Some(call) = self.flight.call(Slot::Play, number) else {
+        let Some(entry) = self.resolve(entry) else {
+            return self.outcome(id, Outcome::Rejected("not_found")).await;
+        };
+        let number = self.flight.orders().number();
+        let Some((call, memory)) = self.flight.call_storage(Slot::Play, number) else {
             return self.fail(id, "rate_limited").await;
         };
-        let job = job(Stage::Preparing(self.player.prepare(body, call)));
+        let job = Job {
+            id,
+            deadline,
+            number,
+            stage: Stage::Preparing(player.prepare(&entry, call)),
+            _memory: Some(memory),
+        };
         self.flight.put(Place::Command, job);
         Ok(())
     }
@@ -2163,74 +2276,77 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
     /// The last check and the handover are one step under the authority lock, so
     /// nothing reaches the player after a revocation or a newer `stop`. Whatever
     /// is refused comes back out and is dropped without a lock.
-    fn hand_over(&self, slot: Slot, mut job: Job<'a>) -> Result<Job<'a>, NotHanded<'a>> {
+    fn hand_over(
+        &self,
+        slot: Slot,
+        number: u64,
+        deadline: Instant,
+        command: Command,
+    ) -> HandedOver {
         enum Step {
-            Taken(flight::Answer),
-            Refused(flight::NotTaken),
+            Given(flight::Handover, Option<flight::Call>),
             Late,
             Denied(Denied),
         }
-        let Stage::Waiting(command) = job.stage else {
-            unreachable!("only a waiting command is handed over");
+        let Some(player) = self.player else {
+            return HandedOver::Failed("not_found");
         };
         let mut command = Some(command);
         let step = self.admission.authorized_at(self.state, |user, now| {
             user.authorize(Operation::ControlLocalPlayer)?;
-            if now.monotonic + flight::HANDOVER_TIME > job.deadline.into_std() {
+            if now.monotonic + flight::HANDOVER_TIME > deadline.into_std() {
                 return Ok(Step::Late);
             }
-            let held = match self.flight.orders().open(slot, job.number) {
-                Ok(held) => held,
+            let call = match self.flight.orders().open(slot, number) {
+                Ok(held) => held.into(),
                 Err(denied) => return Ok(Step::Denied(denied)),
             };
-            let command = command.take().expect("handed over once");
-            Ok(match command.hand_over(held.into()) {
-                Ok(answer) => Step::Taken(answer),
-                Err(refused) => Step::Refused(refused),
-            })
+            let (given, kept) = match command.take().expect("handed over once") {
+                Command::Control(control) => (player.hand_over(control, call), None),
+                Command::Play(prepared) => prepared.play(call),
+            };
+            Ok(Step::Given(given, kept))
         });
-        let code = match step {
-            Ok(Step::Taken(answer)) => {
-                job.stage = Stage::Handed(answer);
-                return Ok(job);
-            }
-            Ok(Step::Denied(Denied::Busy)) if slot == Slot::Stop => {
-                job.stage = Stage::Waiting(command.expect("not handed over"));
-                return Err(NotHanded::Waits(job));
-            }
-            Ok(Step::Denied(Denied::Busy)) => "rate_limited",
-            Ok(Step::Denied(Denied::Stopped)) => "cancelled",
-            Ok(Step::Late) => "deadline_exceeded",
-            Ok(Step::Refused(refused)) => refused.code,
-            Err(Problem::Unauthenticated) => return Err(NotHanded::Ended),
-            Err(problem) => problem_code(problem),
-        };
-        Err(NotHanded::Failed(job.id, code))
+        match step {
+            Ok(Step::Given(Ok(answer), _kept)) => HandedOver::Taken(answer),
+            Ok(Step::Given(Err((reason, _call)), _kept)) => HandedOver::Failed(reason.code()),
+            Ok(Step::Denied(Denied::Busy)) if slot == Slot::Stop => HandedOver::Waits,
+            Ok(Step::Denied(Denied::Busy)) => HandedOver::Failed("rate_limited"),
+            Ok(Step::Denied(Denied::Stopped)) => HandedOver::Failed("cancelled"),
+            Ok(Step::Late) => HandedOver::Failed("deadline_exceeded"),
+            Err(Problem::Unauthenticated) => HandedOver::Ended,
+            Err(problem) => HandedOver::Failed(problem_code(problem)),
+        }
     }
 
-    async fn hand_over_command(&mut self, job: Job<'a>) -> Open {
-        match self.hand_over(Slot::Command, job) {
-            Ok(job) => {
+    async fn hand_over_command(&mut self, mut job: PlayerJob<'a>, command: Command) -> Open {
+        match self.hand_over(Slot::Command, job.number, job.deadline, command) {
+            HandedOver::Taken(answer) => {
+                job.stage = Stage::Handed(answer);
                 self.flight.put(Place::Command, job);
                 Ok(())
             }
-            Err(NotHanded::Failed(id, code)) => self.fail(id, code).await,
-            Err(NotHanded::Waits(_) | NotHanded::Ended) => Err(End::Silent),
+            HandedOver::Failed(code) => self.fail(job.id, code).await,
+            HandedOver::Waits | HandedOver::Ended => Err(End::Silent),
         }
     }
 
     /// In the order in which they came. At most one is with the player, so this
     /// ends after two steps.
     async fn hand_over_stops(&mut self) -> Open {
-        while let Some((place, job)) = self.flight.take_stop() {
-            match self.hand_over(Slot::Stop, job) {
-                Ok(job) => self.flight.put(place, job),
-                Err(NotHanded::Waits(job)) => {
+        while let Some((place, mut job)) = self.flight.take_stop() {
+            let stop = Command::Control(Control::Stop);
+            match self.hand_over(Slot::Stop, job.number, job.deadline, stop) {
+                HandedOver::Taken(answer) => {
+                    job.stage = Stage::Handed(answer);
+                    self.flight.put(place, job);
+                }
+                HandedOver::Waits => {
                     self.flight.put(place, job);
                     break;
                 }
-                Err(NotHanded::Failed(id, code)) => self.fail(id, code).await?,
-                Err(NotHanded::Ended) => return Err(End::Silent),
+                HandedOver::Failed(code) => self.fail(job.id, code).await?,
+                HandedOver::Ended => return Err(End::Silent),
             }
         }
         Ok(())
@@ -2238,30 +2354,39 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
 
     async fn expire(&mut self) -> Open {
         match self.flight.expire(Instant::now()).await {
-            Some((id, Done::Answered(outcome))) => self.outcome(id, outcome).await,
-            Some((id, _)) => self.fail(id, "deadline_exceeded").await,
+            Some((id, Some(outcome))) => self.outcome(id, outcome).await,
+            Some((id, None)) => self.fail(id, "deadline_exceeded").await,
             None => Ok(()),
         }
     }
 
-    async fn finish(&mut self, mut job: Job<'a>, done: Done) -> Open {
-        let late = Instant::now() >= job.deadline;
+    async fn finish(&mut self, job: PlayerJob<'a>, done: Done<Option<Ready>>) -> Open {
         match done {
-            Done::Base(None) => Err(End::Silent),
-            Done::Base(Some(_)) | Done::Read(_) if late => {
-                self.fail(job.id, "deadline_exceeded").await
+            Done::Base(ready) => {
+                or_end(self.base.finish(self.ws, job.id, job.deadline, ready).await)
             }
-            Done::Base(Some(reply)) => self.reply(reply).await,
-            Done::Read(Ok(body)) => self.reply(result_in_place(job.id, body)).await,
-            Done::Read(Err(code)) | Done::Prepared(Err(Refusal::Error(code))) => {
-                self.fail(job.id, code).await
+            Done::Listed(result) => {
+                let now = Instant::now();
+                if now >= job.deadline {
+                    return self.fail(job.id, "deadline_exceeded").await;
+                }
+                match result {
+                    Ok(list) => {
+                        self.pages = Pages::new(list, job._memory, now);
+                        if self.pages.is_none() {
+                            return self.fail(job.id, "unavailable").await;
+                        }
+                        self.page(job.id, 0).await
+                    }
+                    Err(code) => self.fail(job.id, code).await,
+                }
             }
+            Done::Prepared(Err(Refusal::Error(code))) => self.fail(job.id, code).await,
             Done::Prepared(Err(Refusal::Rejected(reason))) => {
                 self.outcome(job.id, Outcome::Rejected(reason)).await
             }
-            Done::Prepared(Ok(command)) => {
-                job.stage = Stage::Waiting(command);
-                self.hand_over_command(job).await
+            Done::Prepared(Ok(prepared)) => {
+                self.hand_over_command(job, Command::Play(prepared)).await
             }
             Done::Answered(outcome) => self.outcome(job.id, outcome).await,
         }
@@ -2279,14 +2404,12 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
     }
 }
 
-/// Makes a page a message without a second copy of it.
-fn result_in_place(id: u32, mut body: String) -> String {
-    if body.len() > MAX_RESULT_BODY {
-        return error(id, "unavailable");
+fn or_end(open: bool) -> Open {
+    if open {
+        Ok(())
+    } else {
+        Err(End::Silent)
     }
-    body.insert_str(0, &format!(r#"{{"type":"result","id":{id},"body":"#));
-    body.push('}');
-    body
 }
 
 async fn send<S: AsyncRead + AsyncWrite + Unpin>(

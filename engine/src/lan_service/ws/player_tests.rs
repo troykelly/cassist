@@ -5,8 +5,11 @@ use super::*;
 use crate::{
     lan::{AccessList, PairingReceipt, Permission},
     lan_service::{
-        player::flight::{Answer, Call, Command, Kind, NotTaken, Player, Preparing, Reading},
-        LocalService,
+        player::{
+            flight::{Browsing, Call, Handover, Listing, NotTaken, Player, Prepared, Preparing},
+            Named as _,
+        },
+        LocalService, SessionCatalog,
     },
 };
 use rustls::pki_types::PrivatePkcs8KeyDer;
@@ -20,8 +23,11 @@ use tokio::{
 const LIMIT: Duration = Duration::from_secs(30);
 const WIDE: usize = 256 * 1024;
 
-type Prepared = Result<Box<dyn Command>, Refusal>;
-type Read = Result<String, &'static str>;
+type Listed = Result<Box<dyn Listing>, &'static str>;
+type Ready = Result<Box<dyn Prepared>, Refusal>;
+const PAUSE: Option<Control> = Some(Control::Pause);
+const STOP: Option<Control> = Some(Control::Stop);
+const PLAY: Option<Control> = None;
 
 /// Whether this thread, or any other for long, has the authority locked.
 fn assert_unlocked(state: &Weak<State>) {
@@ -36,135 +42,154 @@ fn assert_unlocked(state: &Weak<State>) {
     }
 }
 
+#[derive(Clone)]
 struct Fake {
     state: Weak<State>,
     events: mpsc::UnboundedSender<Event>,
     refuse: Arc<AtomicBool>,
 }
 
-struct FakeCommand {
-    kind: Kind,
-    state: Weak<State>,
-    events: mpsc::UnboundedSender<Event>,
-    refuse: Arc<AtomicBool>,
-}
-
-impl Drop for FakeCommand {
-    fn drop(&mut self) {
-        assert_unlocked(&self.state);
-    }
-}
-
 /// What the player was asked to do. Dropping it ends the call without a result.
 enum Event {
-    Watch(oneshot::Sender<Read>),
-    Browse(oneshot::Sender<Read>, Call),
-    Prepare(oneshot::Sender<Prepared>, Call, FakeCommand),
-    Handed(Kind, oneshot::Sender<Outcome>, Call, Box<FakeCommand>),
+    /// The title of the folder.
+    Browse(Option<String>, oneshot::Sender<Listed>, Call),
+    Prepare(oneshot::Sender<Ready>, Call, Fake),
+    /// `PLAY` or any other command.
+    Handed(Option<Control>, oneshot::Sender<Outcome>, Call),
 }
 
 impl Event {
-    fn read(self, result: Read) {
-        let done = match self {
-            Event::Watch(done) => done,
-            Event::Browse(done, call) => {
-                drop(call);
-                done
-            }
-            _ => panic!("not a read"),
+    fn listed(self, result: Listed) {
+        let Event::Browse(_, done, call) = self else {
+            panic!("not a browse")
         };
+        drop(call);
         let _ = done.send(result);
     }
 
     fn prepared(self, refusal: Option<Refusal>) {
-        let Event::Prepare(done, call, command) = self else {
+        let Event::Prepare(done, call, fake) = self else {
             panic!("not a play")
         };
-        drop(call);
+        // Like the facade, which gives the call back only at the handover.
         let _ = done.send(match refusal {
-            Some(refusal) => Err(refusal),
-            None => Ok(Box::new(command)),
+            Some(refusal) => {
+                drop(call);
+                Err(refusal)
+            }
+            None => Ok(Box::new(Opened {
+                fake,
+                call: Some(call),
+            })),
         });
     }
 
-    fn answer(self, expected: Kind, outcome: Outcome) {
-        let Event::Handed(kind, done, call, _command) = self else {
+    fn answer(self, expected: Option<Control>, outcome: Outcome) {
+        let Event::Handed(control, done, call) = self else {
             panic!("not handed over")
         };
-        assert_eq!(kind, expected);
+        assert_eq!(control, expected);
         drop(call);
         let _ = done.send(outcome);
     }
 
-    fn is_handed(&self, expected: Kind) -> bool {
-        matches!(self, Event::Handed(kind, ..) if *kind == expected)
+    fn is_handed(&self, expected: Option<Control>) -> bool {
+        matches!(self, Event::Handed(control, ..) if *control == expected)
     }
 }
 
 impl Fake {
-    fn make(&self, kind: Kind) -> FakeCommand {
-        FakeCommand {
-            kind,
-            state: self.state.clone(),
-            events: self.events.clone(),
-            refuse: self.refuse.clone(),
-        }
-    }
-
     fn tell(&self, event: Event) {
         assert_unlocked(&self.state);
         assert!(self.events.send(event).is_ok());
     }
-}
 
-impl Player for Fake {
-    fn watch(&self) -> Reading {
-        let (done, result) = oneshot::channel();
-        self.tell(Event::Watch(done));
-        Box::pin(async { result.await.unwrap_or(Err("unavailable")) })
-    }
-
-    fn browse(&self, _: Box<str>, call: Call) -> Reading {
-        let (done, result) = oneshot::channel();
-        self.tell(Event::Browse(done, call));
-        Box::pin(async { result.await.unwrap_or(Err("unavailable")) })
-    }
-
-    fn prepare(&self, _: Box<str>, call: Call) -> Preparing {
-        let (done, result) = oneshot::channel();
-        self.tell(Event::Prepare(done, call, self.make(Kind::Play)));
-        Box::pin(async {
-            let gone = Err(Refusal::Error("unavailable"));
-            result.await.unwrap_or(gone)
-        })
-    }
-
-    fn command(&self, kind: Kind, _: Box<str>) -> Box<dyn Command> {
-        Box::new(self.make(kind))
-    }
-}
-
-impl Command for FakeCommand {
-    fn hand_over(self: Box<Self>, call: Call) -> Result<Answer, NotTaken> {
+    fn take(&self, command: Option<Control>, call: Call) -> Handover {
         let state = self.state.upgrade().unwrap();
         assert!(matches!(
             state.authority.try_lock(),
             Err(TryLockError::WouldBlock)
         ));
         if self.refuse.load(Ordering::Relaxed) {
-            return Err(NotTaken {
-                code: "rate_limited",
-                _command: self,
-                _call: call,
-            });
+            return Err((NotTaken::Full, call));
         }
         let (done, result) = oneshot::channel();
-        let events = self.events.clone();
-        assert!(events
-            .send(Event::Handed(self.kind, done, call, self))
-            .is_ok());
+        assert!(self.events.send(Event::Handed(command, done, call)).is_ok());
         Ok(Box::pin(async { result.await.unwrap_or(Outcome::Unknown) }))
     }
+}
+
+impl Player for Fake {
+    fn root(&self) -> PlayerEntry {
+        PlayerEntry::new("", None)
+    }
+
+    fn browse(&self, folder: &PlayerEntry, call: Call) -> Browsing {
+        let (done, result) = oneshot::channel();
+        let title = folder.title().map(str::to_owned);
+        self.tell(Event::Browse(title, done, call));
+        Box::pin(async { result.await.unwrap_or(Err("unavailable")) })
+    }
+
+    fn prepare(&self, _: &PlayerEntry, call: Call) -> Preparing {
+        let (done, result) = oneshot::channel();
+        self.tell(Event::Prepare(done, call, self.clone()));
+        Box::pin(async {
+            let gone = Err(Refusal::Error("unavailable"));
+            result.await.unwrap_or(gone)
+        })
+    }
+
+    fn hand_over(&self, command: Control, call: Call) -> Handover {
+        self.take(Some(command), call)
+    }
+}
+
+/// Has its call until it is played or dropped.
+struct Opened {
+    fake: Fake,
+    call: Option<Call>,
+}
+
+impl Prepared for Opened {
+    fn play(mut self: Box<Self>, call: Call) -> (Handover, Option<Call>) {
+        (self.fake.take(PLAY, call), self.call.take())
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        if self.call.is_some() {
+            assert_unlocked(&self.fake.state);
+        }
+    }
+}
+
+/// A folder with this many tracks, each with a title of this length.
+struct List(usize, usize);
+
+impl Listing for List {
+    fn folder(&self) -> PlayerEntry {
+        PlayerEntry::new("", None)
+    }
+    fn len(&self) -> usize {
+        self.0
+    }
+    fn page(&self, first: usize, count: usize) -> Vec<PlayerEntry> {
+        let numbers = (first..self.0).take(count);
+        let entry = |n| PlayerEntry::new(&format!("{n:0width$}", width = self.1), None);
+        numbers.map(entry).collect()
+    }
+    fn truncated(&self) -> bool {
+        false
+    }
+    fn held_bytes(&self) -> usize {
+        self.0 * self.1
+    }
+}
+
+fn list(len: usize) -> Listed {
+    Ok(Box::new(List(len, 4)))
 }
 
 struct Rig {
@@ -185,8 +210,14 @@ impl Rig {
         let origin = format!("https://{}", listener.local_addr().unwrap());
         let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
         let key = PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der());
-        let service =
-            LocalService::start(listener, &origin, certificate.cert.into(), key.into()).unwrap();
+        let service = LocalService::start_with_sessions(
+            listener,
+            &origin,
+            certificate.cert.into(),
+            key.into(),
+            SessionCatalog::new(&["target"], &["source"]).unwrap(),
+        )
+        .unwrap();
         let handoff = service.issue_grant(permission, acl).unwrap();
         let envelope: Value = serde_json::from_slice(&handoff.envelope).unwrap();
         let grant = Secret::parse(envelope["grant"].as_str().unwrap()).unwrap();
@@ -213,7 +244,7 @@ impl Rig {
 
     fn admission(&self, offered: bool) -> Admission<'_> {
         let bearer = Secret::parse(self.pair.access_token.expose()).unwrap();
-        Admission::new(&self.service.state, bearer, false, false, false)
+        Admission::new(&self.service.state, bearer, true, false, false)
             .unwrap()
             .with_local_player(offered)
     }
@@ -227,14 +258,24 @@ impl Rig {
         block_on(async {
             let (client, server) = tokio::io::duplex(capacity);
             let state = &self.service.state;
-            let serve = serve_with(server, state, self.admission(true), Some(&self.player));
+            let extension = Extension::On(Some(&self.player));
+            let serve = serve_with(server, state, self.admission(true), extension);
             let script = async {
-                let mut peer = Peer::new(client).await;
+                let mut peer = Peer::new(client, self.track()).await;
                 assert_eq!(peer.json().await["maxInFlight"], 4);
                 script(&mut peer).await;
             };
             tokio::join!(unconstrained(serve), script);
         });
+    }
+
+    /// An identifier that this controller has for a track.
+    fn track(&self) -> String {
+        let identifiers = self.service.state.app.identifiers();
+        let track = vec![PlayerEntry::new("synthetic", None)];
+        let (ids, discarded) = identifiers.issue(self.pair.controller_id, 0, track);
+        drop(discarded);
+        ids.unwrap()[0].wire()
     }
 
     fn live(&self) -> usize {
@@ -265,11 +306,35 @@ fn block_on(work: impl Future<Output = ()>) {
     runtime.block_on(async { time::timeout(LIMIT, work).await.expect("a side hangs") });
 }
 
-struct Peer(WebSocketStream<DuplexStream>);
+async fn server_socket<'a>(
+    stream: DuplexStream,
+    state: &'a State,
+    admission: &'a Admission<'a>,
+) -> WebSocketStream<Timed<'a, DuplexStream>> {
+    let stream = Timed {
+        inner: stream,
+        started: None,
+        frame_timer: None,
+        byte_budget: MAX_INPUT * 2,
+        control_started: false,
+        state,
+        admission,
+        write_deadline: None,
+        watch_fence: None,
+        command_fence: None,
+        library_fence: None,
+        local_wave_fence: false,
+    };
+    WebSocketStream::from_raw_socket(stream, Role::Server, None).await
+}
+
+/// The client, and the identifier of a track that it knows.
+struct Peer(WebSocketStream<DuplexStream>, String);
 
 impl Peer {
-    async fn new(stream: DuplexStream) -> Self {
-        Self(WebSocketStream::from_raw_socket(stream, Role::Client, None).await)
+    async fn new(stream: DuplexStream, track: String) -> Self {
+        let socket = WebSocketStream::from_raw_socket(stream, Role::Client, None).await;
+        Self(socket, track)
     }
 
     async fn send(&mut self, text: String) {
@@ -288,16 +353,16 @@ impl Peer {
     }
 
     async fn command(&mut self, id: u32, kind: &str) {
-        let body = format!(r#"{{"kind":"{kind}"}}"#);
+        let track = &self.1;
+        let body = match kind {
+            "play" => format!(r#"{{"kind":"play","id":"{track}"}}"#),
+            _ => format!(r#"{{"kind":"{kind}"}}"#),
+        };
         self.request(id, "localplayer.command", &body).await;
     }
 
     async fn browse(&mut self, id: u32) {
         self.request(id, "localplayer.browse", "{}").await;
-    }
-
-    async fn watch(&mut self, id: u32) {
-        self.request(id, "localplayer.watch", "{}").await;
     }
 
     async fn cancel(&mut self, id: u32) {
@@ -350,24 +415,17 @@ fn error_text(id: u32, code: &str) -> String {
     format!(r#"{{"type":"error","id":{id},"code":"{code}"{retry}}}"#)
 }
 
-fn body(text: &str) -> Read {
-    let mut body = String::with_capacity(text.len() + flight::ENVELOPE);
-    body.push_str(text);
-    Ok(body)
-}
-
-/// Browse 1, pause 2, watch 3 and stop 4.
-async fn fill(peer: &mut Peer, events: &mut Events) -> [Event; 4] {
+/// Browse 1, pause 2, stop 3, and a second stop 4 that waits for the first.
+async fn fill(peer: &mut Peer, events: &mut Events) -> [Event; 3] {
     peer.browse(1).await;
     peer.command(2, "pause").await;
-    peer.watch(3).await;
+    peer.command(3, "stop").await;
     peer.command(4, "stop").await;
     let mut next = async || events.recv().await.unwrap();
-    let all = [next().await, next().await, next().await, next().await];
-    assert!(matches!(all[0], Event::Browse(..)));
-    assert!(all[1].is_handed(Kind::Pause));
-    assert!(matches!(all[2], Event::Watch(_)));
-    assert!(all[3].is_handed(Kind::Stop));
+    let all = [next().await, next().await, next().await];
+    assert!(matches!(all[0], Event::Browse(None, ..)));
+    assert!(all[1].is_handed(PAUSE));
+    assert!(all[2].is_handed(STOP));
     all
 }
 
@@ -375,7 +433,7 @@ async fn fill(peer: &mut Peer, events: &mut Events) -> [Event; 4] {
 fn four_requests_finish_in_any_order_and_a_fifth_is_refused() {
     let (rig, mut events) = Rig::new();
     rig.connect(async |peer| {
-        let [browse, pause, watch, stop] = fill(peer, &mut events).await;
+        let [browse, pause, stop] = fill(peer, &mut events).await;
         peer.browse(5).await;
         peer.code(5, "rate_limited").await;
         peer.command(6, "resume").await;
@@ -384,38 +442,33 @@ fn four_requests_finish_in_any_order_and_a_fifth_is_refused() {
         peer.code(7, "rate_limited").await;
         peer.command(8, "stop").await;
         peer.code(8, "rate_limited").await;
+        assert!(events.try_recv().is_err());
 
-        stop.answer(Kind::Stop, Outcome::Accepted);
+        stop.answer(STOP, Outcome::Accepted);
+        peer.outcome(3, "accepted").await;
+        let second = events.recv().await.unwrap();
+        second.answer(STOP, Outcome::Accepted);
         peer.outcome(4, "accepted").await;
-        watch.read(body(r#"{"b":1,"a":[]}"#));
-        assert_eq!(
-            peer.text().await,
-            r#"{"type":"result","id":3,"body":{"b":1,"a":[]}}"#
-        );
-        pause.answer(Kind::Pause, Outcome::Rejected("not_active"));
+        pause.answer(PAUSE, Outcome::Rejected("not_active"));
         assert_eq!(
             peer.json().await["body"],
             json!({"outcome":"rejected","reason":"not_active"})
         );
-        browse.read(Err("cursor_expired"));
-        peer.code(1, "cursor_expired").await;
+        browse.listed(Err("unavailable"));
+        peer.code(1, "unavailable").await;
+
         // Every place is free again.
-        drop(fill_again(peer, &mut events).await);
+        peer.browse(9).await;
+        events.recv().await.unwrap().listed(list(1));
+        assert_eq!(peer.json().await["id"], 9);
+        peer.command(10, "pause").await;
+        let pause = events.recv().await.unwrap();
+        pause.answer(PAUSE, Outcome::Accepted);
+        peer.outcome(10, "accepted").await;
+        peer.quiet(11).await;
     });
     assert!(events.try_recv().is_err());
     assert_eq!(rig.live(), 0);
-}
-
-async fn fill_again(peer: &mut Peer, events: &mut Events) -> Vec<Event> {
-    peer.browse(11).await;
-    peer.command(12, "pause").await;
-    peer.watch(13).await;
-    peer.command(14, "stop").await;
-    let mut all = Vec::new();
-    while all.len() < 4 {
-        all.push(events.recv().await.unwrap());
-    }
-    all
 }
 
 #[test]
@@ -427,10 +480,10 @@ fn a_stop_drops_a_play_that_waits_for_storage() {
         peer.command(2, "stop").await;
         peer.code(1, "cancelled").await;
         let stop = events.recv().await.unwrap();
-        // Storage still has the first call, and the player has the stop.
+        // The player has the stop, and storage still has the first call.
         peer.command(3, "play").await;
         peer.code(3, "rate_limited").await;
-        stop.answer(Kind::Stop, Outcome::Accepted);
+        stop.answer(STOP, Outcome::Accepted);
         peer.outcome(2, "accepted").await;
         peer.command(4, "play").await;
         peer.code(4, "rate_limited").await;
@@ -441,7 +494,7 @@ fn a_stop_drops_a_play_that_waits_for_storage() {
         peer.command(6, "play").await;
         events.recv().await.unwrap().prepared(None);
         let play = events.recv().await.unwrap();
-        play.answer(Kind::Play, Outcome::Accepted);
+        play.answer(PLAY, Outcome::Accepted);
         peer.outcome(6, "accepted").await;
     });
     assert_eq!(rig.live(), 0);
@@ -471,7 +524,7 @@ fn a_second_stop_waits_for_the_answer_to_the_first() {
         peer.command(3, "pause").await;
         peer.code(3, "rate_limited").await;
         assert!(events.try_recv().is_err());
-        first.answer(Kind::Stop, Outcome::Accepted);
+        first.answer(STOP, Outcome::Accepted);
         peer.outcome(1, "accepted").await;
         let second = events.recv().await.unwrap();
 
@@ -479,7 +532,7 @@ fn a_second_stop_waits_for_the_answer_to_the_first() {
         peer.command(4, "stop").await;
         peer.cancel(4).await;
         peer.code(4, "cancelled").await;
-        second.answer(Kind::Stop, Outcome::Accepted);
+        second.answer(STOP, Outcome::Accepted);
         peer.outcome(2, "accepted").await;
         peer.quiet(5).await;
         assert!(events.try_recv().is_err());
@@ -495,7 +548,7 @@ fn a_stop_that_waits_too_long_never_reaches_the_player() {
         let stop = r#"{"kind":"stop"}"#;
         peer.timed(2, "localplayer.command", stop, 700).await;
         peer.code(2, "deadline_exceeded").await;
-        first.answer(Kind::Stop, Outcome::Accepted);
+        first.answer(STOP, Outcome::Accepted);
         peer.outcome(1, "accepted").await;
         peer.quiet(3).await;
         assert!(events.try_recv().is_err());
@@ -525,14 +578,14 @@ fn open_calls_of_an_earlier_connection_still_count() {
         peer.command(3, "stop").await;
         peer.quiet(4).await;
         assert!(events.try_recv().is_err(), "the earlier stop is open");
-        stop.answer(Kind::Stop, Outcome::Accepted);
+        stop.answer(STOP, Outcome::Accepted);
         let second = events.recv().await.unwrap();
-        second.answer(Kind::Stop, Outcome::Accepted);
+        second.answer(STOP, Outcome::Accepted);
         peer.outcome(3, "accepted").await;
         peer.command(5, "play").await;
         peer.code(5, "rate_limited").await;
         play.prepared(None);
-        browse.read(body("{}"));
+        browse.listed(list(1));
         peer.quiet(6).await;
         assert!(events.try_recv().is_err(), "nothing late is used");
         peer.command(7, "play").await;
@@ -554,7 +607,7 @@ fn a_play_of_an_earlier_connection_never_starts_after_a_stop() {
         peer.command(1, "stop").await;
         let stop = events.recv().await.unwrap();
         open.take().unwrap().prepared(None);
-        stop.answer(Kind::Stop, Outcome::Accepted);
+        stop.answer(STOP, Outcome::Accepted);
         peer.outcome(1, "accepted").await;
         peer.quiet(2).await;
         assert!(events.try_recv().is_err());
@@ -579,12 +632,12 @@ fn a_cancel_and_a_completion_give_one_reply() {
         let pause = events.recv().await.unwrap();
         peer.cancel(3).await;
         peer.quiet(4).await;
-        pause.answer(Kind::Pause, Outcome::Accepted);
+        pause.answer(PAUSE, Outcome::Accepted);
         peer.outcome(3, "accepted").await;
-        peer.command(5, "resume").await;
-        let resume = events.recv().await.unwrap();
+        peer.command(5, "pause").await;
+        let pause = events.recv().await.unwrap();
         peer.cancel(5).await;
-        resume.answer(Kind::Resume, Outcome::Accepted);
+        pause.answer(PAUSE, Outcome::Accepted);
         peer.outcome(5, "accepted").await;
         peer.cancel(5).await;
         peer.quiet(6).await;
@@ -592,7 +645,7 @@ fn a_cancel_and_a_completion_give_one_reply() {
         peer.browse(7).await;
         let browse = events.recv().await.unwrap();
         peer.cancel(7).await;
-        browse.read(body("{}"));
+        browse.listed(list(1));
         peer.code(7, "cancelled").await;
         peer.quiet(8).await;
     });
@@ -614,12 +667,13 @@ fn an_unanswered_command_becomes_unknown_and_still_counts() {
         // One stop may follow it.
         peer.command(4, "stop").await;
         let stop = events.recv().await.unwrap();
-        stop.answer(Kind::Stop, Outcome::Accepted);
+        stop.answer(STOP, Outcome::Accepted);
         peer.outcome(4, "accepted").await;
-        open.answer(Kind::Pause, Outcome::Accepted);
+        open.answer(PAUSE, Outcome::Accepted);
         peer.quiet(5).await;
-        peer.command(6, "resume").await;
-        assert!(events.recv().await.unwrap().is_handed(Kind::Resume));
+        peer.command(6, "pause").await;
+        assert!(events.recv().await.unwrap().is_handed(PAUSE));
+        // The player ended without an answer.
         peer.outcome(6, "unknown").await;
     });
 }
@@ -634,26 +688,28 @@ fn a_revocation_or_expiry_ends_four_requests_without_a_reply() {
             end(&rig);
             peer.gone().await;
         });
-        // The player still has two commands. Nothing else keeps the state.
+        // The player still has its calls. Nothing else keeps the state.
         assert_eq!(rig.live(), 1);
-        let [browse, pause, watch, stop] = open.unwrap();
-        browse.read(body("{}"));
-        watch.read(body("{}"));
-        pause.answer(Kind::Pause, Outcome::Accepted);
+        let [browse, pause, stop] = open.unwrap();
+        browse.listed(list(1));
+        pause.answer(PAUSE, Outcome::Accepted);
         assert_eq!(rig.live(), 1);
-        stop.answer(Kind::Stop, Outcome::Accepted);
+        stop.answer(STOP, Outcome::Accepted);
         assert_eq!(rig.live(), 0);
-        assert!(events.try_recv().is_err());
+        assert!(events.try_recv().is_err(), "the second stop is dropped");
     }
 }
 
 #[test]
-fn nothing_is_handed_over_after_a_revocation() {
+fn nothing_is_handed_over_or_issued_after_a_revocation() {
     let (rig, mut events) = Rig::new();
     rig.connect(async |peer| {
         peer.command(1, "play").await;
         let play = events.recv().await.unwrap();
+        peer.browse(2).await;
+        let browse = events.recv().await.unwrap();
         play.prepared(None);
+        browse.listed(list(100));
         rig.revoke();
         peer.gone().await;
     });
@@ -695,7 +751,7 @@ fn a_peer_that_does_not_read_loses_its_connection_but_not_its_stop() {
         }
         peer.gone().await;
     });
-    assert!(handed.unwrap().is_handed(Kind::Stop));
+    assert!(handed.unwrap().is_handed(STOP));
 }
 
 #[test]
@@ -705,68 +761,62 @@ fn an_exhausted_budget_still_leaves_room_for_two_stops() {
     let state: &State = &rig.service.state;
     block_on(async {
         let (client, server) = tokio::io::duplex(WIDE);
-        let stream = Timed {
-            inner: server,
-            started: None,
-            frame_timer: None,
-            byte_budget: MAX_INPUT * 2,
-            control_started: false,
-            state,
-            admission: &admission,
-            write_deadline: None,
-            watch_fence: None,
-            command_fence: None,
-            library_fence: None,
-            local_wave_fence: false,
-        };
-        let ws = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
-        let orders = state.app.controllers().get(admission.controller);
-        let flight = Flight::new(orders);
-        let mut all: Vec<_> = std::iter::from_fn(|| flight.reserve(Place::Other)).collect();
-        all.extend(std::iter::from_fn(|| flight.reserve(Place::Command)));
-        let serve = serve_player(ws, state, &admission, &rig.player, flight);
+        let ws = server_socket(server, state, &admission).await;
+        let flight = Flight::new(state.app.controllers().get(admission.controller));
+        let all: Vec<_> = std::iter::from_fn(|| flight.reserve_command()).collect();
+        let player: Option<&dyn Player> = Some(&rig.player);
+        let serve = serve_player(ws, state, &admission, player, flight, IDLE);
         let script = async {
-            let mut peer = Peer::new(client).await;
+            let mut peer = Peer::new(client, rig.track()).await;
             peer.browse(1).await;
             peer.code(1, "rate_limited").await;
-            peer.watch(2).await;
+            peer.request(2, "engine.capabilities", "{}").await;
             peer.code(2, "rate_limited").await;
-            peer.command(3, "play").await;
-            peer.code(3, "rate_limited").await;
-            peer.command(4, "stop").await;
-            let first = events.recv().await.unwrap();
+            for (id, kind) in [(3, "play"), (4, "pause")] {
+                peer.command(id, kind).await;
+                peer.code(id, "rate_limited").await;
+            }
             peer.command(5, "stop").await;
-            first.answer(Kind::Stop, Outcome::Accepted);
-            peer.outcome(4, "accepted").await;
-            let second = events.recv().await.unwrap();
-            second.answer(Kind::Stop, Outcome::Accepted);
+            let first = events.recv().await.unwrap();
+            peer.command(6, "stop").await;
+            first.answer(STOP, Outcome::Accepted);
             peer.outcome(5, "accepted").await;
+            let second = events.recv().await.unwrap();
+            second.answer(STOP, Outcome::Accepted);
+            peer.outcome(6, "accepted").await;
             drop(all);
-            peer.quiet(6).await;
+            peer.quiet(7).await;
         };
         tokio::join!(unconstrained(serve), script);
     });
 }
 
 #[test]
-fn a_refusal_reaches_the_client_and_is_dropped_without_a_lock() {
+fn a_refusal_reaches_the_client() {
     let (rig, mut events) = Rig::new();
     rig.connect(async |peer| {
         rig.player.refuse.store(true, Ordering::Relaxed);
         peer.command(1, "pause").await;
         peer.code(1, "rate_limited").await;
-        rig.player.refuse.store(false, Ordering::Relaxed);
         peer.command(2, "play").await;
+        events.recv().await.unwrap().prepared(None);
+        peer.code(2, "rate_limited").await;
+        rig.player.refuse.store(false, Ordering::Relaxed);
+        // The refused play has given its place back.
+        peer.command(3, "play").await;
         let refusal = Refusal::Rejected("library_busy");
         events.recv().await.unwrap().prepared(Some(refusal));
         assert_eq!(
             peer.json().await["body"],
             json!({"outcome":"rejected","reason":"library_busy"})
         );
-        peer.command(3, "pause").await;
-        assert!(events.recv().await.unwrap().is_handed(Kind::Pause));
-        // The player ended without an answer.
-        peer.outcome(3, "unknown").await;
+        peer.1 = "A".repeat(22);
+        peer.command(4, "play").await;
+        assert_eq!(
+            peer.json().await["body"],
+            json!({"outcome":"rejected","reason":"not_found"})
+        );
+        assert!(events.try_recv().is_err());
     });
 }
 
@@ -781,32 +831,323 @@ fn the_body_comes_before_the_permission() {
             peer.code(id, "forbidden").await;
         }
         assert!(events.try_recv().is_err());
-        peer.watch(4).await;
-        events.recv().await.unwrap().read(body("{}"));
-        assert_eq!(peer.json().await["id"], 4);
+        peer.browse(4).await;
+        events.recv().await.unwrap().listed(list(0));
+        assert_eq!(peer.json().await["body"]["items"], json!([]));
     });
 }
 
-/// Every connection that lacks the offer, the right or a player.
+fn page_body(page: &Value) -> String {
+    json!({"id":page["body"]["id"],"cursor":page["body"]["nextCursor"]}).to_string()
+}
+
+#[test]
+fn a_listing_has_pages_until_the_next_browse_is_admitted() {
+    let (rig, mut events) = Rig::new();
+    rig.connect(async |peer| {
+        peer.browse(1).await;
+        events.recv().await.unwrap().listed(list(130));
+        let first = peer.json().await;
+        assert_eq!(first["body"]["items"].as_array().unwrap().len(), 64);
+        let next = page_body(&first);
+        // Every page comes from the held list, without storage.
+        peer.request(2, "localplayer.browse", &next).await;
+        let second = peer.json().await;
+        assert_eq!(second["body"]["items"][0]["title"], "0064");
+        assert_eq!(second["body"]["id"], first["body"]["id"]);
+        peer.request(3, "localplayer.browse", &page_body(&second))
+            .await;
+        let last = peer.json().await;
+        assert_eq!(last["body"]["items"].as_array().unwrap().len(), 2);
+        assert_eq!(last["body"]["nextCursor"], Value::Null);
+        peer.request(4, "localplayer.browse", &next).await;
+        assert_eq!(peer.json().await["body"], second["body"]);
+
+        // The held list never leaves too little memory for the next one.
+        let track = json!({"id":second["body"]["items"][0]["id"]}).to_string();
+        peer.request(5, "localplayer.browse", &track).await;
+        let browse = events.recv().await.unwrap();
+        assert!(matches!(&browse, Event::Browse(Some(title), ..) if title == "0064"));
+        peer.request(6, "localplayer.browse", &next).await;
+        peer.code(6, "rate_limited").await;
+        browse.listed(Err("not_found"));
+        peer.code(5, "not_found").await;
+        peer.request(7, "localplayer.browse", &next).await;
+        peer.code(7, "cursor_expired").await;
+
+        let unknown = json!({"id":"A".repeat(22)}).to_string();
+        peer.request(8, "localplayer.browse", &unknown).await;
+        peer.code(8, "not_found").await;
+        assert!(events.try_recv().is_err());
+    });
+    assert_eq!(rig.live(), 0);
+}
+
+#[test]
+fn a_page_is_never_larger_than_the_protocol_allows() {
+    let (rig, mut events) = Rig::new();
+    rig.connect(async |peer| {
+        peer.browse(1).await;
+        let browse = events.recv().await.unwrap();
+        browse.listed(Ok(Box::new(List(64, 1100))));
+        peer.code(1, "unavailable").await;
+        peer.quiet(2).await;
+    });
+}
+
+#[test]
+fn a_silent_client_loses_its_connection_even_with_a_request_in_progress() {
+    let (rig, mut events) = Rig::new();
+    let admission = rig.admission(true);
+    let state: &State = &rig.service.state;
+    let limit = Duration::from_millis(300);
+    block_on(async {
+        let (client, server) = tokio::io::duplex(WIDE);
+        let ws = server_socket(server, state, &admission).await;
+        let flight = Flight::new(state.app.controllers().get(admission.controller));
+        let start = Instant::now();
+        let player: Option<&dyn Player> = Some(&rig.player);
+        let serve = serve_player(ws, state, &admission, player, flight, limit);
+        let script = async {
+            let mut peer = Peer::new(client, String::new()).await;
+            peer.browse(1).await;
+            let _browse = events.recv().await.unwrap();
+            peer.gone().await;
+        };
+        tokio::join!(unconstrained(serve), script);
+        assert!(start.elapsed() >= limit);
+    });
+}
+
+#[test]
+fn too_many_messages_in_a_second_end_the_connection() {
+    let (rig, _events) = Rig::new();
+    rig.connect(async |peer| {
+        // Unknown requests, so that nothing is answered.
+        for _ in 0..100 {
+            let cancel = r#"{"type":"cancel","id":9}"#;
+            if peer.0.send(Message::Text(cancel.into())).await.is_err() {
+                break;
+            }
+        }
+        peer.gone().await;
+    });
+}
+
+#[test]
+fn a_bad_message_closes_with_its_code_and_a_ping_gets_a_pong() {
+    use tungstenite::protocol::frame::{
+        coding::{Data, OpCode},
+        Frame,
+    };
+    let (rig, _events) = Rig::new();
+    let text = |text: &str| Message::Text(text.into());
+    let not_utf8 = Frame::message(vec![0xff], OpCode::Data(Data::Text), true);
+    for (message, code) in [
+        (Message::Binary(vec![1].into()), CloseCode::Protocol),
+        (text("[]"), CloseCode::Protocol),
+        (text("{"), CloseCode::Invalid),
+        (Message::Frame(not_utf8), CloseCode::Invalid),
+        (text(&" ".repeat(MAX_INPUT + 1)), CloseCode::Size),
+    ] {
+        rig.connect(async |peer| {
+            peer.0.send(Message::Ping(vec![7].into())).await.unwrap();
+            let pong = peer.0.next().await.unwrap().unwrap();
+            assert_eq!(pong, Message::Pong(vec![7].into()));
+            peer.quiet(1).await;
+            peer.0.send(message).await.unwrap();
+            let Some(Ok(Message::Close(Some(close)))) = peer.0.next().await else {
+                panic!("no close frame for {code}")
+            };
+            assert_eq!(close.code, code);
+        });
+    }
+}
+
+/// The timer normally ends such a request first.
+#[test]
+fn a_late_result_is_not_used_even_if_the_timer_did_not_run() {
+    let (rig, mut events) = Rig::new();
+    let admission = rig.admission(true);
+    let state: &State = &rig.service.state;
+    block_on(async {
+        let (client, server) = tokio::io::duplex(WIDE);
+        let mut ws = server_socket(server, state, &admission).await;
+        let mut peer = Peer::new(client, String::new()).await;
+        let mut socket = PlayerSocket {
+            ws: &mut ws,
+            state,
+            admission: &admission,
+            player: Some(&rig.player),
+            flight: Flight::new(state.app.controllers().get(admission.controller)),
+            base: Base::new(state, &admission, IDLE),
+            pages: None,
+        };
+        let job = |id, deadline| Job {
+            id,
+            deadline,
+            number: 1,
+            stage: Stage::Waiting,
+            _memory: None,
+        };
+        let now = Instant::now();
+        let listed = socket.finish(job(1, now), Done::Listed(list(100)));
+        assert!(listed.await.is_ok());
+        peer.code(1, "deadline_exceeded").await;
+        assert!(socket.pages.is_none());
+        let play: Box<dyn Prepared> = Box::new(Opened {
+            fake: rig.player.clone(),
+            call: None,
+        });
+        let soon = now + Duration::from_millis(499);
+        let prepared = socket.finish(job(2, soon), Done::Prepared(Ok(play)));
+        assert!(prepared.await.is_ok());
+        peer.code(2, "deadline_exceeded").await;
+    });
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn a_shutdown_does_not_wait_for_calls_that_the_player_still_has() {
+    let (rig, mut events) = Rig::new();
+    let mut open = None;
+    rig.connect(async |peer| open = Some(fill(peer, &mut events).await));
+    assert_eq!(rig.live(), 1);
+    let state = Arc::downgrade(&rig.service.state);
+    let Rig { service, .. } = rig;
+    service.shutdown().unwrap();
+    assert!(state.upgrade().is_none(), "a call keeps the service");
+    drop(open);
+}
+
+fn engine() -> AccessList {
+    AccessList::new(&["target"], &["source"], &[], &[]).unwrap()
+}
+
+/// One connection of a controller that may use the engine, not the player.
+fn base_replies(extension: impl Fn(&Rig) -> Extension<'_>) -> (Value, Vec<Value>) {
+    let (rig, mut events) = Rig::with(Permission::Control, engine());
+    let mut hello = Value::Null;
+    let mut replies = Vec::new();
+    block_on(async {
+        let (client, server) = tokio::io::duplex(WIDE);
+        let serve = serve_with(
+            server,
+            &rig.service.state,
+            rig.admission(true),
+            extension(&rig),
+        );
+        let script = async {
+            let mut peer = Peer::new(client, "A".repeat(22)).await;
+            hello = peer.json().await["maxInFlight"].take();
+            let requests = [
+                ("engine.capabilities", "{}"),
+                ("library.providers", "{}"),
+                ("localwave.metadata.v1", "{}"),
+                ("session.command", "{}"),
+                ("session.watch", r#"{"scope":"list"}"#),
+                ("session.watch", r#"{"scope":"list"}"#),
+                ("unheard", "{}"),
+            ];
+            for (id, (op, body)) in (1..).zip(requests) {
+                peer.request(id, op, body).await;
+                let mut reply = peer.json().await;
+                if let Some(watch) = reply["body"].get_mut("watchId") {
+                    let watch = watch.take();
+                    let watch = watch.as_str().unwrap();
+                    peer.send(format!(
+                        r#"{{"type":"watchAck","watchId":"{watch}","sequence":0}}"#
+                    ))
+                    .await;
+                }
+                if let Some(body) = reply["body"].as_object_mut() {
+                    body.remove("engineInstance");
+                }
+                replies.push(reply);
+            }
+            assert_eq!(replies[0]["type"], "result");
+            assert_eq!(replies[4]["type"], "result");
+            if hello == 4 {
+                let mut id = 20;
+                for kind in ["play", "stop"] {
+                    id += 1;
+                    peer.command(id, kind).await;
+                    peer.code(id, "not_found").await;
+                }
+                peer.browse(30).await;
+                peer.code(30, "not_found").await;
+                peer.request(31, "localplayer.watch", "{}").await;
+                peer.code(31, "not_found").await;
+                peer.command(32, "unheard").await;
+                peer.code(32, "invalid_request").await;
+            }
+        };
+        tokio::join!(unconstrained(serve), script);
+    });
+    assert!(events.try_recv().is_err());
+    (hello, replies)
+}
+
+#[test]
+fn the_extension_serves_base_requests_and_hides_the_player_without_the_right() {
+    let (before, expected) = base_replies(|_| Extension::Off);
+    assert_eq!(before, 1);
+    for with_player in [true, false] {
+        let (hello, replies) =
+            base_replies(|rig| Extension::On(with_player.then_some(&rig.player as &dyn Player)));
+        assert_eq!(hello, 4);
+        assert_eq!(replies, expected);
+    }
+}
+
+#[test]
+fn an_engine_without_a_player_answers_like_one_without_the_right() {
+    let (rig, _events) = Rig::with(Permission::Read, AccessList::for_local_player());
+    block_on(async {
+        let (client, server) = tokio::io::duplex(WIDE);
+        let admission = rig.admission(true);
+        let serve = serve_with(server, &rig.service.state, admission, Extension::On(None));
+        let script = async {
+            let mut peer = Peer::new(client, rig.track()).await;
+            assert_eq!(peer.json().await["maxInFlight"], 4);
+            peer.command(1, "stop").await;
+            peer.code(1, "not_found").await;
+            peer.browse(2).await;
+            peer.code(2, "not_found").await;
+            peer.quiet(3).await;
+        };
+        tokio::join!(unconstrained(serve), script);
+    });
+}
+
+/// Every connection that did not negotiate the extension.
 #[test]
 fn other_connections_keep_one_request_and_the_same_bytes() {
-    let engine = || AccessList::new(&["target"], &[], &[], &[]).unwrap();
-    for (acl, offered, with_player) in [
-        (engine(), true, true),
-        (engine(), false, false),
-        (AccessList::for_local_player(), false, true),
-        (AccessList::for_local_player(), true, false),
+    let player_only = AccessList::for_local_player;
+    for (acl, offered, enabled) in [
+        (engine(), false, true),
+        (engine(), true, false),
+        (player_only(), false, true),
+        (player_only(), true, false),
     ] {
         let (rig, mut events) = Rig::with(Permission::Control, acl);
         block_on(async {
             let (client, server) = tokio::io::duplex(WIDE);
             let state = &rig.service.state;
-            let admission = rig.admission(offered);
+            // Without session watches, as this admission did not ask for them.
+            let bearer = Secret::parse(rig.pair.access_token.expose()).unwrap();
+            let admission = Admission::new(state, bearer, false, false, false)
+                .unwrap()
+                .with_local_player(offered);
             let connection = URL_SAFE_NO_PAD.encode(admission.connection_id);
-            let player = with_player.then_some(&rig.player as &dyn Player);
-            let serve = serve_with(server, state, admission, player);
+            let extension = if enabled {
+                Extension::On(Some(&rig.player))
+            } else {
+                Extension::Off
+            };
+            let serve = serve_with(server, state, admission, extension);
             let script = async {
-                let mut peer = Peer::new(client).await;
+                let mut peer = Peer::new(client, String::new()).await;
                 let instance = &state.instance;
                 assert_eq!(
                     peer.text().await,
