@@ -542,12 +542,14 @@ async def _upgrade_refusal(reader, check, head, data, *, player=False):
 
 
 async def _upgrade(reader, writer, credentials: Credentials):
-    wire, pending, _ = await _negotiate(reader, writer, credentials)
+    wire, pending, _, _ = await _negotiate(reader, writer, credentials)
     return wire, pending
 
 
 async def _negotiate(reader, writer, credentials: Credentials, *, player=False):
-    """Upgrade once; also report whether the engine echoed the player offer."""
+    """Upgrade once; also return whether the engine echoed the player offer,
+    and the bytes after its reply, which the WebSocket parser already has.
+    """
     wire = WSConnection(ConnectionType.CLIENT)
     offer = [(_PLAYER_HEADER, b"1")] if player else []
     packet = wire.send(events.Request(
@@ -602,7 +604,7 @@ async def _negotiate(reader, writer, credentials: Credentials, *, player=False):
             field for field in reply.extra_headers
             if not (player and field[0].lower() == _PLAYER_HEADER)
         ], set())
-        return wire, [queued], echo == [b"1"]
+        return wire, [queued], echo == [b"1"], check.trailing_data[0]
     raise ProtocolFailure
 
 

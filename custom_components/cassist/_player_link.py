@@ -30,6 +30,15 @@ _LOGGER = logging.getLogger(__name__)
 _CHUNK = 8192
 _CLOSE_SECONDS = 2
 _MAX_FRAGMENTS = 512  # the engine needs one; more would only cost time
+# The contract has no WebSocket ping: the kernel watches the connection. The
+# engine sends no ping, and a pong only for a ping, which this link never sends.
+# So it needs none of these. They hold between two messages, and over time.
+_MAX_CONTROLS = 8
+_CONTROL_SECONDS = 60
+# Messages that answer no open request. The engine sends at most one event per
+# second, and only after an acknowledgement; so this is over six times as many.
+_MAX_UNASKED = 64
+_UNASKED_SECONDS = 10
 
 
 class LinkEvents(Protocol):
@@ -69,50 +78,107 @@ class _Watch:
     ended: str | None = None
 
 
-class _Messages:
-    """Complete text messages over one upgraded stream, with bounded memory."""
+class _Quota:
+    """At most ``count`` events in any ``seconds``."""
 
-    def __init__(self, reader, writer, connection, pending) -> None:
+    def __init__(self, count: int, seconds: float) -> None:
+        self._times: deque[float] = deque(maxlen=count)
+        self._seconds = seconds
+
+    def take(self) -> None:
+        now = asyncio.get_running_loop().time()
+        if len(self._times) == self._times.maxlen and now - self._times[0] < self._seconds:
+            raise client.ProtocolFailure
+        self._times.append(now)
+
+
+class _Frames:
+    """Tell whether the stream stands inside a frame; wsproto does not say."""
+
+    def __init__(self) -> None:
+        self._header = bytearray()
+        self._left = 0
+
+    @property
+    def inside(self) -> bool:
+        return bool(self._header or self._left)
+
+    def feed(self, data: bytes) -> None:
+        at = 0
+        while at < len(data):
+            if self._left:
+                step = min(self._left, len(data) - at)
+                self._left -= step
+                at += step
+                continue
+            self._header.append(data[at])
+            at += 1
+            if len(self._header) < 2:
+                continue
+            # A server never masks, and wsproto refuses it.
+            size = self._header[1] & 127
+            extra = {126: 2, 127: 8}.get(size, 0)
+            if len(self._header) == 2 + extra:
+                self._left = int.from_bytes(self._header[2:]) if extra else size
+                self._header.clear()
+
+
+class _Messages:
+    """Complete text messages over one upgraded stream.
+
+    Memory and work are bounded by the text limit, the number of fragments and
+    the number of control frames. What wsproto holds beyond that is less than
+    one chunk and one frame header.
+    """
+
+    def __init__(self, reader, writer, connection, pending, trailing: bytes) -> None:
         self._reader = reader
         self.writer = writer
         self._wire = connection
         self._events = pending[0]
+        self._frames = _Frames()
+        self._frames.feed(trailing)
+        self._controls = _Quota(_MAX_CONTROLS, _CONTROL_SECONDS)
 
     async def receive(self, limit: int) -> bytes:
         text = bytearray()
-        fragments = 0
-        # Raw bytes also count, so that empty fragments and frame headers
-        # cannot keep one message going for ever.
-        budget = limit + _CHUNK
+        started = False
+        fragments = controls = 0
         async with asyncio.timeout(None) as deadline:
             while True:
                 event = next(self._events, None)
                 if event is None:
+                    # wsproto has used all it can. If a frame or a message is
+                    # not complete, the rest must come soon.
+                    if not (started or self._frames.inside):
+                        deadline.reschedule(None)
+                    elif deadline.when() is None:
+                        deadline.reschedule(asyncio.get_running_loop().time() + REQUEST_SECONDS)
                     chunk = await self._reader.read(_CHUNK)
                     if not chunk:
                         raise ConnectionError
-                    budget -= len(chunk)
-                    if budget < 0:
-                        raise client.ProtocolFailure
+                    # read() returns at once while bytes are waiting.
+                    await asyncio.sleep(0)
+                    self._frames.feed(chunk)
                     self._wire.receive_data(chunk)
                     self._events = self._wire.events()
                 elif isinstance(event, ws.TextMessage):
+                    started = True
                     data = event.data.encode("utf-8")
-                    fragments += 1
+                    # A frame that arrives in parts gives an event for each.
+                    fragments += event.frame_finished
                     if fragments > _MAX_FRAGMENTS or len(text) + len(data) > limit:
                         raise client.ProtocolFailure
                     text += data
                     if event.message_finished:
                         return bytes(text)
-                    if fragments == 1:
-                        deadline.reschedule(asyncio.get_running_loop().time() + REQUEST_SECONDS)
                 elif isinstance(event, (ws.Ping, ws.Pong)):
+                    controls += 1
+                    if controls > _MAX_CONTROLS:
+                        raise client.ProtocolFailure
+                    self._controls.take()
                     if isinstance(event, ws.Ping):
                         self.writer.write(self._wire.send(event.response()))
-                        # Do not read on while the peer does not take answers.
-                        await self.writer.drain()
-                    if not fragments:
-                        budget = limit + _CHUNK
                 elif isinstance(event, ws.CloseConnection) and self._wire.state is ConnectionState.REMOTE_CLOSING:
                     raise ConnectionError
                 else:  # A binary message, or a frame that wsproto refused.
@@ -143,6 +209,7 @@ class PlayerLink:
         self._watch: _Watch | None = None
         # Events of these can still be on their way.
         self._retired: deque[str] = deque(maxlen=4)
+        self._unasked = _Quota(_MAX_UNASKED, _UNASKED_SECONDS)
         self._over = False
         self._task = self._loop.create_task(self._run(), name="cassist player link")
 
@@ -305,7 +372,10 @@ class PlayerLink:
             self._lose()
 
     def _handle(self, message: wire.Result | wire.Failure | wire.WatchEvent | wire.WatchEnd) -> None:
-        if isinstance(message, (wire.Result, wire.Failure)):
+        reply = isinstance(message, (wire.Result, wire.Failure))
+        if not (reply and message.id in self._requests):
+            self._unasked.take()
+        if reply:
             self._reply(message)
         elif message.watch in self._retired:
             return
@@ -397,10 +467,10 @@ async def open_link(credentials: client.Credentials, events: LinkEvents) -> Play
             reader, writer = await open_pinned(credentials._origin, credentials._pin)
             if not _watch_for_silence(writer):
                 raise NotNegotiated  # Without it we may not even offer.
-            connection, pending, echoed = await client._negotiate(reader, writer, credentials, player=True)
+            connection, pending, echoed, trailing = await client._negotiate(reader, writer, credentials, player=True)
             if not echoed:
                 raise NotNegotiated
-            messages = _Messages(reader, writer, connection, pending)
+            messages = _Messages(reader, writer, connection, pending, trailing)
             instance, in_flight = client._read_hello(await messages.receive(wire.HELLO_LIMIT))
             if in_flight != wire.MAX_IN_FLIGHT:
                 raise client.ProtocolFailure
