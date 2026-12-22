@@ -66,8 +66,12 @@ impl Library {
     }
 
     /// Finds a file or a folder to play. The files in a folder are not opened.
+    /// Exactly `.` is the root itself; it is no part of any other path.
     pub(super) fn select(&self, path: &str) -> Result<Selection, &'static str> {
-        check_path(path)?;
+        let root = path == ".";
+        if !root {
+            check_path(path)?;
+        }
         let format = format_of(path);
         let folder = if let Some(format) = format {
             let file = self.open_beneath(path, OFlag::O_NOCTTY)?;
@@ -97,7 +101,11 @@ impl Library {
             });
         }
         let folder = Folder {
-            path: path.trim_end_matches('/').to_owned(),
+            path: if root {
+                String::new()
+            } else {
+                path.trim_end_matches('/').to_owned()
+            },
             names,
             truncated: listing.truncated,
         };

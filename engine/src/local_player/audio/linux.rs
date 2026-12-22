@@ -56,6 +56,9 @@ const SEEK_DECODE_SPEED: u32 = 20;
 const MAX_POSITION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// `previous` later than this into a track goes back to its start.
 const RESTART_FRAMES: u64 = 3 * SAMPLE_RATE as u64;
+/// Threads opening files, counting those given up on while storage hangs. A
+/// stuck folder leaves room for others, but not without limit.
+const MAX_OPENERS: usize = 4;
 /// Only while a child is known to be finishing, never while playing or idle.
 const EXIT_POLL: Duration = Duration::from_millis(5);
 
@@ -187,6 +190,7 @@ impl Player {
             opener,
             queue: None,
             opening: None,
+            openers: Arc::new(()),
             prepared: None,
             start_ms: 0,
             decoded: Decoded::new(),
@@ -457,12 +461,11 @@ struct Source {
     finished: bool,
 }
 
-/// At most one exists, so storage that hangs cannot use up threads.
+/// Dropping this gives the file up: a late answer has nowhere to go.
 struct Opening {
     index: usize,
+    since: Instant,
     answer: Receiver<Result<Track, &'static str>>,
-    /// Cleared if another track is chosen before storage answers.
-    wanted: bool,
 }
 
 /// The next track, its decoder filling only its own pipe until it is needed.
@@ -497,6 +500,8 @@ struct Owner {
     /// Only while a folder is playing, and then `active` is present too.
     queue: Option<Queue>,
     opening: Option<Opening>,
+    /// Shared with every thread that is opening a file, to count them.
+    openers: Arc<()>,
     prepared: Option<Prepared>,
     /// Where a track still being opened is to start.
     start_ms: u64,
@@ -705,8 +710,8 @@ impl Owner {
         drop(decoder);
         self.cancel_upcoming();
         if let Some(queue) = &mut self.queue {
+            // It may have been heard already, which `reached` still tells.
             queue.go_on();
-            queue.arrive(queue.current);
         }
         if let Err(error) = self
             .begin_output(active.paused, Some(active.output))
@@ -794,10 +799,9 @@ impl Owner {
                 Err(TryRecvError::Disconnected) => Err("library_io"),
                 Ok(answer) => answer,
             };
-            let (index, wanted) = (opening.index, opening.wanted);
+            let index = opening.index;
             self.opening = None;
             match answer {
-                _ if !wanted => {}
                 Ok(track) => {
                     let start_ms = std::mem::take(&mut self.start_ms);
                     let decoder = self.decoder(&track, start_ms)?;
@@ -828,24 +832,32 @@ impl Owner {
         let Some(queue) = &mut self.queue else {
             return Ok(());
         };
-        let Some(index) = queue.candidate.take() else {
+        if Arc::strong_count(&self.openers) > MAX_OPENERS {
+            // Tried again when one of them answers.
+            return Ok(());
+        }
+        let Some(index) = queue.take() else {
             return Ok(());
         };
         let label = queue.label(index);
         let (reply, answer) = mpsc::sync_channel(1);
         let opener = Arc::clone(&self.opener);
         let wake = Arc::clone(&self.wake);
+        let slot = Arc::clone(&self.openers);
         thread::Builder::new()
             .name("local-player-open".into())
             .spawn(move || {
-                let _ = reply.try_send(opener(&label));
+                let track = opener(&label);
+                // Free before the answer can ask for the next file.
+                drop(slot);
+                let _ = reply.try_send(track);
                 let _ = wake.write(1);
             })
             .map_err(|_| Error::Internal)?;
         self.opening = Some(Opening {
             index,
+            since: Instant::now(),
             answer,
-            wanted: true,
         });
         Ok(())
     }
@@ -874,13 +886,14 @@ impl Owner {
             self.attach(track, decoder, start_ms)?;
             return Ok(Some(Next::Changed));
         }
-        let waiting = self.opening.as_ref().is_some_and(|opening| opening.wanted)
+        let waiting = self.opening.is_some()
             || self
                 .queue
                 .as_ref()
                 .is_some_and(|queue| queue.candidate.is_some());
         if !waiting {
-            if let Some(error) = self.queue.as_ref().and_then(Queue::all_failed) {
+            if let Some((index, error)) = self.queue.as_ref().and_then(Queue::all_failed) {
+                self.show_current(index);
                 self.fail(error);
                 return Ok(Some(Next::Changed));
             }
@@ -890,7 +903,12 @@ impl Owner {
             return Ok(Some(Next::Changed));
         };
         let waited = active.gap.get_or_insert_with(Instant::now).elapsed();
-        if waited >= self.timing.decoder_stall {
+        // Each file has the whole time to itself, however slow others were.
+        let hung = self
+            .opening
+            .as_ref()
+            .map_or(waited, |opening| waited.min(opening.since.elapsed()));
+        if hung >= self.timing.decoder_stall {
             // Every other track is behind the same storage.
             return Err(Error::Library("library_io"));
         }
@@ -903,9 +921,19 @@ impl Owner {
 
     /// A damaged file ends only itself if others follow. Anything else, such
     /// as a lost device or a missing tool, would affect them all.
+    ///
+    /// A stall can be either: one file that `ffmpeg` cannot get through, or
+    /// storage that hangs. Only the first of them in a row, and only of a track
+    /// not yet heard, is taken for a bad file.
     fn trouble(&mut self, error: Error) {
-        let index = match &self.queue {
-            Some(queue) if error == Error::DecoderFailed => queue.current,
+        let stalled = error == Error::DecoderStalled;
+        let index = match &mut self.queue {
+            Some(queue)
+                if error == Error::DecoderFailed || stalled && !queue.reached && !queue.stalled =>
+            {
+                queue.stalled |= stalled;
+                queue.current
+            }
             _ => {
                 self.fail(error);
                 return;
@@ -922,9 +950,16 @@ impl Owner {
     fn skip(&mut self, index: usize, error: Error) {
         if let Some(queue) = &mut self.queue {
             queue.set_failed(index, Some(error));
+        }
+        self.show_skipped();
+    }
+
+    fn show_skipped(&mut self) {
+        if let Some(queue) = &self.queue {
+            let last = queue.last_skipped();
             let mut shared = lock(&self.shared);
             shared.skipped = queue.skipped();
-            shared.last_skipped = Some((queue.label(index), error));
+            shared.last_skipped = last.map(|(index, error)| (queue.label(index), error));
         }
     }
 
@@ -934,12 +969,10 @@ impl Owner {
             return;
         };
         queue.reached = true;
+        queue.stalled = false;
         queue.go_on();
         queue.set_failed(queue.current, None);
-        let label = queue.label(queue.current);
-        let mut shared = lock(&self.shared);
-        shared.skipped = queue.skipped();
-        shared.last_skipped.take_if(|(track, _)| *track == label);
+        self.show_skipped();
     }
 
     /// With no track to play from, the one being opened is the current one.
@@ -951,27 +984,30 @@ impl Owner {
         {
             return;
         }
-        let opening = self.opening.as_ref().filter(|opening| opening.wanted);
+        let opening = self.opening.as_ref().map(|opening| opening.index);
         let index = opening
-            .map(|opening| opening.index)
-            .or(self.prepared.as_ref().map(|prepared| prepared.index));
+            .or(self.prepared.as_ref().map(|prepared| prepared.index))
+            .or(self.queue.as_ref().and_then(|queue| queue.candidate));
+        if let Some(index) = index {
+            self.show_current(index);
+        }
+    }
+
+    /// Makes `index` the current track before it has a decoder.
+    fn show_current(&mut self, index: usize) {
         if let Some(queue) = &mut self.queue {
-            if let Some(index) = index.or(queue.candidate) {
-                queue.current = index;
-                queue.reached = false;
-                let mut shared = lock(&self.shared);
-                shared.track = Some(queue.label(index));
-                shared.frame = self.start_ms * FRAMES_PER_MS;
-                shared.queue = Some(queue.status());
-            }
+            queue.current = index;
+            queue.reached = false;
+            let mut shared = lock(&self.shared);
+            shared.track = Some(queue.label(index));
+            shared.frame = self.start_ms * FRAMES_PER_MS;
+            shared.queue = Some(queue.status());
         }
     }
 
     fn cancel_upcoming(&mut self) {
         self.prepared = None;
-        if let Some(opening) = &mut self.opening {
-            opening.wanted = false;
-        }
+        self.opening = None;
     }
 
     fn forget_queue(&mut self) {
@@ -1073,7 +1109,7 @@ impl Owner {
     /// event arrives: `None` when idle.
     fn advance(&mut self) -> Result<Option<Duration>, Error> {
         match &self.active {
-            None => return self.prepare().map(|()| None),
+            None => return Ok(None),
             Some(active) => {
                 if let Some(since) = active.draining {
                     return self.drain(since);
@@ -1207,7 +1243,7 @@ impl Owner {
                         });
                         let silent = now.saturating_duration_since(starved.silent);
                         let Some(limit) = source.decoder_limit.checked_sub(silent) else {
-                            return Err(Error::DecoderFailed);
+                            return Err(Error::DecoderStalled);
                         };
                         let late = now.saturating_duration_since(starved.since);
                         let grace = self.timing.grace.saturating_sub(late);

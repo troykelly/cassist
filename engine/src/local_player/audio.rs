@@ -46,7 +46,7 @@ pub(super) struct Track {
 /// Names of the files to play in order, at least one. They are opened only when
 /// needed, so any of them may have changed or gone by then.
 pub(super) struct Folder {
-    /// From the library root, without a final slash.
+    /// From the library root, without a final slash. Empty for the root.
     pub(super) path: String,
     pub(super) names: Vec<String>,
     /// The directory holds more than was read into `names`.
@@ -97,6 +97,8 @@ pub(super) enum Error {
     UnsupportedDevice,
     DecoderUnavailable,
     DecoderFailed,
+    /// No audio in time. Reported as a failure, but it may be the storage.
+    DecoderStalled,
     OutputUnavailable,
     OutputFailed,
     /// A track of a folder could not be opened, for this reason.
@@ -113,7 +115,7 @@ impl Error {
             Self::InvalidPosition => "invalid_position",
             Self::UnsupportedDevice => "unsupported_device",
             Self::DecoderUnavailable => "decoder_unavailable",
-            Self::DecoderFailed => "decoder_failed",
+            Self::DecoderFailed | Self::DecoderStalled => "decoder_failed",
             Self::OutputUnavailable => "output_unavailable",
             Self::OutputFailed => "output_failed",
             Self::Library(category) => category,

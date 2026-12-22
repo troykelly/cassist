@@ -704,6 +704,25 @@ fn plays_a_folder_in_natural_order() {
 }
 
 #[test]
+fn plays_the_library_root_as_a_folder() {
+    let fixture = Fixture::started();
+    fixture.track("10.flac", "24000");
+    fixture.track("2.flac", LONG);
+    fixture.track("album/1.flac", LONG);
+    for path in ["./", "./2.flac", "album/."] {
+        fixture.refuse(&["play", path], "path_refused");
+    }
+    fixture.refuse(&["list", "."], "path_refused");
+    fixture.accept(&["play", "."]);
+    let status = fixture.status();
+    assert_eq!(status["track"], "2.flac");
+    assert_eq!(status["queueLength"], 2);
+    fixture.accept(&["next"]);
+    fixture.wait("end of folder", |fixture| fixture.status() == stopped());
+    assert_eq!(fixture.runs(0).last(), Some(&(0..24_000)));
+}
+
+#[test]
 fn skips_files_that_change_before_their_turn() {
     let fixture = Fixture::started();
     for index in [1, 2, 3, 5] {

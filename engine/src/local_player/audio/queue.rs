@@ -5,9 +5,15 @@ use super::{Error, Folder, QueueStatus};
 
 pub(super) struct Queue {
     folder: Folder,
-    /// Tracks that could not be played when last tried, by index.
-    failed: Vec<bool>,
-    last_error: Error,
+    /// For each track, its latest attempt, counted over the whole queue.
+    tried: Vec<u64>,
+    attempts: u64,
+    /// Tracks that could not be played when last tried, with that attempt. A
+    /// track can be refused before the one ahead of it is known to be bad, so
+    /// attempts, not reports, say which failure is the latest.
+    failed: Vec<Option<(u64, Error)>>,
+    /// A decoder stalled, and there has been no audio since.
+    pub(super) stalled: bool,
     /// The track being played, or being opened if nothing plays.
     pub(super) current: usize,
     /// The track to try after `current`, until it is taken to be opened.
@@ -21,9 +27,11 @@ pub(super) struct Queue {
 impl Queue {
     pub(super) fn new(folder: Folder) -> Self {
         Self {
-            failed: vec![false; folder.names.len()],
+            tried: vec![0; folder.names.len()],
+            attempts: 0,
+            failed: vec![None; folder.names.len()],
+            stalled: false,
             folder,
-            last_error: Error::DecoderFailed,
             current: 0,
             candidate: Some(0),
             backwards: false,
@@ -36,7 +44,12 @@ impl Queue {
     }
 
     pub(super) fn label(&self, index: usize) -> String {
-        format!("{}/{}", self.folder.path, self.folder.names[index])
+        let name = &self.folder.names[index];
+        if self.folder.path.is_empty() {
+            name.clone()
+        } else {
+            format!("{}/{name}", self.folder.path)
+        }
     }
 
     pub(super) fn status(&self) -> QueueStatus {
@@ -45,6 +58,14 @@ impl Queue {
             length: self.len(),
             truncated: self.folder.truncated,
         }
+    }
+
+    /// Takes the track to open now, which starts a new attempt at it.
+    pub(super) fn take(&mut self) -> Option<usize> {
+        let index = self.candidate.take()?;
+        self.attempts += 1;
+        self.tried[index] = self.attempts;
+        Some(index)
     }
 
     /// Chooses what to try after `index`. If going back finds nothing playable
@@ -78,17 +99,25 @@ impl Queue {
     }
 
     pub(super) fn set_failed(&mut self, index: usize, error: Option<Error>) {
-        self.failed[index] = error.is_some();
-        self.last_error = error.unwrap_or(self.last_error);
+        self.failed[index] = error.map(|error| (self.tried[index], error));
     }
 
     pub(super) fn skipped(&self) -> usize {
-        self.failed.iter().filter(|failed| **failed).count()
+        self.failed.iter().flatten().count()
     }
 
-    /// The last error, if no track of the folder could be played.
-    pub(super) fn all_failed(&self) -> Option<Error> {
-        (self.skipped() == self.len()).then_some(self.last_error)
+    /// Of the tracks that count as skipped, the one tried last.
+    pub(super) fn last_skipped(&self) -> Option<(usize, Error)> {
+        let failed = self.failed.iter().enumerate();
+        failed
+            .filter_map(|(index, failed)| failed.map(|(attempt, error)| (attempt, index, error)))
+            .max_by_key(|(attempt, ..)| *attempt)
+            .map(|(_, index, error)| (index, error))
+    }
+
+    /// The same, if no track of the folder could be played.
+    pub(super) fn all_failed(&self) -> Option<(usize, Error)> {
+        self.last_skipped().filter(|_| self.skipped() == self.len())
     }
 }
 
@@ -107,7 +136,7 @@ mod tests {
     /// Every track fails: lists what is tried until the search ends.
     fn search(queue: &mut Queue) -> Vec<usize> {
         let mut tried = Vec::new();
-        while let Some(index) = queue.candidate.take() {
+        while let Some(index) = queue.take() {
             tried.push(index);
             queue.set_failed(index, Some(Error::DecoderFailed));
             queue.arrive(index);
@@ -119,11 +148,12 @@ mod tests {
     fn a_search_for_a_playable_track_always_ends() {
         let mut forwards = queue(4);
         assert_eq!(search(&mut forwards), [0, 1, 2, 3]);
-        assert_eq!(forwards.all_failed(), Some(Error::DecoderFailed));
+        assert_eq!(forwards.all_failed(), Some((3, Error::DecoderFailed)));
 
         let mut backwards = queue(4);
         backwards.request(2, true);
         assert_eq!(search(&mut backwards), [2, 1, 0, 1, 2, 3]);
+        assert_eq!(backwards.all_failed(), Some((3, Error::DecoderFailed)));
     }
 
     #[test]
@@ -138,5 +168,24 @@ mod tests {
         assert_eq!((queue.candidate, queue.skipped()), (Some(2), 0));
         assert_eq!(queue.all_failed(), None);
         assert_eq!(queue.label(2), "album/2.flac");
+    }
+
+    #[test]
+    fn the_latest_attempt_counts_whatever_is_reported_last() {
+        let missing = Error::Library("not_found");
+        let mut queue = queue(3);
+        for _ in 0..3 {
+            let index = queue.take().unwrap();
+            queue.step(index);
+        }
+        queue.set_failed(2, Some(missing));
+        queue.set_failed(1, Some(Error::DecoderFailed));
+        assert_eq!(queue.last_skipped(), Some((2, missing)));
+        // The note never names a track that no longer counts.
+        queue.set_failed(2, None);
+        assert_eq!(queue.last_skipped(), Some((1, Error::DecoderFailed)));
+        assert_eq!(queue.skipped(), 1);
+        queue.set_failed(1, None);
+        assert_eq!(queue.last_skipped(), None);
     }
 }
