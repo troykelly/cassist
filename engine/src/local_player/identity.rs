@@ -224,6 +224,24 @@ pub(super) struct Folder {
     closed_at: Option<(i64, i64)>,
 }
 
+/// A folder that may not be durable yet, and may have somebody inside. It gives
+/// out neither the key nor the pairings before `settle`.
+#[must_use]
+pub(super) struct Unsettled(Folder);
+
+impl Unsettled {
+    /// See `Folder::lifeline`. The lock is there already.
+    pub(super) fn lifeline(&self) -> Result<OwnedFd, Error> {
+        self.0.lifeline()
+    }
+
+    /// Makes sure that the folder is durable and closed, and that nobody else is
+    /// inside. Removes what a crash left. Can wait for the disk.
+    pub(super) fn settle(self) -> Result<Folder, Error> {
+        self.0.settle()
+    }
+}
+
 impl Folder {
     /// `state` must exist, be private (0700, or 0400 as an earlier player left
     /// it), belong to `owner`, who is the user of this process, and not be a
@@ -238,7 +256,7 @@ impl Folder {
         owner: u32,
         access: Access,
         begin: impl FnOnce() -> bool,
-    ) -> Result<Self, Error> {
+    ) -> Result<Unsettled, Error> {
         // Without a slash at the end, which would follow a symlink.
         let path: PathBuf = state.components().collect();
         let state = open(&path, FOLDER, Mode::empty()).map_err(|error| match error {
@@ -282,19 +300,17 @@ impl Folder {
             state.try_lock_shared().map_err(|_| Error::InUse)?;
         }
         let (identity, pairings) = folders?;
-        Ok(Self {
+        Ok(Unsettled(Self {
             state,
             path,
             identity,
             pairings,
             owner,
             closed_at,
-        })
+        }))
     }
 
-    /// Makes sure that the folder is durable and closed, and that nobody else is
-    /// inside. Can wait for the disk.
-    pub(super) fn settle(self) -> Result<Self, Error> {
+    fn settle(self) -> Result<Self, Error> {
         // Also if nothing was made: an earlier player may have stopped before this.
         step(Step::SyncState, || fsync(&self.state))?;
         if self.closed_at.is_some() {

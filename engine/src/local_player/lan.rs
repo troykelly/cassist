@@ -1033,7 +1033,8 @@ fn unclaimed(_: &Path, _: u32) -> Result<Arc<Folder>, &'static str> {
 /// Most tests look inside, and start the service without a player around it.
 #[cfg(test)]
 fn unclaimed(state: &Path, owner: u32) -> Result<Arc<Folder>, &'static str> {
-    let folder = Folder::open(state, owner, Access::Open, || true).and_then(Folder::settle);
+    let folder =
+        Folder::open(state, owner, Access::Open, || true).and_then(identity::Unsettled::settle);
     folder.map(Arc::new).map_err(identity::Error::category)
 }
 

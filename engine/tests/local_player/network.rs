@@ -405,9 +405,22 @@ fn a_device_pairs_and_controls_the_running_player() {
 #[ignore = "needs /usr/bin/ffmpeg with a FLAC encoder"]
 fn a_device_controls_real_ffmpeg() {
     const FFMPEG: &str = "/usr/bin/ffmpeg";
-    let (fixture, address) = networked();
+    let (mut fixture, address) = networked();
+    // Again, so that the player tries out its limits with the real one.
+    let (status, _) = fixture.signal_server(Signal::SIGTERM);
+    assert!(status.success());
     fs::remove_file(fixture.path("ffmpeg")).unwrap();
     symlink(FFMPEG, fixture.path("ffmpeg")).unwrap();
+    let state = fixture.path("state");
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    for folder in ["identity", "pairings"] {
+        fs::remove_dir_all(state.join(folder)).unwrap();
+    }
+    fixture.start();
+    fixture.wait("an answer about network control", |fixture| {
+        fixture.status()["lan"]["state"] != "starting"
+    });
+    assert_eq!(fixture.status()["lan"]["state"], "running");
     let album = fixture.path("library/album");
     fs::create_dir(&album).unwrap();
     for (name, tone) in [("1 first", 200), ("2 second", 300)] {

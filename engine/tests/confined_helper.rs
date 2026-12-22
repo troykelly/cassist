@@ -104,9 +104,12 @@ fn a_helper_cannot_do_what_opens_the_key() {
     // All of one type, for the lists below.
     let (here, file, new, player) = (&*here, &*file, &*new, &*player);
     let (process, no_tmpfile) = (&*process, &*no_tmpfile);
-    let attacks: Vec<(&str, libc::c_long, Vec<&str>)> = vec![
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+    let mut attacks: Vec<(&str, libc::c_long, Vec<&str>)> = vec![
         // The mode of a closed folder, in every way there is.
         ("fchmodat", libc::SYS_fchmodat, vec![here, file, "448"]),
+        // Kernels before 6.6 do not know this one, and before 6.13 not `setxattrat`.
+        // They refuse both by themselves, so nothing is shown there.
         ("fchmodat2", 452, vec![here, file, "448", "0"]),
         ("fchmod", libc::SYS_fchmod, vec!["0", "448"]),
         (
@@ -197,7 +200,26 @@ fn a_helper_cannot_do_what_opens_the_key() {
         ("prctl", libc::SYS_prctl, vec!["4", "0", "0", "0", "0"]),
         ("unlock", libc::SYS_flock, vec!["0", "8"]),
         ("another filter", libc::SYS_seccomp, vec!["1", "0", "0"]),
+        // F_SETSIG, a program without a path, and a file without a folder.
+        ("signal number", libc::SYS_fcntl, vec!["0", "10", "9"]),
+        (
+            "start by number",
+            libc::SYS_execveat,
+            vec![here, file, "0", "0", "0"],
+        ),
+        ("memory file", libc::SYS_memfd_create, vec!["a", "0"]),
     ];
+    // The older forms, which only this processor still has.
+    #[cfg(target_arch = "x86_64")]
+    attacks.extend([
+        ("old open", libc::SYS_open, vec![file, "0", "0"]),
+        ("old make", libc::SYS_creat, vec![new, "384"]),
+        ("old chmod", libc::SYS_chmod, vec![file, "448"]),
+        ("old rename", libc::SYS_rename, vec![file, new]),
+        ("old remove", libc::SYS_unlink, vec![file]),
+        ("old fork", libc::SYS_fork, vec![]),
+        ("old vfork", libc::SYS_vfork, vec![]),
+    ]);
     let allowed = [
         ("own number", libc::SYS_getpid, vec![]),
         ("open to read", libc::SYS_openat, vec![here, file, "0", "0"]),
@@ -332,9 +354,19 @@ fn only_a_helper_without_limits_can_free_the_locks_of_all() {
 fn what_cannot_be_limited_is_not_started() {
     let scratch = Scratch::new();
     let this = std::process::id();
-    let run = |mut command: Command| {
-        let output = command.arg("/bin/echo").arg("started").output().unwrap();
-        assert_eq!(text(&output), "");
+    let run = |command: Command| {
+        // Whoever started this test may have passed number 3 on. The shell closes
+        // it, and then becomes the launcher.
+        let mut closed = Command::new("/bin/sh");
+        closed
+            .args(["-c", r#"exec 3>&-; exec "$@""#, "sh"])
+            .arg(command.get_program())
+            .args(command.get_args())
+            .args(["/bin/echo", "started"])
+            .env_clear()
+            .stdin(Stdio::null());
+        let output = closed.output().unwrap();
+        assert_eq!(text(&output), "", "started: {command:?}");
         output.status.code()
     };
     // Not measured yet, unknown, not the parent, and no such open file.
@@ -343,7 +375,8 @@ fn what_cannot_be_limited_is_not_started() {
     assert_eq!(run(helper("decoder", 1, "no-lifeline")), NOT_CONFINED);
     // Number 3 is what the launcher itself opens next.
     for lifeline in ["2", "3", "900", "x", "", "-", "900,901", "9,", ","] {
-        assert_eq!(run(helper("decoder", this, lifeline)), NOT_CONFINED);
+        let code = run(helper("decoder", this, lifeline));
+        assert_eq!(code, NOT_CONFINED, "lifeline {lifeline:?}");
     }
     let missing = decoder("no-lifeline")
         .arg(scratch.path("missing"))

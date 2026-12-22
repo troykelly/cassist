@@ -338,3 +338,74 @@ fn other_than(lifelines: &[RawFd]) -> Option<Vec<SeccompCondition>> {
     let other = |number: &RawFd| condition(0, SeccompCmpOp::Ne, *number);
     lifelines.iter().map(other).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A second list, so that nothing is allowed by a slip. Whoever adds a call has
+    /// to say here why it can neither change a file, start or reach another process,
+    /// nor use a socket. The calls with rules on their arguments are not in it.
+    #[test]
+    fn nothing_else_is_allowed_without_a_rule() {
+        let expected = [
+            libc::SYS_brk,
+            libc::SYS_clock_getres,
+            libc::SYS_clock_gettime,
+            libc::SYS_clock_nanosleep,
+            libc::SYS_dup,
+            libc::SYS_execve,
+            libc::SYS_exit,
+            libc::SYS_exit_group,
+            libc::SYS_faccessat,
+            libc::SYS_fstat,
+            libc::SYS_futex,
+            libc::SYS_getegid,
+            libc::SYS_geteuid,
+            libc::SYS_getgid,
+            libc::SYS_getpid,
+            libc::SYS_getrandom,
+            libc::SYS_getrusage,
+            libc::SYS_gettid,
+            libc::SYS_getuid,
+            libc::SYS_lseek,
+            libc::SYS_madvise,
+            libc::SYS_mmap,
+            libc::SYS_mprotect,
+            libc::SYS_mremap,
+            libc::SYS_munmap,
+            libc::SYS_newfstatat,
+            libc::SYS_ppoll,
+            libc::SYS_pread64,
+            libc::SYS_read,
+            libc::SYS_readlinkat,
+            libc::SYS_readv,
+            libc::SYS_restart_syscall,
+            libc::SYS_rseq,
+            libc::SYS_rt_sigaction,
+            libc::SYS_rt_sigprocmask,
+            libc::SYS_rt_sigreturn,
+            libc::SYS_sched_getaffinity,
+            libc::SYS_sched_yield,
+            libc::SYS_set_robust_list,
+            libc::SYS_set_tid_address,
+            libc::SYS_sigaltstack,
+            libc::SYS_statfs,
+            libc::SYS_uname,
+            libc::SYS_write,
+            libc::SYS_writev,
+        ];
+        assert_eq!(PLAIN, expected);
+        #[cfg(target_arch = "x86_64")]
+        let older = [
+            libc::SYS_access,
+            libc::SYS_arch_prctl,
+            libc::SYS_poll,
+            libc::SYS_readlink,
+            libc::SYS_stat,
+        ];
+        #[cfg(not(target_arch = "x86_64"))]
+        let older: [libc::c_long; 0] = [];
+        assert_eq!(OLDER, older);
+    }
+}

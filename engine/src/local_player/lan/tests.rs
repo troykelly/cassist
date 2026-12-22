@@ -767,7 +767,8 @@ fn a_claimed_state_folder_stays_closed_while_the_service_runs() {
             assert_eq!(folder(), Err(IDENTITY_IN_USE));
             assert_eq!(mode(), 0o400);
         }
-        assert_eq!(folder(), Ok(()));
+        // A program that another test is starting can have a copy for a moment.
+        until("a free folder", || folder() == Ok(())).await;
     });
 }
 
@@ -832,11 +833,21 @@ fn a_helper_of_a_player_with_a_slow_disk_keeps_the_next_one_out() {
         assert_eq!(count(&stays), 1);
         drop(slow);
         // Nobody has the lock of the folder itself.
-        assert_eq!(unclaimed(&home.scratch.0, home.owner).map(drop), Ok(()));
+        until("a free folder", || {
+            unclaimed(&home.scratch.0, home.owner).is_ok()
+        })
+        .await;
         let next = home.player(runtime, FREE);
         let refused = next.claim(&device).await;
         assert_eq!(claim_failure(&next), Some(STATE_NOT_READY));
+        // The thread that hangs has the locks of its player too. In a real player,
+        // it ends with the process at the latest.
+        let locks = Arc::downgrade(&stays.lifelines);
         drop((stays, next, refused));
+        assert_eq!(locks.strong_count(), 1);
+        HANGS.store(false, Ordering::Relaxed);
+        until("the end of the slow start", || locks.strong_count() == 0).await;
+        HANGS.store(true, Ordering::Relaxed);
         let last = home.player(runtime, FREE);
         last.claim(&device).await;
         assert_eq!(claim_failure(&last), None);
@@ -853,6 +864,35 @@ fn a_helper_of_a_player_with_a_slow_disk_keeps_the_next_one_out() {
         let next = home.player(&elsewhere.0, FREE);
         next.claim(&device).await;
         assert_eq!(claim_failure(&next), Some(STATE_NOT_READY));
+    });
+}
+
+/// The way of a real player: it claims the folder, closes it and runs the service.
+#[test]
+fn a_start_removes_half_a_key_that_a_crash_left() {
+    let home = Arc::new(Home::new());
+    let mode = |path: &Path, mode| {
+        fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+    };
+    let left = home.path("identity/new.tmp");
+    block_on(async {
+        let mut key = None;
+        // The first start makes everything, and the second one nothing.
+        for is_left in [false, true] {
+            if is_left {
+                fs::write(&left, "half a key").unwrap();
+                mode(&left, 0o600);
+            }
+            let lan = Arc::new(home.player(&home.runtime.0, FREE));
+            let helpers = lan.claim(&audio("plughw:0")).await;
+            assert_eq!(claim_failure(&lan), None);
+            with_running(&lan, until_running(&lan)).await;
+            drop((helpers, lan));
+            mode(&home.scratch.0, 0o700);
+            assert!(!left.exists());
+            let found = fs::read(home.path("identity/key.der")).unwrap();
+            assert_eq!(*key.get_or_insert_with(|| found.clone()), found);
+        }
     });
 }
 

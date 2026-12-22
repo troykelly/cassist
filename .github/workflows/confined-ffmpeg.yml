@@ -1,0 +1,57 @@
+name: Real ffmpeg with the player's limits
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/confined-ffmpeg.yml'
+      - 'bin/check-confined-ffmpeg'
+      - 'Cargo.lock'
+      - 'engine/Cargo.toml'
+      - 'engine/src/local_player/**'
+      - 'engine/tests/confined_helper.rs'
+      - 'engine/tests/local_player.rs'
+      - 'engine/tests/local_player/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/confined-ffmpeg.yml'
+      - 'bin/check-confined-ffmpeg'
+      - 'Cargo.lock'
+      - 'engine/Cargo.toml'
+      - 'engine/src/local_player/**'
+      - 'engine/tests/confined_helper.rs'
+      - 'engine/tests/local_player.rs'
+      - 'engine/tests/local_player/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: confined-ffmpeg-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: '1.100.0'
+
+jobs:
+  decode:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        # The list of allowed system calls differs between the two processors.
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install the distribution's ffmpeg
+        timeout-minutes: 5
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends ffmpeg
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Decode with limits, and start the player
+        run: exec bin/check-confined-ffmpeg

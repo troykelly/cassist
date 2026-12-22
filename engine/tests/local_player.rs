@@ -1366,15 +1366,31 @@ fn bad_options_are_named_although_a_listener_was_passed() {
     assert_eq!(stderr, "lan_listener_missing\n");
 }
 
+/// Network control cannot work here in three ways, and nobody can be told. The
+/// limits of the decoder apply all the same: the folder could appear later.
 #[test]
 fn plays_if_nothing_can_be_reported() {
+    // Shorter than every time limit of a start, so that none was waited for.
+    const SOON: Duration = Duration::from_secs(4);
     let mut fixture = Fixture::idle();
+    fixture.use_confined_decoder();
     fixture.options = ["--state", "/nonexistent", "--lan-listener", "systemd"]
         .map(String::from)
         .into();
     fixture.reports_fail = true;
+    let begun = Instant::now();
     fixture.start();
+    let answered = begun.elapsed();
     fixture.play_long_track();
+    let heard = begun.elapsed();
+    // Not captured, so that a slow start is seen before it is too slow.
+    let mut output = std::io::stdout().lock();
+    writeln!(
+        output,
+        "answers after {answered:?}, first sound after {heard:?}"
+    )
+    .unwrap();
+    assert!(heard < SOON, "first sound after {heard:?}");
 }
 
 #[test]

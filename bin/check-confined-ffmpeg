@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Run the ignored tests that need a real ffmpeg: it must decode every format with
+# the player's limits, and the player must come up with it. Hosted CI runs this on
+# each processor that the limits support. It needs no privileges.
+set -euo pipefail
+
+fail() { printf 'Confined ffmpeg check failed: %s\n' "$1" >&2; exit 1; }
+
+[[ $# == 0 ]] || fail 'no arguments accepted'
+[[ $(uname -s) == Linux ]] || fail 'Linux required'
+case "$(uname -m)" in x86_64 | aarch64) ;; *) fail 'unsupported processor' ;; esac
+[[ $(id -u) != 0 ]] || fail 'run as a normal user'
+for tool in /usr/bin/ffmpeg /usr/bin/perl /usr/bin/python3; do
+  [[ -x $tool ]] || fail "missing: $tool"
+done
+/usr/bin/ffmpeg -version | head -n 1
+cd "$(dirname "$(realpath -- "${BASH_SOURCE[0]}")")/.."
+
+run() {
+  local target=$1 name=$2 output rc=0
+  output=$(timeout --kill-after=10s 5m cargo test --locked --package cassist-engine \
+    --test "$target" -- --exact "$name" --ignored --test-threads=1 2>&1) || rc=$?
+  printf '%s\n' "$output"
+  [[ $rc == 0 ]] || fail "$name exited with status $rc"
+  # A test that was renamed or removed must not look like a pass.
+  [[ $'\n'"$output" == *$'\n'"test result: ok. 1 passed; 0 failed; 0 ignored;"* ]] ||
+    fail "$name did not run exactly once"
+}
+
+cargo test --locked --package cassist-engine --test confined_helper --test local_player --no-run
+run confined_helper real_ffmpeg_decodes_the_same_when_confined
+run local_player network::a_device_controls_real_ffmpeg
+printf 'Confined ffmpeg check passed on %s\n' "$(uname -m)"
