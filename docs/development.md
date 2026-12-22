@@ -265,11 +265,11 @@ It also runs the tests of the [local player](home-assistant.md):
 
 | File | Smallest number of tests | Proves |
 | --- | --- | --- |
-| `test_player_wire.py`, `test_player_link.py` | 9, 74 | The connection, against a fake engine made from the contract's examples |
+| `test_player_wire.py`, `test_player_link.py` | 10, 92 | The connection, against a fake engine made from the contract's examples |
 | `test_texts.py` | 8 | One text for each outcome, all from `strings.json` |
 | `test_media_player.py`, `test_sensor.py` | 26, 8 | The entities on a real Core, over a synthetic runtime |
-| `test_guard.py`, `test_runtime.py`, `test_repairs.py` | 13, 71, 38 | Reconnecting, the quiet minute, repairs and the reminder, with a clock that only the test moves |
-| `test_storage.py`, `test_config_flow.py` | 61, 55 | The pairing file and the pairing window |
+| `test_guard.py`, `test_runtime.py`, `test_repairs.py` | 13, 74, 43 | Reconnecting, the quiet minute, repairs and the reminder, with a clock that only the test moves |
+| `test_storage.py`, `test_config_flow.py` | 63, 55 | The pairing file and the pairing window |
 | `test_end_to_end.py` | 10 | All parts together on a real Core, from pairing to removal, against the fake engine |
 | `test_interruptions.py` | 17 | The same after a crash, and after the pairing window was closed at each step |
 | `test_pairing_again.py` | 9 | Double clicks, two pairing windows, a quick removal and a lost browser, while entities load slowly |
