@@ -1,6 +1,7 @@
 """The pairing file on a real Core Store in a temporary directory."""
 
 import asyncio
+import errno
 import json
 import logging
 import stat
@@ -10,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from homeassistant.core import CoreState, HomeAssistant
-from homeassistant.util.file import WriteError
+from homeassistant.util.file import WriteError, write_utf8_file_atomic
 
 from custom_components.cassist import client, storage
 from custom_components.cassist.client import _b64 as decode
@@ -122,12 +123,14 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
         old = await self.file.save(credentials())
         await self.file.set_flags(old, settled=False)
         attempt = await self.file.begin_attempt("Player")
-        new = await self.file.save(credentials(), attempt=attempt, replaces=old)
+        new = await self.file.save(credentials(), attempt=attempt)
+        self.assertTrue((await self.file.pairing(new)).settled)
+        await self.file.adopt(attempt, new, old)
         self.assertFalse((await self.file.pairing(new)).settled)
         await self.file.set_flags(old, settled=True)
         self.assertTrue((await self.file.pairing(new)).settled)
         await self.file.tidy({new})
-        # The old one is gone: unknown means blocked, not "removed".
+        # The old one is gone: what it said at the change counts.
         self.assertFalse((await self.file.pairing(new)).settled)
         await self.file.set_flags(new, settled=True)
         self.assertTrue((await self.file.pairing(new)).settled)
@@ -206,7 +209,8 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
     async def test_tidy(self):
         old = await self.file.save(credentials())
         done = await self.file.begin_attempt("Player")
-        used = await self.file.save(credentials(), attempt=done, replaces=old)
+        used = await self.file.save(credentials(), attempt=done)
+        await self.file.adopt(done, used, old)
         running = await self.file.begin_attempt(None)
         held = await self.file.save(credentials(), attempt=running)
         failed = await self.file.begin_attempt(None)
@@ -219,7 +223,8 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
         old = await self.file.save(credentials())
         used = {old}
         attempt = await self.file.begin_attempt("Player")
-        new = await self.file.save(credentials(), attempt=attempt, replaces=old)
+        new = await self.file.save(credentials(), attempt=attempt)
+        await self.file.adopt(attempt, new, old)
         await self.file.tidy(used)  # the entry has moved to the new token by now
         self.assertEqual(self.disk()["pairings"].keys(), {old, new})
         await self.file.tidy({new})
@@ -254,6 +259,146 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.path.exists())
         kept = [path.read_bytes() for path in self.path.parent.glob("cassist.pairings.corrupt.*")]
         self.assertEqual(kept, [b"{synthetic"])
+
+    async def replaced(self, old, name="Player"):
+        attempt = await self.file.begin_attempt(name)
+        new = await self.file.save(credentials(), attempt=attempt)
+        await self.file.adopt(attempt, new, old)
+        return new
+
+    async def test_block_survives_tidy_between_pairing_again_and_the_reload(self):
+        for settled in (False, True):
+            with self.subTest(settled=settled):
+                old = await self.file.save(credentials())
+                await self.file.set_flags(old, settled=settled)
+                new = await self.replaced(old)
+                await self.file.tidy({new})
+                self.assertNotIn(old, self.disk()["pairings"])
+                self.assertIs((await self.restarted().pairing(new)).settled, settled)
+
+    async def test_block_survives_removal_of_the_old_token(self):
+        old = await self.file.save(credentials())
+        await self.file.set_flags(old, settled=False)
+        new = await self.replaced(old)
+        await self.file.remove(old, {new})
+        self.assertEqual(self.disk()["pairings"].keys(), {new})
+        self.assertFalse((await self.file.pairing(new)).settled)
+
+    async def test_remove_keeps_a_token_that_another_entry_uses(self):
+        shared = await self.file.save(credentials())
+        await self.file.remove(shared, {shared})
+        self.assertEqual(self.disk()["pairings"].keys(), {shared})
+
+    async def test_block_survives_two_changes_without_a_run(self):
+        first = await self.file.save(credentials())
+        await self.file.set_flags(first, settled=False)
+        third = await self.replaced(await self.replaced(first))
+        self.assertFalse((await self.file.pairing(third)).settled)
+        await self.file.tidy({third})
+        self.assertFalse((await self.file.pairing(third)).settled)
+        self.assertEqual(self.disk()["attempts"], {})
+
+    async def test_token_for_an_entry_without_a_record_starts_blocked(self):
+        for current in ("missing", None):
+            new = await self.replaced(current)
+            self.assertFalse((await self.file.pairing(new)).settled)
+
+    async def test_adopt_needs_an_open_flow_and_its_token(self):
+        attempt = await self.file.begin_attempt(None)
+        with self.assertRaises(StorageFailed):
+            await self.file.adopt(attempt, "missing", None)
+        handle = await self.file.save(credentials(), attempt=attempt)
+        await self.file.release(attempt)
+        with self.assertRaises(StorageFailed):
+            await self.file.adopt(attempt, handle, None)
+
+    async def test_remove_takes_all_that_only_this_entry_needed(self):
+        other = await self.file.save(credentials())
+        old = await self.file.save(credentials())
+        new = await self.replaced(old)
+        await self.file.set_flags(new, settled=False)  # it has run
+        stray = await self.file.save(credentials())
+        running = await self.file.begin_attempt(None)
+        held = await self.file.save(credentials(), attempt=running)
+        lost = await self.file.begin_attempt(None)
+        await self.file.release(lost)
+        await self.file.remove(new, {other})
+        self.assertEqual(self.disk()["pairings"].keys(), {other, held})
+        self.assertNotIn(stray, self.disk()["pairings"])
+        # The repair of the uncertain one is not saved yet.
+        self.assertEqual(self.disk()["attempts"].keys(), {running, lost})
+
+    async def test_remove_when_the_other_entries_are_unclear(self):
+        other = await self.file.save(credentials())
+        old = await self.file.save(credentials())
+        new = await self.replaced(old)
+        await self.file.set_flags(new, settled=False)
+        await self.file.remove(new, None)
+        self.assertEqual(self.disk()["pairings"].keys(), {other})
+        self.assertEqual(self.disk()["attempts"], {})
+
+    async def test_remove_is_one_write_and_quiet_if_nothing_is_there(self):
+        new = await self.replaced(await self.file.save(credentials()))
+        with patch(WRITE, side_effect=write_utf8_file_atomic) as write:
+            await self.file.remove(new, set())
+            self.assertEqual(write.call_count, 1)
+            await self.file.remove(new, set())
+            await self.file.remove("missing", None)
+            self.assertEqual(write.call_count, 1)
+
+    async def test_ended_attempt_takes_its_unused_token_along(self):
+        attempt = await self.file.begin_attempt(None)
+        await self.file.save(credentials(), attempt=attempt)
+        await self.restarted().end_attempt(attempt)  # "Done" after a crash
+        self.assertEqual((self.disk()["pairings"], self.disk()["attempts"]), ({}, {}))
+
+    async def test_end_that_could_not_be_written_counts_and_is_written_later(self):
+        attempt = await self.file.begin_attempt(None, "mark")
+        with (
+            patch(WRITE, side_effect=WriteError("synthetic")), self.assertLogs(level="ERROR"),
+            self.assertRaises(StorageFailed),
+        ):
+            await self.file.end_attempt(attempt, unsent=True)
+        self.assertIn(attempt, self.disk()["attempts"])
+        self.assertEqual(await self.file.leftovers(set()), [])
+        again = await self.file.begin_attempt(None, "mark")
+        self.assertEqual(self.disk()["attempts"].keys(), {again})
+        self.assertEqual(self.disk()["sent"], {})
+
+    async def test_settle_writes_only_what_is_missing(self):
+        with patch(WRITE) as write:
+            await self.file.settle()
+        write.assert_not_called()
+        attempt = await self.file.begin_attempt(None)
+        with (
+            patch(WRITE, side_effect=WriteError("synthetic")), self.assertLogs(level="ERROR"),
+            self.assertRaises(StorageFailed),
+        ):
+            await self.file.end_attempt(attempt)
+        await self.file.settle()
+        self.assertEqual(self.disk()["attempts"], {})
+
+    async def test_folder_that_cannot_be_synced(self):
+        handle = await self.file.save(credentials())
+        with (
+            patch.object(storage.os, "fsync", side_effect=OSError(errno.EIO, "synthetic")),
+            self.assertRaises(StorageFailed),
+        ):
+            await self.file.begin_attempt(None, "mark")
+        self.assertEqual(await self.file.leftovers(set()), [])
+        await self.file.begin_attempt(None, "mark")
+        self.assertEqual(len(self.disk()["attempts"]), 1)
+        with patch.object(storage.os, "fsync", side_effect=OSError(errno.EINVAL, "synthetic")):
+            storage._sync_folder(str(self.path))
+        self.assertIsNotNone(await self.file.pairing(handle))
+
+    async def test_read_back_does_not_trust_the_store_that_wrote(self):
+        async def pretend(store, data):
+            store._data = {"version": 1, "minor_version": 1, "key": store.key, "data": data}
+
+        await self.file.save(credentials())  # so that the folder is there
+        with patch.object(storage.Store, "async_save", pretend), self.assertRaises(StorageFailed):
+            await self.file.save(credentials())
 
     async def test_delete_ends_the_attempt_of_a_removed_entry(self):
         attempt = await self.file.begin_attempt(None)

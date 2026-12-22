@@ -37,7 +37,14 @@ from . import client, issues
 from ._local_transport import IdentityMismatch
 from ._player_link import open_link
 from ._player_types import NotNegotiated, RequestFailed, Snapshot
-from .const import COMMANDS, CONF_PAIRING, DOMAIN, EXAMPLE_ADDRESS, TITLE
+from .const import (
+    COMMANDS,
+    CONF_PAIRING,
+    DOMAIN,
+    EXAMPLE_ADDRESS,
+    TITLE,
+    WATCH_RETRY_CODES,
+)
 from .handoff import Handoff, InvalidAddress, read_address, read_code
 from .storage import CodeUsed, PairingFile, StorageFailed
 
@@ -86,6 +93,7 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         self._attempt: str | None = None  # set while the code may have been sent
         self._handle: str | None = None  # the new token
         self._failure = "pairing_uncertain"
+        self._finishing = False
         self._removed = False
         self._cancel_abandoned: CALLBACK_TYPE | None = None
 
@@ -113,6 +121,7 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         self._form = step
         if user_input is not None:
             async with self._submitting:
+                self._raise_if_over()
                 if self._task is None:
                     return await self._async_submit(user_input)
                 # The same form was sent twice; the first one counts.
@@ -222,11 +231,7 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
 
     async def save(self, credentials: client.Credentials) -> str:
         """Store the token for client.pair (client.CredentialStore)."""
-        entry = self._entry()
-        return await PairingFile.get(self.hass).save(
-            credentials, attempt=self._attempt,
-            replaces=entry.data.get(CONF_PAIRING) if entry else None,
-        )
+        return await PairingFile.get(self.hass).save(credentials, attempt=self._attempt)
 
     async def load(self, handle: str) -> client.Credentials | None:
         return await PairingFile.get(self.hass).load(handle)
@@ -263,9 +268,9 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         except RequestFailed as error:
             if error.code == "not_found":
                 return self._fail("no_player")
-            if error.code in ("capability_unsupported", "invalid_request"):
-                return self._fail("update_needed")
-            return "connect"
+            if error.code in WATCH_RETRY_CODES:
+                return "connect"
+            return self._fail("update_needed")
         except (NotNegotiated, client.ProtocolFailure):
             return self._fail("update_needed")
         except (client.ReauthenticationRequired, IdentityMismatch, StorageFailed):
@@ -280,10 +285,10 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         errors = {}
         if user_input is not None:
             async with self._submitting:
+                self._raise_if_over()
                 self._expect_end()
                 step = await self._async_check()
-            if self._removed:
-                raise UnknownFlow
+            self._raise_if_over()
             if step != "connect":
                 return await getattr(self, f"async_step_{step}")()
             errors["base"] = "still_closed"
@@ -292,14 +297,45 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
     # Ends
 
     async def async_step_finish(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """Give the tested token to the entry. There is no await in here."""
+        """Give the tested token to the entry, once.
+
+        Core keeps the flow until the new entry is set up. A second request in
+        that time must not create the entry again: Core would remove the first
+        one, and its token with it. It must not abort either, which would end
+        the flow under the first request.
+        """
+        self._raise_if_over()
+        self._finishing = True
         data = {CONF_PAIRING: self._handle}
         if self.source == SOURCE_USER:
             return self.async_create_entry(title=TITLE, data=data)
         if (entry := self._entry()) is None:
             return await self.async_step_failed()
+        try:
+            await PairingFile.get(self.hass).adopt(
+                self._attempt, self._handle, entry.data.get(CONF_PAIRING)
+            )
+        except StorageFailed:
+            self._failure = "pairing_uncertain"
+            return await self.async_step_failed()
+        except asyncio.CancelledError:
+            self._finishing = False
+            raise
+        if self._removed:
+            raise UnknownFlow
+        if self._entry() is None:
+            return await self.async_step_failed()
         # Without a reason of ours, Core would show its own text.
-        return self.async_update_reload_and_abort(entry, data=data, reason=f"{self.source}_successful")
+        result = self.async_update_reload_and_abort(entry, data=data, reason=f"{self.source}_successful")
+        # Another window for this entry has no purpose any more. If it has
+        # paired already, closing it raises the repair for that pairing.
+        flows = self.hass.config_entries.flow
+        for other in flows.async_progress_by_handler(
+            DOMAIN, include_uninitialized=True, match_context={"entry_id": entry.entry_id}
+        ):
+            if other["flow_id"] != self.flow_id:
+                flows.async_abort(other["flow_id"])
+        return result
 
     async def async_step_failed(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """End the flow. async_remove() raises the repair."""
@@ -313,7 +349,10 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         """Core calls this at every end, also when the window closes."""
         self._removed = True
         self._expect_end(False)
-        if self._attempt is None or self._in_use():
+        if self._attempt is None:
+            self.hass.async_create_task(self._async_settle(), "cassist pairing file")
+            return
+        if self._in_use():
             return
         entry = self._entry()
         issues.leftover(self.hass, self._attempt, entry.title if entry else None)
@@ -324,7 +363,15 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         with suppress(StorageFailed):
             await PairingFile.get(self.hass).release(attempt)
 
+    async def _async_settle(self) -> None:
+        with suppress(StorageFailed):
+            await PairingFile.get(self.hass).settle()
+
     # Helpers
+
+    def _raise_if_over(self) -> None:
+        if self._finishing or self._removed:
+            raise UnknownFlow
 
     def _in_use(self) -> bool:
         return self._handle is not None and any(
