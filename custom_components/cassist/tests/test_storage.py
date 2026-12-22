@@ -860,6 +860,7 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.path.exists())
         self.core_saves_none()
         handle = await self.file.save(credentials())
+        self.core_saves(handle)
         with patch(WRITE) as write:
             self.assertEqual(await self.file.recover(), storage.Recovery([], None))
             await self.file.told("missing")
@@ -870,10 +871,162 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
             await self.file.recover()
         self.hass.set_state(CoreState.running)
 
+    # Keys that were left without a player
+
+    async def orphan(self, count=1):
+        """Core has removed the players, and nothing of ours was there to run."""
+        handles = [await self.file.save(credentials()) for _ in range(count)]
+        self.core_saves_none()
+        self.file = self.restarted()
+        return handles
+
+    async def test_orphaned_keys_go_with_one_note_in_one_write(self):
+        await self.orphan(2)
+        with patch(WRITE, side_effect=write_utf8_file_atomic) as write:
+            result = await self.file.recover()
+            self.assertEqual(write.call_count, 1)
+            (note,) = result.orphaned
+            self.assertEqual((result.untold, result.again_in), ([], None))
+            for file in (self.file, self.restarted()):  # until told
+                self.assertEqual((await file.recover()).orphaned, [note])
+            self.assertEqual(write.call_count, 1)
+        self.assertNotIn(TOKEN, self.path.read_text(encoding="utf-8"))
+        await self.orphan()  # more of them, before the owner knows of the first
+        self.assertEqual((await self.file.recover()).orphaned, [note])
+        self.assertEqual(self.disk()["pairings"], {})
+        await self.file.told(note)
+        await self.orphan()
+        (other,) = (await self.file.recover()).orphaned
+        self.assertNotEqual(other, note)
+        await self.file.told(note)
+        self.assertEqual((await self.restarted().recover()).orphaned, [other])
+        await self.file.told(other)
+        self.assertEqual(await self.restarted().recover(), storage.Recovery([], None))
+
+    async def test_damaged_keys_are_orphaned_too(self):
+        (handle,) = await self.orphan()
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        data["data"]["pairings"][handle] = TOKEN
+        self.path.write_text(json.dumps(data), encoding="utf-8")
+        self.assertEqual(len((await self.file.recover()).orphaned), 1)
+        self.assertNotIn(TOKEN, self.path.read_text(encoding="utf-8"))
+
+    async def test_keys_stay_while_it_is_unclear(self):
+        (handle,) = await self.orphan()
+        core = self.path.with_name("core.config_entries")
+        none = core.read_text(encoding="utf-8")
+        before = self.path.read_bytes()
+        for name, content in (
+            ("another player", '{"data": {"entries": [{"domain": "cassist", "data": {"pairing": "other"}}]}}'),
+            ("older kind of entry", '{"data": {"entries": [{"domain": "cassist", "data": {}}]}}'),
+            ("not loaded yet", none.replace('"other", "data": {}', f'"cassist", "data": {{"pairing": "{handle}"}}')),
+            ("damaged", "{"), ("missing", None),
+        ):
+            core.unlink(missing_ok=True)
+            if content is not None:
+                core.write_text(content, encoding="utf-8")
+            with self.subTest(name):
+                self.assertEqual((await self.restarted().recover()).orphaned, [])
+                self.assertEqual(self.path.read_bytes(), before)
+        core.write_text(none, encoding="utf-8")
+        self.entries.append("in memory")
+        self.assertEqual((await self.restarted().recover()).orphaned, [])
+        self.assertEqual(self.path.read_bytes(), before)
+
+    async def test_key_named_in_a_damaged_list_of_entries_stays(self):
+        kept, _ = await self.orphan(2)
+        copy = self.path.with_name("core.config_entries.corrupt.2026-12-22T19:38:17+00:00")
+        copy.write_text(f'{{"data": {{"entries": [{{"data": {{"pairing": "{kept}"', encoding="utf-8")
+        with patch.object(storage, "open", side_effect=OSError, create=True):
+            self.assertEqual(storage._lost_handles(str(self.path.with_name("core.config_entries")), {kept}), {kept})
+        self.assertEqual(len((await self.file.recover()).orphaned), 1)
+        self.assertEqual(self.disk()["pairings"].keys(), {kept})
+        with patch(WRITE) as write:
+            await self.file.recover()
+        write.assert_not_called()
+
+    async def test_keys_stay_while_a_window_needs_one(self):
+        (old,) = await self.orphan()
+        attempt = await self.file.begin_attempt(None)
+        new = await self.file.save(credentials(), attempt=attempt)
+        self.assertEqual((await self.file.recover()).orphaned, [])
+        self.assertEqual(self.disk()["pairings"].keys(), {old, new})
+
+    async def test_key_of_an_unfinished_attempt_has_its_own_repair(self):
+        attempt = await self.file.begin_attempt(None)
+        await self.file.save(credentials(), attempt=attempt)
+        self.core_saves_none()
+        self.file = self.restarted()
+        self.assertEqual((await self.file.recover()).orphaned, [])
+        self.assertEqual(self.disk()["pairings"], {})
+        (left,) = await self.file.leftovers(set())
+        self.assertEqual(left.attempt, attempt)
+        self.assertIsNone(self.disk()["attempts"][attempt]["handle"])
+        await self.orphan()  # another key has no attempt to speak for it
+        self.assertEqual(len((await self.file.recover()).orphaned), 1)
+        self.assertEqual(self.disk()["attempts"].keys(), {attempt})
+
+    async def test_two_windows_at_once_leave_one_note(self):
+        await self.orphan()
+        first, second = await asyncio.gather(self.file.recover(), self.file.recover())
+        self.assertEqual(len(first.orphaned), 1)
+        self.assertEqual(first, second)
+
+    async def test_pairing_begun_during_the_clean_up_keeps_its_key(self):
+        await self.orphan()
+        reached, gate, save = asyncio.Event(), asyncio.Event(), self.file._save
+
+        async def slow(data):
+            reached.set()
+            await gate.wait()
+            await save(data)
+
+        async def pair():
+            attempt = await self.file.begin_attempt(None)
+            return await self.file.save(credentials(), attempt=attempt)
+
+        with patch.object(self.file, "_save", slow):
+            cleaning = asyncio.create_task(self.file.recover())
+            async with asyncio.timeout(5):
+                await reached.wait()
+            pairing = asyncio.create_task(pair())
+            await asyncio.sleep(0)
+            gate.set()
+            result, new = await asyncio.gather(cleaning, pairing)
+        self.assertEqual(len(result.orphaned), 1)
+        self.assertEqual(self.disk()["pairings"].keys(), {new})
+
+    async def test_failed_clean_up_loses_neither_key_nor_message(self):
+        await self.orphan()
+        before = self.path.read_bytes()
+        with (
+            patch(WRITE, side_effect=WriteError("synthetic")), self.assertLogs(level="ERROR"),
+            self.assertRaises(StorageFailed),
+        ):
+            await self.file.recover()
+        self.assertEqual(self.path.read_bytes(), before)
+        # Written, but the process ends before it can say so.
+        with patch.object(storage, "_sync_folder", side_effect=[None, StorageFailed]), self.assertRaises(StorageFailed):
+            await self.file.recover()
+        self.assertEqual(self.disk()["pairings"], {})
+        self.assertEqual(len((await self.restarted().recover()).orphaned), 1)
+
+    async def test_cancelled_clean_up_is_finished(self):
+        await self.orphan()
+        cleaning = asyncio.create_task(self.file.recover())
+        await asyncio.sleep(0)
+        cleaning.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await cleaning
+        await self.hass.async_block_till_done()
+        self.assertEqual((self.disk()["pairings"], len(self.disk()["orphaned"])), ({}, 1))
+
     async def test_foreign_shape_is_refused(self):
         self.path.parent.mkdir(exist_ok=True)
         for data in ([], {"pairings": {}}, {"pairings": {}, "attempts": {}},
-                     {"pairings": {}, "attempts": {"a": 1}, "sent": {}}, {"pairings": {}, "attempts": {}, "sent": {"a": "b"}}):
+                     {"pairings": {}, "attempts": {"a": 1}, "sent": {}}, {"pairings": {}, "attempts": {}, "sent": {"a": "b"}},
+                     {"pairings": {}, "attempts": {}, "sent": {}, "orphaned": {}},
+                     {"pairings": {}, "attempts": {}, "sent": {}, "orphaned": [1]}):
             with self.subTest(data=data):
                 self.path.write_text(json.dumps({
                     "version": 1, "minor_version": 1, "key": storage._KEY, "data": data,
