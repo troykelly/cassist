@@ -102,7 +102,12 @@ class WholeCase(unittest.IsolatedAsyncioTestCase):
         return state.state if (state := self.hass.states.get(entity_id)) else None
 
     async def shows(self, status):
-        await self.until(lambda: self.state(STATUS) == status)
+        try:
+            await self.until(lambda: self.state(STATUS) == status)
+        except TimeoutError:
+            entries = [(entry.state, "pairing" in entry.data and entry.data["pairing"] in self.stored()["pairings"])
+                       for entry in self.hass.config_entries.async_entries(DOMAIN)]
+            self.fail(f"{status!r} expected, not {self.state(STATUS)!r}; (entry, has its token): {entries}")
 
     def stored(self):
         path = Path(self.config, ".storage", "cassist.pairings")
