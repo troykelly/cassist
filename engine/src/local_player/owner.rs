@@ -747,19 +747,19 @@ Usually, this computer has got a new address.",
         ),
         "pairing_clock_ahead" => (
             "This computer's clock is far ahead of the time in the saved pairings.",
-            Restart(CLOCK),
+            Retries(CLOCK),
         ),
         "pairing_stored_clock_ahead" => (
             "The time in the saved pairings is far ahead of this computer's clock.",
             Follow(
                 "\
-Correct the date and time. The player then tries again by itself. If it does
-not, restart it. To check, run: cassist-engine player status
-Only if the date and time are right and this message stays, the clock was far
-ahead before, and every device must be paired again: stop the player. In the
-folder that the option --state names, rename the folder \"pairings\" to an
-unused name, such as \"pairings-old\". Change nothing else there. Then start
-the player.",
+This is normal until this computer has set its clock after a start. The player
+tries again by itself. To check, run: cassist-engine player status
+If the date or time is wrong, correct it. Only if both are right and this
+message stays, the clock was far ahead before, and every device must be paired
+again: stop the player. In the folder that the option --state names, rename the
+folder \"pairings\" to an unused name, such as \"pairings-old\". Change nothing
+else there. Then start the player.",
             ),
         ),
         "identity_no_space" | "pairing_save_no_space" => (
