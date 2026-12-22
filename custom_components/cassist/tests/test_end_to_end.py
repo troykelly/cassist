@@ -49,6 +49,9 @@ class WholeCase(unittest.IsolatedAsyncioTestCase):
     """
 
     after_stop = "skipped"  # the fake engine keeps showing what a test published
+    # What an automation may do again after the block. Not Stop, if that is
+    # possible: a fault could let Stop through and still refuse all the rest.
+    allowed_again = "pause"
 
     async def asyncSetUp(self):
         self.config = self.enterContext(tempfile.TemporaryDirectory())
@@ -270,8 +273,8 @@ class EndToEndTest(WholeCase):
             await self.refused("automation_refused", service, person=False)
         await self.call("media_stop")
         await self.shows(self.after_stop)
-        await self.call("media_stop", person=False)
-        self.assertEqual(self.sent(), ["next", "stop", "stop"])
+        await self.call(f"media_{self.allowed_again}", person=False)
+        self.assertEqual(self.sent(), ["next", "stop", self.allowed_again])
 
     async def test_the_quiet_minute_ends_by_itself(self):
         await self.pair()
