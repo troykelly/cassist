@@ -283,8 +283,8 @@ fn code(fixture: &Fixture, address: &str) -> String {
 
 /// `seek_ms` lies far behind what plays until then, also at the stub's speed.
 ///
-/// Steady progress causes no event. But the stub plays at up to ten times real
-/// time, and the position then differs from the expected one about every second.
+/// Steady progress causes no event, so the device learns the position only from the
+/// events of its own commands. That sound comes out is seen from the owner's side.
 fn pair_and_control(mut fixture: Fixture, address: &str, seek_ms: u64) {
     fixture.wait("network control", |fixture| {
         fixture.status()["lan"]["state"] == "running"
@@ -320,25 +320,22 @@ fn pair_and_control(mut fixture: Fixture, address: &str, seek_ms: u64) {
     assert_eq!(titles, ["1 first", "2 second"]);
 
     device.command(&json!({"kind": "play", "id": album["id"]}));
-    device.until("sound", |shown| {
-        shown["state"] == "playing" && shown["track"]["positionMs"].as_u64() > Some(0)
+    device.until("the first track", |shown| {
+        shown["state"] == "playing" && shown["track"]["title"] == "1 first"
     });
-    assert_eq!(device.shown["track"]["title"], "1 first");
     assert_eq!(
         device.shown["queue"],
         json!({"position": 1, "length": 2, "truncated": false})
     );
+    fixture.wait("sound", |fixture| fixture.position() > 0);
+    let begun = fixture.position();
+    fixture.wait("progress", |fixture| fixture.position() > begun);
     assert!(fixture.heard_frames() > 0);
-    let begun = device.position();
-    device.until("progress", |shown| {
-        shown["track"]["positionMs"].as_u64() > Some(begun)
-    });
-    let playing = device.position();
 
     device.command(&json!({"kind": "pause"}));
     device.until("a pause", |shown| shown["state"] == "paused");
     let paused = device.position();
-    assert!(playing <= paused && paused < seek_ms, "{playing} {paused}");
+    assert!(begun < paused && paused < seek_ms, "{begun} {paused}");
     assert_eq!(fixture.status()["state"], "paused");
 
     let instance = device.shown["track"]["trackInstance"].clone();
@@ -349,9 +346,13 @@ fn pair_and_control(mut fixture: Fixture, address: &str, seek_ms: u64) {
     });
     assert_eq!(device.shown["state"], "paused");
     device.command(&json!({"kind": "resume"}));
-    device.until("sound after the seek", |shown| {
-        shown["state"] == "playing" && shown["track"]["positionMs"].as_u64() > Some(seek_ms)
+    device.until("a resume", |shown| shown["state"] == "playing");
+    fixture.wait("sound after the seek", |fixture| {
+        fixture.position() > seek_ms
     });
+    device.command(&json!({"kind": "pause"}));
+    device.until("a second pause", |shown| shown["state"] == "paused");
+    assert!(device.position() > seek_ms);
     assert_eq!(device.shown["track"]["trackInstance"], instance);
 
     device.command(&json!({"kind": "next"}));
