@@ -6,9 +6,15 @@ not captures of Home Assistant. All names, addresses and titles are invented.
 
 It rests on the [local player](../../local-player.md) and on the local player
 contract, `api/app-wire/local-player.md`, read at commit `46c4232` of the branch
-`ship/cassist/player-contract`. Two reviews of the first version (`fc4f528`)
-asked for changes. In the second round the usability review passed, and the visual review
-left one point, which has not been looked at again yet. See [review points](#review-points).
+`ship/cassist/player-contract`. Gate 1 passed at commit
+`5de9a78a`: usability 8.5 and visual design 9 of 10. See [review points](#review-points).
+The reviewers worked in fresh contexts but came from the same vendor as the author. This was
+**not** a cross-vendor review.
+
+Still to be checked in a real Home Assistant: how the screens really look, a screen
+reader, and the texts [without a board](#texts-without-a-board) at phone width.
+`config.abort.no_player_again` and `issues.pairing_uncertain_again` were added after the
+review, so nobody has reviewed them.
 
 ## Boards
 
@@ -62,8 +68,9 @@ and an installed Chromium, and downloads nothing.
 - Closing the window can leave a pairing behind. A repair then says what to check. It must
   also appear after a restart, so Home Assistant saves a mark before it sends the code.
   The repair can be much newer than the pairing, so the text never uses its age.
-- An uncertain pairing has two texts: one for adding the player, and one that leads back
-  to Reconfigure when a player that is already set up is paired again.
+- Three texts exist twice: pairing uncertain, no music player, and the repair for a leftover
+  pairing. The ones that end in `_again` are for a player that is already set up. They lead
+  back to Reconfigure and not to adding Cassist again.
 - A view-only player offers no buttons, so Home Assistant itself refuses most actions with
   its own words. Our text appears only if the right changes at that moment. It leads to
   Reconfigure, which keeps the entity.
@@ -173,6 +180,22 @@ available while the player is not, because that is when people need it.
 - Before a client may reconnect by itself, the older wording that the contract lists
   must change. Until then there is no "Reconnecting".
 
+## Texts without a board
+
+These texts have not been seen at phone width:
+
+- The three texts for pairing a player again: `config.abort.pairing_uncertain_again`,
+  `config.abort.no_player_again` and `issues.pairing_uncertain_again`.
+- Pairing: `config.error.invalid_code`, `config.abort.update_needed`,
+  `issues.not_confirmed.title`, `issues.not_confirmed.fix_flow.error.no_answer`,
+  `issues.pairing_uncertain.title` and `issues.approval_ending.fix_flow.abort.pair_again`.
+- Status: `not_confirmed` and every `failed_*` except `failed_storage`.
+- Details: every reason for a skipped file except `damaged`, and "Yes" for a folder that is
+  too long.
+- Messages under `exceptions`: all except `command_unconfirmed`, `still_checking`,
+  `automation_refused`, `automation_cannot_choose`, `item_gone`, `folder_cut`,
+  `browse_gone` and `browse_slow`.
+
 ## What the engine must provide
 
 The texts name these commands and rely on what they do. A change to one of them needs a
@@ -251,7 +274,8 @@ tests with a screen reader, a keyboard, real fonts, and Home Assistant itself.
 
 ## Review points
 
-The second round gave 8.5 of 10 twice. One point was left, U11, and is fixed here.
+The second round gave 8.5 of 10 twice and left one point, U11. It was fixed in `5de9a78a`,
+which passed.
 
 Both reviews gave the first version 6.5 of 10 and failed it.
 
@@ -347,6 +371,7 @@ For translators:
 | `config.abort.reauth_successful` | Paired again. The player's page in Home Assistant shows when the new approval ends. |  |
 | `config.abort.reconfigure_successful` | Same as `config.abort.reauth_successful` |  |
 | `config.abort.pairing_uncertain_again` | The player's answer was lost, so pairing may have worked or not. On the music computer:<br><br>1. Run this to see the pairings, newest first:<br>   `{paired_command}`<br>2. If the first one was made just now, remove it with its ID from the list. For ID 3, run:<br>   `{unpair_command} 3`<br>3. Run this to get a new code:<br>   `{pair_command}`<br>   Then go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reconfigure**. | Used when a player that is already set up is paired again. The bold path uses Home Assistant menu names. |
+| `config.abort.no_player_again` | Pairing worked, but it gives no access to a music player. On the music computer:<br><br>1. Run this to see the pairings, newest first:<br>   `{paired_command}`<br>2. Remove the newest one with its ID from the list. For ID 3, run:<br>   `{unpair_command} 3`<br>3. Run this to get a new code:<br>   `{pair_command}`<br>   Then go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reconfigure**. | Used when a player that is already set up is paired again. The bold path uses Home Assistant menu names. |
 | `config.create_entry.default` | Paired. Approval usually lasts 30 days. The player's page in Home Assistant shows when it ends, and you get a reminder 7 days before. |  |
 | `issues.approval_ending.title` | Approval for {name} ends soon |  |
 | `issues.approval_ending.fix_flow.step.confirm.title` | Renew the approval |  |
@@ -365,6 +390,10 @@ For translators:
 | `issues.pairing_uncertain.fix_flow.step.confirm.submit` | Done | Button. Means “I have checked”. |
 | `issues.update_needed.title` | {name} needs an update |  |
 | `issues.update_needed.description` | This version of Cassist is too old to use with Home Assistant. Update Cassist on the music computer. Then go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reload**. |  |
+| `issues.pairing_uncertain_again.title` | A Cassist pairing may be left on the player |  |
+| `issues.pairing_uncertain_again.fix_flow.step.confirm.title` | Check for a leftover pairing |  |
+| `issues.pairing_uncertain_again.fix_flow.step.confirm.description` | Pairing {name} again was not finished, so the player may have a pairing that nobody uses. On the music computer:<br><br>1. Run this to see the pairings, newest first:<br>   `{paired_command}`<br>2. If a pairing was made when you tried to pair again, remove it with its ID from the list. For ID 3, run:<br>   `{unpair_command} 3`<br>3. When it is removed, or if there is none, select **Done**.<br><br>To pair again, go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reconfigure**. | Used when a player that is already set up is paired again. Do not say when the repair appeared: after a restart it can be much newer than the pairing. The ID is a number, 3 is an example. |
+| `issues.pairing_uncertain_again.fix_flow.step.confirm.submit` | Done |  |
 | `device.player.name` | Cassist player | “Cassist” is a name. Do not translate it. |
 | `entity.media_player.player.state_attributes.queue_position.name` | Folder: track number | Home Assistant sorts these labels by the alphabet. Start all three with the same word, so that they stay together. |
 | `entity.media_player.player.state_attributes.queue_length.name` | Folder: tracks in all | Home Assistant sorts these labels by the alphabet. Start all three with the same word, so that they stay together. |

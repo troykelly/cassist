@@ -38,5 +38,7 @@
   "exceptions.automation_cannot_choose.message": "“Browse media” is a Home Assistant button. Use its official translation.",
   "config.abort.pairing_uncertain_again": "Used when a player that is already set up is paired again. The bold path uses Home Assistant menu names.",
   "config.abort.no_player": "As for pairing_uncertain.",
-  "entity.sensor.status.state.failed_program": "ffmpeg and aplay are names of programs."
+  "entity.sensor.status.state.failed_program": "ffmpeg and aplay are names of programs.",
+  "config.abort.no_player_again": "Used when a player that is already set up is paired again. The bold path uses Home Assistant menu names.",
+  "issues.pairing_uncertain_again.fix_flow.step.confirm.description": "Used when a player that is already set up is paired again. Do not say when the repair appeared: after a restart it can be much newer than the pairing. The ID is a number, 3 is an example."
 }

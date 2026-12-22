@@ -168,7 +168,7 @@ export const boards = {
   { h: 'Failed', c: 'p d', b: card({ title: '07 Night ferry' }) + diag('failed_storage'), n: 'The title stays, so people see which file it was. The Status line gives the reason. To go on: three dots, Browse media.' },
   { h: 'Some files skipped', c: 'p', b: card({ title: '09 Low tide', ctl: 'pause', len: 1, at: 12 }) + diag('skipped'), n: 'Music goes on. Details are in 12B.' },
   { h: 'Reconnecting', c: 'p d', b: card({ off: true }) + diag('reconnecting'), n: 'The title is cleared because it may be out of date. Home Assistant retries after 2 to 3 seconds, then more slowly, in the end about once a minute.' },
-  { h: 'Unavailable, opened', c: 'p scrim', b: more({ state: 'Unavailable' }), n: 'Home Assistant’s own view and word.' },
+  { h: 'Unavailable, opened', c: 'p scrim', b: more({ state: 'Unavailable' }), n: 'Home Assistant’s own view and word, on a screen up to 750 px high. On a higher one the box is larger.' },
   { h: 'Access ended', c: 'p d', b: card({ off: true }) + diag('pair_again'), n: 'The day after 21 January 2027. No more retries. Home Assistant asks for pairing in Repairs, see 03D.' },
   { h: 'Player needs an update', c: 'p', b: card({ off: true }) + diag('update_needed'), n: 'Found when Home Assistant connects. No more retries.' },
   { h: 'The same, opened from Repairs', c: 'p scrim d', b: dialog('Repair' + SUB, `<div class="c"><h3 style="margin:0 0 10px;font-weight:500">${t('issues.update_needed.title')}</h3>${md('issues.update_needed.description')}</div>`, '<button class="bt pl">Ignore</button>', false), n: 'Home Assistant adds Ignore.' },
