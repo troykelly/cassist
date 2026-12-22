@@ -117,6 +117,7 @@ class Manager:
 
     def __init__(self, test):
         self.state, self.root, self.unit, self.link = test.state, test.root, test.unit, test.link
+        self.socket = self.unit.with_name(private_install.SOCKET)
 
     def text(self, name, default=''):
         try:
@@ -153,9 +154,10 @@ class Manager:
         return 0, self.text('manager'), ''
 
     def daemon_reload(self):
-        (self.state / 'loaded').unlink(missing_ok=True)
-        if self.unit.exists():
-            shutil.copy(self.unit, self.state / 'loaded')
+        for unit, loaded in ((self.unit, 'loaded'), (self.socket, 'socket-loaded')):
+            (self.state / loaded).unlink(missing_ok=True)
+            if unit.exists():
+                shutil.copy(unit, self.state / loaded)
 
     def enable(self, _unit):
         if not self.unit.exists():
@@ -164,8 +166,11 @@ class Manager:
         self.link.unlink(missing_ok=True)
         self.link.symlink_to(self.unit)
 
-    def stop(self, _unit):
-        if not (self.state / 'stuck').exists():
+    def stop(self, unit):
+        if unit == private_install.SOCKET:
+            if not (self.state / 'stuck-socket').exists():
+                (self.state / 'socket-active').unlink(missing_ok=True)
+        elif not (self.state / 'stuck').exists():
             (self.state / 'active').unlink(missing_ok=True)
 
     def reset_failed(self, _unit):
@@ -184,8 +189,20 @@ class Manager:
         if not os.access(self.root / 'current/cassist-engine', os.X_OK):
             return 1, '', 'cannot execute'
         (self.state / 'active').touch()
+        if (self.state / 'socket-loaded').exists():  # Wants=: if it fails, the player starts all the same.
+            if not (self.state / 'fail-socket').exists():
+                (self.state / 'socket-active').touch()
+
+    def show_socket(self):
+        fragment = self.text('socket-fragment') or (str(self.socket) if (self.state / 'socket-loaded').exists() else '')
+        return 0, ''.join(f'{name}={value}\n' for name, value in {
+            'DropInPaths': self.text('socket-drop-ins'), 'LoadState': 'loaded' if fragment else 'not-found',
+            'FragmentPath': fragment,
+            'ActiveState': 'active' if (self.state / 'socket-active').exists() else 'inactive'}.items()), ''
 
     def show(self, _option, first, *_rest):
+        if _rest and _rest[-1] == private_install.SOCKET:
+            return self.show_socket()
         if first == 'NoNewPrivileges':
             return 0, self.text('in-force'), ''
         if first == 'ExecStartPre':
@@ -898,6 +915,142 @@ class PrivateInstallTest(unittest.TestCase):
                     self.assertEqual(self.installer().load()['active']['lan'], {**self.LAN, **change})
         self.edit_record(active={**active, 'lan': {**self.LAN, 'future': 1}})
         self.refuse('was written by a newer version', lambda: self.installer().status())
+
+    def with_lan(self):
+        """An install with network control. Nothing turns it on yet, so the record is edited."""
+        self.install()
+        self.upgrade_to('two')
+        folder = self.home / '.local/state/cassist-player'
+        folder.mkdir(parents=True)
+        (folder / 'key').write_text('key')
+        lan = {**self.LAN, 'state': str(folder)}
+        self.edit_record(active={**self.record()['active'], 'lan': lan})
+        self.install()
+        if not (self.top / 'with lan').exists():
+            self.save_world('with lan')
+        self.socket = self.unit.with_name(private_install.SOCKET)
+        return folder, lan
+
+    def test_the_socket_belongs_to_the_install(self):
+        folder, lan = self.with_lan()
+        text = self.socket.read_text()
+        self.assertEqual(text, private_install.socket_text(self.root, lan))
+        self.assertTrue(text.startswith(private_install.unit_header(self.root)))
+        for line in ('PartOf=cassist-player.service', 'ListenStream=192.168.1.20:8443', 'FreeBind=yes', 'Accept=no',
+                     'FileDescriptorName=cassist-lan'):
+            self.assertIn(line, text.splitlines())
+        self.assertNotIn('[Install]', text)
+        self.assertIn('ListenStream=[fd12::5]:8443', private_install.socket_text(
+            self.root, {**lan, 'address': 'fd12::5'}).splitlines())
+        service = self.unit.read_text().splitlines()
+        self.assertIn(f'Wants={private_install.SOCKET}', service)
+        self.assertEqual([line for line in service if line.startswith('ReadWritePaths')],
+                         [f'ReadWritePaths={quote(f"-{folder}")}'])
+        words = command_words(self.unit.read_text())
+        self.assertEqual(words[-4:], ['--state', str(folder), '--lan-listener', 'systemd'])
+        self.healthy_output()
+        self.assertIn('Nothing to do', '\n'.join(self.install().output))
+        for harm in (lambda: self.socket.write_text(text + '# edited\n'), self.socket.unlink):
+            harm()
+            self.assertIn('was changed since it was installed', self.status_output())
+            self.install()
+            self.assertEqual(self.socket.read_text(), text)
+        (self.state / 'socket-drop-ins').write_text('/x/extra.conf')
+        self.assertIn('change the port for network control: /x/extra.conf', '\n'.join(self.healthy_output()))
+
+    def test_without_network_control_there_is_no_socket(self):
+        self.install()
+        self.assertFalse(self.unit.with_name(private_install.SOCKET).exists())
+        self.assertNotRegex(self.unit.read_text(), r'cassist-player\.socket|--state|ReadWritePaths')
+
+    def test_going_back_to_a_version_without_it_closes_the_port(self):
+        folder, _ = self.with_lan()
+        self.assertTrue((self.state / 'socket-active').exists())
+        self.installer().rollback()  # The earlier version was installed without network control.
+        self.assertFalse(self.socket.exists() or (self.state / 'socket-active').exists())
+        self.assertNotIn('--state', self.unit.read_text())
+        self.assertEqual((folder / 'key').read_text(), 'key')
+        self.installer().rollback()
+        self.assertTrue(self.socket.exists() and (self.state / 'socket-active').exists())
+        self.healthy_output()
+
+    def test_a_socket_that_fails_does_not_stop_the_music(self):
+        self.with_lan()
+        (self.state / 'fail-socket').touch()
+        (self.state / 'socket-active').unlink()
+        self.assertTrue(self.installer().status())
+        self.assertNotIn('Nothing to do', '\n'.join(self.install().output))  # It tries to open the port again.
+        self.assertTrue((self.state / 'active').exists())
+
+    def test_uninstall_stops_the_socket_first_and_keeps_the_key(self):
+        folder, _ = self.with_lan()
+        (self.state / 'calls').unlink()
+        output = self.uninstall_output()
+        stops = [line.split()[2] for line in (self.state / 'calls').read_text().splitlines() if ' stop ' in line]
+        self.assertEqual(stops[:2], [private_install.SOCKET, UNIT])
+        self.assertIn(f'Kept {folder}: it holds the key and the paired devices', output)
+        self.assertEqual((folder / 'key').read_text(), 'key')
+        self.assertFalse(self.socket.exists() or self.unit.exists() or self.root.exists())
+        self.load_world('with lan')
+        (self.state / 'stuck-socket').touch()
+        with self.assertRaisesRegex(Failed, 'port for network control may still be open'):
+            self.installer().uninstall()
+        self.assertTrue(self.unit.exists() and self.socket.exists())
+        (self.state / 'stuck-socket').unlink()
+        self.installer().uninstall()
+        self.assertFalse(self.socket.exists())
+
+    def test_interrupted_changes_with_a_socket(self):
+        folder, _ = self.with_lan()
+
+        def kept():
+            self.assertEqual((folder / 'key').read_text(), 'key')
+
+        def gone():
+            kept()
+            self.assertFalse(self.root.exists() or self.unit.exists() or self.socket.exists())
+            self.assertFalse((self.state / 'active').exists() or (self.state / 'socket-active').exists())
+        self.each_step('with lan', lambda tool: tool.uninstall(), gone, kept)
+
+        def back(tool):
+            if self.record()['active']['commit'] == self.commits['two']:
+                tool.rollback()
+
+        def went_back():
+            kept()
+            self.assert_running('one', 'two')
+            self.assertFalse(self.socket.exists() or (self.state / 'socket-active').exists())
+        self.each_step('with lan', back, went_back, kept)
+
+    def test_a_foreign_socket_is_never_touched(self):
+        self.with_lan()
+        foreign = '[Socket]\nListenStream=1234\n'
+        self.socket.write_text(foreign)
+        for call in (self.install, lambda: self.installer().rollback(), lambda: self.installer().uninstall()):
+            self.refuse('cassist-player.socket already exists and was not created', call)
+        self.assertEqual(self.socket.read_text(), foreign)
+        self.load_world('with lan')
+        (self.state / 'socket-fragment').write_text(f'/etc/systemd/user/{private_install.SOCKET}')
+        self.refuse('already has cassist-player.socket from /etc', self.install)
+        self.refuse('already has cassist-player.socket from /etc', lambda: self.installer().uninstall())
+        # Another install folder's socket, or a running one without a file and without our service.
+        self.load_world('with lan')
+        self.socket.write_text(private_install.socket_text(self.world / 'other', self.record()['active']['lan']))
+        self.refuse('cassist-player.socket belongs to the install in', lambda: self.installer().uninstall())
+        self.load_world('fresh')
+        (self.state / 'socket-active').touch()
+        self.refuse('has a cassist-player.socket that this tool cannot identify', self.install)
+
+    def test_a_socket_left_alone_is_reported_and_removed(self):
+        self.with_lan()
+        shutil.rmtree(self.root)
+        for path in (self.unit, self.link):
+            path.unlink()
+        for name in ('loaded', 'active', 'socket-loaded', 'socket-active'):
+            (self.state / name).unlink()
+        self.assertIn('a service is still there', self.status_output())
+        self.installer().uninstall()
+        self.assertFalse(self.socket.exists())
 
     def test_an_install_from_before_network_control_has_it_off(self):
         self.install()
@@ -3233,7 +3386,7 @@ START = '''
 import os, socket, subprocess, sys
 here, home, run = sys.argv[1], os.environ["HOME"], os.environ["XDG_RUNTIME_DIR"]
 root = home + "/.local/share/cassist-private-player"
-for path in (root, home + "/Music", run + "/pulse"):
+for path in (root, home + "/Music", home + "/state", run + "/pulse"):
     os.makedirs(path)
 os.chmod(run, 0o700)
 os.chmod(run + "/pulse", 0o755)
@@ -3404,8 +3557,9 @@ class RealProtectionTest(unittest.TestCase):
         for name, value in settings:
             if name in same:
                 lines.append(f'{same[name]}={value}')
-            elif name == 'ReadOnlyPaths':
-                lines += [f'read-only-paths={word}' for word in shlex.split(value.replace('%%', '%'))]
+            elif name in ('ReadOnlyPaths', 'ReadWritePaths'):
+                kind = 'read-only-paths' if name == 'ReadOnlyPaths' else 'read-write-paths'
+                lines += [f'{kind}={word}' for word in shlex.split(value.replace('%%', '%'))]
             elif name in ('TemporaryFileSystem', 'BindPaths', 'BindReadOnlyPaths'):
                 value = value.replace('%t', f'/run/user/{os.getuid()}')
                 kind = {'BindPaths': 'bind-path', 'BindReadOnlyPaths': 'bind-read-only-path'}.get(name)
@@ -3421,12 +3575,13 @@ class RealProtectionTest(unittest.TestCase):
         numbers = {self.seccomp.seccomp_syscall_resolve_name(call.encode()) for call in allowed} - {-1}
         return [*lines, 'syscall-allow-list=yes', *(f'syscall-filter={number} -1' for number in sorted(numbers))]
 
-    def start(self, *words, change=lambda settings: settings, network=True, times=1, sound='any', watch=''):
+    def start(self, *words, change=lambda settings: settings, network=True, times=1, sound='any', watch='', lan=False):
         """Run the unit's own command with other words in place of the player. Returns the last exit code and output."""
         home, run = '/home/player', f'/run/user/{os.getuid()}'
         root = Path(home, '.local/share/cassist-private-player')
         entry = {'commit': 'a' * 40, 'library': f'{home}/Music', 'mount': '', 'device': 'default',
-                 'sound': sound, 'lan': None, 'ffmpeg': '/bin/true', 'aplay': '/bin/true'}
+                 'sound': sound, 'ffmpeg': '/bin/true', 'aplay': '/bin/true'}
+        entry['lan'] = {'address': '192.168.1.20', 'port': 8443, 'state': f'{home}/state'} if lan else None
         engine = root / 'current/cassist-engine'
         text = unit_text(engine, entry)
         settings = [item[1:] for item in private_install.unit_settings(text) if item[0] == '[Service]']
@@ -3505,6 +3660,11 @@ class RealProtectionTest(unittest.TestCase):
         probe = (sys.executable, '-I', '-S', '-c', private_install.PROBE)
         self.assertEqual(self.start(*probe, str(os.stat('/proc/self/ns/net').st_ino))[0], 0)
         self.assertNotEqual(int(inside), os.stat('/proc/self/ns/net').st_ino)
+
+    def test_only_the_state_folder_is_writable_with_network_control(self):
+        code, output = self.start('/bin/sh', '-c', 'for f in "$HOME/state" "$HOME" "$HOME/Music" "$HOME/.local/share"; do '
+                                  '[ -w "$f" ] && echo "${f#$HOME}"; done; true', lan=True)
+        self.assertEqual((code, output), (0, '/state\n'))
 
     def test_what_the_service_can_do(self):
         code, output = self.start(sys.executable, '-I', '-S', '-c', INSIDE)

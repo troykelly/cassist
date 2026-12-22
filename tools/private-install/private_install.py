@@ -31,6 +31,7 @@ import time
 from typing import NamedTuple
 
 UNIT = 'cassist-player.service'
+SOCKET = 'cassist-player.socket'  # Only with network control. The service pulls it in.
 OLDEST_SYSTEMD = 252  # Older ones do not promise this protection to user services.
 RUNTIME = 'cassist'  # The player's folder below XDG_RUNTIME_DIR.
 UNIT_HEADER = '# Created by cassist tools/private-install. Changes here are overwritten.\n'
@@ -326,17 +327,42 @@ def drive_lines(entry, specifiers=True):
             else [])
 
 
+def socket_text(root, lan):
+    """The unit in which systemd opens the port for the player, which may not open one itself."""
+    address = f'[{lan["address"]}]' if ':' in lan['address'] else lan['address']
+    # No [Install] section: enabled by itself, the port would be open while the player
+    # is off, and a connection would start the player. FreeBind lets it start before the
+    # address is there, so nothing waits for the network.
+    return unit_header(root) + f'''[Unit]
+Description=Cassist local player: network control (private install)
+PartOf={UNIT}
+
+[Socket]
+ListenStream={address}:{lan["port"]}
+FreeBind=yes
+Accept=no
+Backlog=32
+FileDescriptorName=cassist-lan
+'''
+
+
 def unit_text(binary, entry):
     words = [START, *check_words(binary.parents[1], entry)[1:], str(binary), 'player', 'serve']
     for name in SETTINGS:
         words += ['--' + name, entry[name]]
+    lan = entry['lan']
+    if lan:
+        words += ['--state', lan['state'], '--lan-listener', 'systemd']
     # The library is listed too, in case neither ProtectSystem nor ProtectHome covers it;
     # '-' lets the check report a missing one. None covers a filesystem that is mounted
     # after the start. A sound server's socket must be there first to be seen.
     library = quote('-' + entry['library'])
     command = ':/bin/sh -c ' + ' '.join(map(quote, words))
-    sandbox = '\n'.join((*SANDBOX, *SOUND[entry['sound']][0], *drive_lines(entry)))
+    sandbox = '\n'.join((*SANDBOX, *SOUND[entry['sound']][0], *drive_lines(entry),
+                         *([f'ReadWritePaths={quote("-" + lan["state"])}'] if lan else [])))
     after = '' if entry['sound'] == 'direct' else 'After=pipewire.socket pipewire-pulse.socket pulseaudio.socket\n'
+    if lan:  # Only wanted: without the socket the player still starts and plays.
+        after += f'Wants={SOCKET}\nAfter={SOCKET}\n'
     # A late drive or sound card is retried slowly, forever: no start limit.
     # systemd must never delete the runtime folder: a player started by hand uses
     # the same one, and anything else in it is not ours.
@@ -547,6 +573,10 @@ class Installer:
         self.held = {}
         self.given_up = None
 
+    @property
+    def socket(self):
+        return self.unit.with_name(SOCKET)
+
     def base(self, variable, fallback):
         value = self.env.get(variable, '')
         # The XDG specification says to ignore relative values.
@@ -614,10 +644,13 @@ class Installer:
             raise Failed(f'systemctl --user {" ".join(args)} failed: {err.strip()[-500:]}')
 
     def service(self):
+        return self.describe(UNIT)
+
+    def describe(self, unit):
         names = ('LoadState', 'ActiveState', 'MainPID', 'NeedDaemonReload', 'FragmentPath', 'ControlGroup',
                  'ExecMainCode', 'ExecMainStatus',
                  'DropInPaths')
-        code, out, _ = self.systemctl('show', *(word for name in names for word in ('-p', name)), UNIT, timeout=10)
+        code, out, _ = self.systemctl('show', *(word for name in names for word in ('-p', name)), unit, timeout=10)
         return dict(line.split('=', 1) for line in out.splitlines() if '=' in line) if code == 0 else {}
 
     def git(self, *args):
@@ -924,12 +957,12 @@ class Installer:
         if not isinstance(owner, str):
             raise Refused(f'{shown(str(unit))} already exists and was not created by this tool. '
                           'Move it away first if you do not need it.')
-        self.same_root(owner, 'The service file')
+        self.same_root(owner, f'The service file {unit.name}')
         return True
 
     def same_root(self, owner, what):
         if not valid_path(owner) or real(owner) != real(self.root):
-            raise Refused(f'{what} {UNIT} belongs to the install in {shown(owner)}, not to '
+            raise Refused(f'{what} belongs to the install in {shown(owner)}, not to '
                           f'{shown(str(self.root))}. Run this again with the XDG_DATA_HOME used to install it.')
 
     def refuse_mounts(self):
@@ -959,7 +992,7 @@ class Installer:
             if not program.endswith(f'/current/{BINARY}'):
                 raise Refused(f'The {UNIT} loaded in systemd runs {shown(program)}, which is not this install. '
                               + self.drop_ins(service)[0])
-            self.same_root(program[:-len(f'/current/{BINARY}')], 'The loaded service')
+            self.same_root(program[:-len(f'/current/{BINARY}')], f'The loaded service {UNIT}')
         elif service['LoadState'] == 'masked' or service['ActiveState'] not in ('inactive', 'failed'):
             if not fragment or real(fragment) == real(self.unit):
                 raise Refused(f'systemd has a {service["LoadState"]} {UNIT} that this tool cannot identify as its '
@@ -967,7 +1000,23 @@ class Installer:
         if (fragment and real(fragment) not in map(real, (self.unit, *units))
                 and not (removing and program)):  # The program was just shown to be ours.
             raise Refused(f'systemd already has {UNIT} from {shown(fragment)}, which this tool did not create.')
+        self.guard_socket(units, bool(program))
         return units
+
+    def guard_socket(self, units, service_is_ours):
+        """The same for the socket, which would start our service and hand it connections."""
+        socket = self.describe(SOCKET)
+        if 'LoadState' not in socket or 'ActiveState' not in socket:
+            raise NoAnswer(f'Your systemd user manager did not describe {SOCKET}. Try again.')
+        fragment = socket.get('FragmentPath')
+        if fragment and real(fragment) in map(real, units):
+            return
+        if fragment and real(fragment) != real(self.socket):
+            raise Refused(f'systemd already has {SOCKET} from {shown(fragment)}, which this tool did not create.')
+        # Its file has gone, or it never had one. Only beside our own service is it ours.
+        if socket['ActiveState'] not in ('inactive', 'failed') and not (fragment and service_is_ours):
+            raise Refused(f'systemd has a {SOCKET} that this tool cannot identify as its own. '
+                          f'If it is yours, check it with: systemctl --user status {SOCKET}')
 
     def loaded_program(self):
         """The program that the loaded service runs, or None if it has none.
@@ -1004,10 +1053,11 @@ class Installer:
     def unit_files(self, more=()):
         """Our unit files that exist. Refuses any foreign file or link at the places checked."""
         found = {}
-        for place in (self.unit, self.default_unit, *more):
-            self.links(place)
-            if self.ours(place):
-                found.setdefault(real(place), place)
+        for service in (self.unit, self.default_unit, *more):
+            for place in (service, service.with_name(SOCKET)):
+                self.links(place)
+                if self.ours(place):
+                    found.setdefault(real(place), place)
         return list(found.values())
 
     def unit_path(self):
@@ -1031,8 +1081,9 @@ class Installer:
     def drop_ins(self, service=None):
         """What to say about other files that change our unit, and '', 'unsure' or 'removed' for its protection."""
         paths = (self.service() if service is None else service).get('DropInPaths', '').split()
+        about_socket = self.socket_drop_ins()
         if not paths:
-            return '', ''
+            return about_socket, 'unsure' if about_socket else ''
         text = f'Other files change this service: {shown(" ".join(paths))}. '
         relied_on = (*RELIED_ON, 'SystemCallFilter')
         code, out, _ = self.systemctl('show', *(word for name in relied_on for word in ('-p', name)), UNIT, '--all',
@@ -1071,7 +1122,14 @@ class Installer:
                      'Check that you want them. ')
         if not removed and not unsure:
             text += 'All of their settings are known not to weaken its protection.'
-        return text.strip(), 'removed' if removed else 'unsure' if unsure else ''
+        return (f'{text.strip()} {about_socket}'.strip(),
+                'removed' if removed else 'unsure' if unsure or about_socket else '')
+
+    def socket_drop_ins(self):
+        """What to say about other files that change our socket. The player itself refuses a public address."""
+        paths = self.describe(SOCKET).get('DropInPaths', '').split() if os.path.lexists(self.socket) else []
+        return (f'Other files change the port for network control: {shown(" ".join(paths))}. Check that you want them.'
+                if paths else '')
 
     def refuse_drop_ins(self, outcome):
         """Files that take protection away also keep the player from starting, so stop before any change."""
@@ -1755,7 +1813,14 @@ class Installer:
         text = unit_text(self.current / BINARY, entry).encode()
         # First, so that no failure can leave an older process running unnoticed.
         self.save(unit_digest=RESTART_DUE)
+        if entry['lan']:
+            self.write(self.socket, socket_text(self.root, entry['lan']).encode())
         self.write(self.unit, text)
+        if not entry['lan']:
+            self.stop_socket()
+            self.step('remove socket')
+            if self.ours(self.socket) and self.unlink(self.socket):
+                sync_directory(self.socket.parent)
         self.manage('daemon-reload')
         self.guard()  # systemd must now have loaded this file, not another one.
         if strict:  # Before a first install, systemd did not say which files change the service.
@@ -1772,6 +1837,11 @@ class Installer:
             raise Failed(f'The service could not start: {failure}.' if failure else str(error)) from error
         self.step('check health')
 
+    def units_digest(self):
+        """One digest for our unit files. Without a socket it is that of the service file, as ever."""
+        socket = self.socket.read_bytes() if self.socket.exists() else b''
+        return hashlib.sha256(self.unit.read_bytes() + (b'\0' + socket if socket else b'')).hexdigest()
+
     def as_written(self, entry):
         """Whether the files on disk are exactly what this tool writes for entry."""
         try:
@@ -1779,7 +1849,9 @@ class Installer:
             # The same folder may have been given under another name; ours() checks it.
             root = Path(json.loads(text.split(b'\n')[1].partition(b': ')[2]))
             return (self.intact(entry['commit']) and os.readlink(self.current) == f'versions/{entry["commit"]}'
-                    and text == unit_text(root / 'current' / BINARY, entry).encode())
+                    and text == unit_text(root / 'current' / BINARY, entry).encode()
+                    and (self.socket.read_bytes() == socket_text(root, entry['lan']).encode() if entry['lan'] else
+                         not os.path.lexists(self.socket)))
         except (OSError, ValueError, IndexError, TypeError):
             return False
 
@@ -1792,7 +1864,7 @@ class Installer:
             if os.readlink(self.current) != f'versions/{state["active"]["commit"]}':
                 return True
             if state['unit_digest']:
-                return digest(self.unit) != state['unit_digest']
+                return self.units_digest() != state['unit_digest']
         except OSError:
             return True
         return False if self.as_written(state['active']) else None
@@ -1809,7 +1881,8 @@ class Installer:
         for folder in self.unit_path():
             if folder.name.startswith(('generator', 'transient')):
                 continue  # systemd rewrites these by itself.
-            for name in (UNIT, 'cassist-.service', 'service'):
+            for name in (UNIT, 'cassist-.service', 'service', *(
+                    (SOCKET, 'cassist-.socket', 'socket') if os.path.lexists(self.socket) else ())):
                 try:
                     if (folder / f'{name}.d').stat().st_mtime > started + 1:  # Known to about 0.01 s.
                         return True
@@ -1904,21 +1977,23 @@ class Installer:
                 and not self.started_before_a_change() and not self.stale_sound(entry)
                 and not self.running_weakness()
                 and self.service().get('NeedDaemonReload') == 'no'
+                and (not entry['lan'] or self.describe(SOCKET).get('ActiveState') == 'active')
                 and self.systemctl('is-enabled', UNIT)[0] == 0 and not self.healthy(entry, fresh=False))
 
     def remove_service(self):
         units = self.guard(removing=True)
         self.step('systemctl stop')
+        self.stop_socket()  # First, or a connection could start the player again.
         self.systemctl('stop', UNIT, timeout=120)
         self.confirm_stopped()
         # Links and files are removed here, not with systemctl disable, which fails
         # when the file has gone or systemd no longer looks in its folder.
         self.remove_links(units)
         self.step('remove unit')
-        for unit in {real(path): path for path in (self.unit, self.default_unit, *units)}.values():
+        for unit in {real(path): path for path in self.places(units)}.values():
             # The folder may be new, or its files replaced, since the first check.
             self.hold(unit.parent)
-            self.remove_unfinished(unit.with_name(f'.{UNIT}.tmp'))
+            self.remove_unfinished(unit.with_name(f'.{unit.name}.tmp'))
             if self.ours(unit) and self.unlink(unit):
                 sync_directory(unit.parent)
         self.manage('daemon-reload')
@@ -1929,6 +2004,19 @@ class Installer:
         self.unlink(self.root / '.current.tmp')
         if self.current.is_symlink():
             self.unlink(self.current)
+
+    def places(self, units):
+        """Every place where a unit of ours can be, the sockets first."""
+        services = dict.fromkeys(path.with_name(UNIT) for path in (self.unit, self.default_unit, *units))
+        return [*(path.with_name(SOCKET) for path in services), *services]
+
+    def stop_socket(self):
+        """Close the port. What is not there needs no stop."""
+        if self.describe(SOCKET).get('ActiveState', 'inactive') not in ('inactive', 'failed'):
+            self.systemctl('stop', SOCKET, timeout=60)
+            if self.describe(SOCKET).get('ActiveState') not in ('inactive', 'failed'):
+                raise Failed(f'{SOCKET} did not stop, or systemd did not confirm it, so the port for network control '
+                             'may still be open.')
 
     def remove_unfinished(self, path):
         """Remove a unit file whose writing was interrupted, if it can be ours."""
@@ -1944,7 +2032,7 @@ class Installer:
     def remove_links(self, units):
         """Returns how many were removed."""
         count = 0
-        for unit in (self.unit, self.default_unit, *units):
+        for unit in self.places(units):
             self.hold(unit.parent)
             for link in self.links(unit):
                 self.step('remove link')
@@ -1955,11 +2043,11 @@ class Installer:
 
     def links(self, unit):
         """The links that make systemd start our unit, even dangling; refuse any that are not ours."""
-        found = [folder / UNIT for pattern in ('*.wants', '*.requires') for folder in unit.parent.glob(pattern)
-                 if os.path.lexists(folder / UNIT)]
+        found = [folder / unit.name for pattern in ('*.wants', '*.requires') for folder in unit.parent.glob(pattern)
+                 if os.path.lexists(folder / unit.name)]
         for link in found:
-            if not link.is_symlink() or real(link) not in (real(unit), real(self.unit)):
-                raise Refused(f'{shown(str(link))} enables another {UNIT}, which this tool did not create.')
+            if not link.is_symlink() or real(link) not in (real(unit), real(self.unit.with_name(unit.name))):
+                raise Refused(f'{shown(str(link))} enables another {unit.name}, which this tool did not create.')
         return found
 
     # The command: a link in ~/.local/bin to the current program, for typing by hand.
@@ -2134,7 +2222,7 @@ class Installer:
         self.apply(active)
         reason = self.healthy(active)
         self.save(active=active, previous=state['previous'], pending=None,
-                  unit_digest=RESTART_DUE if reason else digest(self.unit))
+                  unit_digest=RESTART_DUE if reason else self.units_digest())
         if reason:
             return False, f'Version {active["commit"][:12]} was put back, but {reason}.'
         return True, f'Version {active["commit"][:12]} was put back and is healthy.'
@@ -2197,7 +2285,7 @@ class Installer:
             reason = self.healthy(target)
             if reason:
                 raise Failed(f'Version {target["commit"][:12]} did not start properly: {reason}.')
-            self.save(active=target, pending=None, unit_digest=digest(self.unit),
+            self.save(active=target, pending=None, unit_digest=self.units_digest(),
                       previous=before['previous'] if old in (None, target) else old)
         except BaseException as error:
             with shielded():
@@ -2404,7 +2492,7 @@ class Installer:
         active = state['active']
         if not active:
             running = self.service().get('ActiveState', 'inactive') not in ('inactive', 'failed')
-            left = present or running or self.links(self.unit)
+            left = present or self.ours(self.socket) or running or self.links(self.unit)
             command = [] if left else self.left_command()
             self.say('Not installed, but a service is still there. Run uninstall to remove it.' if left else
                      f'Not installed, but the command {shown(str(command[0]))} is still there. '
@@ -2513,12 +2601,14 @@ class Installer:
         if problems:
             self.disable_only(problems)
         units = self.guard(removing=True)
-        links = [link for unit in (self.unit, self.default_unit, *units) for link in self.links(unit)]
+        links = [link for unit in self.places(units) for link in self.links(unit)]
         service = self.service()
         if (not self.root.exists() and not units and not links and not self.left_command()
-                and service.get('LoadState') == 'not-found'):
+                and service.get('LoadState') == 'not-found'
+                and self.describe(SOCKET).get('LoadState', 'not-found') == 'not-found'):
             self.say('Nothing to remove.')
             return
+        kept = self.lan_folders()
         try:
             with self.locked():
                 self.guard(removing=True)
@@ -2532,6 +2622,8 @@ class Installer:
         for path in (self.root.iterdir() if self.root.is_dir() else ()):
             if path != self.versions:  # Already reported.
                 self.say(f'Left {shown(str(path))}: this tool did not create it.')
+        for folder in kept:
+            self.say(f'Kept {shown(folder)}: it holds the key and the paired devices of network control.')
         self.say('The player was removed. Your music folder was not touched.')
 
     def prove(self, record, problems):
@@ -2553,9 +2645,11 @@ class Installer:
                 self.proven = True
                 self.say(f'{what} ' + ('The service file shows that this folder is its own' if units else
                                        'An uninstall had already started') + ', so the uninstall continues.')
-                return str(units[0]) if units else None
+                return str(units[0].with_name(UNIT)) if units else None
             reasons = ['No service file proves that this folder belongs to this tool.' if not units else
                        f'{shown(str(self.state_file))} is not an ordinary file.']
+            socket = self.describe(SOCKET).get('LoadState', 'not-found') != 'not-found'
+            steps += [f'systemctl --user stop {SOCKET}'] if socket else []
             steps += [f'systemctl --user stop {UNIT}']
             steps += [f'rm -- {shlex.quote(str(path))}' for path in (*units, *self.links(self.unit))]
             steps += ['systemctl --user daemon-reload']
@@ -2573,6 +2667,16 @@ class Installer:
                   f'rm -r --one-file-system -- {root}']
         raise Refused(what, *reasons, 'So nothing was removed. If the listing shows only files you do not need, you '
                       'can finish by hand with these commands:\n    ' + '\n    '.join(steps))
+
+    def lan_folders(self):
+        """The folders with keys and pairings that the record names and that exist."""
+        try:
+            state = self.load(any_unit=True)
+        except NoRecord:
+            return []
+        entries = [state[key] for key in ('active', 'previous', 'pending') if isinstance(state[key], dict)]
+        return sorted({entry['lan']['state'] for entry in entries if entry['lan']
+                       and os.path.lexists(entry['lan']['state'])})
 
     def disable_only(self, problems):
         """Without systemd nothing can be stopped or confirmed, so only prevent the next start."""
