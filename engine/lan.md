@@ -1,12 +1,12 @@
 # Local pairing and controller authority
 
-`cassist_engine::lan` is the in-process trust and authorization core for [Local HTTP control v1](../api/v1/README.md). It is not a listener or an administration UI. It has no application network, storage, account, telemetry, or entitlement dependency and does not allocate or call into playback. Revoking a controller removes authority without mutating a session or stopping its output.
+`cassist_engine::lan` is the in-process trust and authorization core for [Local HTTP control v1](../api/v1/README.md). It is not a listener or an administration UI. Except for the optional store of player controllers described below, it has no storage. It has no application network, account, telemetry, or entitlement dependency and does not allocate or call into playback. Revoking a controller removes authority without mutating a session or stopping its output.
 
 ## Handoff, receipt, and expiry
 
 Run exactly one `LanAuthority` for the process's local engine identity and bind it to exactly one configured origin/key; replacing the engine identity, origin, or key must invalidate the authority. Only trusted local administration may issue a grant, see its administration identifier, alter controller ACLs, share a session, or revoke a grant/controller. The trusted handoff must independently authenticate the grant, origin and TLS SPKI fingerprint as one envelope. Discovery provides none of that trust. Only the TLS-verified local pairing route may hand the two canonical secrets to `redeem`; there is no public mint/revoke path and no plaintext or anonymous fallback.
 
-The OS CSPRNG produces a 256-bit grant and a separate 256-bit per-receipt derivation key. On the first redemption, the engine reserves capacity and prepares all fallible inputs before consuming the grant and creating one controller. HMAC-SHA-256 binds a versioned domain to the fixed-length tuple (grant, retry nonce, controller ID). The authority retains digests, not plaintext grants, nonces or bearer tokens. The same grant and nonce recover the same credential within the half-open window `[0, 60 s)` measured from first commit, even if the original grant's five-minute lifetime has expired. Recovery can succeed at 59.999 seconds but not at 60 seconds. Revocation, controller expiry or any permission/ACL replacement invalidates recovery; restoring an old ACL never re-enables it. The administration grant ID can revoke a controller with a lost response even after the receipt has expired. A process restart discards all state, including bearer credentials, and fails closed without allowing a second redemption of an old grant.
+The OS CSPRNG produces a 256-bit grant and a separate 256-bit per-receipt derivation key. On the first redemption, the engine reserves capacity and prepares all fallible inputs before consuming the grant and creating one controller. HMAC-SHA-256 binds a versioned domain to the fixed-length tuple (grant, retry nonce, controller ID). The authority retains digests, not plaintext grants, nonces or bearer tokens. The same grant and nonce recover the same credential within the half-open window `[0, 60 s)` measured from first commit, even if the original grant's five-minute lifetime has expired. Recovery can succeed at 59.999 seconds but not at 60 seconds. Revocation, controller expiry or any permission/ACL replacement invalidates recovery; restoring an old ACL never re-enables it. The administration grant ID can revoke a controller with a lost response even after the receipt has expired. Without the store, a process restart discards all state, including bearer credentials, and fails closed without allowing a second redemption of an old grant.
 
 The engine supplies system and monotonic clocks, not client timestamps. The Unix expiry uses whole seconds and is at most 30 days ahead at first commit; a monotonic deadline independently bounds use. A rollback below the Unix high-water mark blocks new credentials until the clock catches up and cannot restore old ones. Sample clocks after acquiring the lock. Invalid clock samples fail closed as `Unavailable` (HTTP `503` with `Retry-After` for a network operation), not `401`. Drive `maintain` periodically off the render path so an idle authority also retires expired recovery keys; each key lives in a separate zeroizing allocation so vector compaction does not copy it. Serialization and logging must still treat request and response buffers as secrets; best-effort zeroing is not a guarantee against crash dumps or compiler/library intermediates.
 
@@ -16,11 +16,43 @@ The local listener's one-second watchdog still samples both clocks under the aut
 
 The handler must derive target, source and graph references from authoritative engine state, not from the caller's asserted ACL. Require complete visibility before disclosing a resource; an invisible resource returns `404` whereas a visible resource without write permission returns `403`. Translate absent, malformed (for Bearer), unknown, expired and revoked credentials to `401` without echoing credentials. Sessions are readable by the owner or an explicit read-only share; a writer must currently be the owner and have `control`. Graph writes require explicit edit grants over the target and effective graph dependencies, and must separately prove the edit cannot affect someone else's live output. Unknown effect is not an empty scope and must fail closed. The same control-plane lock covers ACL/revocation, complete resource read or commit, and replay receipt disclosure. `Authorized` is a result, not a reusable capability. In particular, a write replay must supply both the submitted and the original operation's resource references and recheck them before exposing success or a diagnostic.
 
-The [local transport](lan-service.md) provides an explicitly configured HTTPS listener for pairing and capability reads. Still required before exposing the full API: authenticated local operator administration/handoff, session/output/graph handler integration (including ACL derivation, atomic commit, and normal write idempotency), protected client credential storage, and an explicit persistent-state, rotation and restart design if credentials are to survive a restart. In-memory restart intentionally invalidates every grant, receipt and controller. Validate against real clients (TLS, reconnect, no opt-out traffic) before claiming v1 conformance.
+The [local transport](lan-service.md) provides an explicitly configured HTTPS listener for pairing and capability reads. Still required before exposing the full API: authenticated local operator administration/handoff, session/output/graph handler integration (including ACL derivation, atomic commit, and normal write idempotency), protected client credential storage, and an explicit persistent-state, rotation and restart design if credentials are to survive a restart. Restarting a memory-only authority intentionally invalidates every grant, receipt and controller. Validate against real clients (TLS, reconnect, no opt-out traffic) before claiming v1 conformance.
 
 ## Stored controller records
 
-`lan::persist` (Linux only) can keep controller records in one private directory. Nothing calls it yet, so a restart still discards all state as described above. When it is used, these limits apply:
+On Linux, `PairingStore::open` starts an authority whose player controllers survive a restart. Every other constructor stays memory-only. No listener uses the store yet.
+
+Only grants with exactly the `local_player` right are stored. That right allows `ReadLocalPlayer` and, with `control`, `ControlLocalPlayer`, and nothing else, not even `ReadEngine`. No other right allows those two. A stored record names no right, so each restored controller gets exactly this one, to read or to control. A stored controller's rights cannot be replaced: revoke it and pair again.
+
+A start drops expired records, keeps the original expiry of the others, and saves once before it succeeds. Grants and receipts are never stored. The higher of the current and the stored time counts, so a clock set back cannot revive a controller whose expiry was already stored. Until the clock catches up, new pairings are refused. Two implausible times stop the start and change nothing:
+
+| Category | Meaning | Way out |
+| --- | --- | --- |
+| `pairing_clock_ahead` | The clock is over ten years after the stored time, or beyond what the API can express | Correct the clock. If it is right, reset. |
+| `pairing_stored_clock_ahead` | The stored time is over a year after the clock | Correct the clock. If it is right, reset. |
+
+To reset, drop the running store and its authority, correct the clock, then call `PairingStore::reset`.
+
+### Locks and slow disks
+
+Lock order: the store lock, then the authority lock. Each snapshot is taken with both held, and only the store lock is held during disk I/O, so an older snapshot is never saved after a newer one. The store's methods block, so call them from a thread that may wait, never from an async, render or output thread. If the disk hangs, authentication, expiry, replay of a receipt, other grants and playback continue. New player pairings wait. A revocation takes effect and closes sockets at once, but its result waits. Limit how many calls may wait.
+
+### Failures and crashes
+
+| Event | In memory | After a restart |
+| --- | --- | --- |
+| Redeem: save failed, old content certain | Grant still usable, no controller | No controller |
+| Redeem: save failed, content unknown | Grant still usable, no controller; removal saved at once, then retried by `maintain` | Until a save succeeds, perhaps one controller whose token nobody received |
+| Redeem: grant revoked or expired during the save | No controller; removal saved as above | As above |
+| Redeem: crash during the save | - | No controller, or one whose token nobody received |
+| Redeem: crash after the save, before the reply arrives | - | One controller whose token perhaps nobody received; the receipt is gone |
+| Revoke: save failed, old content certain | Revoked | The controller is back until a save succeeds |
+| Revoke: save failed, content unknown | Revoked | The controller may be back until a save succeeds |
+| Revoke: crash before the save completes | - | The controller may be back |
+
+A controller whose token nobody received cannot be used. It takes one of 32 places until it expires, and the administration grant ID still revokes it. One grant never leaves two controllers. Repeating a revocation always saves everything again, even if the controller is already gone, and only a complete save is reported as saved. Before telling the owner so, open the directory path again and check it with `is_directory`.
+
+These limits also apply:
 
 - The file's checksum detects damage, not tampering. Whoever can write the file can also write a matching checksum.
 - The store cannot tell that an older copy was restored. Restoring one can bring back a revoked controller until its original expiry.

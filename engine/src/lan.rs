@@ -21,6 +21,8 @@ use zeroize::{Zeroize, Zeroizing};
 #[cfg(target_os = "linux")]
 #[allow(dead_code)] // The errno values in its errors are read only by Debug.
 mod persist;
+#[cfg(all(test, target_os = "linux"))]
+mod restore_tests;
 #[cfg(test)]
 mod tests;
 
@@ -984,8 +986,8 @@ impl LanAuthority {
             .find(|c| c.id == id)
             .ok_or(AccessError::NotFound)?;
         if c.permission != permission || c.acl != acl {
-            if c.stored {
-                // A restart would bring the old rights back. Revoke instead.
+            if c.stored || (self.store.is_some() && acl.local_player) {
+                // The change would not survive a restart. Revoke and pair again.
                 return Err(AccessError::Forbidden);
             }
             c.binding_revision = c
@@ -1044,7 +1046,7 @@ mod durable {
     //! happen in snapshot order.
 
     use super::{
-        persist::{self, Identity, Loaded, Record, Store},
+        persist::{self, Identity, Loaded, Record, Store, MAX_RECORDS},
         *,
     };
     use std::{
@@ -1057,6 +1059,8 @@ mod durable {
     const MAX_CLOCK_AHEAD_SECS: u64 = 10 * YEAR_SECS;
     /// A stored time this far ahead came from a wrong clock.
     const MAX_CLOCK_BEHIND_SECS: u64 = YEAR_SECS;
+    /// How old the stored time may get while nothing else needs a save.
+    const SAVE_TIME_SECS: u64 = 24 * 60 * 60;
     /// 2026-01-01. A clock before this was never set, as on a machine without
     /// a battery-backed clock, and proves nothing about the stored time.
     const CLOCK_WAS_SET: u64 = 1_767_225_600;
@@ -1133,6 +1137,84 @@ mod durable {
         }
     }
 
+    /// Why a redemption returned no credential. The grant is still usable, if
+    /// it was valid, and nobody holds a token for a controller from it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum RedeemError {
+        Pairing(PairingError),
+        /// Unavailable, because the new controller could not be saved.
+        NotSaved(StoreError),
+    }
+    impl From<PairingError> for RedeemError {
+        fn from(error: PairingError) -> Self {
+            Self::Pairing(error)
+        }
+    }
+    impl From<StoreError> for RedeemError {
+        fn from(error: StoreError) -> Self {
+            Self::NotSaved(error)
+        }
+    }
+
+    /// A revocation that is in effect now.
+    #[must_use]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Revocation {
+        /// Whether there was a grant or controller to revoke.
+        pub found: bool,
+        /// After an error, a restart may bring the controller back. Repeating
+        /// the revocation saves again, even if `found` is then false.
+        pub saved: Result<(), StoreError>,
+    }
+
+    struct Snapshot {
+        records: Vec<Record>,
+        wall: u64,
+        /// `LanAuthority::unsaved` before this snapshot.
+        unsaved: bool,
+    }
+
+    impl Snapshot {
+        /// Only with the store lock held, or an older one could be saved last.
+        fn take(authority: &mut LanAuthority) -> Result<Self, StoreError> {
+            Ok(Self {
+                records: records(authority)?,
+                wall: authority.last.unix_seconds,
+                // From here, a removal during the save sets it again.
+                unsaved: std::mem::take(&mut authority.unsaved),
+            })
+        }
+
+        fn save(&self, disk: &mut dyn Disk) -> Result<(), persist::Error> {
+            disk.save(&self.records, self.wall)
+        }
+
+        fn settle(&self, authority: &mut LanAuthority, result: Result<(), persist::Error>) {
+            match result {
+                Ok(()) => authority.saved_wall = self.wall,
+                Err(error) => authority.unsaved |= self.unsaved || !is_old(error),
+            }
+        }
+    }
+
+    /// Whether a failed save certainly left the previous content.
+    fn is_old(error: persist::Error) -> bool {
+        matches!(
+            error,
+            persist::Error::Save {
+                durable: persist::Durable::Old,
+                ..
+            }
+        )
+    }
+
+    fn lock(authority: &Mutex<LanAuthority>) -> Result<MutexGuard<'_, LanAuthority>, PairingError> {
+        authority.lock().map_err(|poison| {
+            poison.into_inner().close_outputs();
+            PairingError::Unavailable
+        })
+    }
+
     /// The stored side of one authority. Dropping it releases the directory;
     /// the authority then keeps working from memory, and saves nothing.
     ///
@@ -1188,6 +1270,178 @@ mod durable {
             Ok(self.disk()?.is_directory(dir)?)
         }
 
+        /// Redeems any grant of this authority. A `local_player` controller is
+        /// saved before it exists in memory and before its token is returned.
+        /// Replaying a receipt, and redeeming any other grant, needs no disk.
+        ///
+        /// `clock` is sampled with the authority locked. Bound the number of
+        /// concurrent calls: with a disk that hangs, each one waits.
+        pub fn redeem(
+            &self,
+            authority: &Mutex<LanAuthority>,
+            clock: impl Fn() -> Result<ClockSample, PairingError>,
+            grant: &Secret,
+            nonce: &Secret,
+        ) -> Result<PairingReceipt, RedeemError> {
+            let digest = grant.digest();
+            {
+                let mut authority = self.lock_own(authority)?;
+                let now = clock()?;
+                authority.maintain(now)?;
+                if let Some(receipt) = authority.replay(&digest, grant, nonce)? {
+                    return Ok(receipt);
+                }
+                let index = authority.pending_index(&digest)?;
+                if !authority.pending[index].acl.local_player {
+                    return Ok(authority.redeem(now, grant, nonce)?);
+                }
+            }
+
+            let mut disk = self.disk()?;
+            let (snapshot, prepared) = {
+                let mut authority = self.lock_own(authority)?;
+                let now = clock()?;
+                authority.maintain(now)?;
+                // Another call may have redeemed it while this one waited.
+                if let Some(receipt) = authority.replay(&digest, grant, nonce)? {
+                    return Ok(receipt);
+                }
+                let index = authority.pending_index(&digest)?;
+                if now.unix_seconds < authority.last.unix_seconds {
+                    return Err(PairingError::Unavailable.into());
+                }
+                if authority.controllers.iter().filter(|c| c.stored).count() >= MAX_RECORDS {
+                    return Err(PairingError::Capacity.into());
+                }
+                let prepared = authority.prepare(authority.last, digest, grant, nonce)?;
+                let record = new_record(&authority.pending[index], &prepared)?;
+                let mut snapshot = Snapshot::take(&mut authority)?;
+                snapshot.records.push(record);
+                (snapshot, prepared)
+            };
+            let result = snapshot.save(disk.as_mut());
+
+            let mut locked = self.lock_own(authority)?;
+            snapshot.settle(&mut locked, result);
+            let redeemed: Result<_, RedeemError> = match result {
+                Err(error) if is_old(error) => return Err(StoreError::from(error).into()),
+                Err(error) => Err(StoreError::from(error).into()),
+                // The grant may have been revoked or have expired meanwhile.
+                Ok(()) => clock()
+                    .and_then(|now| {
+                        locked.maintain(now)?;
+                        let index = locked.pending_index(&digest)?;
+                        let now = locked.last;
+                        locked.commit(now, index, prepared, true)
+                    })
+                    .map_err(RedeemError::from),
+            };
+            if redeemed.is_err() {
+                // The disk may hold a controller that does not exist. Remove it
+                // now, or else at the next save, which `unsaved` makes due.
+                locked.unsaved = true;
+                drop(locked);
+                let _ = self.save(disk.as_mut(), authority);
+            }
+            redeemed
+        }
+
+        /// Revokes a grant, and the controller from it, at once in memory, and
+        /// then on disk. `revoked` runs in between, with the authority locked:
+        /// close the sockets of revoked controllers there. A clock failure
+        /// does not prevent a revocation. An error means that the authority is
+        /// unusable, and that nothing was revoked.
+        pub fn revoke_grant(
+            &self,
+            authority: &Mutex<LanAuthority>,
+            clock: impl Fn() -> Result<ClockSample, PairingError>,
+            id: GrantId,
+            revoked: impl FnOnce(&LanAuthority),
+        ) -> Result<Revocation, StoreError> {
+            self.revoke(authority, clock, revoked, |a| {
+                a.revoke_grant_immediately(id)
+            })
+        }
+
+        /// Like `revoke_grant`, for one controller.
+        pub fn revoke_controller(
+            &self,
+            authority: &Mutex<LanAuthority>,
+            clock: impl Fn() -> Result<ClockSample, PairingError>,
+            id: ControllerId,
+            revoked: impl FnOnce(&LanAuthority),
+        ) -> Result<Revocation, StoreError> {
+            self.revoke(authority, clock, revoked, |a| {
+                a.revoke_controller_immediately(id)
+            })
+        }
+
+        fn revoke(
+            &self,
+            authority: &Mutex<LanAuthority>,
+            clock: impl Fn() -> Result<ClockSample, PairingError>,
+            revoked: impl FnOnce(&LanAuthority),
+            remove: impl FnOnce(&mut LanAuthority) -> bool,
+        ) -> Result<Revocation, StoreError> {
+            let found = {
+                // Not behind the store lock, which a slow save may hold.
+                let mut authority = self.lock_own(authority)?;
+                let found = remove(&mut authority);
+                if let Ok(now) = clock() {
+                    let _ = authority.maintain(now);
+                }
+                revoked(&authority);
+                found
+            };
+            // Always a full save. The disk may hold a controller that is not in
+            // memory, after a save with an unknown result.
+            let saved = self
+                .disk()
+                .and_then(|mut disk| self.save(disk.as_mut(), authority));
+            Ok(Revocation { found, saved })
+        }
+
+        /// Saves if a removal is not saved yet, or if the stored time is a day
+        /// old. Returns whether it saved. Call it about once a minute.
+        pub fn maintain(
+            &self,
+            authority: &Mutex<LanAuthority>,
+            clock: impl Fn() -> Result<ClockSample, PairingError>,
+        ) -> Result<bool, StoreError> {
+            {
+                let mut authority = self.lock_own(authority)?;
+                authority.maintain_idle(clock()?)?;
+                let age = authority.last.unix_seconds - authority.saved_wall;
+                if !authority.unsaved && age < SAVE_TIME_SECS {
+                    return Ok(false);
+                }
+            }
+            self.save(self.disk()?.as_mut(), authority)?;
+            Ok(true)
+        }
+
+        fn save(
+            &self,
+            disk: &mut dyn Disk,
+            authority: &Mutex<LanAuthority>,
+        ) -> Result<(), StoreError> {
+            let snapshot = Snapshot::take(&mut self.lock_own(authority)?)?;
+            let result = snapshot.save(disk);
+            snapshot.settle(&mut self.lock_own(authority)?, result);
+            Ok(result?)
+        }
+
+        fn lock_own<'a>(
+            &self,
+            authority: &'a Mutex<LanAuthority>,
+        ) -> Result<MutexGuard<'a, LanAuthority>, PairingError> {
+            let authority = lock(authority)?;
+            if authority.store != Some(self.instance) {
+                return Err(PairingError::Unavailable);
+            }
+            Ok(authority)
+        }
+
         /// A panic during a save leaves the content unknown: save no more.
         fn disk(&self) -> Result<MutexGuard<'_, Box<dyn Disk>>, StoreError> {
             self.disk.lock().map_err(|_| StoreError(Failure::Authority))
@@ -1212,6 +1466,20 @@ mod durable {
             token_digest: controller.digest,
             control: controller.permission == Permission::Control,
             expires_at: controller.expires_at_unix_seconds,
+        })
+    }
+
+    /// The record of the controller that this grant would become.
+    fn new_record(pending: &Pending, prepared: &Prepared) -> Result<Record, StoreError> {
+        if !pending.acl.only_local_player() {
+            return Err(StoreError(Failure::OtherRight));
+        }
+        Ok(Record {
+            controller_id: prepared.id.wire(),
+            grant_id: pending.id.wire(),
+            token_digest: prepared.verification,
+            control: pending.permission == Permission::Control,
+            expires_at: prepared.expires_at_unix_seconds,
         })
     }
 
@@ -1245,7 +1513,9 @@ mod durable {
     /// The higher of the current and the stored time, if both are plausible.
     fn restored_wall(now: u64, stored: u64) -> Result<u64, StoreError> {
         let latest = MAX_WIRE_INTEGER - CREDENTIAL_SECS;
-        if now > latest || (stored != 0 && now > stored.saturating_add(MAX_CLOCK_AHEAD_SECS)) {
+        if now > latest
+            || (stored >= CLOCK_WAS_SET && now > stored.saturating_add(MAX_CLOCK_AHEAD_SECS))
+        {
             return Err(StoreError(Failure::ClockAhead));
         }
         if stored > latest
@@ -1303,7 +1573,7 @@ mod durable {
     }
 }
 #[cfg(target_os = "linux")]
-pub use durable::{PairingStore, StoreError};
+pub use durable::{PairingStore, RedeemError, Revocation, StoreError};
 
 /// Valid only under the same authority lock and clock sample as authentication.
 pub(crate) struct Authenticated<'a>(&'a Controller, &'a RefCell<OutputIndex>);
