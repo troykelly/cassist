@@ -27,9 +27,15 @@ Start the player, or run this as the user who started it.
 
 const CORRECT_CLOCK: &str = "Correct the date and time, then run the pair command.\n";
 const CLOCK_WAS_AHEAD: &str = "\
-If they are already right, the clock was ahead before. Then stop the player,
-rename the folder \"pairings\" in its state folder to an unused name, such as
-\"pairings-old\", start the player, and pair every device again.
+If they are already right, the clock was ahead before. Then:
+1. Stop the player itself.
+   With the installer's service: systemctl --user stop cassist-player
+   Otherwise: press Ctrl+C in the terminal where it runs.
+   The command \"player stop\" only ends the music and is not enough.
+2. In its state folder, rename the folder \"pairings\" to an unused name, such as
+   \"pairings-old\".
+3. Start the player, and pair every device again.
+   With the installer's service: systemctl --user start cassist-player
 ";
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -515,13 +521,18 @@ Then restart the player.
 Network control of this player is not running.
 The saved pairings belong to another key than the one in the state folder.
 Usually, only a part of that folder was restored or replaced.
-1. To keep the pairings, stop the player. Restore the whole folder that the
-   option --state names from one backup. Its folders \"identity\" and \"pairings\"
-   belong together. Then start the player, and check the list of pairings:
-   devices that you removed since that backup may be paired again.
-2. Only if you cannot do that: every device must be paired again.
-   Stop the player. In the same folder, rename \"pairings\" to an unused name,
-   such as \"pairings-old\". Then start the player.
+1. Stop the player itself.
+   With the installer's service: systemctl --user stop cassist-player
+   Otherwise: press Ctrl+C in the terminal where it runs.
+   The command \"player stop\" only ends the music and is not enough.
+2. To keep the pairings, restore the whole folder that the option --state names
+   from one backup. Its folders \"identity\" and \"pairings\" belong together.
+   Only if you cannot do that, rename \"pairings\" in that folder to an unused
+   name, such as \"pairings-old\". Every device must then be paired again.
+3. Start the player.
+   With the installer's service: systemctl --user start cassist-player
+   After a restore, check the list of pairings: devices that you removed since
+   that backup may be paired again.
 ",
         ),
         (
@@ -542,9 +553,15 @@ This is normal until this computer has set its clock after a start. The player
 tries again by itself. To check, run: cassist-engine player status
 If the date or time is wrong, correct it. Only if both are right and this
 message stays, the clock was far ahead before, and every device must be paired
-again: stop the player. In the folder that the option --state names, rename the
-folder \"pairings\" to an unused name, such as \"pairings-old\". Change nothing
-else there. Then start the player.
+again:
+1. Stop the player itself.
+   With the installer's service: systemctl --user stop cassist-player
+   Otherwise: press Ctrl+C in the terminal where it runs.
+   The command \"player stop\" only ends the music and is not enough.
+2. In the folder that the option --state names, rename the folder \"pairings\" to
+   an unused name, such as \"pairings-old\". Change nothing else there.
+3. Start the player.
+   With the installer's service: systemctl --user start cassist-player
 ",
         ),
         (

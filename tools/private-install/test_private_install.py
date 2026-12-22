@@ -7,6 +7,7 @@ Only RealProtectionTest runs our service's settings through a real systemd progr
 Nothing here covers a real user manager, a sound card, or an install.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 import ctypes
 import errno
@@ -21,6 +22,7 @@ import select
 import shlex
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -3446,6 +3448,7 @@ for _ in range(int(sys.argv[3])):  # On the same network store, as for the comma
     settings = os.open(here + "/settings", os.O_RDONLY)
     code = subprocess.run([sys.argv[2], "--deserialize", str(settings), "--log-target=console"],
                           pass_fds=[settings, *passed], stdin=subprocess.DEVNULL).returncode
+open(here + "/ended", "w").close()  # Without this, the exit code is not that of the service.
 os._exit(code)
 '''
 # Asks the tool, from outside, what the running service lacks and what it still sees.
@@ -3481,6 +3484,7 @@ answers += [tool.running_weakness(), tool.stale_sound(entry)]
 with open(here + "/output", "a") as stream:
     stream.write(json.dumps(answers))
 sys.stdout.flush()
+open(here + "/ended", "w").close()
 os._exit(0)
 '''
 # Runs as the service: reports what it can do there.
@@ -3605,8 +3609,11 @@ class RealProtectionTest(unittest.TestCase):
         return [*lines, 'syscall-allow-list=yes', *(f'syscall-filter={number} -1' for number in sorted(numbers))]
 
     def start(self, *words, change=lambda settings: settings, network=True, times=1, sound='any', watch='', check=True,
-              lan=False):
-        """Run the unit's own command with other words in place of the player. Returns the last exit code and output."""
+              lan=False, name=''):
+        """Run the unit's own command with other words in place of the player. Returns the last exit code and output.
+
+        If the service was not run to its end, that is a failure, never an exit code of the service.
+        """
         home, run = '/home/player', f'/run/user/{os.getuid()}'
         root = Path(home, '.local/share/cassist-private-player')
         entry = {'commit': 'a' * 40, 'library': f'{home}/Music', 'mount': '', 'device': 'default',
@@ -3620,6 +3627,9 @@ class RealProtectionTest(unittest.TestCase):
         words = [*(command[:command.index(str(engine))] if check else ()), *(words or ('/bin/true',))]
         env = {'HOME': home, 'XDG_RUNTIME_DIR': run, 'PATH': '/usr/bin:/bin'}
         with tempfile.TemporaryDirectory(prefix='cassist-private-install-') as here:
+            # A socket name without a file is shared by the whole machine, so each start has its own.
+            name = name or f'cassist-test-{os.urandom(16).hex()}'
+            words = [word.replace('cassist-test', name) for word in words]
             output = Path(here, 'output')
             output.touch()
             if watch:
@@ -3638,24 +3648,53 @@ class RealProtectionTest(unittest.TestCase):
                     *(f'prefix-directories-{name}={run}' for name in folders))],
                 ['exec-runtime-id=test', *(['exec-runtime-netns-storage-socket=@NETWORK@'] if network else [])])
             Path(here, 'settings').write_text('\n\n'.join('\n'.join(part) for part in parts) + '\n\n\n')
-            code = subprocess.run(
-                ['bwrap', '--ro-bind', '/', '/', '--tmpfs', '/home', '--tmpfs', '/run', '--dir', '/run/systemd',
-                 '--tmpfs', '/tmp', '--tmpfs', '/var/tmp', '--bind', here, here, '--dev', '/dev',
-                 '--dev-bind', '/dev/zero', '/dev/snd/pcmC0D0p', '--bind', '/proc', '/proc',
-                 '--unshare-user', '--die-with-parent', '--clearenv',
-                 *(word for name, value in env.items() for word in ('--setenv', name, value)),
-                 sys.executable, '-I', '-S', '-c', START, here, str(EXECUTOR), str(times)],
-                capture_output=True, timeout=LIMIT).returncode
+            with open(Path(here, 'said'), 'w+b') as said:
+                try:
+                    code = subprocess.run(
+                        ['bwrap', '--ro-bind', '/', '/', '--tmpfs', '/home', '--tmpfs', '/run', '--dir', '/run/systemd',
+                         '--tmpfs', '/tmp', '--tmpfs', '/var/tmp', '--bind', here, here, '--dev', '/dev',
+                         '--dev-bind', '/dev/zero', '/dev/snd/pcmC0D0p', '--bind', '/proc', '/proc',
+                         '--unshare-user', '--die-with-parent', '--clearenv',
+                         *(word for key, value in env.items() for word in ('--setenv', key, value)),
+                         sys.executable, '-I', '-S', '-c', START.replace('cassist-test', name), here,
+                         str(EXECUTOR), str(times)], stdout=said, stderr=said, timeout=LIMIT).returncode
+                except subprocess.TimeoutExpired:
+                    code = f'none within {LIMIT} s'
+                said.seek(0)
+                self.said = f'exit code: {code}. Output of the start:\n' + said.read().decode(errors='replace')[-4000:]
+            if not Path(here, 'ended').exists():
+                self.fail('COULD NOT TEST: the service was not run to its end. This says nothing about it. '
+                          + self.said)
             return code, output.read_text()
+
+    def ends(self, code, *words, **options):
+        ended, _ = self.start(*words, **options)
+        self.assertEqual(ended, code, self.said)
 
     def test_the_check_passes_for_an_ordinary_install_in_a_home_folder(self):
         self.assertEqual(self.start(), (0, ''))
 
+    def test_a_start_that_did_not_happen_is_no_answer(self):
+        with unittest.mock.patch.object(sys.modules[__name__], 'EXECUTOR', Path('/nonexistent')):
+            with self.assertRaisesRegex(AssertionError, r'(?s)COULD NOT TEST.*exit code: 1\..*FileNotFoundError'):
+                self.start()
+        name = f'cassist-test-{os.urandom(16).hex()}'
+        with socket.socket(socket.AF_UNIX) as held:
+            held.bind(f'\0{name}')
+            with self.assertRaisesRegex(AssertionError, r'(?s)COULD NOT TEST.*exit code: 1\..*Address already in use'):
+                self.start(name=name)
+
+    def test_two_copies_can_run_at_once(self):
+        """Gates run side by side here. A socket name that both used once looked like a missing protection."""
+        with ThreadPoolExecutor(2) as pool:
+            for result in [pool.submit(self.start, '/bin/sh', '-c', 'sleep 1') for _ in range(2)]:
+                self.assertEqual(result.result(), (0, ''))
+
     def test_the_check_notices_missing_protection(self):
         def without(*names):
             return lambda settings: [item for item in settings if item[0] not in names]
-        self.assertEqual(self.start(change=without('ProtectHome'))[0], 70)  # As it was once released for review.
-        self.assertEqual(self.start(change=without('ProtectHome', 'ProtectSystem', 'ReadOnlyPaths'))[0], 70)
+        self.ends(70, change=without('ProtectHome'))  # As it was once released for review.
+        self.ends(70, change=without('ProtectHome', 'ProtectSystem', 'ReadOnlyPaths'))
         def without_line(name, start):
             return lambda settings: [item for item in settings if item[0] != name or not item[1].startswith(start)]
         for name, start, code in (
@@ -3667,19 +3706,18 @@ class RealProtectionTest(unittest.TestCase):
                 ('LimitCORE', '', 91),
                 ('SystemCallFilter', '~io_uring', 75), ('SystemCallFilter', '~shmget', 88)):
             with self.subTest(name=name, start=start):
-                self.assertEqual(self.start(change=without_line(name, start))[0], code)
+                self.ends(code, change=without_line(name, start))
         for sound, code in (('any', 0), ('direct', 0), ('pulse', 0), ('pipewire', 0)):
-            self.assertEqual(self.start(sound=sound)[0], code)
-        self.assertEqual(self.start(sound='direct', change=lambda settings: [
-            *settings, ('BindPaths', '-%t/pulse')])[0], 77)
-        self.assertEqual(self.start(sound='direct', change=without_line('BindPaths', '-/dev/snd'))[0], 80)
-        self.assertEqual(self.start(change=without('PrivateNetwork'))[0], 79)
-        self.assertEqual(self.start(network=False)[0], 79)  # The setting is there, but could not be followed.
+            self.ends(code, sound=sound)
+        self.ends(77, sound='direct', change=lambda settings: [*settings, ('BindPaths', '-%t/pulse')])
+        self.ends(80, sound='direct', change=without_line('BindPaths', '-/dev/snd'))
+        self.ends(79, change=without('PrivateNetwork'))
+        self.ends(79, network=False)  # The setting is there, but could not be followed.
 
     def test_a_second_command_would_not_get_the_separate_network(self):
         """Why the check and the player are one command. systemd itself only logs this and goes on."""
-        self.assertEqual(self.start(times=1)[0], 0)
-        self.assertEqual(self.start(times=2)[0], 79)
+        self.ends(0, times=1)
+        self.ends(79, times=2)
 
     def test_the_player_replaces_the_check(self):
         code, output = self.start('/bin/sh', '-c', 'echo $$; printf "%s|" "$@"', 'player',
@@ -3689,7 +3727,7 @@ class RealProtectionTest(unittest.TestCase):
     def test_the_separate_network_is_compared_with_the_one_outside(self):
         inside = self.start('/bin/sh', '-c', 'stat -Lc %i /proc/self/ns/net')[1].strip()
         probe = (sys.executable, '-I', '-S', '-c', private_install.PROBE)
-        self.assertEqual(self.start(*probe, str(os.stat('/proc/self/ns/net').st_ino))[0], 0)
+        self.ends(0, *probe, str(os.stat('/proc/self/ns/net').st_ino))
         self.assertNotEqual(int(inside), os.stat('/proc/self/ns/net').st_ino)
 
     def test_only_the_state_folder_is_writable_with_network_control(self):
@@ -3699,7 +3737,7 @@ class RealProtectionTest(unittest.TestCase):
 
     def test_what_the_service_can_do(self):
         code, output = self.start(sys.executable, '-I', '-S', '-c', INSIDE)
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 0, self.said)
         self.assertEqual(json.loads(output), {
             'write': {'home': 'EROFS', 'install': 'EROFS', 'music': 'EROFS', 'run': 'EROFS', 'own': 'ok', 'tmp': 'ok',
                       'usr': 'EROFS'},
@@ -3720,7 +3758,7 @@ class RealProtectionTest(unittest.TestCase):
             code, output = self.start(sys.executable, '-I', '-S', '-c', wait.format(dumpable), watch=WATCH)
             weak, *stale = json.loads(output.split('\n')[1])
             with self.subTest(dumpable=dumpable):
-                self.assertEqual((code, weak), (0, []))
+                self.assertEqual((code, weak), (0, []), self.said)
                 self.assertEqual(stale, [[], [], [f'{run}/pipewire-0'], [f'{run}/pulse', f'{run}/pipewire-0'],
                                          None, None])
 
@@ -3742,7 +3780,7 @@ class RealProtectionTest(unittest.TestCase):
         def allowed(settings):
             return [item for item in settings if 'io_uring' not in item[1]]
         probe = (sys.executable, '-I', '-S', '-c', private_install.PROBE)
-        self.assertEqual(self.start(*probe)[0], 0)
+        self.ends(0, *probe)
         if self.start(*probe, change=allowed)[0] != 75:
             self.skipTest('this kernel or container already blocks io_uring')
 
