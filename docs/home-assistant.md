@@ -87,7 +87,7 @@ integration cannot prevent this.
 
 Backups of Home Assistant contain the key that controls your player. Keep them private. If you pair again, Home Assistant deletes the old key once the new one has worked for about a minute. If you remove the integration, Home Assistant normally deletes its own copy of the key. Older backups still contain it.
 
-Home Assistant cannot delete the key at once if the file with it was damaged, came from a newer version or could not be read. Then a copy stays in its `.storage` folder. Home Assistant normally deletes it only when no Cassist player is left: a file from a newer version after at least 30 days of running, others sooner. If Home Assistant restarts before that, it waits until someone opens the window to add Cassist again.
+Home Assistant cannot delete the key at once if the file with it was damaged, came from a newer version or could not be read. Then a copy stays in its `.storage` folder. Home Assistant can only clean it up after you have removed all Cassist players. Then it normally deletes the copy soon, but keeps a file from a newer version for at least 30 more days of running. If Home Assistant restarts before that, it goes on when a Cassist player is set up or someone opens the window to add one.
 
 The sure way to make a key useless is to remove its pairing on the player. The player lists an old pairing until it ends, which can take 30 days. To remove it at once, run this on the music computer, as the user who runs the player:
 
