@@ -358,13 +358,17 @@ class ConnectionTest(RuntimeCase):
                 await self.live()
                 kept = await self.add_entry()
                 object.__setattr__(kept, "disabled_by", ConfigEntryDisabler.USER)
-                handles = [self.entry.data["pairing"], await self.pair_again()]
+                # The third belongs to no entry, as after an unfinished flow.
+                handles = [
+                    self.entry.data["pairing"], await self.pair_again(),
+                    await self.pairings.save(self.engine.credentials()),
+                ]
                 if reloaded:
                     await self.unload(self.entry)
                     self.player = await self.set_up(self.entry)
                     await self.until(lambda: self.player.access is Access.LIVE)
                 await self.remove()
-                self.assertEqual([await self.pairings.pairing(handle) for handle in handles], [None, None])
+                self.assertEqual([await self.pairings.pairing(handle) for handle in handles], [None] * 3)
                 self.assertIsNotNone(await self.pairings.pairing(kept.data["pairing"]))
                 del self.hass.config_entries._entries[kept.entry_id]
 
@@ -742,7 +746,11 @@ class CommandTest(RuntimeCase):
         for code, access in (("invalid_request", Access.WAITING), ("not_found", Access.REMOVED)):
             with self.subTest(code=code):
                 player = await self.live()
-                with patch.object(self.engine, "_watch", self.silence):
+                # The watch request must not end by its own time limit first.
+                with (
+                    patch.object(self.engine, "_watch", self.silence),
+                    patch.object(_player_link, "REQUEST_SECONDS", 60),
+                ):
                     await self.unknown()
                     self.assertTrue(player._trying)
                     self.engine.answer({"code": code})
@@ -833,7 +841,7 @@ class BrowseTest(RuntimeCase):
         item = Item("a", "track", "Synthetic")
         page = Page("folder", "Synthetic", (item,), "next", False)
         cases = {
-            "another folder": [page, replace(page, id="other", next_cursor=None)],
+            "another folder": [page, replace(page, id="other", items=(replace(item, id="b"),), next_cursor=None)],
             "an item twice": [page, replace(page, next_cursor=None)],
             "no end": [replace(page, items=(Item(str(n), "track", "Synthetic"),)) for n in range(17)],
         }
