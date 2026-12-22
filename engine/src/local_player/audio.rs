@@ -8,6 +8,7 @@
 
 use std::{fs::File, path::PathBuf, sync::Arc};
 
+mod anchor;
 mod board;
 mod length;
 mod linux;
@@ -80,6 +81,10 @@ pub(super) struct Status {
     /// position jumped, even if several changes were noticed as one.
     #[cfg_attr(not(test), allow(dead_code, reason = "for a later watcher"))]
     pub(super) seeks: u64,
+    /// Rises with each real pause and resume, and when the position turns out
+    /// to be more than a second from where it should be by then.
+    #[cfg_attr(not(test), allow(dead_code, reason = "for a later watcher"))]
+    pub(super) clock_breaks: u64,
     /// Content rendered so far, not content heard.
     pub(super) rendered_position_ms: u64,
     pub(super) error: Option<&'static str>,

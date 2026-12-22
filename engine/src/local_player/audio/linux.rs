@@ -22,6 +22,7 @@ use nix::{
 };
 
 use super::{
+    anchor::Anchor,
     board::{Board, Changes, View},
     length,
     process::{Decoder, Output, DECODER_TOKEN, OUTPUT_TOKEN},
@@ -34,7 +35,7 @@ use crate::{
 };
 
 const WAKE_TOKEN: u64 = 0;
-const SAMPLE_RATE: u32 = 48_000;
+pub(super) const SAMPLE_RATE: u32 = 48_000;
 const FRAMES_PER_MS: u64 = SAMPLE_RATE as u64 / 1000;
 const CHANNELS: usize = 2;
 /// 21 ms. As S16 stereo this is exactly one 4 KiB pipe write.
@@ -86,6 +87,8 @@ pub(super) struct Timing {
     /// Multiple of real time. A sound card is slower; a device that does not
     /// pace at all, such as `null`, must not keep the processor busy.
     pub(super) speed: u32,
+    /// Most that the position may differ from real time without a notice.
+    pub(super) clock_break: Duration,
     /// Looks at a decoder only once it has exited. Its end is then always
     /// noticed by `next_block`, never by an event before `prepare`.
     #[cfg(test)]
@@ -103,6 +106,7 @@ impl Timing {
         first_audio_limit: Duration::from_secs(5 * 60),
         output_stall: Duration::from_secs(10),
         speed: 2,
+        clock_break: Duration::from_secs(1),
         #[cfg(test)]
         late_look: false,
         #[cfg(test)]
@@ -186,6 +190,7 @@ impl Player {
             commands: receiver,
             board: Arc::clone(&board),
             instances: 0,
+            anchor: Anchor { at: now, frame: 0 },
             measured: 0,
             measurers: Arc::new(()),
             active: None,
@@ -524,6 +529,9 @@ struct Owner {
     board: Arc<Board>,
     /// Playbacks begun so far; the number of the latest one.
     instances: u64,
+    /// What the position is compared with. Set whenever a playback begins, and
+    /// with every seek, pause, resume and break.
+    anchor: Anchor,
     /// The latest playback whose length was looked for, or 0.
     measured: u64,
     /// Shared with every thread that is reading a length, to count them.
@@ -658,13 +666,14 @@ impl Owner {
 
     /// Starts `status` afresh for a new file or folder.
     fn show(&mut self, label: &str, queue: Option<QueueStatus>) {
-        let instance = self.new_instance();
+        let instance = self.new_instance(0);
         self.board.update(|shown| {
             shown.view = View {
                 state: State::Playing,
                 track: Some(label.to_owned()),
                 instance,
                 seeks: shown.view.seeks,
+                clock_breaks: shown.view.clock_breaks,
                 queue,
                 ..View::STOPPED
             };
@@ -672,10 +681,19 @@ impl Owner {
         });
     }
 
-    /// Call whenever another playback becomes the one that `status` shows.
-    fn new_instance(&mut self) -> Option<u64> {
+    /// Call whenever another playback becomes the one that `status` shows, with
+    /// the position it starts from.
+    fn new_instance(&mut self, frame: u64) -> Option<u64> {
         self.instances += 1;
+        self.set_anchor(frame);
         Some(self.instances)
+    }
+
+    fn set_anchor(&mut self, frame: u64) {
+        self.anchor = Anchor {
+            at: Instant::now(),
+            frame,
+        };
     }
 
     fn next(&mut self) -> Result<(), Error> {
@@ -703,7 +721,7 @@ impl Owner {
         } else if let Some(source) = active.source.take() {
             let Source { track, decoder, .. } = source;
             drop(decoder);
-            let instance = self.new_instance();
+            let instance = self.new_instance(0);
             self.board.update(|shown| {
                 shown.view.instance = instance;
                 shown.view.duration_ms = None;
@@ -753,6 +771,7 @@ impl Owner {
         let Some(mut active) = self.active.take() else {
             return Err(Error::NotActive);
         };
+        self.set_anchor(position_ms * FRAMES_PER_MS);
         self.board.update(|shown| {
             shown.frame = position_ms * FRAMES_PER_MS;
             shown.view.seeks += 1;
@@ -982,7 +1001,12 @@ impl Owner {
             } = prepared;
             // With no track before it, this one was shown while it was opened.
             let fresh = matches!(&self.active, Some(active) if active.source.is_some());
-            let instance = if fresh { self.new_instance() } else { None };
+            let start_frame = start_ms * FRAMES_PER_MS;
+            let instance = if fresh {
+                self.new_instance(start_frame)
+            } else {
+                None
+            };
             if let Some(queue) = &mut self.queue {
                 queue.arrive(index);
                 if start_ms > 0 {
@@ -996,7 +1020,7 @@ impl Owner {
                     }
                     shown.view.track = Some(track.label.clone());
                     shown.view.queue = Some(queue.status());
-                    shown.frame = start_ms * FRAMES_PER_MS;
+                    shown.frame = start_frame;
                 });
             }
             self.attach(track, decoder, start_ms)?;
@@ -1117,7 +1141,8 @@ impl Owner {
     /// Makes `index` the current track before it has a decoder. This begins a
     /// new playback, also of the track that was current until now.
     fn show_current(&mut self, index: usize) {
-        let instance = self.new_instance();
+        let start_frame = self.start_ms * FRAMES_PER_MS;
+        let instance = self.new_instance(start_frame);
         if let Some(queue) = &mut self.queue {
             queue.current = index;
             queue.reached = false;
@@ -1126,7 +1151,7 @@ impl Owner {
                 shown.view.instance = instance;
                 shown.view.duration_ms = None;
                 shown.view.queue = Some(queue.status());
-                shown.frame = self.start_ms * FRAMES_PER_MS;
+                shown.frame = start_frame;
             });
         }
     }
@@ -1144,21 +1169,28 @@ impl Owner {
 
     /// Once the last frame is rendered there is nothing left to hold back, so
     /// a pause during the final drain is accepted and the track still ends.
+    /// Asking for what is already so changes nothing: above all, it gives a
+    /// decoder that stalls no more time.
     fn set_paused(&mut self, paused: bool) -> Result<(), Error> {
         let active = self.active.as_mut().ok_or(Error::NotActive)?;
-        if active.draining.is_none() {
-            active.paused = paused;
-            active.gap = None;
-            if let Some(source) = &mut active.source {
-                source.starved = None;
-            }
-            let state = if paused {
+        if active.draining.is_some() || active.paused == paused {
+            return Ok(());
+        }
+        active.paused = paused;
+        active.gap = None;
+        if let Some(source) = &mut active.source {
+            source.starved = None;
+        }
+        let frame = self.board.lock().frame;
+        self.set_anchor(frame);
+        self.board.update(|shown| {
+            shown.view.state = if paused {
                 State::Paused
             } else {
                 State::Playing
             };
-            self.board.update(|shown| shown.view.state = state);
-        }
+            shown.view.clock_breaks += 1;
+        });
         Ok(())
     }
 
@@ -1185,6 +1217,7 @@ impl Owner {
                 skipped: shown.view.skipped,
                 last_skipped: shown.view.last_skipped.take(),
                 seeks: shown.view.seeks,
+                clock_breaks: shown.view.clock_breaks,
                 ..View::STOPPED
             };
             shown.frame = 0;
@@ -1453,7 +1486,16 @@ impl Owner {
             self.paced.max(now.checked_sub(BURST).unwrap_or(now)) + length / self.timing.speed;
         if let Some(source) = source.filter(|_| rendered.primary_frames > 0) {
             source.next_frame += rendered.primary_frames;
-            self.board.lock().frame = source.next_frame;
+            let frame = source.next_frame;
+            if self.anchor.is_off(now, frame, self.timing.clock_break) {
+                self.anchor = Anchor { at: now, frame };
+                self.board.update(|shown| {
+                    shown.frame = frame;
+                    shown.view.clock_breaks += 1;
+                });
+            } else {
+                self.board.lock().frame = frame;
+            }
         }
         Ok(Next::Ready)
     }
