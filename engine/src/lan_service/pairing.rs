@@ -320,8 +320,10 @@ pub struct PairingHealth {
     /// A save panicked. Pairings and revocations are no longer saved, and no
     /// retry helps: start the player again.
     pub restart_needed: bool,
-    /// Pairings and revocations that wait for the disk now, or are being
-    /// saved. Does not count what the service saves by itself.
+    /// Pairings and revocations that wait for the disk now, are being saved, or
+    /// check the directory after their save. Does not count what the service
+    /// saves by itself. If this stays above zero while `saving_for` is `None`,
+    /// opening the directory again hangs, which is a storage fault too.
     pub waiting: usize,
     /// New pairings are refused until the clock is corrected.
     pub clock_behind: bool,
@@ -502,8 +504,10 @@ impl LocalService {
         )
     }
 
-    /// Saves everything again. For an owner who repeats a removal that was not
-    /// saved, when the list no longer names that controller. `found` is false.
+    /// Saves everything again, and revokes nothing. For an owner who repeats a
+    /// removal that was not saved. Offer it only while `paired_controllers` no
+    /// longer names that controller: if it does, for example after a restart,
+    /// revoke it again instead. `found` is false.
     pub fn save_pairings(
         &self,
         reopen: impl FnOnce() -> io::Result<OwnedFd> + Send + 'static,

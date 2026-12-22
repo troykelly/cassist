@@ -1021,3 +1021,43 @@ fn a_removal_that_is_no_longer_listed_can_be_saved_again() {
     assert!(!stores(&fixture, id));
     assert_eq!(settled(&service), HEALTHY);
 }
+
+#[test]
+fn the_owner_sees_how_long_a_save_runs_unless_it_broke() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    service.state.authority().unwrap().pretend_to_save();
+    assert!(service.pairing_health().unwrap().saving_for.is_some());
+    // A save that panicked never ends, but it does not run either.
+    panic_holding(|| pairings(&service).store.hold_disk());
+    let health = service.pairing_health().unwrap();
+    assert!(health.restart_needed);
+    assert_eq!(health.saving_for, None);
+}
+
+#[test]
+fn a_directory_check_that_hangs_shows_as_waiting_without_a_save() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    pair(&service, &grant);
+    assert_eq!(settled(&service), HEALTHY);
+    let open = reopen(&fixture);
+    let (tell, reopening) = mpsc::channel();
+    let (go_on, wait) = mpsc::channel::<()>();
+    let revocation = service.revoke_grant_saved(grant.id, move || {
+        tell.send(()).unwrap();
+        let _ = wait.recv();
+        open()
+    });
+    reopening.recv_timeout(LONG).unwrap();
+    let hanging = PairingHealth {
+        waiting: 1,
+        ..HEALTHY
+    };
+    assert_eq!(service.pairing_health().unwrap(), hanging);
+    drop(go_on);
+    let save = revocation.unwrap().wait(LONG).unwrap();
+    assert_eq!(save, RevocationSave::Saved);
+    assert_eq!(settled(&service), HEALTHY);
+}

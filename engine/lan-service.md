@@ -111,7 +111,8 @@ revocation:
   from the pairings. The result is saved, not saved, or saved in a directory that
   the path no longer leads to. Limit the wait for it, and until then show
   "revoked, not saved". Repeating a revocation saves again. If the list no longer
-  names the controller, `save_pairings` does the same.
+  names the controller, `save_pairings` does so instead. Offer that only then: it
+  revokes nothing, so a controller that is listed again must be revoked again.
 - **Retries.** Once a minute, one thread retries what is not saved.
 - **Shutdown.** `shutdown` saves a last time and waits up to three seconds until
   the directory is free. Dropping the service does neither.
@@ -126,7 +127,7 @@ revocation:
 | `save_error` | Why the save that ended last failed. It is tried again if something is still unsaved |
 | `saving_for` | More than a few seconds: the disk hangs. Includes saves that the service makes by itself |
 | `restart_needed` | Nothing is saved any more. No retry helps: start the player again, then check the list and revoke again |
-| `waiting` | How many pairings and revocations wait for the disk |
+| `waiting` | How many pairings and revocations wait for the disk. If it stays above zero without `saving_for`, opening the directory again after a save hangs: a storage fault too |
 | `clock_behind` | Correct the clock. New pairings are refused until then |
 | `failed_pairing` | Why the last pairing failed: for example `pairing_save_no_space`, `pairing_clock_behind`, or `pairing_no_place` if all 32 places are taken |
 

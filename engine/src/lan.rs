@@ -1281,10 +1281,12 @@ mod durable {
     }
 
     /// One stored controller, for the owner's list. Holds no secret.
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, PartialEq, Eq)]
     pub struct PairedController {
         /// The short ID for the owner. It never changes, and no other controller
-        /// gets it until the store is reset.
+        /// gets it for as long as the store keeps its content. Numbers start
+        /// again from an earlier point after a reset, if the file was deleted,
+        /// in a new or empty directory, and if an older copy was restored.
         pub number: u32,
         /// Given by the owner. Empty, as nothing can set it yet.
         pub name: String,
@@ -1295,6 +1297,21 @@ mod durable {
         /// The wall clock when it was paired, so wrong if that clock was.
         pub paired_at_unix_seconds: u64,
         pub expires_at_unix_seconds: u64,
+    }
+
+    impl fmt::Debug for PairedController {
+        /// Without the name, which can be personal.
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("PairedController")
+                .field("number", &self.number)
+                .field("name", &"[REDACTED]")
+                .field("controller_id", &self.controller_id)
+                .field("grant_id", &self.grant_id)
+                .field("permission", &self.permission)
+                .field("paired_at_unix_seconds", &self.paired_at_unix_seconds)
+                .field("expires_at_unix_seconds", &self.expires_at_unix_seconds)
+                .finish()
+        }
     }
 
     struct Snapshot {
@@ -1615,17 +1632,16 @@ mod durable {
 
         /// Saves everything now, whether or not anything is due. For an owner who
         /// repeats a removal that was not saved: the controller is no longer
-        /// listed then. Errors are as for `maintain`.
+        /// listed then. An error means that this save failed. A clock that cannot
+        /// be read is not an error here: the content is saved all the same.
         pub fn save_now(
             &self,
             authority: &Mutex<LanAuthority>,
             clock: impl Fn() -> Result<ClockSample, PairingError>,
         ) -> Result<(), StoreError> {
             let mut disk = self.disk()?;
-            let clock = self.lock_own(authority)?.observe(clock).map(|_| ());
-            self.save(disk.as_mut(), authority)?;
-            clock?;
-            Ok(())
+            let _ = self.lock_own(authority)?.observe(clock);
+            self.save(disk.as_mut(), authority)
         }
 
         /// Saves the current time, and any removal not saved yet. Call it last
@@ -1640,7 +1656,11 @@ mod durable {
             authority: &Mutex<LanAuthority>,
             clock: impl Fn() -> Result<ClockSample, PairingError>,
         ) -> Result<(), StoreError> {
-            self.save_now(authority, clock)
+            let mut disk = self.disk()?;
+            let clock = self.lock_own(authority)?.observe(clock).map(|_| ());
+            self.save(disk.as_mut(), authority)?;
+            clock?;
+            Ok(())
         }
 
         /// Whether new pairings are refused because the clock is too far behind,
@@ -1811,6 +1831,12 @@ mod durable {
         /// Why the last save failed, until one succeeds.
         pub fn save_error(&self) -> Option<StoreError> {
             self.save_error
+        }
+
+        /// From now on, a save seems to run, until a real one has ended.
+        #[cfg(test)]
+        pub(crate) fn pretend_to_save(&mut self) {
+            self.saving_since = Some(Instant::now());
         }
 
         /// The stored controllers, newest first. From memory, not the disk.

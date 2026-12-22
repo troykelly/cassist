@@ -38,8 +38,9 @@ struct Content {
     next_number: u32,
     saves: usize,
     plan: VecDeque<Outcome>,
-    /// What a death right after each save would leave.
-    history: Vec<Vec<Record>>,
+    /// What a death right after each save would leave: the records and the next
+    /// number, which belong together.
+    history: Vec<(Vec<Record>, u32)>,
     /// Runs during the next save, before it takes effect.
     during: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -63,7 +64,7 @@ impl Disk for Fake {
             content.wall = content.wall.max(wall);
             content.next_number = content.next_number.max(next_number);
         }
-        let now = content.records.clone();
+        let now = (content.records.clone(), content.next_number);
         content.history.push(now);
         let (cause, durable) = match outcome {
             Outcome::Saved => return Ok(()),
@@ -522,14 +523,22 @@ fn a_failed_redemption_returns_nothing_and_keeps_the_grant() {
             // Only after an unknown result is there anything to take out.
             let unknown = matches!(first, Outcome::Unknown(_));
             assert_eq!(disk.saves() - before, 1 + usize::from(unknown));
-            assert_eq!(player.authority.lock().unwrap().unsaved, unknown);
+            {
+                let authority = player.authority.lock().unwrap();
+                assert_eq!(authority.unsaved, unknown);
+                assert_eq!(authority.removal_unsaved(), unknown);
+            }
 
             // Death at any point leaves at most one controller, no grant, and
             // the grant identifier still revokes it.
             let history = disk.0.lock().unwrap().history.clone();
-            for records in history {
+            for (records, next_number) in history {
                 let left = Fake::default();
-                left.0.lock().unwrap().records = records;
+                {
+                    let mut content = left.0.lock().unwrap();
+                    content.records = records;
+                    content.next_number = next_number;
+                }
                 let restarted = left.start(START).unwrap();
                 let count = restarted.controllers();
                 assert!(count <= 1);
@@ -651,7 +660,7 @@ fn a_slow_save_blocks_neither_other_controllers_nor_a_revocation() {
     );
     assert_eq!(player.controllers(), 0);
     let history = disk.0.lock().unwrap().history.clone();
-    assert_eq!(history[history.len() - 2].len(), 2, "the older snapshot");
+    assert_eq!(history[history.len() - 2].0.len(), 2, "the older snapshot");
     assert_eq!(disk.count(), 0, "the newer one is saved last");
 }
 
@@ -1277,18 +1286,20 @@ fn a_number_is_never_given_to_another_controller() {
     let disk = Fake::default();
     let player = disk.start(START).unwrap();
     player.pair(Permission::Read);
-    let (second, _) = player.pair(Permission::Control);
-    let (third, _) = player.pair(Permission::Read);
+    player.pair(Permission::Control);
+    let (highest, _) = player.pair(Permission::Read);
     assert_eq!(player.numbers(), [3, 2, 1], "newest first");
-    assert!(player.revoke(third.id).found);
-    player.pair(Permission::Read);
-    assert_eq!(player.numbers(), [4, 2, 1]);
-    assert!(player.revoke(second.id).found);
+    assert!(player.revoke(highest.id).found);
 
+    // The list alone no longer shows that 3 was ever used.
     let player = disk.start(START + 1).unwrap();
-    assert_eq!(player.numbers(), [4, 1], "the same after a restart");
+    assert_eq!(player.numbers(), [2, 1], "the same after a restart");
+    let (highest, _) = player.pair(Permission::Read);
+    assert_eq!(player.numbers(), [4, 2, 1]);
+    assert!(player.revoke(highest.id).found);
     player.pair(Permission::Read);
-    assert_eq!(player.numbers(), [5, 4, 1]);
+    assert_eq!(player.numbers(), [5, 2, 1], "nor without a restart");
+
     player.advance(CREDENTIAL_SECS);
     player.pair(Permission::Read);
     assert_eq!(player.numbers(), [6], "the others have expired");
@@ -1334,4 +1345,35 @@ fn the_numbers_end_instead_of_starting_again() {
     );
     assert_eq!(player.numbers(), [u32::MAX - 1]);
     assert_eq!(disk.saves(), saves);
+}
+
+#[test]
+fn saving_again_reports_only_the_save() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let (grant, _) = player.pair(Permission::Read);
+    let broken = || Err(PairingError::Unavailable);
+    disk.plan(&[FAILURES[0], FAILURES[0]]);
+    assert!(player.revoke(grant.id).saved.is_err());
+    let error = player.store.save_now(&player.authority, broken);
+    assert!(error.unwrap_err().no_space());
+    assert_eq!(disk.count(), 1);
+    assert_eq!(player.store.save_now(&player.authority, broken), Ok(()));
+    assert_eq!(disk.count(), 0);
+
+    // A shutdown has no later chance to notice the clock, so it reports it.
+    let error = player.store.stop(&player.authority, broken).unwrap_err();
+    assert_eq!(error.category(), "pairing_authority_unavailable");
+}
+
+#[test]
+fn a_paired_controller_does_not_print_its_name() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    player.pair(Permission::Read);
+    let mut list = player.authority.lock().unwrap().paired_controllers();
+    list[0].name = "Synthetic Kitchen".to_owned();
+    let printed = format!("{list:?}");
+    assert!(!printed.contains("Kitchen"), "{printed}");
+    assert!(printed.contains("REDACTED"), "{printed}");
 }

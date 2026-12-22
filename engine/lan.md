@@ -54,9 +54,9 @@ What remains:
 
 `paired_controllers` lists the stored controllers from memory, newest first: number, name, controller ID, grant ID, permission, time of pairing and expiry, never a token or digest. The time of pairing is wrong if the clock was wrong at that moment.
 
-The number is the short ID for the owner. A controller keeps it for life, and no other one gets it: the next number is stored with the controllers and only rises. A pairing whose save failed uses one up, so numbers can have gaps. Two things start the numbers again from an earlier point, so an old number can then mean another device: a reset, and restoring an older copy of the store.
+The number is the short ID for the owner. A controller keeps it for life, and no other one gets it: the next number is stored with the controllers and only rises. A pairing whose save failed uses one up, so numbers can have gaps. Numbers start again from an earlier point, so that an old number can then mean another device, after a reset, if `controllers.json` was deleted, in a new or empty directory, and if an older copy of the store was restored.
 
-The name is for a label that the owner gives. It is always empty, as nothing can set it yet. It holds at most 64 bytes, without control or text-direction characters.
+The name is for a label that the owner gives. It is always empty, as nothing can set it yet. It holds at most 64 bytes, without control or text-direction characters. Before anything can set a name, rules for blank, invisible and duplicate names must be decided: the store accepts them today.
 
 This is version 2 of the store. Version 1 had no numbers, names or times of pairing. A file of version 1 is refused as `pairing_store_unsupported_version` and is not converted, because no player ever used that version.
 
