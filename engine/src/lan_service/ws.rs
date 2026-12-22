@@ -950,7 +950,8 @@ fn a_local_player_offer_is_one_exact_header_and_never_an_error() {
     for value in [&b""[..], b"0", b"01", b"2", b"1,1", b"1;", b"true", b"\xff"] {
         assert!(!parse(&[(NAME, value)]).local_player_offered());
     }
-    for (first, second) in [(&b"1"[..], &b"1"[..]), (b"1", b"0"), (b"0", b"1")] {
+    let pairs: [(&[u8], &[u8]); 3] = [(b"1", b"1"), (b"1", b"0"), (b"0", b"1")];
+    for (first, second) in pairs {
         let twice = parse(&[(NAME, first), ("cassist-local-player", second)]);
         assert!(!twice.local_player_offered());
     }
