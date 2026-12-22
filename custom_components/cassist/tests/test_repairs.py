@@ -735,6 +735,32 @@ class LeftoverTest(RuntimeCase):
         self.assertNotEqual(newer.issue_id, older.issue_id)
         self.assertIsNone(newer.dismissed_version)  # ignoring the old one does not hide it
 
+    async def test_keys_deleted_right_after_done_have_a_message_of_their_own(self):
+        await self.orphan()
+        await issues.recover(self.hass)
+        issue, = ir.async_get(self.hass).issues.values()
+        ir.async_delete_issue(self.hass, DOMAIN, issue.issue_id)  # Done in Core's own window
+        await self.orphan()
+        await issues.recover(self.hass)
+        self.assertEqual(self.issues(), {"pairing_orphaned"})
+        while any("orphaned" in self.names[job] for job in self.later):
+            await self.told_orphaned()
+        self.assertEqual(self.issues(), {"pairing_orphaned"})
+        self.assertEqual(len((await self.pairings.recover()).orphaned), 1)  # not on disk yet
+
+    async def test_ignoring_a_repair_does_not_hide_the_next_clean_up(self):
+        await self.orphan()
+        await issues.recover(self.hass)
+        older, = ir.async_get(self.hass).issues.values()
+        ir.async_ignore_issue(self.hass, DOMAIN, older.issue_id, True)
+        await self.registry_saved()
+        await self.restarted_file()  # before the note was ended
+        await self.orphan()
+        await issues.recover(self.hass)
+        newer, = ir.async_get(self.hass).issues.values()
+        self.assertEqual(newer.translation_key, "pairing_orphaned")
+        self.assertIsNone(newer.dismissed_version)
+
     async def test_a_deletion_without_proof_says_nothing(self):
         await self.orphan()
         with patch.object(self.pairings, "_save", side_effect=StorageFailed), self.assertRaises(StorageFailed):
