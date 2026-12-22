@@ -4,6 +4,7 @@ import unittest
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from homeassistant.components.repairs import issue_handler
 from homeassistant.config_entries import ConfigEntry, ConfigEntryDisabler
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir
@@ -14,6 +15,12 @@ from custom_components.cassist.const import COMMANDS, DOMAIN
 from custom_components.cassist.runtime import Access
 from custom_components.cassist.storage import PairingFile, StorageFailed
 from custom_components.cassist.tests.runtime_fixture import DAY, NAME, RuntimeCase
+
+
+def repairs_manager(hass):
+    """The two Core versions keep it in different places."""
+    data = hass.data["repairs"]
+    return data["flow_manager"] if isinstance(data, dict) else data.flow_manager
 
 
 async def mismatch(*_):
@@ -64,6 +71,23 @@ class RepairsTest(RuntimeCase):
             DOMAIN, context={"source": "reconfigure", "entry_id": self.entry.entry_id})
         self.assertEqual((result["type"], result["reason"]), (FlowResultType.ABORT, "pair_again"))
         self.assertEqual(result["next_flow"][1], "next")
+
+    async def test_cores_own_flow_managers_accept_the_windows(self):
+        await self.live(days=6)
+        self.hass.config.components.add(DOMAIN)
+        self.hass.data.setdefault("repairs", {})  # Core 2026.10 fills this one
+        issue_handler.async_setup(self.hass)
+        manager = repairs_manager(self.hass)
+        issue, = ir.async_get(self.hass).issues.values()
+        for _ in range(2):  # the second time, the pairing window is open already
+            form = await manager.async_init(DOMAIN, context={"issue_id": issue.issue_id})
+            self.assertEqual(form["step_id"], "confirm")
+            result = await manager.async_configure(form["flow_id"], {})
+            self.assertIs(result["type"], FlowResultType.ABORT)
+            window, = self.hass.config_entries.flow.async_progress()
+            self.assertEqual(window["step_id"], "reconfigure")
+            self.assertEqual(result["next_flow"][1], window["flow_id"])
+        self.assertEqual(self.issues(), {"approval_ending"})  # until paired again
 
     async def not_confirmed(self):
         self.entry = await self.add_entry()

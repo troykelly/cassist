@@ -9,7 +9,12 @@ from types import MappingProxyType, ModuleType
 from unittest.mock import AsyncMock, patch
 
 from homeassistant import loader
-from homeassistant.config_entries import HANDLERS, ConfigEntries, ConfigEntry, ConfigFlow
+from homeassistant.config_entries import (
+    HANDLERS,
+    ConfigEntries,
+    ConfigEntry,
+    ConfigFlow,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
 
@@ -60,6 +65,12 @@ class EntryVersion(ConfigFlow):
     """Supply Core migration metadata and the first step of a reauth."""
 
     async def async_step_reauth(self, _data):
+        return await self.async_step_reauth_removed()
+
+    async def async_step_reconfigure(self, _input=None):
+        return self.async_show_form(step_id="reconfigure")
+
+    async def async_step_reauth_removed(self, _input=None):
         return self.async_show_form(step_id="reauth_removed")
 
 
@@ -75,6 +86,7 @@ class RuntimeCase(unittest.IsolatedAsyncioTestCase):
         self.integration = loader.Integration(
             self.hass, cassist.__name__, Path(cassist.__file__).parent,
             {"domain": DOMAIN, "name": "Synthetic Cassist runtime", "version": "0.0.0"},
+            {path.name for path in Path(cassist.__file__).parent.iterdir()},
         )
         self.hass.data[loader.DATA_INTEGRATIONS][DOMAIN] = self.integration
         self.hass.data[loader.DATA_COMPONENTS][DOMAIN] = cassist

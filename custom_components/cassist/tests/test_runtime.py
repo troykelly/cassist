@@ -10,7 +10,12 @@ from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 
 from custom_components.cassist import _player_link, client, runtime
 from custom_components.cassist._local_transport import IdentityMismatch
-from custom_components.cassist._player_types import Command, Refused, Reply, RequestFailed
+from custom_components.cassist._player_types import (
+    Command,
+    Refused,
+    Reply,
+    RequestFailed,
+)
 from custom_components.cassist.const import DOMAIN
 from custom_components.cassist.runtime import Access
 from custom_components.cassist.storage import PairingFile, StorageFailed
@@ -104,6 +109,19 @@ class ConnectionTest(RuntimeCase):
         await self.engine.drop()
         await self.until(lambda: player._link is None)
         self.assertEqual((await self.retry_delay(), player._failures), (2, 1))
+
+    async def test_a_long_delay_closes_the_connection_first(self):
+        player = await self.live()
+        await self.engine.end_watch("unavailable")
+        await self.retry_delay()
+        await self.idle()
+        self.assertEqual(self.engine.connections, 1)
+        self.time.advance(2)
+        await self.until(lambda: player.access is Access.LIVE)
+        player._failures = 5
+        await self.engine.end_watch("unavailable")
+        self.assertEqual(await self.retry_delay(), 60)
+        await self.until(lambda: self.engine.connections == 0)
 
     async def test_a_new_instance_is_the_same_player(self):
         player = await self.live()
