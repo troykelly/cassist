@@ -245,8 +245,9 @@ other.
 
 Some messages ask you to begin a new list of pairings. Every device must then be paired
 again, and IDs start at 1 again. Stop the player itself, which `player stop` does not do:
-press Ctrl+C where `serve` runs, or stop its service. Rename the folder `pairings` in its
-state folder, and start the player. With the state folder from the example above:
+press Ctrl+C where `serve` runs, or use `systemctl --user stop cassist-player` for the
+installer's service. Rename the folder `pairings` in its state folder, and start the
+player. With the state folder from the example above:
 
 ```sh
 mv -T "$HOME/cassist-state/pairings" "$HOME/cassist-state/pairings-old"
@@ -279,9 +280,10 @@ https://192.168.1.20:8443
 Do this if you suspect that a music file has taken over `ffmpeg`, or that somebody has
 copied the state folder:
 
-1. Stop the player itself: press Ctrl+C in the terminal where `serve` runs, or stop the
-   service that runs it. `cassist-engine player stop` only ends the music and is not
-   enough. Remove the suspicious file from your music.
+1. Stop the player itself: press Ctrl+C in the terminal where `serve` runs. If the
+   installer's service runs it, use `systemctl --user stop cassist-player`. The command
+   `cassist-engine player stop` only ends the music and is not enough. Remove the
+   suspicious file from your music.
 2. Rename the state folder and make a new, empty one. With the example above:
 
    ```sh
