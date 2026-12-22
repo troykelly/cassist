@@ -320,6 +320,7 @@ class Listener(unittest.TestCase):
             (86, ['RestrictAddressFamilies='], {}),
             (87, ['RestrictNamespaces=no'], {}),
             (88, without('SystemCallFilter', 'shmget'), {}),
+            (89, ['SystemCallErrorNumber='], {}),
             (90, ['BindPaths='], {})]
         if not CARD:
             cases.append((80, [], {'sound': 'direct'}))
