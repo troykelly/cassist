@@ -42,7 +42,7 @@ _UNUSABLE = f"{_KEY}.unusable."
 _ASIDE = re.compile(rf"{re.escape(_KEY)}\.(?:newer|unusable)\.[0-9a-f]{{32}}")
 # How Core names what it could not parse: only our key, and only its own time.
 _CORRUPT = re.compile(
-    rf"{re.escape(_KEY)}\.corrupt\.\d{{4}}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{{6}})?\+00:00"
+    rf"{re.escape(_KEY)}\.corrupt\.[0-9]{{4}}-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9](?:\.[0-9]{{6}})?\+00:00"
 )
 
 
@@ -143,6 +143,12 @@ class PairingFile:
         async with self._lock:
             data = await self._read(self._store)
         return _pairing(data["pairings"], handle)
+
+    async def has(self, handle: str) -> bool:
+        """Whether there is a record, usable or not: it can still hold a token."""
+        async with self._lock:
+            data = await self._read(self._store)
+        return handle in data["pairings"]
 
     async def set_flags(
         self,

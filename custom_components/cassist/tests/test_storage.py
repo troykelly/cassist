@@ -94,6 +94,20 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
             ):
                 self.assertIsNone(await self.restarted().pairing(handle))
 
+    async def test_damaged_record_is_still_there(self):
+        handle = await self.file.save(credentials())
+        self.assertTrue(await self.file.has(handle))
+        self.assertFalse(await self.file.has("missing"))
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        for damaged in ({**data["data"]["pairings"][handle], "expires": None}, {"token": TOKEN}, TOKEN, None):
+            data["data"]["pairings"][handle] = damaged
+            self.path.write_text(json.dumps(data), encoding="utf-8")
+            with self.subTest(kind=type(damaged).__name__):
+                self.assertIsNone(await self.restarted().pairing(handle))
+                self.assertTrue(await self.restarted().has(handle))
+        with patch("homeassistant.util.json.load_json", side_effect=OSError), self.assertRaises(StorageFailed):
+            await self.restarted().has(handle)
+
     async def test_failed_write_is_noticed_and_leaves_the_old_file(self):
         first = await self.file.save(credentials())
         before = self.path.read_bytes()
@@ -678,8 +692,9 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
             await self.file.told(name)
             clock.time.return_value = 4_000_000_000  # a wrong clock proves nothing
             self.assertEqual((await self.file.recover()).again_in, 6 * 3600)
-            clock.monotonic.return_value += 29 * day
-            await self.file.recover()
+            for days in (10, 19):  # each step counts once
+                clock.monotonic.return_value += days * day
+                await self.file.recover()
             clock.monotonic.return_value = 7.0  # after a restart it starts anew
             again = self.restarted()
             await again.recover()
@@ -780,6 +795,8 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
         foreign = [
             f"cassist.pairings2.corrupt.{time}", f"other.cassist.pairings.corrupt.{time}", "cassist.pairings.corrupt.mine",
             f"{ours}.bak", "cassist.pairings.backup", "cassist.pairings.newer.mine",
+            f"cassist.pairings.newer.{'0' * 32}.bak", f"cassist.pairings.unusable.{'0' * 32}.bak",
+            ours.replace("2026", "\u0662\u0660\u0662\u0666"),  # digits, but not Core's
         ]
         for name in (ours, *foreign):
             self.path.with_name(name).write_text(TOKEN)
