@@ -39,6 +39,7 @@ const SAMPLES: usize = FRAMES * 2;
 pub(crate) type SeekApply<'a> = dyn FnMut(Instant, &dyn Fn() -> Instant) -> bool + 'a;
 // 48 frames at 48 kHz, rounded down at the maximum clock rate accepted by
 // BroadcastClock (nominal * 1.001): the least media period.
+#[cfg(any(target_os = "linux", test))] // same gate as its only user, least_ns
 const LEAST_PERIOD_NS: u64 = 999_000;
 // Scheduled due times step by this, about 5% faster than the media at every
 // accepted rate. A late first send therefore regains its stall margin at about

@@ -72,6 +72,20 @@ reordered packet. Seek and URL-switch boundaries keep the same schedule and gap.
 These bounds cover send admission only, with no claim about wire spacing or
 presentation accuracy.
 
+One measurement, as evidence and not a promise: a single 5 s release run of
+`kernel_timer_paces_a_sustained_loopback_stream` with a 500,000 ns gap, on an
+idle aarch64 virtual machine (Linux 7.0.14-linuxkit, 24 CPUs) over loopback.
+All 5,000 packets were sent and received.
+
+| Lateness | p50 | p99 | p99.9 | max |
+| --- | --- | --- | --- | --- |
+| Alarm | 0.315 ms | 0.379 ms | 0.457 ms | 0.900 ms |
+| Send after its window opened | 0.354 ms | not recorded | 0.589 ms | 0.992 ms |
+
+Typical lateness left little room under the 0.5 ms (`1 ms - g`) condition for
+lateness not to accumulate. Rare worse wakes were absorbed. Target hardware,
+behaviour under load, wire spacing and audible output are unmeasured.
+
 The private Linux composition reads checked `CLOCK_MONOTONIC` in the
 collector's time namespace for semantic checks, including the recheck before
 handoff. The worker sleeps on one reusable `CLOCK_MONOTONIC` timer descriptor
