@@ -47,6 +47,7 @@ const STEADY: Timing = Timing {
     first_audio_limit: Duration::from_secs(600),
     output_stall: Duration::from_secs(60),
     speed: 1_000_000,
+    late_look: false,
 };
 /// Silence soon follows when the decoder has nothing.
 const EAGER: Timing = Timing {
@@ -117,6 +118,12 @@ attended() { read -r _ _ _ parent _ < /proc/$$/stat && [ "$parent" = "$test" ]; 
 exec 3<>"$dir/speaker" >"$dir/speaker" 3>&-
 case $mode in
 lost) /usr/bin/head -c 8192; exit 1 ;;
+# All input is taken, but the last of it never finishes playing.
+linger)
+    /usr/bin/cat
+    while attended; do /usr/bin/sleep 0.2; done
+    exit 0
+    ;;
 unpaced) exec /usr/bin/cat > /dev/null ;;
 blocked)
     while attended; do /usr/bin/sleep 0.2; done
@@ -292,6 +299,7 @@ struct Speaker {
     epoll: Epoll,
     bytes: Vec<u8>,
     start: usize,
+    received: usize,
     /// All silent frames read, and how often content came after silence.
     silent: usize,
     gaps: usize,
@@ -321,6 +329,7 @@ impl Speaker {
             epoll,
             bytes: Vec::new(),
             start: 0,
+            received: 0,
             silent: 0,
             gaps: 0,
             was_silent: false,
@@ -334,6 +343,7 @@ impl Speaker {
         let mut chunk = [0; 16 * 1024];
         let count = self.file.read(&mut chunk).unwrap_or(0);
         self.bytes.extend(&chunk[..count]);
+        self.received += count;
         count > 0
     }
 
@@ -436,10 +446,30 @@ impl Speaker {
             if reached {
                 return heard;
             }
-            assert!(Instant::now() < deadline, "state not reached");
+            assert!(
+                Instant::now() < deadline,
+                "{state:?} not reached: {}, {} bytes received",
+                describe(player),
+                self.received
+            );
             self.wait(5);
         }
     }
+}
+
+/// The state of a player, for a test that waited in vain.
+fn describe(player: &Player) -> String {
+    let status = player.status();
+    format!(
+        "{:?} {:?} at {} ms, error {:?}, queue {:?}, skipped {} {:?}",
+        status.state,
+        status.track,
+        status.rendered_position_ms,
+        status.error,
+        status.queue,
+        status.skipped,
+        status.last_skipped
+    )
 }
 
 /// Exact comparison that says where and how the content differs.
@@ -1030,21 +1060,44 @@ fn a_search_backwards_turns_round_at_the_start() {
     assert_eq!(status.last_skipped, last);
 }
 
-/// The output cannot finish, because nobody reads the last of the folder.
+/// The output has everything, but does not finish by itself.
 #[test]
 fn moves_still_work_while_the_last_audio_drains() {
+    let folder = || (0..1_000).chain(0..17_000);
     let rig = Rig::new();
     let player = rig.player(STEADY);
     for forwards in [true, false] {
         let _ = fs::remove_file(rig.0.join("decoders"));
+        rig.mode("output", "linger");
         let mut speaker = Speaker::open(&rig);
-        // More than the FIFO holds, but no more than the pipes together.
         let album = rig.album(&[Some(1_000), Some(17_000)]);
         player.play_folder(album).unwrap();
+        let deadline = Instant::now() + HANG;
+        let mut heard = Vec::new();
         // The last decoder is reaped in the same step that starts the drain.
-        Stuck::wait("not draining", || {
-            rig.started("decoders").len() == 2 && rig.alive("decoders") == 0
-        });
+        while heard.len() < folder().count()
+            || rig.started("decoders").len() < 2
+            || rig.alive("decoders") > 0
+        {
+            assert!(
+                Instant::now() < deadline,
+                "not draining: {}, decoders {} of {} alive, outputs {} of {}, {} bytes received",
+                describe(&player),
+                rig.alive("decoders"),
+                rig.started("decoders").len(),
+                rig.alive("outputs"),
+                rig.started("outputs").len(),
+                speaker.received
+            );
+            while speaker.receive() {
+                while let Some(frame) = speaker.buffered() {
+                    heard.extend(frame);
+                }
+            }
+            speaker.wait(5);
+        }
+        assert_heard(&heard, folder(), "drained");
+        assert_eq!(player.status().state, State::Playing);
         assert_at(&player, 2, 2);
         assert_eq!(rig.alive("outputs"), 1);
         if forwards {
@@ -1053,17 +1106,54 @@ fn moves_still_work_while_the_last_audio_drains() {
             assert_eq!((status.state, status.track), (State::Stopped, None));
             assert_eq!(status.queue, None);
         } else {
+            rig.mode("output", "normal");
             player.previous().unwrap();
             assert_eq!(player.status().state, State::Playing);
             let heard = speaker.until(&player, State::Stopped);
-            // What had left the old output, then the whole folder again.
-            let folder = || (0..1_000).chain(0..17_000);
-            let before = heard.len() - folder().count();
-            assert_heard(&heard[..before], folder().take(before), "before");
-            assert_heard(&heard[before..], folder(), "again");
+            assert_heard(&heard, folder(), "again");
         }
         rig.assert_no_children();
     }
+}
+
+/// The first decoder ends after the owner last looked for something to open.
+/// If it then went to sleep, only a limit far beyond `HANG` would wake it.
+#[test]
+fn an_end_noticed_late_still_opens_the_next_file() {
+    const FAR: Duration = Duration::from_secs(600);
+    let rig = Rig::new();
+    let player = rig.player(Timing {
+        grace: FAR,
+        output_stall: FAR,
+        late_look: true,
+        ..STEADY
+    });
+    // With nothing left to play, it waits for the next file.
+    let mut speaker = Speaker::open(&rig);
+    let lengths = [1_000, 1, 1_024, 700];
+    player.play_folder(rig.album(&lengths.map(Some))).unwrap();
+    let heard = speaker.until(&player, State::Stopped);
+    assert_heard(&heard, lengths.into_iter().flat_map(|end| 0..end), "late");
+    assert_eq!(speaker.silent, 0);
+    rig.assert_no_children();
+    drop(speaker);
+
+    // With more left than the output takes, it waits for the output.
+    let _ = fs::remove_file(rig.0.join("decoders"));
+    rig.mode("output", "blocked");
+    let _speaker = Speaker::open(&rig);
+    player
+        .play_folder(rig.album(&[Some(6_000), Some(1_000)]))
+        .unwrap();
+    let deadline = Instant::now() + HANG;
+    while rig.started("decoders").len() < 2 {
+        let state = describe(&player);
+        assert!(Instant::now() < deadline, "not opened: {state}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_at(&player, 1, 2);
+    player.stop().unwrap();
+    rig.assert_no_children();
 }
 
 #[test]

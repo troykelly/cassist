@@ -80,6 +80,10 @@ pub(super) struct Timing {
     /// Multiple of real time. A sound card is slower; a device that does not
     /// pace at all, such as `null`, must not keep the processor busy.
     pub(super) speed: u32,
+    /// Looks at a decoder only once it has exited. Its end is then always
+    /// noticed by `next_block`, never by an event before `prepare`.
+    #[cfg(test)]
+    pub(super) late_look: bool,
 }
 
 impl Timing {
@@ -90,6 +94,8 @@ impl Timing {
         first_audio_limit: Duration::from_secs(5 * 60),
         output_stall: Duration::from_secs(10),
         speed: 2,
+        #[cfg(test)]
+        late_look: false,
     };
 
     /// How long the first audio may take when starting at `position_ms`.
@@ -1121,11 +1127,11 @@ impl Owner {
             if self.block.pending().is_empty() {
                 let ahead = self.paced.saturating_duration_since(Instant::now());
                 if !ahead.is_zero() {
-                    return self.watch(false).map(|()| Some(ahead));
+                    return self.wait(false, ahead);
                 }
                 match self.next_block()? {
                     Next::Ready => {}
-                    Next::Wait(time) => return self.watch(false).map(|()| Some(time)),
+                    Next::Wait(time) => return self.wait(false, time),
                     Next::Changed => {
                         if self.active.is_none() {
                             return Ok(None);
@@ -1165,14 +1171,24 @@ impl Owner {
                     let Some(left) = self.timing.output_stall.checked_sub(waited) else {
                         return Err(Error::OutputFailed);
                     };
-                    return self.watch(true).map(|()| Some(left));
+                    return self.wait(true, left);
                 }
                 Err(_) => return Err(Error::OutputFailed),
             }
         }
         // More can be written; let commands and decoder events in first.
         let limit = self.timing.output_stall;
-        self.watch(true).map(|()| Some(limit))
+        self.wait(true, limit)
+    }
+
+    /// Every wait while a track plays or is being opened goes through here.
+    /// This pass may have noticed the end of a decoder only after it called
+    /// `prepare`, so do that again: never wait for a file nobody is opening.
+    /// An answer taken here has yet to wake the owner, so it is not slept on.
+    fn wait(&mut self, output: bool, limit: Duration) -> Result<Option<Duration>, Error> {
+        self.prepare()?;
+        self.watch(output)?;
+        Ok(Some(limit))
     }
 
     fn watch(&mut self, output: bool) -> Result<(), Error> {
@@ -1204,6 +1220,12 @@ impl Owner {
     /// content position alone (paused, or the decoder is behind).
     fn next_block(&mut self) -> Result<Next, Error> {
         let playing = self.active.as_ref().is_some_and(|active| !active.paused);
+        #[cfg(test)]
+        if let Some(active) = self.active.as_ref().filter(|_| self.timing.late_look) {
+            if let Some(source) = &active.source {
+                source.decoder.wait_for_exit();
+            }
+        }
         if playing && self.decoded.frames() < BLOCK_FRAMES {
             self.fill()?;
         }
