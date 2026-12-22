@@ -183,13 +183,20 @@ impl Player for Fake {
         let (done, result) = oneshot::channel();
         let title = folder.title().map(str::to_owned);
         self.tell(Event::Browse(title, done, call));
-        Box::pin(async { result.await.unwrap_or(Err("unavailable")) })
+        let state = self.state.clone();
+        Box::pin(async move {
+            // The real player can drop the call when this is polled.
+            assert_unlocked(&state);
+            result.await.unwrap_or(Err("unavailable"))
+        })
     }
 
     fn prepare(&self, _: &PlayerEntry, call: Call) -> Preparing {
         let (done, result) = oneshot::channel();
         self.tell(Event::Prepare(done, call, self.clone()));
-        Box::pin(async {
+        let state = self.state.clone();
+        Box::pin(async move {
+            assert_unlocked(&state);
             let gone = Err(Refusal::Error("unavailable"));
             result.await.unwrap_or(gone)
         })

@@ -310,6 +310,11 @@ whether or not the engine has a player:
   `not_found`.
 - A connection keeps the list of the last folder for five minutes, or until its next
   browse without a cursor. Further pages come from that list, not from storage.
+- A connection can have one player watch. Nothing polls: the player wakes it. It sends
+  at most one event per second, and none before the last one is acknowledged. After 10
+  seconds without that it ends. An open watch turns off the idle limit.
+- The player right is checked when a snapshot or page is made, and again when it is
+  written.
 - Every command gets one final reply while the connection and the authority last.
 - Payloads have a budget of 512 KiB for each connection, reserved before the work
   starts. Room for two `stop` commands is always kept.
