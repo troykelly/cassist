@@ -1,0 +1,659 @@
+"""One player per entry: connection, commands, browsing and their limits.
+
+Nothing here polls. Each timer runs once: the next connection attempt, the
+live minute, the quiet minute and the reminder. The rules are those of
+api/app-wire/local-player.md.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import random
+import time
+from collections.abc import Awaitable, Callable, Coroutine
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import StrEnum, auto
+from typing import TYPE_CHECKING, Any, Literal, Protocol
+
+from homeassistant.config_entries import SOURCE_REAUTH
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError
+
+from . import _player_link, client, issues
+from ._entry import ENTRY_SUCCESS
+from ._guard import Guard
+from ._local_transport import IdentityMismatch
+from ._player_types import (
+    Command,
+    Item,
+    NotNegotiated,
+    Page,
+    Refused,
+    Reply,
+    RequestFailed,
+    Snapshot,
+)
+from .const import (
+    CONF_PAIRING,
+    LIVE_SECONDS,
+    RECONNECT_SECONDS,
+    REMINDER_SECONDS,
+    REQUEST_SECONDS,
+)
+from .storage import PairingFile, StorageFailed
+
+if TYPE_CHECKING:
+    from homeassistant.config_entries import ConfigEntry
+    from homeassistant.core import Event, HomeAssistant
+
+    from .storage import StoredPairing
+
+_LOGGER = logging.getLogger(__name__)
+
+PLATFORMS = (Platform.MEDIA_PLAYER, Platform.SENSOR)
+IDLE_SECONDS = 60  # the engine closes a connection without a watch after this
+BROWSE_SECONDS = 20
+BROWSE_PAGES = 16
+BROWSE_WAITING = 4
+# Any other error says that the engine does not follow the contract.
+_WATCH_LATER = {"lost", "unavailable", "rate_limited", "deadline_exceeded", "cancelled"}
+_COMMAND_ERRORS = {"unavailable", "rate_limited", "deadline_exceeded", "cancelled", "forbidden"}
+
+type Attempt = Literal["ok", "not_confirmed", "no_answer"]
+
+
+class Access(StrEnum):
+    """Whether Home Assistant can use the player, and why not."""
+
+    CONNECTING = auto()
+    LIVE = auto()
+    WAITING = auto()
+    EXPIRED = auto()
+    REMOVED = auto()
+    NOT_CONFIRMED = auto()
+    UPDATE_NEEDED = auto()
+
+
+class Timer(Protocol):
+    """What call_later returns."""
+
+    def cancel(self) -> None:
+        """Forget the call."""
+
+
+@dataclass(frozen=True, slots=True)
+class Surroundings:
+    """Time, chance and network, so that tests need none of them."""
+
+    now: Callable[[], float]
+    call_later: Callable[[float, Callable[[], None]], Timer]
+    wall: Callable[[], float] = time.time
+    chance: Callable[[], float] = random.random
+    open_link: Callable[..., Awaitable[_player_link.PlayerLink]] = _player_link.open_link
+
+
+class _Events:
+    """The callbacks of one link; those of an older link are ignored."""
+
+    def __init__(self, runtime: PlayerRuntime) -> None:
+        self._runtime = runtime
+        # What arrived before watch() could return to its caller.
+        self.latest: Snapshot | None = None
+        self.ended: str | None = None
+        self.dead = False
+
+    def snapshot(self, snapshot: Snapshot) -> None:
+        self._runtime._on_snapshot(self, snapshot)
+
+    def watch_ended(self, code: str) -> None:
+        self._runtime._on_watch_ended(self, code)
+
+    def lost(self) -> None:
+        self._runtime._on_lost(self)
+
+
+@dataclass(slots=True)
+class _BrowseRun:
+    id: str | None
+    wanted: bool = True
+
+
+class PlayerRuntime:
+    """The state of one paired player, for its entities and repairs."""
+
+    def __init__(
+        self, hass: HomeAssistant, entry: ConfigEntry, pairings: PairingFile,
+        stored: StoredPairing, around: Surroundings | None = None,
+    ) -> None:
+        self.access = Access.CONNECTING
+        self.snapshot: Snapshot | None = None
+        self.expires = datetime.fromtimestamp(stored.expires, UTC)
+        self.instance: str | None = None
+        self._hass = hass
+        self._entry = entry
+        self._handle: str = entry.data[CONF_PAIRING]
+        self._pairings = pairings
+        self._credentials = stored.credentials
+        self._ends = stored.expires
+        self._watched = stored.watched
+        self._around = around or Surroundings(hass.loop.time, hass.loop.call_later)
+        self._guard = Guard(self._around.now, blocked=not stored.settled)
+        self._subscribers: list[Callable[[], None]] = []
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._timers: dict[str, Timer] = {}
+        self._link: _player_link.PlayerLink | None = None
+        self._events: _Events | None = None
+        self._closing: asyncio.Task[None] | None = None
+        self._attempt: asyncio.Task[Attempt] | None = None
+        self._trying = False
+        self._failures = 0
+        self._cleaned = False
+        self._stopped = False
+        self._commands: dict[Literal["stop", "other"], asyncio.Task[Reply]] = {}
+        self._browse_lock = asyncio.Lock()
+        self._browse_runs = 0
+        self._remove_stop_listener: Callable[[], None] | None = None
+
+    # For the entities
+
+    @property
+    def unconfirmed(self) -> bool:
+        """The quiet minute has not ended."""
+        return self._guard.blocked
+
+    def subscribe(self, changed: Callable[[], None]) -> Callable[[], None]:
+        """Call `changed` on the event loop whenever something may differ."""
+        self._subscribers.append(changed)
+        return lambda: self._subscribers.remove(changed)
+
+    async def command(self, command: Command, *, person: bool) -> Reply:
+        """Send a command at most once, or raise Refused without sending it."""
+        link = self._link
+        stop = command.kind == "stop"
+        # A person's Stop needs a connection, but no watch.
+        if self._stopped or link is None or not (self.access is Access.LIVE or (stop and person)):
+            return Reply("not_sent")
+        self._quiet_over()
+        if (key := self._guard.refusal(command.kind, person=person)) is not None:
+            raise Refused(key)
+        if stop:
+            # Nothing can have been sent after an open Stop, so its answer
+            # serves a second one as well.
+            task = self._commands.get("stop")
+        elif self._commands:
+            return Reply("error", "rate_limited")  # as the engine would say
+        else:
+            task = None
+        if task is None:
+            slot = "stop" if stop else "other"
+            task = self._spawn(self._send(link, command), "command")
+            self._commands[slot] = task
+            task.add_done_callback(lambda _: self._commands.pop(slot))
+        # A cancelled script must not lose the outcome.
+        return await asyncio.shield(task)
+
+    async def browse_folder(self, id: str | None) -> tuple[Page, tuple[Item, ...]]:
+        """Fetch all pages of a folder; one folder at a time."""
+        if self._browse_runs > BROWSE_WAITING:
+            raise Refused("browse_busy")
+        run = _BrowseRun(id)
+        self._browse_runs += 1
+        task = self._spawn(self._browse(run), "browse")
+        task.add_done_callback(self._browse_done)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # The page under way is awaited, because the link has one place
+            # for browsing. No other page follows.
+            run.wanted = False
+            if task.cancelled():
+                raise RequestFailed("lost") from None
+            raise
+
+    async def try_again(self) -> Attempt:
+        """Try once, because a person asked for it in the repair."""
+        if not self._trying:
+            if self.access is not Access.NOT_CONFIRMED or self._stopped:
+                return "ok"
+            self.access = Access.CONNECTING
+            self._start_attempt(repair=True)
+            self._notify()
+        attempt = self._attempt
+        try:
+            return await asyncio.shield(attempt)
+        except asyncio.CancelledError:
+            if attempt.cancelled():  # unloaded meanwhile
+                return "no_answer"
+            raise
+
+    # Life of the entry
+
+    def start(self) -> None:
+        """Make the one attempt that each setup permits."""
+        self._remove_stop_listener = self._hass.bus.async_listen_once(
+            EVENT_HOMEASSISTANT_STOP, self._on_home_assistant_stop,
+        )
+        self._check_reminder()
+        self._start_attempt()
+
+    async def _on_home_assistant_stop(self, _event: Event) -> None:
+        # Core does not unload entries when it stops.
+        self._remove_stop_listener = None
+        await self.stop()
+
+    async def stop(self) -> None:
+        """Leave no task, timer or connection behind."""
+        if self._stopped:
+            return
+        self._guard.tick()
+        settled = not self._guard.blocked and not self._commands
+        self._stopped = True
+        if self._remove_stop_listener is not None:
+            self._remove_stop_listener()
+            self._remove_stop_listener = None
+        for name in tuple(self._timers):
+            self._cancel(name)
+        if self._attempt is not None:
+            self._attempt.cancel()
+        self._drop_link()
+        if self._closing is not None:
+            await asyncio.wait([self._closing])
+        while tasks := [task for task in self._tasks if not task.done()]:
+            for task in tasks:
+                task.cancel()
+            await asyncio.wait(tasks)
+        self._drop_link()
+        if self._closing is not None:
+            await asyncio.wait([self._closing])
+        if settled:
+            await self._set_flags(settled=True)
+
+    def remove_issues(self) -> None:
+        """The repairs speak of a loaded entry; a reload raises them again."""
+        for kind in (issues.APPROVAL_ENDING, issues.NOT_CONFIRMED, issues.UPDATE_NEEDED):
+            issues.set_entry_issue(self._hass, self._entry, kind, False)
+
+    # Connection
+
+    def _start_attempt(self, *, repair: bool = False) -> None:
+        self._attempt = self._spawn(self._try(repair), "connection attempt")
+
+    async def _try(self, repair: bool) -> Attempt:
+        self._trying = True
+        try:
+            while True:
+                try:
+                    await self._connect()
+                except Exception as error:  # noqa: BLE001
+                    return self._failed(error, repair)
+                # A command can have become unknown while the watch was being
+                # registered. Then its snapshot is too old to count.
+                if not self._guard.needs_snapshot:
+                    return "ok"
+        finally:
+            self._trying = False
+
+    async def _connect(self) -> None:
+        """Open a connection if there is none, then register one watch."""
+        if self._link is None:
+            if self._closing is not None:
+                # One controller has one connection.
+                await asyncio.wait([self._closing])
+            events = self._events = _Events(self)
+            self._link = await self._around.open_link(self._credentials, events)
+            self.instance = self._link.instance
+            self._set_issue(issues.NOT_CONFIRMED, False)
+            self._set_issue(issues.UPDATE_NEEDED, False)
+        link, events = self._link, self._events
+        events.latest = events.ended = None
+        epoch = self._guard.epoch
+        if events.dead:
+            raise RequestFailed("lost")
+        snapshot = await link.watch()
+        if events.dead:
+            raise RequestFailed("lost")
+        if events.ended is not None:
+            raise RequestFailed(events.ended)
+        if events.latest is not None and events.latest.received >= snapshot.received:
+            snapshot = events.latest
+        self._guard.snapshot(epoch)
+        self._live(snapshot)
+
+    def _failed(self, error: Exception, repair: bool) -> Attempt:
+        """Decide between waiting and stopping for good."""
+        match error:
+            case IdentityMismatch():
+                self._end(Access.NOT_CONFIRMED)
+                return "not_confirmed"
+            case client.ReauthenticationRequired():
+                # Nobody says why. A pairing can end before the saved date if
+                # a clock was wrong; the text for REMOVED allows for that.
+                over = self._around.wall() >= self._ends
+                self._end(Access.EXPIRED if over else Access.REMOVED)
+            case NotNegotiated() | client.ProtocolFailure():
+                self._end(Access.UPDATE_NEEDED)
+            case RequestFailed(code="not_found"):
+                self._end(Access.REMOVED)
+            case RequestFailed(code=code) if code not in _WATCH_LATER:
+                self._end(Access.UPDATE_NEEDED)
+            case RequestFailed():
+                if error.code == "lost":
+                    self._drop_link()
+                self._wait(error.retry_after)
+            case _:
+                if not isinstance(error, client.Unavailable):
+                    # Only the type: a text could hold something private.
+                    _LOGGER.error("Unexpected %s while connecting to the player", type(error).__name__)
+                retry_after = getattr(error, "retry_after", None)
+                self._drop_link()
+                if repair and retry_after is None:
+                    # Still not confirmed, and only a person may try again.
+                    self._end(Access.NOT_CONFIRMED)
+                    return "no_answer"
+                # Only the confirmed player can have sent a Retry-After.
+                if retry_after is not None:
+                    self._set_issue(issues.NOT_CONFIRMED, False)
+                self._wait(retry_after)
+        return "ok"
+
+    def _live(self, snapshot: Snapshot) -> None:
+        if self.access is not Access.LIVE:
+            _LOGGER.info("Connected to %s", self._entry.title)
+        self.access = Access.LIVE
+        self.snapshot = snapshot
+        self._set_timer("live", LIVE_SECONDS, self._lived)
+        self._arm_quiet()
+        if not self._watched:
+            self._watched = True
+            self._spawn(self._set_flags(watched=True), "save flag")
+        self._drop_stale_reauth()
+        self._check_reminder()
+        self._notify()
+
+    def _lived(self) -> None:
+        self._failures = 0
+        if not self._cleaned:
+            # By now Core has saved the entry, so an old token can go.
+            self._cleaned = True
+            self._spawn(self._clean_up(), "clean up")
+
+    def _wait(self, retry_after: float | None) -> None:
+        """Drop the state and plan the next attempt, if one is allowed."""
+        if self.access is Access.LIVE:
+            _LOGGER.info("Lost the connection to %s", self._entry.title)
+        self._forget_state()
+        self.access = Access.WAITING
+        if self._watched:
+            step = RECONNECT_SECONDS[min(self._failures, len(RECONNECT_SECONDS) - 1)]
+            self._failures += 1
+            delay = max(step, retry_after or 0) * (1 + self._around.chance() * 0.5)
+            if delay >= IDLE_SECONDS:
+                self._drop_link()
+            self._set_timer("retry", delay, self._start_attempt)
+        else:
+            # Never live with this pairing: only a person may try again.
+            self._drop_link()
+        self._notify()
+
+    def _end(self, access: Access) -> None:
+        """Stop until a person or an administrator acts."""
+        self._forget_state()
+        self._cancel("retry")
+        self._drop_link()
+        self.access = access
+        self._set_issue(issues.NOT_CONFIRMED, access is Access.NOT_CONFIRMED)
+        self._set_issue(issues.UPDATE_NEEDED, access is Access.UPDATE_NEEDED)
+        self._check_reminder()
+        if access in (Access.EXPIRED, Access.REMOVED):
+            self._entry.async_start_reauth(self._hass)
+        self._notify()
+
+    def _forget_state(self) -> None:
+        self.snapshot = None
+        self._guard.lost()
+        self._cancel("live")
+        self._cancel("quiet")
+
+    def _drop_link(self) -> None:
+        link, self._link, self._events, self.instance = self._link, None, None, None
+        if link is not None:
+            self._closing = self._spawn(link.close(), "close connection")
+
+    # Called by the link
+
+    def _on_snapshot(self, events: _Events, snapshot: Snapshot) -> None:
+        if events is not self._events or self._stopped:
+            return
+        if self._trying:
+            events.latest = snapshot
+        elif self.access is Access.LIVE:
+            self.snapshot = snapshot
+            self._notify()
+
+    def _on_watch_ended(self, events: _Events, code: str) -> None:
+        if events is not self._events or self._stopped:
+            return
+        if self._trying:
+            events.ended = code
+        elif self.access is Access.LIVE:
+            self._failed(RequestFailed(code), False)
+
+    def _on_lost(self, events: _Events) -> None:
+        if events is not self._events or self._stopped:
+            return
+        if self._trying:
+            events.dead = True
+            return
+        self._drop_link()
+        # While waiting, this is only the engine closing an idle connection.
+        if self.access is Access.LIVE:
+            self._wait(None)
+
+    # Commands
+
+    async def _send(self, link: _player_link.PlayerLink, command: Command) -> Reply:
+        epoch = self._guard.sent()
+        self._arm_quiet()
+        try:
+            reply = await link.command(command)
+        except asyncio.CancelledError:
+            # Only stop() and Core's shutdown cancel this task. Whoever waits
+            # must still hear that the command may take effect.
+            reply = Reply("unknown")
+        except Exception as error:  # noqa: BLE001
+            _LOGGER.error("Unexpected %s while sending a command", type(error).__name__)
+            reply = Reply("unknown")
+        if reply.outcome == "unknown":
+            self._guard.unknown()
+            self._arm_quiet()
+            if self.access is Access.LIVE and self._link is link and not self._trying and not self._stopped:
+                # Once and at once, on this connection. The old snapshot stays
+                # until then, so that Stop stays within reach.
+                self._start_attempt()
+        elif reply.outcome == "accepted":
+            self._guard.accepted(epoch)
+            self._arm_quiet()
+        elif reply.outcome == "error" and reply.code not in _COMMAND_ERRORS and self._link is link:
+            if reply.code == "not_found":
+                if self._trying:
+                    self._attempt.cancel()  # or it would plan another one
+                self._end(Access.REMOVED)
+            elif self._trying:
+                self._events.dead = True
+                await link.close()
+            else:
+                self._drop_link()
+                self._wait(None)
+        self._notify()
+        return reply
+
+    def _arm_quiet(self) -> None:
+        if (due := self._guard.due) is None:
+            self._cancel("quiet")
+        else:
+            self._set_timer("quiet", max(0, due - self._around.now()), self._quiet_over)
+
+    def _quiet_over(self) -> None:
+        if not self._guard.blocked:
+            return
+        self._guard.tick()
+        self._arm_quiet()
+        if not self._guard.blocked:
+            self._notify()
+
+    # Browsing
+
+    async def _browse(self, run: _BrowseRun) -> tuple[Page, tuple[Item, ...]]:
+        async with self._browse_lock:
+            link = self._link
+            begin = self._around.now()
+            first: Page | None = None
+            items: list[Item] = []
+            cursor: str | None = None
+            for _ in range(BROWSE_PAGES):
+                if not run.wanted or link is None or link is not self._link or self.access is not Access.LIVE:
+                    raise RequestFailed("lost")
+                # A page takes at most REQUEST_SECONDS, so the run ends in time.
+                if self._around.now() - begin > BROWSE_SECONDS - REQUEST_SECONDS:
+                    raise Refused("browse_slow")
+                # Later pages need the folder's own identifier, also for the root.
+                page = await link.browse(run.id if first is None else first.id, cursor)
+                if first is None:
+                    first = page
+                elif (page.id, page.title, page.truncated) != (first.id, first.title, first.truncated):
+                    break
+                items.extend(page.items)
+                if (cursor := page.next_cursor) is None:
+                    if len({item.id for item in items}) != len(items):
+                        break
+                    return first, tuple(items)
+            # The pages do not belong together, or do not end.
+            if link is self._link:
+                if self._trying:
+                    self._events.dead = True
+                    await link.close()
+                else:
+                    self._drop_link()
+                    self._wait(None)
+            raise RequestFailed("lost")
+
+    def _browse_done(self, task: asyncio.Task[Any]) -> None:
+        self._browse_runs -= 1
+        if not task.cancelled():
+            task.exception()  # seen, even if the caller has gone
+
+    # Reminder and repairs
+
+    def _check_reminder(self) -> None:
+        self._cancel("reminder")
+        if self.access in (Access.EXPIRED, Access.REMOVED):
+            self._set_issue(issues.APPROVAL_ENDING, False)
+            return
+        left = self._ends - self._around.wall()
+        self._set_issue(issues.APPROVAL_ENDING, 0 < left <= REMINDER_SECONDS)
+        # Checks again when it fires, in case the clock was changed. After the
+        # end, "ends soon" is no longer true.
+        if left > 0:
+            wait = left - REMINDER_SECONDS if left > REMINDER_SECONDS else left
+            self._set_timer("reminder", wait, self._check_reminder)
+
+    def _set_issue(self, kind: str, present: bool) -> None:
+        issues.set_entry_issue(self._hass, self._entry, kind, present)
+
+    def _drop_stale_reauth(self) -> None:
+        """Access works again, so do not ask for a code any more."""
+        for flow in tuple(self._entry.async_get_active_flows(self._hass, {SOURCE_REAUTH})):
+            # Not while a code is being used.
+            if str(flow.get("step_id")).startswith("reauth"):
+                self._hass.config_entries.flow.async_abort(flow["flow_id"])
+
+    # Helpers
+
+    async def _set_flags(self, **flags: bool) -> None:
+        try:
+            await self._pairings.set_flags(self._handle, **flags)
+        except StorageFailed:
+            # Both flags then keep the careful value.
+            _LOGGER.warning("Could not save the state of %s", self._entry.title)
+
+    async def _clean_up(self) -> None:
+        try:
+            await issues.tidy(self._hass)
+        except StorageFailed:
+            _LOGGER.warning("Could not delete unused pairings of Cassist")
+
+    def _spawn[T](self, work: Coroutine[Any, Any, T], name: str) -> asyncio.Task[T]:
+        task = self._hass.async_create_background_task(work, f"cassist {name}", eager_start=True)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    def _set_timer(self, name: str, delay: float, action: Callable[[], None]) -> None:
+        self._cancel(name)
+
+        def fire() -> None:
+            self._timers.pop(name, None)
+            action()
+
+        self._timers[name] = self._around.call_later(delay, fire)
+
+    def _cancel(self, name: str) -> None:
+        if (timer := self._timers.pop(name, None)) is not None:
+            timer.cancel()
+
+    def _notify(self) -> None:
+        if not self._stopped:
+            for changed in tuple(self._subscribers):
+                changed()
+
+
+async def async_setup_player(
+    hass: HomeAssistant, entry: ConfigEntry, around: Surroundings | None = None,
+) -> bool | None:
+    """Load the entities, then connect in the background."""
+    pairings = PairingFile.get(hass)
+    handle = entry.data.get(CONF_PAIRING)
+    try:
+        stored = await pairings.pairing(handle) if isinstance(handle, str) else None
+        if stored is not None and stored.settled:
+            # Until a clean end, a restart must assume an open command. If this
+            # cannot be saved, no command may be sent at all.
+            await pairings.set_flags(handle, settled=False)
+    except StorageFailed:
+        # Not ConfigEntryNotReady: Core would plan attempts of its own.
+        raise ConfigEntryError("The saved pairing could not be read or changed") from None
+    if stored is None:
+        raise ConfigEntryAuthFailed("The saved pairing is missing")
+    try:
+        await issues.raise_leftovers(hass)
+    except StorageFailed:
+        _LOGGER.warning("Could not look for unfinished pairings of Cassist")
+    runtime = entry.runtime_data = PlayerRuntime(hass, entry, pairings, stored, around)
+    try:
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except BaseException:
+        await runtime.stop()
+        raise
+    runtime.start()
+    return ENTRY_SUCCESS
+
+
+async def async_unload_player(hass: HomeAssistant, entry: ConfigEntry) -> bool | None:
+    """Unload the entities, then end everything that runs."""
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        return False
+    await entry.runtime_data.stop()
+    entry.runtime_data.remove_issues()
+    return ENTRY_SUCCESS
+
+
+async def async_remove_player(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Delete the token; the pairing on the player ends by itself."""
+    handle = entry.data.get(CONF_PAIRING)
+    if isinstance(handle, str):
+        try:
+            await PairingFile.get(hass).delete(handle)
+        except StorageFailed:
+            _LOGGER.warning("Could not delete the saved pairing of %s", entry.title)
