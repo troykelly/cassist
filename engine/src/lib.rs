@@ -18,6 +18,8 @@ pub mod file_source;
 pub mod graph;
 pub mod lan;
 pub mod lan_service;
+#[cfg(target_os = "linux")]
+pub mod local_player;
 mod network_pcm;
 pub mod private_engine;
 pub mod processing;
