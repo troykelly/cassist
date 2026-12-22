@@ -489,6 +489,13 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
                 await self.hass.config_entries.async_remove(entry.entry_id)
                 await self.core_saves()
 
+    async def test_unexpected_error_of_the_recovery_does_not_stop_pairing(self):
+        self.issues.recover.side_effect = RuntimeError("synthetic detail")
+        with self.assertLogs(config_flow._LOGGER, "ERROR") as logs:
+            self.assertIs((await self.pair())["type"], CREATED)
+        self.assertEqual(len(logs.output), 2)  # at opening and before sending
+        self.assertNotIn("synthetic detail", "".join(logs.output))
+
     async def test_unusable_file_is_set_aside_at_opening_and_before_sending(self):
         async def recover(_hass):
             await self.file.recover()

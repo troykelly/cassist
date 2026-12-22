@@ -390,10 +390,15 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
     async def _async_recover(self) -> None:
         """Set aside a pairing file that nothing can use; often there is none.
 
-        If that is not possible, saving the attempt fails and nothing is sent.
+        Whatever goes wrong must not close the window. If the file cannot be
+        used, saving the attempt fails and nothing is sent.
         """
-        with suppress(StorageFailed):
+        try:
             await issues.recover(self.hass)
+        except StorageFailed:
+            pass
+        except Exception as error:  # noqa: BLE001 - only the type may be shown
+            _LOGGER.error("Unexpected %s while looking after the saved pairings", type(error).__name__)
 
     async def _async_saved(self):
         entry = self._entry()
