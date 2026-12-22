@@ -10,15 +10,15 @@ from datetime import timedelta
 from typing import Any
 
 from homeassistant.components.media_player import (
-    DOMAIN as MEDIA_PLAYER_DOMAIN,
     SERVICE_PLAY_MEDIA,
     BrowseMedia,
     MediaPlayerEnqueue,
     MediaPlayerEntity,
-    MediaPlayerEntityFeature as Feature,
+    MediaPlayerEntityFeature,
     MediaPlayerState,
     MediaType,
 )
+from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceNotSupported
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
@@ -33,6 +33,7 @@ from .runtime import Access
 # Core must never let Stop wait behind a slow Play.
 PARALLEL_UPDATES = 0
 
+Feature = MediaPlayerEntityFeature
 _STATES = {
     PlayerState.PLAYING: MediaPlayerState.PLAYING,
     PlayerState.PAUSED: MediaPlayerState.PAUSED,
@@ -170,7 +171,7 @@ class CassistPlayer(CassistEntity, MediaPlayerEntity):
             raise error("only_own_music")
         if enqueue in (MediaPlayerEnqueue.ADD, MediaPlayerEnqueue.NEXT):
             raise ServiceNotSupported(
-                MEDIA_PLAYER_DOMAIN, SERVICE_PLAY_MEDIA, self.entity_id
+                Platform.MEDIA_PLAYER, SERVICE_PLAY_MEDIA, self.entity_id
             )
         if not await is_person(self.hass, self._context):
             raise error("automation_cannot_choose")

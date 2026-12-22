@@ -1,0 +1,373 @@
+"""The media player and its browser on a real Core, over a synthetic runtime."""
+
+import asyncio
+import logging
+import time
+import unittest
+from datetime import timedelta
+from unittest.mock import patch
+
+from homeassistant.components.media_player import (
+    BrowseError,
+    MediaPlayerEntityFeature,
+)
+from homeassistant.core import Context
+from homeassistant.exceptions import HomeAssistantError, ServiceNotSupported
+from homeassistant.helpers import entity_registry as er
+from homeassistant.util import dt as dt_util
+from homeassistant.util.ulid import ulid_at_time
+
+# First: it stands in for the runtime until that module exists.
+from custom_components.cassist.tests.player_fixture import (
+    DOMAIN,
+    FOLDER_ID,
+    INSTANCE,
+    MACHINE,
+    PERSON,
+    PLAYER,
+    SKIPPED_TITLE,
+    SKIPS,
+    TITLE,
+    TRACK_ID,
+    UNIQUE_ID,
+    Access,
+    PlayerCase,
+    file,
+    folder,
+    page,
+    snapshot,
+    track,
+)
+
+# isort: split
+from custom_components.cassist import media_player
+from custom_components.cassist._player_types import (
+    Command,
+    PlayerState,
+    Queue,
+    Refused,
+    Reply,
+    RequestFailed,
+)
+from custom_components.cassist.entity import is_person
+
+Feature = MediaPlayerEntityFeature
+IDLE = Feature.STOP | Feature.PLAY_MEDIA | Feature.BROWSE_MEDIA
+ACTIVE = (
+    IDLE | Feature.PLAY | Feature.PAUSE | Feature.NEXT_TRACK | Feature.PREVIOUS_TRACK
+)
+TRACK = f"cassist:{INSTANCE}:track:{TRACK_ID}"
+FOLDER = f"cassist:{INSTANCE}:folder:{FOLDER_ID}"
+
+
+class MediaPlayerTest(PlayerCase):
+    def entity(self):
+        return self.hass.data["media_player"].get_entity(PLAYER)
+
+    async def assert_refused(self, key, call):
+        with self.assertRaises(HomeAssistantError) as failure:
+            await call
+        self.assertEqual(failure.exception.translation_key, key)
+        self.assertIsNone(failure.exception.__cause__)
+
+    async def test_playing(self):
+        before = dt_util.utcnow()
+        state = await self.add_player()
+        self.assertEqual(state.state, "playing")
+        self.assertEqual(state.attributes["supported_features"], ACTIVE | Feature.SEEK)
+        self.assertEqual(state.attributes["media_title"], TITLE)
+        self.assertEqual(state.attributes["media_duration"], 245)
+        self.assertEqual(state.attributes["media_position"], 91)
+        self.assertEqual(state.attributes["media_content_type"], "music")
+        self.assertNotIn("media_content_id", state.attributes)
+        # 91.5 s at arrival is 91 s half a second earlier.
+        updated = state.attributes["media_position_updated_at"]
+        self.assertLess(abs(updated - before + timedelta(seconds=0.5)), timedelta(seconds=0.4))
+        self.assertEqual(state.attributes["queue_position"], 3)
+        self.assertEqual(state.attributes["queue_length"], 12)
+        self.assertIs(state.attributes["queue_cut"], False)
+        self.assertNotIn("skipped_count", state.attributes)
+
+    async def test_position_counts_from_arrival(self):
+        late = snapshot(received=asyncio.get_running_loop().time() - 20)
+        self.runtime.snapshot = late
+        updated = (await self.add_player()).attributes["media_position_updated_at"]
+        self.assertGreater(dt_util.utcnow() - updated, timedelta(seconds=20))
+
+    async def test_states_and_features(self):
+        await self.add_player()
+        for shown, state, features in (
+            (snapshot(PlayerState.PAUSED), "paused", ACTIVE | Feature.SEEK),
+            (snapshot(track=track(duration_ms=None)), "playing", ACTIVE),
+            (snapshot(PlayerState.STOPPED), "idle", IDLE),
+            (snapshot(PlayerState.FAILED, error="library_io"), "idle", IDLE),
+            (snapshot(control_allowed=False), "playing", Feature(0)),
+        ):
+            with self.subTest(state=state, features=features):
+                self.runtime.publish(snapshot=shown)
+                self.assertEqual(self.state().state, state)
+                self.assertEqual(self.state().attributes["supported_features"], features)
+        self.runtime.publish(snapshot=snapshot(PlayerState.FAILED, error="library_io"))
+        self.assertEqual(self.state().attributes["media_title"], TITLE)
+        self.runtime.publish(snapshot=None, access=Access.WAITING)
+        self.assertEqual(self.state().state, "unavailable")
+        self.assertNotIn("media_title", self.state().attributes)
+
+    async def test_position_never_exceeds_the_length(self):
+        self.runtime.snapshot = snapshot(track=track(position_ms=245_800))
+        self.assertEqual((await self.add_player()).attributes["media_position"], 245)
+
+    async def test_paused_position_has_no_age(self):
+        self.runtime.snapshot = snapshot(PlayerState.PAUSED)
+        self.assertEqual((await self.add_player()).attributes["media_position"], 90)
+
+    async def test_skips_and_single_file(self):
+        self.runtime.snapshot = snapshot(queue=None, skipped=SKIPS)
+        attributes = (await self.add_player()).attributes
+        self.assertEqual(attributes["skipped_count"], 2)
+        self.assertEqual(attributes["last_skipped_title"], SKIPPED_TITLE)
+        self.assertEqual(attributes["last_skipped_reason"], "damaged")
+        self.assertNotIn("queue_position", attributes)
+        self.assertIn("last_skipped_title", type(self.entity())._unrecorded_attributes)
+
+    async def test_writes_only_changes_and_never_polls(self):
+        await self.add_player()
+        writes = []
+        entity = self.entity()
+        self.assertFalse(entity.should_poll)
+        self.assertEqual(media_player.PARALLEL_UPDATES, 0)
+        self.assertIsNone(entity.parallel_updates)
+        self.assertFalse(hasattr(entity, "async_update") or hasattr(entity, "update"))
+        with patch.object(entity, "async_write_ha_state", side_effect=lambda: writes.append(1)):
+            self.runtime.publish()
+            self.runtime.publish(unconfirmed=True)
+            self.assertEqual(len(writes), 0)
+            paused = snapshot(PlayerState.PAUSED)
+            self.runtime.publish(snapshot=paused)
+            self.assertEqual(len(writes), 1)
+            # The same standstill, reported again later.
+            again = snapshot(PlayerState.PAUSED, received=paused.received + 9,
+                             track=track(sample_age_ms=4_000))
+            self.runtime.publish(snapshot=again)
+            self.assertEqual(len(writes), 1)
+            self.runtime.publish(snapshot=snapshot(PlayerState.PAUSED, queue=Queue(4, 12, False)))
+            self.assertEqual(len(writes), 2)
+
+    async def test_registry_and_removal(self):
+        await self.add_player()
+        entry = er.async_get(self.hass).async_get(PLAYER)
+        self.assertEqual(entry.unique_id, f"{UNIQUE_ID}_player")
+        self.assertEqual(len(self.runtime.listeners), 1)
+        await self.entity().async_remove()
+        self.assertEqual(self.runtime.listeners, [])
+
+    async def test_buttons(self):
+        await self.add_player()
+        for service, data, command in (
+            ("media_play", {}, Command("resume")),
+            ("media_pause", {}, Command("pause")),
+            ("media_stop", {}, Command("stop")),
+            ("media_next_track", {}, Command("next")),
+            ("media_previous_track", {}, Command("previous")),
+            ("media_seek", {"seek_position": 12.5},
+             Command("seek", position_ms=12_500, track_instance=7)),
+        ):
+            with self.subTest(service=service):
+                await self.call(service, **data)
+                self.assertEqual(self.runtime.commands.pop(), (command, True))
+                self.assertEqual(self.runtime.commands, [])
+
+    async def test_automation_buttons_are_marked(self):
+        await self.add_player()
+        for context in (
+            Context(), Context(user_id=MACHINE),
+            Context(user_id=PERSON, parent_id=Context().id),
+            Context(user_id=PERSON, id=ulid_at_time(time.time() - 6)),
+        ):
+            await self.call("media_stop", context)
+            self.assertEqual(self.runtime.commands.pop(), (Command("stop"), False))
+
+    async def test_person(self):
+        person = Context(user_id=PERSON)
+        self.assertTrue(await is_person(self.hass, person))
+        for context in (
+            None, Context(user_id="synthetic-unknown"),
+            Context(user_id=PERSON, id="not a ulid"),
+            Context(user_id=PERSON, id=ulid_at_time(time.time() + 60)),
+        ):
+            self.assertFalse(await is_person(self.hass, context))
+
+    async def test_outcomes_reach_the_caller_and_nothing_is_repeated(self):
+        await self.add_player()
+        for reply, key in (
+            (Reply("unknown"), "command_unconfirmed"),
+            (Reply("not_sent"), "player_closed"),
+            (Refused("still_checking"), "still_checking"),
+        ):
+            self.runtime.reply = reply
+            self.runtime.commands.clear()
+            await self.assert_refused(key, self.call("media_next_track"))
+            self.assertEqual(len(self.runtime.commands), 1)
+        self.assertEqual(self.state().state, "playing")
+
+    async def test_stop_overtakes_play_and_browse(self):
+        await self.add_player()
+        release = asyncio.Event()
+        self.runtime.waiting["play"] = release
+        browsing = asyncio.Event()
+
+        async def slow(id):
+            await browsing.wait()
+            return page()
+
+        self.runtime.browse_folder = slow
+        play = self.hass.async_create_task(
+            self.call("play_media", media_content_id=TRACK, media_content_type="music"))
+        browse = self.hass.async_create_task(self.entity().async_browse_media())
+        while not self.runtime.commands:
+            await asyncio.sleep(0)
+        async with asyncio.timeout(2):
+            await self.call("media_stop")
+        self.assertEqual([item[0].kind for item in self.runtime.commands], ["play", "stop"])
+        self.assertFalse(play.done() or browse.done())
+        release.set()
+        browsing.set()
+        await asyncio.gather(play, browse)
+
+    async def test_view_only_offers_nothing(self):
+        self.runtime.snapshot = snapshot(control_allowed=False)
+        await self.add_player()
+        for service in ("media_stop", "media_play", "media_next_track"):
+            with self.assertRaises(ServiceNotSupported):
+                await self.call(service)
+        self.assertEqual(self.runtime.commands, [])
+
+    def play(self, media_id=TRACK, context=None, **data):
+        return self.call("play_media", context, media_content_id=media_id,
+                         media_content_type="music", **data)
+
+    async def test_people_play_what_they_chose(self):
+        await self.add_player()
+        for media_id, id in ((TRACK, TRACK_ID), (FOLDER, FOLDER_ID)):
+            await self.play(media_id)
+            self.assertEqual(self.runtime.commands.pop(), (Command("play", id=id), True))
+        await self.play(enqueue="play")
+        await self.play(enqueue="replace")
+        self.assertEqual(len(self.runtime.commands), 2)
+
+    async def test_play_media_refusals_in_order(self):
+        await self.add_player()
+        machine = Context()
+        await self.assert_refused("folder_cut", self.play("cassist:note", machine))
+        for media_id in ("https://media.example/a.mp3", "media-source://tts/x",
+                         "cassist:x:track:short", TRACK + "\n"):
+            await self.assert_refused("only_own_music", self.play(media_id, machine))
+        await self.assert_refused("only_own_music", self.play(announce=True, context=machine))
+        for enqueue in ("add", "next"):
+            with self.assertRaises(ServiceNotSupported):
+                await self.play(enqueue=enqueue, context=machine)
+        self.runtime.instance = "AnotherInstance"
+        await self.assert_refused("automation_cannot_choose", self.play(context=machine))
+        await self.assert_refused("item_gone", self.play())
+        self.assertEqual(self.runtime.commands, [])
+
+    async def test_seek_limits(self):
+        await self.add_player()
+        for position in (604_801, float("nan"), float("inf"), -1):
+            await self.assert_refused("position_refused", self.entity().async_media_seek(position))
+        self.runtime.publish(snapshot=snapshot(track=None))
+        await self.assert_refused("nothing_playing", self.entity().async_media_seek(1))
+        self.assertEqual(self.runtime.commands, [])
+
+    async def test_browse_root(self):
+        await self.add_player()
+        self.runtime.listing = page([folder("Synthetic folder"), folder("Another")])
+        shown = (await self.entity().async_browse_media()).as_dict()
+        self.assertEqual(self.runtime.browsed, [None])
+        self.assertEqual(shown["title"], "Music on this player")
+        self.assertEqual(shown["media_content_id"], FOLDER)
+        self.assertEqual((shown["media_class"], shown["children_media_class"]), ("directory", "music"))
+        self.assertFalse(shown["can_play"])
+        self.assertEqual(shown["not_shown"], 0)
+        self.assertEqual([child["title"] for child in shown["children"]], ["Synthetic folder", "Another"])
+        self.assertTrue(all(c["can_expand"] and not c["can_play"] for c in shown["children"]))
+
+    async def test_browse_folder_with_tracks_and_note(self):
+        await self.add_player()
+        self.runtime.listing = page(
+            [folder("Extras"), file("1 Synthetic")], title="Synthetic folder", truncated=True)
+        shown = (await self.entity().async_browse_media("directory", FOLDER)).as_dict()
+        self.assertEqual(self.runtime.browsed, [FOLDER_ID])
+        self.assertEqual(shown["title"], "Synthetic folder")
+        self.assertTrue(shown["can_play"])
+        note, extras, song = shown["children"]
+        self.assertEqual(note["title"], "Not everything is shown. Folder too long.")
+        self.assertEqual(note["media_content_id"], "cassist:note")
+        self.assertFalse(note["can_play"] or note["can_expand"])
+        self.assertTrue(extras["can_expand"] and not extras["can_play"])
+        self.assertEqual((song["media_class"], song["media_content_id"]), ("music", TRACK))
+        self.assertTrue(song["can_play"] and not song["can_expand"])
+
+    async def test_empty_folder(self):
+        await self.add_player()
+        self.runtime.listing = page(title="Empty")
+        shown = (await self.entity().async_browse_media("directory", FOLDER)).as_dict()
+        self.assertEqual((shown["children"], shown["can_play"]), ([], False))
+
+    async def test_browse_problems(self):
+        await self.add_player()
+        browse = self.entity().async_browse_media
+        for media_id in (TRACK, "cassist:note", "https://media.example/",
+                         f"cassist:AnotherInstance:folder:{FOLDER_ID}"):
+            with self.assertRaises(BrowseError) as failure:
+                await browse("directory", media_id)
+            self.assertEqual(failure.exception.translation_key, "browse_gone")
+        self.assertEqual(self.runtime.browsed, [])
+        for problem, key in (
+            (RequestFailed("cursor_expired"), "browse_expired"),
+            (RequestFailed("lost"), "browse_closed"),
+            (Refused("browse_busy"), "browse_busy"),
+            (Refused("browse_slow"), "browse_slow"),
+        ):
+            self.runtime.listing = problem
+            with self.assertRaises(BrowseError) as failure:
+                await browse()
+            self.assertEqual(failure.exception.translation_key, key)
+            self.assertIsNone(failure.exception.__cause__)
+        # What Core puts in front of the person. Core 2026.10 drops the last full stop.
+        self.assertEqual(
+            str(failure.exception).removesuffix("."),
+            "The folder took too long to open. Check the player's disk or network "
+            "storage, then try again",
+        )
+
+    async def test_player_restarts_while_browsing(self):
+        await self.add_player()
+
+        async def restarts(id):
+            self.runtime.instance = "AnotherInstance"
+            return page([file("1 Synthetic")])
+
+        self.runtime.browse_folder = restarts
+        with self.assertRaises(BrowseError) as failure:
+            await self.entity().async_browse_media()
+        self.assertEqual(failure.exception.translation_key, "browse_closed")
+
+    async def test_logs_hold_no_titles_or_identifiers(self):
+        records = []
+        handler = logging.Handler(0)
+        handler.emit = lambda record: records.append(record.getMessage())
+        logger = logging.getLogger(f"custom_components.{DOMAIN}")
+        logger.addHandler(handler)
+        self.addCleanup(logger.removeHandler, handler)
+        self.addCleanup(logger.setLevel, logger.level)
+        logger.setLevel(logging.DEBUG)
+        await self.add_player()
+        self.runtime.reply = Reply("unknown")
+        await self.assert_refused("command_unconfirmed", self.play())
+        self.runtime.publish(snapshot=snapshot(skipped=SKIPS))
+        self.assertEqual(records, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
