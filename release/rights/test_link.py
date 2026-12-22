@@ -513,13 +513,15 @@ class ClientPreparationTests(unittest.TestCase):
     def refuse(self, fail=None, *, failing=None, payloads=PAYLOADS, executable=sys.executable, version=(3, 13, 5),
                clock=None, cleanup_fails=False):
         """Run the real checker entry with only its build and runtime stages replaced."""
-        real_run, self.commands = subprocess.run, []
+        real_run, self.commands, self.lock = subprocess.run, [], None
 
         def run(command, **kwargs):
             if command[0] == "cargo":
                 return None
             label = self.label(command)
             self.commands.append((label, command, kwargs))
+            if label == "install wheels":
+                self.lock = Path(command[-1]).read_text()
             if label == failing:
                 if fail is None:
                     return real_run(command, **kwargs)
@@ -532,6 +534,7 @@ class ClientPreparationTests(unittest.TestCase):
 
         out, err = io.StringIO(), io.StringIO()
         with tempfile.TemporaryDirectory(prefix=self.SECRET) as temp:
+            self.runner_temp = Path(temp).resolve()
             identity = ((1, 2, 3), hashlib.sha256(b"engine").hexdigest())
             argv = ["link", "--target", self.TARGET, "--native-activation", "--native-ha-client", "--commit", self.PIN]
             interpreter = SimpleNamespace(version_info=version, implementation=SimpleNamespace(name="cpython"),
@@ -586,11 +589,28 @@ class ClientPreparationTests(unittest.TestCase):
             "runtime_result": "pass", "runtime_test": link.ACTIVATION_TEST,
             "scope": "post-link-observation+synthetic-runtime", "target": self.TARGET}, sort_keys=True) + "\n")
         self.assertEqual(tuple(label for label, _, _ in self.commands), self.LABELS)
-        self.assertEqual([kwargs["timeout"] for _, _, kwargs in self.commands], [21, 21, 20, 30, 10])
-        for _, _, kwargs in self.commands:
-            self.assertTrue(kwargs["check"])
-            self.assertEqual({kwargs[name] for name in ("stdin", "stdout", "stderr")}, {subprocess.DEVNULL})
-        self.assertIn("--require-hashes", self.commands[3][1])
+
+        private = self.commands[0][2]["cwd"]
+        self.assertRegex(str(private.relative_to(self.runner_temp)), r"^cassist-link-[^/]+/runtime/ha-client$")
+        python = str(private / "venv/bin/python")
+        pip = [python, "-I", "-B", "-m", "pip", "--isolated", "--disable-pip-version-check", "--no-cache-dir", "--no-input"]
+        expected = [["/usr/bin/curl", "-q", "--fail", "--silent", "--show-error", "--proto", "=https",
+                     "--max-time", "20", "--max-filesize", str(size), "--output", str(private / "wheels" / filename),
+                     f"https://files.pythonhosted.org/packages/{location}/{filename}"]
+                    for filename, location, size, _ in self.WHEELS]
+        expected += [[sys.executable, "-I", "-B", "-m", "venv", str(private / "venv")],
+                     [*pip, "install", "--no-index", "--only-binary=:all:", "--require-hashes",
+                      "-r", str(private / "requirements.txt")],
+                     [*pip, "check"]]
+        self.assertEqual([command for _, command, _ in self.commands], expected)
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(private / "home"), "TMPDIR": str(private / "tmp"), "LANG": "C",
+               "PIP_CONFIG_FILE": os.devnull}
+        for (_, _, kwargs), timeout in zip(self.commands, (21, 21, 20, 30, 10), strict=True):
+            self.assertEqual(kwargs, {"cwd": private, "env": env, "timeout": timeout, "check": True,
+                                      "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+                                      "stderr": subprocess.DEVNULL})
+        self.assertEqual(self.lock, "".join(f"{(private / 'wheels' / filename).as_uri()} --hash=sha256:{sha}\n"
+                                            for filename, _, _, sha in self.WHEELS))
 
     def test_every_command_reports_exit_signal_timeout_and_start_failure(self):
         secret = self.SECRET
@@ -635,6 +655,22 @@ class ClientPreparationTests(unittest.TestCase):
         self.assertEqual(len(self.commands), 1)
         self.assert_refused(self.refuse(version=(3, 13, 4)), "unsupported interpreter")
         self.assertEqual(self.commands, [])
+
+    def test_timeout_names_whichever_limit_was_shorter(self):
+        # Install allows 30 s; the 90 s total started at 100.
+        for now, timeout, detail in ((165.0, 25, "total time limit reached"), (160.0, 30, "timed out"),
+                                     (155.0, 30, "timed out")):
+            ticks = iter((100.0, 100.0, 100.0, 100.0, now))
+            with self.subTest(now=now):
+                self.assert_refused(self.refuse(lambda command: subprocess.TimeoutExpired(command, timeout, self.SECRET),
+                                                failing="install wheels", clock=lambda: next(ticks)),
+                                    f"install wheels: {detail}")
+                self.assertEqual(self.commands[-1][2]["timeout"], timeout)
+
+    def test_cleanup_failure_after_success_refuses_without_evidence(self):
+        result = self.refuse(cleanup_fails=True)
+        self.assertEqual(result, (1, "", f"Post-link evidence refused for {self.TARGET}: private build cleanup\n"))
+        self.assertEqual(tuple(label for label, _, _ in self.commands), self.LABELS)
 
     def test_original_failure_survives_cleanup_failure(self):
         self.assert_refused(self.refuse(lambda command: subprocess.CalledProcessError(6, command),

@@ -27,6 +27,7 @@ WHEELS = (
 )
 PREP_TIMEOUT = 90
 CURL_FILESIZE_EXCEEDED = 63
+TOTAL_TIMEOUT = "total time limit reached"
 
 
 class ClientPreparationRefused(ValueError):
@@ -34,12 +35,12 @@ class ClientPreparationRefused(ValueError):
 
 
 @contextmanager
-def command_label(label):
+def command_label(label, timeout="timed out"):
     # The original errors carry argv, private paths and tool output; drop them.
     try:
         yield
     except subprocess.TimeoutExpired:
-        raise ClientPreparationRefused(f"{label}: timed out") from None
+        raise ClientPreparationRefused(f"{label}: {timeout}") from None
     except subprocess.CalledProcessError as exc:
         if exc.returncode == CURL_FILESIZE_EXCEEDED and label.startswith("download "):
             raise ClientPreparationRefused(f"{label}: size mismatch") from None
@@ -79,8 +80,8 @@ def prepare(private):
     def run(label, command, limit):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise ClientPreparationRefused(f"{label}: total time limit reached")
-        with command_label(label):
+            raise ClientPreparationRefused(f"{label}: {TOTAL_TIMEOUT}")
+        with command_label(label, TOTAL_TIMEOUT if remaining < limit else "timed out"):
             subprocess.run(command, cwd=private, env=env, timeout=min(limit, remaining), check=True,
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 

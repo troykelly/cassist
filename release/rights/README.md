@@ -72,12 +72,25 @@ synthetic success path; timing still measures the Python leg, not supervisor
 startup/retirement. It is not proof of the custody failure matrix, real HA
 Core setup, secure durable storage, owner enrollment or installed service.
 
-If preparing the client's pinned wheels fails, the refusal also names the fixed
-step (`download <package>`, `create environment`, `install wheels` or
-`check wheels`) and its exit status, signal, start failure or timeout, or a size
-or checksum mismatch. It never includes command output, paths, URLs or exception
-text. Nothing is retried. If removing private scratch then fails too, the
-original cause is still the one reported.
+A refusal while preparing the client's pinned wheels adds fixed detail after the
+stage name:
+
+- A command failure names its step (`download <package>`, `create environment`,
+  `install wheels` or `check wheels`) and one of `exit status N`, `signal N`,
+  `could not start`, `timed out` (the step's own limit) or
+  `total time limit reached` (the shared 90-second limit, including when it
+  expires before the step starts).
+- A rejected wheel names its `download <package>` step and `size mismatch`
+  (including when curl stops at the pinned size), `checksum mismatch` or
+  `file unreadable`.
+- `unsupported interpreter` names no step, because no command has run.
+- Any other local file error, such as failing to create a private directory or
+  write the requirements file, reports the stage name alone.
+
+These never include command output, paths, URLs or exception text, and nothing
+is retried. If removing private scratch also fails, the original cause is still
+the one reported. If only that removal fails, the refusal is
+`private build cleanup` and no evidence is printed.
 
 The additional `--native-eligible-exec` opt-in requires both native flags and
 the same exact Linux x64 checkout. It reuses the linked executable, collector,
