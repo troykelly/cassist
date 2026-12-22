@@ -345,6 +345,27 @@ class RepairsTest(RuntimeCase):
         await self.until(lambda: self.player.access is Access.LIVE and not self.player._tasks)
         self.assertIsNone(await self.silent_since())
 
+    async def test_a_player_that_is_back_while_the_date_is_being_saved(self):
+        await self.silent()
+        gate, begun, real = asyncio.Event(), asyncio.Event(), self.pairings.set_flags
+
+        async def slow(handle, **flags):
+            begun.set()
+            await gate.wait()
+            await real(handle, **flags)
+
+        with patch.object(self.pairings, "set_flags", slow):
+            self.time.wall += 3600
+            self.time.advance(self.player._timers["retry"].when - self.time.now)
+            await begun.wait()
+            self.engine.upgrade = "accept"
+            await self.until(lambda: "retry" in self.player._timers and not self.player._trying)
+            self.time.advance(60)
+            await self.until(lambda: self.player.access is Access.LIVE)
+            gate.set()
+            await self.until(lambda: not self.player._tasks)
+        self.assertIsNone(await self.silent_since())  # or a restart would count from there
+
     async def test_a_date_that_could_not_be_saved_is_tried_again(self):
         await self.silent()
         began = int(self.time.wall)

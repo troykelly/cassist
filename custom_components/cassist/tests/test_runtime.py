@@ -577,6 +577,26 @@ class ConnectionTest(RuntimeCase):
         self.hass.config_entries.async_unload_platforms.assert_awaited_once()
         self.assertEqual((self.links, self.time.timers), (0, []))
 
+    async def test_a_cancel_during_the_way_back_of_a_failed_setup_is_passed_on(self):
+        gate, begun = asyncio.Event(), asyncio.Event()
+
+        async def unload(*_):
+            begun.set()
+            await gate.wait()
+            return True
+
+        self.forward.side_effect = ValueError("synthetic")
+        self.entry = await self.add_entry()
+        with patch.object(self.hass.config_entries, "async_unload_platforms", unload):
+            setup = asyncio.create_task(runtime.async_setup_player(self.hass, self.entry))
+            await begun.wait()
+            setup.cancel()
+            await self.idle()
+            self.assertFalse(setup.done())
+            gate.set()
+            await asyncio.wait([setup])
+        self.assertTrue(setup.cancelled())  # and not the ValueError
+
     async def cancelled_removal(self, delete):
         """The browser goes away twice while the token is being deleted."""
         await self.live()
