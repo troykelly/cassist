@@ -49,6 +49,8 @@ const NOT_PROTECTED: &str = "lan_process_not_protected";
 const SERVICE_ENDED: &str = "lan_service_ended";
 const STORAGE_SLOW: &str = "lan_storage_slow";
 const UNAVAILABLE: &str = "lan_unavailable";
+/// This version pairs nobody, as devices could not use the player.
+const NOT_OFFERED: &str = "lan_player_not_offered";
 const IDENTITY_IN_USE: &str = "identity_in_use";
 const STORE_IN_USE: &str = "pairing_store_in_use";
 
@@ -160,6 +162,9 @@ pub(super) struct Lan {
     latest_code: Mutex<Option<GrantId>>,
     /// Locked only for steps that never wait for the disk.
     phase: Mutex<Phase>,
+    /// Tests of pairing set this, as the service has no player yet.
+    #[cfg(test)]
+    pretend_offered: std::sync::atomic::AtomicBool,
 }
 
 enum Phase {
@@ -287,6 +292,8 @@ impl Lan {
             log,
             latest_code: Mutex::default(),
             phase: Mutex::new(Phase::Starting),
+            #[cfg(test)]
+            pretend_offered: true.into(),
         }
     }
 
@@ -492,8 +499,22 @@ impl Lan {
         respond(self.with_service(|running| self.issue(running, view_only)))
     }
 
+    fn is_offered(&self, service: &LocalService) -> bool {
+        #[cfg(test)]
+        if self
+            .pretend_offered
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return true;
+        }
+        service.offers_player()
+    }
+
     fn issue(&self, running: &Running, view_only: bool) -> Result<LanAnswer, Refusal> {
         let service = &running.service;
+        if !self.is_offered(service) {
+            return Err(NOT_OFFERED.into());
+        }
         let now = ClockSample::now().map_err(|_| "clock_not_set")?;
         if now.unix_seconds < EARLIEST_CLOCK {
             return Err("clock_not_set".into());

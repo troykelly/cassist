@@ -990,8 +990,10 @@ fn networked() -> (Fixture, String) {
     (fixture, format!("https://{address}"))
 }
 
+/// No device can use the player yet, so nobody gets a code. The commit that
+/// changes this turns the first part into a test of the code.
 #[test]
-fn pairs_lists_and_removes_while_music_plays() {
+fn answers_the_owner_while_music_plays() {
     let (mut fixture, address) = networked();
     fixture.play_long_track();
     fixture.wait("network control", |fixture| {
@@ -1000,25 +1002,19 @@ fn pairs_lists_and_removes_while_music_plays() {
     let expected = json!({"state": "running", "address": address});
     assert_eq!(fixture.status()["lan"], expected);
 
-    let (paired, stdout, stderr) = fixture.client(&["pair"]);
-    assert!(paired, "{stderr}");
-    assert!(stdout.lines().any(|line| line == address), "{stdout}");
-    let long = |line: &&str| line.len() > 150 && !line.contains(' ');
-    let codes: Vec<_> = stdout.lines().filter(long).collect();
-    assert_eq!(codes.len(), 1, "{stdout}");
-    let (listed, list, _) = fixture.client(&["paired"]);
-    assert!(listed);
-    assert!(!list.contains(codes[0]));
-    assert!(!fixture.client(&["status"]).1.contains(codes[0]));
-    // Nobody used the code, so there is nothing to remove.
+    for options in [&["pair"][..], &["pair", "--view-only"]] {
+        let (paired, stdout, stderr) = fixture.client(options);
+        assert!(!paired);
+        assert_eq!(stdout, "");
+        assert!(!stderr.is_empty());
+    }
+    assert!(fixture.client(&["paired"]).0);
+    // Nobody is paired, so there is nothing to remove.
     assert!(!fixture.client(&["unpair", "1"]).0);
     fixture.assert_undisturbed();
-
-    let code = codes[0].to_owned();
     let (status, log) = fixture.signal_server(Signal::SIGTERM);
     assert!(status.success());
     assert_eq!(log, "identity_key_created\n");
-    assert!(!log.contains(&code));
 }
 
 #[test]

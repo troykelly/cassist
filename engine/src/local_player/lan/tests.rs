@@ -179,8 +179,8 @@ fn grant(answer: &Value) -> String {
     decoded(answer)["grant"].as_str().unwrap().to_owned()
 }
 
-/// One request over real TLS, by a device that trusts this player's key.
-fn request(home: &Home, text: &str) -> (u16, String) {
+/// A connection of a device that trusts this player's key.
+fn connect(home: &Home) -> StreamOwned<ClientConnection, TcpStream> {
     let leaf = fs::read(home.path("identity/certificate.der")).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(leaf.into()).unwrap();
@@ -194,7 +194,34 @@ fn request(home: &Home, text: &str) -> (u16, String) {
     let client = ClientConnection::new(Arc::new(config), name).unwrap();
     let socket = TcpStream::connect(home.address()).unwrap();
     socket.set_read_timeout(Some(LONG)).unwrap();
-    let mut tls = StreamOwned::new(client, socket);
+    StreamOwned::new(client, socket)
+}
+
+/// Opens the app socket, and tells whether the reply confirms the player.
+fn is_echoed(home: &Home, token: &str) -> bool {
+    let mut tls = connect(home);
+    let host = home.address();
+    let text = format!(
+        "GET /v1/app HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Protocol: cassist.app.v1\r\nCassist-Local-Player: 1\r\n\
+         Authorization: Bearer {token}\r\n\r\n"
+    );
+    tls.write_all(text.as_bytes()).unwrap();
+    let mut reply = Vec::new();
+    while !reply.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        tls.read_exact(&mut byte).unwrap();
+        reply.push(byte[0]);
+    }
+    let reply = String::from_utf8(reply).unwrap().to_ascii_lowercase();
+    assert!(reply.starts_with("http/1.1 101 "), "{reply}");
+    reply.contains("\r\ncassist-local-player: 1\r\n")
+}
+
+/// One request over real TLS.
+fn request(home: &Home, text: &str) -> (u16, String) {
+    let mut tls = connect(home);
     tls.write_all(text.as_bytes()).unwrap();
     let mut response = String::new();
     tls.read_to_string(&mut response).unwrap();
@@ -339,6 +366,30 @@ fn a_code_pairs_one_device_that_stays_paired_after_a_restart() {
     });
     // The key was new only once, and no secret is in the log.
     assert_eq!(home.said.lines(), ["identity_key_created"]);
+}
+
+/// The device asks for the player over TLS, and the service either confirms
+/// that or not. `pair` must agree, whatever the service was started with.
+#[test]
+fn gives_out_a_code_only_if_devices_can_use_the_player() {
+    let home = Arc::new(Home::new());
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let token = paired_device(&home, &lan, false).await;
+            lan.pretend_offered.store(false, Ordering::Relaxed);
+            let answer = seen(&lan.pair(false));
+            let offered = answer["lan"]["pair"].is_object();
+            if !offered {
+                assert_eq!(answer, json!({"error": NOT_OFFERED}));
+            }
+            let device = Arc::clone(&home);
+            let echoed = aside(move || is_echoed(&device, &token)).await;
+            assert_eq!(offered, echoed);
+        })
+        .await;
+    });
 }
 
 #[test]
