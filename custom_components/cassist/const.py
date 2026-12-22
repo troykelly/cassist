@@ -21,3 +21,9 @@ LIVE_SECONDS = 60
 QUIET_SECONDS = 60
 REMINDER_SECONDS = 7 * 86400
 PERSON_SECONDS = 5
+
+# A watch may be tried again after these. not_found ends access; every other
+# code means "update needed".
+WATCH_RETRY_CODES = frozenset({
+    "lost", "resync_required", "unavailable", "rate_limited", "deadline_exceeded", "cancelled",
+})

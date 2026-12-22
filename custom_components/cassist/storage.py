@@ -7,6 +7,8 @@ Core writes the file atomically and readable for its owner only.
 from __future__ import annotations
 
 import asyncio
+import errno
+import os
 import secrets
 import time
 from collections.abc import Callable
@@ -66,6 +68,8 @@ class PairingFile:
         # attempt without an entry is a leftover.
         self._open: dict[str, str | None] = {}  # attempt of an open flow: token
         self._sent: set[str] = set()  # marks of codes
+        # Attempts that are over, until the file says so too: was it unsent?
+        self._ended: dict[str, bool] = {}
 
     @staticmethod
     def get(hass: HomeAssistant) -> PairingFile:
@@ -80,17 +84,16 @@ class PairingFile:
         credentials: client.Credentials,
         *,
         attempt: str | None = None,
-        replaces: str | None = None,
     ) -> str:
         """Store a new token and return its handle, once it is on disk.
 
         With an attempt, both are bound in one write, and nothing is stored if
-        its flow has ended. ``replaces`` is the token the entry used until now.
+        its flow has ended.
         """
         if not client._valid_credentials(credentials):
             raise StorageFailed
         handle = secrets.token_urlsafe(16)
-        record = _record(credentials, replaces)
+        record = _record(credentials)
 
         def change(data: dict[str, Any]) -> bool:
             if attempt is not None:
@@ -99,10 +102,6 @@ class PairingFile:
                 data["attempts"][attempt]["handle"] = handle
                 self._open[attempt] = handle
             data["pairings"][handle] = record
-            if replaces is not None:
-                # An entry uses that token, so the attempt it came from worked.
-                for done in _bound(data, {replaces}):
-                    self._forget(data, done)
             return True
 
         await self._change(change)
@@ -130,8 +129,48 @@ class PairingFile:
                 record["watched"] = watched
             if settled is not None:
                 record["settled"] = settled
-                record["replaces"] = None
+                record["inherits"] = False
             return record != before
+
+        await self._change(change, may_wait=True)
+
+    async def adopt(self, attempt: str, handle: str, current: str | None) -> None:
+        """Prepare a tested token to replace the one an entry uses now.
+
+        Whatever the last run left open must still block the first run with
+        the new token, also if the old one is deleted before that run.
+        """
+
+        def change(data: dict[str, Any]) -> bool:
+            pairings = data["pairings"]
+            if attempt not in self._open or handle not in pairings:
+                raise StorageFailed
+            pairings[handle].update(
+                replaces=current, inherits=True, settled=_settled(pairings, current)
+            )
+            # An entry uses the current token, so the attempt it came from worked.
+            for done in _bound(data, {current} - {None}):
+                self._forget(data, done)
+            return True
+
+        await self._change(change)
+
+    async def remove(self, handle: str, remaining: set[str] | None) -> None:
+        """Delete the token of a removed entry and all that is unused without it.
+
+        ``remaining`` has the tokens of all other entries, or None if that is
+        unclear. Then only the entry's own token and those it replaced go.
+        """
+
+        def change(data: dict[str, Any]) -> bool:
+            pairings = data["pairings"]
+            own = set(_lineage(pairings, handle)) - (remaining or set())
+            ended = _bound(data, own | {handle})
+            for attempt in ended:
+                self._forget(data, attempt)
+            gone = [old for old in own if pairings.pop(old, None) is not None]
+            rest = remaining is not None and self._drop_unused(data, remaining)
+            return bool(ended or gone or rest)
 
         await self._change(change, may_wait=True)
 
@@ -171,10 +210,15 @@ class PairingFile:
         self._open[attempt] = None
         try:
             await self._change(change)
-        except (CodeUsed, StorageFailed):
+        except CodeUsed:
+            self._open.pop(attempt, None)
+            raise
+        except StorageFailed:
+            # Nothing was sent. The mark may be on disk without proof.
             self._open.pop(attempt, None)
             if marked:
                 self._sent.discard(mark)
+            self._ended[attempt] = True
             raise
         except asyncio.CancelledError:
             # Nothing was sent, but the write may still finish.
@@ -187,19 +231,34 @@ class PairingFile:
             await self.end_attempt(attempt, unsent=True)
 
     async def end_attempt(self, attempt: str, *, unsent: bool = False) -> None:
-        """Forget an attempt. ``unsent`` lets its code be used again."""
+        """Forget an attempt that no entry uses, and its token if it has one.
 
-        def change(data: dict[str, Any]) -> bool:
+        ``unsent`` lets its code be used again. If the write fails, this object
+        still counts it as ended, and the next write carries it.
+        """
+        self._open.pop(attempt, None)
+        self._ended[attempt] = unsent
+        await self.settle()
+
+    async def settle(self) -> None:
+        """Write what an earlier failure left unwritten."""
+        if self._ended:
+            await self._change(lambda data: False, may_wait=True)
+
+    def _apply_ended(self, data: dict[str, Any]) -> list[str]:
+        """Drop the attempts that are over from data that was just read."""
+        applied = []
+        for attempt, unsent in list(self._ended.items()):
             if attempt not in data["attempts"]:
-                return False
+                del self._ended[attempt]
+                continue
+            data["pairings"].pop(data["attempts"][attempt].get("handle"), None)
             mark = self._forget(data, attempt)
             if unsent:
                 self._sent.discard(mark)
                 data["sent"].pop(mark, None)
-            return True
-
-        self._open.pop(attempt, None)
-        await self._change(change, may_wait=True)
+            applied.append(attempt)
+        return applied
 
     async def release(self, attempt: str) -> None:
         """A flow ended without success: keep its attempt, delete its token.
@@ -226,23 +285,25 @@ class PairingFile:
         return [
             Leftover(attempt, record.get("name"))
             for attempt, record in data["attempts"].items()
-            if attempt not in self._open and record.get("handle") not in used
+            if attempt not in self._open and attempt not in self._ended
+            and record.get("handle") not in used
         ]
 
     async def tidy(self, used: set[str]) -> None:
         """End attempts that led to an entry, and delete tokens nobody uses."""
 
-        def change(data: dict[str, Any]) -> bool:
-            ended = _bound(data, used)
-            for attempt in ended:
-                self._forget(data, attempt)
-            keep = used | set(self._open.values())
-            unused = [handle for handle in data["pairings"] if handle not in keep]
-            for handle in unused:
-                del data["pairings"][handle]
-            return bool(ended or unused)
+        await self._change(lambda data: self._drop_unused(data, used), may_wait=True)
 
-        await self._change(change, may_wait=True)
+    def _drop_unused(self, data: dict[str, Any], used: set[str]) -> bool:
+        """Keep attempts without an entry: each still needs its repair."""
+        ended = _bound(data, used)
+        for attempt in ended:
+            self._forget(data, attempt)
+        keep = used | set(self._open.values())
+        unused = [handle for handle in data["pairings"] if handle not in keep]
+        for handle in unused:
+            del data["pairings"][handle]
+        return bool(ended or unused)
 
     def _forget(self, data: dict[str, Any], attempt: str) -> str | None:
         """Drop an attempt, but remember that its code was sent."""
@@ -303,12 +364,17 @@ class PairingFile:
             queued = self._hass.state is CoreState.stopping
             if queued and not may_wait:
                 raise StorageFailed
-            if not change(data):
+            ended = self._apply_ended(data)
+            if not change(data) and not ended:
                 return
             await self._store.async_save(data)
             # Core logs a failed write and does not raise it, so look.
-            if not queued and await self._read(self._new_store()) != data:
-                raise StorageFailed
+            if not queued:
+                if await self._read(self._new_store()) != data:
+                    raise StorageFailed
+                await self._hass.async_add_executor_job(_sync_folder, self._store.path)
+            for attempt in ended:
+                self._ended.pop(attempt, None)
 
 
 _PAIRING_FILE: HassKey[PairingFile] = HassKey(_KEY)
@@ -321,7 +387,43 @@ def _bound(data: dict[str, Any], handles: set[str]) -> list[str]:
     ]
 
 
-def _record(credentials: client.Credentials, replaces: str | None) -> dict[str, Any]:
+def _sync_folder(path: str) -> None:
+    """Core only logs it if the new name of the file is not on disk yet."""
+    try:
+        folder = os.open(os.path.dirname(path), os.O_RDONLY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+    except OSError as error:
+        if error.errno not in (errno.EINVAL, errno.ENOTSUP):  # cannot be asked for
+            raise StorageFailed from None
+
+
+def _lineage(pairings: dict[str, Any], handle: str | None) -> list[str]:
+    """Return a token and those it replaced, newest first."""
+    found: list[str] = []
+    while isinstance(handle, str) and handle not in found and isinstance(pairings.get(handle), dict):
+        found.append(handle)
+        handle = pairings[handle].get("replaces")
+    return found
+
+
+def _settled(pairings: dict[str, Any], handle: str | None) -> bool:
+    """Whether the last run is known to have left nothing open.
+
+    Until its own first run, a token has the state of the one it replaces. If
+    that one is gone, the copy made at the change counts.
+    """
+    settled = False
+    for one in _lineage(pairings, handle):
+        settled = pairings[one].get("settled") is True
+        if pairings[one].get("inherits") is not True:
+            break
+    return settled
+
+
+def _record(credentials: client.Credentials) -> dict[str, Any]:
     return {
         "address": f"https://{credentials._origin.authority}",
         "pin": credentials._pin.hex(),
@@ -330,7 +432,8 @@ def _record(credentials: client.Credentials, replaces: str | None) -> dict[str, 
         "expires": credentials._expires,
         "watched": False,
         "settled": True,
-        "replaces": replaces,
+        "replaces": None,
+        "inherits": False,
     }
 
 
@@ -343,12 +446,9 @@ def _pairing(pairings: dict[str, Any], handle: str) -> StoredPairing | None:
         )
         if not client._valid_credentials(credentials):
             return None
-        settled = record["settled"] is True
-        if (old := record["replaces"]) is not None:
-            # Until the first run with this token, the last run used the old one.
-            settled = settled and pairings.get(old, {}).get("settled") is True
         return StoredPairing(
-            credentials, credentials._expires, record["watched"] is True, settled
+            credentials, credentials._expires, record["watched"] is True,
+            _settled(pairings, handle),
         )
     except (AttributeError, KeyError, TypeError, ValueError):
         return None

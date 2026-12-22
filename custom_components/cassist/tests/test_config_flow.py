@@ -18,6 +18,8 @@ from homeassistant.config_entries import (
     SOURCE_USER,
     ConfigEntries,
     ConfigEntry,
+    ConfigEntryDisabler,
+    ConfigEntryState,
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType, UnknownFlow
@@ -32,7 +34,14 @@ from homeassistant.util.file import WriteError
 
 from custom_components import cassist
 from custom_components.cassist import client, handoff
-from custom_components.cassist.const import CONF_PAIRING, DOMAIN, TITLE
+from custom_components.cassist._local_transport import IdentityMismatch
+from custom_components.cassist._player_types import RequestFailed
+from custom_components.cassist.const import (
+    CONF_PAIRING,
+    DOMAIN,
+    TITLE,
+    WATCH_RETRY_CODES,
+)
 from custom_components.cassist.storage import PairingFile, StorageFailed
 from custom_components.cassist.tests.fake_engine import FakeEngine
 
@@ -103,6 +112,16 @@ class HandoffTest(unittest.TestCase):
             self.assertTrue(failure.exception.__suppress_context__)
 
 
+def async_fire_time(hass, seconds):
+    """Run the timers that are due after so many seconds, without waiting."""
+    due = hass.loop.time() + seconds
+    for timer in list(hass.loop._scheduled):
+        if not timer.cancelled() and "abandoned" in repr(timer._args) and timer.when() <= due:
+            run, args = timer._callback, timer._args
+            timer.cancel()
+            run(*args)
+
+
 class FlowTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         config = self.enterContext(tempfile.TemporaryDirectory())
@@ -126,19 +145,30 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         hass.data[loader.DATA_COMPONENTS][DOMAIN] = cassist
         hass.data[loader.DATA_COMPONENTS][f"{DOMAIN}.config_flow"] = config_flow
         self.setups = []
-        self.enterContext(patch.object(cassist, "async_setup_entry", self.setup_entry))
-        self.enterContext(patch.object(cassist, "async_unload_entry", AsyncMock(return_value=True)))
-        self.issues = Mock(raise_leftovers=AsyncMock())
-        self.enterContext(patch.object(config_flow, "issues", self.issues))
+        self.mock_entry()
         self.file = PairingFile.get(hass)
         self.engine = await self.enterAsyncContext(FakeEngine())
         self.flows = hass.config_entries.flow
 
+    def mock_entry(self):
+        self.enterContext(patch.object(cassist, "async_setup_entry", self.setup_entry))
+        self.enterContext(patch.object(cassist, "async_unload_entry", AsyncMock(return_value=True)))
+        if not hasattr(cassist, "async_remove_entry"):  # until the runtime is merged
+            self.enterContext(patch.object(cassist, "async_remove_entry", self.remove_entry, create=True))
+        self.delay = 0
+        self.issues = Mock(raise_leftovers=AsyncMock())
+        self.enterContext(patch.object(config_flow, "issues", self.issues))
+
     async def setup_entry(self, hass, entry):
         """Note what the entry would find: its token, and a free player."""
+        await asyncio.sleep(self.delay)
         pairing = await self.file.pairing(entry.data[CONF_PAIRING])
         self.setups.append((entry, pairing, self.engine.connections))
         return True
+
+    async def remove_entry(self, hass, entry):
+        others = {one.data[CONF_PAIRING] for one in hass.config_entries.async_entries(DOMAIN)}
+        await self.file.remove(entry.data[CONF_PAIRING], others)
 
     # Steps
 
@@ -238,6 +268,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
             ("player example", code[:-9], {"address": "invalid_address", "code": "invalid_code"}, "player example"),
             (origin, code[:-9], {"code": "invalid_code"}, origin),
             ("https://192.0.2.10:8443", code, {"address": "address_mismatch"}, "https://192.0.2.10:8443"),
+            ("https://127.0.0.1:1", code, {"address": "address_mismatch"}, "https://127.0.0.1:1"),
             (origin.replace("https://", ""), "x", {"code": "invalid_code"}, origin),
         ):
             with self.subTest(errors):
@@ -265,8 +296,9 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_wrong_pin_sends_nothing(self):
         flow = await self.start()
-        result = await self.submit(flow, self.engine.code(pin="Z" * 42 + "U"))
-        self.assert_form(result, "user", {"address": "not_confirmed"})
+        code = self.engine.code(pin="Z" * 42 + "U")
+        for _ in range(2):  # not sent, so it may be tried again
+            self.assert_form(await self.submit(flow, code), "user", {"address": "not_confirmed"})
         self.assertEqual(self.engine.pairings, 0)
         self.assert_clean()
 
@@ -365,6 +397,138 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((self.disk()["pairings"], self.engine.connections), ({}, 0))
         self.assertEqual(self.setups, [])
 
+    async def test_errors_after_pairing(self):
+        for error, reason in (
+            (client.ProtocolFailure(), "update_needed"), (IdentityMismatch(), "pairing_uncertain"),
+            (StorageFailed(), "pairing_uncertain"), (RuntimeError("synthetic"), "pairing_uncertain"),
+        ):
+            with self.subTest(error=error), patch.object(config_flow, "open_link", side_effect=error):
+                self.assert_abort(await self.pair(), reason)
+                self.assertEqual(self.disk()["pairings"], {})
+        self.assertEqual(self.issues.leftover.call_count, 4)
+
+    async def test_unexpected_error_while_pairing_is_uncertain(self):
+        with (
+            patch.object(client, "pair", side_effect=RuntimeError("synthetic detail")),
+            self.assertLogs(config_flow._LOGGER, "ERROR") as logs,
+        ):
+            self.assert_abort(await self.pair(), "pairing_uncertain")
+        self.assertNotIn("synthetic detail", "".join(logs.output))
+        self.assert_leftover()
+
+    async def test_watch_errors(self):
+        for code, step in (
+            *((code, "connect") for code in WATCH_RETRY_CODES), ("not_found", "no_player"),
+            *((code, "update_needed") for code in (
+                "forbidden", "unsupported_operation", "capability_unsupported", "invalid_request", "cursor_expired",
+            )),
+        ):
+            link = Mock(watch=AsyncMock(side_effect=RequestFailed(code)), close=AsyncMock())
+            with self.subTest(code), patch.object(config_flow, "open_link", AsyncMock(return_value=link)):
+                flow = await self.start()
+                result = await self.submit(flow)
+                if step == "connect":
+                    self.assert_form(result, "connect", {})
+                    self.flows.async_abort(flow["flow_id"])
+                    await self.hass.async_block_till_done()
+                else:
+                    self.assert_abort(result, step)
+                link.close.assert_awaited_once()
+
+    async def test_unreadable_file_does_not_stop_the_form(self):
+        self.issues.raise_leftovers.side_effect = StorageFailed
+        self.assert_form_without_address(await self.start(), "user")
+        entry = await self.added()
+        with patch.object(PairingFile, "pairing", side_effect=StorageFailed):
+            self.assert_form_without_address(await self.start(entry), "reconfigure")
+
+    def assert_form_without_address(self, result, step):
+        self.assertEqual((result["type"], result["step_id"], result["errors"]), (FORM, step, {}))
+        self.assertFalse(any(key.description for key in result["data_schema"].schema))
+
+    async def test_unsent_code_stays_good_if_that_cannot_be_written(self):
+        flow = await self.start()
+        code = self.engine.code()
+        end = PairingFile.end_attempt
+
+        async def failing(file, attempt, **more):
+            with patch(WRITE, side_effect=WriteError("synthetic")):
+                await end(file, attempt, **more)
+
+        with (
+            patch.object(client, "open_pinned", side_effect=OSError),
+            patch.object(PairingFile, "end_attempt", failing), self.assertLogs(level="ERROR"),
+        ):
+            self.assert_form(await self.submit(flow, code), "user", {"address": "cannot_reach"})
+        self.assertEqual(len(self.disk()["attempts"]), 1)
+        other = await self.start()
+        self.flows.async_abort(other["flow_id"])
+        await self.hass.async_block_till_done()
+        self.assert_clean()  # closing any window writes it
+        self.assertIs((await self.submit(flow, code))["type"], CREATED)
+
+    # Finishing twice
+
+    def assert_finished_once(self, results):
+        self.assertEqual([type(one) for one in results].count(UnknownFlow), 1)
+        (entry,) = self.hass.config_entries.async_entries(DOMAIN)
+        self.assertEqual({one[0] for one in self.setups}, {entry})
+        self.assertIsNotNone(self.setups[-1][1])
+        self.assertEqual(self.disk()["pairings"].keys() & {entry.data[CONF_PAIRING]}, {entry.data[CONF_PAIRING]})
+        self.assertEqual(self.flows.async_progress(), [])
+        self.assertEqual(self.engine.connections, 0)
+        self.issues.leftover.assert_not_called()
+
+    async def twice(self, flow, user_input=None):
+        results = await asyncio.gather(
+            *(self.flows.async_configure(flow["flow_id"], user_input) for _ in range(2)), return_exceptions=True,
+        )
+        await self.hass.async_block_till_done()
+        return results
+
+    async def test_try_again_sent_twice(self):
+        self.delay = 0.05
+        for entry in (None, "again"):
+            with self.subTest(entry):
+                if entry:
+                    (entry,) = self.hass.config_entries.async_entries(DOMAIN)
+                self.setups.clear()
+                self.engine.upgrade = "503"
+                flow = await self.start(entry)
+                self.assert_form(await self.submit(flow), "connect", {})
+                self.engine.upgrade = "accept"
+                results = await self.twice(flow, {})
+                self.assert_finished_once(results)
+
+    async def test_end_of_the_progress_asked_for_twice(self):
+        self.delay = 0.05
+        for entry in (None, "again"):
+            with self.subTest(entry):
+                if entry:
+                    (entry,) = self.hass.config_entries.async_entries(DOMAIN)
+                self.setups.clear()
+                flow = await self.start(entry)
+                await self.flows.async_configure(flow["flow_id"], {
+                    "address": self.engine.origin, "code": self.engine.code(),
+                })
+                await self.hass.async_block_till_done()
+                self.assert_finished_once(await self.twice(flow))
+
+    async def test_window_closed_during_a_slow_setup(self):
+        self.delay = 0.05
+        flow = await self.start()
+        await self.flows.async_configure(flow["flow_id"], {
+            "address": self.engine.origin, "code": self.engine.code(),
+        })
+        await self.hass.async_block_till_done()
+        finishing = asyncio.create_task(self.flows.async_configure(flow["flow_id"]))
+        await asyncio.sleep(0.01)
+        self.flows.async_abort(flow["flow_id"])
+        await asyncio.gather(finishing, return_exceptions=True)
+        await self.hass.async_block_till_done()
+        self.issues.leftover.assert_not_called()
+        self.assertIsNotNone(self.setups[-1][1])
+
     # Closing the window
 
     async def test_close_the_form(self):
@@ -424,7 +588,9 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         self.engine.upgrade = "503"
         flow = await self.start()
         await self.submit(flow)
-        self.flows._progress[flow["flow_id"]]._abandoned(None)
+        async_fire_time(self.hass, config_flow._ABANDONED_SECONDS - 60)
+        self.assertEqual(len(self.flows.async_progress()), 1)
+        async_fire_time(self.hass, config_flow._ABANDONED_SECONDS + 1)
         await self.hass.async_block_till_done()
         self.assert_leftover()
         self.assertEqual(self.flows.async_progress(), [])
@@ -467,6 +633,61 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         for _ in range(2):
             self.assert_abort(await self.pair(entry), "reconfigure_successful")
         self.assertEqual(await PairingFile(self.hass).leftovers({entry.data[CONF_PAIRING]}), [])
+
+    async def test_second_window_ends_when_one_has_paired_again(self):
+        entry = await self.added()
+        self.engine.upgrade = "503"
+        waiting, unused = await self.start(entry), await self.start(entry)
+        self.assert_form(await self.submit(waiting), "connect", {})
+        self.engine.upgrade = "accept"
+        self.assert_abort(await self.pair(entry), "reconfigure_successful")
+        self.assertEqual(self.flows.async_progress(), [])
+        self.issues.leftover.assert_called_once()  # only one of the two had paired
+        self.assertNotIn(unused["flow_id"], self.flows._progress)
+        await self.file.tidy({entry.data[CONF_PAIRING]})
+        self.assertEqual(self.disk()["pairings"].keys(), {entry.data[CONF_PAIRING]})
+        self.assertEqual(len(self.disk()["attempts"]), 1)  # of the closed window
+
+    async def test_token_follows_the_one_the_entry_has_at_the_end(self):
+        entry = await self.added()
+        self.engine.upgrade = "503"
+        flow = await self.start(entry)
+        await self.submit(flow)
+        self.engine.upgrade = "accept"
+        # The entry gets another token in the meantime, and leaves a command open.
+        attempt = await self.file.begin_attempt(TITLE)
+        middle = await self.file.save(self.engine.credentials(), attempt=attempt)
+        await self.file.adopt(attempt, middle, entry.data[CONF_PAIRING])
+        await self.file.set_flags(middle, settled=False)
+        self.hass.config_entries.async_update_entry(entry, data={CONF_PAIRING: middle})
+        self.assert_abort(await self.flows.async_configure(flow["flow_id"], {}), "reconfigure_successful")
+        await self.hass.async_block_till_done()
+        new = entry.data[CONF_PAIRING]
+        self.assertFalse((await self.file.pairing(new)).settled)
+        self.assertNotIn(attempt, self.disk()["attempts"])
+        await self.file.tidy({new})
+        self.assertEqual((self.disk()["pairings"].keys(), self.disk()["attempts"]), ({new}, {}))
+
+    async def test_last_write_fails(self):
+        entry = await self.added()
+        old = entry.data[CONF_PAIRING]
+        with patch.object(PairingFile, "adopt", side_effect=StorageFailed):
+            self.assert_abort(await self.pair(entry), "pairing_uncertain_again")
+        self.assertEqual((entry.data[CONF_PAIRING], self.disk()["pairings"].keys()), (old, {old}))
+        self.issues.leftover.assert_called_once()
+
+    async def test_entry_removed_soon_after_pairing_again_leaves_no_token(self):
+        other = await self.file.save(self.engine.credentials())
+        entry = await self.added()
+        await self.hass.config_entries.async_add(ConfigEntry(
+            data={CONF_PAIRING: other}, discovery_keys=MappingProxyType({}), domain=DOMAIN, minor_version=1,
+            options={}, source=SOURCE_USER, subentries_data=None, title="Other", unique_id="other", version=1,
+            disabled_by=ConfigEntryDisabler.USER,
+        ))
+        self.assert_abort(await self.pair(entry), "reconfigure_successful")
+        self.assertEqual(len(self.disk()["pairings"]), 3)
+        await self.hass.config_entries.async_remove(entry.entry_id)
+        self.assertEqual((self.disk()["pairings"].keys(), self.disk()["attempts"]), ({other}, {}))
 
     async def test_reauth(self):
         entry = await self.added()
@@ -552,6 +773,77 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         for secret in (code, grant, record["token"]):
             self.assertNotIn(secret, text)
         self.assertNotIn(grant, self.path.read_text(encoding="utf-8"))
+
+
+if importlib.util.find_spec("custom_components.cassist.runtime") is not None:
+    from custom_components.cassist import issues
+
+    class RealEntryTest(FlowTest):
+        """The same flow with the real repairs, entry setup and removal."""
+
+        def mock_entry(self):
+            """Only the entities are left out; loading them takes its time."""
+
+            async def forward(*_):
+                await asyncio.sleep(0.05)
+
+            for name in ("async_forward_entry_setups", "async_unload_platforms"):
+                self.enterContext(patch.object(
+                    self.hass.config_entries, name, forward if "forward" in name else AsyncMock(return_value=True),
+                ))
+            self.issues = Mock(wraps=issues, raise_leftovers=AsyncMock(side_effect=issues.raise_leftovers))
+            self.enterContext(patch.object(config_flow, "issues", self.issues))
+
+        async def assert_works(self):
+            (entry,) = self.hass.config_entries.async_entries(DOMAIN)
+            await self.engine.until(lambda: self.engine.connections == 1 and self.engine.watching)
+            self.assertIs(entry.state, ConfigEntryState.LOADED)
+            self.assertIsNotNone(await self.file.pairing(entry.data[CONF_PAIRING]))
+            self.assertEqual(self.flows.async_progress(), [])
+            self.assertEqual(self.leftover_issues(), 0)
+            return entry
+
+        def leftover_issues(self):
+            return sum(key[1].startswith("leftover_") for key in issue_registry.async_get(self.hass).issues)
+
+        async def paired(self, entry=None):
+            flow = await self.start(entry)
+            await self.flows.async_configure(flow["flow_id"], {
+                "address": self.engine.origin, "code": self.engine.code(),
+            })
+            async with asyncio.timeout(2):
+                while not (task := self.flows._progress[flow["flow_id"]]._task).done():
+                    await asyncio.wait({task})
+            return flow
+
+        async def test_finish_twice_then_remove(self):
+            for again in (False, True):
+                with self.subTest(again=again):
+                    entry = await self.assert_works() if again else None
+                    results = await self.twice(await self.paired(entry))
+                    self.assertEqual([type(one) for one in results].count(UnknownFlow), 1)
+                    await self.assert_works()
+            self.engine.upgrade = "503"
+            flow = await self.start(entry)
+            await self.submit(flow)
+            self.engine.upgrade = "accept"
+            results = await self.twice(flow, {})
+            self.assertEqual([type(one) for one in results].count(UnknownFlow), 1)
+            await self.hass.config_entries.async_remove(entry.entry_id)
+            self.assertEqual((self.disk()["pairings"], self.disk()["attempts"]), ({}, {}))
+            self.assertEqual(self.leftover_issues(), 0)
+
+        async def test_real_repair_after_closing(self):
+            flow = await self.paired()
+            self.flows.async_abort(flow["flow_id"])
+            await self.hass.async_block_till_done()
+            self.assertEqual(self.leftover_issues(), 1)
+            self.assertEqual((len(self.disk()["attempts"]), self.disk()["pairings"]), (1, {}))
+
+    # Only the cases that need the real entry; FlowTest covers the others.
+    for _name in dir(FlowTest):
+        if _name.startswith("test_"):
+            setattr(RealEntryTest, _name, None)
 
 
 if __name__ == "__main__":
