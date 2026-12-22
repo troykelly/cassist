@@ -510,7 +510,7 @@ impl Lan {
     ) -> Result<T, Refusal> {
         match &*self.lock() {
             Phase::Starting => Err("lan_starting".into()),
-            Phase::Failed(category) => Err(Refusal::failed(*category)),
+            Phase::Failed(category) => Err(Refusal::failed(category)),
             Phase::Stopped => Err("shutting_down".into()),
             Phase::Running(running) if running.service.is_terminated() => {
                 Err(Refusal::failed(SERVICE_ENDED))

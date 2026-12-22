@@ -190,6 +190,7 @@ fn connect(home: &Home) -> StreamOwned<ClientConnection, TcpStream> {
     let leaf = fs::read(home.path("identity/certificate.der")).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(leaf.into()).unwrap();
+    #[allow(deprecated, reason = "match the service's classical provider")]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
