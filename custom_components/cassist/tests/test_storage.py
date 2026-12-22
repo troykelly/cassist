@@ -330,6 +330,8 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(StorageFailed):
             await self.file.adopt(attempt, "missing", None)
         handle = await self.file.save(credentials(), attempt=attempt)
+        with self.assertRaises(StorageFailed):  # the token is there, but no flow
+            await self.restarted().adopt(attempt, handle, None)
         await self.file.release(attempt)
         with self.assertRaises(StorageFailed):
             await self.file.adopt(attempt, handle, None)
