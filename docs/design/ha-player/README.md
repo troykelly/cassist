@@ -6,15 +6,15 @@ not captures of Home Assistant. All names, addresses and titles are invented.
 
 It rests on the [local player](../../local-player.md) and on the local player
 contract, `api/app-wire/local-player.md`, read at commit `46c4232` of the branch
-`ship/cassist/player-contract`. Gate 1 passed at commit
-`5de9a78a`: usability 8.5 and visual design 9 of 10. See [review points](#review-points).
-The reviewers worked in fresh contexts but came from the same vendor as the author. This was
-**not** a cross-vendor review.
+`ship/cassist/player-contract`. Gate 1 passed, with
+both reviews at different commits: see [review points](#review-points). The reviewers worked
+in fresh contexts but came from the same vendor as the author. This was **not** a
+cross-vendor review.
 
 Still to be checked in a real Home Assistant: how the screens really look, a screen
 reader, and the texts [without a board](#texts-without-a-board) at phone width.
-`config.abort.no_player_again` and `issues.pairing_uncertain_again` were added after the
-review, so nobody has reviewed them.
+`config.abort.no_player_again` and `issues.pairing_uncertain_again` have been reviewed for
+usability, but not for visual design.
 
 ## Boards
 
@@ -223,6 +223,15 @@ let the owner choose it before it makes the code.
 if they are missing, which is the usual cause. If they are installed, the player's own log
 or installer must tell more. Home Assistant cannot.
 
+**The commands work only for the Linux user who runs the player.** The texts do not say so.
+So when someone runs a command from another account, the command itself must say clearly
+that this is the wrong user, and which one to use if it can know that.
+
+**With a wrong clock, a pairing can end before its saved date.** The player then refuses
+Home Assistant while the saved date is still ahead, and Home Assistant shows the text of 03E:
+the pairing "may have been removed or reset". The way out is the same, pairing again. The
+engine should warn about a wrong clock in `player pair` and `player paired`.
+
 The code contains no `retryNonce`. Home Assistant makes that itself and keeps it private.
 
 ## What Home Assistant decides
@@ -274,8 +283,15 @@ tests with a screen reader, a keyboard, real fonts, and Home Assistant itself.
 
 ## Review points
 
-The second round gave 8.5 of 10 twice and left one point, U11. It was fixed in `5de9a78a`,
-which passed.
+| Review | Commit | Result |
+| --- | --- | --- |
+| Usability | `b9389610` | Passed, 8.5 of 10, no mandatory points left |
+| Usability, changes only | `b9389610` to `204dd6b8` | Passed, 8.5 of 10 |
+| Visual | `b9389610` | 8.5 of 10, one mandatory point open: the text of 04C relied on the age of the repair |
+| Visual | `5de9a78a` | Passed, 9 of 10 |
+
+The visual reviewer has not seen the changes from `5de9a78a` to `204dd6b8`. The tables
+below list the points of the first round.
 
 Both reviews gave the first version 6.5 of 10 and failed it.
 
