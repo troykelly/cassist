@@ -20,7 +20,8 @@ use self::{
     identity::Identity,
 };
 use crate::lan::{
-    AccessList, ClockSample, ControllerId, GrantId, LanAuthority, PairingError, Permission,
+    AccessError, AccessList, Authenticated, Authorized, ClockSample, ControllerId, GrantId,
+    LanAuthority, Operation, PairingError, Permission,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 pub use library::{LibraryAccount, LibraryAdapter, LibraryCatalog};
@@ -770,6 +771,21 @@ async fn run(
     drop(listener);
     tasks.shutdown().await;
     Ok(())
+}
+
+/// Who may open an app socket and read its own capabilities: a controller that
+/// may read the engine, or one with only the `local_player` right. This allows
+/// nothing else. Every other operation still checks its own right.
+fn app_client(user: &Authenticated<'_>) -> Result<Authorized, AccessError> {
+    user.authorize(Operation::ReadEngine).or_else(|refused| {
+        user.authorize(Operation::ReadLocalPlayer)
+            .map_err(|_| refused)
+    })
+}
+
+/// Whether the player is all that this controller may use.
+fn only_player(user: &Authenticated<'_>) -> bool {
+    user.authorize(Operation::ReadLocalPlayer).is_ok()
 }
 
 impl From<PairingError> for Problem {

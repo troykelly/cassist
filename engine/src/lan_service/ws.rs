@@ -5,7 +5,7 @@ use super::{
     sessions::watch::{self, ReleaseFence, Subscription, WatchScope},
     ws_library, State,
 };
-use crate::lan::{ClockSample, ControllerId, Operation, PairingError, Secret};
+use crate::lan::{ClockSample, ControllerId, PairingError, Secret};
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine as _,
@@ -264,6 +264,8 @@ pub(super) struct Admission<'a> {
     commands: bool,
     pub(super) detail: bool,
     local_wave: bool,
+    /// Fixed for this binding revision, like every right.
+    only_player: bool,
 }
 impl<'a> Admission<'a> {
     #[cfg(test)]
@@ -284,7 +286,8 @@ impl<'a> Admission<'a> {
             return Err(Problem::Unavailable);
         }
         let user = authority.authenticate(now, &bearer)?;
-        let controller = user.authorize(Operation::ReadEngine)?.controller_id;
+        let controller = super::app_client(&user)?.controller_id;
+        let only_player = super::only_player(&user);
         let revision = user.binding_revision();
         let deadline = user.deadline().into();
         let detail = detail
@@ -325,6 +328,7 @@ impl<'a> Admission<'a> {
             commands,
             detail,
             local_wave: false,
+            only_player,
         })
     }
 
@@ -411,7 +415,7 @@ impl<'a> Admission<'a> {
         }
         let user = authority.authenticate(now, &self.bearer)?;
         if user.binding_revision() != self.revision
-            || user.authorize(Operation::ReadEngine)?.controller_id != self.controller
+            || super::app_client(&user)?.controller_id != self.controller
         {
             return Err(Problem::Unauthenticated);
         }
@@ -726,6 +730,12 @@ async fn execute(
         return Some(Ready::Reply(error(id, "deadline_exceeded")));
     }
     let problem = match request.operation {
+        // One gate for all, also for those that check no right of their own.
+        Ok(ref operation)
+            if admission.only_player && !matches!(operation, AppOperation::Capabilities) =>
+        {
+            Problem::NotFound
+        }
         Err(code) => return Some(Ready::Reply(error(id, code))),
         Ok(AppOperation::Watch(scope)) => return Some(Ready::Watch(scope)),
         Ok(AppOperation::Command(body)) => return Some(Ready::Command(body)),
@@ -738,10 +748,10 @@ async fn execute(
         Ok(AppOperation::Capabilities) => match http::capabilities(state, &admission.bearer) {
             Ok(body) => {
                 let mut body = serde_json::to_value(body).expect("bounded capabilities");
-                if admission.watch {
+                if admission.watch && !admission.only_player {
                     body["features"]["sessionWatch"] = json!("available");
                 }
-                if admission.commands {
+                if admission.commands && !admission.only_player {
                     body["features"]["sessionCommands"] = body["features"]["queueEditing"].clone();
                 }
                 if admission.detail {
@@ -1187,8 +1197,7 @@ fn write_authority<'a>(
             .authenticate(now, &admission.bearer)
             .map_err(|_| denied())?;
         if user.binding_revision() != admission.revision
-            || user
-                .authorize(Operation::ReadEngine)
+            || super::app_client(&user)
                 .map_err(|_| denied())?
                 .controller_id
                 != admission.controller

@@ -619,7 +619,7 @@ pub(super) fn capabilities<'a>(
     let access = sessions::capabilities(state, bearer)?;
     let features = Features {
         session_control: "unsupported",
-        queue_editing: if state.sessions.is_none() {
+        queue_editing: if !access.sessions {
             "unsupported"
         } else if access.permission != Permission::Control || access.targets.is_empty() {
             "unavailable"

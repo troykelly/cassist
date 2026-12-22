@@ -31,6 +31,8 @@ const DIFFERENT_NONCE: &str = "BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "lan_service/foreground.rs"]
 mod foreground;
+#[path = "lan_service/player_token.rs"]
+mod player_token;
 
 struct Fixture {
     service: LocalService,

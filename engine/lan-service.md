@@ -94,8 +94,9 @@ worker activation or new LAN command is installed by this integration.
 On Linux, `bind_with_pairings` keeps `local_player` controllers in a private
 directory, so their tokens survive a restart. Every other constructor keeps all
 state in memory. Grants, receipts and controllers with other rights are never
-stored. No route serves a player token yet: it gets `404`, where an invalid one
-gets `401`. The [authority notes](lan.md#stored-controller-records) describe the
+stored. A player token can open the app socket and read its own capabilities,
+which name no session, target or library. Everything else answers `404` or
+`not_found`; an invalid token gets `401`. The [authority notes](lan.md#stored-controller-records) describe the
 store, its clock rules and its failures.
 
 Nothing waits for the disk on the control thread. Each of these uses threads of
