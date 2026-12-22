@@ -1007,14 +1007,17 @@ class Installer:
         text = f'{shown(str(path))} could not be changed or removed: {error.strerror}.'
         if error.errno not in (errno.EACCES, errno.EPERM):
             return text
-        for folder in (*reversed(path.parents), path):
-            need = os.R_OK | os.W_OK | os.X_OK if folder in (path.parent, path) else os.X_OK
-            if folder.is_symlink() or not folder.is_dir() or os.access(folder, need):
-                continue
-            text += f' The folder {shown(str(folder))} does not allow it.'
-            if folder.stat().st_uid == os.geteuid():
-                text += f' To allow it, run: chmod u+rwx -- {shlex.quote(str(folder))}'
-            return text
+        try:
+            for folder in (*reversed(path.parents), path):
+                need = os.R_OK | os.W_OK | os.X_OK if folder in (path.parent, path) else os.X_OK
+                if folder.is_symlink() or not folder.is_dir() or os.access(folder, need):
+                    continue
+                text += f' The folder {shown(str(folder))} does not allow it.'
+                if folder.stat().st_uid == os.geteuid():
+                    text += f' To allow it, run: chmod u+rwx -- {shlex.quote(str(folder))}'
+                return text
+        except OSError:
+            pass  # Not even the folders can be examined, for example behind a link.
         return text
 
     def rehearse(self, entry):

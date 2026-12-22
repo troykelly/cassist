@@ -59,6 +59,18 @@ cat > "$S/aplay-input"
 [ "$3" != missing ] || { echo "Unknown PCM missing" >&2; exit 1; }
 [ "$3" != busy ] || { echo "Device or resource busy" >&2; exit 1; }''',
 }
+# Every error name in the player's source must be in one of these or in the tool's
+# BUSY. For a new one, decide: could a healthy player answer "status" with it?
+# Yes: add it to BUSY. No: add it to ERRORS.
+ERRORS = set('''
+already_running client_io decoder_failed decoder_unavailable internal invalid_arguments invalid_position
+invalid_response library_io library_unavailable malformed_request not_a_regular_file not_active not_found not_running
+output_failed output_unavailable path_refused permission_denied player_unavailable request_too_large
+runtime_directory_missing runtime_directory_refused server_io shutdown_incomplete shutting_down socket_refused
+socket_unavailable unsupported_device unsupported_kernel unsupported_type user_unavailable wrong_user
+'''.split())
+# Found by the same search, but not error names: states, and a warning from "list".
+NOT_ERRORS = {'stopped', 'playing', 'paused', 'failed', 'list_truncated'}
 ENGINE = r'''#!/bin/sh
 # {label}
 [ "$*" = "player status" ] || exit 64
@@ -674,11 +686,16 @@ class PrivateInstallTest(unittest.TestCase):
         source = Path(private_install.__file__).parents[2] / 'engine/src/local_player'
         names = set()
         for path in source.rglob('*.rs'):
-            if path.name != 'tests.rs':
-                names.update(re.findall(r'"([a-z_]+)"', path.read_text()))
-        self.assertIn('not_running', names)  # The search still finds error names.
-        waiting = {name for name in names if re.search(r'busy|time_?d?_?out', name)}
-        self.assertEqual(private_install.BUSY, waiting, 'decide whether a new answer proves anything about health')
+            if path.name == 'tests.rs':
+                continue
+            text = re.sub(r'(?ms)^#\[cfg\(test\)\]\nmod \w+ \{$.*?^\}$', '', path.read_text())
+            names.update(re.findall(r'"([a-z]+(?:_[a-z]+)+)"', text))
+            # A single word counts only where an error is made.
+            names.update(re.findall(r'(?:=>|\|_\||Err\(|ok_or\(|&str =|else \{)\s*"([a-z]+)"', text))
+        self.assertLessEqual(private_install.BUSY | {'internal', 'not_running'}, names)  # The search works.
+        self.assertEqual(names - private_install.BUSY - ERRORS - NOT_ERRORS, set(),
+                         'new in the player: see the comment at ERRORS')
+        self.assertFalse(private_install.BUSY & (ERRORS | NOT_ERRORS))
 
     def replace_answer(self, answer):
         engine = self.root / 'current/cassist-engine'
@@ -687,6 +704,42 @@ class PrivateInstallTest(unittest.TestCase):
         manifest = engine.with_name('manifest.json')
         manifest.write_text(json.dumps({**json.loads(manifest.read_text()), 'sha256': private_install.digest(engine)}))
         return self.record()['active']
+
+    def test_the_real_way_of_asking_systemd(self):
+        """Every other test replaces this step, so check it with real programs."""
+        tool = self.installer()
+        del tool.run  # Back to the tool's own.
+        asked = self.state / 'asked'
+
+        def program(name, output, code):
+            path = self.stubs / name
+            path.write_text(f'#!/bin/sh\nprintf "%s\\n" {name} "$@" "$HOME" "$XDG_RUNTIME_DIR" "$LC_ALL" '
+                            f'"${{GIT_DIR-unset}}" > {shlex.quote(str(asked))}\n'
+                            f'echo {shlex.quote(output)}\necho problem >&2\nexit {code}\n')
+            path.chmod(0o755)
+
+        def assert_asked(*words):
+            self.assertEqual(asked.read_text().splitlines(),
+                             [*words, str(self.home), str(self.world / 'run'), 'C', 'unset'])
+        for code in (0, 3):
+            program('systemctl', 'ActiveState=active', code)
+            self.assertEqual(tool.systemctl('show', 'a b', '$x'), (code, 'ActiveState=active\n', 'problem\n'))
+            assert_asked('systemctl', '--user', 'show', 'a b', '$x')
+            self.assertEqual(tool.service(), {} if code else {'ActiveState': 'active'})
+        answer = json.dumps({'data': [str(self.unit.parent)]})
+        program('busctl', answer, 0)
+        tool.require_unit_path()
+        assert_asked('busctl', '--user', '--json=short', 'get-property', 'org.freedesktop.systemd1',
+                     '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager', 'UnitPath')
+        program('busctl', answer, 1)
+        self.refuse('did not say', tool.require_unit_path)
+        program('loginctl', 'yes', 0)
+        tool.explain_linger()
+        assert_asked('loginctl', 'show-user', '1000', '--property=Linger', '--value')
+        self.assertEqual(tool.output, [])
+        program('loginctl', 'yes', 1)
+        tool.explain_linger()
+        self.assertIn('unclear', tool.output[0])
 
     def test_extra_status_fields_are_ignored(self):
         self.install()
@@ -769,6 +822,17 @@ class PrivateInstallTest(unittest.TestCase):
         with self.assertRaisesRegex(Failed, 'still stuck'):
             self.installer().uninstall()
         events.write_text('populated 0\nfrozen 0\n')
+        self.installer().uninstall()
+        self.assert_removed()
+
+    def test_a_player_that_returns_during_removal_is_noticed(self):
+        self.install()
+        tool = self.at('systemctl daemon-reload', (self.state / 'active').touch)
+        with self.assertRaisesRegex(Failed, 'did not stop'):
+            tool.uninstall()
+        self.assertNotIn('was removed', '\n'.join(tool.output))
+        self.assertEqual(self.record()['pending'], 'uninstall')
+        (self.state / 'active').unlink()
         self.installer().uninstall()
         self.assert_removed()
 
@@ -1153,6 +1217,18 @@ class PrivateInstallTest(unittest.TestCase):
         self.installer().uninstall()
         self.assert_removed()
 
+    @unittest.skipIf(os.geteuid() == 0, 'root can open every folder')
+    def test_a_folder_that_cannot_be_examined_gives_the_plain_message(self):
+        locked, link = self.world / 'locked', self.world / 'link'
+        (locked / 'data').mkdir(parents=True)
+        link.symlink_to(locked / 'data')
+        locked.chmod(0)
+        try:
+            text = self.installer().blocked(PermissionError(13, 'Permission denied', str(link / 'x')))
+        finally:
+            locked.chmod(0o700)
+        self.assertEqual(text, f'{link}/x could not be changed or removed: Permission denied.')
+
     @unittest.skipIf(os.geteuid() == 0, 'root can write everywhere')
     def test_a_read_only_build_folder_is_named(self):
         self.install()
@@ -1197,6 +1273,15 @@ class PrivateInstallTest(unittest.TestCase):
                 unittest.mock.patch('os.replace', lambda *args: (order.append('replace'), replace(*args))):
             self.installer().write(path, b'data')
         self.assertEqual(order, ['data', 'replace', 'folder'])
+
+    def test_switching_versions_is_durable(self):
+        self.install()
+        order, replace = [], os.replace
+        folder = self.root.stat()
+        with unittest.mock.patch('os.fsync', lambda fd: order.append(os.path.samestat(os.fstat(fd), folder))), \
+                unittest.mock.patch('os.replace', lambda *args: (order.append('replace'), replace(*args))):
+            self.installer().switch(self.commits['two'])
+        self.assertEqual(order, ['replace', True])
 
     def test_uninstall_reports_a_file_named_current(self):
         self.install()
@@ -1803,6 +1888,22 @@ class PrivateInstallTest(unittest.TestCase):
             self.assertEqual(left.read_text().rsplit(')', 1)[1].split()[0], 'Z')
         except FileNotFoundError:
             pass
+        self.assert_running('one')
+
+    def test_more_signals_do_not_stop_the_old_version_being_put_back(self):
+        self.install()
+        self.use('unhealthy')
+        restarts, errors = [], io.StringIO()
+
+        def again():
+            restarts.append(1)
+            if len(restarts) == 2:  # The first was the new version.
+                for number in private_install.SIGNALS:
+                    os.kill(os.getpid(), number)
+        with redirect_stdout(io.StringIO()), redirect_stderr(errors):
+            self.assertEqual(private_install.main(['upgrade'], self.at('systemctl restart', again)), 1)
+        self.assertEqual(len(restarts), 2)
+        self.assertIn('was put back and is healthy', errors.getvalue())
         self.assert_running('one')
 
     def test_command_line_exit_codes_and_a_real_signal(self):
