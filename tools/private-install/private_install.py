@@ -45,6 +45,8 @@ COMMIT = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})\Z')
 KEEP = 3  # Active, rollback and one more.
 EMPTY = {'schema': 1, 'unit': None, 'unit_digest': None, 'command': None, 'active': None, 'previous': None,
          'pending': None}
+# The first commit whose tool can read a record with the 'command' field.
+RECORD_SINCE = 'fea4435cf206'
 UNINSTALL = 'uninstall'
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 # A build must not pick up compiler flags or wrappers from the caller's shell.
@@ -111,6 +113,16 @@ class NoRecord(Refused):
         super().__init__(f'{what} Nothing was changed. If this tool made that folder, run uninstall: it removes what '
                          'it can prove is its own, or says what to do by hand. Then you can install again.')
         self.what = what
+
+
+class NewerRecord(NoRecord):
+    """The record has parts that this version does not know."""
+
+    def __init__(self, what):
+        self.what = f'{what} This version may leave things that only the newer one knows about.'
+        Refused.__init__(self, f'{what} Nothing was changed. Use the tool from the checkout that made it, or a newer '
+                         'one. If you no longer have it, uninstall with this one removes what it can prove is its own, '
+                         'but may leave things that only the newer version knows about.')
 
 
 class Failed(Exception):
@@ -229,10 +241,31 @@ def sync_directory(path):
         os.close(fd)
 
 
+def valid_path(value):
+    """Whether value is a full path that the system can look up."""
+    try:
+        return isinstance(value, str) and os.path.isabs(value) and b'\0' not in os.fsencode(value)
+    except UnicodeEncodeError:
+        return False
+
+
 def valid_entry(entry):
-    return (isinstance(entry, dict) and set(entry) == {'commit', 'mount', *SETTINGS}
-            and all(isinstance(value, str) for value in entry.values())
-            and bool(COMMIT.match(entry['commit'])))
+    if (not isinstance(entry, dict) or set(entry) != {'commit', 'mount', *SETTINGS}
+            or not all(isinstance(value, str) for value in entry.values())):
+        return False
+    try:
+        for value in entry.values():
+            quote(value)  # Nothing else is ever installed.
+    except ValueError:
+        return False
+    return bool(COMMIT.match(entry['commit']))
+
+
+def newer(state):
+    """Whether a record has fields that this version does not know."""
+    entries = [state.get(key) for key in ('active', 'previous', 'pending')]
+    return (type(state.get('schema')) is int and state['schema'] > EMPTY['schema'] or bool(set(state) - set(EMPTY))
+            or any(isinstance(entry, dict) and set(entry) - {'commit', 'mount', *SETTINGS} for entry in entries))
 
 
 def real(path):
@@ -426,13 +459,14 @@ class Installer:
             state = {'unit_digest': None, 'command': None, **state}  # Older installs did not record these.
         if (not isinstance(state, dict) or set(state) != set(EMPTY) or state['schema'] != 1
                 or not (state['unit_digest'] is None or isinstance(state['unit_digest'], str))
-                or not (state['unit'] is None or isinstance(state['unit'], str))
-                or not (state['command'] is None
-                        or isinstance(state['command'], str) and os.path.isabs(state['command']))
+                or not all(state[key] is None or valid_path(state[key]) for key in ('unit', 'command'))
                 or not all(state[key] is None or valid_entry(state[key]) for key in ('active', 'previous'))
                 or not (state['pending'] in (None, UNINSTALL) or valid_entry(state['pending']))):
             if self.proven:
                 return dict(EMPTY)
+            if isinstance(state, dict) and newer(state):
+                raise NewerRecord(f'The install record {shown(str(self.state_file))} was written by a newer version '
+                                  'of this tool.')
             raise NoRecord(f'The install record {shown(str(self.state_file))} is damaged.')
         if not any_unit and state['unit'] is not None and real(state['unit']) != real(self.unit):
             raise Refused(f'This install put its service in {shown(state["unit"])}, but this run would use '
@@ -628,7 +662,7 @@ class Installer:
         return True
 
     def same_root(self, owner, what):
-        if '\0' in owner or real(owner) != real(self.root):
+        if not valid_path(owner) or real(owner) != real(self.root):
             raise Refused(f'{what} {UNIT} belongs to the install in {shown(owner)}, not to '
                           f'{shown(str(self.root))}. Run this again with the XDG_DATA_HOME used to install it.')
 
@@ -1547,10 +1581,10 @@ class Installer:
         text = (f'The stored version {state["active"]["commit"][:12]} is missing or damaged, so this tool will not '
                 'start it. ')
         if self.usable(state['previous']):
-            text += f'Run rollback to use version {state["previous"]["commit"][:12]} instead, or c'
+            text += f'Run rollback to use version {state["previous"]["commit"][:12]} instead, or r'
         else:
-            text += 'C'
-        return text + ('heck out that commit or a newer one and run install to rebuild it, or run uninstall to '
+            text += 'R'
+        return text + ('un install from this checkout or a newer one to replace it, or run uninstall to '
                        'remove the player.')
 
     def usable(self, entry):
@@ -1729,7 +1763,9 @@ class Installer:
             raise Refused('There is no earlier version to go back to.')
         if not self.intact(target['commit']):
             raise Refused(f'The earlier version {target["commit"][:12]} is missing or damaged. '
-                          'To use it, check out that commit and run install.')
+                          f'To use it, check out that commit and run install. If that commit is from before '
+                          f'{RECORD_SINCE}, its tool cannot read this install, so run uninstall from this checkout '
+                          'first.')
         self.preflight(target)
         with self.locked():
             self.guard()
@@ -1738,7 +1774,9 @@ class Installer:
             self.activate(target)
             self.say(f'Went back to version {target["commit"][:12]}. '
                      + ('Run rollback again to undo this.' if self.usable(state['active']) else
-                        'The version it replaced is damaged, so rollback cannot undo this.'))
+                        'The version it replaced is damaged, so rollback cannot undo this.')
+                     + ' Keep using the tool from this checkout or a newer one: commits from before '
+                     f'{RECORD_SINCE} cannot manage this install.')
             changed, _ = self.drop_ins()
             if changed:
                 self.say(changed)

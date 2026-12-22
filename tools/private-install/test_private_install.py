@@ -839,6 +839,75 @@ class PrivateInstallTest(unittest.TestCase):
             self.edit_record(command=wrong)
             self.refuse('is damaged', lambda: self.installer().status())
 
+    def test_a_record_from_a_newer_version_is_named(self):
+        self.install()
+        self.upgrade_to('two')
+        self.save_world('two versions')
+        active = self.record()['active']
+        for change in ({'future': None}, {'schema': 2}, {'active': {**active, 'future': 'x'}},
+                       {'pending': {**active, 'future': 'x'}}):
+            self.load_world('two versions')
+            self.edit_record(**change)
+            for name, call in self.commands().items():
+                if name != 'uninstall':
+                    with self.subTest(change=list(change), name=name):
+                        problem, = self.refuse('was written by a newer version of this tool', call)
+                        self.assertIn('Use the tool from the checkout that made it, or a newer one.', problem)
+                        self.assertNotIn('damaged', problem)
+            text = self.uninstall_output()
+            self.assertIn('may leave things that only the newer one knows about', text)
+            self.assertNotIn('damaged', text)
+            self.assert_removed()
+        self.load_world('two versions')
+        for schema in (0, True, '2', None):  # Not a newer version, just wrong.
+            self.edit_record(schema=schema)
+            if schema is not True:  # Equal to 1, as before.
+                self.refuse('is damaged', lambda: self.installer().status())
+
+    def test_an_unusable_path_in_the_record_is_damage(self):
+        self.install()
+        self.upgrade_to('two')
+        self.save_world('good paths')
+        record = self.record()
+        for bad in ('/a\0b', '/a\ud800'):
+            changes = [{name: bad} for name in ('unit', 'command')]
+            changes += [{key: {**record[key], name: bad}} for key in ('active', 'previous')
+                        for name in ('library', 'ffmpeg', 'aplay', 'mount', 'device')]
+            for change in changes:
+                self.load_world('good paths')
+                self.edit_record(**change)
+                with self.subTest(ascii(change)):
+                    for name in ('status', 'rollback'):
+                        self.refuse('is damaged.*run uninstall', self.commands()[name])
+                    self.installer().uninstall()
+                    self.assert_removed()
+        self.load_world('good paths')
+        self.edit_record(command=os.fsdecode(b'/a\xff'))  # Unusual, but a real path.
+        self.assertTrue(self.installer().status())
+
+    def test_an_unusable_path_in_the_service_file_is_foreign(self):
+        self.install()
+        lines = self.unit.read_text().split('\n')
+        for bad in ('/a\0b', '/a\ud800', 'relative'):
+            lines[1] = f'# Install folder: {json.dumps(bad)}'
+            self.unit.write_text('\n'.join(lines))
+            with self.subTest(ascii(bad)):
+                self.refuse('belongs to the install in', lambda: self.installer().uninstall())
+
+    def test_older_checkouts_are_warned_about(self):
+        self.install()
+        self.upgrade_to('two')
+        tool = self.installer()
+        tool.rollback()
+        text = '\n'.join(tool.output)
+        self.assertIn(f'commits from before {private_install.RECORD_SINCE} cannot manage this install', text)
+        (self.root / 'versions' / self.commits['two'] / 'cassist-engine').unlink()
+        problem, = self.refuse('check out that commit', lambda: self.installer().rollback())
+        self.assertIn(f'from before {private_install.RECORD_SINCE}, its tool cannot read this install, so run '
+                      'uninstall from this checkout first', problem)
+        guide = Path(private_install.__file__).parents[2] / 'docs/private-install.md'
+        self.assertIn(private_install.RECORD_SINCE, guide.read_text())
+
     def test_an_install_with_another_home_moves_the_command(self):
         self.install()
         tool, home = self.other_home()

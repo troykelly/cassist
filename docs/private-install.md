@@ -61,7 +61,8 @@ tools/private-install/private_install.py uninstall
   or `--aplay` if those programs are not on `PATH`.
 - **upgrade** installs the commit now checked out and keeps the settings.
 - **rollback** returns to the previous version and its settings. Running it
-  again goes forward again. It does not need the sound device.
+  again goes forward again. It does not need the sound device. It changes the
+  installed player, not your checkout.
 - **status** changes nothing. It exits 0 only when the player is healthy. It
   explains any interrupted change and which command settles it. It also reports
   an edited service file and any other file that changes the service. Such a file
@@ -134,8 +135,14 @@ lists what is left and says how to finish.
 
 If the active version is missing or damaged, the tool does not start it. If the
 earlier version is intact, `rollback` uses it, without an exception. Otherwise
-check out that commit or a newer one and run `install`, which builds it again
-and needs the owner's exception, or run `uninstall`.
+run `install` from this checkout or a newer one, which replaces it and needs the
+owner's exception, or run `uninstall`.
+
+Always manage an install with the tool from the checkout that made it, or a newer
+one. Commits from before `fea4435cf206` cannot manage an install made since: they
+call its record damaged. To go back to one of them, first run `uninstall` with the
+newer tool: uninstalling with an older one may leave things behind. The current
+tool says so when a newer version wrote the record.
 
 If the install record is damaged or missing, run `uninstall`. If the service file
 proves that the data folder is its own, it removes the install as usual. If not,
