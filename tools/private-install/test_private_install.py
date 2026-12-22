@@ -1317,10 +1317,12 @@ class PrivateInstallTest(unittest.TestCase):
         good, bad = shutil.which('true'), shutil.which('false')
         self.assertTrue(os.access(self.home, os.W_OK))  # So a refusal below comes from the check.
 
-        def check(root='/proc', library='/proc', mount='/proc', ffmpeg=good, aplay=good, home='/proc'):
+        def check(root='/proc', library='/proc', mount='/proc', ffmpeg=good, aplay=good, home='/proc',
+                  run=str(self.world / 'run')):
             script = private_install.CHECK.replace('/proc/self/status', shlex.quote(str(status)))
             return subprocess.run(['/bin/sh', '-c', script, 'x', root, library, mount, ffmpeg, aplay],
-                                  env={'HOME': home, 'MARK': str(self.top)}, timeout=LIMIT).returncode
+                                  env={'HOME': home, 'MARK': str(self.top), 'XDG_RUNTIME_DIR': run},
+                                  timeout=LIMIT).returncode
         status.write_text('Seccomp:\t2\n')
         self.assertEqual(check(), 0)
         self.assertEqual(check(mount=''), 0)
@@ -1330,6 +1332,14 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertEqual(check(home=str(self.home)), 70)
         self.assertEqual(check(home=''), 70)
         self.assertEqual(check(library=str(self.music)), 76)
+        for name in ('cassist', 'pulse', 'pipewire-0'):
+            (self.world / 'run' / name).mkdir()
+        self.assertEqual(check(), 0)
+        for name in ('bus', 'systemd', 'pipewire-0-manager', '.hidden'):
+            (self.world / 'run' / name).mkdir()
+            self.assertEqual(check(), 77, name)
+            (self.world / 'run' / name).rmdir()
+        self.assertEqual(check(run=''), 77)
         self.assertEqual(check(ffmpeg=bad), 73)
         self.assertEqual(check(aplay=bad), 74)
         status.write_text('Seccomp:\t0\n')
@@ -1888,8 +1898,9 @@ class PrivateInstallTest(unittest.TestCase):
     def in_force(self, **changes):
         (self.state / 'in-force').write_text(''.join(
             f'{name}={value}\n' for name, value in
-            {**{name: values[0] for name, values in private_install.RELIED_ON.items()},
-             'SystemCallFilter': 'accept4 read write', **changes}.items()))
+            {**{name: values[0] for name, values in private_install.RELIED_ON.items() if values},
+             'TemporaryFileSystem': f'{self.world}/run:mode=0700,ro', 'SystemCallFilter': 'accept4 read write',
+             **changes}.items()))
 
     def test_files_that_remove_protection_fail_status(self):
         self.install()
@@ -1902,6 +1913,8 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertIn('extra.conf', '\n'.join(self.upgrade_to('two').output))
         self.in_force()
         for line in ('ReadOnlyPaths=', 'ReadOnlyDirectories=', 'ExecStartPre=', 'SystemCallFilter=', 'ReadWritePaths=/',
+                     'BindPaths=%t/bus', 'BindReadOnlyPaths=-%t',
+                     f'BindPaths="{self.world}/run/systemd:/x"', f'BindPaths={self.world}',
                      'SystemCallArchitectures=', 'ExecStart=-+/bin/true', f'ReadWritePaths=/srv "{self.music}"',
                      f'ReadWriteDirectories="{self.music}/new"', f'ReadWritePaths={self.world}',
                      '\ufeff[Service]\nReadOnlyPaths='):
@@ -1910,6 +1923,15 @@ class PrivateInstallTest(unittest.TestCase):
                 if line.startswith('\ufeff'):
                     (self.state / 'extra.conf').write_text(line)
                 self.assertIn('remove protection', self.status_output())
+
+    def test_a_runtime_folder_that_is_no_longer_hidden_is_reported(self):
+        self.install()
+        self.drop_in('TimeoutStopSec=30')
+        for value in ('/var:ro', f'{self.world}/run2', f'{self.world}'):
+            self.in_force(TemporaryFileSystem=value)
+            self.assertIn('needs (TemporaryFileSystem)', self.status_output())
+        self.in_force(TemporaryFileSystem=f'/var:ro {self.world}/run:mode=0700,ro')
+        self.assertIn('known not to weaken', '\n'.join(self.healthy_output()))
 
     def test_unknown_changes_are_never_called_safe(self):
         self.install()
@@ -2207,8 +2229,9 @@ class PrivateInstallTest(unittest.TestCase):
         check, probe = ([word.replace('$$', '$') for word in run.split('\0')[:-1]]
                         for run in (self.state / 'rehearsal').read_text().splitlines())
         for line in private_install.SANDBOX:
-            self.assertIn(line, check)
-            self.assertIn(line, probe)
+            absolute = line.replace('%t', str(self.world / 'run'))  # systemd-run does not expand it.
+            self.assertIn(absolute, check)
+            self.assertIn(absolute, probe)
             self.assertIn(line, self.unit.read_text().splitlines())
         # The install folder did not exist yet, so the nearest one above it was checked.
         self.assertEqual(check[check.index('--') + 1:],
@@ -2640,7 +2663,8 @@ for path in (root, home + "/Music", run + "/pulse"):
 os.chmod(run, 0o700)
 os.chmod(run + "/pulse", 0o755)
 others = []
-for path in (run + "/pulse/native", run + "/pipewire-0"):
+os.mkdir(run + "/systemd")
+for path in (run + "/pulse/native", run + "/pipewire-0", run + "/bus", run + "/systemd/private"):
     others.append(socket.socket(socket.AF_UNIX))
     others[-1].bind(path)
     others[-1].listen()
@@ -2673,6 +2697,9 @@ print(json.dumps({
         "run": run, "own": run + "/cassist", "tmp": "/tmp", "usr": "/usr"}.items()},
     "pulse mode": attempt(lambda: os.chmod(run + "/pulse", 0o700)), "pulse": connect(run + "/pulse/native"),
     "pipewire": connect(run + "/pipewire-0"), "own socket": attempt(listen),
+    "bus": connect(run + "/bus"), "systemd": connect(run + "/systemd/private"),
+    "in the runtime folder": sorted(os.listdir(run)),
+    "runtime folder accepted by the player": os.stat(run).st_uid == os.getuid() and not os.stat(run).st_mode & 0o022,
     "network": attempt(lambda: socket.socket(socket.AF_INET)), "read": attempt(lambda: os.listdir(home + "/Music"))}))
 '''
 
@@ -2735,6 +2762,11 @@ class RealProtectionTest(unittest.TestCase):
                 kind = 'read-write-paths' if name == 'ReadWritePaths' else 'read-only-paths'
                 value = value.replace('%t', f'/run/user/{os.getuid()}').replace('%%', '%')
                 lines += [f'{kind}={word}' for word in shlex.split(value)]
+            elif name in ('TemporaryFileSystem', 'BindPaths', 'BindReadOnlyPaths'):
+                value = value.replace('%t', f'/run/user/{os.getuid()}')
+                lines.append(f'temporary-filesystems={value}' if name == 'TemporaryFileSystem' else
+                             f'{"bind-path" if name == "BindPaths" else "bind-read-only-path"}='
+                             f'{value}:{value.lstrip("-")}:rbind')
             elif name == 'SystemCallFilter':
                 if value.startswith('~'):
                     allowed -= self.calls(value[1:].split())  # Fails if it comes first.
@@ -2753,6 +2785,8 @@ class RealProtectionTest(unittest.TestCase):
                  'ffmpeg': '/bin/true', 'aplay': '/bin/true'}
         settings = [(name, value) for section, name, value in private_install.unit_settings(
             unit_text(root / 'current/cassist-engine', entry)) if section == '[Service]']
+        prefix = dict(settings)['ExecStartPre'][0]
+        self.assertEqual(prefix, ':')  # Tells systemd to leave $ alone: flag 16.
         words = words or ('/bin/sh', '-c', *private_install.check_words(root, entry))
         env = {'HOME': home, 'XDG_RUNTIME_DIR': run, 'PATH': '/usr/bin:/bin'}
         with tempfile.TemporaryDirectory(prefix='cassist-private-install-') as here:
@@ -2763,7 +2797,7 @@ class RealProtectionTest(unittest.TestCase):
                 [f'exec-context-{line}' for line in (
                     'std-input=null', 'std-output=file', f'std-output-file={output}', 'std-error=null',
                     *self.context(change(settings)))],
-                [f'exec-command-path={words[0]}',
+                [f'exec-command-path={words[0]}', 'exec-command-flags=16',
                  *('exec-command-argv=' + word.replace('\\', r'\\').replace('\n', r'\n') for word in words)],
                 [f'exec-parameters-{line}' for line in (
                     'runtime-scope=user', 'flags=2051', 'unit-id=test.service',
@@ -2787,6 +2821,7 @@ class RealProtectionTest(unittest.TestCase):
             return lambda settings: [item for item in settings if item[0] not in names]
         self.assertEqual(self.start(change=without('ProtectHome'))[0], 70)  # As it was once released for review.
         self.assertEqual(self.start(change=without('ProtectHome', 'ProtectSystem', 'ReadOnlyPaths'))[0], 70)
+        self.assertEqual(self.start(change=without('TemporaryFileSystem'))[0], 77)
 
     def test_what_the_service_can_do(self):
         code, output = self.start(sys.executable, '-I', '-S', '-c', INSIDE)
@@ -2794,7 +2829,9 @@ class RealProtectionTest(unittest.TestCase):
         self.assertEqual(json.loads(output), {
             'write': {'home': 'EROFS', 'install': 'EROFS', 'music': 'EROFS', 'run': 'EROFS', 'own': 'ok', 'tmp': 'ok',
                       'usr': 'EROFS'},
-            'pulse mode': 'ok', 'pulse': 'ok', 'pipewire': 'ok', 'own socket': 'ok', 'network': 'EAFNOSUPPORT',
+            'pulse mode': 'ok', 'pulse': 'ok', 'pipewire': 'ok', 'own socket': 'ok',
+            'bus': 'ENOENT', 'systemd': 'ENOENT', 'in the runtime folder': ['cassist', 'pipewire-0', 'pulse'],
+            'runtime folder accepted by the player': True, 'network': 'EAFNOSUPPORT',
             'read': 'ok'})
 
     def test_io_uring_is_blocked(self):

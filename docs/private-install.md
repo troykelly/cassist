@@ -214,14 +214,16 @@ most three are kept, always including the active and rollback versions.
 
 Every folder mounted when the service starts is read-only to it, including your
 home folder and the music. The exceptions are `$XDG_RUNTIME_DIR/cassist`,
-`$XDG_RUNTIME_DIR/pulse`, whose mode the PulseAudio library insists on setting,
-and `/tmp`, which ALSA needs to
+`$XDG_RUNTIME_DIR/pulse` and `/tmp`, which ALSA needs to
 share a sound card. This does not cover a drive mounted later, even inside the
 music folder: systemd does not protect it until the service restarts. The player
 itself only reads music. It may use the sound card, local sockets and child
 processes, but not open network connections. io_uring is blocked, because it
-gets around that limit; the player, `ffmpeg` and `aplay` do not need it. An
-install from before this was added gets it at the next `install`, `upgrade` or
+gets around that limit; the player, `ffmpeg` and `aplay` do not need it. The service sees nothing in
+`$XDG_RUNTIME_DIR` but its own folder and the PulseAudio and PipeWire sockets, so
+it cannot ask your D-Bus, systemd or Podman to start programs outside. If the sound
+server itself is restarted, restart the player too. An
+install from before these were added gets them at the next `install`, `upgrade` or
 `rollback` with the current tool, and `status` says so until then. Names with spaces, `%`, quotes or
 backslashes work for the music folder and tools. Names that are not UTF-8 are
 refused. So are line breaks and control characters in the music folder's name,

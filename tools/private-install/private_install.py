@@ -62,20 +62,22 @@ IO_URING = ('io_uring_setup', 'io_uring_enter', 'io_uring_register')
 # the first SystemCallFilter line decides that only listed calls are allowed, and
 # the second takes some away. The other way round, everything else would be allowed.
 # ProtectSystem=strict leaves /home, /root and /run/user writable, so ProtectHome is
-# needed too. RuntimeDirectory stays writable.
+# needed too. RuntimeDirectory stays writable. Read-only does not stop a program from
+# connecting to a socket, and through the user's D-Bus, systemd or Podman it could
+# start others outside this protection. So the runtime folder (%t) is empty but for
+# our own folder and the sound servers. The PulseAudio library must be able to set
+# its folder's mode, or it does not connect.
 SANDBOX = ('NoNewPrivileges=yes', 'PrivateUsers=yes', 'ProtectSystem=strict', 'ProtectHome=read-only',
-           'ReadWritePaths=/tmp',
+           'ReadWritePaths=/tmp', 'TemporaryFileSystem=%t:mode=0700,ro', 'BindPaths=-%t/pulse',
+           'BindReadOnlyPaths=-%t/pipewire-0',
            'LockPersonality=yes', 'RestrictSUIDSGID=yes', 'RestrictNamespaces=yes', 'RestrictAddressFamilies=AF_UNIX',
            'SystemCallArchitectures=native', 'SystemCallFilter=@system-service',
            'SystemCallFilter=~' + ' '.join(IO_URING), 'SystemCallErrorNumber=EPERM')
-# The PulseAudio library sets this folder's mode before it connects, and gives up if
-# it cannot. Connecting to a socket needs no write access; PipeWire's stays read-only.
-SOUND_FOLDER = 'pulse'
 # Values that systemd must report as in force, whatever other files say. in_place()
 # also checks SystemCallFilter, which systemd reports as a long list.
 RELIED_ON = {**{name: ('yes',) for name in ('NoNewPrivileges', 'PrivateUsers', 'LockPersonality', 'RestrictSUIDSGID',
                                             'RestrictNamespaces', 'RuntimeDirectoryPreserve')},
-             'ProtectSystem': ('strict',), 'ProtectHome': ('read-only', 'yes', 'tmpfs'),
+             'TemporaryFileSystem': (), 'ProtectSystem': ('strict',), 'ProtectHome': ('read-only', 'yes', 'tmpfs'),
              'RestrictAddressFamilies': ('AF_UNIX',),
              'KillMode': ('control-group', 'mixed')}
 # Settings in other files that cannot weaken the protection. Anything not known
@@ -102,6 +104,9 @@ CHECK = '; '.join((
     '[ -z "$3" ] || [ "$(stat -c %d "$3")" != "$(stat -c %d "$3/..")" ] || exit 72',
     '[ -n "$HOME" ] && [ ! -w "$HOME" ] && [ ! -w "$1" ] || exit 70',
     '[ ! -w "$2" ] || exit 76',
+    '[ -d "$XDG_RUNTIME_DIR" ] || exit 77',
+    'for f in "$XDG_RUNTIME_DIR"/* "$XDG_RUNTIME_DIR"/.[!.]*; do case "${f##*/}" in '
+    'cassist|pulse|pipewire-0) ;; *) [ ! -e "$f" ] || exit 77 ;; esac; done',
     'grep -q "^Seccomp:.*2$" /proc/self/status || exit 71',
     '"$4" -version </dev/null >/dev/null 2>&1 || exit 73',
     '"$5" --version </dev/null >/dev/null 2>&1 || exit 74'))
@@ -115,6 +120,8 @@ CHECK_FAILURES = {
     73: 'ffmpeg cannot run inside the protected service',
     74: 'aplay cannot run inside the protected service',
     76: 'the service could write to the music folder, so its file protection is not in force',
+    77: ('the service could reach other programs through your runtime folder, such as D-Bus or systemd, and through '
+         'them leave its protection'),
     203: 'the service could not run its program (exit {})',
     217: 'systemd could not set up the user namespace for the service (exit {})',
     226: 'systemd could not set up the protected view of the files for the service (exit {})',
@@ -123,8 +130,8 @@ CHECK_FAILURES = {
     230: 'systemd could not lock the execution domain of the service (exit {})',
     232: 'systemd could not limit the network access of the service (exit {})',
     233: 'systemd could not prepare the runtime folder (exit {})'}
-NOT_PROTECTED = {70, 71, 76, 217, 226, 227, 228, 230, 232}
-NEED_NAMESPACES = {70, 76, 217, 226}  # These can fail because user namespaces are not allowed.
+NOT_PROTECTED = {70, 71, 76, 77, 217, 226, 227, 228, 230, 232}
+NEED_NAMESPACES = {70, 76, 77, 217, 226}  # These can fail because user namespaces are not allowed.
 # The player's answers that prove neither health nor failure.
 BUSY = {'player_busy', 'library_busy', 'busy', 'timed_out', 'request_timed_out'}
 
@@ -196,12 +203,14 @@ def unit_header(root):
     return f'{UNIT_HEADER}# Install folder: {json.dumps(str(root))}\n'
 
 
-def in_place(name, value):
+def in_place(name, value, run):
     """Whether the value that systemd reports keeps the protection; None if it reports none."""
     if not value:
         return None
     if name == 'SystemCallFilter':  # '~' starts a list of what is denied, with everything else allowed.
         return not value.startswith('~') and not set(IO_URING) & set(value.split())
+    if name == 'TemporaryFileSystem':
+        return any(word.partition(':')[0] == run for word in value.split())
     return value in RELIED_ON[name]
 
 
@@ -216,9 +225,10 @@ def unit_text(binary, entry):
     command = ':' + quote(str(binary)) + ' ' + ' '.join(words)
     # ProtectSystem=strict makes folders read-only to the player and its children,
     # except RuntimeDirectory, PulseAudio's folder and /tmp, where ALSA's dmix shares
-    # a socket with other programs. The library is listed too, in case it is under /tmp; '-'
-    # lets the check below report a missing one. Neither covers a filesystem that
-    # is mounted after the start. Devices stay visible for the sound card.
+    # a socket with other programs. The library is listed too, in case it is under
+    # /tmp; '-' lets the check below report a missing one. Neither covers a filesystem
+    # that is mounted after the start. Devices stay visible for the sound card. The
+    # sound servers' sockets must be there first, or the service does not see them.
     library = quote('-' + entry['library'])
     check = ':/bin/sh -c ' + ' '.join(map(quote, check_words(binary.parents[1], entry)))
     sandbox = '\n'.join(SANDBOX)
@@ -228,6 +238,7 @@ def unit_text(binary, entry):
     return unit_header(binary.parents[1]) + f'''[Unit]
 Description=Cassist local player (private install)
 StartLimitIntervalSec=0
+After=pipewire.socket pipewire-pulse.socket pulseaudio.socket
 
 [Service]
 Type=exec
@@ -244,7 +255,6 @@ RuntimeDirectoryPreserve=yes
 UMask=0077
 TasksMax=128
 {sandbox}
-ReadWritePaths=-%t/{SOUND_FOLDER}
 ReadOnlyPaths={library}
 
 [Install]
@@ -389,6 +399,7 @@ class Installer:
         self.build_dir = self.root / 'build'
         self.lock_file = self.root / 'lock'
         self.unit = self.base('XDG_CONFIG_HOME', '.config') / 'systemd/user' / UNIT
+        self.run_folder = self.env.get('XDG_RUNTIME_DIR', '').rstrip('/')
         self.default_unit = self.unit
         self.command = Path(self.home or '/') / '.local/bin' / BINARY
         self.removing = False
@@ -834,7 +845,7 @@ class Installer:
         code, out, _ = self.systemctl('show', *(word for name in relied_on for word in ('-p', name)), UNIT, '--all',
                                       timeout=10)
         in_force = dict(line.split('=', 1) for line in out.splitlines() if '=' in line) if code == 0 else {}
-        removed = {name for name in relied_on if in_place(name, in_force.get(name)) is False}
+        removed = {name for name in relied_on if in_place(name, in_force.get(name), self.run_folder) is False}
         # Do not blame other files for what our own older service file lacks; status names that.
         missing = self.missing_protection()
         if any('io_uring' in line for line in missing):
@@ -873,14 +884,21 @@ class Installer:
         if section != '[Service]':
             return 'unsure'
         if name in RELIED_ON:  # drop_ins() already compared what is in force.
-            return '' if in_place(name, in_force.get(name)) else 'unsure'
+            return '' if in_place(name, in_force.get(name), self.run_folder) else 'unsure'
         if name in CLEARING_REMOVES and not value or name == 'ExecStart' and re.match(r'[-@:!|]*\+', value):
             return 'removed'
         if name == 'SystemCallFilter' and not value.startswith('~') and WITH_IO_URING & set(value.split()):
-            return 'unsure' if in_place(name, in_force.get(name)) else 'removed'  # Unless a later line denies it.
+            # Unless a later line denies it.
+            return 'unsure' if in_place(name, in_force.get(name), self.run_folder) else 'removed'
         if (name == 'ReadOnlyPaths' or name == 'SystemCallFilter' and value.startswith('~')
                 or (name, value) == ('SystemCallArchitectures', 'native')):
             return ''
+        if name in ('BindPaths', 'BindReadOnlyPaths'):  # May bring back what the runtime folder hides.
+            run = real(self.run_folder)
+            for word in value.replace('%t', self.run_folder).split():
+                source = real(word.strip('"\'').lstrip('+-').partition(':')[0])
+                if source == run or run in source.parents or source in run.parents:
+                    return 'removed'
         if name == 'ReadWritePaths':
             try:
                 paths = [word.lstrip('+-') for word in shlex.split(value)]
@@ -1186,9 +1204,9 @@ class Installer:
                      'Most of it is tested when it starts.')
 
     def sandboxed(self, entry, *words):
-        sound = os.path.join(self.env['XDG_RUNTIME_DIR'], SOUND_FOLDER)
-        lines = (*SANDBOX, *(f'{name}=' + quote('-' + path, specifiers=False) for name, path in
-                             (('ReadWritePaths', sound), ('ReadOnlyPaths', entry['library']))), 'RuntimeMaxSec=60')
+        # Here systemd takes paths as they are: %t works only in a unit file.
+        lines = (*(line.replace('%t', self.run_folder) for line in SANDBOX),
+                 'ReadOnlyPaths=' + quote('-' + entry['library'], specifiers=False), 'RuntimeMaxSec=60')
         code, _, err = self.run(['systemd-run', '--user', '--wait', '--collect', '--quiet',
                                  *(word for line in lines for word in ('-p', line)), '--',
                                  *(word.replace('$', '$$') for word in words)], 90)
@@ -1861,8 +1879,9 @@ class Installer:
     def sound_help(self, entry):
         return ('If there is no sound, run status: output_unavailable or output_failed means that aplay could not use '
                 f'{shown(entry["device"])} from the service. If the same device works with aplay in a terminal, the '
-                "service's protection probably blocks the sound server or setup behind it. Run install again with a "
-                'plughw: device from the list that aplay -L prints.')
+                "service's protection probably blocks what the device needs: of other programs, the service can reach "
+                'only PulseAudio and PipeWire, at their usual places. The protection is never loosened for this. Run '
+                'install again with a plughw: device from the list that aplay -L prints.')
 
     def unchanged(self, expected):
         now = self.load()
