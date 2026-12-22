@@ -17,7 +17,9 @@ explicitly allowed it for your Home Assistant.
 | Status | In words, what is wrong and what to do about it |
 | Approval ends | When the pairing ends. Pair again before that day to keep control |
 
-A pairing that is view only shows the same, but has no buttons and no Browse media.
+A pairing that is view only shows the same, but has no buttons, and the screen offers no
+Browse media. The names of folders and files are not secret then: they can still be read
+with Home Assistant's action `media_player.browse_media`, also by automations.
 Titles are file names. Everyone who uses this Home Assistant can see them, and
 Home Assistant keeps the title of the current track in its history.
 
