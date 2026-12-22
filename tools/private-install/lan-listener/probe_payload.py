@@ -15,6 +15,13 @@ def attempt(action):
         return errno.errorcode.get(error.errno, str(error))
 
 
+def create_in(folder):
+    """Try to create a file where this user may, so that only a read-only mount can refuse."""
+    path = os.path.join(folder, f'.cassist-probe-{os.getpid()}')
+    os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    os.unlink(path)
+
+
 def descriptors(pid='self'):
     found = {}
     for name in os.listdir(f'/proc/{pid}/fd'):
@@ -75,7 +82,7 @@ def main():
         'pid': os.getpid(), 'listen_fds': passed, 'names': os.environ.get('LISTEN_FDNAMES'),
         'stdin_is_socket': stat.S_ISSOCK(os.fstat(0).st_mode), 'descriptors': descriptors(),
         'seccomp': [line.split()[1] for line in open('/proc/self/status') if line.startswith('Seccomp:')][0],
-        'etc_writable': os.access('/etc', os.W_OK), 'uid_map': open('/proc/self/uid_map').read().split(),
+        'write_home': attempt(lambda: create_in(os.path.expanduser('~'))), 'uid_map': open('/proc/self/uid_map').read().split(),
         'socket': {name: attempt(lambda: socket.socket(getattr(socket, name), socket.SOCK_STREAM).close())
                    for name in ('AF_UNIX', 'AF_INET', 'AF_INET6')},
         'netlink': attempt(lambda: socket.socket(socket.AF_NETLINK, socket.SOCK_RAW).close()),

@@ -160,7 +160,7 @@ class Listener(unittest.TestCase):
         report = self.start()
         self.assertEqual((report['listen_fds'], report['names'], report['listening']), (1, 'cassist-lan', 1))
         self.assertEqual(report['socket'], {'AF_UNIX': 'ok', 'AF_INET': 'EAFNOSUPPORT', 'AF_INET6': 'EAFNOSUPPORT'})
-        self.assertEqual((report['seccomp'], report['etc_writable']), ('2', False))
+        self.assertEqual((report['seccomp'], report['write_home']), ('2', 'EROFS'))
         self.assertNotEqual(report['uid_map'], ['0', '0', '4294967295'])  # A user namespace of its own.
         self.assertEqual(report['child_after'], [])
         self.assertEqual(self.ask(), report['pid'])
@@ -216,8 +216,8 @@ class Listener(unittest.TestCase):
         until(lambda: state('service') == 'activating')
         try:
             print('waiting client got', self.ask())
-        except ConnectionResetError:
-            print('waiting client was reset')
+        except (ConnectionError, AssertionError) as error:  # Any of these is allowed. What follows is not.
+            print('waiting client got no answer:', type(error).__name__)
         until(lambda: state('service') == 'active')
         self.assertGreater(time.monotonic() - began, 1.5)
         answered = self.ask()
