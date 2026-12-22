@@ -1,0 +1,44 @@
+name: LAN listener under systemd
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/lan-listener.yml'
+      - 'tools/private-install/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/lan-listener.yml'
+      - 'tools/private-install/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lan-listener-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  listener:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04] # systemd 255, 259. The installer refuses 22.04 (249).
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      # Ubuntu 24.04 and later do not let a user service have PrivateUsers=yes. This shows it, and
+      # that the installer refuses with the reason, before the next step changes the machine.
+      - name: Show what the installer says on the stock system
+        run: timeout --kill-after=10s 2m /usr/bin/python3 tools/private-install/lan-listener/test_listener.py Stock
+      # Only this throwaway machine. A pass after this says nothing about a stock Ubuntu.
+      - name: Allow user namespaces on this runner
+        run: |
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: Test the passed listener
+        run: timeout --kill-after=10s 4m /usr/bin/python3 tools/private-install/lan-listener/test_listener.py Listener
