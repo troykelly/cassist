@@ -73,7 +73,25 @@ out, standard error says how many and why, in a line that begins with
 
 With network control on, the player's `serve` command has the options `--state` and
 `--lan-address`. You can then pair a device, such as Home Assistant, that may control
-the player or only view it. The installer does not turn network control on.
+the player or only view it.
+
+**Known security limit: turn this on only if you trust where your music files come
+from.** The player keeps a private key and the list of pairings in its state folder.
+`ffmpeg` and `aplay` run as the same user as the player. A music file that is made to
+take over `ffmpeg` could therefore:
+
+- read or change the key and the pairings, and so pretend to be your player;
+- pair a device of its own.
+
+Even with network control off, such a file could do anything that your user may do. The
+installer's service narrows that. A player started by hand does not. Network control
+adds the key and the pairings to what it can reach.
+
+The player does not prevent this yet. So use network control only on a computer where
+you accept that risk. The installer does not offer it for this reason. This warning goes
+away once `ffmpeg` and `aplay` can reach neither the state folder nor the player's
+commands, directly or through another program of your user. If you suspect such a file,
+[make a new key](#if-the-key-may-be-known-to-others).
 
 To turn network control on, make a private folder once, and add two options to the
 `serve` command:
@@ -227,8 +245,11 @@ device cannot tell them apart, and a device that you remove from one stays paire
 other.
 
 Some messages ask you to begin a new list of pairings. Every device must then be paired
-again, and IDs start at 1 again. Stop the player, rename the folder `pairings` in its state
-folder, and start the player. With the state folder from the example above:
+again, and IDs start at 1 again. Stop the player itself, which `player stop` does not
+do: press Ctrl+C where `serve` runs, or use `systemctl --user stop cassist-player` for
+the installer's service. Rename the folder `pairings` in its state folder, and start the
+player, for that service with `systemctl --user start cassist-player`. With the state
+folder from the example above:
 
 ```sh
 mv -T "$HOME/cassist-state/pairings" "$HOME/cassist-state/pairings-old"
@@ -255,6 +276,37 @@ Network control of this player is on.
 Its address is:
 https://192.168.1.20:8443
 ```
+
+#### If the key may be known to others
+
+Do this if you suspect that a music file has taken over `ffmpeg`, or that somebody has
+copied the state folder:
+
+1. Stop the player itself: press Ctrl+C in the terminal where `serve` runs. If the
+   installer's service runs it, use `systemctl --user stop cassist-player`. The command
+   `cassist-engine player stop` only ends the music and is not enough. Remove the
+   suspicious file from your music.
+2. Rename the state folder and make a new, empty one. With the example above:
+
+   ```sh
+   mv -T "$HOME/cassist-state" "$HOME/cassist-state-old"
+   mkdir -m 700 "$HOME/cassist-state"
+   ```
+
+   If `cassist-state-old` already exists, use another unused name.
+3. Could such a file have left a program behind that runs as your user, now or later? It
+   could read the new key too. If you cannot rule that out, start the player without
+   network control (without `--state` and `--lan-address`), only remove the player on each
+   device, and stop here: skip steps 4 and 5.
+4. Start the player, for the installer's service with
+   `systemctl --user start cassist-player`. It makes a new key, and no device is paired.
+5. On each device, remove the player first, then pair it as a new one. This matters:
+   until you remove it, the device still trusts the old key. In Home Assistant, check your
+   automations and dashboards afterwards.
+
+Never use the old folder or a backup of it again: they hold the old key. These steps only
+replace the key and the pairings. They do not undo anything else that such a file did as
+your user.
 
 ### Different versions
 
@@ -443,10 +495,11 @@ and the device is not measured, so `presentation` is `unknown`. No timing or
 synchronisation accuracy is claimed. Synchronised listening remains the job of
 the [broadcast architecture](architecture.md).
 
-**`ffmpeg` and `aplay` are external programs.** The owner supplies both paths.
-The engine gains no codec or ALSA dependency, and neither program is bundled or
-distributed. Decoder faults stay in a separate process. The cost is extra
-processes, and the installed `ffmpeg` must include decoders for the codecs above.
+**`ffmpeg` and `aplay` are external programs.** The owner supplies both paths. The
+engine gains no codec or ALSA dependency, and neither program is bundled or distributed.
+Decoder faults stay in a separate process, but that process has the rights of the same
+user, so it is [no protection](#pairing-devices) against a hostile file. The cost is
+extra processes, and the installed `ffmpeg` must include decoders for the codecs above.
 
 **The folder queue is private to this player.** The [v1 API](../api/v1/README.md)
 has no autonomous queue advance. That rule is unchanged: it governs sessions that
