@@ -32,7 +32,8 @@ _CLOSE_SECONDS = 2
 _MAX_FRAGMENTS = 512  # the engine needs one; more would only cost time
 # The contract has no WebSocket ping: the kernel watches the connection. The
 # engine sends no ping, and a pong only for a ping, which this link never sends.
-# So it needs none of these. They hold between two messages, and over time.
+# So it needs none of these. At most this many may come in any such time, and
+# inside one unfinished message. An idle connection has no limit in total.
 _MAX_CONTROLS = 8
 _CONTROL_SECONDS = 60
 # Messages that answer no open request. The engine sends at most one event per
@@ -173,10 +174,10 @@ class _Messages:
                     if event.message_finished:
                         return bytes(text)
                 elif isinstance(event, (ws.Ping, ws.Pong)):
-                    controls += 1
+                    self._controls.take()
+                    controls += started
                     if controls > _MAX_CONTROLS:
                         raise client.ProtocolFailure
-                    self._controls.take()
                     if isinstance(event, ws.Ping):
                         self.writer.write(self._wire.send(event.response()))
                 elif isinstance(event, ws.CloseConnection) and self._wire.state is ConnectionState.REMOTE_CLOSING:

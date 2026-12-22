@@ -680,15 +680,27 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
                 await self.events.until(lambda: self.events.losses)
                 await self.engine.until(lambda: not self.engine.connections)
 
-    async def test_a_slow_stream_of_control_frames_ends_too(self):
+    async def test_rare_control_frames_never_add_up_on_an_idle_link(self):
         with patch.object(module, "_CONTROL_SECONDS", 0):  # as if a minute passed after each
-            link = await self.link()
-            self.pings(module._MAX_CONTROLS)
+            link = await self.link(watching=True)
+            self.pings(module._MAX_CONTROLS * 5)
             self.assertEqual(await link.command(Command("pause")), ACCEPTED)
-            self.pings(module._MAX_CONTROLS)
-            self.assertEqual(await link.command(Command("pause")), ACCEPTED)
-            self.pings(module._MAX_CONTROLS + 1)
-            await self.events.until(lambda: self.events.losses)
+            self.assertEqual(self.events.losses, 0)
+
+    async def test_control_frames_inside_one_message_are_limited(self):
+        with patch.object(module, "_CONTROL_SECONDS", 0):
+            for extra, outcome in ((0, ACCEPTED), (1, UNKNOWN)):
+                async def reply(connection, number, _body, extra=extra):
+                    text = json.dumps({"type": "result", "id": number, "body": {"outcome": "accepted"}})
+                    connection.writer.write(connection.wire.send(ws.TextMessage(data=text[:5], message_finished=False)))
+                    self.pings(module._MAX_CONTROLS + extra)
+                    connection.writer.write(connection.wire.send(ws.TextMessage(data=text[5:])))
+
+                with self.subTest(extra=extra), patch.object(self.engine, "_command", reply):
+                    link = await self.link()
+                    self.assertEqual(await link.command(PLAY), outcome)
+                    await link.close()
+                    await self.engine.until(lambda: not self.engine.connections)
 
     async def test_a_flood_of_messages_ends(self):
         await self.link(watching=True)
