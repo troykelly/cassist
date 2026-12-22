@@ -51,6 +51,16 @@ T = f'''N: android={d.ANDROID} (line=1)
 
 
 class SimulationTests(unittest.TestCase):
+    def test_whole_word_up_uses_measured_native_label(self):
+        activity = Path(__file__).resolve().parents[2] / (s.JAVA + 'SimulationActivity.java')
+        source = activity.read_text(encoding='utf-8')
+        header = source.split('class SimulationHeader extends LinearLayout', 1)[1].split('private TextView modeLabel()', 1)[0]
+        self.assertIn('label.getLineCount() > 2', header)
+        self.assertIn('breaks.isBoundary(label.getLineEnd(0))', header)
+        self.assertIn('up.getMeasuredWidth() - up.getCompoundPaddingLeft() - up.getCompoundPaddingRight()', header)
+        self.assertIn('String label = iconOnly ? "" : backLabel;', header)
+        self.assertIn('up.setContentDescription(label);', source)
+
     def test_source_manifest_only_fixed_policy(self):
         staged = s.source_manifest(M)
         self.assertTrue(staged.startswith(b"<?xml version='1.0' encoding='utf-8'?>\n"))

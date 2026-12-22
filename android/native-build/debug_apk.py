@@ -25,6 +25,11 @@ TOOLS = '36.0.0'
 NAMESPACE = 'app/cassist/android/'
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / 'android/app/src/main/java' / NAMESPACE
+DIAGNOSTIC_UNITS = ('ConnectionRoutePolicy', 'DirectLocalSession', 'ForegroundLibrary', 'LibraryBrowse',
+                    'LocalOrigin', 'PairingClient', 'QueueCommand', 'SelectionEvents', 'SessionWatch',
+                    'SimulatedWorkspace', 'WatchJson', 'WatchSocket')
+DIAGNOSTIC_OWNERS = frozenset(NAMESPACE + name for name in DIAGNOSTIC_UNITS)
+SIMULATION_LAUNCHER = 'SimulationActivity.java'
 PKG = re.compile(rb'[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+')
 ANDROID = 'http://schemas.android.com/apk/res/android'
 SYNTHETIC = 'example.synthetic.diagnostic'
@@ -767,6 +772,31 @@ def make_system_image(work, core, jrt, jdk_version, invoke):
                    'elapsed_ms': int((time.monotonic() - started) * 1000)}
 
 
+def diagnostic_sources(root, tracked, read_blob):
+    """Observe the shared inventory, but compile only the explicit diagnostic units."""
+    directory = root / 'android/app/src/main/java' / NAMESPACE
+    expected = {directory / (unit + '.java') for unit in DIAGNOSTIC_UNITS} | {directory / SIMULATION_LAUNCHER}
+    files = set(directory.iterdir())
+    require(files == expected and tracked == {p.relative_to(root).as_posix() for p in expected},
+            'unexpected Java source inventory')
+    require(all(p.is_file() and p.resolve(strict=True) == p for p in expected), 'unexpected Java source inventory')
+    snapshot = {}
+    for unit in DIAGNOSTIC_UNITS:
+        path = directory / (unit + '.java')
+        with path.open('rb') as stream:
+            data = stream.read(128 * 1024 + 1)
+        require(0 < len(data) <= 128 * 1024 and data == read_blob(path.relative_to(root).as_posix()),
+                'diagnostic source differs from committed input')
+        snapshot[path.name] = data
+    return snapshot
+
+
+def verify_diagnostic_originals(originals):
+    require(DIAGNOSTIC_OWNERS <= originals and all(any(name == owner or
+            re.fullmatch(re.escape(owner) + r'\$[A-Za-z0-9_$]+', name) for owner in DIAGNOSTIC_OWNERS)
+            for name in originals), 'unexpected diagnostic compiled classes')
+
+
 def build(args, expected, *, simulation=None):
     # The separate fixed simulation entrypoint supplies its reviewed policy.
     # The ordinary diagnostic CLI cannot select it or alter its manifest.
@@ -818,24 +848,40 @@ def build(args, expected, *, simulation=None):
                 return invoke('/usr/bin/git', 'rev-parse', 'HEAD', phase='source check').strip()
 
             commit = candidate()
+
+            def read_diagnostic_sources():
+                tracked = invoke('/usr/bin/git', 'ls-files', '-z', '--', SOURCE.relative_to(ROOT),
+                                 phase='source inventory').split('\0')
+                require(tracked[-1] == '' and len(tracked) == len(set(tracked)), 'unexpected Java source inventory')
+
+                def read_blob(path):
+                    return invoke('/usr/bin/git', 'show', commit + ':' + path, phase='source snapshot').encode('utf-8')
+
+                return diagnostic_sources(ROOT, set(tracked[:-1]), read_blob)
+
             if simulation is not None:
                 simulation.preflight()
+            else:
+                diagnostic_snapshot = read_diagnostic_sources()
             jdk_version = invoke('javac', '-version', phase='JDK check').strip()
             require(re.fullmatch(r'javac (?:17|21)(?:\.[0-9]+)*(?:[-+][a-zA-Z0-9.-]+)?', jdk_version),
                     'JDK must be Java 17 or 21')
             image, module = make_system_image(work, core, jrt, jdk_version, invoke)
             xml, classes, dex, jar = (work / n for n in ('AndroidManifest.xml', 'classes', 'dex', 'classes.jar'))
             if simulation is None:
-                sources = sorted(SOURCE.glob('*.java'))
-                tracked = invoke('/usr/bin/git', 'ls-files', '--', SOURCE.relative_to(ROOT), phase='source inventory').splitlines()
-                require(sources and [str(p.relative_to(ROOT)) for p in sources] == sorted(tracked) and
-                        all(p.is_file() and p.resolve(strict=True) == p for p in sources), 'unexpected Java source inventory')
+                source_dir = work / 'diagnostic-sources'
+                source_dir.mkdir()
+                sources = []
+                for name, data in diagnostic_snapshot.items():
+                    target = source_dir / name
+                    target.write_bytes(data)
+                    sources.append(target)
                 xml.write_text(manifest(expected), encoding='ascii')
             else:
                 sources = simulation.stage(work, xml)
             classes.mkdir()
             dex.mkdir()
-            sourcepath = () if simulation is None else ('-sourcepath', work / 'simulation-sources')
+            sourcepath = ('-sourcepath', work / ('diagnostic-sources' if simulation is None else 'simulation-sources'))
             compile_java(executables['javac'], env,
                          ('-source', 17, '-target', 17, '--system', image, '-proc:none', '-encoding', 'UTF-8',
                           '-classpath', platform, *sourcepath, '-d', classes, *sources), synthetic=args.synthetic)
@@ -856,6 +902,8 @@ def build(args, expected, *, simulation=None):
             require(originals, 'no compiled classes')
             if simulation is not None:
                 simulation.verify_originals(originals)
+            else:
+                verify_diagnostic_originals(originals)
             nest_hosts = validated_nest_hosts(nest_metadata)
             private_ctors = {name: metadata[2] for name, metadata in nest_metadata.items()}
             invoke('d8', '--debug', '--min-api', API, '--lib', platform, '--output', dex, jar, phase='Android dexing')
@@ -910,6 +958,10 @@ def build(args, expected, *, simulation=None):
             require(candidate() == commit, 'diagnostic source changed during build')
             if simulation is not None:
                 simulation.preflight()
+            else:
+                require(read_diagnostic_sources() == diagnostic_snapshot and
+                        all(path.read_bytes() == diagnostic_snapshot[path.name] for path in sources),
+                        'diagnostic source changed during build')
             digest = sha256(apk)
             receipt = {
                 'schema': 2, 'purpose': 'launcher-free-diagnostic-only', 'commit': commit, 'api': API,

@@ -62,6 +62,48 @@ def dex(*names):
 
 
 class DebugApk(unittest.TestCase):
+    def test_explicit_diagnostic_sources_exclude_simulation_launcher(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / 'android/app/src/main/java' / d.NAMESPACE
+            source.mkdir(parents=True)
+            inputs = {source / (name + '.java'): b'fixture' for name in d.DIAGNOSTIC_UNITS}
+            launcher = source / d.SIMULATION_LAUNCHER
+            for path, data in inputs.items():
+                path.write_bytes(data)
+            launcher.write_bytes(b'not compiled')
+            tracked = {p.relative_to(root).as_posix() for p in (*inputs, launcher)}
+            snapshot = d.diagnostic_sources(root, tracked, lambda path: inputs[root / path])
+            self.assertEqual(snapshot, {p.name: data for p, data in inputs.items()})
+            extra = source / 'Other.java'
+            extra.write_bytes(b'not reviewed')
+            with self.assertRaisesRegex(d.Refused, 'unexpected Java source inventory'):
+                d.diagnostic_sources(root, tracked | {extra.relative_to(root).as_posix()}, lambda _: b'fixture')
+            extra.unlink()
+            with self.assertRaisesRegex(d.Refused, 'diagnostic source differs from committed input'):
+                d.diagnostic_sources(root, tracked, lambda _: b'wrong')
+            for path in (launcher, next(iter(inputs))):
+                data = path.read_bytes()
+                path.unlink()
+                with self.assertRaisesRegex(d.Refused, 'unexpected Java source inventory'):
+                    d.diagnostic_sources(root, tracked, lambda _: b'fixture')
+                path.write_bytes(data)
+
+    def test_diagnostic_class_inventory_refuses_simulation_owner(self):
+        d.verify_diagnostic_originals(d.DIAGNOSTIC_OWNERS)
+        launcher = d.NAMESPACE + 'SimulationActivity'
+        with TemporaryDirectory() as directory:
+            apk = Path(directory) / 'fixture.apk'
+            for name in (launcher, launcher + '$Owner', launcher + '$$ExternalSyntheticLambda0'):
+                with self.subTest(name=name):
+                    with self.assertRaisesRegex(d.Refused, 'unexpected diagnostic compiled classes'):
+                        d.verify_diagnostic_originals(d.DIAGNOSTIC_OWNERS | {name})
+                    with ZipFile(apk, 'w') as output:
+                        output.writestr('AndroidManifest.xml', b'fixture')
+                        output.writestr('classes.dex', dex(*sorted(d.DIAGNOSTIC_OWNERS), name))
+                    with self.assertRaisesRegex(d.Refused, 'unexpected dex helper'):
+                        d.verify_inventory(apk, d.DIAGNOSTIC_OWNERS)
+
     def test_protected_input_and_component_free_manifest(self):
         self.assertEqual(d.package(PACKAGE.encode() + b'\n'), PACKAGE)
         for bad in (b'', b'a.b', b'app\n', b'a.b\n\n', b'a.b c\n', b'a.0\n', b'a.<x/>\n', b'a.b\0\n',
