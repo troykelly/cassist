@@ -12,13 +12,17 @@ use super::{
     server::{lock_player, Shared},
 };
 use std::{fmt, sync::Arc, time::Instant};
-use tokio::{sync::OwnedSemaphorePermit, task::spawn_blocking};
+use tokio::{runtime::Handle, sync::OwnedSemaphorePermit};
 
 /// The one player of this process. Clones share it. None of them keeps the
-/// player alive, so shutdown need not wait for them. Use inside a Tokio runtime.
+/// player alive, so shutdown need not wait for them. Its futures can be awaited
+/// on any Tokio runtime.
 #[derive(Clone)]
 pub(crate) struct RemotePlayer {
     shared: Arc<Shared>,
+    /// Storage calls start here, not where they are awaited. Dropping a runtime
+    /// waits for them, and one that hangs would hold up its shutdown.
+    storage: Handle,
 }
 
 /// The player is shutting down, or its thread has ended. It does not come back
@@ -27,8 +31,10 @@ pub(crate) struct RemotePlayer {
 pub(crate) struct Gone;
 
 impl RemotePlayer {
-    pub(super) fn new(shared: Arc<Shared>) -> Self {
-        Self { shared }
+    /// Takes the player's own runtime, which must end without waiting for calls
+    /// that still run, as `shutdown_background` does.
+    pub(super) fn new(shared: Arc<Shared>, storage: Handle) -> Self {
+        Self { shared, storage }
     }
 
     /// All of it from one step. Only a short lock.
@@ -178,11 +184,15 @@ impl RemotePlayer {
             _held: Box::new(held),
         };
         let shared = Arc::clone(&self.shared);
-        spawn_blocking(move || read(&shared.library, kept))
-            .await
-            // It panicked, or the runtime is ending.
-            .map_err(|_| LibraryError::Io)?
-            .map_err(LibraryError::from_name)
+        let call = self
+            .storage
+            .spawn_blocking(move || read(&shared.library, kept));
+        match call.await {
+            Ok(answer) => answer.map_err(LibraryError::from_name),
+            // It never ran, because the player's runtime has ended.
+            Err(error) if error.is_cancelled() => Err(LibraryError::Gone),
+            Err(_) => Err(LibraryError::Io),
+        }
     }
 }
 
@@ -573,7 +583,7 @@ mod tests {
         sync::mpsc,
         time::Duration,
     };
-    use tokio::time::timeout;
+    use tokio::{runtime::Runtime, time::timeout};
 
     const LIMIT: Duration = Duration::from_secs(20);
 
@@ -585,12 +595,15 @@ mod tests {
 
     impl Rig {
         /// Its tools do not exist, so whatever is played fails at once.
-        fn new() -> Self {
+        ///
+        /// Not to be called inside a runtime: finding the current user makes and
+        /// drops one, which Tokio refuses there.
+        fn new(storage: Handle) -> Self {
             let scratch = Scratch::new();
             let library = scratch.0.join("library");
             fs::create_dir(&library).unwrap();
             Self {
-                remote: RemotePlayer::new(Shared::idle(&library)),
+                remote: RemotePlayer::new(Shared::idle(&library), storage),
                 library,
                 _scratch: scratch,
             }
@@ -634,12 +647,19 @@ mod tests {
         }
     }
 
-    fn run(test: impl Future<Output = ()>) {
+    fn runtime() -> Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap()
-            .block_on(async { timeout(LIMIT, test).await.unwrap() });
+    }
+
+    /// The rig is made first, outside the runtime that the test runs in.
+    fn run<T: Future<Output = ()>>(test: impl FnOnce(Rig) -> T) {
+        let runtime = runtime();
+        let rig = Rig::new(runtime.handle().clone());
+        let test = test(rig);
+        runtime.block_on(async { timeout(LIMIT, test).await.unwrap() });
     }
 
     async fn until(what: &str, ready: impl Fn() -> bool) {
@@ -658,8 +678,7 @@ mod tests {
 
     #[test]
     fn pages_are_in_playing_order_and_do_not_change() {
-        run(async {
-            let rig = Rig::new();
+        run(|rig| async move {
             for name in [
                 "10.flac",
                 "2.b.MP3",
@@ -702,8 +721,7 @@ mod tests {
 
     #[test]
     fn nothing_printable_names_a_path() {
-        run(async {
-            let rig = Rig::new();
+        run(|rig| async move {
             rig.file("secret/hidden.flac");
             let folder = rig.entry(&Entry::root(), "secret").await;
             let track = rig.entry(&folder, "hidden").await;
@@ -726,8 +744,7 @@ mod tests {
 
     #[test]
     fn a_full_list_of_the_longest_names_stays_small() {
-        run(async {
-            let rig = Rig::new();
+        run(|rig| async move {
             let folder = "f".repeat(255);
             for index in 0..1_024 {
                 rig.file(&format!("{folder}/{index:04}{}.flac", "x".repeat(246)));
@@ -754,8 +771,7 @@ mod tests {
 
     #[test]
     fn an_entry_that_became_something_else_is_not_played() {
-        run(async {
-            let rig = Rig::new();
+        run(|rig| async move {
             for name in ["track.flac", "folder/1.flac", "folder.flac/1.flac"] {
                 rig.file(name);
             }
@@ -802,8 +818,7 @@ mod tests {
 
     #[test]
     fn a_play_is_shown_with_titles_only() {
-        run(async {
-            let rig = Rig::new();
+        run(|rig| async move {
             rig.file("album/2.flac");
             rig.file("album/1. first.flac");
             let mut changes = rig.remote.changes().unwrap();
@@ -897,8 +912,7 @@ mod tests {
 
     #[test]
     fn a_call_that_was_given_up_counts_until_storage_answers() {
-        run(async {
-            let rig = Rig::new();
+        run(|rig| async move {
             rig.file("1.flac");
             let root = Entry::root();
             let track = rig.entry(&root, "1").await;
@@ -934,10 +948,68 @@ mod tests {
         });
     }
 
+    /// As on the network side, whose runtime waits for its own calls to end.
+    #[test]
+    fn a_hung_call_does_not_hold_up_the_runtime_that_awaited_it() {
+        run(|rig| async move {
+            rig.file("1.flac");
+            let root = Entry::root();
+            let track = rig.entry(&root, "1").await;
+            for preparing in [false, true] {
+                let held = Arc::new(());
+                let hang = rig.remote.shared.library.hang.write().await;
+                let (ended, has_ended) = mpsc::channel();
+                let waiting = std::thread::spawn({
+                    let (remote, held) = (rig.remote.clone(), Arc::clone(&held));
+                    let (root, track) = (root.clone(), track.clone());
+                    move || {
+                        let runtime = runtime();
+                        let given_up = runtime.block_on(async {
+                            let short = Duration::from_millis(50);
+                            if preparing {
+                                timeout(short, remote.prepare(&track, held)).await.is_err()
+                            } else {
+                                timeout(short, remote.browse(&root, held)).await.is_err()
+                            }
+                        });
+                        drop(runtime);
+                        let _ = ended.send(given_up);
+                    }
+                });
+                // Storage still hangs, so nothing but the drop is waited for.
+                let given_up = has_ended.recv_timeout(LIMIT / 2);
+                assert_eq!(given_up, Ok(true), "preparing: {preparing}");
+                assert_eq!((Arc::strong_count(&held), rig.free_slots()), (2, 3));
+                drop(hang);
+                until("still counted", || {
+                    (Arc::strong_count(&held), rig.free_slots()) == (1, 4)
+                })
+                .await;
+                waiting.join().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn without_its_runtime_the_player_is_gone() {
+        let ended = runtime();
+        let rig = Rig::new(ended.handle().clone());
+        ended.shutdown_background();
+        rig.file("1.flac");
+        let held = Arc::new(());
+        runtime().block_on(async {
+            let root = Entry::root();
+            let browsed = rig.remote.browse(&root, Arc::clone(&held)).await.err();
+            assert_eq!(browsed, Some(LibraryError::Gone));
+            let prepared = rig.remote.prepare(&root, Arc::clone(&held)).await.err();
+            assert_eq!(prepared, Some(LibraryError::Gone));
+        });
+        assert_eq!((Arc::strong_count(&held), rig.free_slots()), (1, 4));
+    }
+
     #[test]
     fn what_is_prepared_counts_until_it_is_used_or_closed() {
-        run(async {
-            let rig = Rig::new();
+        run(|rig| async move {
             rig.file("album/1.flac");
             let album = rig.entry(&Entry::root(), "album").await;
             let track = rig.entry(&album, "1").await;
@@ -982,8 +1054,7 @@ mod tests {
     #[test]
     fn everyone_learns_that_the_player_is_gone() {
         for way in ["panic", "shutdown", "shutdown while busy"] {
-            run(async {
-                let rig = Rig::new();
+            run(|rig| async move {
                 let mut changes = rig.remote.changes().unwrap();
                 assert!(rig.remote.snapshot().is_ok());
                 let busy = (way == "shutdown while busy").then(|| rig.hold());
