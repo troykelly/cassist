@@ -65,8 +65,9 @@ const ACK_TIME: Duration = Duration::from_secs(10);
 /// Messages in one second, more of which end the connection.
 const MAX_MESSAGES: u32 = 32;
 /// Browse requests among them that a player connection may make. More are refused,
-/// so that a client that loads many folders keeps its connection, and room for a
-/// `stop`. A whole folder has 16 pages.
+/// so that a client that loads many folders a little too fast is told so before it
+/// loses its connection. The refused ones count as messages too. A whole folder has
+/// 16 pages.
 const MAX_BROWSES: u32 = 24;
 
 fn detail_deadline(request: Instant, now: Instant) -> Instant {

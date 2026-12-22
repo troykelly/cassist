@@ -1924,39 +1924,44 @@ fn a_kept_seat_waits_for_its_controller_and_holds_no_connection() {
     }
 }
 
-/// As a client that loads several large folders at once.
+/// As a client that loads several large folders at once. The test sets the second in
+/// which requests count, so that a slow machine changes nothing.
 #[test]
 fn too_many_browse_requests_are_refused_and_end_nothing() {
+    use flight::Operation as Asked;
     let (rig, mut events) = Rig::new();
-    rig.connect(async |peer| {
-        peer.browse(1).await;
-        events.recv().await.unwrap().listed(list(100));
+    let admission = rig.admission(true);
+    let state: &State = &rig.service.state;
+    block_on(async {
+        let (client, server) = tokio::io::duplex(WIDE);
+        let mut ws = server_socket(server, state, &admission).await;
+        let mut peer = Peer::new(client, String::new()).await;
+        let mut socket = rig.socket(&mut ws, &admission);
+        let later = Instant::now() + LIMIT;
+        let listed = socket.finish(job(1, later), Done::Listed(list(100)));
+        assert!(listed.await.is_ok());
         let first = peer.json().await;
-        let (folder, cursor) = (&first["body"]["id"], &first["body"]["nextCursor"]);
-        let page = json!({"id": folder, "cursor": cursor}).to_string();
-        // All of these are there before the server reads the first.
-        for id in 2..=24 {
-            peer.request(id, "localplayer.browse", &page).await;
-        }
-        peer.browse(25).await;
-        peer.request(26, "localplayer.browse", &page).await;
-        peer.command(27, "stop").await;
-        for id in 2..=24 {
-            let reply = peer.json().await;
-            assert_eq!(
-                (&reply["type"], &reply["id"]),
-                (&json!("result"), &json!(id))
-            );
-        }
-        peer.code(25, "rate_limited").await;
-        peer.code(26, "rate_limited").await;
-        events.recv().await.unwrap().answer(STOP, Outcome::Accepted);
-        peer.outcome(27, "accepted").await;
+        let id = |name: &str| Identifier::parse(first["body"][name].as_str().unwrap()).unwrap();
+        let page = Asked::Page(id("id"), id("nextCursor"));
 
-        // The refused browse has not ended the list.
-        time::sleep(Duration::from_millis(1_100)).await;
-        peer.request(28, "localplayer.browse", &page).await;
+        // This second has not ended for as long as the test runs.
+        socket.browses = (later, 23);
+        assert!(socket.admit(2, later, page).await.is_ok());
+        assert_eq!(peer.json().await["type"], "result");
+        for (id, refused) in [(3, page), (4, Asked::Browse(None))] {
+            assert!(socket.admit(id, later, refused).await.is_ok());
+            peer.code(id, "rate_limited").await;
+        }
+        assert!(events.try_recv().is_err(), "storage was never asked");
+        // Nothing else is held back.
+        let stop = Asked::Control(Control::Stop);
+        assert!(socket.admit(5, later, stop).await.is_ok());
+        assert!(events.recv().await.unwrap().is_handed(STOP));
+
+        // In the next second it works again, and the list is still there.
+        socket.browses = (Instant::now() - Duration::from_secs(1), 26);
+        assert!(socket.admit(6, later, page).await.is_ok());
         assert_eq!(peer.json().await["body"]["nextCursor"], Value::Null);
+        assert_eq!(socket.browses.1, 1);
     });
-    assert!(events.try_recv().is_err());
 }

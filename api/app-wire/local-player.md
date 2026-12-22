@@ -440,8 +440,9 @@ the held list, so the client can wait for `retryAfterMs` and ask for the same pa
 The engine counts in fixed seconds of its own and allows more than 16, because a network can
 deliver messages closer together than they were sent. More than 32 messages of any kind in
 one second end the connection, as on every app connection, and a client that goes on asking
-without a pause gets there. Never hold back a `stop` because of this pace: the difference
-between the two limits is there for it and for acknowledgements.
+without a pause gets there. Never hold back a `stop` because of this pace. Refused requests
+count towards the 32 as well, so only the client's own pace of at most 16 keeps room for a
+`stop` and for acknowledgements.
 
 Browse uses only the codes `invalid_request`, `capability_unsupported`, `not_found`, `cursor_expired`, `rate_limited`, `unavailable`, `deadline_exceeded` and `cancelled`.
 
