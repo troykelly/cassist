@@ -401,6 +401,7 @@ impl Rig {
             base: Base::new(state, admission, IDLE),
             pages: None,
             watch: None,
+            browses: (Instant::now(), 0),
         }
     }
 
@@ -1921,4 +1922,41 @@ fn a_kept_seat_waits_for_its_controller_and_holds_no_connection() {
             "{op}: nothing is kept after a revocation"
         );
     }
+}
+
+/// As a client that loads several large folders at once.
+#[test]
+fn too_many_browse_requests_are_refused_and_end_nothing() {
+    let (rig, mut events) = Rig::new();
+    rig.connect(async |peer| {
+        peer.browse(1).await;
+        events.recv().await.unwrap().listed(list(100));
+        let first = peer.json().await;
+        let (folder, cursor) = (&first["body"]["id"], &first["body"]["nextCursor"]);
+        let page = json!({"id": folder, "cursor": cursor}).to_string();
+        // All of these are there before the server reads the first.
+        for id in 2..=24 {
+            peer.request(id, "localplayer.browse", &page).await;
+        }
+        peer.browse(25).await;
+        peer.request(26, "localplayer.browse", &page).await;
+        peer.command(27, "stop").await;
+        for id in 2..=24 {
+            let reply = peer.json().await;
+            assert_eq!(
+                (&reply["type"], &reply["id"]),
+                (&json!("result"), &json!(id))
+            );
+        }
+        peer.code(25, "rate_limited").await;
+        peer.code(26, "rate_limited").await;
+        events.recv().await.unwrap().answer(STOP, Outcome::Accepted);
+        peer.outcome(27, "accepted").await;
+
+        // The refused browse has not ended the list.
+        time::sleep(Duration::from_millis(1_100)).await;
+        peer.request(28, "localplayer.browse", &page).await;
+        assert_eq!(peer.json().await["body"]["nextCursor"], Value::Null);
+    });
+    assert!(events.try_recv().is_err());
 }

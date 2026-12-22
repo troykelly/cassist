@@ -383,8 +383,9 @@ fn a_code_pairs_one_device_that_stays_paired_after_a_restart() {
     assert_eq!(home.said.lines(), ["identity_key_created"]);
 }
 
-/// The device asks for the player over TLS, and the service confirms that. Whether
-/// a service without a player refuses is tested where one can be made.
+/// The device asks for the player over TLS, and the service confirms that. No test
+/// has the refusal of `pair`: a service here always gets a player, and only
+/// `offers_player`, which `pair` asks, is also tested without one.
 #[test]
 fn gives_out_a_code_only_if_devices_can_use_the_player() {
     let home = Arc::new(Home::new());

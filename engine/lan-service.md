@@ -336,6 +336,8 @@ player:
   seconds without that it ends. An open watch turns off the idle limit.
 - The player right is checked when a snapshot or page is made, and again when it is
   written.
+- More than 24 browse requests in a second get `rate_limited` and keep the held list.
+  The limit of 32 messages of any kind, which ends a connection, applies as well.
 - Every command gets one final reply while the connection and the authority last.
 - Payloads have a budget of 512 KiB for each connection, reserved before the work
   starts. Room for two `stop` commands is always kept.

@@ -434,6 +434,15 @@ serves several users or dashboards over its one connection must queue their brow
 Otherwise each new folder ends the cursors of the one before. A folder has at most 16
 pages.
 
+**A client must also pace its browse requests:** at most 16 in any second, over all folders
+and users of its connection. Above 24 the engine answers `rate_limited`. That does not end
+the held list, so the client can wait for `retryAfterMs` and ask for the same page again.
+The engine counts in fixed seconds of its own and allows more than 16, because a network can
+deliver messages closer together than they were sent. More than 32 messages of any kind in
+one second end the connection, as on every app connection, and a client that goes on asking
+without a pause gets there. Never hold back a `stop` because of this pace: the difference
+between the two limits is there for it and for acknowledgements.
+
 Browse uses only the codes `invalid_request`, `capability_unsupported`, `not_found`, `cursor_expired`, `rate_limited`, `unavailable`, `deadline_exceeded` and `cancelled`.
 
 ## Slow or hung storage
@@ -468,6 +477,8 @@ The [base bounds](README.md#bounds-and-lifecycle) apply. In addition:
 | Snapshot message | 4 KiB |
 | Request deadline | `timeoutMs`, 1 to 5,000 ms; clients should use 5,000 for `play` and browse |
 | Requests in progress per connection | One browse, one command, one `stop` and one other, which can be a second `stop`; excess gets `rate_limited` |
+| Browse requests, further pages included | A client sends at most 16 in any second. The engine refuses more than 24 with `rate_limited` |
+| Messages of a client, of all kinds | More than 32 in one second end the connection, without a close code |
 | Commands handed over and unanswered per controller | One command and, after it, one `stop`. They count until the player itself answers, also after `unknown` and across reconnects. Meanwhile a further `stop` waits, and any other command gets `rate_limited` |
 | Block after an unknown outcome | Ends after 60 seconds at the latest if the watch stays live and no command is sent |
 | Time left at handover | 500 ms or more |

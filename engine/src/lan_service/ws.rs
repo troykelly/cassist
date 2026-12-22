@@ -62,6 +62,12 @@ const SEND_TIME: Duration = Duration::from_secs(2);
 /// is kept free of watches, see `player::watch`.
 pub(super) const MAX_SOCKETS: usize = 9;
 const ACK_TIME: Duration = Duration::from_secs(10);
+/// Messages in one second, more of which end the connection.
+const MAX_MESSAGES: u32 = 32;
+/// Browse requests among them that a player connection may make. More are refused,
+/// so that a client that loads many folders keeps its connection, and room for a
+/// `stop`. A whole folder has 16 pages.
+const MAX_BROWSES: u32 = 24;
 
 fn detail_deadline(request: Instant, now: Instant) -> Instant {
     request.min(now + library::PROVIDER_DEADLINE)
@@ -1580,7 +1586,7 @@ pub(super) async fn serve_with<S: AsyncRead + AsyncWrite + Unpin>(
                 let now=Instant::now();
                 if now-second>=Duration::from_secs(1) {second=now;per_second=0;}
                 per_second+=1;
-                if per_second>32 || admission.check(state).is_err() {break;}
+                if per_second>MAX_MESSAGES || admission.check(state).is_err() {break;}
                 let code=match message {
                     Some(Ok(Message::Text(text)))=>{
                         let first=ws.get_mut().finish(); base.idle.activity(now);
@@ -1997,6 +2003,7 @@ async fn serve_player<'a, S: AsyncRead + AsyncWrite + Unpin>(
         base: Base::new(state, admission, idle),
         pages: None,
         watch: None,
+        browses: (Instant::now(), 0),
     }
     .run()
     .await;
@@ -2024,6 +2031,8 @@ struct PlayerSocket<'s, 'a, S> {
     /// The list whose pages the client can still ask for.
     pages: Option<Pages>,
     watch: Option<Watch>,
+    /// How many browse requests came since this second began.
+    browses: (Instant, u32),
 }
 
 impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
@@ -2060,7 +2069,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
                         per_second = 0;
                     }
                     per_second += 1;
-                    if per_second > 32 || self.admission.check(self.state).is_err() {
+                    if per_second > MAX_MESSAGES || self.admission.check(self.state).is_err() {
                         return End::Silent;
                     }
                     self.message(message, &mut last, now).await
@@ -2203,6 +2212,10 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
         if let Err(problem) = allowed {
             return self.fail(id, problem_code(problem)).await;
         }
+        if matches!(operation, Asked::Browse(_) | Asked::Page(..)) && self.browses_too_often() {
+            // Before anything ends the held list, so its cursors stay valid.
+            return self.fail(id, "rate_limited").await;
+        }
         match operation {
             // It never waits, so it needs no place.
             Asked::Watch => self.admit_watch(id, deadline, player).await,
@@ -2212,6 +2225,16 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
             Asked::Control(Control::Stop) => self.admit_stop(id, deadline).await,
             Asked::Control(control) => self.admit_control(id, deadline, control).await,
         }
+    }
+
+    fn browses_too_often(&mut self) -> bool {
+        let now = Instant::now();
+        let (since, count) = &mut self.browses;
+        if now - *since >= Duration::from_secs(1) {
+            (*since, *count) = (now, 0);
+        }
+        *count += 1;
+        *count > MAX_BROWSES
     }
 
     /// A snapshot that is young enough to send, with its right checked in the same

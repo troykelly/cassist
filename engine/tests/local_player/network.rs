@@ -330,7 +330,10 @@ fn pair_and_control(mut fixture: Fixture, address: &str, seek_ms: u64) {
     fixture.wait("sound", |fixture| fixture.position() > 0);
     let begun = fixture.position();
     fixture.wait("progress", |fixture| fixture.position() > begun);
-    assert!(fixture.heard_frames() > 0);
+    // Silence comes first, and a real decoder gives other samples than the stub.
+    fixture.wait("sound at the output", |fixture| {
+        fs::read(fixture.path("heard")).is_ok_and(|heard| heard.iter().any(|&byte| byte != 0))
+    });
 
     device.command(&json!({"kind": "pause"}));
     device.until("a pause", |shown| shown["state"] == "paused");
@@ -384,12 +387,8 @@ fn pair_and_control(mut fixture: Fixture, address: &str, seek_ms: u64) {
 
     let (status, log) = fixture.signal_server(Signal::SIGTERM);
     assert!(status.success());
-    for secret in [&code, &token, &engine.grant] {
-        assert!(!log.contains(secret.as_str()));
-    }
-    for name in ["album", "first", "second"] {
-        assert!(!log.contains(name));
-    }
+    // So no secret and no name either.
+    assert_eq!(log, "identity_key_created\n");
 }
 
 #[test]
