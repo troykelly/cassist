@@ -5,7 +5,8 @@ import { encodeEngineRead, decodeEngineResult, ENGINE_FRAME_LIMIT } from './engi
 const MAX_CLIENTS = 16;
 const MAX_PENDING = 1;
 const MAX_SHARD_PENDING = 64;
-// One app's equal share of the shard's unsettled authority calls.
+// One connection's equal share of the shard's unsettled authority calls. Not
+// shared per controller: then one of its apps could get another one closed.
 const MAX_APP_CALLS = MAX_SHARD_PENDING / MAX_CLIENTS;
 const MAX_TIMEOUT_MS = 5000;
 const APP_LIMIT = 8192;
@@ -161,6 +162,10 @@ export class BrowseRelay {
     if (!s) return;
     s.notices.add(p);
     let done = p.cancelled;
+    // The binding, socket and engine checks below repeat what dispatch checked
+    // and #forget enforces: ending an engine closes its apps. They stay so that
+    // no change there can send a reply on a leg that was replaced or closed
+    // while the owner was deciding.
     try {
       const a = !done && this.#attachment(p.app), b = a && this.#attachment(p.engine);
       if (b && boundApp(a, b)) done = await this.#withAuthority(
@@ -446,8 +451,7 @@ export class BrowseRelay {
     if (!released && d.monotonicClock() >= deadline && this.#sockets.get(socket) === s) {
       // The owner refused without saying why, and nothing was sent. The read
       // is over either way: ask only whether this app may still be told.
-      const told = this.#timeout({ app: socket, appId: m.id, engine, deadline, op, cancelled: turn.cancelling === m.id });
-      turn.told = Promise.all([turn.told, told]);
+      turn.told = this.#timeout({ app: socket, appId: m.id, engine, deadline, op, cancelled: turn.cancelling === m.id });
     } else if (!outcome) this.#close(socket);
   }
 

@@ -804,3 +804,118 @@ test('a result released after both its deadline and the app grant ended closes t
   assert.ok(a.closed && !engine.closed);
   assert.equal(a.sent.length, 1);
 });
+
+test('a grant that expires while a notice waits ends the app without the notice', async () => {
+  for (const short of ['app', 'engine']) {
+    const f = fixture();
+    const engine = await f.open('engine', short === 'engine' ? { expires: 50 } : {});
+    const a = await f.open('app', short === 'app' ? { expires: 50 } : {});
+    await f.read(a, 1, 5);
+    const notice = gate('error');
+    f.allowed.before = notice.hold;
+    f.now = 7;
+    const event = f.result(engine, 1);
+    await tick();
+    f.now = 60;
+    notice.open.shift()();
+    await event;
+    assert.ok(a.closed, short);
+    assert.equal(a.sent.length, 1);
+  }
+});
+
+test('a notice owed after a late refusal keeps the marker until it is sent', async () => {
+  for (const stage of ['dispatch', 'result']) {
+    const f = fixture();
+    const [engine, a] = await connected(f);
+    const notice = gate('error');
+    f.allowed.before = (s) => {
+      if (s.stage !== stage) return notice.hold(s);
+      f.now = 7;
+      return 'refuse';
+    };
+    const read = f.read(a, 1, 5);
+    if (stage === 'result') await read;
+    let ended = false;
+    const event = (stage === 'result' ? f.result(engine, 1) : read).then(() => { ended = true; });
+    await tick();
+    assert.equal(ended, false, 'the event outlasts its own notice');
+    assert.equal(notice.open.length, 1);
+    assert.equal(a.saved.pending, true, stage);
+    notice.open.shift()();
+    await event;
+    assert.deepEqual([errors(a), a.saved.pending, a.closed], [[[1, 'deadline_exceeded']], false, false]);
+  }
+});
+
+test('an event outlasts the notices it found on arrival', async () => {
+  const f = fixture();
+  const [engine, a] = await connected(f);
+  await f.read(a, 1, 5);
+  const notice = gate('error');
+  f.allowed.before = notice.hold;
+  f.now = 7;
+  let ended = false;
+  const event = f.result(engine, 1).then(() => { ended = true; });
+  await tick();
+  assert.equal(ended, false);
+  notice.open.shift()();
+  await event;
+  assert.equal(errors(a).length, 1);
+});
+
+test('an app refused for a second outstanding read is closed before the notice of another settles', async () => {
+  const f = fixture();
+  const [engine, a] = await connected(f);
+  const x = await f.open('app');
+  await f.read(x, 1, 5);
+  await f.read(a, 1);
+  const dispatch = gate('dispatch'), notice = gate('error');
+  f.allowed.before = (s) => dispatch.hold(s) ?? notice.hold(s);
+  const second = f.read(a, 2);
+  f.now = 7;
+  dispatch.open.shift()();
+  await tick();
+  assert.equal(notice.open.length, 1);
+  assert.ok(a.closed && !x.closed && !engine.closed);
+  notice.open.shift()();
+  await second;
+  assert.deepEqual(errors(x), [[1, 'deadline_exceeded']]);
+});
+
+test('every kind of unsettled authority call counts against its own connection only', async () => {
+  // Results that were sent, but whose owner has not settled.
+  let f = fixture();
+  let [engine, a] = await connected(f);
+  let b = await f.open('app');
+  const settle = gate('result');
+  f.allowed.after = settle.hold;
+  const events = [];
+  for (const id of [1, 2, 3, 4]) {
+    await f.read(a, id);
+    events.push(f.result(engine, id));
+    await tick();
+  }
+  assert.equal(terminals(a).length, 4);
+  await f.read(b, 1);
+  await f.read(a, 5);
+  assert.ok(a.closed && !b.closed && !engine.closed);
+  for (const go of settle.open) go();
+  await Promise.all(events);
+  // Neither dispatch nor notice settles: closed on the third expired read.
+  f = fixture();
+  [engine, a] = await connected(f);
+  b = await f.open('app');
+  const open = [];
+  f.allowed.after = () => new Promise((r) => { open.push(r); });
+  const reads = [];
+  for (const id of [1, 2, 3]) {
+    assert.ok(!a.closed);
+    reads.push(f.read(a, id, 1));
+    await tick();
+    f.now = id + 1;
+  }
+  assert.ok(a.closed && !b.closed && !engine.closed);
+  for (const go of open) go();
+  await Promise.all(reads);
+});
