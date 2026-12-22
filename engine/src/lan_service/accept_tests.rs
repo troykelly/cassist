@@ -357,3 +357,134 @@ fn unusable_listener_terminates_the_service_with_its_error() {
         assert_eq!(error.raw_os_error(), Some(errno));
     }
 }
+
+/// The production listener, noting the OS error of each failed attempt.
+#[cfg(target_os = "linux")]
+struct Observed {
+    listener: TcpListener,
+    errors: Arc<Mutex<Vec<Option<i32>>>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Accept for Observed {
+    async fn next_socket(&self) -> io::Result<tokio::net::TcpStream> {
+        let result = self.listener.next_socket().await;
+        if let Err(error) = &result {
+            self.errors.lock().unwrap().push(error.raw_os_error());
+        }
+        result
+    }
+}
+
+/// Descriptor limits are per process, so exhaust them only in a child that
+/// runs this same test alone under a low limit.
+#[cfg(target_os = "linux")]
+#[test]
+fn real_descriptor_exhaustion_recovers_and_serves_the_queued_client() {
+    use std::process::{Child, Command, Stdio};
+
+    const ROLE: &str = "CASSIST_TEST_DESCRIPTOR_LIMIT";
+    const NAME: &str = "real_descriptor_exhaustion_recovers_and_serves_the_queued_client";
+
+    const LOWER_LIMIT: &str = "ulimit -n 64 || { echo 'cannot set descriptor limit 64'; exit 1; }
+        exec \"$0\" \"$@\"";
+
+    if std::env::var_os(ROLE).is_some() {
+        // Losing the parent, however it ends, closes this pipe. The parent
+        // never writes to it.
+        thread::spawn(|| {
+            let _ = io::stdin().read_to_end(&mut Vec::new());
+            std::process::exit(1);
+        });
+        return exhaust_descriptors();
+    }
+
+    struct Reaped(Child);
+    impl Drop for Reaped {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let module = module_path!().split_once("::").unwrap().1;
+    let mut child = Reaped(
+        // The shell lowers its own limit, then becomes the test process.
+        Command::new("/bin/sh")
+            .args(["-c", LOWER_LIMIT])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "--test-threads=1", &format!("{module}::{NAME}")])
+            .env(ROLE, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("cannot start /bin/sh"),
+    );
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(start.elapsed() < LIMIT * 6, "child did not finish");
+        thread::sleep(Duration::from_millis(5));
+    };
+    let mut output = String::new();
+    let mut stdout = child.0.stdout.take().unwrap();
+    stdout.read_to_string(&mut output).unwrap();
+    // A name that matches no test would also exit successfully.
+    assert!(
+        status.success() && output.contains("1 passed"),
+        "descriptor exhaustion child failed, {status}: {output}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn exhaust_descriptors() {
+    let Fixture {
+        runtime,
+        listener,
+        address,
+        state,
+        tls,
+        leaf,
+        failures,
+    } = fixture(&[], None);
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let listener = Observed {
+        listener: listener.listener,
+        errors: Arc::clone(&errors),
+    };
+    let service = LocalService::spawn(runtime, listener, address, state, tls).unwrap();
+    let peer = Peer {
+        address,
+        leaf,
+        failures,
+    };
+
+    let mut held = Vec::with_capacity(64);
+    let full = loop {
+        match std::fs::File::open("/dev/null") {
+            Ok(file) => held.push(file),
+            Err(error) => break error,
+        }
+        assert!(held.len() < 64, "descriptor limit was not lowered");
+    };
+    assert_eq!(full.raw_os_error(), Some(errno::EMFILE));
+    // Free exactly one descriptor, for the client. Accept has none left.
+    drop(held.pop().unwrap());
+    let queued = peer.connect();
+
+    let start = std::time::Instant::now();
+    while errors.lock().unwrap().is_empty() {
+        assert!(start.elapsed() < LIMIT, "accept did not fail");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!service.is_terminated());
+    drop(held);
+    peer.assert_served(queued);
+    assert!(errors
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|code| *code == Some(errno::EMFILE)));
+    service.shutdown().unwrap();
+}

@@ -106,7 +106,8 @@ counts as an attempt, exactly like a connection that succeeds, so it gives a
 peer no cheaper way to use up the limit. When descriptors or memory run out, the
 next attempt waits 250 ms. Neither wait delays shutdown, expiry, revocation or
 connections already accepted, and an idle listener has no retry timer. Only an
-error that describes the listener itself ends the service. The per-platform
+accept error that describes the listener itself ends the service. Separately, an
+unexpected internal failure of a connection task still ends it. The per-platform
 classification is in `src/lan_service/accept.rs`. Unknown OS errors are treated
 as belonging to one connection.
 
