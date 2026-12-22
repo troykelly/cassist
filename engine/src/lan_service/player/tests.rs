@@ -20,6 +20,12 @@ impl Item {
     }
 }
 
+impl Entry {
+    pub(in crate::lan_service) fn new(name: &str, on_drop: Option<OnDrop>) -> Self {
+        Self::Test(Item::new(name, on_drop))
+    }
+}
+
 impl Drop for Item {
     fn drop(&mut self) {
         if let Some(on_drop) = &self.on_drop {

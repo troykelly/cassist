@@ -24,31 +24,64 @@ const MAX_CONTROLLERS: usize = 4;
 const MAX_IDENTIFIERS: usize = 4096;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 
-/// Stands in for the player's own type, which comes later. Nothing makes one
-/// until then.
-#[cfg(not(test))]
+/// A name in the library of the player. The player exists only on Linux, but the
+/// service on other systems too.
 #[derive(PartialEq, Eq, Hash)]
-pub(super) struct Entry(());
-#[cfg(not(test))]
+pub(super) enum Entry {
+    #[cfg(target_os = "linux")]
+    Player(crate::local_player::remote::Entry),
+    #[cfg(test)]
+    Test(tests::Item),
+    /// Nothing makes one. An empty type would make code that uses it unreachable.
+    #[cfg(not(any(target_os = "linux", test)))]
+    Absent,
+}
+
 impl Stored for Entry {
     fn memory(&self) -> Memory {
-        Memory {
-            own: 0,
-            shared: None,
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Player(entry) => Memory {
+                own: entry.own_bytes(),
+                shared: Some(Shared {
+                    id: entry.path_id(),
+                    bytes: entry.path_bytes(),
+                }),
+            },
+            #[cfg(test)]
+            Self::Test(item) => item.memory(),
+            #[cfg(not(any(target_os = "linux", test)))]
+            Self::Absent => Memory {
+                own: 0,
+                shared: None,
+            },
         }
     }
 }
-#[cfg(not(test))]
+
 impl Named for Entry {
     fn title(&self) -> Option<&str> {
-        None
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Player(entry) => entry.title(),
+            #[cfg(test)]
+            Self::Test(item) => item.title(),
+            #[cfg(not(any(target_os = "linux", test)))]
+            Self::Absent => None,
+        }
     }
+
     fn is_folder(&self) -> bool {
-        true
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Player(entry) => entry.kind() == crate::local_player::remote::EntryKind::Folder,
+            #[cfg(test)]
+            Self::Test(item) => item.is_folder(),
+            #[cfg(not(any(target_os = "linux", test)))]
+            Self::Absent => true,
+        }
     }
 }
-#[cfg(test)]
-pub(super) use tests::Item as Entry;
 
 /// The memory that a value keeps alive for as long as it is stored.
 #[derive(Clone, Copy)]
@@ -62,7 +95,8 @@ pub(super) struct Memory {
 #[derive(Clone, Copy)]
 pub(super) struct Shared {
     /// The same for two values exactly if they share this memory. Its address
-    /// will do, since a stored value keeps it alive.
+    /// will do, since a stored value keeps it alive. So forget it before the last
+    /// value that has it is dropped: the address can then mean something else.
     pub(super) id: usize,
     pub(super) bytes: usize,
 }
