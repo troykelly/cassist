@@ -95,8 +95,9 @@ On Linux, `bind_with_pairings` keeps `local_player` controllers in a private
 directory, so their tokens survive a restart. Every other constructor keeps all
 state in memory. Grants, receipts and controllers with other rights are never
 stored. A player token can open the app socket and read its own capabilities,
-which name no session, target or library. Everything else answers `404` or
-`not_found`; an invalid token gets `401`. The [authority notes](lan.md#stored-controller-records) describe the
+which name no session, target or library. Every other route answers `404`, and
+[the socket](#player-controllers) offers nothing else yet. An invalid token gets
+`401`. The [authority notes](lan.md#stored-controller-records) describe the
 store, its clock rules and its failures.
 
 Nothing waits for the disk on the control thread. Each of these uses threads of
@@ -255,6 +256,22 @@ A socket whose upgrade offers exactly `Cassist-Local-Player: 1` gets TCP keepali
 a probe after 15 seconds without traffic, then every 5 seconds, and a failure
 after three. Linux also limits unacknowledged data to 30 seconds. The offer is not
 echoed, so a client must not use the extension. Other sockets are unchanged.
+
+On its socket, a player controller gets these answers:
+
+| Request | Answer |
+| --- | --- |
+| `engine.capabilities` | Its own capabilities |
+| `library.providers`, `library.roots`, `library.children` | `not_found` |
+| `localwave.metadata.v1` | `not_found`, or `capability_unsupported` if not offered |
+| `session.watch`, `session.command`, library reads that are not implemented | `capability_unsupported` |
+| `localplayer.watch`, `localplayer.browse`, `localplayer.command` | `capability_unsupported` |
+| Any other operation | `unsupported_operation` |
+| A malformed request, or an invalid body of an enabled operation | `invalid_request` |
+
+The engine does not echo its offers of session watches or commands, because that
+would reveal whether sessions exist. The `localplayer` operations are known, but
+not negotiated yet, so every controller gets the same answer to them.
 
 ## Opt-in provider reads (internal increment)
 

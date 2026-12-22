@@ -122,12 +122,22 @@ fn a_player_token_gets_its_capabilities_and_not_found_on_every_other_route() {
 
 #[test]
 fn a_player_socket_answers_only_capabilities() {
-    let (upstream, f) = full_fixture();
-    let player = session_pair(&f, AccessList::for_local_player());
+    let (upstream, full) = full_fixture();
+    // The same bytes with sessions and a library as without.
+    for f in [full, setup("127.0.0.1", "127.0.0.1:0")] {
+        only_capabilities(&f);
+    }
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+}
+
+fn only_capabilities(f: &Fixture) {
+    let player = session_pair(f, AccessList::for_local_player());
     let instance = player["engineInstance"].as_str().unwrap();
     let headers = "Cassist-Session-Watch: 1\r\nCassist-Session-Commands: 1\r\n\
                    Cassist-Library-Audio-Detail: 1\r\nCassist-Local-Wave: 1\r\n";
-    let (_, mut client) = raw_upgrade(&f, &player["accessToken"], headers);
+    let (reply, mut client) = raw_upgrade(f, &player["accessToken"], headers);
+    // This echo means only that the engine knows the header.
+    assert_eq!(reply, format!("{UPGRADED}Cassist-Local-Wave: 1\r\n\r\n"));
     assert_eq!(app_read(&mut client)["maxInFlight"], 1);
     app_send(&mut client, 1, "engine.capabilities", json!({}), 5000);
     let body: Value = serde_json::from_str(&capabilities(instance, "unsupported", "", "")).unwrap();
@@ -139,21 +149,24 @@ fn a_player_socket_answers_only_capabilities() {
     let command = json!({"sessionId":"A".repeat(22),"ifMatch":"x","idempotencyKey":"x",
         "command":{"kind":"enqueue","sourceId":"syntheticSource","beforeEntryId":null}});
     let operations = [
-        ("session.watch", json!({"scope":"list"})),
-        ("session.command", command),
-        ("localwave.metadata.v1", json!({})),
-        ("library.providers", json!({})),
-        ("library.roots", json!({"providerId":opaque})),
-        ("library.children", json!({"itemId":opaque})),
+        (
+            "session.watch",
+            json!({"scope":"list"}),
+            "capability_unsupported",
+        ),
+        ("session.command", command, "capability_unsupported"),
+        ("localwave.metadata.v1", json!({}), "not_found"),
+        ("library.providers", json!({}), "not_found"),
+        ("library.roots", json!({"providerId":opaque}), "not_found"),
+        ("library.children", json!({"itemId":opaque}), "not_found"),
     ];
-    for (id, (op, body)) in (2..).zip(operations) {
+    for (id, (op, body, code)) in (2..).zip(operations) {
         assert_eq!(
             app_call(&mut client, id, op, body, 5000),
-            json!({"type":"error","id":id,"code":"not_found"}),
+            json!({"type":"error","id":id,"code":code}),
             "{op}"
         );
     }
-    assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
     // The refusals left the socket usable.
     let last = app_call(
         &mut client,
