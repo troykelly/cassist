@@ -5,6 +5,8 @@ import re
 import unittest
 from pathlib import Path
 
+from packaging.requirements import Requirement
+
 from custom_components.cassist import errors
 from custom_components.cassist._player_types import Refused, Reply
 
@@ -103,6 +105,19 @@ class TextsTest(unittest.TestCase):
 
         english = json.loads((HERE / "translations/en.json").read_text(encoding="utf-8"))
         self.assertEqual(english, resolve(STRINGS))
+
+    def test_manifest_accepts_the_tested_dependencies(self):
+        manifest = json.loads((HERE / "manifest.json").read_text(encoding="utf-8"))
+        allowed = {item.name: item.specifier for item in map(Requirement, manifest["requirements"])}
+        tested = {}
+        for line in (HERE / "requirements-client.txt").read_text(encoding="ascii").splitlines():
+            if "==" in line:
+                name, version = line.split("==")
+                tested[name] = version
+        # Core brings cryptography itself.
+        self.assertEqual(set(allowed), set(tested))
+        for name, version in tested.items():
+            self.assertIn(version, allowed[name])
 
 
 if __name__ == "__main__":
