@@ -136,6 +136,92 @@ fn sealed_intake_checks_mode_every_required_seal_and_complete_extent() {
     assert_eq!(approved.wave().frames(), (total - 52) / 4);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn sealed_seek_preroll_has_two_exact_blocks_and_is_bound_to_one_selection() {
+    use nix::{
+        fcntl::{fcntl, FcntlArg, SealFlag},
+        sys::memfd::{memfd_create, MFdFlags},
+    };
+    use std::{num::NonZeroU64, os::fd::AsRawFd};
+
+    fn sealed(bytes: &[u8]) -> SealedLocalWave {
+        let mut file = File::from(
+            memfd_create(
+                "synthetic-seek",
+                MFdFlags::MFD_CLOEXEC | MFdFlags::MFD_ALLOW_SEALING,
+            )
+            .unwrap(),
+        );
+        file.write_all(bytes).unwrap();
+        let seals = SealFlag::F_SEAL_WRITE | SealFlag::F_SEAL_GROW | SealFlag::F_SEAL_SHRINK;
+        fcntl(&file, FcntlArg::F_ADD_SEALS(seals)).unwrap();
+        let reader = File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
+        SealedLocalWave::from_file(reader, NonZeroU64::new(bytes.len() as u64).unwrap()).unwrap()
+    }
+
+    let mut bytes = wave(2, 48_000, 97, 0);
+    for (index, frame) in bytes[52..].chunks_mut(4).enumerate() {
+        let left = index as i16;
+        frame[..2].copy_from_slice(&left.to_le_bytes());
+        frame[2..].copy_from_slice(&(-left).to_le_bytes());
+    }
+    let approved = sealed(&bytes);
+    let foreign = sealed(&bytes);
+    let (_fixture, ordinary) = Fixture::file(&bytes);
+    let ordinary = LocalWave::from_authorized_file(ordinary).unwrap();
+    let memory = LocalWave::from_authorized_memory(bytes).unwrap();
+    let source = approved.wave();
+    assert!(source.is_sealed());
+    let old = ContentEpoch(1);
+    let new = ContentEpoch(2);
+    let cancel = AtomicBool::new(false);
+    let selection = source.bind(old, SEEK_BLOCK_FRAMES);
+    for unsealed in [&ordinary, &memory] {
+        assert_eq!(
+            unsealed
+                .bind(old, SEEK_BLOCK_FRAMES)
+                .stage_seek(1, &cancel)
+                .err(),
+            Some(Error::Unsupported)
+        );
+    }
+    for invalid in [2, u64::MAX] {
+        assert_eq!(
+            selection.stage_seek(invalid, &cancel).err(),
+            Some(Error::InvalidPosition)
+        );
+    }
+    assert_eq!(
+        selection.stage_seek(1, &AtomicBool::new(true)).err(),
+        Some(Error::Cancelled)
+    );
+    assert_eq!(
+        source
+            .bind(old, SEEK_BLOCK_FRAMES - 1)
+            .stage_seek(1, &cancel)
+            .err(),
+        Some(Error::InvalidBlock)
+    );
+    let staged = selection.stage_seek(1, &cancel).unwrap();
+    assert_eq!(staged.frame(), 1);
+    assert!(staged.matches(&selection));
+    assert!(!staged.matches(&source.bind(new, SEEK_BLOCK_FRAMES)));
+    assert!(!staged.matches(&source.bind(old, SEEK_BLOCK_FRAMES + 1)));
+    assert!(!staged.matches(&foreign.wave().bind(old, SEEK_BLOCK_FRAMES)));
+    let (selected, blocks) = staged.into_parts(new);
+    assert_eq!(selected.epoch, new);
+    assert!(std::ptr::eq(selected.source, source));
+    for (index, pair) in blocks
+        .iter()
+        .flat_map(|block| block.as_chunks::<2>().0)
+        .enumerate()
+    {
+        let left = (index + 1) as f32 / 32768.0;
+        assert_eq!(*pair, [left, -left]);
+    }
+}
+
 #[test]
 fn memory_decode_matches_file_without_copying_the_owned_body() {
     let mut bytes = wave(2, MEMORY_RATE, 3, 8);

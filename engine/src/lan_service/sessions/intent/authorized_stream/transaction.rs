@@ -1,7 +1,10 @@
-//! Internal start/terminal commit only. No LAN dispatcher calls this module.
+//! Internal start, same-source seek and terminal commits. No LAN dispatcher.
 use super::*;
 use crate::session::reservation::HandoffFence;
 use std::sync::Arc;
+use std::time::Duration;
+
+const MAX_SEEK_AGE: Duration = Duration::from_secs(5);
 
 #[must_use]
 pub(super) struct Pending<'a> {
@@ -129,7 +132,7 @@ pub(super) fn begin_with_fence<'a>(
         fence,
         entry: request.entry.to_owned(),
         generation: format!("g{next_revision}"),
-        revision: next_revision,
+        start_revision: next_revision,
     };
     let session = &mut sessions.control.sessions[index];
     // Two bounded history inserts: start, and exactly one terminal transition.
@@ -313,13 +316,186 @@ impl<'a> Release<'a> {
     }
 }
 
+/// One explicit trusted intent. Allocate the new generation before taking
+/// authority or Sessions locks; a stale plan cannot be redirected or retried.
+#[must_use]
+pub(super) struct SeekPlan {
+    expected_revision: u64,
+    next_revision: u64,
+    generation: String,
+}
+
+impl SeekPlan {
+    pub(super) fn new(expected_revision: u64) -> Result<Self, Problem> {
+        let next_revision = expected_revision
+            .checked_add(1)
+            .filter(|n| *n < u64::MAX) // reserve a terminal revision
+            .ok_or(Problem::Unavailable)?;
+        Ok(Self {
+            expected_revision,
+            next_revision,
+            generation: format!("g{next_revision}"),
+        })
+    }
+
+    /// Called with fresh Control authorization under authority→try_sessions.
+    /// Only the same exact owner and source may enter this transaction.
+    #[allow(clippy::too_many_arguments)] // explicit owner, guards, and deadlines
+    pub(super) fn authorize<'a, Sink>(
+        self,
+        live: &'a Registered<'a>,
+        published: &Published<'a, '_, Sink>,
+        sessions: &mut Sessions,
+        user: &Authenticated<'_>,
+        binding: Binding,
+        now: Instant,
+        deadline: Instant,
+    ) -> Result<Seek<'a>, Problem> {
+        if !std::ptr::eq(published._lease.token.slot, &live.intent) {
+            return Err(Problem::InvalidState);
+        }
+        let basis = published._lease.basis;
+        // The only constructor for Published commits exactly basis.revision+1.
+        let started = basis.revision.checked_add(1).ok_or(Problem::Unavailable)?;
+        let seek = Seek {
+            plan: self,
+            live,
+            basis,
+            started,
+            fence: Arc::clone(&published.fence),
+            admitted: now,
+            deadline: now
+                .checked_add(MAX_SEEK_AGE)
+                .ok_or(Problem::Unavailable)?
+                .min(deadline)
+                .min(user.deadline()),
+        };
+        let index = seek.check(&published.fence, sessions, user, binding, now)?;
+        let changes = &mut sessions.control.sessions[index].changes;
+        // Seek and terminal both fit without new allocation after the claim.
+        changes
+            .try_reserve((core::MAX_CHANGES - changes.len()).min(2))
+            .map_err(|_| Problem::Unavailable)?;
+        Ok(seek)
+    }
+}
+
+#[must_use]
+pub(super) struct Seek<'a> {
+    plan: SeekPlan,
+    live: &'a Registered<'a>,
+    basis: Basis,
+    started: u64,
+    fence: Arc<HandoffFence>,
+    admitted: Instant,
+    deadline: Instant,
+}
+
+impl Seek<'_> {
+    pub(super) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    fn check(
+        &self,
+        fence: &Arc<HandoffFence>,
+        sessions: &Sessions,
+        user: &Authenticated<'_>,
+        binding: Binding,
+        now: Instant,
+    ) -> Result<usize, Problem> {
+        let b = self.basis;
+        if binding != b.binding
+            || user.binding_revision() != b.authority_revision
+            || user.authorize(Operation::ReadEngine)?.controller_id != b.controller
+        {
+            return Err(Problem::Unauthenticated);
+        }
+        if now < self.admitted || now >= self.deadline || now >= user.deadline() {
+            return Err(Problem::Unavailable);
+        }
+        let index = sessions
+            .control
+            .sessions
+            .iter()
+            .position(|s| b.session.matches(&s.id))
+            .ok_or(Problem::NotFound)?;
+        let session = &sessions.control.sessions[index];
+        sessions.authorize(
+            user,
+            Sessions::refs(session),
+            Some(&session.authority),
+            true,
+        )?;
+        self.live.authorize(&b, sessions, user)?;
+        if session.revision != self.plan.expected_revision {
+            return Err(Problem::StaleRevision);
+        }
+        if !Arc::ptr_eq(&self.fence, fence)
+            || !session.active.as_ref().is_some_and(|active| {
+                active.start_revision == self.started
+                    && Arc::ptr_eq(&active.fence, fence)
+                    && b.entry.matches(&active.entry)
+            })
+            || session.target != b.target
+            || self.live.generations != b.generations
+            || !session.queue.iter().any(|entry| {
+                b.entry.matches(&entry.id)
+                    && sessions
+                        .catalog
+                        .source_for_scope(b.source)
+                        .is_some_and(|from_catalog| from_catalog.same(&entry.source))
+            })
+        {
+            return Err(Problem::InvalidState);
+        }
+        if fence.revoked() {
+            return Err(Problem::Unavailable);
+        }
+        Ok(index)
+    }
+
+    /// Authority→try_sessions held. Apply must be the staged stream's exact
+    /// fence claim: recheck the deadline, immutable lease, and owner at claim;
+    /// return an error only if no state changed, or apply infallibly once won.
+    /// No allocation, I/O, waits, or external callback in the claim.
+    pub(super) fn commit(
+        self,
+        fence: &Arc<HandoffFence>,
+        sessions: &mut Sessions,
+        user: &Authenticated<'_>,
+        binding: Binding,
+        now: Instant,
+        apply: impl FnOnce(Instant) -> Result<(), Problem>,
+    ) -> Result<u64, Problem> {
+        let index = self.check(fence, sessions, user, binding, now)?;
+        let session = &mut sessions.control.sessions[index];
+        let capacity = session.changes.len() + (core::MAX_CHANGES - session.changes.len()).min(2);
+        if session.changes.capacity() < capacity {
+            return Err(Problem::Unavailable);
+        }
+        apply(self.deadline)?;
+        session.active.as_mut().expect("checked active").generation = self.plan.generation;
+        session.record(self.plan.next_revision, now);
+        let refs = Sessions::refs(session);
+        sessions.watches.changed(
+            &session.id,
+            &session.authority,
+            None,
+            Some(refs),
+            Some(refs),
+        );
+        Ok(self.plan.next_revision)
+    }
+}
+
 /// Owner path for explicit route/rebind/ACL loss. Close admission now; do
 /// not acknowledge a terminal transition while an admitted send is in flight.
 /// Normal EOF/error/drop already revokes the same fence via stream teardown.
 pub(super) fn terminal(
     sessions: &mut Sessions,
     id: &str,
-    generation: u64,
+    start_revision: u64,
     fence: &Arc<HandoffFence>,
     now: Instant,
     revoke: bool,
@@ -331,7 +507,7 @@ pub(super) fn terminal(
     let Some(active) = session
         .active
         .as_ref()
-        .filter(|a| a.revision == generation && Arc::ptr_eq(&a.fence, fence))
+        .filter(|a| a.start_revision == start_revision && Arc::ptr_eq(&a.fence, fence))
     else {
         return false;
     };
@@ -339,7 +515,11 @@ pub(super) fn terminal(
         return false;
     }
     session.active = None;
-    session.record(generation + 1, now);
+    let revision = session
+        .revision
+        .checked_add(1)
+        .expect("active publication reserves a terminal revision");
+    session.record(revision, now);
     let refs = Sessions::refs(session);
     sessions.watches.changed(
         &session.id,
@@ -362,7 +542,10 @@ pub(super) fn reconcile(sessions: &mut Sessions, now: Instant) {
         if !a.fence.revoked() || !a.fence.revoke() {
             continue;
         }
-        let revision = a.revision + 1;
+        let revision = s
+            .revision
+            .checked_add(1)
+            .expect("active publication reserves a terminal revision");
         s.active = None;
         s.record(revision, now);
         let refs = Sessions::refs(s);

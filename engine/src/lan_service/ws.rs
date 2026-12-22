@@ -5,7 +5,7 @@ use super::{
     sessions::watch::{self, ReleaseFence, Subscription, WatchScope},
     ws_library, State,
 };
-use crate::lan::{ClockSample, ControllerId, Operation, Secret};
+use crate::lan::{ClockSample, ControllerId, Operation, PairingError, Secret};
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine as _,
@@ -347,19 +347,67 @@ impl<'a> Admission<'a> {
         state: &State,
         work: impl FnOnce(&crate::lan::Authenticated<'_>, ClockSample) -> Result<T, Problem>,
     ) -> Result<T, Problem> {
+        self.authorized_with(state, false, ClockSample::now, work)
+    }
+
+    // An active packet owner may reject an optional seek, never wait for
+    // another controller's authority work on the paced path.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn try_authorized_at<T>(
+        &self,
+        state: &State,
+        #[cfg(test)] sample: impl FnOnce() -> Result<ClockSample, PairingError>,
+        work: impl FnOnce(&crate::lan::Authenticated<'_>, ClockSample) -> Result<T, Problem>,
+    ) -> Result<T, Problem> {
+        #[cfg(not(test))]
+        let sample = ClockSample::now;
+        self.authorized_with(state, true, sample, work)
+    }
+
+    fn authorized_with<T>(
+        &self,
+        state: &State,
+        nonblocking: bool,
+        sample: impl FnOnce() -> Result<ClockSample, PairingError>,
+        work: impl FnOnce(&crate::lan::Authenticated<'_>, ClockSample) -> Result<T, Problem>,
+    ) -> Result<T, Problem> {
         if !std::ptr::eq(self.registry, &state.app) {
             return Err(Problem::Unauthenticated);
         }
         if self.wake.invalid.load(Ordering::Acquire) || Instant::now() >= self.deadline {
             return Err(Problem::Unauthenticated);
         }
-        let mut authority = state.authority()?;
-        let now = ClockSample::now()?;
-        if self.wake.invalid.load(Ordering::Acquire) || now.monotonic >= self.deadline.into_std() {
+        let mut authority = if nonblocking {
+            state.authority.try_lock().map_err(|error| match error {
+                std::sync::TryLockError::WouldBlock => Problem::RateLimited,
+                std::sync::TryLockError::Poisoned(poison) => {
+                    poison.into_inner().close_outputs();
+                    Problem::Unavailable
+                }
+            })?
+        } else {
+            state.authority()?
+        };
+        let now = sample().inspect_err(|_| {
+            if nonblocking {
+                authority.close_outputs();
+            }
+        })?;
+        let inactive =
+            self.wake.invalid.load(Ordering::Acquire) || now.monotonic >= self.deadline.into_std();
+        // Preserve ordinary request error precedence, while a paced seek
+        // must close outputs on observed service identity failure.
+        if !nonblocking && inactive {
             return Err(Problem::Unauthenticated);
         }
         if !state.identity.valid_at(now.unix_seconds) {
+            if nonblocking {
+                authority.close_outputs();
+            }
             return Err(Problem::Unavailable);
+        }
+        if inactive || (nonblocking && self.wake.invalid.load(Ordering::Acquire)) {
+            return Err(Problem::Unauthenticated);
         }
         let user = authority.authenticate(now, &self.bearer)?;
         if user.binding_revision() != self.revision

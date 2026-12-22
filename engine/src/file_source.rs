@@ -89,7 +89,7 @@ impl SealedLocalWave {
         if len > max_bytes.get() {
             return Err(Error::Unsupported);
         }
-        LocalWave::parse(Backing::File(file), len).map(Self)
+        LocalWave::parse(Backing::SealedFile(file), len).map(Self)
     }
 
     /// Borrow the parsed source. No conversion from or into an unchecked owner.
@@ -100,6 +100,8 @@ impl SealedLocalWave {
 
 enum Backing {
     File(File),
+    #[cfg(target_os = "linux")]
+    SealedFile(File),
     Memory(Box<[u8]>),
 }
 
@@ -107,6 +109,8 @@ impl Backing {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
         match self {
             Self::File(file) => read_file_exact_at(file, offset, buf),
+            #[cfg(target_os = "linux")]
+            Self::SealedFile(file) => read_file_exact_at(file, offset, buf),
             Self::Memory(bytes) => {
                 let start = usize::try_from(offset).map_err(|_| Error::Truncated)?;
                 let end = start.checked_add(buf.len()).ok_or(Error::Truncated)?;
@@ -168,6 +172,17 @@ impl Format {
 }
 
 impl LocalWave {
+    /// Provenance of the exact backing, not a source grant or format check.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_sealed(&self) -> bool {
+        matches!(self.backing, Backing::SealedFile(_))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn is_sealed(&self) -> bool {
+        false
+    }
+
     /// Takes ownership of a readable descriptor that trusted engine code has
     /// already authorized for this session. This does not authenticate a caller
     /// or open, reopen or authorize any path. The grantor must control how it
@@ -424,7 +439,105 @@ pub struct WaveSelection<'a> {
     max_frames: usize,
 }
 
+const SEEK_BLOCK_FRAMES: usize = 48;
+const SEEK_BLOCK_SAMPLES: usize = 2 * SEEK_BLOCK_FRAMES;
+
+/// Two complete stereo blocks privately decoded from one exact selection.
+/// It cannot change the output or allocate an epoch. The stream owner checks
+/// the old binding and performs the serialized authority and output commit.
+pub(crate) struct SeekPreroll<'a> {
+    basis: WaveSelection<'a>,
+    frame: u64,
+    blocks: [[f32; SEEK_BLOCK_SAMPLES]; 2],
+}
+
+impl<'a> SeekPreroll<'a> {
+    pub(crate) fn matches(&self, live: &WaveSelection<'_>) -> bool {
+        std::ptr::eq(self.basis.source, live.source)
+            && self.basis.epoch == live.epoch
+            && self.basis.max_frames == live.max_frames
+    }
+
+    pub(crate) fn frame(&self) -> u64 {
+        self.frame
+    }
+
+    /// Call only after checking the live basis and committing its new epoch.
+    pub(crate) fn into_parts(
+        self,
+        epoch: ContentEpoch,
+    ) -> (WaveSelection<'a>, [[f32; SEEK_BLOCK_SAMPLES]; 2]) {
+        let selection = self.basis.source.bind(epoch, self.basis.max_frames);
+        (selection, self.blocks)
+    }
+}
+
+impl<'a> WaveSelection<'a> {
+    pub(crate) fn check_seek(&self, frame: u64) -> Result<u64, Error> {
+        if !self.source.is_sealed() {
+            return Err(Error::Unsupported);
+        }
+        if self.source.channels() != 2 || self.source.sample_rate().get() != 48_000 {
+            return Err(Error::DomainMismatch);
+        }
+        let second = frame
+            .checked_add(SEEK_BLOCK_FRAMES as u64)
+            .ok_or(Error::InvalidPosition)?;
+        if second
+            .checked_add(SEEK_BLOCK_FRAMES as u64)
+            .is_none_or(|end| end > self.source.frames())
+        {
+            return Err(Error::InvalidPosition);
+        }
+        Ok(second)
+    }
+
+    /// Stage off render, from this exact sealed source, without issuing PCM
+    /// to the output. The flag is cooperative, not an authority fence.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn stage_seek(
+        &self,
+        frame: u64,
+        cancel: &AtomicBool,
+    ) -> Result<SeekPreroll<'a>, Error> {
+        self.stage_seek_while(frame, cancel, || true)
+    }
+
+    pub(crate) fn stage_seek_while(
+        &self,
+        frame: u64,
+        cancel: &AtomicBool,
+        eligible: impl Fn() -> bool,
+    ) -> Result<SeekPreroll<'a>, Error> {
+        let second = self.check_seek(frame)?;
+        let mut blocks = [[0.0; SEEK_BLOCK_SAMPLES]; 2];
+        for (at, block) in [frame, second].into_iter().zip(&mut blocks) {
+            if !eligible() {
+                return Err(Error::Cancelled);
+            }
+            let samples = self
+                .source
+                .decode(at, self.max_frames, block, Some(cancel))?;
+            if samples.len() != SEEK_BLOCK_SAMPLES {
+                return Err(Error::NoPreroll);
+            }
+        }
+        if cancel.load(Ordering::Acquire) || !eligible() {
+            return Err(Error::Cancelled);
+        }
+        Ok(SeekPreroll {
+            basis: self.bound_clone(),
+            frame,
+            blocks,
+        })
+    }
+}
+
 impl WaveSelection<'_> {
+    pub(crate) fn epoch(&self) -> ContentEpoch {
+        self.epoch
+    }
+
     pub(crate) fn bound_clone(&self) -> Self {
         Self {
             source: self.source,

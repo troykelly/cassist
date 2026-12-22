@@ -3,9 +3,17 @@
 use super::*;
 use crate::{
     broadcast_clock::ptp::{Admission, Capture},
-    session::reservation::{DecodeJob, Decoded, HandoffFence, StreamPoll},
+    session::reservation::{
+        DecodeJob, Decoded, HandoffFence, SeekApply, SeekReady, SeekWork, StreamPoll,
+    },
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::sync::mpsc;
 
 /// Linux semantic checks read the capture's actual CLOCK_MONOTONIC domain.
@@ -70,6 +78,32 @@ pub(super) trait Schedule {
     fn at(&self, value: u64) -> Option<Self::Alarm>;
     fn loaned(&self) {}
     fn completed(&self) {}
+    #[cfg(test)]
+    fn seek_wait_ready(&self) -> bool {
+        false
+    }
+    #[cfg(test)]
+    fn hold_seek_publication(&self) -> bool {
+        false
+    }
+    #[cfg(test)]
+    fn before_seek_publish(&self) {}
+    #[cfg(test)]
+    fn after_seek_publish(&self, _result: &Result<u64, Problem>) {}
+    #[cfg(test)]
+    fn seek_prepared(&self, _result: Result<(), &Problem>) {}
+    #[cfg(test)]
+    fn seek_staged(&self, _ready: bool) {}
+    #[cfg(test)]
+    fn before_seek_apply(&self) {}
+    #[cfg(test)]
+    fn seek_now(&self) -> Instant {
+        Instant::now()
+    }
+    #[cfg(test)]
+    fn seek_authority_sample(&self) -> Result<ClockSample, crate::lan::PairingError> {
+        ClockSample::now()
+    }
     async fn wait<'a>(
         &self,
         fence: &HandoffFence,
@@ -217,6 +251,19 @@ pub(super) struct Cost {
     pub(super) timer_wakes: u64,
 }
 
+pub(super) struct SeekOnce<'a, Commit> {
+    pub(super) programme: u64,
+    pub(super) work: SeekWork<'a>,
+    pub(super) deadline: Instant,
+    pub(super) commit: Commit,
+}
+
+fn take_ready<T>(result: &std::sync::Mutex<Option<T>>) -> Option<T> {
+    // A channel can spin on a writer that reserved a position but did not
+    // finish publishing. A busy slot rejects immediately, including on drop.
+    result.try_lock().ok()?.take()
+}
+
 #[allow(clippy::large_enum_variant)] // One inline bounded PCM block; never box per decode.
 pub(super) enum Wake<'a> {
     Retired,
@@ -253,6 +300,7 @@ pub(super) struct FixtureSchedule {
     loan: std::cell::Cell<bool>,
     early_alarms: std::cell::Cell<u8>,
     event_timeout: Duration,
+    seek_ready: bool,
 }
 
 #[cfg(test)]
@@ -268,11 +316,17 @@ impl FixtureSchedule {
             loan: false.into(),
             early_alarms: 0.into(),
             event_timeout,
+            seek_ready: false,
         }
     }
 
     pub(super) fn with_early_alarms(self, count: u8) -> Self {
         self.early_alarms.set(count);
+        self
+    }
+
+    pub(super) fn with_seek_ready(mut self) -> Self {
+        self.seek_ready = true;
         self
     }
 }
@@ -300,6 +354,10 @@ impl Schedule for FixtureSchedule {
 
     fn completed(&self) {
         assert!(self.loan.replace(false));
+    }
+
+    fn seek_wait_ready(&self) -> bool {
+        self.seek_ready
     }
 
     async fn wait<'a>(
@@ -381,6 +439,33 @@ pub(super) fn run_with_decoder<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
     runtime: &tokio::runtime::Runtime,
     decode: impl Fn(DecodeJob<'a>) -> Decoded<'a> + Send,
 ) -> (End, Cost) {
+    run_owner(
+        owner,
+        clock,
+        admission,
+        monotonic,
+        captures,
+        runtime,
+        decode,
+        None::<SeekOnce<'a, fn(&mut SeekApply<'_>)>>,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_owner<'a, Sink, Commit>(
+    owner: &mut Published<'a, '_, Sink>,
+    clock: &mut BroadcastClock,
+    admission: &Admission,
+    monotonic: &impl Schedule,
+    captures: &mut ClockInbox,
+    runtime: &tokio::runtime::Runtime,
+    decode: impl Fn(DecodeJob<'a>) -> Decoded<'a> + Send,
+    seek: Option<SeekOnce<'a, Commit>>,
+) -> (End, Cost)
+where
+    Sink: FnMut(Datagram<'_>) -> io::Result<()>,
+    Commit: FnOnce(&mut SeekApply<'_>),
+{
     let mut cost = Cost::default();
     let fence = Arc::clone(&owner.fence);
     if !Arc::ptr_eq(&fence, &captures.fence) {
@@ -389,21 +474,25 @@ pub(super) fn run_with_decoder<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
         invalidate(clock, admission, monotonic);
         return (End::CollectorLost, cost);
     }
+    let cancel_seek = AtomicBool::new(false);
     let result = std::thread::scope(|scope| {
         // On unwind the owner must stop before the scoped join: this closes
         // even a loan retained by the decoder and wakes the clock producer.
         struct Close<'f, 'b, 'a, 'o, Sink: FnMut(Datagram<'_>) -> io::Result<()>> {
             fence: &'f HandoffFence,
+            cancel_seek: &'f AtomicBool,
             owner: &'b mut Published<'a, 'o, Sink>,
         }
         impl<Sink: FnMut(Datagram<'_>) -> io::Result<()>> Drop for Close<'_, '_, '_, '_, Sink> {
             fn drop(&mut self) {
                 self.fence.revoke();
+                self.cancel_seek.store(true, Ordering::Release);
                 self.owner.stream.stop();
             }
         }
         let close = Close {
             fence: &fence,
+            cancel_seek: &cancel_seek,
             owner,
         };
         let owner = &mut *close.owner;
@@ -421,6 +510,60 @@ pub(super) fn run_with_decoder<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
         if spawn.is_err() {
             return End::DecoderLost;
         }
+        // No helper, extra alarm or select arm without an explicit seek.
+        // Never join the helper at the candidate boundary: even on rejection
+        // the loan is retained through final scoped teardown.
+        #[cfg(test)]
+        let mut release_publisher = None;
+        let mut pending = seek.and_then(|seek| {
+            let result = Arc::new(std::sync::Mutex::new(None));
+            let publish = Arc::clone(&result);
+            let cancel = &cancel_seek;
+            let work = seek.work;
+            let deadline = seek.deadline;
+            #[cfg(test)]
+            let hold = monotonic.hold_seek_publication();
+            #[cfg(test)]
+            let ready = (monotonic.seek_wait_ready() || hold).then(std::sync::mpsc::channel);
+            #[cfg(test)]
+            let (ready_to_notify, ready_to_wait) = ready.unzip();
+            #[cfg(test)]
+            let (release, hold_until) = hold.then(std::sync::mpsc::channel::<()>).unzip();
+            std::thread::Builder::new()
+                .name("cassist-wav-seek".into())
+                .spawn_scoped(scope, move || {
+                    let staged = work.stage(cancel, deadline);
+                    let Ok(mut slot) = publish.lock() else { return };
+                    #[cfg(test)]
+                    if let Some(release) = hold_until {
+                        // Signal while this exact slot is held. The production
+                        // try_lock must reject even if the writer cannot resume.
+                        ready_to_notify.unwrap().send(staged.is_ok()).unwrap();
+                        let _ = release.recv_timeout(Duration::from_secs(5));
+                        return;
+                    }
+                    #[cfg(test)]
+                    let staged_ok = staged.is_ok();
+                    *slot = Some(staged);
+                    drop(slot);
+                    #[cfg(test)]
+                    if let Some(ready) = ready_to_notify {
+                        let _ = ready.send(staged_ok);
+                    }
+                })
+                .ok()?;
+            #[cfg(test)]
+            {
+                if let Some(ready) = ready_to_wait {
+                    let staged = ready
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("seek staging fixture");
+                    monotonic.seek_staged(staged);
+                }
+                release_publisher = release;
+            }
+            Some((seek.programme, result, seek.commit))
+        });
         let result = runtime.block_on(async {
             let Some(mut now) = monotonic.now() else {
                 return End::MonotonicLost;
@@ -493,7 +636,28 @@ pub(super) fn run_with_decoder<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
                     break End::ClockExpired;
                 }
                 cost.polls += 1;
-                match owner.stream.poll_checked(clock, || monotonic.now()) {
+                let polled = if pending.is_some() {
+                    owner.stream.poll_owner(
+                        clock,
+                        || monotonic.now(),
+                        |programme| {
+                            let wanted = pending.as_ref()?.0;
+                            if programme < wanted {
+                                return None;
+                            }
+                            let (_, result, commit) = pending.take()?;
+                            let staged = take_ready(&result);
+                            #[cfg(test)]
+                            drop(release_publisher.take());
+                            cancel_seek.store(true, Ordering::Release);
+                            let candidate: SeekReady<'a> = staged?.ok()?;
+                            (programme == wanted).then_some((candidate, commit))
+                        },
+                    )
+                } else {
+                    owner.stream.poll_checked(clock, || monotonic.now())
+                };
+                match polled {
                     Ok(StreamPoll::Sent) => {
                         cost.packets += 1;
                         // Query the next safe window off the previous admission,
@@ -515,6 +679,9 @@ pub(super) fn run_with_decoder<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
         // Close before waiting, wake the decoder, and ensure any loan/completion
         // drops before returning; canonical reconcile follows this owner join.
         fence.revoke();
+        #[cfg(test)]
+        drop(release_publisher.take());
+        cancel_seek.store(true, Ordering::Release);
         owner.stream.stop();
         captures.events.close();
         invalidate(clock, admission, monotonic);
@@ -523,6 +690,19 @@ pub(super) fn run_with_decoder<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
         result
     });
     (result, cost)
+}
+
+#[cfg(test)]
+#[test]
+fn paced_seek_result_never_waits_for_an_outstanding_stage() {
+    let result = std::sync::Mutex::new(None);
+    assert_eq!(take_ready(&result), None);
+    let mut publisher = result.lock().unwrap();
+    *publisher = Some(7);
+    assert_eq!(take_ready(&result), None);
+    drop(publisher);
+    assert_eq!(take_ready(&result), Some(7));
+    assert_eq!(take_ready(&result), None);
 }
 
 #[cfg(test)]

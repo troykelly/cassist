@@ -15,6 +15,7 @@ use crate::{
 pub use first_block::{FirstBlock, FirstBlockError, HandoffFence};
 use std::sync::atomic::{AtomicBool, Ordering};
 pub use stream::{DecodeJob, Decoded, Stream, StreamError, StreamPoll, StreamStart};
+pub(crate) use stream::{SeekApply, SeekReady, SeekWork};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -91,12 +92,14 @@ impl Owner {
         if source.sample_rate().get() != 48_000 || source.channels() != 2 {
             return Err(Error::Source(file_source::Error::DomainMismatch));
         }
-        let Some(graph_source) = graph.render.current_sources().first() else {
+        let [graph_source] = graph.render.current_sources() else {
             return Err(Error::Graph);
         };
-        if graph_source.anchor.programme_frame != output.head()
-            || graph_source.anchor.content_frame != frame
-        {
+        let anchor = graph
+            .render
+            .effective_anchor(graph_source.binding)
+            .ok_or(Error::Graph)?;
+        if anchor.programme_frame != output.head() || anchor.content_frame != frame {
             return Err(Error::Graph);
         }
         let basis = lease.validate(output, graph, clock, now_ns)?;
@@ -182,6 +185,9 @@ impl<'a> Lease<'a> {
             || snapshot.inputs(graph.tap) != Some(&[graph.source])
             || source.node != graph.source
             || source.permission != scope.permission
+            // A fresh owner starts from the compiled mapping, not a prior
+            // owner's live selection. Recheck at final precommit as well.
+            || graph.render.effective_anchor(source.binding) != Some(source.anchor)
             || source.format
                 != (Format {
                     rate: 48_000.try_into().expect("nonzero"),

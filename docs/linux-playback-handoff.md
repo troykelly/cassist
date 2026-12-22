@@ -43,6 +43,42 @@ Dispatch a scoped existing play selection through the private transaction (`begi
 
 The single-profile worker continues using its existing bounded decode loan, programme-frame packet window and minimum cadence, with a direct nonblocking `MulticastSender::send_packed` handoff. No additional encode, media queue, catch-up burst, padding of a discarded partial final packet, retries outside the window, or cloud media path. A route requiring physical scheduled egress must obtain a separately qualified egress mechanism and error bounds; a successful synchronous UDP handoff proves only kernel acceptance, not wire time, lock, physical playout or progress. Do not enable the qualified route without that timing evidence.
 
+### Private same-source seek in the owner
+
+The private composition can carry one affirmative internal seek decision into
+the same paced owner. There is no production manager issuer, public command,
+or grant here. A running start, read grant, or past receipt is not the decision.
+Current Control, exact registered source, and resource lease must all still
+qualify. The source must be the same kernel-sealed WAV accepted by that owner;
+an ordinary read-only descriptor, matching format, or memory WAV is insufficient.
+
+The decision names a future packet boundary on the existing programme and an
+independent content frame. A scoped seek-only helper reads two complete 48-frame
+stereo blocks (768 bytes of sample storage per candidate), while the existing
+decoder continues. The paced owner tries the single publication slot once;
+contention or an empty slot rejects without waiting or joining at the boundary.
+It discards an unavailable candidate, does not retry at a later boundary, and
+does not skip an old EOF, failed decoder, or unsafe send window. There is one
+candidate at most, no media-descriptor duplication or new per-frame allocation,
+and no helper, new wake source, or periodic work when there is no intent. The
+implementation adds epoch metadata to the decode completion and a bounded
+effective-anchor check; these are static bounds, not CPU or timing measurements.
+On stop, fence admission closes before scoped join. An uninterruptible read
+can still delay teardown, not keep the fence open.
+
+At cutover, nonblocking authority and session acquisition, an exact old
+full block, the checked clock window and the same physical fence precede the
+no-fail mapping update. The old content checkpoint becomes ineligible for the
+new content epoch; already admitted packets cannot be recalled. The graph
+overlay belongs only to the exact already-visible direct plan and owner. It
+does not accept a graph edit or advance its topology revision, and it is cleared
+when the exact owner retires. The session generation
+and control revision advance together and invalidate authorized detail watches;
+the historical start receipt stays at its original revision. RTP sequence,
+timestamp progression, SSRC, route and roster do not restart. Status still has
+no presentation observation; sends do not justify one. This does not show
+hardware alignment, native scheduling latency, or live receiver presentation.
+
 ## Termination and isolation
 
 The private endpoint owns the resource lifetime. Peer loss, malformed or unexpected handoff, resource expiry/revocation, explicit stop or shutdown, service-wide authority unsafety, graph/route loss, clock failure, missed send window, decoder failure, or transport failure closes the exact active fence before waiting for blocked work. Controller/grant revocation, binding replacement and request expiry retire eligible precommit work and block later receipt release; they do not undo resource-owned committed playback. No later queuing or stale completion may reactivate a closed fence. Monitor endpoint loss and expiry independently of a blocked collector/decode and of any request waiting for a reply. Reconcile the private terminal transaction and retire the matching registration before releasing resources; a stale task must not retire a successor. End-of-file drains only admitted, legal whole packets and records any omitted interval; EOF and kernel acceptance do not constitute presentation evidence. Stop closes ingress/egress, abandons remaining data and joins owned tasks before acknowledging shutdown. Endpoint loss and an uninterruptible kernel operation cannot be promised to join within a hard deadline; the existing supervisor must own containment/reaping, with fenced admission independent of join and no replay on restart. Already accepted kernel packets cannot be recalled. Other profiles and unrelated sessions retain their own lifetimes.
