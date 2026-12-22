@@ -144,6 +144,12 @@ class PairingFile:
             data = await self._read(self._store)
         return _pairing(data["pairings"], handle)
 
+    async def has(self, handle: str) -> bool:
+        """Whether there is a record, usable or not: it can still hold a token."""
+        async with self._lock:
+            data = await self._read(self._store)
+        return handle in data["pairings"]
+
     async def set_flags(
         self,
         handle: str,
@@ -215,11 +221,14 @@ class PairingFile:
 
         def change(data: dict[str, Any], saved: set[str] | None) -> bool:
             pairings = data["pairings"]
-            own = set(_lineage(pairings, handle)) - (remaining or set())
+            # A damaged record has no lineage, but can still hold a token.
+            own = {handle, *_lineage(pairings, handle)} - (remaining or set())
             ended = _bound(data, own | {handle})
             for attempt in ended:
                 self._forget(data, attempt)
-            gone = [old for old in own if pairings.pop(old, None) is not None]
+            gone = [old for old in own if old in pairings]
+            for old in gone:
+                del pairings[old]
             rest = (
                 remaining is not None and saved is not None
                 and self._drop_unused(data, remaining, saved)
@@ -236,7 +245,10 @@ class PairingFile:
         def change(data: dict[str, Any]) -> bool:
             for attempt in _bound(data, {handle}):
                 self._forget(data, attempt)
-            return data["pairings"].pop(handle, None) is not None
+            if handle not in data["pairings"]:
+                return False
+            del data["pairings"][handle]
+            return True
 
         await self._change(change, may_wait=True)
 

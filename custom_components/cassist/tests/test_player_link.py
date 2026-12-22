@@ -9,7 +9,7 @@ import time
 import traceback
 import unittest
 from dataclasses import replace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from wsproto import ConnectionType
 from wsproto import events as ws
@@ -603,6 +603,324 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
         await link.watch()
         await self.engine.settled()
 
+    # Pace
+
+    def large_folders(self, count, pages=16):
+        """Folders of ``pages`` pages each; return their identifiers."""
+        def identifier(*parts):
+            return b64(bytes(parts).ljust(16, b"\0"))
+
+        for folder in range(count):
+            key = identifier(1, folder)
+            self.engine.folders[key] = [{
+                "id": key, "title": f"Synthetic {folder}", "truncated": False,
+                "items": [{"id": identifier(2, folder, page), "kind": "track", "title": f"{page}"}],
+                "nextCursor": identifier(3, folder, page) if page + 1 < pages else None,
+            } for page in range(pages)]
+        return [identifier(1, folder) for folder in range(count)]
+
+    async def read(self, link, folder):
+        cursor, titles = None, []
+        while True:
+            page = await link.browse(folder, cursor)
+            titles += [item.title for item in page.items]
+            if (cursor := page.next_cursor) is None:
+                return titles
+
+    def faster(self, factor):
+        """Let the second of both sides pass faster."""
+        self.engine.limit_seconds = 1 / factor
+        self.enterContext(patch.object(module, "_PACE_SECONDS", 1 / factor))
+
+    async def test_five_large_folders_in_a_row_stay_connected(self):
+        self.faster(4)
+        folders = self.large_folders(5)
+        link = await self.link(watching=True)
+        for folder in folders:
+            self.assertEqual(await self.read(link, folder), [str(page) for page in range(16)])
+        self.assertEqual((self.events.losses, self.engine.faults), (0, []))
+
+    async def test_one_large_folder_takes_little_time(self):
+        folder, = self.large_folders(1)
+        link = await self.link(watching=True)
+        started = time.monotonic()
+        await self.read(link, folder)  # in real time
+        self.assertLess(time.monotonic() - started, 4)
+
+    async def test_the_engine_limit_is_real(self):
+        folders = self.large_folders(3)
+        link = await self.link()
+        self.engine.browse_limit = 10**6
+        with patch.object(module._Pace, "browse_delay", return_value=0.0), self.assertRaises(RequestFailed):
+            for folder in folders:
+                await self.read(link, folder)
+        self.assertEqual(self.engine.faults, ["too many messages in a second"])
+        self.engine.faults.clear()
+
+    async def paced(self, link):
+        """A browse that has to wait for its turn."""
+        for _ in range(module._PACE_BROWSES):
+            await link.browse(FOLDER)
+        browse = asyncio.ensure_future(link.browse(FOLDER))
+        await asyncio.sleep(0)
+        self.assertNotIn("browse", link._slots)
+        return browse
+
+    async def test_nothing_else_waits_behind_a_browse(self):
+        link = await self.link(watching=True)
+        browse = await self.paced(link)
+        self.engine.answer(HOLD)
+        play = asyncio.ensure_future(link.command(PLAY))
+        await self.engine.until(lambda: self.engine.commands)
+        self.assertEqual(await link.command(Command("stop")), ACCEPTED)
+        self.assertEqual(await play, Reply("error", "cancelled"))
+        await self.engine.publish(self.snapshot())
+        await self.engine.settled()  # acknowledged
+        self.assertFalse(browse.done())
+        self.assertNotIn("browse", link._slots)
+        with self.assertRaises(RuntimeError):
+            await link.browse()
+        self.assertEqual((await browse).id, FOLDER)
+
+    async def test_commands_never_wait_and_only_a_stop_is_always_sent(self):
+        link = await self.link()
+        for _ in range(module._PACE_MESSAGES):
+            self.assertEqual(await link.command(Command("next")), ACCEPTED)
+        started = time.monotonic()
+        self.assertEqual(await link.command(Command("pause")), Reply("error", "rate_limited"))
+        for _ in range(3):
+            self.assertEqual(await link.command(Command("stop")), ACCEPTED)
+        await link.watch()  # A new watch and its acknowledgement have room too.
+        await self.engine.settled()
+        self.assertLess(time.monotonic() - started, 0.3)
+        kinds = [command["kind"] for command in self.engine.commands]
+        self.assertEqual(kinds, ["next"] * module._PACE_MESSAGES + ["stop"] * 3)
+        await link.browse()
+        self.assertGreater(time.monotonic() - started, 0.5)
+        self.assertEqual(await link.command(Command("pause")), ACCEPTED)
+
+    async def test_new_watches_after_commands_stay_below_the_limit(self):
+        link = await self.link(watching=True)
+        sent = []
+        real = link._messages.pace.sent
+        link._messages.pace.sent = lambda: (sent.append(asyncio.get_running_loop().time()), real())
+        # The worst case of the runtime: each command is unknown, so each one is
+        # followed by a new watch, and every watch has an event.
+        for _ in range(60):
+            self.engine.answer({"outcome": "unknown"})
+            if await link.command(Command("next")) == UNKNOWN:
+                await link.watch()
+                await self.engine.publish(self.snapshot())
+                await self.engine.settled()
+                await self.engine.release()
+            else:
+                self.engine._answers.clear()
+                await asyncio.sleep(0.05)
+        for start in sent:
+            self.assertLessEqual(sum(start <= at < start + 1 for at in sent), module._MAX_MESSAGES)
+        self.assertGreater(len(sent), 40)
+
+    async def test_room_for_two_unknown_outcomes_at_once(self):
+        link = await self.link(watching=True)
+        with patch.object(link._messages.pace, "sent", wraps=link._messages.pace.sent) as sent:
+            await asyncio.sleep(1)  # the messages of link() are over
+            started = time.monotonic()
+            for _ in range(module._PACE_MESSAGES - 1):
+                self.assertEqual(await link.command(Command("next")), ACCEPTED)
+            self.engine.answer(HOLD)
+            both = [asyncio.ensure_future(link.command(Command(kind))) for kind in ("next", "stop")]
+            await self.engine.until(lambda: self.engine.commands[-1]["kind"] == "stop")
+            for number in list(link._requests):
+                link._expire(number)  # as if their 5 s were over
+            self.assertEqual(await asyncio.gather(*both), [UNKNOWN, UNKNOWN])
+            # The runtime then watches twice, and events can follow.
+            for _ in range(2):
+                await link.watch()
+                await self.engine.settled()
+            for _ in range(2):
+                await self.engine.publish(self.snapshot())
+                await self.engine.settled()
+            self.assertLess(time.monotonic() - started, 0.9)
+        self.assertEqual(sent.call_count - 1, module._MAX_MESSAGES)  # a stop does not count
+        self.assertEqual(self.events.losses, 0)
+
+    async def test_no_browse_is_sent_after_its_time(self):
+        link = await self.link()
+        late = asyncio.get_running_loop().time() - 1
+        failure = RequestFailed("deadline_exceeded")
+        for earliest in (0.0, late):
+            with self.assertRaises(RequestFailed) as raised:
+                await link._turn(earliest, late, failure)
+            self.assertIs(raised.exception, failure)
+        # The same for a whole browse: the loop is blocked while it waits to repeat.
+        self.engine.browse_limit = 0
+        with patch.object(module, "REQUEST_SECONDS", 1.2):
+            browse = asyncio.ensure_future(link.browse(FOLDER))
+            await self.engine.until(lambda: self.engine._connection().browses)
+            await link.command(Command("next"))  # The refusal came before this reply.
+            time.sleep(1.3)  # noqa: ASYNC251 - blocking the loop is the point
+            await self.fails(browse, "rate_limited")
+        await link.command(Command("next"))
+        self.assertEqual(self.engine._connection().browses, 1)
+
+    async def test_rate_limited_page_is_asked_for_once_more(self):
+        folder, = self.large_folders(1, pages=3)
+        link = await self.link()
+        first = await link.browse(folder)
+        real, seen = self.engine._browse, []
+
+        def refuse(times):
+            async def browse(connection, number, body):
+                seen.append((asyncio.get_running_loop().time(), body))
+                if len(seen) <= times:
+                    await self.engine._respond(connection, number, {"code": "rate_limited", "retryAfterMs": 200})
+                else:
+                    await real(connection, number, body)
+            return patch.object(self.engine, "_browse", browse)
+
+        with refuse(1):
+            page = await link.browse(folder, first.next_cursor)
+        self.assertEqual([item.title for item in page.items], ["1"])
+        self.assertEqual([body for _, body in seen], [{"id": folder, "cursor": first.next_cursor}] * 2)
+        self.assertGreaterEqual(seen[1][0] - seen[0][0], 0.199)
+        seen.clear()
+        with refuse(9):
+            await self.fails(link.browse(folder, first.next_cursor), "rate_limited")
+            self.assertEqual(len(seen), 2)
+            # No wait that cannot end in time.
+            with patch.object(module, "REQUEST_SECONDS", 0.15):
+                seen.clear()
+                await self.fails(link.browse(folder), "rate_limited")
+            self.assertEqual(len(seen), 1)
+
+    async def test_a_browse_waits_to_repeat_without_holding_a_stop(self):
+        link = await self.link()
+        self.engine.browse_limit = 0
+        browse = asyncio.ensure_future(link.browse(FOLDER))
+        await self.engine.until(lambda: self.engine._connection().browses)
+        await link.command(Command("next"))  # The refusal came before this reply.
+        with self.assertRaises(RuntimeError):
+            await link.browse()
+        self.assertEqual(await link.command(Command("stop")), ACCEPTED)
+        self.assertFalse(browse.done())
+        await self.engine.drop()
+        await self.fails(browse, "lost")
+
+    async def test_fake_refuses_browsing_above_the_limit_but_keeps_the_list(self):
+        folder, = self.large_folders(1, pages=3)
+        link = await self.link()
+        with patch.object(module._Pace, "browse_delay", return_value=0.0):
+            for _ in range(self.engine.browse_limit):
+                first = await link.browse(folder)
+            page = await link.browse(folder, first.next_cursor)  # refused, then repeated
+        self.assertEqual([item.title for item in page.items], ["1"])
+        self.assertEqual((self.engine._connection().browses, self.engine.faults), (1, []))
+
+    async def test_the_engine_gets_the_time_that_is_left(self):
+        times = []
+        real = self.engine._message
+
+        async def message(connection, value):
+            times.append(value.get("timeoutMs"))
+            await real(connection, value)
+
+        with patch.object(self.engine, "_message", message):
+            link = await self.link()
+            await link.command(Command("next"))
+            browse = await self.paced(link)
+            await browse
+        self.assertEqual(times[:2], [5000, 5000])
+        self.assertTrue(3500 < times[-1] < 4900, times[-1])
+
+    async def test_waiting_is_part_of_the_time_of_a_browse(self):
+        with patch.object(module, "_PACE_SECONDS", 60):
+            link = await self.link()
+            browse = await self.paced(link)
+            await self.fails(browse, "deadline_exceeded")
+        with patch.object(module, "_PACE_SECONDS", 0.2), patch.object(module, "REQUEST_SECONDS", 0.4):
+            link = await self.link()
+            for _ in range(module._PACE_BROWSES):
+                await link.browse(FOLDER)
+            self.engine.folders[FOLDER] = [None]
+            started = time.monotonic()
+            await self.fails(link.browse(FOLDER), "deadline_exceeded")
+            self.assertLess(time.monotonic() - started, 0.55)
+
+    async def test_a_waiting_browse_ends_with_the_link_or_its_caller(self):
+        with patch.object(module, "_PACE_SECONDS", 4):
+            for end in ("drop", "close", "cancel"):
+                with self.subTest(end=end):
+                    self.events = Events()
+                    link = await self.link()
+                    browse = await self.paced(link)
+                    started = time.monotonic()
+                    if end == "cancel":
+                        browse.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await browse
+                        self.assertFalse(link._browsing)
+                        self.assertEqual(await link.command(Command("next")), ACCEPTED)
+                        await link.close()
+                    else:
+                        await (link.close() if end == "close" else self.engine.drop())
+                        await self.fails(browse, "lost")
+                    self.assertLess(time.monotonic() - started, 1)
+                    await self.engine.until(lambda: not self.engine.connections)
+
+    async def test_no_timer_without_a_waiting_browse(self):
+        link = await self.link(watching=True)
+        await (await self.paced(link))
+        loop = asyncio.get_running_loop()
+        with patch.object(loop, "call_at", side_effect=AssertionError), patch.object(
+            loop, "call_later", side_effect=AssertionError,
+        ):
+            await asyncio.sleep(0)
+            await link._loop.run_in_executor(None, time.sleep, 0.05)
+        self.assertEqual(link._requests, {})
+
+    async def test_no_pong_above_the_limit(self):
+        link = await self.link()
+        for _ in range(module._PACE_MESSAGES):
+            await link.command(Command("next"))
+        for _ in range(module._MAX_MESSAGES - module._PACE_MESSAGES):
+            await link.command(Command("stop"))
+        with patch.object(link._messages.pace, "sent") as sent:
+            self.pings(1)
+            self.assertEqual(await link.command(Command("stop")), ACCEPTED)
+        self.assertEqual(sent.call_count, 1)  # the stop, and no pong
+        self.assertEqual(self.events.losses, 0)
+
+    async def test_pongs_count_too(self):
+        link = await self.link()
+        self.pings(3)
+        await link.command(Command("next"))
+        self.assertEqual(len(link._messages.pace._messages), 4)
+
+    def test_pace_in_every_sliding_second(self):
+        for others in (0, 1, 3):  # other messages after each browse
+            clock = Mock(return_value=0.0)
+            pace = module._Pace(clock)
+            browses, messages = [], []
+            for step in range(200):
+                clock.return_value += pace.browse_delay()
+                self.assertEqual(pace.browse_delay(), 0)
+                pace.sent()
+                pace.browsed()
+                browses.append(clock())
+                messages.append(clock())
+                for _ in range(others):
+                    clock.return_value += 0.001 * (step % 3)
+                    pace.sent()
+                    messages.append(clock())
+            with self.subTest(others=others):
+                for start in browses:
+                    self.assertLessEqual(sum(start <= at < start + 1 - 1e-9 for at in browses), 12)
+                for start in messages:
+                    # What follows a browse at once was never held back.
+                    self.assertLessEqual(sum(start <= at < start + 1 - 1e-9 for at in messages), module._PACE_MESSAGES + others)
+                # Not slower than it has to be.
+                self.assertLess(clock(), 200 / min(12, module._PACE_MESSAGES / (1 + others)) + 2)
+
     # Bytes and memory
 
     async def test_other_frames(self):
@@ -681,6 +999,7 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
                 await self.engine.until(lambda: not self.engine.connections)
 
     async def test_rare_control_frames_never_add_up_on_an_idle_link(self):
+        self.engine.message_limit = 10**6  # another limit is tested here
         with patch.object(module, "_CONTROL_SECONDS", 0):  # as if a minute passed after each
             link = await self.link(watching=True)
             self.pings(module._MAX_CONTROLS * 5)
@@ -703,6 +1022,7 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
                     await self.engine.until(lambda: not self.engine.connections)
 
     async def test_a_flood_of_messages_ends(self):
+        self.engine.message_limit = 10**6  # another limit is tested here
         await self.link(watching=True)
         for _ in range(module._MAX_UNASKED):
             await self.engine.publish(self.snapshot())
@@ -738,6 +1058,8 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
             self.assertLess(time.monotonic() - started, 1.5)
 
     async def test_replies_to_requests_are_not_counted(self):
+        self.engine.message_limit = 10**6  # another limit is tested here
+        self.enterContext(patch.object(module, "_PACE_SECONDS", 0))
         link = await self.link()
         for _ in range(module._MAX_UNASKED * 2):
             self.assertEqual(await link.command(Command("next")), ACCEPTED)
