@@ -1,0 +1,158 @@
+{
+ "watchRequest": {
+  "sender": "client",
+  "valid": [
+   {"note": "Watch the one player", "frame": {"type": "request", "id": 1, "op": "localplayer.watch", "timeoutMs": 5000, "body": {}}}
+  ],
+  "invalid": [
+   {"note": "The client cannot choose a player", "frame": {"type": "request", "id": 1, "op": "localplayer.watch", "timeoutMs": 5000, "body": {"player": "main"}}}
+  ]
+ },
+ "watchResult": {
+  "sender": "engine",
+  "valid": [
+   {"note": "Nothing playing", "frame": {"type": "result", "id": 1, "body": {"watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 0, "snapshot": {"state": "stopped", "controlAllowed": true, "track": null, "queue": null, "skipped": null, "error": null}}}},
+   {"note": "First file of a folder, duration unknown", "frame": {"type": "result", "id": 1, "body": {"watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 0, "snapshot": {"state": "playing", "controlAllowed": true, "track": {"trackInstance": 7, "title": "01 Synthetic tone", "positionMs": 0, "sampleAgeMs": 0, "durationMs": null}, "queue": {"position": 1, "length": 12, "truncated": false}, "skipped": null, "error": null}}}},
+   {"note": "Single file, paused, read-only controller", "frame": {"type": "result", "id": 1, "body": {"watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 0, "snapshot": {"state": "paused", "controlAllowed": false, "track": {"trackInstance": 7, "title": "01 Synthetic tone", "positionMs": 90000, "sampleAgeMs": 3, "durationMs": 180000}, "queue": null, "skipped": null, "error": null}}}},
+   {"note": "The player itself broke with no track", "frame": {"type": "result", "id": 1, "body": {"watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 0, "snapshot": {"state": "failed", "controlAllowed": true, "track": null, "queue": null, "skipped": null, "error": "internal"}}}}
+  ],
+  "invalid": [
+   {"note": "Unknown field", "frame": {"type": "result", "id": 1, "body": {"watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 0, "snapshot": {"state": "stopped", "controlAllowed": true, "track": null, "queue": null, "skipped": null, "error": null}, "presented": true}}},
+   {"note": "An initial result has sequence 0", "frame": {"type": "result", "id": 1, "body": {"watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 1, "snapshot": {"state": "stopped", "controlAllowed": true, "track": null, "queue": null, "skipped": null, "error": null}}}},
+   {"note": "Missing right to show controls", "frame": {"type": "result", "id": 1, "body": {"watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 0, "snapshot": {"state": "stopped", "track": null, "queue": null, "skipped": null, "error": null}}}},
+   {"note": "A stopped player has no track", "frame": {"type": "result", "id": 1, "body": {"watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 0, "snapshot": {"state": "stopped", "controlAllowed": true, "track": {"trackInstance": 7, "title": "01 Synthetic tone", "positionMs": 0, "sampleAgeMs": 0, "durationMs": null}, "queue": null, "skipped": null, "error": null}}}},
+   {"note": "A stopped player has no error", "frame": {"type": "result", "id": 1, "body": {"watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 0, "snapshot": {"state": "stopped", "controlAllowed": true, "track": null, "queue": null, "skipped": null, "error": "decoder_failed"}}}},
+   {"note": "A playing player has a track", "frame": {"type": "result", "id": 1, "body": {"watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 0, "snapshot": {"state": "stopped", "controlAllowed": false, "track": {"trackInstance": 7, "title": "01 Synthetic tone", "positionMs": 90000, "sampleAgeMs": 3, "durationMs": 180000}, "queue": null, "skipped": null, "error": null}}}},
+   {"note": "Track missing while playing", "frame": {"type": "result", "id": 1, "body": {"watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 0, "snapshot": {"state": "playing", "controlAllowed": true, "track": null, "queue": {"position": 1, "length": 12, "truncated": false}, "skipped": null, "error": null}}}},
+   {"note": "A failed player has an error", "frame": {"type": "result", "id": 1, "body": {"watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 0, "snapshot": {"state": "failed", "controlAllowed": true, "track": null, "queue": null, "skipped": null, "error": null}}}},
+   {"note": "No queue without a track", "frame": {"type": "result", "id": 1, "body": {"watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 0, "snapshot": {"state": "failed", "controlAllowed": true, "track": null, "queue": {"position": 1, "length": 12, "truncated": false}, "skipped": null, "error": "internal"}}}}
+  ]
+ },
+ "watchEvent": {
+  "sender": "engine",
+  "valid": [
+   {"note": "A bad file was skipped", "frame": {"type": "watchEvent", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 1, "snapshot": {"state": "playing", "controlAllowed": true, "track": {"trackInstance": 9, "title": "03 Synthetic tone", "positionMs": 0, "sampleAgeMs": 0, "durationMs": null}, "queue": {"position": 3, "length": 12, "truncated": false}, "skipped": {"count": 1, "lastTitle": "02 Damaged tone", "lastError": "decoder_failed"}, "error": null}}},
+   {"note": "Playback failed; track and queue stay", "frame": {"type": "watchEvent", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 2, "snapshot": {"state": "failed", "controlAllowed": true, "track": {"trackInstance": 7, "title": "01 Synthetic tone", "positionMs": 0, "sampleAgeMs": 0, "durationMs": null}, "queue": {"position": 1, "length": 12, "truncated": false}, "skipped": null, "error": "output_failed"}}},
+   {"note": "Folder ended; skips stay", "frame": {"type": "watchEvent", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 3, "snapshot": {"state": "stopped", "controlAllowed": true, "track": null, "queue": null, "skipped": {"count": 1, "lastTitle": "02 Damaged tone", "lastError": "decoder_failed"}, "error": null}}}
+  ],
+  "invalid": [
+   {"note": "Sequence 0 is the initial result", "frame": {"type": "watchEvent", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 0, "snapshot": {"state": "playing", "controlAllowed": true, "track": {"trackInstance": 9, "title": "03 Synthetic tone", "positionMs": 0, "sampleAgeMs": 0, "durationMs": null}, "queue": {"position": 3, "length": 12, "truncated": false}, "skipped": {"count": 1, "lastTitle": "02 Damaged tone", "lastError": "decoder_failed"}, "error": null}}},
+   {"note": "Watch ID is not 128 bits", "frame": {"type": "watchEvent", "watchId": "W", "sequence": 1, "snapshot": {"state": "playing", "controlAllowed": true, "track": {"trackInstance": 9, "title": "03 Synthetic tone", "positionMs": 0, "sampleAgeMs": 0, "durationMs": null}, "queue": {"position": 3, "length": 12, "truncated": false}, "skipped": {"count": 1, "lastTitle": "02 Damaged tone", "lastError": "decoder_failed"}, "error": null}}},
+   {"note": "Presentation is not claimed", "frame": {"type": "watchEvent", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 1, "snapshot": {"state": "playing", "controlAllowed": true, "track": {"trackInstance": 9, "title": "03 Synthetic tone", "positionMs": 0, "sampleAgeMs": 0, "durationMs": null}, "queue": {"position": 3, "length": 12, "truncated": false}, "skipped": {"count": 1, "lastTitle": "02 Damaged tone", "lastError": "decoder_failed"}, "error": null, "presentation": "unknown"}}},
+   {"note": "State outside the closed list", "frame": {"type": "watchEvent", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 1, "snapshot": {"state": "buffering", "controlAllowed": true, "track": {"trackInstance": 9, "title": "03 Synthetic tone", "positionMs": 0, "sampleAgeMs": 0, "durationMs": null}, "queue": {"position": 3, "length": 12, "truncated": false}, "skipped": {"count": 1, "lastTitle": "02 Damaged tone", "lastError": "decoder_failed"}, "error": null}}},
+   {"note": "A title is never a path", "frame": {"type": "watchEvent", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 1, "snapshot": {"state": "playing", "controlAllowed": true, "track": {"trackInstance": 9, "title": "album/03 Synthetic tone", "positionMs": 0, "sampleAgeMs": 0, "durationMs": null}, "queue": {"position": 3, "length": 12, "truncated": false}, "skipped": {"count": 1, "lastTitle": "02 Damaged tone", "lastError": "decoder_failed"}, "error": null}}},
+   {"note": "A title has no text-direction character", "frame": {"type": "watchEvent", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 1, "snapshot": {"state": "playing", "controlAllowed": true, "track": {"trackInstance": 9, "title": "tone\u202egnp", "positionMs": 0, "sampleAgeMs": 0, "durationMs": null}, "queue": {"position": 3, "length": 12, "truncated": false}, "skipped": {"count": 1, "lastTitle": "02 Damaged tone", "lastError": "decoder_failed"}, "error": null}}},
+   {"note": "A title is not empty", "frame": {"type": "watchEvent", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 1, "snapshot": {"state": "playing", "controlAllowed": true, "track": {"trackInstance": 9, "title": "", "positionMs": 0, "sampleAgeMs": 0, "durationMs": null}, "queue": {"position": 3, "length": 12, "truncated": false}, "skipped": {"count": 1, "lastTitle": "02 Damaged tone", "lastError": "decoder_failed"}, "error": null}}},
+   {"note": "A title is bounded", "frame": {"type": "watchEvent", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 1, "snapshot": {"state": "playing", "controlAllowed": true, "track": {"trackInstance": 9, "title": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "positionMs": 0, "sampleAgeMs": 0, "durationMs": null}, "queue": {"position": 3, "length": 12, "truncated": false}, "skipped": {"count": 1, "lastTitle": "02 Damaged tone", "lastError": "decoder_failed"}, "error": null}}},
+   {"note": "A track instance starts at 1", "frame": {"type": "watchEvent", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 1, "snapshot": {"state": "playing", "controlAllowed": true, "track": {"trackInstance": 0, "title": "03 Synthetic tone", "positionMs": 0, "sampleAgeMs": 0, "durationMs": null}, "queue": {"position": 3, "length": 12, "truncated": false}, "skipped": {"count": 1, "lastTitle": "02 Damaged tone", "lastError": "decoder_failed"}, "error": null}}},
+   {"note": "A track instance fits a JSON safe integer", "frame": {"type": "watchEvent", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 1, "snapshot": {"state": "playing", "controlAllowed": true, "track": {"trackInstance": 9007199254740992, "title": "03 Synthetic tone", "positionMs": 0, "sampleAgeMs": 0, "durationMs": null}, "queue": {"position": 3, "length": 12, "truncated": false}, "skipped": {"count": 1, "lastTitle": "02 Damaged tone", "lastError": "decoder_failed"}, "error": null}}},
+   {"note": "A position is not negative", "frame": {"type": "watchEvent", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 1, "snapshot": {"state": "playing", "controlAllowed": true, "track": {"trackInstance": 9, "title": "03 Synthetic tone", "positionMs": -1, "sampleAgeMs": 0, "durationMs": null}, "queue": {"position": 3, "length": 12, "truncated": false}, "skipped": {"count": 1, "lastTitle": "02 Damaged tone", "lastError": "decoder_failed"}, "error": null}}},
+   {"note": "A position is at most seven days", "frame": {"type": "watchEvent", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 1, "snapshot": {"state": "playing", "controlAllowed": true, "track": {"trackInstance": 9, "title": "03 Synthetic tone", "positionMs": 604800001, "sampleAgeMs": 0, "durationMs": null}, "queue": {"position": 3, "length": 12, "truncated": false}, "skipped": {"count": 1, "lastTitle": "02 Damaged tone", "lastError": "decoder_failed"}, "error": null}}},
+   {"note": "A position sample is recent", "frame": {"type": "watchEvent", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 1, "snapshot": {"state": "playing", "controlAllowed": true, "track": {"trackInstance": 9, "title": "03 Synthetic tone", "positionMs": 0, "sampleAgeMs": 5001, "durationMs": null}, "queue": {"position": 3, "length": 12, "truncated": false}, "skipped": {"count": 1, "lastTitle": "02 Damaged tone", "lastError": "decoder_failed"}, "error": null}}},
+   {"note": "An unknown duration is null, not absent", "frame": {"type": "watchEvent", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 1, "snapshot": {"state": "playing", "controlAllowed": true, "track": {"trackInstance": 9, "title": "03 Synthetic tone", "positionMs": 0, "sampleAgeMs": 0}, "queue": {"position": 3, "length": 12, "truncated": false}, "skipped": {"count": 1, "lastTitle": "02 Damaged tone", "lastError": "decoder_failed"}, "error": null}}},
+   {"note": "A queue position starts at 1", "frame": {"type": "watchEvent", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 1, "snapshot": {"state": "playing", "controlAllowed": true, "track": {"trackInstance": 9, "title": "03 Synthetic tone", "positionMs": 0, "sampleAgeMs": 0, "durationMs": null}, "queue": {"position": 0, "length": 12, "truncated": false}, "skipped": {"count": 1, "lastTitle": "02 Damaged tone", "lastError": "decoder_failed"}, "error": null}}},
+   {"note": "A queue has at most 1024 files", "frame": {"type": "watchEvent", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 1, "snapshot": {"state": "playing", "controlAllowed": true, "track": {"trackInstance": 9, "title": "03 Synthetic tone", "positionMs": 0, "sampleAgeMs": 0, "durationMs": null}, "queue": {"position": 3, "length": 1025, "truncated": false}, "skipped": {"count": 1, "lastTitle": "02 Damaged tone", "lastError": "decoder_failed"}, "error": null}}},
+   {"note": "No skips is null, not zero", "frame": {"type": "watchEvent", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 1, "snapshot": {"state": "playing", "controlAllowed": true, "track": {"trackInstance": 9, "title": "03 Synthetic tone", "positionMs": 0, "sampleAgeMs": 0, "durationMs": null}, "queue": {"position": 3, "length": 12, "truncated": false}, "skipped": {"count": 0, "lastTitle": "02 Damaged tone", "lastError": "decoder_failed"}, "error": null}}},
+   {"note": "Skip error outside the closed list", "frame": {"type": "watchEvent", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 1, "snapshot": {"state": "playing", "controlAllowed": true, "track": {"trackInstance": 9, "title": "03 Synthetic tone", "positionMs": 0, "sampleAgeMs": 0, "durationMs": null}, "queue": {"position": 3, "length": 12, "truncated": false}, "skipped": {"count": 1, "lastTitle": "02 Damaged tone", "lastError": "No such file"}, "error": null}}},
+   {"note": "Error outside the closed list", "frame": {"type": "watchEvent", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 2, "snapshot": {"state": "failed", "controlAllowed": true, "track": {"trackInstance": 7, "title": "01 Synthetic tone", "positionMs": 0, "sampleAgeMs": 0, "durationMs": null}, "queue": {"position": 1, "length": 12, "truncated": false}, "skipped": null, "error": "player_busy"}}},
+   {"note": "Only a failed player has an error", "frame": {"type": "watchEvent", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 1, "snapshot": {"state": "playing", "controlAllowed": true, "track": {"trackInstance": 9, "title": "03 Synthetic tone", "positionMs": 0, "sampleAgeMs": 0, "durationMs": null}, "queue": {"position": 3, "length": 12, "truncated": false}, "skipped": {"count": 1, "lastTitle": "02 Damaged tone", "lastError": "decoder_failed"}, "error": "output_failed"}}}
+  ]
+ },
+ "watchAck": {
+  "sender": "client",
+  "valid": [
+   {"note": "Accept the initial snapshot", "frame": {"type": "watchAck", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 0}}
+  ],
+  "invalid": [
+   {"note": "Unknown field", "frame": {"type": "watchAck", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": 0, "state": "playing"}},
+   {"note": "Sequence is not a string", "frame": {"type": "watchAck", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "sequence": "0"}}
+  ]
+ },
+ "watchClose": {
+  "sender": "client",
+  "valid": [
+   {"note": "Stop watching", "frame": {"type": "watchClose", "watchId": "WWWWWWWWWWWWWWWWWWWWWA"}}
+  ],
+  "invalid": [
+   {"note": "A close names its watch", "frame": {"type": "watchClose"}}
+  ]
+ },
+ "watchEnd": {
+  "sender": "engine",
+  "valid": [
+   {"note": "No acknowledgement in time", "frame": {"type": "watchEnd", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "code": "resync_required"}},
+   {"note": "The player stopped for good", "frame": {"type": "watchEnd", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "code": "unavailable"}}
+  ],
+  "invalid": [
+   {"note": "Code outside the closed list", "frame": {"type": "watchEnd", "watchId": "WWWWWWWWWWWWWWWWWWWWWA", "code": "library_io"}}
+  ]
+ },
+ "commandRequest": {
+  "sender": "client",
+  "valid": [
+   {"note": "Play a track or a folder", "frame": {"type": "request", "id": 1, "op": "localplayer.command", "timeoutMs": 5000, "body": {"kind": "play", "id": "TTTTTTTTTTTTTTTTTTTTTA"}}},
+   {"note": "Seek in the track last shown", "frame": {"type": "request", "id": 1, "op": "localplayer.command", "timeoutMs": 5000, "body": {"kind": "seek", "positionMs": 90000, "trackInstance": 7}}},
+   {"note": "Pause", "frame": {"type": "request", "id": 1, "op": "localplayer.command", "timeoutMs": 5000, "body": {"kind": "pause"}}},
+   {"note": "Resume", "frame": {"type": "request", "id": 1, "op": "localplayer.command", "timeoutMs": 5000, "body": {"kind": "resume"}}},
+   {"note": "Next", "frame": {"type": "request", "id": 1, "op": "localplayer.command", "timeoutMs": 5000, "body": {"kind": "next"}}},
+   {"note": "Previous", "frame": {"type": "request", "id": 1, "op": "localplayer.command", "timeoutMs": 5000, "body": {"kind": "previous"}}},
+   {"note": "Stop", "frame": {"type": "request", "id": 1, "op": "localplayer.command", "timeoutMs": 5000, "body": {"kind": "stop"}}}
+  ],
+  "invalid": [
+   {"note": "Play needs an identifier", "frame": {"type": "request", "id": 1, "op": "localplayer.command", "timeoutMs": 5000, "body": {"kind": "play"}}},
+   {"note": "A path is not an identifier", "frame": {"type": "request", "id": 1, "op": "localplayer.command", "timeoutMs": 5000, "body": {"kind": "play", "id": "album/01.flac"}}},
+   {"note": "Play has no start position", "frame": {"type": "request", "id": 1, "op": "localplayer.command", "timeoutMs": 5000, "body": {"kind": "play", "id": "TTTTTTTTTTTTTTTTTTTTTA", "positionMs": 0}}},
+   {"note": "Seek needs its track instance", "frame": {"type": "request", "id": 1, "op": "localplayer.command", "timeoutMs": 5000, "body": {"kind": "seek", "positionMs": 90000}}},
+   {"note": "Seek is at most seven days", "frame": {"type": "request", "id": 1, "op": "localplayer.command", "timeoutMs": 5000, "body": {"kind": "seek", "positionMs": 604800001, "trackInstance": 7}}},
+   {"note": "Seek is not negative", "frame": {"type": "request", "id": 1, "op": "localplayer.command", "timeoutMs": 5000, "body": {"kind": "seek", "positionMs": -1, "trackInstance": 7}}},
+   {"note": "Pause takes nothing else", "frame": {"type": "request", "id": 1, "op": "localplayer.command", "timeoutMs": 5000, "body": {"kind": "pause", "trackInstance": 7}}},
+   {"note": "Unknown command", "frame": {"type": "request", "id": 1, "op": "localplayer.command", "timeoutMs": 5000, "body": {"kind": "shuffle"}}}
+  ]
+ },
+ "commandResult": {
+  "sender": "engine",
+  "valid": [
+   {"note": "Accepted, not yet heard", "frame": {"type": "result", "id": 1, "body": {"outcome": "accepted"}}},
+   {"note": "The track has changed", "frame": {"type": "result", "id": 1, "body": {"outcome": "rejected", "reason": "stale_track"}}},
+   {"note": "The player did not answer", "frame": {"type": "result", "id": 1, "body": {"outcome": "unknown"}}}
+  ],
+  "invalid": [
+   {"note": "Accepted carries no reason", "frame": {"type": "result", "id": 1, "body": {"outcome": "accepted", "reason": "not_active"}}},
+   {"note": "Accepted claims no presentation", "frame": {"type": "result", "id": 1, "body": {"outcome": "accepted", "presented": true}}},
+   {"note": "Rejected needs a reason", "frame": {"type": "result", "id": 1, "body": {"outcome": "rejected"}}},
+   {"note": "A busy player is unknown, not rejected", "frame": {"type": "result", "id": 1, "body": {"outcome": "rejected", "reason": "player_busy"}}},
+   {"note": "A timeout is unknown, not rejected", "frame": {"type": "result", "id": 1, "body": {"outcome": "rejected", "reason": "timed_out"}}},
+   {"note": "Unknown carries no reason", "frame": {"type": "result", "id": 1, "body": {"outcome": "unknown", "reason": "timed_out"}}}
+  ]
+ },
+ "browseRequest": {
+  "sender": "client",
+  "valid": [
+   {"note": "The library root", "frame": {"type": "request", "id": 1, "op": "localplayer.browse", "timeoutMs": 5000, "body": {}}},
+   {"note": "A folder", "frame": {"type": "request", "id": 1, "op": "localplayer.browse", "timeoutMs": 5000, "body": {"id": "FFFFFFFFFFFFFFFFFFFFFA"}}},
+   {"note": "Its next page", "frame": {"type": "request", "id": 1, "op": "localplayer.browse", "timeoutMs": 5000, "body": {"id": "FFFFFFFFFFFFFFFFFFFFFA", "cursor": "CCCCCCCCCCCCCCCCCCCCCA"}}}
+  ],
+  "invalid": [
+   {"note": "A path is not an identifier", "frame": {"type": "request", "id": 1, "op": "localplayer.browse", "timeoutMs": 5000, "body": {"id": ".."}}},
+   {"note": "No page size", "frame": {"type": "request", "id": 1, "op": "localplayer.browse", "timeoutMs": 5000, "body": {"id": "FFFFFFFFFFFFFFFFFFFFFA", "limit": 10}}},
+   {"note": "No cursor is absent, not null", "frame": {"type": "request", "id": 1, "op": "localplayer.browse", "timeoutMs": 5000, "body": {"id": "FFFFFFFFFFFFFFFFFFFFFA", "cursor": null}}},
+   {"note": "A cursor needs its folder", "frame": {"type": "request", "id": 1, "op": "localplayer.browse", "timeoutMs": 5000, "body": {"cursor": "CCCCCCCCCCCCCCCCCCCCCA"}}}
+  ]
+ },
+ "browseResult": {
+  "sender": "engine",
+  "valid": [
+   {"note": "First page of the root", "frame": {"type": "result", "id": 1, "body": {"id": "RRRRRRRRRRRRRRRRRRRRRA", "title": null, "items": [{"id": "FFFFFFFFFFFFFFFFFFFFFA", "kind": "folder", "title": "Synthetic album"}, {"id": "TTTTTTTTTTTTTTTTTTTTTA", "kind": "track", "title": "01 Synthetic tone"}], "nextCursor": "CCCCCCCCCCCCCCCCCCCCCA", "truncated": false}}},
+   {"note": "An empty folder", "frame": {"type": "result", "id": 1, "body": {"id": "FFFFFFFFFFFFFFFFFFFFFA", "title": "Synthetic album", "items": [], "nextCursor": null, "truncated": false}}}
+  ],
+  "invalid": [
+   {"note": "No path field", "frame": {"type": "result", "id": 1, "body": {"id": "RRRRRRRRRRRRRRRRRRRRRA", "title": null, "items": [{"id": "FFFFFFFFFFFFFFFFFFFFFA", "kind": "folder", "title": "Synthetic album"}, {"id": "TTTTTTTTTTTTTTTTTTTTTA", "kind": "track", "title": "01 Synthetic tone"}], "nextCursor": "CCCCCCCCCCCCCCCCCCCCCA", "truncated": false, "path": "album"}}},
+   {"note": "No file details", "frame": {"type": "result", "id": 1, "body": {"id": "RRRRRRRRRRRRRRRRRRRRRA", "title": null, "items": [{"id": "FFFFFFFFFFFFFFFFFFFFFA", "kind": "folder", "title": "Synthetic album"}, {"id": "TTTTTTTTTTTTTTTTTTTTTA", "kind": "track", "title": "01 Synthetic tone", "sizeBytes": 1}], "nextCursor": "CCCCCCCCCCCCCCCCCCCCCA", "truncated": false}}},
+   {"note": "Kind outside the closed list", "frame": {"type": "result", "id": 1, "body": {"id": "RRRRRRRRRRRRRRRRRRRRRA", "title": null, "items": [{"id": "FFFFFFFFFFFFFFFFFFFFFA", "kind": "folder", "title": "Synthetic album"}, {"id": "TTTTTTTTTTTTTTTTTTTTTA", "kind": "playlist", "title": "01 Synthetic tone"}], "nextCursor": "CCCCCCCCCCCCCCCCCCCCCA", "truncated": false}}},
+   {"note": "A title is never a path", "frame": {"type": "result", "id": 1, "body": {"id": "RRRRRRRRRRRRRRRRRRRRRA", "title": null, "items": [{"id": "FFFFFFFFFFFFFFFFFFFFFA", "kind": "folder", "title": "Synthetic album"}, {"id": "TTTTTTTTTTTTTTTTTTTTTA", "kind": "track", "title": "album/01"}], "nextCursor": "CCCCCCCCCCCCCCCCCCCCCA", "truncated": false}}},
+   {"note": "A page has at most 64 items", "frame": {"type": "result", "id": 1, "body": {"id": "RRRRRRRRRRRRRRRRRRRRRA", "title": null, "items": [{"id": "AaxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "0"}, {"id": "AbxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "1"}, {"id": "AcxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "2"}, {"id": "AdxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "3"}, {"id": "AexxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "4"}, {"id": "AfxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "5"}, {"id": "AgxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "6"}, {"id": "AhxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "7"}, {"id": "AixxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "8"}, {"id": "AjxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "9"}, {"id": "AkxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "10"}, {"id": "AlxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "11"}, {"id": "AmxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "12"}, {"id": "AnxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "13"}, {"id": "AoxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "14"}, {"id": "ApxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "15"}, {"id": "AqxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "16"}, {"id": "ArxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "17"}, {"id": "AsxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "18"}, {"id": "AtxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "19"}, {"id": "AuxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "20"}, {"id": "AvxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "21"}, {"id": "AwxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "22"}, {"id": "AxxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "23"}, {"id": "AyxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "24"}, {"id": "AzxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "25"}, {"id": "BaxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "26"}, {"id": "BbxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "27"}, {"id": "BcxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "28"}, {"id": "BdxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "29"}, {"id": "BexxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "30"}, {"id": "BfxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "31"}, {"id": "BgxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "32"}, {"id": "BhxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "33"}, {"id": "BixxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "34"}, {"id": "BjxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "35"}, {"id": "BkxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "36"}, {"id": "BlxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "37"}, {"id": "BmxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "38"}, {"id": "BnxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "39"}, {"id": "BoxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "40"}, {"id": "BpxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "41"}, {"id": "BqxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "42"}, {"id": "BrxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "43"}, {"id": "BsxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "44"}, {"id": "BtxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "45"}, {"id": "BuxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "46"}, {"id": "BvxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "47"}, {"id": "BwxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "48"}, {"id": "BxxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "49"}, {"id": "ByxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "50"}, {"id": "BzxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "51"}, {"id": "CaxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "52"}, {"id": "CbxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "53"}, {"id": "CcxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "54"}, {"id": "CdxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "55"}, {"id": "CexxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "56"}, {"id": "CfxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "57"}, {"id": "CgxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "58"}, {"id": "ChxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "59"}, {"id": "CixxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "60"}, {"id": "CjxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "61"}, {"id": "CkxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "62"}, {"id": "ClxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "63"}, {"id": "CmxxxxxxxxxxxxxxxxxxxA", "kind": "track", "title": "64"}], "nextCursor": "CCCCCCCCCCCCCCCCCCCCCA", "truncated": false}}},
+   {"note": "A page with more to come is not empty", "frame": {"type": "result", "id": 1, "body": {"id": "RRRRRRRRRRRRRRRRRRRRRA", "title": null, "items": [], "nextCursor": "CCCCCCCCCCCCCCCCCCCCCA", "truncated": false}}},
+   {"note": "The last page says so with null", "frame": {"type": "result", "id": 1, "body": {"id": "FFFFFFFFFFFFFFFFFFFFFA", "title": "Synthetic album", "items": [], "truncated": false}}}
+  ]
+ }
+}
