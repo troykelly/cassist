@@ -88,7 +88,10 @@ Both put it back if it is missing. If something else has that name, the tool
 leaves it alone, finishes the install and prints the full path to use. It does
 the same if it cannot add the link. A link with the full path of this install's
 `current` program counts as the tool's own, even if you made it, so `uninstall`
-removes it.
+removes it. The install records where its link is, so `uninstall` finds it even
+if `HOME` has changed. If that place cannot be read, `uninstall` still finishes
+and says how to check it by hand. It stops only if its own link is there and
+cannot be removed, and says what to do.
 
 If `~/.local/bin` is not on your `PATH`, or another program with that name comes
 first, the tool says so and prints the full path. It never edits shell profiles.

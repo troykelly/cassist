@@ -43,7 +43,8 @@ EXCEPTION_KEYS = {'schema', 'machine', 'decision'}  # 'owner' is optional: the r
 SETTINGS = ('library', 'device', 'ffmpeg', 'aplay')
 COMMIT = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})\Z')
 KEEP = 3  # Active, rollback and one more.
-EMPTY = {'schema': 1, 'unit': None, 'unit_digest': None, 'active': None, 'previous': None, 'pending': None}
+EMPTY = {'schema': 1, 'unit': None, 'unit_digest': None, 'command': None, 'active': None, 'previous': None,
+         'pending': None}
 UNINSTALL = 'uninstall'
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 # A build must not pick up compiler flags or wrappers from the caller's shell.
@@ -422,10 +423,12 @@ class Installer:
         except (OSError, ValueError):
             state = None
         if isinstance(state, dict):
-            state = {'unit_digest': None, **state}  # Installs from before it was recorded lack it.
+            state = {'unit_digest': None, 'command': None, **state}  # Older installs did not record these.
         if (not isinstance(state, dict) or set(state) != set(EMPTY) or state['schema'] != 1
                 or not (state['unit_digest'] is None or isinstance(state['unit_digest'], str))
                 or not (state['unit'] is None or isinstance(state['unit'], str))
+                or not (state['command'] is None
+                        or isinstance(state['command'], str) and os.path.isabs(state['command']))
                 or not all(state[key] is None or valid_entry(state[key]) for key in ('active', 'previous'))
                 or not (state['pending'] in (None, UNINSTALL) or valid_entry(state['pending']))):
             if self.proven:
@@ -1016,6 +1019,9 @@ class Installer:
                 text += f' The folder {shown(str(folder))} does not allow it.'
                 if folder.stat().st_uid == os.geteuid():
                     text += f' To allow it, run: chmod u+rwx -- {shlex.quote(str(folder))}'
+                else:
+                    text += (f' It belongs to user {folder.stat().st_uid}: '
+                             'ask that user or an administrator to allow it.')
                 return text
         except OSError:
             pass  # Not even the folders can be examined, for example behind a link.
@@ -1362,13 +1368,13 @@ class Installer:
 
     # The command: a link in ~/.local/bin to the current program, for typing by hand.
 
-    def our_command(self):
+    def our_command(self, path=None):
         """True for our link, False for anything else there, None for nothing.
 
         A link is ours if it leads to this install's current program.
         """
         try:
-            target = Path(os.readlink(self.command))
+            target = Path(os.readlink(path or self.command))
         except (FileNotFoundError, NotADirectoryError):
             return None
         except OSError as error:
@@ -1378,20 +1384,39 @@ class Installer:
         return (target.is_absolute() and target.parts[-2:] == ('current', BINARY)
                 and real(target.parent.parent) == real(self.root))
 
-    def left_command(self):
-        """[our link] if it can be seen, else []."""
+    def commands(self):
+        """Where our link can be: the recorded place, and the usual one for this HOME."""
         try:
-            return [self.command] if self.our_command() else []
+            recorded = self.load(any_unit=True)['command']
+        except Refused:
+            recorded = None
+        return list(dict.fromkeys([*([Path(recorded)] if recorded else []), self.command]))
+
+    def left_command(self):
+        """Our links that can be seen."""
+        found = []
+        for path in self.commands():
+            try:
+                found += [path] if self.our_command(path) else []
+            except OSError:
+                pass
+        return found
+
+    def sync_command(self, path):
+        try:
+            sync_directory(path.parent)
         except OSError:
-            return []
+            pass  # Not every folder that can be changed can be opened. The change itself was made.
 
     def add_command(self, entry):
         """Add the link unless something is there. The player works without it, so this never fails a run."""
         try:
-            if self.our_command() is None:
-                if self.within(self.command.parent, entry['library'], self.mounts()):
-                    self.say(f'{shown(str(self.command.parent))} is in the music folder, where nothing is written.')
-                else:
+            ours = self.our_command()
+            if ours is None:
+                self.check_command_folder(entry)
+            if ours is not False:
+                self.record_command()
+                if self.our_command() is None:
                     self.step('add command')
                     self.command.parent.mkdir(parents=True, exist_ok=True)
                     try:
@@ -1401,12 +1426,34 @@ class Installer:
                     except OSError as error:
                         error.filename = str(self.command)  # Otherwise it names the program.
                         raise
-                    sync_directory(self.command.parent)
-        except Refused as error:
+                    self.sync_command(self.command)
+        except (Refused, Failed) as error:
             self.say(f'The command was not added. {error}')
         except OSError as error:
             self.say(f'The command was not added. {self.blocked(error)}')
         self.say(self.command_help())
+
+    def check_command_folder(self, entry):
+        place = self.command.parent
+        if self.within(place, entry['library'], self.mounts()):
+            raise Refused(f'{shown(str(place))} is in the music folder, where nothing is written.')
+        for folder in (place.parent, place):
+            if folder.is_symlink():
+                try:
+                    os.stat(folder)
+                except FileNotFoundError:
+                    raise Refused(f'The folder {shown(str(folder))} is a link that leads nowhere '
+                                  f'({shown(os.readlink(folder))}). Create that folder or remove the link, then run '
+                                  'install again.') from None
+
+    def record_command(self):
+        """Record where the link is before adding it, so that an uninstall with another HOME finds it."""
+        recorded = self.load()['command']
+        if recorded == str(self.command):
+            return
+        if recorded and not self.forget_command(Path(recorded)):  # Only one is recorded, so lose none.
+            raise Failed(f'The earlier one at {shown(recorded)} has to go first.')
+        self.save(command=str(self.command))
 
     def command_help(self):
         """How to control the player from this shell."""
@@ -1433,18 +1480,36 @@ class Installer:
         return f'To control the player, run: {BINARY} player status'
 
     def remove_command(self):
-        """Remove our link. Anything else in its place stays."""
+        """Remove our link. Stops an uninstall only if the link is known to be there and cannot be removed."""
+        for path in self.commands():
+            self.forget_command(path)
+
+    def forget_command(self, path):
+        """Remove our link at path, leaving anything else. Returns False if it is, or may be, still there."""
+        name, known = shlex.quote(str(path)), False
         try:
-            if self.our_command():
+            ours = self.our_command(path)
+            if ours:
                 self.step('remove command')
-                if self.our_command() and self.unlink(self.command):  # Still there, and still ours.
-                    sync_directory(self.command.parent)
+                ours = known = self.our_command(path)  # Still there, and still ours?
+                if known and self.unlink(path):
+                    self.sync_command(path)
         except OSError as error:
-            if self.removing:
-                raise
-            self.say(self.blocked(error))  # A leftover link must not block the next install.
-        if self.removing and self.our_command() is False:
-            self.say(f'Left {shown(str(self.command))}: this tool did not create it.')
+            text = self.blocked(error)
+            if not known:
+                self.say(f'{text}\nSo it is not known whether this tool\'s command is there, and it was left alone. '
+                         f'When that is solved, look with: ls -l -- {name}\nIf it leads to '
+                         f'{shown(str(self.current / BINARY))}, delete it with: rm -- {name}')
+            elif self.removing:
+                raise Failed(f'The uninstall is not finished: the command {shown(str(path))} is still there. {text}'
+                             '\nWhen that is solved, run uninstall again.') from error
+            else:  # A leftover link must not block the next install.
+                self.say(f'The command {shown(str(path))} is still there. {text}\nWhen that is solved, run '
+                         'install again to use it, or uninstall to remove it.')
+            return False
+        if self.removing and ours is False:
+            self.say(f'Left {shown(str(path))}: this tool did not create it.')
+        return True
 
     def confirm_stopped(self):
         service = self.service()
@@ -1718,9 +1783,10 @@ class Installer:
         if not active:
             running = self.service().get('ActiveState', 'inactive') not in ('inactive', 'failed')
             left = present or running or self.links(self.unit)
+            command = [] if left else self.left_command()
             self.say('Not installed, but a service is still there. Run uninstall to remove it.' if left else
-                     f'Not installed, but the command {shown(str(self.command))} is still there. '
-                     'Run uninstall to remove it.' if self.left_command() else 'Not installed.')
+                     f'Not installed, but the command {shown(str(command[0]))} is still there. '
+                     'Run uninstall to remove it.' if command else 'Not installed.')
             return False
         self.say(f'Active version: {active["commit"]}')
         self.say('Rollback version: ' + (state['previous']['commit'] if state['previous'] else 'none'))

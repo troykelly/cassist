@@ -708,6 +708,207 @@ class PrivateInstallTest(unittest.TestCase):
         self.assert_removed()
         self.assertIn('Nothing to remove', self.uninstall_output())
 
+    @unittest.skipIf(os.geteuid() == 0, 'root can read every folder')
+    def test_uninstall_finishes_when_the_command_cannot_be_checked(self):
+        self.install()
+        folder = self.command.parent
+        folder.chmod(0)
+        try:
+            text = self.uninstall_output()
+        finally:
+            folder.chmod(0o700)
+        self.assertIn('not known whether', text)
+        self.assertIn(f'chmod u+rwx -- {shlex.quote(str(folder))}\n', text)  # Nothing after it, for copying.
+        for step in ('ls -l', 'rm'):
+            self.assertIn(f'{step} -- {shlex.quote(str(self.command))}', text)
+        self.assertIn('The player was removed.', text)
+        self.assertFalse(self.root.exists() or self.unit.exists())
+        self.installer().uninstall()  # The other way to finish, once it can be read.
+        self.assert_removed()
+
+    def test_a_command_that_becomes_unreadable_does_not_stop_the_uninstall(self):
+        self.install()
+        tool, answers = self.installer(), [True, OSError(5, 'Input/output error', str(self.command))]
+        with unittest.mock.patch.object(tool, 'left_command', return_value=[]), \
+                unittest.mock.patch.object(tool, 'our_command', side_effect=answers):
+            tool.uninstall()
+        self.assertIn('Input/output error.\nSo it is not known whether', '\n'.join(tool.output))
+        self.assertFalse(self.root.exists())
+        self.assertTrue(self.command.is_symlink())
+
+    def test_a_command_known_to_remain_stops_the_uninstall_with_a_next_step(self):
+        self.install()
+        unlink = os.unlink
+
+        def fail(path, *args, **options):
+            if str(path) == str(self.command):
+                raise OSError(30, 'Read-only file system', str(path))
+            return unlink(path, *args, **options)
+        tool = self.installer()
+        with unittest.mock.patch('os.unlink', fail), self.assertRaises(Failed) as caught:
+            tool.uninstall()
+        self.assertRegex(str(caught.exception),
+                         'not finished.*still there.*Read-only file system.\nWhen that is solved, run uninstall again')
+        self.assertNotIn('was removed', '\n'.join(tool.output))
+        self.installer().uninstall()
+        self.assert_removed()
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can write everywhere')
+    def test_another_owner_of_the_folder_is_named(self):
+        self.install()
+        folder = self.command.parent
+        tool = self.installer()
+        tool.removing = True
+        folder.chmod(0o500)
+        try:
+            with unittest.mock.patch('os.geteuid', return_value=os.geteuid() + 1), \
+                    self.assertRaises(Failed) as caught:
+                tool.remove_command()
+        finally:
+            folder.chmod(0o700)
+        self.assertIn(f'It belongs to user {os.geteuid()}: ask that user or an administrator', str(caught.exception))
+        self.assertIn('run uninstall again', str(caught.exception))
+        self.assertNotIn('chmod', str(caught.exception))
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can read every folder')
+    def test_a_folder_that_cannot_be_listed_is_good_enough(self):
+        folder = self.command.parent
+        folder.mkdir(parents=True)
+        folder.chmod(0o300)  # Links can be made and removed, but the folder cannot be opened to sync it.
+        try:
+            self.assertNotIn('not added', '\n'.join(self.install().output))
+            self.assertTrue(self.command.is_symlink())
+            self.installer().uninstall()
+            self.assertFalse(self.command.is_symlink())
+        finally:
+            folder.chmod(0o700)
+        self.assert_removed()
+
+    def test_a_folder_link_that_leads_nowhere_is_named(self):
+        folder = self.command.parent
+        folder.parent.mkdir(parents=True)
+        folder.symlink_to('/nonexistent/bin')
+        text = '\n'.join(self.install().output)
+        self.assertIn(f'The folder {folder} is a link that leads nowhere (/nonexistent/bin). Create that folder', text)
+        self.assertIn(f"use the full path: '{self.root}/current/cassist-engine'", text)
+        self.assert_running('one')
+        self.installer().uninstall()
+        self.assertTrue(folder.is_symlink())
+        folder.unlink()
+        self.assert_removed()
+
+    def other_home(self):
+        """The same install, run with another HOME."""
+        home = self.world / 'other home'
+        home.mkdir(exist_ok=True)
+        return self.installer(env={**self.env, 'HOME': str(home), 'XDG_DATA_HOME': str(self.data)}), home
+
+    def edit_record(self, **changes):
+        record = {**self.record(), **changes}
+        (self.root / 'state.json').write_text(json.dumps(
+            {name: value for name, value in record.items() if value is not ...}))
+
+    def test_uninstall_with_another_home_finds_the_command(self):
+        self.install()
+        self.assertEqual(self.record()['command'], str(self.command))
+        self.save_world('recorded command')
+        tool, home = self.other_home()
+        tool.uninstall()
+        self.assert_removed()
+        self.assertEqual(list(home.iterdir()), [])
+        # What is there now is not ours.
+        self.load_world('recorded command')
+        self.command.unlink()
+        self.command.write_text('mine')
+        tool, _ = self.other_home()
+        tool.uninstall()
+        self.assertEqual(self.command.read_text(), 'mine')
+        self.assertIn(f'Left {self.command}: this tool did not create it.', tool.output)
+
+    def test_a_record_without_the_command_still_works(self):
+        self.install()
+        self.edit_record(command=...)
+        self.assertTrue(self.installer().status())
+        self.save_world('older record')
+        self.installer().uninstall()
+        self.assert_removed()
+        self.load_world('older record')
+        self.install()  # Nothing to do, but it is recorded now.
+        self.assertEqual(self.record()['command'], str(self.command))
+        for wrong in ('relative/cassist-engine', 5):
+            self.edit_record(command=wrong)
+            self.refuse('is damaged', lambda: self.installer().status())
+
+    def test_an_install_with_another_home_moves_the_command(self):
+        self.install()
+        tool, home = self.other_home()
+        self.install(tool)
+        moved = home / '.local/bin/cassist-engine'
+        self.assertEqual((self.record()['command'], moved.is_symlink(), self.command.is_symlink()),
+                         (str(moved), True, False))
+        self.save_world('moved command')
+        self.installer().uninstall()
+        self.assertFalse(moved.is_symlink())
+        self.assert_removed()
+        # If the earlier one cannot be removed, it stays the recorded one.
+        self.load_world('moved command')
+        tool, unlink = self.installer(), os.unlink
+
+        def fail(path, *args, **options):
+            if str(path) == str(moved):
+                raise OSError(30, 'Read-only file system', str(path))
+            return unlink(path, *args, **options)
+        with unittest.mock.patch('os.unlink', fail):
+            self.install(tool)
+        self.assertIn('has to go first', '\n'.join(tool.output))
+        self.assertEqual((self.record()['command'], self.command.is_symlink()), (str(moved), False))
+
+    def test_a_finished_install_never_says_not_done(self):
+        table, output, errors = self.state / 'mountinfo', io.StringIO(), io.StringIO()
+        tool = self.at('committed', lambda: table.write_text(''))
+        tool.say = lambda text: print(text, file=output)
+        with redirect_stderr(errors):
+            code = private_install.main(['install', '--library', str(self.music), '--device', 'default'], tool)
+        self.assertEqual((code, errors.getvalue()), (0, ''))
+        self.assertIn('The command was not added. The list of mounted drives could not be read', output.getvalue())
+        self.assertIn(f"use the full path: '{self.root}/current/cassist-engine'", output.getvalue())
+        self.assertFalse(self.command.is_symlink())
+        table.write_text('1 0 0:1 / / rw - synthetic none rw\n')
+        self.assert_running('one')
+
+    def test_adding_and_removing_the_command_is_durable(self):
+        order, symlink, unlink = [], os.symlink, os.unlink
+        self.command.parent.mkdir(parents=True)
+        folder = self.command.parent.stat()
+
+        def sync(fd):
+            if os.path.samestat(os.fstat(fd), folder):
+                order.append('sync')
+
+        def note(name, call):
+            def noted(*args, **options):
+                call(*args, **options)
+                if str(args[-1]) == str(self.command):
+                    order.append(name)
+            return noted
+        with unittest.mock.patch('os.fsync', sync), unittest.mock.patch('os.symlink', note('add', symlink)), \
+                unittest.mock.patch('os.unlink', note('remove', unlink)):
+            self.install()
+            self.installer().uninstall()
+        self.assertEqual(order, ['add', 'sync', 'remove', 'sync'])
+
+    def test_uninstall_without_systemd_names_the_command(self):
+        self.install()
+        (self.state / 'manager').write_text('offline\n')
+        for tool in (self.installer(), self.other_home()[0]):
+            with self.assertRaises(Failed) as caught:
+                tool.uninstall()
+            self.assertIn(str(self.command), str(caught.exception).partition('Still there: ')[2])
+            self.assertTrue(self.command.is_symlink())
+        (self.state / 'manager').write_text('running\n')
+        self.installer().uninstall()
+        self.assert_removed()
+
     # Interrupted work
 
     def stopped_during_upgrade(self):
