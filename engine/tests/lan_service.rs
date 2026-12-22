@@ -904,30 +904,33 @@ fn app_upgrade_denial_matches_shared_client_fixture() {
     ))
     .unwrap();
     let f = setup("127.0.0.1", "127.0.0.1:0");
-    let (receipt, grant) = app_pair(&f);
-    assert!(f.service.revoke_grant(grant).unwrap());
-    let unknown = app_head(&json!(NONCE));
-    for (case, head) in [
-        ("missing", format!("{UPGRADE}\r\n")),
-        ("malformed", unknown.replace("Bearer ", "Basic ")),
-        (
-            "duplicate",
-            unknown.replace(
-                "\r\n\r\n",
-                &format!("\r\nAuthorization: Bearer {NONCE}\r\n\r\n"),
-            ),
-        ),
-        ("unknown", unknown),
-        ("revoked", app_head(&receipt["accessToken"])),
-    ] {
+    let denied = |case: &str, head: &str| {
         let mut tls = f.peer("127.0.0.1", &leaf_pin(&f.leaf)).unwrap();
-        let response = f.exchange_raw("127.0.0.1", &head, &[], &mut tls);
+        let response = f.exchange_raw("127.0.0.1", head, &[], &mut tls);
         assert_eq!(
             std::str::from_utf8(&response).unwrap(),
             shared["response"].as_str().unwrap(),
             "{case} bearer"
         );
-    }
+    };
+    let (receipt, grant) = app_pair(&f);
+    let token = &receipt["accessToken"];
+    let live = app_head(token);
+    // Positive control: this exact token upgrades when sent correctly, so only
+    // the header form can explain the next two denials. Keep the socket open:
+    // a wrongly accepted bearer then gets a prompt 429, not a second upgrade.
+    let mut active = app_connect(&f, token);
+    assert_eq!(app_read(&mut active)["type"], "hello");
+    denied("wrong-scheme live", &live.replace("Bearer ", "Basic "));
+    let authorization = format!("Authorization: Bearer {}\r\n", token.as_str().unwrap());
+    denied(
+        "duplicated live",
+        &live.replace(&authorization, &authorization.repeat(2)),
+    );
+    denied("missing", &format!("{UPGRADE}\r\n"));
+    denied("unknown", &app_head(&json!(NONCE)));
+    assert!(f.service.revoke_grant(grant).unwrap());
+    denied("revoked", &live);
 }
 
 #[test]
