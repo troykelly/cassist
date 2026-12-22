@@ -1319,7 +1319,7 @@ fn takes_the_listener_of_systemd_from_every_child_and_plays() {
         let sockets = fixture.lines("sockets");
         // With network control, the decoder has limits and cannot tell.
         assert!(
-            sockets.len() >= 1 + usize::from(options.is_empty()),
+            sockets.len() > usize::from(options.is_empty()),
             "{sockets:?}"
         );
         assert!(sockets.iter().all(String::is_empty), "{sockets:?}");

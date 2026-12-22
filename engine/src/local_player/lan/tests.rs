@@ -904,7 +904,9 @@ fn finds_out_later_whether_the_limits_work() {
             .then_some(answer)
             .flatten()
     }
-    let cases: [(fn(&Path) -> Option<bool>, u32, bool, &str); 3] = [
+    /// The trial, how often it is made, whether the limits stay, and the reason.
+    type Case = (fn(&Path) -> Option<bool>, u32, bool, &'static str);
+    let cases: [Case; 3] = [
         (|_| answers(4, Some(false)), 4, false, HELPERS_NOT_PROTECTED),
         (|_| answers(4, Some(true)), 4, true, HELPERS_UNCLEAR),
         (
