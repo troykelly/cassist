@@ -5,6 +5,7 @@
 use super::private_address;
 use socket2::{Protocol, SockRef, Type};
 use std::{
+    env::VarError,
     net::TcpListener,
     ops::Range,
     os::fd::OwnedFd,
@@ -40,10 +41,14 @@ pub(super) fn take() -> Result<Option<TcpListener>, &'static str> {
 }
 
 fn passed() -> Result<Option<TcpListener>, &'static str> {
-    let variable = |name| std::env::var(name).ok();
+    let variable = |name| match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(VarError::NotPresent) => Ok(None),
+        Err(VarError::NotUnicode(_)) => Err(INVALID),
+    };
     let count = count(
-        variable("LISTEN_PID").as_deref(),
-        variable("LISTEN_FDS").as_deref(),
+        variable("LISTEN_PID")?.as_deref(),
+        variable("LISTEN_FDS")?.as_deref(),
         std::process::id(),
     )?;
     // The crate takes the numbers on trust. Owning one that is not open would
@@ -71,7 +76,7 @@ fn close_inherited() {
     let numbers: Vec<u32> = std::fs::read_dir("/proc/self/fd")
         .into_iter()
         .flatten()
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
         .filter(|number| *number >= FIRST)
         .collect();
     // One of them was the listing itself, which is closed by now.
