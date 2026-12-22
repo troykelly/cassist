@@ -63,7 +63,7 @@ const RESTART_FRAMES: u64 = 3 * SAMPLE_RATE as u64;
 /// stuck folder leaves room for others, but not without limit.
 const MAX_OPENERS: usize = 4;
 /// The same for threads reading the length of a file. With none to spare, the
-/// length stays unknown.
+/// length stays unknown until one of them ends.
 const MAX_MEASURERS: usize = 4;
 /// Only while a child is known to be finishing, never while playing or idle.
 const EXIT_POLL: Duration = Duration::from_millis(5);
@@ -90,6 +90,9 @@ pub(super) struct Timing {
     /// noticed by `next_block`, never by an event before `prepare`.
     #[cfg(test)]
     pub(super) late_look: bool,
+    /// Lengths are not read while this is set.
+    #[cfg(test)]
+    pub(super) hold_lengths: Option<&'static std::sync::atomic::AtomicBool>,
 }
 
 impl Timing {
@@ -102,6 +105,8 @@ impl Timing {
         speed: 2,
         #[cfg(test)]
         late_look: false,
+        #[cfg(test)]
+        hold_lengths: None,
     };
 
     /// How long the first audio may take when starting at `position_ms`.
@@ -181,7 +186,7 @@ impl Player {
             commands: receiver,
             board: Arc::clone(&board),
             instances: 0,
-            measured: None,
+            measured: 0,
             measurers: Arc::new(()),
             active: None,
             opener,
@@ -476,6 +481,20 @@ struct Opening {
     answer: Receiver<Result<Track, &'static str>>,
 }
 
+/// Held by a thread that reads a length. However it ends, it frees its slot and
+/// then wakes the owner, in that order, so that the owner finds the slot free.
+struct Measuring {
+    slot: Option<Arc<()>>,
+    wake: Arc<EventFd>,
+}
+
+impl Drop for Measuring {
+    fn drop(&mut self) {
+        drop(self.slot.take());
+        let _ = self.wake.write(1);
+    }
+}
+
 /// The next track, its decoder filling only its own pipe until it is needed.
 struct Prepared {
     index: usize,
@@ -505,8 +524,8 @@ struct Owner {
     board: Arc<Board>,
     /// Playbacks begun so far; the number of the latest one.
     instances: u64,
-    /// The latest playback whose length was looked for.
-    measured: Option<u64>,
+    /// The latest playback whose length was looked for, or 0.
+    measured: u64,
     /// Shared with every thread that is reading a length, to count them.
     measurers: Arc<()>,
     active: Option<Active>,
@@ -565,6 +584,8 @@ impl Owner {
             if woken {
                 // Reset the counter before emptying the queue, not after.
                 let _ = self.wake.read();
+                // A thread that reads lengths may have ended.
+                self.measure();
                 loop {
                     match self.commands.try_recv() {
                         Ok(command) => {
@@ -643,6 +664,7 @@ impl Owner {
                 state: State::Playing,
                 track: Some(label.to_owned()),
                 instance,
+                seeks: shown.view.seeks,
                 queue,
                 ..View::STOPPED
             };
@@ -731,7 +753,10 @@ impl Owner {
         let Some(mut active) = self.active.take() else {
             return Err(Error::NotActive);
         };
-        self.board.lock().frame = position_ms * FRAMES_PER_MS;
+        self.board.update(|shown| {
+            shown.frame = position_ms * FRAMES_PER_MS;
+            shown.view.seeks += 1;
+        });
         let Some(source) = active.source.take() else {
             // Still being opened: start there once it is.
             self.active = Some(active);
@@ -810,7 +835,6 @@ impl Owner {
             .session
             .select(self.session.id(), start_frame)
             .map_err(|_| Error::Internal)?;
-        self.measure(&track);
         if let Some(active) = &mut self.active {
             active.gap = None;
             active.source = Some(Source {
@@ -824,35 +848,48 @@ impl Owner {
                 finished: false,
             });
         }
+        self.measure();
         Ok(())
     }
 
-    /// Reads the length of a new playback on a thread of its own, because
-    /// storage may never answer. Nothing here waits for it.
-    fn measure(&mut self, track: &Track) {
-        let instance = self.board.lock().view.instance;
-        let Some(instance) = instance.filter(|_| instance != self.measured) else {
+    /// Has the length of the current playback read, once, on a thread of its
+    /// own, because storage may never answer. Nothing here waits for it. With
+    /// no thread to spare, the next one to end wakes the owner to try again.
+    fn measure(&mut self) {
+        let source = self
+            .active
+            .as_ref()
+            .and_then(|active| active.source.as_ref());
+        let Some(source) = source.filter(|_| self.measured != self.instances) else {
             return;
         };
-        self.measured = Some(instance);
         if Arc::strong_count(&self.measurers) > MAX_MEASURERS {
             return;
         }
-        let Ok(file) = track.file.try_clone() else {
-            return;
-        };
-        self.spawn_measurer(file, track.format, instance);
+        // From here on, a failure only leaves the length unknown.
+        self.measured = self.instances;
+        if let Ok(file) = source.track.file.try_clone() {
+            self.spawn_measurer(file, source.track.format, self.instances);
+        }
     }
 
-    /// A failure to start only leaves the length unknown.
     fn spawn_measurer(&self, file: File, format: Format, instance: u64) {
-        let slot = Arc::clone(&self.measurers);
+        let measuring = Measuring {
+            slot: Some(Arc::clone(&self.measurers)),
+            wake: Arc::clone(&self.wake),
+        };
         // Not kept alive by a thread that hangs: subscribers wait for its end.
         let board = Arc::downgrade(&self.board);
+        #[cfg(test)]
+        let hold = self.timing.hold_lengths;
         let _ = thread::Builder::new()
             .name("local-player-length".into())
             .spawn(move || {
-                let _slot = slot;
+                let _measuring = measuring;
+                #[cfg(test)]
+                while hold.is_some_and(|hold| hold.load(std::sync::atomic::Ordering::Relaxed)) {
+                    thread::sleep(Duration::from_millis(1));
+                }
                 let duration = length::milliseconds(&file, format);
                 if let (Some(duration), Some(board)) = (duration, board.upgrade()) {
                     board.set_duration(instance, duration);
@@ -1147,6 +1184,7 @@ impl Owner {
             shown.view = View {
                 skipped: shown.view.skipped,
                 last_skipped: shown.view.last_skipped.take(),
+                seeks: shown.view.seeks,
                 ..View::STOPPED
             };
             shown.frame = 0;

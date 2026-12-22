@@ -76,6 +76,10 @@ pub(super) struct Status {
     pub(super) instance: Option<u64>,
     /// As the file states it. `None` if it does not, or is not yet read.
     pub(super) duration_ms: Option<u64>,
+    /// Seeks accepted since the server started. A difference means that the
+    /// position jumped, even if several changes were noticed as one.
+    #[cfg_attr(not(test), allow(dead_code, reason = "for a later watcher"))]
+    pub(super) seeks: u64,
     /// Content rendered so far, not content heard.
     pub(super) rendered_position_ms: u64,
     pub(super) error: Option<&'static str>,

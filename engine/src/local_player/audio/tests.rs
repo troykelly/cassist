@@ -48,6 +48,7 @@ const STEADY: Timing = Timing {
     output_stall: Duration::from_secs(60),
     speed: 1_000_000,
     late_look: false,
+    hold_lengths: None,
 };
 /// Silence soon follows when the decoder has nothing.
 const EAGER: Timing = Timing {
@@ -1594,17 +1595,61 @@ fn every_playback_has_its_own_instance() {
 fn moving_on_begins_another_instance() {
     let rig = Rig::new();
     let player = rig.player(STEADY);
+    let mut before = 0;
+    for (second, heard, number) in [
+        (Some(5_000), 2, 3),
+        // Refused while the first file still plays, so it is never shown.
+        (None, 1, 2),
+        // Its decoder fails, so by then it was the current file.
+        (Some(0), 1, 3),
+    ] {
+        let mut speaker = Speaker::open(&rig);
+        let album = rig.album(&[Some(5_000), second, Some(480_000)]);
+        player.play_folder(album).unwrap();
+        for _ in 0..heard {
+            speaker.expect(0..5_000);
+        }
+        speaker.expect(0..5_000);
+        assert_at(&player, 3, 3);
+        assert_eq!(player.status().instance, Some(before + number));
+        speaker.expect(5_000..100_000);
+        assert_eq!(player.status().instance, Some(before + number));
+        player.stop().unwrap();
+        before += number;
+    }
+    // Each is shown while it is opened, and failing begins nothing.
     let mut speaker = Speaker::open(&rig);
-    let album = rig.album(&[Some(5_000), Some(0), None, Some(480_000)]);
+    player.play_folder(rig.album(&[None, None])).unwrap();
+    speaker.until(&player, State::Failed);
+    assert_at(&player, 2, 2);
+    assert_eq!(player.status().instance, Some(before + 2));
+}
+
+/// The file before it could not be opened, and this one is still being opened.
+#[test]
+fn a_stale_seek_does_not_move_a_file_being_opened() {
+    let rig = Rig::new();
+    let stuck = Stuck::new(&rig);
+    let opener = Arc::clone(&stuck.opener);
+    let player = Player::start_with(rig.config("default"), opener, STEADY).unwrap();
+    let mut speaker = Speaker::open(&rig);
+    let mut album = rig.album(&[None, Some(480_000)]);
+    rig.spoil(&mut album, 1, "stuck");
     player.play_folder(album).unwrap();
-    speaker.expect(0..5_000);
-    speaker.expect(0..5_000);
-    assert_at(&player, 4, 4);
-    let last = player.status().instance.unwrap();
-    // The first was 1. A skipped file has a number too if it was shown.
-    assert!((2..=4).contains(&last), "{last}");
-    speaker.expect(5_000..100_000);
-    assert_eq!(player.status().instance, Some(last));
+    Stuck::wait("not opened", || stuck.entered.load(Ordering::Relaxed) == 1);
+    let status = player.status();
+    assert_eq!(status.track.as_deref(), Some("album/1.stuck"));
+    assert_eq!((status.instance, status.skipped), (Some(2), 1));
+    assert_eq!(player.seek_instance(900, 1), Err(Error::TrackChanged));
+    let status = player.status();
+    assert_eq!((status.rendered_position_ms, status.seeks), (0, 0));
+    assert_eq!(player.seek_instance(50, 2), Ok(()));
+    let status = player.status();
+    assert_eq!((status.rendered_position_ms, status.seeks), (50, 1));
+    stuck.release();
+    speaker.expect(2_400..100_000);
+    let status = player.status();
+    assert_eq!((status.instance, status.seeks), (Some(2), 1));
 }
 
 /// Whichever comes first, a seek meant for one file never moves the next.
@@ -1687,9 +1732,23 @@ fn a_watcher_is_woken_for_changes_but_not_for_the_position() {
     speaker.expect(5_000..100_000);
     assert!(player.status().rendered_position_ms > before);
     assert!(!woken(&mut changes));
-    // A seek changes only the position. Pausing twice changes nothing.
+    // A seek is no movement by itself. Two of them may be noticed as one, but
+    // both are counted.
+    assert_eq!(player.status().seeks, 0);
     player.seek(3_000).unwrap();
+    assert!(woken(&mut changes));
     assert!(!woken(&mut changes));
+    let instance = player.status().instance.unwrap();
+    player.seek_instance(1_000, instance).unwrap();
+    player.seek(1_000).unwrap();
+    assert!(woken(&mut changes));
+    assert!(!woken(&mut changes));
+    assert_eq!(player.status().seeks, 3);
+    let stale = player.seek_instance(0, instance + 100);
+    assert_eq!(stale, Err(Error::TrackChanged));
+    assert_eq!(player.seek(u64::MAX), Err(Error::InvalidPosition));
+    assert!(!woken(&mut changes));
+    // Pausing twice changes nothing the second time.
     player.pause().unwrap();
     assert!(woken(&mut changes));
     player.pause().unwrap();
@@ -1705,8 +1764,13 @@ fn a_watcher_is_woken_for_changes_but_not_for_the_position() {
     player.stop().unwrap();
     assert!(woken(&mut changes));
     player.stop().unwrap();
+    assert_eq!(player.seek(0), Err(Error::NotActive));
     assert!(!woken(&mut changes));
     rig.assert_no_children();
+    // The count goes on, so that no seek is mistaken for an earlier one.
+    assert_eq!(player.status().seeks, 3);
+    player.play(rig.track(1_000)).unwrap();
+    assert_eq!(player.status().seeks, 3);
 }
 
 /// Only wake-ups are followed, so a lost one would end this at `HANG`.
@@ -1733,6 +1797,82 @@ fn a_watcher_sees_skips_moves_and_failures() {
     });
 }
 
+/// Two and a half seconds of silence.
+fn write_wav(path: &Path) {
+    let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0".to_vec();
+    wav.extend(48_000_u32.to_le_bytes());
+    wav.extend(192_000_u32.to_le_bytes());
+    wav.extend(b"\x04\0\x10\0data");
+    wav.extend(480_000_u32.to_le_bytes());
+    wav.resize(wav.len() + 480_000, 0);
+    fs::write(path, wav).unwrap();
+}
+
+/// Keeps every length from being read until this is released or dropped. The
+/// flag is leaked, because a thread may look at it after the test.
+struct HeldLengths(&'static AtomicBool);
+
+impl HeldLengths {
+    fn new() -> Self {
+        Self(Box::leak(Box::new(AtomicBool::new(true))))
+    }
+
+    fn release(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+impl Drop for HeldLengths {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[test]
+fn a_length_alone_wakes_a_watcher_even_if_threads_were_short() {
+    let rig = Rig::new();
+    // Nothing is played, so nothing else changes.
+    rig.mode("output", "blocked");
+    let _speaker = Speaker::open(&rig);
+    let path = rig.0.join("tone");
+    write_wav(&path);
+    let play = |player: &Player| {
+        let track = Track {
+            file: File::open(&path).unwrap(),
+            format: Format::Wav,
+            label: "tone".into(),
+        };
+        player.play(track).unwrap();
+    };
+    // The fifth playback finds all four threads busy with earlier ones.
+    for playbacks in [1, 5] {
+        let held = HeldLengths::new();
+        let player = rig.player(Timing {
+            hold_lengths: Some(held.0),
+            ..STEADY
+        });
+        let mut changes = player.changes();
+        for _ in 0..playbacks {
+            play(&player);
+        }
+        assert!(woken(&mut changes));
+        assert!(!woken(&mut changes));
+        let before = player.status();
+        assert_eq!(before.instance, Some(playbacks));
+        assert_eq!(before.duration_ms, None);
+        held.release();
+        watch_until(&player, &mut changes, |status| {
+            status.duration_ms == Some(2_500)
+        });
+        let after = player.status();
+        assert_eq!(after.instance, before.instance);
+        assert_eq!((after.state, after.seeks), (before.state, before.seeks));
+        // Late answers for the earlier playbacks change nothing.
+        assert!(!woken(&mut changes));
+    }
+    rig.assert_no_children();
+}
+
 #[test]
 fn the_length_is_shown_once_it_is_read() {
     let rig = Rig::new();
@@ -1742,13 +1882,7 @@ fn the_length_is_shown_once_it_is_read() {
     let _speaker = Speaker::open(&rig);
     let mut album = rig.album(&[Some(1), Some(480_000)]);
     album.names[0] = "0.wav".into();
-    let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0".to_vec();
-    wav.extend(48_000_u32.to_le_bytes());
-    wav.extend(192_000_u32.to_le_bytes());
-    wav.extend(b"\x04\0\x10\0data");
-    wav.extend(480_000_u32.to_le_bytes());
-    wav.resize(wav.len() + 480_000, 0);
-    fs::write(rig.0.join("album/0.wav"), wav).unwrap();
+    write_wav(&rig.0.join("album/0.wav"));
     let mut changes = player.changes();
     player.play_folder(album).unwrap();
     watch_until(&player, &mut changes, |status| {

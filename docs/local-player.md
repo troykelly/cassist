@@ -65,6 +65,20 @@ part of the directory. Entries whose names are not UTF-8, or contain control or
 text-direction characters, are not shown or playable. Standard error reports
 their count as `unsupported_names`.
 
+### Different versions
+
+Use the client of the same version as the running server. An older client refuses
+fields it does not know, so its `status` fails with `invalid_response` while a track
+is shown, although the player is fine. Its other commands still work.
+
+The [private installer](private-install.md) can meet this after an interrupted
+upgrade: it asks with the old client while the new server may already run, and then
+its `status` can wrongly say that the player is not healthy. Run the command that
+its `status` names to finish or undo the upgrade. Nothing needs to be uninstalled. To
+check the player first, run `player stop`, which ends the music, and then the
+installer's `status` again. It should no longer call the player unhealthy, but it
+still fails until the interrupted upgrade is settled.
+
 ### Length
 
 `durationMs` is what the file itself states. It is never estimated from the size or
@@ -85,7 +99,8 @@ reading the whole file would tell, so the length stays unknown.
 The player reads the length from the file it already opened, on a thread of its own,
 once the decoder has started. It makes at most 512 small reads, begins none after 5
 seconds, and decodes nothing. A read that hangs cannot be cancelled. While four of
-them hang, the length of further files stays unknown. Playback waits for none of this.
+them hang, the length of further files stays unknown, until one of the four answers.
+Playback waits for none of this.
 
 ## Folders
 

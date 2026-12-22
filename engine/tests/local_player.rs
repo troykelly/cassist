@@ -1090,6 +1090,8 @@ fn a_stalled_decoder_fails_the_track() {
             "renderedPositionMs": 1_024,
             "error": "decoder_failed",
             "presentation": "unknown",
+            "trackInstance": 1,
+            "durationMs": null,
         })
     );
     assert!(fixture.children_gone());

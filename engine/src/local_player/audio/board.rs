@@ -13,6 +13,8 @@ pub(super) struct View {
     /// Present exactly when `track` is.
     pub(super) instance: Option<u64>,
     pub(super) duration_ms: Option<u64>,
+    /// Seeks accepted since the server started.
+    pub(super) seeks: u64,
     pub(super) error: Option<Error>,
     pub(super) queue: Option<QueueStatus>,
     pub(super) skipped: usize,
@@ -25,6 +27,7 @@ impl View {
         track: None,
         instance: None,
         duration_ms: None,
+        seeks: 0,
         error: None,
         queue: None,
         skipped: 0,
@@ -34,7 +37,8 @@ impl View {
 
 pub(super) struct Shown {
     pub(super) view: View,
-    /// Changes with every block, so it wakes nobody.
+    /// Changes with every block, so it wakes nobody by itself. A seek counts
+    /// in the view as well.
     pub(super) frame: u64,
 }
 
@@ -91,6 +95,7 @@ impl Board {
             track: view.track,
             instance: view.instance,
             duration_ms: view.duration_ms,
+            seeks: view.seeks,
             rendered_position_ms: shown.frame / frames_per_ms,
             error: view.error.map(|error| error.category()),
             queue: view.queue,
@@ -106,7 +111,8 @@ impl Board {
     }
 }
 
-/// Tells one subscriber that the status changed, except for the position.
+/// Tells one subscriber that the status changed. The position does not count
+/// while it only moves on, but a seek does.
 ///
 /// Subscribe, then read the status, wait, read it again, and so on. A change at
 /// any point after a read ends the next wait at once. Several changes may end
