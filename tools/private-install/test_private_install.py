@@ -65,7 +65,7 @@ cat > "$S/aplay-input"
 ERRORS = set('''
 already_running client_io decoder_failed decoder_unavailable internal invalid_arguments invalid_position
 invalid_response library_io library_unavailable malformed_request not_a_regular_file not_active not_found not_running
-output_failed output_unavailable path_refused permission_denied player_unavailable request_too_large
+nothing_playable output_failed output_unavailable path_refused permission_denied player_unavailable request_too_large
 runtime_directory_missing runtime_directory_refused server_io shutdown_incomplete shutting_down socket_refused
 socket_unavailable unsupported_device unsupported_kernel unsupported_type user_unavailable wrong_user
 '''.split())
