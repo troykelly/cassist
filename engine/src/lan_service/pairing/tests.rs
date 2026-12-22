@@ -1107,9 +1107,29 @@ fn the_kernel_probes_a_connection_before_its_watch_can_be_silent() {
     service.shutdown().unwrap();
 }
 
-/// The client's kernel drops whatever arrives, like a host without power. Only
-/// the times are shorter than the real ones, which the test before this checks:
-/// probes after 1 second and an end after 3, not 15 and 30.
+/// From now on nothing from this end of a loopback connection arrives, and no
+/// answer returns, as if the other host had lost its power. Needs no privilege.
+/// Devices that are down come first, so that nothing leaves this host if possible.
+fn cut_off(socket: &socket2::Socket) {
+    let mut devices: Vec<_> = fs::read_dir("/sys/class/net")
+        .unwrap()
+        .map(|device| device.unwrap())
+        .filter(|device| device.file_name() != "lo")
+        .collect();
+    devices.sort_by_key(|device| {
+        let state = fs::read_to_string(device.path().join("operstate"));
+        state.is_ok_and(|state| state.trim() != "down")
+    });
+    let cut = devices.iter().any(|device| {
+        let name = device.file_name();
+        let name = std::os::unix::ffi::OsStrExt::as_bytes(name.as_os_str());
+        socket.bind_device(Some(name)).is_ok()
+    });
+    assert!(cut, "this test needs a network device other than loopback");
+}
+
+/// Only the times are shorter than the real ones, which the test before this
+/// checks: probes after 1 second and an end after 3, not 15 and 30.
 #[test]
 fn a_client_that_vanished_loses_its_connection_despite_its_watch() {
     let real = RealPlayer::new();
@@ -1131,6 +1151,10 @@ fn a_client_that_vanished_loses_its_connection_despite_its_watch() {
             .await
             .unwrap();
         let address = listener.local_addr().unwrap();
+        // The same without probes, to show that only they notice.
+        let _unprobed_client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (unprobed, _) = listener.accept().await.unwrap();
+        let (give, engine_end) = tokio::sync::oneshot::channel();
         let serve = async {
             let (socket, _) = listener.accept().await.unwrap();
             let mut stream = tls.accept(socket).await.unwrap();
@@ -1144,6 +1168,7 @@ fn a_client_that_vanished_loses_its_connection_despite_its_watch() {
                 .with_time(short)
                 .with_interval(short);
             socket.set_tcp_keepalive(&probes).unwrap();
+            give.send(socket.try_clone().unwrap()).unwrap();
             ws::serve(stream, &service.state, admission.unwrap()).await;
             Instant::now()
         };
@@ -1159,10 +1184,12 @@ fn a_client_that_vanished_loses_its_connection_despite_its_watch() {
             assert_eq!(answer(&mut socket).await["id"], 3);
             // Let the kernel acknowledge that. Only probes are left then.
             tokio::time::sleep(Duration::from_millis(500)).await;
-            const RETURN: u16 = 0x06;
-            let nothing = [socket2::SockFilter::new(RETURN, 0, 0, 0)];
-            let client = socket2::SockRef::from(socket.get_ref().get_ref().0);
-            client.attach_filter(&nothing).unwrap();
+            cut_off(&engine_end.await.unwrap());
+            let unprobed = socket2::SockRef::from(&unprobed);
+            unprobed
+                .set_tcp_user_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            cut_off(&unprobed.try_clone().unwrap());
             (Instant::now(), socket)
         };
         let (ended, (vanished, _socket)) = tokio::join!(serve, vanish);
@@ -1170,6 +1197,9 @@ fn a_client_that_vanished_loses_its_connection_despite_its_watch() {
         // Neither at once nor by the idle limit, which is 60 seconds.
         assert!(took > Duration::from_secs(1), "{took:?}");
         assert!(took < Duration::from_secs(10), "{took:?}");
+        // The other one has had the same time, and some more.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(unprobed.take_error().unwrap().is_none());
     });
     // The device can connect again, and have a watch.
     let bearer = Secret::parse(&token).unwrap();
