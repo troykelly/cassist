@@ -63,7 +63,7 @@ async def clear_deleted(hass: HomeAssistant) -> None:
     pairings = PairingFile.get(hass)
     for issue in list(ir.async_get(hass).issues.values()):
         handle = (issue.data or {}).get("pairing")
-        if issue.domain == DOMAIN and isinstance(handle, str) and await pairings.pairing(handle) is None:
+        if issue.domain == DOMAIN and isinstance(handle, str) and not await pairings.has(handle):
             ir.async_delete_issue(hass, DOMAIN, issue.issue_id)
 
 

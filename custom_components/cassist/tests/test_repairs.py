@@ -411,6 +411,28 @@ class RepairsTest(RuntimeCase):
         self.assertIsNone(await self.pairings.pairing(first.data["pairing"]))
         self.assertEqual(self.issues(), set())
 
+    async def test_a_damaged_record_can_still_hold_the_token(self):
+        await self.live()
+        await self.unload(self.entry)
+        with (
+            patch.object(self.pairings, "remove", side_effect=StorageFailed),
+            self.assertLogs("custom_components.cassist", "WARNING"),
+        ):
+            await self.remove()
+        handle = self.entry.data["pairing"]
+
+        def damage(data):
+            data["pairings"][handle]["address"] = "synthetic"
+            return True
+
+        await self.pairings._change(damage)
+        self.assertIsNone(await self.pairings.pairing(handle))  # of no use, but there
+        await issues.clear_deleted(self.hass)
+        self.assertEqual(self.issues(), {"pairing_not_deleted"})
+        await issues.tidy(self.hass)
+        self.assertFalse(await self.pairings.has(handle))
+        self.assertEqual(self.issues(), set())
+
     async def test_a_failed_look_at_older_repairs_is_no_failed_deletion(self):
         await self.live()
         await self.unload(self.entry)
