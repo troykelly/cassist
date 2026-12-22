@@ -120,13 +120,17 @@ class TreeTests(unittest.TestCase):
         with self.assertRaisesRegex(Invalid, "missing: other-target@1.0.0"):
             require_exact_selections({"both@1.0.0": None}, union)
 
-    def test_the_certificate_encoder_brings_no_crypto_provider(self):
+    def test_the_certificate_encoder_brings_no_second_crypto_provider(self):
         root = Path(engine.__file__).parents[2]
         manifest = tomllib.loads((root / "engine/Cargo.toml").read_text())
         self.assertNotIn("rcgen", manifest["dependencies"])
+        # The engine's own provider, and nothing else. The tests must use the same
+        # features, or building them would build the released engine again.
+        encoder = {"version": "=0.14.12", "default-features": False, "features": ["ring"]}
+        self.assertIn("ring", manifest["dependencies"])
         self.assertEqual({name: table["dependencies"]["rcgen"] for name, table in manifest["target"].items()
-                          if "rcgen" in table.get("dependencies", {})},
-                         {'cfg(target_os = "linux")': {"version": "=0.14.12", "default-features": False}})
+                          if "rcgen" in table.get("dependencies", {})}, {'cfg(target_os = "linux")': encoder})
+        self.assertEqual(manifest["dev-dependencies"]["rcgen"], encoder)
         locked = {package["name"] for package in tomllib.loads((root / "Cargo.lock").read_text())["package"]}
         self.assertFalse(locked & {"aws-lc-rs", "aws-lc-sys", "openssl", "openssl-sys"})
 

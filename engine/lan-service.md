@@ -426,10 +426,12 @@ terms in addition to its selectable source license. `memchr` may use MIT;
 
 `rcgen` 0.14.12 and its ASN.1 writer `yasna` 0.6.0 (both MIT or Apache-2.0, MIT
 selected) are runtime dependencies on Linux only, so that the local player can make
-its own certificate. No other package becomes new at run time. `rcgen` has all its
-features off there: it only encodes, and the engine signs with ring, so there is no
-second crypto provider and no PEM code. Only the tests turn on its `ring` feature,
-to make synthetic keys. On other systems it remains a test dependency.
+its own certificate. No other package becomes new at run time. Of the features of
+`rcgen`, only `ring` is on, so it uses the crypto provider that the engine already
+has. There is no second one, and no PEM code. The engine makes and signs with its own
+ring key, and `rcgen` only encodes: only the tests let it make synthetic keys. The
+feature is on for both, so that building the tests does not change the engine they
+check. On other systems it remains a test dependency.
 
 `sd-listen-fds` 0.2.0 (MIT or Apache-2.0, MIT selected) is a runtime dependency on
 Linux only. It takes over the listener that systemd passes to the local player, which

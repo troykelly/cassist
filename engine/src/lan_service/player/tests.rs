@@ -426,3 +426,44 @@ fn a_poisoned_table_forgets_everything_and_works_again() {
     let id = one(&items, a, "a");
     assert!(known(&items, a, id));
 }
+
+/// Many short names, then a few with long paths, which push the others out.
+#[test]
+fn a_table_does_not_stay_large_after_its_names_are_gone() {
+    let items = Items::default();
+    let a = controller(1);
+    issue(&items, a, numbered(&"folder".into(), 0..MAX_IDENTIFIERS));
+    for n in 0..600 {
+        let folder: Arc<str> = format!("{n:0>4000}").into();
+        issue(&items, a, list(&folder, ["a".into()]));
+    }
+    let (count, bytes) = size(&items);
+    assert!(count < 600 && bytes <= MAX_BYTES);
+    let table = items.lock();
+    let set = &table.sets[0];
+    assert!(set.slots.capacity() <= 4 * count);
+    assert!(set.names.capacity() <= 4 * count);
+}
+
+/// Just below a size at which a table doubles.
+#[test]
+fn a_full_table_keeps_its_size_from_page_to_page() {
+    let items = Items::default();
+    let a = controller(1);
+    // Each name takes 590 bytes, so the limit in bytes holds about 3,554 of them.
+    let folder: Arc<str> = "folder".into();
+    let page = |n: usize| {
+        let names = (n * 64..(n + 1) * 64).map(|n| format!("{n:0>590}"));
+        issue(&items, a, list(&folder, names));
+        let table = items.lock();
+        let set = &table.sets[0];
+        (set.slots.len(), set.slots.capacity(), set.names.capacity())
+    };
+    let mut count = 0;
+    for n in 0..70 {
+        count = page(n).0;
+    }
+    assert!((3_520..3_584).contains(&count), "{count}");
+    let sizes: HashSet<_> = (70..90).map(page).collect();
+    assert_eq!(sizes.len(), 1, "{sizes:?}");
+}

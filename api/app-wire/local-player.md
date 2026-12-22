@@ -288,8 +288,9 @@ The client need not cancel anything before it sends `stop`.
 The client also treats a lost, late or malformed reply, and a lost connection, as an
 unknown outcome. **An unknown command is never sent again**, by client or engine, on
 this or another connection. The client reads the status instead: it closes its watch if
-it has one and registers a new one, once and without delay, for a fresh snapshot. That
-snapshot shows the present state. It does not prove what became of the command, which
+it has one and registers a new one, once and without delay, for a fresh snapshot. If the
+connection was lost, the [reconnection rules](#reconnection) and their delays apply
+instead. The fresh snapshot shows the present state. It does not prove what became of the command, which
 may still take effect and then causes an event.
 
 After an unknown outcome the client shows the uncertainty and is **blocked**. While it is
@@ -560,18 +561,21 @@ credential would then disconnect each other forever.
 
 An engine has places for nine connections, and at most eight of them can have a watch,
 of the player or of [sessions](session-watch.md). A further watch gets `rate_limited`,
-but a client without a watch can still browse and command, except while an
-[unknown outcome](#unknown-outcomes) blocks it. This keeps silent clients from holding
+but a client without a watch can still browse. It can also command, unless an
+[unknown outcome](#unknown-outcomes) blocks it: then only a user's `stop` is allowed.
+This keeps silent clients from holding
 the last place: without a watch, a connection closes after 60 seconds without application
 traffic. If all nine places are taken, an upgrade gets `429`. A place is then free again
 after about a minute, or later if every client without a watch keeps sending. Pairing
 needs no such place. A client that is already connected can always send `stop`.
 
-When the watch of a client ends, the engine keeps its seat among the eight for 5 seconds,
-also after a lost connection. So the client can register again at once, as after an
-unknown outcome, or with its first attempt to reconnect. Later attempts can find the seat
-taken. Then it gets `rate_limited`, follows the [delays](#reconnection), and a block after
-an unknown outcome lasts until it has a watch again.
+When the watch of a client ends, the engine keeps its seat among the eight for 5 seconds.
+So a client that is still connected can register again at once, as after an unknown
+outcome. After a lost connection, the 5 seconds start when the engine notices the loss,
+which can be long before or after the client does. So any attempt to reconnect, even the
+first, can find the seat taken. A client that finds no seat gets `rate_limited` and
+follows the [delays](#reconnection). A [block](#unknown-outcomes) after an unknown outcome
+cannot end before the client has a watch again.
 
 A client can vanish without closing, for example by losing power. An idle watch sends
 nothing, so neither side would notice, and the controller would stay locked out.

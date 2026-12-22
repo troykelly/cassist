@@ -321,10 +321,14 @@ impl<V: Stored> Set<V> {
     }
 
     fn trim(&mut self, discarded: &mut Vec<Arc<V>>) {
+        let before = self.slots.len();
         while self.slots.len() > MAX_IDENTIFIERS || self.bytes > MAX_BYTES {
             if !self.forget_oldest(discarded) {
-                return;
+                break;
             }
+        }
+        if self.slots.len() < before {
+            self.shrink();
         }
     }
 
@@ -344,11 +348,13 @@ impl<V: Stored> Set<V> {
         self.bytes + self.slots.len() * FIXED_COST
     }
 
-    /// Tables do not shrink by themselves, and `FIXED_COST` allows for half.
+    /// Tables do not shrink by themselves, and `FIXED_COST` allows for half. The next
+    /// page still has room, or each page could make them grow and shrink again.
     fn shrink(&mut self) {
         if self.slots.len() * 2 < self.slots.capacity() {
-            self.slots.shrink_to_fit();
-            self.names.shrink_to_fit();
+            let room = self.slots.len() + pages::ITEMS + 1;
+            self.slots.shrink_to(room);
+            self.names.shrink_to(room);
         }
     }
 }
