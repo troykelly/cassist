@@ -680,15 +680,27 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
                 await self.events.until(lambda: self.events.losses)
                 await self.engine.until(lambda: not self.engine.connections)
 
-    async def test_a_slow_stream_of_control_frames_ends_too(self):
+    async def test_rare_control_frames_never_add_up_on_an_idle_link(self):
         with patch.object(module, "_CONTROL_SECONDS", 0):  # as if a minute passed after each
-            link = await self.link()
-            self.pings(module._MAX_CONTROLS)
+            link = await self.link(watching=True)
+            self.pings(module._MAX_CONTROLS * 5)
             self.assertEqual(await link.command(Command("pause")), ACCEPTED)
-            self.pings(module._MAX_CONTROLS)
-            self.assertEqual(await link.command(Command("pause")), ACCEPTED)
-            self.pings(module._MAX_CONTROLS + 1)
-            await self.events.until(lambda: self.events.losses)
+            self.assertEqual(self.events.losses, 0)
+
+    async def test_control_frames_inside_one_message_are_limited(self):
+        with patch.object(module, "_CONTROL_SECONDS", 0):
+            for extra, outcome in ((0, ACCEPTED), (1, UNKNOWN)):
+                async def reply(connection, number, _body, extra=extra):
+                    text = json.dumps({"type": "result", "id": number, "body": {"outcome": "accepted"}})
+                    connection.writer.write(connection.wire.send(ws.TextMessage(data=text[:5], message_finished=False)))
+                    self.pings(module._MAX_CONTROLS + extra)
+                    connection.writer.write(connection.wire.send(ws.TextMessage(data=text[5:])))
+
+                with self.subTest(extra=extra), patch.object(self.engine, "_command", reply):
+                    link = await self.link()
+                    self.assertEqual(await link.command(PLAY), outcome)
+                    await link.close()
+                    await self.engine.until(lambda: not self.engine.connections)
 
     async def test_a_flood_of_messages_ends(self):
         await self.link(watching=True)
@@ -699,6 +711,31 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
         await self.engine.publish(self.snapshot())
         await self.events.until(lambda: self.events.losses)
         self.assertEqual(len(self.events.snapshots), module._MAX_UNASKED)
+
+    async def test_a_flood_of_late_replies_ends(self):
+        link = await self.link()
+        await link.command(Command("pause"))
+        late = {"type": "error", "id": link._first_id, "code": "cancelled"}
+        for _ in range(module._MAX_UNASKED):
+            await self.engine.send_raw(late)
+        self.assertEqual(await link.command(Command("next")), ACCEPTED)
+        self.assertEqual(self.events.losses, 0)
+        await self.engine.send_raw(late)
+        await self.events.until(lambda: self.events.losses)
+
+    async def test_more_bytes_do_not_extend_the_deadline(self):
+        with patch.object(module, "REQUEST_SECONDS", 0.3):
+            await self.link()
+            connection = self.engine._connection()
+            started = time.monotonic()
+            # A frame of 100 bytes that arrives byte by byte, for up to 2 s.
+            for byte in b"\x81\x64" + b"x" * 98:
+                if self.events.losses:
+                    break
+                connection.writer.write(bytes([byte]))
+                await asyncio.sleep(0.02)
+            self.assertEqual(self.events.losses, 1)
+            self.assertLess(time.monotonic() - started, 1.5)
 
     async def test_replies_to_requests_are_not_counted(self):
         link = await self.link()

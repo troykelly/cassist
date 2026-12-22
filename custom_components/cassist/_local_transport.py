@@ -91,6 +91,10 @@ def _peer_gave_up(error: ssl.SSLError) -> bool:
     as a bad signature. OpenSSL reports the alert N of a peer as reason 1000 + N,
     and Python shows only that number if the alert has no name. Python before
     3.14 does not even show it: such an alert then stays a wrong identity.
+
+    Any peer can send an alert, also a wrong one, for example because it asks
+    for a client certificate. So this never confirms an identity. It only means
+    that nothing was sent, as when the peer hangs up.
     """
     if isinstance(error, (ssl.SSLEOFError, ssl.SSLZeroReturnError)):
         return True
