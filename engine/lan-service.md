@@ -242,7 +242,17 @@ expiry, revocation, disconnect or backpressure, treat the outcome as unknown.
 Two sockets globally and one per controller can be upgraded, with one active
 request per socket. No requests wait for capacity. Sockets without active
 watches close after 60 seconds without application traffic. This is not a reconnect trigger: clients
-must not add background reconnects, polling, or keepalive workarounds. The
+must not add background reconnects, polling, or keepalive workarounds. The only
+exception is for a client that negotiated `Cassist-Local-Player: 1` and had a live
+player watch with this same pairing: it may reconnect under the
+[local player reconnection rules](../api/app-wire/local-player.md#reconnection).
+Separately, both peers use
+[kernel TCP keepalive](../api/app-wire/local-player.md#connections-and-vanished-clients)
+on every connection that negotiated that header, from the first one on and with or
+without a watch. Polling and application keepalives stay forbidden there too. This
+service does not echo that header yet, so no client may reconnect under this exception
+today. The service may turn on kernel keepalive for a socket as soon as its upgrade
+offers the header, even if it does not echo it. The
 control owner fences each binding;
 local revocation or binding replacement wakes and closes an affected socket.
 Controller monotonic expiry has a one-shot deadline. Existing authority
