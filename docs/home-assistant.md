@@ -23,7 +23,7 @@ on.
 
 If adding Cassist right after removing it shows an unknown error, wait a moment and try again.
 
-If your browser closed or lost its connection while the player was being added, look under **Settings > Devices & services > Cassist**. If the player is there but does not work, open the three dots next to it and select **Reload**.
+If your browser closed or lost its connection while the player was being added, look under **Settings > Devices & services > Cassist**. If the player is there but does not work, open the three dots next to it and select **Reload**. If it is not there, add Cassist again with a new code. If a repair says that a pairing may be left on the player, do what it says.
 
 To let Home Assistant look but not control, run `cassist-engine player pair --view-only` instead.
 
