@@ -53,7 +53,13 @@ OUTCOMES = {
         'invalid_response', 'client_io', 'busy', 'not_running', 'wrong_user', 'already_running',
         'library_unavailable', 'unsupported_device', 'shutdown_incomplete',
         'runtime_directory_missing', 'runtime_directory_refused', 'socket_refused',
-        'socket_unavailable', 'user_unavailable'), NEVER),
+        'socket_unavailable', 'user_unavailable',
+        'lan_address_invalid', 'lan_address_not_private', 'lan_port_refused',
+        'lan_listener_ambiguous', 'lan_listener_missing', 'lan_listener_unknown', 'lan_unavailable',
+        'state_directory_missing', 'state_directory_refused', 'state_option_missing',
+        'identity_clock_wrong', 'identity_failed', 'identity_in_use', 'identity_no_space',
+        'identity_unavailable', 'identity_key_damaged', 'identity_key_missing',
+        'identity_unsafe_directory', 'identity_unsafe_file'), NEVER),
 }
 
 

@@ -507,6 +507,11 @@ client, the private socket or startup, and must not reach the wire.
 | `invalid_arguments`, `invalid_response`, `client_io`, `busy`, `not_running`, `wrong_user` | never | never | never |
 | `already_running`, `library_unavailable`, `unsupported_device`, `shutdown_incomplete` | never | never | never |
 | `runtime_directory_missing`, `runtime_directory_refused`, `socket_refused`, `socket_unavailable`, `user_unavailable` | never | never | never |
+| `lan_address_invalid`, `lan_address_not_private`, `lan_port_refused` | never | never | never |
+| `lan_listener_ambiguous`, `lan_listener_missing`, `lan_listener_unknown`, `lan_unavailable` | never | never | never |
+| `state_directory_missing`, `state_directory_refused`, `state_option_missing` | never | never | never |
+| `identity_clock_wrong`, `identity_failed`, `identity_in_use`, `identity_no_space`, `identity_unavailable` | never | never | never |
+| `identity_key_damaged`, `identity_key_missing`, `identity_unsafe_directory`, `identity_unsafe_file` | never | never | never |
 
 `player_busy` has two meanings, which the name alone does not tell apart. The player's
 interface inside the engine process does: it refuses a command at once when the queue is
