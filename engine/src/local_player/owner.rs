@@ -751,13 +751,13 @@ Usually, this computer has got a new address.",
         ),
         "pairing_stored_clock_ahead" => (
             "The time in the saved pairings is far ahead of this computer's clock.",
-            Restart(
+            Follow(
                 "\
-Check the date and time, and correct them if they are wrong. If they were
-already right, the clock was wrong before. Then every device must be paired
-again: stop the player. In the folder that the option --state names, rename the
-folder \"pairings\" to an unused name, such as \"pairings-old\". Change nothing
-else there.",
+Correct the date and time, then restart the player. Only if this message stays,
+the clock was far ahead before, and every device must be paired again: stop the
+player. In the folder that the option --state names, rename the folder
+\"pairings\" to an unused name, such as \"pairings-old\". Change nothing else
+there. Then start the player.",
             ),
         ),
         "identity_no_space" | "pairing_save_no_space" => (
