@@ -8,7 +8,7 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.util.file import WriteError, write_utf8_file_atomic
@@ -34,6 +34,8 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
         self.hass = HomeAssistant(str(self.config))
         self.addAsyncCleanup(self.hass.async_stop, force=True)
         self.file = PairingFile.get(self.hass)
+        self.entries = []
+        self.hass.config_entries = Mock(async_entries=lambda domain: list(self.entries))
 
     def disk(self):
         return json.loads(self.path.read_text(encoding="utf-8"))["data"]
@@ -547,6 +549,220 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
         self.hass.set_state(CoreState.running)
         await self.hass.async_stop(force=True)
         self.assertFalse(self.disk()["pairings"][handle]["settled"])
+
+    # Files that cannot be used
+
+    def content(self, **changes):
+        return json.dumps({
+            "version": 1, "minor_version": 1, "key": storage._KEY,
+            "data": {"pairings": {"old": {"token": TOKEN}}, "attempts": {}, "sent": {}}, **changes,
+        })
+
+    def put(self, content):
+        self.core_saves_none()
+        self.path.write_text(content, encoding="utf-8")
+        self.path.chmod(0o600)
+
+    def core_saves_none(self):
+        self.path.parent.mkdir(exist_ok=True)
+        self.path.with_name("core.config_entries").write_text(
+            '{"data": {"entries": [{"domain": "other", "data": {}}]}}', encoding="utf-8")
+
+    def others(self):
+        return sorted(
+            path.name for path in self.path.parent.iterdir()
+            if path.name not in ("core.config_entries", "cassist.pairings")
+        )
+
+    async def test_unusable_file_makes_way_and_leaves_no_token(self):
+        for content in (
+            self.content(data={"pairings": {}, "note": TOKEN}), self.content(data=[TOKEN]), self.content(version=0),
+            self.content()[:-3], "", "[1]", "[" * 100_000,
+        ):
+            with self.subTest(content=content[:60]):
+                self.put(content)
+                file = self.restarted()
+                result = await file.recover()
+                (name,) = result.untold
+                self.assertRegex(name, r"^cassist\.pairings\.unusable\.[0-9a-f]{32}$")
+                self.assertEqual((self.others(), result.again_in), ([], None))
+                self.assertNotIn(TOKEN, self.path.read_text(encoding="utf-8"))
+                self.assertEqual((await self.restarted().recover()).untold, [name])  # not told yet
+                await file.told(name)
+                self.assertEqual(await self.restarted().recover(), storage.Recovery([], None))
+                self.assertEqual(self.disk()["aside"], {})
+                await file.end_attempt(await file.begin_attempt(None))
+                self.path.unlink()
+
+    async def test_newer_file_is_kept_for_thirty_days_of_running(self):
+        content = self.content(version=2)
+        self.put(content)
+        day = 86400
+        with patch.object(storage, "time") as clock:
+            clock.time.return_value, clock.monotonic.return_value = 1_000, 50.0
+            result = await self.file.recover()
+            (name,) = result.untold
+            kept = self.path.with_name(name)
+            self.assertTrue(name.startswith("cassist.pairings.newer."))
+            self.assertEqual(result.again_in, 6 * 3600)
+            self.assertEqual((kept.read_text(), stat.S_IMODE(kept.stat().st_mode)), (content, 0o600))
+            await self.file.told(name)
+            clock.time.return_value = 4_000_000_000  # a wrong clock proves nothing
+            self.assertEqual((await self.file.recover()).again_in, 6 * 3600)
+            clock.monotonic.return_value += 29 * day
+            await self.file.recover()
+            clock.monotonic.return_value = 7.0  # after a restart it starts anew
+            again = self.restarted()
+            await again.recover()
+            self.assertEqual(self.disk()["aside"][name]["age"], 29 * day)
+            clock.monotonic.return_value += day - 100
+            self.assertEqual((await again.recover()).again_in, 100)
+            self.assertTrue(kept.exists())
+            clock.monotonic.return_value += 100
+            self.assertEqual(await again.recover(), storage.Recovery([], None))
+            self.assertFalse(kept.exists())
+            await again.recover()
+        self.assertEqual(self.disk()["aside"], {})
+
+    async def test_nothing_is_touched_while_an_entry_may_need_it(self):
+        content = self.content(version=2)
+        core = self.path.with_name("core.config_entries")
+        entry = '{"data": {"entries": [{"domain": "cassist", "data": {}}]}}'
+        for name, saved in (("saved", entry), ("damaged", "{"), ("missing", None)):
+            self.put(content)
+            if saved is None:
+                core.unlink()
+            else:
+                core.write_text(saved)
+            with self.subTest(name), self.assertRaises(StorageFailed):
+                await self.restarted().recover()
+            self.assertEqual((self.path.read_text(), self.others()), (content, []))
+        self.put(content)
+        self.entries.append("in memory")
+        with self.assertRaises(StorageFailed):
+            await self.restarted().recover()
+        self.assertEqual((self.path.read_text(), self.others()), (content, []))
+
+    async def test_disk_errors_touch_nothing(self):
+        self.put("{")
+        real = open
+
+        def failing(path, *args, **more):
+            if str(path) == str(self.path):
+                raise OSError(errno.EIO, "synthetic")
+            return real(path, *args, **more)
+
+        for change in (
+            patch.object(storage, "open", failing, create=True),
+            patch.object(storage.os, "rename", side_effect=OSError(errno.EROFS, "synthetic")),
+            patch.object(storage.os, "scandir", side_effect=OSError(errno.EIO, "synthetic")),
+        ):
+            self.path.write_text("{" if "scandir" not in repr(change.attribute) else self.content())
+            before = self.path.read_bytes()
+            with change, self.assertRaises(StorageFailed):
+                await self.restarted().recover()
+            self.assertEqual((self.path.read_bytes(), self.others()), (before, []))
+
+    async def test_folder_or_link_in_place_of_the_file_is_only_moved(self):
+        self.core_saves_none()
+        target = self.config / "elsewhere"
+        content = self.content(version=2)  # what a link leads to does not matter
+        target.write_text(content)
+        self.path.mkdir()
+        (self.path / "inside").write_text("synthetic")
+        folder, = (await self.file.recover()).untold
+        self.path.unlink(missing_ok=True)
+        self.path.symlink_to(target)
+        result = await self.restarted().recover()
+        self.assertIsNone(result.again_in)
+        self.assertEqual((self.path.with_name(folder) / "inside").read_text(), "synthetic")
+        link, = (name for name in self.others() if name != folder)
+        self.assertTrue(self.path.with_name(link).is_symlink())
+        self.assertTrue(link.startswith("cassist.pairings.unusable."))
+        self.assertEqual(target.read_text(), content)
+        await self.file.begin_attempt(None)
+
+    async def test_nothing_is_touched_while_a_code_may_be_on_its_way(self):
+        attempt = await self.file.begin_attempt(None)
+        content = self.content(version=2)
+        self.put(content)
+        with self.assertRaises(StorageFailed):
+            await self.file.recover()
+        self.assertEqual((self.path.read_text(), self.others()), (content, []))
+        with self.assertRaises(StorageFailed):  # the window closes
+            await self.file.release(attempt)
+        self.assertEqual(len((await self.file.recover()).untold), 1)
+
+    async def test_no_new_file_until_the_rename_is_on_disk(self):
+        self.put("{")
+        failure = OSError(errno.EIO, "synthetic")
+        with (
+            patch.object(storage.os, "fsync", side_effect=[None, None, failure]), self.assertNoLogs(level="ERROR"),
+            self.assertRaises(StorageFailed),
+        ):
+            await self.file.recover()
+        self.assertFalse(self.path.exists())
+        self.assertEqual(len((await self.file.recover()).untold), 1)
+
+    async def test_only_cores_copies_of_this_file_are_deleted(self):
+        self.core_saves_none()
+        time = "2026-12-22T19:38:17.400837+00:00"
+        ours = f"cassist.pairings.corrupt.{time}"
+        foreign = [
+            f"cassist.pairings2.corrupt.{time}", f"other.cassist.pairings.corrupt.{time}", "cassist.pairings.corrupt.mine",
+            f"{ours}.bak", "cassist.pairings.backup", "cassist.pairings.newer.mine",
+        ]
+        for name in (ours, *foreign):
+            self.path.with_name(name).write_text(TOKEN)
+        folder = "cassist.pairings.corrupt.2026-12-22T19:38:18+00:00"
+        self.path.with_name(folder).mkdir()
+        self.entries.append("in memory")
+        self.assertEqual((await self.file.recover()).untold, [])
+        self.assertIn(ours, self.others())
+        self.entries.clear()
+        with patch.object(storage.os, "geteuid", return_value=storage.os.geteuid() + 1):
+            await self.file.recover()
+        self.assertIn(ours, self.others())
+        self.assertEqual((await self.file.recover()).untold, [ours])
+        self.assertEqual(self.others(), sorted([*foreign, folder]))
+
+    async def test_crash_between_the_steps(self):
+        for step in ("rename", "note", "delete"):
+            with self.subTest(step):
+                self.put("{")
+                if step == "rename":  # moved, but not noted
+                    storage._move_unusable(str(self.path))
+                elif step == "note":  # the note could not be written
+                    with (
+                        patch(WRITE, side_effect=WriteError("synthetic")), self.assertLogs(level="ERROR"),
+                        self.assertRaises(StorageFailed),
+                    ):
+                        await self.restarted().recover()
+                else:  # noted, but not deleted
+                    with patch.object(storage.os, "unlink", side_effect=OSError(errno.EIO, "synthetic")):
+                        result = await self.restarted().recover()
+                    self.assertEqual((len(result.untold), result.again_in), (1, 60))
+                self.assertEqual(len(self.others()), 1)
+                after = self.restarted()
+                result = await after.recover()
+                self.assertEqual((len(result.untold), result.again_in, self.others()), (1, None, []))
+                await after.told(result.untold[0])
+                self.path.unlink()
+
+    async def test_normal_file_is_neither_written_nor_moved(self):
+        self.assertEqual(await self.file.recover(), storage.Recovery([], None))
+        self.assertFalse(self.path.exists())
+        self.core_saves_none()
+        handle = await self.file.save(credentials())
+        with patch(WRITE) as write:
+            self.assertEqual(await self.file.recover(), storage.Recovery([], None))
+            await self.file.told("missing")
+        write.assert_not_called()
+        self.assertIsNotNone(await self.file.pairing(handle))
+        self.hass.set_state(CoreState.stopping)
+        with self.assertRaises(StorageFailed):
+            await self.file.recover()
+        self.hass.set_state(CoreState.running)
 
     async def test_foreign_shape_is_refused(self):
         self.path.parent.mkdir(exist_ok=True)
