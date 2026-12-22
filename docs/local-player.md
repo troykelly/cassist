@@ -73,15 +73,7 @@ out, standard error says how many and why, in a line that begins with
 
 With network control on, the player's `serve` command has the options `--state` and
 `--lan-address`. You can then pair a device, such as Home Assistant, that may control
-the player or only view it. **Network control is of no use yet:** this version does not
-offer the player to other devices, so `pair` makes no code and says:
-
-```text
-This version of the player cannot be used from other devices yet.
-No code was made. There is nothing you need to do.
-```
-
-The other commands below already work. The installer does not turn network control on.
+the player or only view it. The installer does not turn network control on.
 
 To turn network control on, make a private folder once, and add two options to the
 `serve` command:
@@ -109,8 +101,7 @@ They print sentences instead of short error categories. The answer goes to stand
 output, and anything that went wrong to standard error with a non-zero exit status. A
 closed standard output, as with `>&-` in a shell, is not noticed: nothing is shown.
 
-Once the player is offered to other devices, `pair` prints the address and one code. All
-values here are made up:
+`pair` prints the address and one code. All values here are made up:
 
 ```text
 A device that you pair sees the names of your music folders and files.

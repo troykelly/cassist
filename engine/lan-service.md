@@ -179,7 +179,8 @@ reply. There is no unbounded application accept queue. A five-second monotonic
 deadline covers TLS and HTTP including the upgrade response; ordinary HTTP also
 finishes its response and TLS shutdown in this budget. Idle authority maintenance runs once
 per second. Shutdown stops accept, drops the listener, cancels the connection
-tasks, and joins the worker. Time limits bound application work; they are not
+tasks, and joins the worker. If the owner keeps a copy, new connections then wait
+unanswered until a service starts again or the owner closes it. Time limits bound application work; they are not
 real-time OS scheduling guarantees or upstream network protections.
 
 Accept can fail for one connection. Such a failure drops that connection and

@@ -19,7 +19,7 @@ use crate::{
     },
     lan_service::{
         LocalService, PairingHealth, PairingRevocation, PairingShutdownError, PairingStartError,
-        RevocationSave,
+        PlayerLink, RevocationSave,
     },
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -325,11 +325,12 @@ impl Lan {
     }
 
     /// Keeps the service running. Never returns: abort it, and then call `stop`.
-    pub(super) async fn run(self: Arc<Self>) {
+    /// `player` is the only link of this process, and lent to each service here.
+    pub(super) async fn run(self: Arc<Self>, player: Arc<PlayerLink>) {
         let mut pause = self.timing.first_pause;
         loop {
             let begun = Instant::now();
-            let category = match self.start().await {
+            let category = match self.start(&player).await {
                 Ok(running) => {
                     self.watch(running).await;
                     SERVICE_ENDED
@@ -365,7 +366,7 @@ impl Lan {
 
     /// Makes one attempt. The thread opens the store first and takes the
     /// listener last, so that nothing here accepts beside the service.
-    async fn start(&self) -> Result<Running, &'static str> {
+    async fn start(&self, player: &Arc<PlayerLink>) -> Result<Running, &'static str> {
         let (address, passed) = match &self.source {
             Source::Address(address) => (*address, false),
             Source::Passed(listener) => {
@@ -386,14 +387,15 @@ impl Lan {
         };
         let (state, owner, system) = (self.state.clone(), self.owner, self.system);
         let log = self.log.clone();
-        // PLAYER LINK: `run` gets the only one, and lends it to each start here.
+        // The thread can stay behind if the disk hangs.
+        let player = Arc::clone(player);
         let mut started = pin!(on_a_thread(move || {
             (system.protect)().map_err(|_| NOT_PROTECTED)?;
             // systemd can listen on an address that this computer lacks.
             if passed && is_ours(address.ip()) == Some(false) {
                 return Err(ADDRESS_MISSING);
             }
-            open(&state, owner, address, system.now, listener, &log)
+            open(&state, owner, address, system.now, &player, listener, &log)
         }));
         let mut patience = pin!(sleep(self.timing.patience));
         let (mut slow, mut given) = (false, false);
@@ -758,6 +760,7 @@ fn open(
     owner: u32,
     address: SocketAddr,
     now: fn() -> Option<u64>,
+    player: &PlayerLink,
     listener: impl FnOnce() -> io::Result<TcpListener>,
     log: &Log,
 ) -> Result<Running, &'static str> {
@@ -780,6 +783,7 @@ fn open(
         identity.leaf.clone(),
         identity.key().clone_key(),
         pairings,
+        Some(player),
         listener,
     )
     .map_err(|error| start_category(&error))?;

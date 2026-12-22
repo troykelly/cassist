@@ -11,7 +11,7 @@ mod keepalive;
 mod library;
 #[cfg(target_os = "linux")]
 mod pairing;
-#[cfg_attr(not(test), allow(dead_code))] // Until a process gives its player.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // The player needs Linux.
 mod player;
 mod sessions;
 mod ws;

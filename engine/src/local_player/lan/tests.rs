@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::super::{protocol::current_user, Scratch};
+use super::super::{fixture::Fixture, protocol::current_user, Scratch};
 use super::*;
 use nix::errno::Errno;
 use rustls::{pki_types::ServerName, ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -129,9 +129,17 @@ fn block_on<T>(work: impl Future<Output = T>) -> T {
         .block_on(async { timeout(LONG * 3, work).await.expect("test timed out") })
 }
 
+/// The link to a real player with an empty library.
+fn link() -> Arc<PlayerLink> {
+    // On another thread, because it cannot be made inside a runtime.
+    let player = std::thread::spawn(|| Fixture::new().player());
+    let runtime = tokio::runtime::Handle::current();
+    Arc::new(PlayerLink::new(player.join().unwrap(), runtime))
+}
+
 /// Like the player: runs it, and stops it in the same order.
 async fn with_running<T>(lan: &Arc<Lan>, work: impl Future<Output = T>) -> T {
-    let task = tokio::spawn(Arc::clone(lan).run());
+    let task = tokio::spawn(Arc::clone(lan).run(link()));
     let result = work.await;
     task.abort();
     let _ = task.await;
@@ -786,7 +794,7 @@ fn a_disk_that_hangs_at_the_end_is_left_behind_in_time() {
     let home = Home::new();
     let lan = home.lan(home.passed(), QUICK);
     let held = block_on(async {
-        let task = tokio::spawn(Arc::clone(&lan).run());
+        let task = tokio::spawn(Arc::clone(&lan).run(link()));
         until_running(&lan).await;
         let held = service(&lan).hang_disk();
         task.abort();
@@ -834,7 +842,7 @@ fn a_log_that_hangs_stops_nothing() {
         for _ in 0..LOG_LINES * 2 {
             lan.log.say("synthetic");
         }
-        let task = tokio::spawn(Arc::clone(&lan).run());
+        let task = tokio::spawn(Arc::clone(&lan).run(link()));
         until_running(&lan).await;
         task.abort();
         let _ = task.await;

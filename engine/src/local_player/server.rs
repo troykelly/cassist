@@ -10,8 +10,10 @@ use super::{
         current_user, socket_directory, Request, Response, Skipped, StatusReport, COMMAND_LIMIT,
         IO_LIMIT, MAX_REQUEST, SOCKET,
     },
+    remote::RemotePlayer,
     ServeOptions,
 };
+use crate::lan_service::PlayerLink;
 use nix::fcntl::{Flock, FlockArg};
 use std::{
     fs::{File, Permissions},
@@ -25,6 +27,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
+    runtime::Handle,
     signal::unix::{signal, SignalKind},
     sync::{oneshot, OwnedSemaphorePermit, Semaphore},
     task::{spawn_blocking, JoinSet},
@@ -330,12 +333,14 @@ async fn serve(
 
     let result = match Socket::bind(path) {
         Ok(socket) => {
-            // PLAYER LINK: make the only one of this process here, from
-            // `RemotePlayer::new(Arc::clone(&shared))`, and give it to `run`.
-            // It then outlives every restart of the service.
-            //
             // On a task of its own, so that even a panic there ends nothing else.
-            let network = lan.as_ref().map(|lan| tokio::spawn(Arc::clone(lan).run()));
+            let network = lan.as_ref().map(|lan| {
+                // The only one of this process, made outside the restarts of the
+                // service, so that these forget no command. This runtime ends last.
+                let player = RemotePlayer::new(Arc::clone(&shared));
+                let link = PlayerLink::new(player, Handle::current());
+                tokio::spawn(Arc::clone(lan).run(Arc::new(link)))
+            });
             tokio::select! {
                 () = accept(&socket.listener, &shared) => {}
                 _ = terminate.recv() => {}
