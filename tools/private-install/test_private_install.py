@@ -63,11 +63,16 @@ cat > "$S/aplay-input"
 # BUSY. For a new one, decide: could a healthy player answer "status" with it?
 # Yes: add it to BUSY. No: add it to ERRORS.
 ERRORS = set('''
-already_running client_io decoder_failed decoder_unavailable internal invalid_arguments invalid_position
-invalid_response library_io library_unavailable malformed_request not_a_regular_file not_active not_found not_running
+already_running client_io decoder_failed decoder_unavailable identity_clock_wrong identity_failed identity_in_use
+identity_key_damaged identity_key_missing identity_no_space identity_unavailable identity_unsafe_directory
+identity_unsafe_file internal invalid_arguments invalid_position invalid_response lan_address_invalid
+lan_address_not_private lan_listener_ambiguous lan_listener_invalid lan_listener_missing lan_listener_not_passed
+lan_listener_unknown lan_port_refused
+lan_unavailable library_io library_unavailable malformed_request not_a_regular_file not_active not_found not_running
 nothing_playable output_failed output_unavailable path_refused permission_denied player_unavailable request_too_large
 runtime_directory_missing runtime_directory_refused server_io shutdown_incomplete shutting_down socket_refused
-socket_unavailable track_changed unsupported_device unsupported_kernel unsupported_type user_unavailable wrong_user
+socket_unavailable state_directory_missing state_directory_refused state_option_missing track_changed
+unsupported_device unsupported_kernel unsupported_type user_unavailable wrong_user
 '''.split())
 # Found by the same search, but not error names: states, and a warning from "list".
 NOT_ERRORS = {'stopped', 'playing', 'paused', 'failed', 'list_truncated'}

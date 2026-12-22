@@ -20,7 +20,7 @@ The [local transport](lan-service.md) provides an explicitly configured HTTPS li
 
 ## Stored controller records
 
-On Linux, `PairingStore::open` starts an authority whose player controllers survive a restart. Every other constructor stays memory-only. `LocalService::bind_with_pairings` uses it: see [Stored player pairings](lan-service.md#stored-player-pairings). The player process does not start that service yet.
+On Linux, `PairingStore::open` starts an authority whose player controllers survive a restart. Every other constructor stays memory-only. `LocalService::bind_with_pairings` and `start_with_pairings` use it: see [Stored player pairings](lan-service.md#stored-player-pairings). The player process does not start that service yet.
 
 Only grants with exactly the `local_player` right are stored. That right allows `ReadLocalPlayer` and, with `control`, `ControlLocalPlayer`, and nothing else, not even `ReadEngine`. No other right allows those two. A stored record names no right, so each restored controller gets exactly this one, to read or to control. A stored controller's rights cannot be replaced: revoke it and pair again.
 
