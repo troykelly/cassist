@@ -11,7 +11,7 @@ mod keepalive;
 mod library;
 #[cfg(target_os = "linux")]
 mod pairing;
-#[cfg_attr(not(test), allow(dead_code))] // Until the player can be browsed.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // The player needs Linux.
 mod player;
 mod sessions;
 mod ws;
@@ -33,6 +33,8 @@ pub use pairing::{
     PairingHealth, PairingRevocation, PairingShutdownError, PairingStartError, RevocationSave,
     ShutdownSaveError,
 };
+#[cfg(target_os = "linux")]
+pub use player::remote::PlayerLink;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Serialize;
 pub use sessions::SessionCatalog;
@@ -180,7 +182,7 @@ impl State {
             .and_then(LanAuthority::start)
             .map_err(|_| io::Error::other("local authority initialization failed"))?;
         // Player controllers need stored pairings, so there is no player here.
-        let player = ws::LocalPlayer::Off;
+        let player = ws::LocalPlayer::none();
         Self::with_authority(
             identity, instance, authority, catalog, library, local_wave, player,
         )
@@ -254,6 +256,8 @@ impl State {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let refresh = self.maintain_locked(&mut authority, output_alarm, ClockSample::now());
         drop(authority);
+        #[cfg(target_os = "linux")]
+        pairing::check_certificate(self);
         // Also frees what a stored revocation has removed since the last time.
         self.app.identifiers().sweep();
         refresh

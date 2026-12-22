@@ -444,3 +444,43 @@ fn a_table_does_not_stay_large_after_its_names_are_gone() {
     assert!(set.slots.capacity() <= 4 * count);
     assert!(set.names.capacity() <= 4 * count);
 }
+
+/// With as many entries as a table of 4,096 places just holds, or a few less.
+#[test]
+fn a_full_table_keeps_its_size_from_page_to_page() {
+    for (length, expected) in [(590, 3_520..3_584), (599, 3_460..3_520)] {
+        let items = Items::default();
+        let a = controller(1);
+        let folder: Arc<str> = "folder".into();
+        // The number of entries, and whether each table has more than 4,096 places.
+        // The exact capacity varies, as removed entries leave marks.
+        let page = |n: usize| {
+            let names = (n * 64..(n + 1) * 64).map(|n| format!("{n:0>length$}"));
+            issue(&items, a, list(&folder, names));
+            let table = items.lock();
+            let set = &table.sets[0];
+            let large = |capacity: usize| capacity > 3_584;
+            (
+                set.slots.len(),
+                [set.slots.capacity(), set.names.capacity()].map(large),
+            )
+        };
+        let mut before = page(0);
+        for n in 1..70 {
+            before = page(n);
+        }
+        assert!(expected.contains(&before.0), "{length}: {}", before.0);
+        let mut changes = [0; 2];
+        for n in 70..90 {
+            let now = page(n);
+            for table in 0..2 {
+                changes[table] += usize::from(now.1[table] != before.1[table]);
+            }
+            before = now;
+        }
+        assert!(
+            changes.iter().all(|&count| count <= 1),
+            "{length}: {changes:?}"
+        );
+    }
+}

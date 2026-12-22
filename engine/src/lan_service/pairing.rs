@@ -2,7 +2,7 @@
 
 use super::{
     http::{PairingRequest, Problem},
-    ws, Identity, LocalService, State, CONNECTION_DEADLINE,
+    ws, Identity, LocalService, PlayerLink, State, CONNECTION_DEADLINE,
 };
 use crate::lan::{
     ClockSample, ControllerId, GrantId, LanAuthority, PairedController, PairingError, PairingStore,
@@ -23,7 +23,7 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use tokio::{
-    sync::{watch, Semaphore},
+    sync::{watch, Notify, Semaphore},
     time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
@@ -187,9 +187,36 @@ pub(super) struct Pairings {
     /// The pairings that are being saved: at most one for each grant.
     saves: Mutex<Vec<Weak<Save>>>,
     failed_pairing: Mutex<Option<RedeemError>>,
+    /// Told while the certificate is not valid by the clock.
+    unfit: Notify,
+    /// Tests set this, as they cannot change the clock.
+    #[cfg(test)]
+    pretend_unfit: std::sync::atomic::AtomicBool,
+}
+
+/// Called with the regular maintenance. Requests are refused while the
+/// certificate is not valid, for example if it was made while the clock was
+/// ahead. Only a new start can replace it.
+pub(super) fn check_certificate(state: &State) {
+    if let Some(pairings) = &state.pairings {
+        if !pairings.certificate_fits(state) {
+            pairings.unfit.notify_one();
+        }
+    }
 }
 
 impl Pairings {
+    fn certificate_fits(&self, state: &State) -> bool {
+        #[cfg(test)]
+        if self
+            .pretend_unfit
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return false;
+        }
+        ClockSample::now().is_ok_and(|now| state.identity.valid_at(now.unix_seconds))
+    }
+
     fn note_pairing(&self, result: Result<(), RedeemError>) {
         // This one is about the request, not about the player.
         if result == Err(PairingError::InvalidGrant.into()) {
@@ -411,20 +438,25 @@ impl From<PairingError> for PairingStartError {
 impl LocalService {
     /// Like `bind`, but player controllers survive a restart. They are stored
     /// in `directory`, an open private directory (0700) whose own entry the
-    /// caller has made durable. It belongs to this origin and TLS key: with
-    /// another one, the store refuses to open.
+    /// caller has made durable. It belongs to this TLS key: with another one,
+    /// the store refuses to open. It follows another origin, but no client does
+    /// so by itself: its owner has to enter the new one there.
     ///
     /// This blocks on the disk, without a limit. Call it on a thread that may
     /// wait, and do not call it again while an earlier call still runs. End the
     /// service with `shutdown`, or a restart may find the directory in use.
+    ///
+    /// Without `player` the service works, and has no player to show. Lend the same
+    /// link again if the service is started again in this process.
     pub fn bind_with_pairings(
         address: SocketAddr,
         origin: &str,
         leaf: CertificateDer<'static>,
         key: PrivateKeyDer<'static>,
         directory: OwnedFd,
+        player: Option<&PlayerLink>,
     ) -> Result<Self, PairingStartError> {
-        Self::start_stored(address, origin, leaf, key, directory, || {
+        Self::start_stored(address, origin, leaf, key, directory, player, |_| {
             TcpListener::bind(address)
         })
     }
@@ -437,26 +469,55 @@ impl LocalService {
         leaf: CertificateDer<'static>,
         key: PrivateKeyDer<'static>,
         directory: OwnedFd,
+        player: Option<&PlayerLink>,
     ) -> Result<Self, PairingStartError> {
         let address = listener.local_addr()?;
-        Self::start_stored(address, origin, leaf, key, directory, || Ok(listener))
+        Self::start_stored(address, origin, leaf, key, directory, player, |_| {
+            Ok(listener)
+        })
     }
 
     /// Opens the store, and only then asks for the listener on `address`. So
-    /// its owner can use it until the disk has answered.
+    /// its owner can use it until the disk has answered. `listener` is told
+    /// what `PairingStore::moved_with` says. The new origin is saved by then, so
+    /// no later start says it again.
     pub(crate) fn start_stored(
         address: SocketAddr,
         origin: &str,
         leaf: CertificateDer<'static>,
         key: PrivateKeyDer<'static>,
         directory: OwnedFd,
-        listener: impl FnOnce() -> io::Result<TcpListener>,
+        player: Option<&PlayerLink>,
+        listener: impl FnOnce(Option<u32>) -> io::Result<TcpListener>,
     ) -> Result<Self, PairingStartError> {
         let key = Zeroizing::new(key);
         let (identity, tls) = Identity::configure(address, origin, leaf, &key)?;
-        // The process that has the player gives it here, with the echo.
-        let state = open(identity, directory, ws::LocalPlayer::Off)?;
-        Self::listen_with_pairings(listener()?, state, tls)
+        let state = open(identity, directory, given(player))?;
+        let pairings = state.pairings.as_ref();
+        let moved_with = pairings.and_then(|pairings| pairings.store.moved_with());
+        Self::listen_with_pairings(listener(moved_with)?, state, tls)
+    }
+
+    /// Whether the certificate is valid now. If not, every request is refused.
+    pub(crate) fn certificate_fits(&self) -> bool {
+        let pairings = self.state.pairings.as_ref();
+        pairings.is_none_or(|pairings| pairings.certificate_fits(&self.state))
+    }
+
+    /// Returns once the certificate is not valid. That can take a second to
+    /// notice. Start the service again then, with a new one for the same key.
+    pub(crate) async fn certificate_unfit(&self) {
+        match &self.state.pairings {
+            Some(pairings) => pairings.unfit.notified().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pretend_certificate_unfit(&self) {
+        let pairings = self.state.pairings.as_ref().unwrap();
+        let unfit = &pairings.pretend_unfit;
+        unfit.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether paired devices can use the player. Until then, give nobody a
@@ -650,6 +711,10 @@ impl LocalService {
     }
 }
 
+fn given(player: Option<&PlayerLink>) -> ws::LocalPlayer {
+    player.map_or_else(ws::LocalPlayer::none, PlayerLink::lend)
+}
+
 fn close_sockets(state: &State, authority: &LanAuthority) {
     state
         .app
@@ -677,6 +742,9 @@ fn open(
         revokes: Arc::new(Semaphore::new(REVOKE_SLOTS)),
         saves: Mutex::default(),
         failed_pairing: Mutex::default(),
+        unfit: Notify::new(),
+        #[cfg(test)]
+        pretend_unfit: false.into(),
     });
     Ok(Arc::new(state))
 }

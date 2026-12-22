@@ -401,6 +401,7 @@ impl Rig {
             base: Base::new(state, admission, IDLE),
             pages: None,
             watch: None,
+            browses: (Instant::now(), 0),
         }
     }
 
@@ -1728,7 +1729,6 @@ fn too_many_player_watches_are_refused() {
     });
 }
 
-/// The echo to come must ask the same.
 #[test]
 fn one_value_of_the_service_decides_whether_the_extension_is_negotiated() {
     let (rig, _events) = Rig::new();
@@ -1742,9 +1742,13 @@ fn one_value_of_the_service_decides_whether_the_extension_is_negotiated() {
         let admission = rig.admission(offered);
         let extension = player.extension();
         assert_eq!(extension.negotiated(&admission).is_some(), negotiated);
+        assert_eq!(player.echoes(&admission), negotiated);
     }
-    // Until the echo, no service of today turns it on.
-    assert!(matches!(rig.service.state.local_player, LocalPlayer::Off));
+    // An engine without a player says that it knows the extension, if it could
+    // have one.
+    let admission = rig.admission(true);
+    let echoes = rig.service.state.local_player.echoes(&admission);
+    assert_eq!(echoes, cfg!(target_os = "linux"));
 }
 
 /// The player loop gives such a controller nothing but its own operations.
@@ -1918,4 +1922,46 @@ fn a_kept_seat_waits_for_its_controller_and_holds_no_connection() {
             "{op}: nothing is kept after a revocation"
         );
     }
+}
+
+/// As a client that loads several large folders at once. The test sets the second in
+/// which requests count, so that a slow machine changes nothing.
+#[test]
+fn too_many_browse_requests_are_refused_and_end_nothing() {
+    use flight::Operation as Asked;
+    let (rig, mut events) = Rig::new();
+    let admission = rig.admission(true);
+    let state: &State = &rig.service.state;
+    block_on(async {
+        let (client, server) = tokio::io::duplex(WIDE);
+        let mut ws = server_socket(server, state, &admission).await;
+        let mut peer = Peer::new(client, String::new()).await;
+        let mut socket = rig.socket(&mut ws, &admission);
+        let later = Instant::now() + LIMIT;
+        let listed = socket.finish(job(1, later), Done::Listed(list(100)));
+        assert!(listed.await.is_ok());
+        let first = peer.json().await;
+        let id = |name: &str| Identifier::parse(first["body"][name].as_str().unwrap()).unwrap();
+        let page = Asked::Page(id("id"), id("nextCursor"));
+
+        // This second has not ended for as long as the test runs.
+        socket.browses = (later, 23);
+        assert!(socket.admit(2, later, page).await.is_ok());
+        assert_eq!(peer.json().await["type"], "result");
+        for (id, refused) in [(3, page), (4, Asked::Browse(None))] {
+            assert!(socket.admit(id, later, refused).await.is_ok());
+            peer.code(id, "rate_limited").await;
+        }
+        assert!(events.try_recv().is_err(), "storage was never asked");
+        // Nothing else is held back.
+        let stop = Asked::Control(Control::Stop);
+        assert!(socket.admit(5, later, stop).await.is_ok());
+        assert!(events.recv().await.unwrap().is_handed(STOP));
+
+        // In the next second it works again, and the list is still there.
+        socket.browses = (Instant::now() - Duration::from_secs(1), 26);
+        assert!(socket.admit(6, later, page).await.is_ok());
+        assert_eq!(peer.json().await["body"]["nextCursor"], Value::Null);
+        assert_eq!(socket.browses.1, 1);
+    });
 }
