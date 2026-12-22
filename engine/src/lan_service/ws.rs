@@ -1438,11 +1438,14 @@ pub(super) enum LocalPlayer {
 
 impl LocalPlayer {
     /// For a service that gets no player.
+    #[cfg(target_os = "linux")]
     pub(super) fn none() -> Self {
-        #[cfg(target_os = "linux")]
-        return Self::On(None);
-        #[cfg(not(target_os = "linux"))]
-        return Self::Off;
+        Self::On(None)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn none() -> Self {
+        Self::Off
     }
 
     /// An empty registry, but with what the controllers still have open.
