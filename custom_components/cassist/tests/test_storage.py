@@ -108,6 +108,26 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
         with patch("homeassistant.util.json.load_json", side_effect=OSError), self.assertRaises(StorageFailed):
             await self.restarted().has(handle)
 
+    async def test_damaged_record_goes_with_its_entry(self):
+        for damaged in ({"token": TOKEN}, TOKEN, None):
+            for clear in (False, True):
+                handle = await self.file.save(credentials())
+                other = await self.file.save(credentials())
+                self.core_saves(other)
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+                data["data"]["pairings"][handle] = damaged
+                self.path.write_text(json.dumps(data), encoding="utf-8")
+                with self.subTest(kind=type(damaged).__name__, clear=clear):
+                    self.file = self.restarted()
+                    await self.file.remove(handle, {other} if clear else None)
+                    self.assertFalse(await self.file.has(handle))
+                    self.assertTrue(await self.file.has(other))
+                self.path.write_text(json.dumps(data), encoding="utf-8")
+                self.file = self.restarted()
+                await self.file.delete(handle)
+                self.assertFalse(await self.file.has(handle))
+                await self.file.delete(other)
+
     async def test_failed_write_is_noticed_and_leaves_the_old_file(self):
         first = await self.file.save(credentials())
         before = self.path.read_bytes()
