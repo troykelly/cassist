@@ -814,7 +814,9 @@ async fn player_socket_at(
     while !head.ends_with(b"\r\n\r\n") {
         head.push(tls.read_u8().await.unwrap());
     }
-    assert!(head.starts_with(b"HTTP/1.1 101 "));
+    let head = String::from_utf8(head).unwrap();
+    assert!(head.starts_with("HTTP/1.1 101 "));
+    assert_eq!(head.matches("\r\nCassist-Local-Player: 1\r\n").count(), 1);
     let role = tokio_tungstenite::tungstenite::protocol::Role::Client;
     let mut socket = Socket::from_raw_socket(tls, role, None).await;
     assert_eq!(answer(&mut socket).await["maxInFlight"], 4);
@@ -949,11 +951,20 @@ fn a_device_plays_stops_and_sees_the_end_of_the_real_player() {
         let stopped = outcome_and_state(&mut socket, 4, "stopped").await;
         assert_eq!(stopped["track"], Value::Null);
 
+        // Every other command also reaches the player, which plays nothing now.
+        for (id, kind) in (5..).zip(["pause", "resume", "next", "previous"]) {
+            command(&mut socket, id, kind).await;
+            assert_eq!(answer(&mut socket).await["body"]["reason"], "not_active");
+        }
+        let seek = serde_json::json!({"kind":"seek","positionMs":0,"trackInstance":1});
+        ask(&mut socket, 9, "localplayer.command", seek).await;
+        assert_eq!(answer(&mut socket).await["body"]["reason"], "not_active");
+
         real.fixture.end();
         let end = answer(&mut socket).await;
         assert_eq!(end["type"], "watchEnd");
         assert_eq!(end["code"], "unavailable");
-        command(&mut socket, 5, "stop").await;
+        command(&mut socket, 10, "stop").await;
         assert_eq!(answer(&mut socket).await["code"], "unavailable");
     });
     service.shutdown().unwrap();

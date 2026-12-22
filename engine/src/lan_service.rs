@@ -11,7 +11,7 @@ mod keepalive;
 mod library;
 #[cfg(target_os = "linux")]
 mod pairing;
-#[cfg_attr(not(test), allow(dead_code))] // Until the player can be browsed.
+#[cfg_attr(not(test), allow(dead_code))] // Until a process gives its player.
 mod player;
 mod sessions;
 mod ws;
@@ -177,7 +177,7 @@ impl State {
             .and_then(LanAuthority::start)
             .map_err(|_| io::Error::other("local authority initialization failed"))?;
         // Player controllers need stored pairings, so there is no player here.
-        let player = ws::LocalPlayer::Off;
+        let player = ws::LocalPlayer::On(None);
         Self::with_authority(
             identity, instance, authority, catalog, library, local_wave, player,
         )

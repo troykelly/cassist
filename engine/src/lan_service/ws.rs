@@ -204,6 +204,7 @@ impl Handshake {
         watch: bool,
         commands: bool,
         detail: bool,
+        local_player: bool,
     ) -> io::Result<()> {
         let mut input = [0; 60];
         input[..24].copy_from_slice(&self.0);
@@ -232,7 +233,13 @@ impl Handshake {
         } else {
             ""
         };
-        let reply = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {value}\r\nSec-WebSocket-Protocol: {SUBPROTOCOL}\r\n{watch}{commands}{detail}{local_wave}\r\n");
+        // The same for every controller, and whether or not there is a player.
+        let local_player = if local_player {
+            "Cassist-Local-Player: 1\r\n"
+        } else {
+            ""
+        };
+        let reply = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {value}\r\nSec-WebSocket-Protocol: {SUBPROTOCOL}\r\n{watch}{commands}{detail}{local_wave}{local_player}\r\n");
         stream.write_all(reply.as_bytes()).await?;
         stream.flush().await
     }
@@ -313,7 +320,7 @@ pub(super) struct Admission<'a> {
     pub(super) detail: bool,
     local_wave: bool,
     /// The client offered the player extension and the kernel probes this
-    /// connection. Not negotiated yet: until the echo, `serve` ignores it.
+    /// connection. `Extension::negotiated` then decides.
     pub(super) local_player: bool,
     /// Fixed for this binding revision, like every right.
     only_player: bool,
@@ -1414,9 +1421,10 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
 /// Whether this engine negotiates the player extension with those who offer it,
 /// and its player. `State` has the only one.
 pub(super) enum LocalPlayer {
+    /// As an engine that does not know the extension.
+    #[cfg(test)]
     Off,
     /// `None` if the engine has no player. The client cannot tell.
-    #[cfg_attr(not(test), allow(dead_code, reason = "comes with the echo"))]
     On(Option<Linked>),
 }
 
@@ -1430,8 +1438,14 @@ impl LocalPlayer {
         registry
     }
 
+    /// Whether the reply to this upgrade echoes the offer.
+    pub(super) fn echoes(&self, admission: &Admission<'_>) -> bool {
+        self.extension().negotiated(admission).is_some()
+    }
+
     fn extension(&self) -> Extension<'_> {
         match self {
+            #[cfg(test)]
             Self::Off => Extension::Off,
             Self::On(linked) => Extension::On(linked.as_ref().map(|linked| &*linked.player)),
         }
@@ -1440,13 +1454,14 @@ impl LocalPlayer {
 
 /// The same for one connection.
 pub(super) enum Extension<'a> {
+    #[cfg(test)]
     Off,
     On(Option<&'a dyn flight::Player>),
 }
 
 impl<'a> Extension<'a> {
-    /// `None` if this connection has the base protocol only. The echo has to ask
-    /// this too, so that it always agrees with the loop.
+    /// `None` if this connection has the base protocol only. The echo asks this
+    /// too, so it always agrees with the loop.
     fn negotiated(self, admission: &Admission<'_>) -> Option<Option<&'a dyn flight::Player>> {
         match self {
             Self::On(player) if admission.local_player => Some(player),

@@ -3,9 +3,8 @@
 This extends the [app WebSocket protocol](README.md) so that a paired client, such
 as Home Assistant, can browse, watch and control the engine's private
 [local player](../../docs/local-player.md). It is a contract with offline tests.
-No engine echoes its header yet, so no client can use it; see
-[what is still missing](#what-the-player-cannot-provide-today). An engine can already
-contain parts of it.
+The [LAN service](../../engine/lan-service.md#player-controllers) echoes its header. See
+also [what is still missing](#what-the-player-cannot-provide-today).
 
 The [schema](local-player.schema.json) defines every message. The
 [examples](local-player.examples.json) hold valid and invalid frames for each.
@@ -644,9 +643,8 @@ exception for this extension:
 | [App transport](../../docs/ws-routing.md#select-exactly-one-route-per-app-and-engine) | An independent automation counts as a new decision |
 
 The exceptions apply only to a client and an engine that negotiated
-`Cassist-Local-Player: 1`. Every other client and extension keeps the rule itself. No
-engine echoes the header yet, so no client can use an exception today. The wording does
-not permit an engine to echo it: that needs
+`Cassist-Local-Player: 1`. Every other client and extension keeps the rule itself. An
+engine may echo it only with
 [everything the contract asks for](#what-the-player-cannot-provide-today).
 
 The [v1 API](../v1/README.md#bootstrap-and-authority) also lets any client save a mark
@@ -672,22 +670,21 @@ reconnecting.
 
 ## What the player cannot provide today
 
-The contract asks for these. All of them must be complete and work together before an
-engine may echo the header. Parts of some can exist earlier; the
-[LAN service](../../engine/lan-service.md) describes what it has:
+An engine may echo the header only if it has all of these, complete and working
+together:
 
-- **A connection to the player.** The player has an interface for other code in its own
-  process, with [change signals](#what-the-player-must-signal), track instances, folder
-  lists in playing order and [commands in order](#how-the-player-must-take-commands). The
-  LAN service can use it, but nothing gives it a player yet. The player must run inside the engine process that serves
-  the paired connection. Its private socket
+- **A connection to the player**, with [change signals](#what-the-player-must-signal),
+  track instances, folder lists in playing order and
+  [commands in order](#how-the-player-must-take-commands). The player must run inside the
+  engine process that serves the paired connection. Its private socket
   [must not be proxied](../../docs/local-player.md#decisions) to an app.
 - **Identifiers, pages, cursors and limits** for each controller.
-- **A way for the operator to give the local-player right.** The engine's authority
-  already knows the right.
-- **Four requests in progress** on one connection. The
-  [LAN service](../../engine/lan-service.md#native-app-wss) allows one today. Also the
-  rules for cancelled commands and for `stop`, and TCP keepalive.
+- **A way for the operator to give the local-player right.**
+- **Four requests in progress** on one connection, the rules for cancelled commands and
+  for `stop`, and TCP keepalive.
+
+An engine that has all of this but no configured player still echoes the header, and
+answers `not_found`.
 
 These gaps do not block the contract, but clients should know them:
 

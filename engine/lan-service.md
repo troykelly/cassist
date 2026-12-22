@@ -255,10 +255,7 @@ player watch with this same pairing: it may reconnect under the
 Separately, both peers use
 [kernel TCP keepalive](../api/app-wire/local-player.md#connections-and-vanished-clients)
 on every connection that negotiated that header, from the first one on and with or
-without a watch. Polling and application keepalives stay forbidden there too. This
-service does not echo that header yet, so no client may reconnect under this exception
-today. The service may turn on kernel keepalive for a socket as soon as its upgrade
-offers the header, even if it does not echo it. The
+without a watch. Polling and application keepalives stay forbidden there too. The
 control owner fences each binding;
 local revocation or binding replacement wakes and closes an affected socket.
 Controller monotonic expiry has a one-shot deadline. Existing authority
@@ -283,7 +280,7 @@ TLS record storage or kernel socket buffers.
 
 ### Player controllers
 
-Internal, and not negotiated yet. The engine keeps opaque identifiers for each
+The engine keeps opaque identifiers for each
 player controller in memory: at most 4,096 and 2 MiB of names for each of nine
 controllers, and 12 MiB for all, with an allowance of 400 bytes for each identifier.
 Four controllers with full tables need about that much. If it is not enough,
@@ -294,10 +291,11 @@ controller with a connection never loses its identifiers to another one.
 
 A socket whose upgrade offers exactly `Cassist-Local-Player: 1` gets TCP keepalive:
 a probe after 15 seconds without traffic, then every 5 seconds, and a failure
-after three. Linux also limits unacknowledged data to 30 seconds. The offer is not
-echoed, so a client must not use the extension. Other sockets are unchanged.
+after three. Linux also limits unacknowledged data to 30 seconds. If all
+of this could be set, the engine echoes the offer, also without a player and for a
+controller without the right. Other sockets are unchanged.
 
-On its socket, a player controller gets these answers:
+On a socket without that echo, a player controller gets these answers:
 
 | Request | Answer |
 | --- | --- |
@@ -310,12 +308,10 @@ On its socket, a player controller gets these answers:
 | A malformed request, or an invalid body of an enabled operation | `invalid_request` |
 
 The engine does not echo its offers of session watches or commands, because that
-would reveal whether sessions exist. The `localplayer` operations are known, but
-not negotiated yet, so every controller gets the same answer to them.
+would reveal whether sessions exist.
 
-The engine can already serve the extension, but does not negotiate it yet, so every
-socket still has one request at a time. Once negotiated, for any controller and
-whether or not the engine has a player:
+On a socket with that echo, for any controller and whether or not the engine has a
+player:
 
 - There are four places: one browse, one command, one `stop`, and one other request,
   which can be a second `stop`. More gets `rate_limited`.

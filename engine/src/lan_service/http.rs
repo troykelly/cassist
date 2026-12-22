@@ -529,6 +529,7 @@ pub(super) async fn serve<'a, S: Connection>(
                         admission.watch,
                         admission.commands,
                         admission.detail,
+                        state.local_player.echoes(&admission),
                     )
                     .await?;
                 Ok(Some(admission))

@@ -426,8 +426,8 @@ impl LocalService {
     ) -> Result<Self, PairingStartError> {
         let key = Zeroizing::new(key);
         let (identity, tls) = Identity::configure(address, origin, leaf, &key)?;
-        // The process that has the player gives it here, with the echo.
-        let state = open(identity, directory, ws::LocalPlayer::Off)?;
+        // The process that has the player will give it here.
+        let state = open(identity, directory, ws::LocalPlayer::On(None))?;
         let listener = TcpListener::bind(address)?;
         Self::listen_with_pairings(listener, state, tls)
     }

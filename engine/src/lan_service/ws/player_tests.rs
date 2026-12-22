@@ -1728,7 +1728,6 @@ fn too_many_player_watches_are_refused() {
     });
 }
 
-/// The echo to come must ask the same.
 #[test]
 fn one_value_of_the_service_decides_whether_the_extension_is_negotiated() {
     let (rig, _events) = Rig::new();
@@ -1742,9 +1741,11 @@ fn one_value_of_the_service_decides_whether_the_extension_is_negotiated() {
         let admission = rig.admission(offered);
         let extension = player.extension();
         assert_eq!(extension.negotiated(&admission).is_some(), negotiated);
+        assert_eq!(player.echoes(&admission), negotiated);
     }
-    // Until the echo, no service of today turns it on.
-    assert!(matches!(rig.service.state.local_player, LocalPlayer::Off));
+    // An engine without a player says that it knows the extension.
+    let state = &rig.service.state;
+    assert!(matches!(state.local_player, LocalPlayer::On(None)));
 }
 
 /// The player loop gives such a controller nothing but its own operations.
