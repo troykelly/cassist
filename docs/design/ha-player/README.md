@@ -7,8 +7,8 @@ not captures of Home Assistant. All names, addresses and titles are invented.
 It rests on the [local player](../../local-player.md) and on the local player
 contract, `api/app-wire/local-player.md`, read at commit `46c4232` of the branch
 `ship/cassist/player-contract`. Two reviews of the first version (`fc4f528`)
-asked for changes. See [review points](#review-points). No reviewer has approved this
-design yet.
+asked for changes. In the second round the usability review passed, and the visual review
+left one point, which has not been looked at again yet. See [review points](#review-points).
 
 ## Boards
 
@@ -59,8 +59,14 @@ and an installed Chromium, and downloads nothing.
 - An error that proves nothing was sent says so. After the code may have been sent,
   Home Assistant never sends it again. It says what to remove on the player instead.
 - "Not the expected player" has no way to continue anyway.
-- Closing the window can leave a pairing behind. A repair then says what to check. It
-  also stays after a restart, so its time must be saved before the code is sent.
+- Closing the window can leave a pairing behind. A repair then says what to check. It must
+  also appear after a restart, so Home Assistant saves a mark before it sends the code.
+  The repair can be much newer than the pairing, so the text never uses its age.
+- An uncertain pairing has two texts: one for adding the player, and one that leads back
+  to Reconfigure when a player that is already set up is paired again.
+- A view-only player offers no buttons, so Home Assistant itself refuses most actions with
+  its own words. Our text appears only if the right changes at that moment. It leads to
+  Reconfigure, which keeps the entity.
 - Pairing again keeps the entity, its history and its automations. This needs a lasting
   identity for the player. The fingerprint of its key serves, so a player that was set
   up from the start again counts as a new one.
@@ -68,8 +74,7 @@ and an installed Chromium, and downloads nothing.
   compares the saved end date with its clock. It never says who ended the access, because
   it cannot know. Both texts lead to the same fix, and say how to stop the music.
 - Texts contain no dates or times, because Home Assistant does not write them in the
-  reader's own format there. The exact end is in the entity Approval ends, and beside a
-  repair Home Assistant shows how long ago it appeared.
+  reader's own format there. The exact end is in the entity Approval ends.
 
 **Entities**
 
@@ -186,6 +191,15 @@ again, so the wrong pairing cannot be removed if the list changes in between. Th
 gaps. Only a reset, or going back to an old backup, can use old IDs again. The texts say
 "ID" and not "code", so that nobody mixes it up with the one-time code.
 
+**The address must be one that Home Assistant can really reach.** It must match the address
+in the code, so nobody can correct it by hand later. A computer can have several addresses,
+and some work only on the computer itself. So `player pair` must print the right one, or
+let the owner choose it before it makes the code.
+
+`failed_program` means that `ffmpeg` or `aplay` could not be started. Installing them helps
+if they are missing, which is the usual cause. If they are installed, the player's own log
+or installer must tell more. Home Assistant cannot.
+
 The code contains no `retryNonce`. Home Assistant makes that itself and keeps it private.
 
 ## What Home Assistant decides
@@ -200,9 +214,12 @@ The code contains no `retryNonce`. Home Assistant makes that itself and keeps it
   | --- | --- |
   | White on blue `#009ac7`: card and buttons. The same blue on white: Close | 3.26:1 |
   | White on the grey card of an unavailable player | 4.12:1 |
-  | Red error text in the trace of an automation, light theme | 4.11:1 |
+  | Pause and Play sign in the opened player, light theme | 2.85:1 |
+  | Red error text in the trace of an automation, light and dark theme | 4.29:1 and 3.97:1 |
+  | Red sign in an error box, light and dark theme | about 3.7:1 and 3.6:1 |
   | The word Warning in the header of a repair, light theme | 1.96:1 |
 
+- Help: there is no such button in windows opened from Repairs.
 - Field errors: a red box above the field. The field itself keeps its colours.
 - The words Idle, Unavailable, Close, "No items", "Media browsing error" and
   "Authentication expired for ...".
@@ -227,11 +244,14 @@ that it pins, on 22 December 2026. No Home Assistant was run. Read them again wh
 `render.mjs` checks each board for text that overflows or leaves its panel, for text
 contrast of at least 4.5:1, icon contrast of at least 3:1, icon buttons and list rows of
 at least 48 px outside the card, empty icons and requests to the network. It lists Home
-Assistant's own colour pairs apart, because the design cannot change them. The large text
+Assistant's own colour pairs apart, for text and icons, because the design cannot change
+them. It also finds commands that break across lines. The large text
 board enlarges type and is not a test of a real browser at 200%. A real build still needs
 tests with a screen reader, a keyboard, real fonts, and Home Assistant itself.
 
 ## Review points
+
+The second round gave 8.5 of 10 twice. One point was left, U11, and is fixed here.
 
 Both reviews gave the first version 6.5 of 10 and failed it.
 
@@ -281,7 +301,7 @@ For translators:
 | Key | English text | Note |
 | --- | --- | --- |
 | `config.step.user.title` | Pair with a Cassist player |  |
-| `config.step.user.description` | Open a terminal on the computer that plays the music and run `{pair_command}`. It shows an address and a code. The code works once, for 5 minutes.<br><br>On a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.<br><br>People who use this Home Assistant will see the names of folders and files in the player's library. | The words in `{…_command}` are commands. Never translate them. |
+| `config.step.user.description` | Open a terminal on the computer that plays the music and run:<br><br>`{pair_command}`<br><br>It shows an address and a code. The code works once, for 5 minutes.<br><br>On a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.<br><br>People who use this Home Assistant will see the names of folders and files in the player's library. | The words in `{…_command}` are commands. Never translate them. Keep each one on its own line. |
 | `config.step.user.data.address` | Address |  |
 | `config.step.user.data.code` | One-time code |  |
 | `config.step.user.data_description.address` | Copy it from the player, for example {example_address}. | {example_address} is an example address. |
@@ -291,21 +311,21 @@ For translators:
 | `config.step.connect.description` | Pairing worked, but Home Assistant could not open the player. Check that the music computer is on and the player is running. Then select **Try again**. |  |
 | `config.step.connect.submit` | Try again | Button. Use the same words in the description. |
 | `config.step.reauth_expired.title` | Approval has ended |  |
-| `config.step.reauth_expired.description` | The approval for {name} has ended. To use the player again, open a terminal on the music computer and run `{pair_command}`. Enter the new code here.<br><br>To stop the music without pairing, run `{stop_command}` there. |  |
+| `config.step.reauth_expired.description` | The approval for {name} has ended. To use the player again, open a terminal on the music computer and run:<br><br>`{pair_command}`<br><br>Enter the new code here.<br><br>On a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.<br><br>To stop the music without pairing, run this there:<br><br>`{stop_command}` |  |
 | `config.step.reauth_expired.data.address` | Same as `config.step.user.data.address` |  |
 | `config.step.reauth_expired.data.code` | Same as `config.step.user.data.code` |  |
 | `config.step.reauth_expired.data_description.address` | Same as `config.step.user.data_description.address` |  |
 | `config.step.reauth_expired.data_description.code` | Same as `config.step.user.data_description.code` |  |
 | `config.step.reauth_expired.submit` | Pair again |  |
 | `config.step.reauth_removed.title` | The player refused access |  |
-| `config.step.reauth_removed.description` | {name} no longer accepts this Home Assistant. Its pairing may have been removed or reset. To use the player again, open a terminal on the music computer and run `{pair_command}`. Enter the new code here.<br><br>To stop the music without pairing, run `{stop_command}` there. | “May” matters: Home Assistant does not know why access was refused. |
+| `config.step.reauth_removed.description` | {name} no longer accepts this Home Assistant. Its pairing may have been removed or reset. To use the player again, open a terminal on the music computer and run:<br><br>`{pair_command}`<br><br>Enter the new code here.<br><br>On a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.<br><br>To stop the music without pairing, run this there:<br><br>`{stop_command}` | “May” matters: Home Assistant does not know why access was refused. |
 | `config.step.reauth_removed.data.address` | Same as `config.step.user.data.address` |  |
 | `config.step.reauth_removed.data.code` | Same as `config.step.user.data.code` |  |
 | `config.step.reauth_removed.data_description.address` | Same as `config.step.user.data_description.address` |  |
 | `config.step.reauth_removed.data_description.code` | Same as `config.step.user.data_description.code` |  |
 | `config.step.reauth_removed.submit` | Same as `config.step.reauth_expired.submit` |  |
 | `config.step.reconfigure.title` | Pair again |  |
-| `config.step.reconfigure.description` | Pair {name} again to renew its approval or change its address. To start, open a terminal on the music computer and run `{pair_command}`. Enter the new code here. |  |
+| `config.step.reconfigure.description` | Pair {name} again to renew its approval or change its address. To start, open a terminal on the music computer and run:<br><br>`{pair_command}`<br><br>Enter the new code here. If the player moved, replace the address too.<br><br>On a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there. |  |
 | `config.step.reconfigure.data.address` | Same as `config.step.user.data.address` |  |
 | `config.step.reconfigure.data.code` | Same as `config.step.user.data.code` |  |
 | `config.step.reconfigure.data_description.address` | Same as `config.step.user.data_description.address` |  |
@@ -319,17 +339,18 @@ For translators:
 | `config.error.not_confirmed` | Could not confirm that this is your player, so nothing was sent to it. Check the address, and the date and time on both devices. | Do not add “trust” or “ignore”. There is no such choice. Plain text only: Home Assistant shows stars and code marks as they are. |
 | `config.error.other_player` | This code is from a different player. If you set up the player again from the start, remove it from Home Assistant and add it as new. | Plain text only: Home Assistant shows stars and code marks as they are. |
 | `config.error.still_closed` | Still no answer. Check the music computer, then try again. | Plain text only: Home Assistant shows stars and code marks as they are. |
-| `config.error.address_mismatch` | This address does not belong to the code. Copy both from the player again. | Plain text only: Home Assistant shows stars and code marks as they are. The code contains the address too. The two differ. |
+| `config.error.address_mismatch` | This address does not belong to the code. The code was not used. Copy both from the player again. | Plain text only: Home Assistant shows stars and code marks as they are. The code contains the address too. The two differ. |
 | `config.abort.already_configured` | This player is already set up as {name}. The code was not used. To pair it again, go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reconfigure**. | The bold path uses Home Assistant menu names. Use its official translation. |
-| `config.abort.pairing_uncertain` | The player's answer was lost, so pairing may have worked or not. On the music computer:<br><br>1. Run `{paired_command}` to see the pairings, newest first.<br>2. If the first one was made just now, remove it with `{unpair_command}` and its ID from the list.<br>3. Run `{pair_command}` to get a new code, then start again here. | Keep the numbered lines. The ID is a number, for example 3. Do not call it “code”: that word is for the one-time code. |
-| `config.abort.no_player` | Pairing worked, but it gives no access to a music player. On the music computer, find this pairing with `{paired_command}` and remove it with `{unpair_command}` and its ID from the list. Then run `{pair_command}` and start again. |  |
+| `config.abort.pairing_uncertain` | The player's answer was lost, so pairing may have worked or not. On the music computer:<br><br>1. Run this to see the pairings, newest first:<br>   `{paired_command}`<br>2. If the first one was made just now, remove it with its ID from the list. For ID 3, run:<br>   `{unpair_command} 3`<br>3. Run this to get a new code:<br>   `{pair_command}`<br>   Then add Cassist again. | Keep the numbered lines and the line breaks. The ID is a number, 3 is an example. Do not call it “code”: that word is for the one-time code. |
+| `config.abort.no_player` | Pairing worked, but it gives no access to a music player. On the music computer:<br><br>1. Run this to see the pairings, newest first:<br>   `{paired_command}`<br>2. Remove the newest one with its ID from the list. For ID 3, run:<br>   `{unpair_command} 3`<br>3. Run this to get a new code:<br>   `{pair_command}`<br>   Then add Cassist again. | As for pairing_uncertain. |
 | `config.abort.update_needed` | Pairing worked, but this version of Cassist is too old to use with Home Assistant. Update Cassist on the music computer, then pair again. |  |
 | `config.abort.reauth_successful` | Paired again. The player's page in Home Assistant shows when the new approval ends. |  |
 | `config.abort.reconfigure_successful` | Same as `config.abort.reauth_successful` |  |
-| `config.create_entry.default` | Paired. Approval usually lasts 30 days. The player's page shows when it ends, and Home Assistant reminds you 7 days before. |  |
+| `config.abort.pairing_uncertain_again` | The player's answer was lost, so pairing may have worked or not. On the music computer:<br><br>1. Run this to see the pairings, newest first:<br>   `{paired_command}`<br>2. If the first one was made just now, remove it with its ID from the list. For ID 3, run:<br>   `{unpair_command} 3`<br>3. Run this to get a new code:<br>   `{pair_command}`<br>   Then go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reconfigure**. | Used when a player that is already set up is paired again. The bold path uses Home Assistant menu names. |
+| `config.create_entry.default` | Paired. Approval usually lasts 30 days. The player's page in Home Assistant shows when it ends, and you get a reminder 7 days before. |  |
 | `issues.approval_ending.title` | Approval for {name} ends soon |  |
 | `issues.approval_ending.fix_flow.step.confirm.title` | Renew the approval |  |
-| `issues.approval_ending.fix_flow.step.confirm.description` | The approval for {name} ends in 7 days or less. The player's page shows the exact day.<br><br>After that, Home Assistant cannot show or control the player. Music that is playing does not stop.<br><br>To renew the approval, pair again with a new code. |  |
+| `issues.approval_ending.fix_flow.step.confirm.description` | The approval for {name} ends in 7 days or less. The player's page in Home Assistant shows the exact day.<br><br>After that, Home Assistant cannot show or control the player. Music that is playing does not stop.<br><br>To renew the approval, pair again with a new code. |  |
 | `issues.approval_ending.fix_flow.step.confirm.submit` | Pair again | Button. Opens the pairing form. |
 | `issues.approval_ending.fix_flow.abort.pair_again` | Enter the new code in the next window. |  |
 | `issues.not_confirmed.title` | Cannot confirm that {name} is your player |  |
@@ -340,7 +361,7 @@ For translators:
 | `issues.not_confirmed.fix_flow.error.no_answer` | No answer from the saved address. Check that the music computer is on and the player is running. |  |
 | `issues.pairing_uncertain.title` | A Cassist pairing may be left on the player |  |
 | `issues.pairing_uncertain.fix_flow.step.confirm.title` | Check for a leftover pairing |  |
-| `issues.pairing_uncertain.fix_flow.step.confirm.description` | Setting up a player was not finished, so the player may have a pairing that nobody uses.<br><br>1. On the music computer, run `{paired_command}`.<br>2. If a pairing was made when this repair appeared, remove it with `{unpair_command}` and its ID from the list.<br>3. Select **Done**.<br><br>To set up the player, add Cassist again with a new code. | Home Assistant shows beside the repair how long ago it appeared. |
+| `issues.pairing_uncertain.fix_flow.step.confirm.description` | Setting up a player was not finished, so the player may have a pairing that nobody uses. On the music computer:<br><br>1. Run this to see the pairings, newest first:<br>   `{paired_command}`<br>2. If a pairing was made when you tried to set up the player, remove it with its ID from the list. For ID 3, run:<br>   `{unpair_command} 3`<br>3. When it is removed, or if there is none, select **Done**.<br><br>To set up the player, add Cassist again with a new code. | Do not say when the repair appeared: after a restart it can be much newer than the pairing. The ID is a number, 3 is an example. |
 | `issues.pairing_uncertain.fix_flow.step.confirm.submit` | Done | Button. Means “I have checked”. |
 | `issues.update_needed.title` | {name} needs an update |  |
 | `issues.update_needed.description` | This version of Cassist is too old to use with Home Assistant. Update Cassist on the music computer. Then go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reload**. |  |
@@ -367,43 +388,43 @@ For translators:
 | `entity.sensor.status.state.reconnecting` | No connection. Check that the player is on | At most two lines on a phone, about 45 characters. First what is wrong, then what to do. |
 | `entity.sensor.status.state.pair_again` | No access. Pair again | At most two lines on a phone, about 45 characters. First what is wrong, then what to do. |
 | `entity.sensor.status.state.not_confirmed` | Not connected. See Repairs | At most two lines on a phone, about 45 characters. First what is wrong, then what to do. |
-| `entity.sensor.status.state.update_needed` | Too old. Update Cassist on the player | At most two lines on a phone, about 45 characters. First what is wrong, then what to do. |
+| `entity.sensor.status.state.update_needed` | Too old. Update Cassist on the music computer | At most two lines on a phone, about 45 characters. First what is wrong, then what to do. |
 | `entity.sensor.status.state.failed_missing` | File is gone. Choose another | At most two lines on a phone, about 45 characters. First what is wrong, then what to do. |
 | `entity.sensor.status.state.failed_no_permission` | File may not be read. Change its permissions | At most two lines on a phone, about 45 characters. First what is wrong, then what to do. |
 | `entity.sensor.status.state.failed_not_playable` | Not a playable file. Choose another | At most two lines on a phone, about 45 characters. First what is wrong, then what to do. |
 | `entity.sensor.status.state.failed_damaged` | File could not be played. Choose another | At most two lines on a phone, about 45 characters. First what is wrong, then what to do. |
 | `entity.sensor.status.state.failed_storage` | Cannot read the music. Check the disk | At most two lines on a phone, about 45 characters. First what is wrong, then what to do. |
-| `entity.sensor.status.state.failed_program` | Program missing. Check the Cassist setup | At most two lines on a phone, about 45 characters. First what is wrong, then what to do. |
+| `entity.sensor.status.state.failed_program` | ffmpeg or aplay did not start. Install both | At most two lines on a phone, about 45 characters. First what is wrong, then what to do. ffmpeg and aplay are names of programs. |
 | `entity.sensor.status.state.failed_output` | No sound output. Check the speaker | At most two lines on a phone, about 45 characters. First what is wrong, then what to do. |
 | `entity.sensor.status.state.failed_system` | System too old. Update the music computer | At most two lines on a phone, about 45 characters. First what is wrong, then what to do. |
 | `entity.sensor.status.state.failed_unexpected` | Unexpected problem. Choose music again | At most two lines on a phone, about 45 characters. First what is wrong, then what to do. |
 | `entity.sensor.approval_ends.name` | Approval ends | Label in front of a date. |
-| `exceptions.command_unconfirmed.message` | The player did not confirm in time. The command may still take effect. Check what is playing before you try again. | “May” matters: nobody knows whether it worked. “Browse media” is a Home Assistant button. Use its official translation. |
-| `exceptions.automation_refused.message` | Not done. The player did not confirm an earlier command, so automations are refused for now. This usually ends a minute after the player answers again. Run this one again then, or use the player's buttons. | Do not promise that it will run later. “Browse media” is a Home Assistant button. Use its official translation. In the trace of an automation, Home Assistant always shows this one in English. |
-| `exceptions.still_checking.message` | Not done. Home Assistant is checking what the player is doing. Try again in a moment. Stop works now. | “Browse media” is a Home Assistant button. Use its official translation. |
-| `exceptions.command_busy.message` | Not done. The player is busy with an earlier command. Try again in a moment. | “Browse media” is a Home Assistant button. Use its official translation. |
-| `exceptions.too_slow.message` | Not done. The player took too long. Try again. | “Browse media” is a Home Assistant button. Use its official translation. |
-| `exceptions.stopped_first.message` | Not started, because the player was told to stop. | “Browse media” is a Home Assistant button. Use its official translation. |
-| `exceptions.player_closed.message` | Not done. The player is not ready. Check that the music computer is on and the player is running. | “Browse media” is a Home Assistant button. Use its official translation. |
-| `exceptions.view_only.message` | Not done. This pairing is view only. To control the player, remove the pairing on the music computer, then pair again without {view_only_option}. | “Browse media” is a Home Assistant button. Use its official translation. {view_only_option} is part of a command, --view-only. Never translate it. |
+| `exceptions.command_unconfirmed.message` | The player did not confirm in time. The command may still take effect. Check what is playing before you try again. | “May” matters: nobody knows whether it worked. |
+| `exceptions.automation_refused.message` | Not done. The player did not confirm an earlier command, so automations are refused for now. This usually ends a minute after the player answers again. Run this one again then, or use the player's buttons. | Do not promise that it will run later. In the trace of an automation, Home Assistant always shows this one in English. |
+| `exceptions.still_checking.message` | Not done. Home Assistant is checking what the player is doing. Try again in a moment. Stop works now. |  |
+| `exceptions.command_busy.message` | Not done. The player is busy with an earlier command. Try again in a moment. |  |
+| `exceptions.too_slow.message` | Not done. The player took too long. Try again. |  |
+| `exceptions.stopped_first.message` | Not started, because the player was told to stop. |  |
+| `exceptions.player_closed.message` | Not done. The player is not ready. Check that the music computer is on and the player is running. |  |
+| `exceptions.view_only.message` | Not done. This pairing is view only. To get control, run {pair_command} on the music computer. Then go to Settings > Devices & services > Cassist, open the three dots next to the player, select Reconfigure and enter the new code. | {pair_command} is a command. Never translate it. The path uses Home Assistant menu names. Use its official translation. |
 | `exceptions.nothing_playing.message` | Nothing is playing. Choose music with Browse media. | “Browse media” is a Home Assistant button. Use its official translation. |
-| `exceptions.track_changed.message` | The track changed before you moved to a new position. Nothing was changed. | “Browse media” is a Home Assistant button. Use its official translation. |
-| `exceptions.position_refused.message` | The player cannot move to this position. Nothing was changed. | “Browse media” is a Home Assistant button. Use its official translation. |
+| `exceptions.track_changed.message` | The track changed before you moved to a new position. Nothing was changed. |  |
+| `exceptions.position_refused.message` | The player cannot move to this position. Nothing was changed. |  |
 | `exceptions.item_gone.message` | This file or folder is no longer there, or the list is old. Open Browse media again and choose it there. | “Browse media” is a Home Assistant button. Use its official translation. |
-| `exceptions.no_permission.message` | The player may not read this file or folder. Change its permissions on the player. | “Browse media” is a Home Assistant button. Use its official translation. |
-| `exceptions.not_playable.message` | The player cannot play this file. Choose another one. | “Browse media” is a Home Assistant button. Use its official translation. |
-| `exceptions.folder_without_music.message` | This folder has no music files of its own. Open a folder inside it. | “Browse media” is a Home Assistant button. Use its official translation. |
-| `exceptions.storage_busy.message` | Not started. The player is busy reading files. Try again in a moment. | “Browse media” is a Home Assistant button. Use its official translation. |
-| `exceptions.storage_failed.message` | The player could not read its music. Check its disk or network storage. | “Browse media” is a Home Assistant button. Use its official translation. |
-| `exceptions.system_too_old.message` | The player's operating system is too old to open music files. Update it. | “Browse media” is a Home Assistant button. Use its official translation. |
+| `exceptions.no_permission.message` | The player may not read this file or folder. Change its permissions on the music computer. |  |
+| `exceptions.not_playable.message` | The player cannot play this file. Choose another one. |  |
+| `exceptions.folder_without_music.message` | This folder has no music files of its own. Open a folder inside it. |  |
+| `exceptions.storage_busy.message` | Not started. The player is busy reading files. Try again in a moment. |  |
+| `exceptions.storage_failed.message` | The player could not read its music. Check its disk or network storage. |  |
+| `exceptions.system_too_old.message` | The player's operating system is too old to open music files. Update it. |  |
 | `exceptions.only_own_music.message` | This player plays only its own files. Choose music with Browse media. | “Browse media” is a Home Assistant button. Use its official translation. |
-| `exceptions.folder_cut.message` | The player lists at most 1,024 items of a folder. To see the rest, move some files to other folders. | Write 1,024 as your language does. “Browse media” is a Home Assistant button. Use its official translation. |
+| `exceptions.folder_cut.message` | The player lists at most 1,024 items of a folder. To see the rest, move some files to other folders. | Write 1,024 as your language does. |
 | `exceptions.browse_gone.message` | This folder is no longer there, or the list is old. Open Browse media again. | Home Assistant always shows this one in English. “Browse media” is a Home Assistant button. Use its official translation. |
-| `exceptions.browse_expired.message` | The list became too old while it was loading. Open the folder again. | Home Assistant always shows this one in English. “Browse media” is a Home Assistant button. Use its official translation. |
-| `exceptions.browse_busy.message` | The player is busy with another list. Try again in a moment. | Home Assistant always shows this one in English. “Browse media” is a Home Assistant button. Use its official translation. |
-| `exceptions.browse_slow.message` | The folder took too long to open. Check the player's disk or network storage, then try again. | Home Assistant always shows this one in English. “Browse media” is a Home Assistant button. Use its official translation. |
-| `exceptions.browse_closed.message` | The player cannot show its music now. Check that the music computer is on, the player is running and its disk can be read. | Home Assistant always shows this one in English. “Browse media” is a Home Assistant button. Use its official translation. |
-| `exceptions.automation_cannot_choose.message` | An automation cannot start chosen music yet, because the player forgets its list when it restarts. Choose music with Browse media. | “Browse media” is a Home Assistant button. Use its official translation. In the trace of an automation, Home Assistant always shows this one in English. |
+| `exceptions.browse_expired.message` | The list became too old while it was loading. Open the folder again. | Home Assistant always shows this one in English. |
+| `exceptions.browse_busy.message` | The player is busy with another list. Try again in a moment. | Home Assistant always shows this one in English. |
+| `exceptions.browse_slow.message` | The folder took too long to open. Check the player's disk or network storage, then try again. | Home Assistant always shows this one in English. |
+| `exceptions.browse_closed.message` | The player cannot show its music now. Check that the music computer is on, the player is running and its disk can be read. | Home Assistant always shows this one in English. |
+| `exceptions.automation_cannot_choose.message` | An automation cannot start chosen music yet, because the player forgets its list when it restarts. Choose music with Browse media. | In the trace of an automation, Home Assistant always shows this one in English. “Browse media” is a Home Assistant button. Use its official translation. |
 | `common.library_root` | Music on this player | Title of the top folder. |
 | `common.folder_cut` | Not everything is shown. Folder too long. | First line of a folder list. Keep it under 45 characters. |
 <!-- /strings -->

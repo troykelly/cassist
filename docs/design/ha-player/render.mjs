@@ -42,10 +42,11 @@ function check() {
     const s = getComputedStyle(e), r = e.getBoundingClientRect(), own = [...e.childNodes].some(n => n.nodeType === 3 && n.data.trim());
     if (own || e.matches('svg')) {
       const a = lum(rgb(s.color).c), b = lum(bg(e)), k = (Math.max(a, b) + .05) / (Math.min(a, b) + .05);
-      if (e.closest('.mc,.bt,.wn,.te,.al .i,.sp,.rp .lg')) { if (own) host[`${s.color} on rgb(${bg(e).join(', ')})`] = +k.toFixed(2); continue; } // Home Assistant's own colour pairs: reported, not judged
+      if (e.closest('.mc,.bt,.wn,.te,.al .i,.sp,.rp .lg')) { host[`${own ? 'text' : 'icon'} ${s.color} on rgb(${bg(e).join(', ')})`] = +k.toFixed(2); continue; } // Home Assistant's own colour pairs: reported, not judged
       if (own) low = Math.min(low, k); if (k < (own ? 4.5 : 3)) out.push(`contrast ${k.toFixed(2)}: ${(e.textContent || e.parentElement.ariaLabel || 'icon').trim().slice(0, 50)}`);
     }
     if (e.matches('svg') && !(e.querySelector('path').getBBox().height > 0)) out.push(`empty icon in ${e.parentElement.className}`);
+    if (e.matches('code') && !e.closest('.big2') && e.getClientRects().length > 1) out.push(`broken command: ${e.textContent}`);
     if (e.closest('svg')) continue;
     if (e.scrollWidth > e.clientWidth + 1 && e.clientWidth && s.display !== 'inline' && !e.matches('.ti,.tt,.fd .v') && !e.querySelector('.ti,.tt,.fd .v')) out.push(`overflow: ${e.className || e.tagName} ${e.textContent.trim().slice(0, 40)}`);
     const box = e.closest('.s'); if (box && box !== e) { const q = box.getBoundingClientRect(); if (r.width && (r.right > q.right + 1 || r.left < q.left - 1 || r.bottom > q.bottom + 1)) out.push(`outside panel: ${e.className || e.tagName}`); }
