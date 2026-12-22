@@ -221,7 +221,7 @@ class Listener(unittest.TestCase):
             other.listen()
         rows = [line.split() for line in Path('/proc/net/unix').read_text().splitlines()[1:]]
         # Flag 10000: it listens. Other kinds, such as the log's, are not connected to.
-        paths = sorted({row[7] for row in rows 
+        paths = sorted({row[7] for row in rows
                         if len(row) == 8 and row[3] == '00010000' and row[7].startswith('/run/')})
         own = f'{RUN}/'
         found['in the runtime folder'] = [path for path in paths if path.startswith(own)
