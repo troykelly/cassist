@@ -273,3 +273,16 @@ test('a deadline that passes before the owner is asked is reported, not a discon
   await f.read(client,2); await f.reply(server,1);
   assert.equal(client.sent.at(-1).type,'result');
 });
+
+test('an expired read is not reported to an app whose grant is not current', async () => {
+  for (const stale of [{lease:lease(1,'withdrawn')},{lease:b.lease},{authority:b.authority}]) {
+    const f=fixture(); assert.equal(f.apply(1,e,[a,b]),'applied');
+    const server=await f.open('engine',e), client=await f.open('app',a);
+    await f.read(client,1,undefined,1);
+    // Route, engine lease and expiry still match: only the owner can refuse.
+    client.attachment={...client.attachment,...stale};
+    f.clock.mono+=1;
+    await f.reply(server,1);
+    assert.deepEqual([client.sent.length,client.closed,server.closed],[1,true,undefined]);
+  }
+});

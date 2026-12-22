@@ -5,6 +5,8 @@ import { encodeEngineRead, decodeEngineResult, ENGINE_FRAME_LIMIT } from './engi
 const MAX_CLIENTS = 16;
 const MAX_PENDING = 1;
 const MAX_SHARD_PENDING = 64;
+// One app's equal share of the shard's unsettled authority calls.
+const MAX_APP_CALLS = MAX_SHARD_PENDING / MAX_CLIENTS;
 const MAX_TIMEOUT_MS = 5000;
 const APP_LIMIT = 8192;
 const ENGINE_LIMIT = 69632;
@@ -45,9 +47,10 @@ export class BrowseRelay {
     } catch { return null; }
   }
 
-  async #withAuthority(input, release) {
-    if (this.#authorityCalls >= MAX_SHARD_PENDING) return undefined;
+  async #withAuthority(input, release, s) {
+    if (this.#authorityCalls >= MAX_SHARD_PENDING || s?.calls >= MAX_APP_CALLS) return undefined;
     this.#authorityCalls++;
+    if (s) s.calls++;
     let active = true;
     try {
       return await this.#deps.withAuthority(input, accept => {
@@ -58,6 +61,7 @@ export class BrowseRelay {
     } finally {
       active = false;
       this.#authorityCalls--;
+      if (s) s.calls--;
     }
   }
 
@@ -116,6 +120,10 @@ export class BrowseRelay {
     return false;
   }
 
+  #adopt(socket, attachment) {
+    this.#sockets.set(socket, { attachment, busy: undefined, calls: 0, notices: new Set() });
+  }
+
   #forget(socket) {
     this.#sockets.delete(socket);
     if (this.#engine === socket) {
@@ -137,29 +145,37 @@ export class BrowseRelay {
     let late;
     for (const [id, p] of this.#pending) {
       if (now < p.deadline) continue;
+      const s = this.#sockets.get(p.app);
+      if (s) { s.notices.add(p); (late ??= []).push(p); }
       this.#remove(id);
-      (late ??= []).push(p);
     }
     return late;
   }
 
-  // With a synchronous owner every reply is sent before this returns.
+  // With a synchronous owner every reply is sent before this returns. Never
+  // rejects; await it so that the event outlasts the notice.
   #expire(late) { return Promise.all(late.map((p) => this.#timeout(p))); }
 
   async #timeout(p) {
     const s = this.#sockets.get(p.app);
-    if (p.cancelled || !s) return;
-    let done = false;
+    if (!s) return;
+    s.notices.add(p);
+    let done = p.cancelled;
     try {
-      const a = this.#attachment(p.app), b = this.#attachment(p.engine);
-      done = !!a && !!b && boundApp(a, b) && await this.#withAuthority(
+      const a = !done && this.#attachment(p.app), b = a && this.#attachment(p.engine);
+      if (b && boundApp(a, b)) done = await this.#withAuthority(
         { stage: 'error', peer: a, engine: b, op: p.op, deadline: p.deadline }, () => {
-          if (this.#sockets.get(p.app) !== s) return true;
+          if (p.cancelled || this.#sockets.get(p.app) !== s) return true;
           if (this.#engine !== p.engine) return false;
           const wall = this.#deps.wallClock();
-          return a.expires > wall && b.expires > wall && this.#sendError(p.app, p.appId, 'deadline_exceeded');
-        });
-    } catch { /* this app alone could not be told */ }
+          if (a.expires <= wall || b.expires <= wall) return false;
+          s.notices.delete(p);
+          this.#idle(p.app, s);
+          return this.#sendError(p.app, p.appId, 'deadline_exceeded');
+        }, s);
+      s.notices.delete(p);
+      if (done) this.#idle(p.app, s);
+    } catch { done = false; /* this app alone could not be told */ }
     if (!done && this.#sockets.get(p.app) === s) this.#close(p.app);
   }
 
@@ -168,19 +184,27 @@ export class BrowseRelay {
     if (!p) return;
     this.#pending.delete(id);
     const s = this.#sockets.get(p.app);
-    // A newer request of this app being admitted owns the marker until it ends.
-    if (!s || s.busy) return;
+    if (!s) return;
     try { this.#idle(p.app, s); }
     catch { this.#close(p.app); }
   }
 
-  // Clear the recovery marker unless this app still has a read outstanding.
+  // Clear the recovery marker once this app has no request in admission, no
+  // expiry notice still to be sent and no read outstanding.
   #idle(socket, s) {
-    if (!s.attachment.pending) return;
+    if (!s.attachment.pending || s.busy || s.notices.size || this.#sockets.get(socket) !== s) return;
     for (const p of this.#pending.values()) if (p.app === socket) return;
     const update = { ...s.attachment, pending: false };
     socket.serializeAttachment(update);
     s.attachment = update;
+  }
+
+  // Admission of one request ends when its outcome is decided, not when the
+  // owner's promise settles: by then the app may have its answer already and
+  // have sent its next request, whose own turn must not be ended here.
+  #admitted(socket, s, turn) {
+    if (s.busy === turn) s.busy = undefined;
+    this.#idle(socket, s);
   }
 
   #init() {
@@ -211,7 +235,7 @@ export class BrowseRelay {
       }
       e = candidate;
       this.#engine = socket;
-      this.#sockets.set(this.#engine, { attachment: e, busy: false });
+      this.#adopt(this.#engine, e);
     }
     if (this.#engine) this.#canUseEngine(this.#engine);
     let recovered = 0;
@@ -224,7 +248,7 @@ export class BrowseRelay {
       else {
         recovered++;
         if (a.lease) leases.add(a.lease);
-        this.#sockets.set(socket, { attachment: a, busy: false });
+        this.#adopt(socket, a);
       }
     }
   }
@@ -285,7 +309,7 @@ export class BrowseRelay {
         try {
           this.#ctx.acceptWebSocket(server, [a.leg]);
           server.serializeAttachment(a);
-          this.#sockets.set(server, { attachment: a, busy: false });
+          this.#adopt(server, a);
           if (a.leg === 'engine') this.#engine = server;
           else {
             const hello = encodeHello(a, MAX_PENDING);
@@ -306,8 +330,8 @@ export class BrowseRelay {
     const start = this.#deps.monotonicClock();
     const late = this.#prune(start);
     const told = late && this.#expire(late);
-    await this.#message(socket, message, start);
-    if (told) await told;
+    try { await this.#message(socket, message, start); }
+    finally { if (told) await told; }
   }
 
   async #message(socket, message, start) {
@@ -332,21 +356,24 @@ export class BrowseRelay {
       } catch { this.#close(socket); }
       return;
     }
-    s.busy = true;
+    const turn = s.busy = { cancelling: undefined, told: undefined };
     try {
-      await this.#app(socket, a, s, message, start);
+      await this.#app(socket, a, s, turn, message, start);
+      this.#admitted(socket, s, turn);
     } catch { this.#close(socket); }
-    finally { s.busy = false; s.cancelling = undefined; }
+    // Other apps' notices never hold up this app, only this event.
+    if (turn.told) await turn.told;
   }
 
   #cancel(socket, s, appId) {
-    if (s.busy && s.attachment.high === appId) s.cancelling = appId;
+    if (s.busy && s.attachment.high === appId) s.busy.cancelling = appId;
+    for (const p of s.notices) if (p.appId === appId) p.cancelled = true;
     for (const p of this.#pending.values()) {
       if (p.app === socket && p.appId === appId) { p.cancelled = true; break; }
     }
   }
 
-  async #app(socket, a, s, message, start) {
+  async #app(socket, a, s, turn, message, start) {
     const d = this.#deps;
     // The approved closed protocol implementation is a mandatory adapter.
     // This slice is limited to capabilities (no catalogue or asset forwarding).
@@ -367,22 +394,15 @@ export class BrowseRelay {
     if (!b || !boundApp(a, b)) { this.#close(socket); return; }
     const deadline = start + m.timeoutMs;
     const op = m.op;
-    const expired = () => {
-      this.#idle(socket, s);
-      return s.cancelling === m.id || this.#sendError(socket, m.id, 'deadline_exceeded');
-    };
+    const expired = () => turn.cancelling === m.id || this.#sendError(socket, m.id, 'deadline_exceeded');
     let late, outcome, released = false;
-    const release = () => {
-      released = true;
+    const decide = () => {
       const now = d.monotonicClock();
       if (this.#sockets.get(socket) !== s || this.#engine !== engine ||
           a.expires <= d.wallClock() || b.expires <= d.wallClock()) return false;
       const remaining = Math.floor(deadline - now);
-      if (s.cancelling === m.id || remaining <= 0) return expired();
-      if (m.error) {
-        this.#idle(socket, s);
-        return this.#sendError(socket, m.id, m.error);
-      }
+      if (turn.cancelling === m.id || remaining <= 0) return expired();
+      if (m.error) return this.#sendError(socket, m.id, m.error);
       late = this.#prune(now);
       let outstanding = 0;
       let controllerOutstanding = 0;
@@ -414,14 +434,20 @@ export class BrowseRelay {
       this.#canUseEngine(engine);
       return true;
     };
+    const release = () => {
+      released = true;
+      const decided = decide();
+      if (decided) this.#admitted(socket, s, turn);
+      return decided;
+    };
     const stage = m.error && d.recoverAuthority ? 'error' : 'dispatch';
-    try { outcome = await this.#withAuthority({ stage, peer: a, engine: b, op, deadline }, release); }
-    finally { if (late) await this.#expire(late); }
+    try { outcome = await this.#withAuthority({ stage, peer: a, engine: b, op, deadline }, release, s); }
+    finally { if (late) turn.told = this.#expire(late); }
     if (!released && d.monotonicClock() >= deadline && this.#sockets.get(socket) === s) {
       // The owner refused without saying why, and nothing was sent. The read
       // is over either way: ask only whether this app may still be told.
-      this.#idle(socket, s);
-      await this.#timeout({ app: socket, appId: m.id, engine, deadline, op, cancelled: s.cancelling === m.id });
+      const told = this.#timeout({ app: socket, appId: m.id, engine, deadline, op, cancelled: turn.cancelling === m.id });
+      turn.told = Promise.all([turn.told, told]);
     } else if (!outcome) this.#close(socket);
   }
 
@@ -460,12 +486,13 @@ export class BrowseRelay {
       }
       catch { this.#close(p.app); return 'gone'; }
       return 'sent';
-    });
+    }, this.#sockets.get(p.app));
     if (!released && d.monotonicClock() >= p.deadline) {
       // As in #app, unless another event already pruned and reported it.
       if (this.#pending.get(m.id) !== p) return;
+      const told = this.#timeout(p); // Owes the notice before the entry goes.
       this.#remove(m.id);
-      await this.#timeout(p);
+      await told;
     } else if (!result || result === 'denied') this.#close(p.app);
   }
 
