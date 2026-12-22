@@ -84,7 +84,7 @@ take over `ffmpeg` could therefore:
 - pair a device of its own.
 
 Even with network control off, such a file could do anything that your user may do. The
-installer's service narrows that, a player started by hand does not. Network control
+installer's service narrows that. A player started by hand does not. Network control
 adds the key and the pairings to what it can reach.
 
 The player does not prevent this yet. So use network control only on a computer where
@@ -245,10 +245,11 @@ device cannot tell them apart, and a device that you remove from one stays paire
 other.
 
 Some messages ask you to begin a new list of pairings. Every device must then be paired
-again, and IDs start at 1 again. Stop the player itself, which `player stop` does not do:
-press Ctrl+C where `serve` runs, or use `systemctl --user stop cassist-player` for the
-installer's service. Rename the folder `pairings` in its state folder, and start the
-player. With the state folder from the example above:
+again, and IDs start at 1 again. Stop the player itself, which `player stop` does not
+do: press Ctrl+C where `serve` runs, or use `systemctl --user stop cassist-player` for
+the installer's service. Rename the folder `pairings` in its state folder, and start the
+player, for that service with `systemctl --user start cassist-player`. With the state
+folder from the example above:
 
 ```sh
 mv -T "$HOME/cassist-state/pairings" "$HOME/cassist-state/pairings-old"
@@ -293,10 +294,12 @@ copied the state folder:
    ```
 
    If `cassist-state-old` already exists, use another unused name.
-3. Could such a file have left a program behind that still runs as your user? It could
-   read the new key too. If you cannot rule that out, start the player without network
-   control. Then only remove the player on each device, and do not pair it again.
-4. Start the player. It makes a new key, and no device is paired.
+3. Could such a file have left a program behind that runs as your user, now or later? It
+   could read the new key too. If you cannot rule that out, start the player without
+   network control (without `--state` and `--lan-address`), only remove the player on each
+   device, and stop here: skip steps 4 and 5.
+4. Start the player, for the installer's service with
+   `systemctl --user start cassist-player`. It makes a new key, and no device is paired.
 5. On each device, remove the player first, then pair it as a new one. This matters:
    until you remove it, the device still trusts the old key. In Home Assistant, check your
    automations and dashboards afterwards.
