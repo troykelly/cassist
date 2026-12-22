@@ -29,7 +29,10 @@ use crate::lan::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 pub use library::{LibraryAccount, LibraryAdapter, LibraryCatalog};
 #[cfg(target_os = "linux")]
-pub use pairing::{PairingRevocation, PairingStartError, RevocationSave};
+pub use pairing::{
+    PairingHealth, PairingRevocation, PairingShutdownError, PairingStartError, RevocationSave,
+    ShutdownSaveError,
+};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Serialize;
 pub use sessions::SessionCatalog;
@@ -629,14 +632,13 @@ impl LocalService {
     ///
     /// Stored pairings stay valid for the next start. This then also saves them
     /// a last time, and waits a few seconds at most until the directory is free
-    /// again. `TimedOut` means that the save is not confirmed and that the
-    /// directory may stay locked until this process ends. Dropping the service
-    /// instead neither saves nor waits.
+    /// again. Its error then holds a `PairingShutdownError`, which keeps apart
+    /// what failed. Dropping the service instead neither saves nor waits.
     pub fn shutdown(mut self) -> io::Result<()> {
         let ended = self.join();
         #[cfg(target_os = "linux")]
         if let Some(keeper) = self.pairing_keeper.take() {
-            return ended.and(keeper.stop(&self.state));
+            return keeper.stop(&self.state, ended);
         }
         ended
     }
