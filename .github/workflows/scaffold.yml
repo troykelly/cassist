@@ -181,7 +181,7 @@ jobs:
         timeout-minutes: 15
         run: >-
           python3 -B -m release.rights.link --target x86_64-unknown-linux-gnu
-          --native-activation --native-ha-client --native-eligible-exec --commit "$GITHUB_SHA"
+          --native-activation --native-ha-client --native-eligible-exec --native-player-client --commit "$GITHUB_SHA"
       - name: Qualify launcher-free synthetic APK with preinstalled Android tools
         shell: bash
         timeout-minutes: 5

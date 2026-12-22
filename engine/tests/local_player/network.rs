@@ -273,8 +273,8 @@ impl Device {
 }
 
 /// The code that the owner gets on standard output.
-fn code(fixture: &Fixture, address: &str) -> String {
-    let (made, stdout, stderr) = fixture.client(&["pair"]);
+fn code(fixture: &Fixture, address: &str, command: &[&str]) -> String {
+    let (made, stdout, stderr) = fixture.client(command);
     assert!(made, "{stderr}");
     assert!(stdout.lines().any(|line| line == address));
     let code = stdout.lines().max_by_key(|line| line.len()).unwrap();
@@ -289,7 +289,7 @@ fn pair_and_control(mut fixture: Fixture, address: &str, seek_ms: u64) {
     fixture.wait("network control", |fixture| {
         fixture.status()["lan"]["state"] == "running"
     });
-    let code = code(&fixture, address);
+    let code = code(&fixture, address, &["pair"]);
     let engine = Engine::from_code(&code);
     assert_eq!(format!("https://{}", engine.address), address);
 
@@ -422,4 +422,99 @@ fn a_device_controls_real_ffmpeg() {
         assert!(made.success());
     }
     pair_and_control(fixture, &address, 900_000);
+}
+
+/// Home Assistant's own client in a process of its own. It gets what an owner
+/// would type, and finds out everything else by itself.
+#[test]
+#[ignore = "needs CASSIST_SYNTHETIC_HA_PYTHON, a Python with the client's packages"]
+fn home_assistants_client_controls_the_running_player() {
+    const STEPS: &[&str] = &[
+        "code",
+        "paired",
+        "linked",
+        "linked-again",
+        "browsed",
+        "many-pages",
+        "playing",
+        "paused",
+        "sought",
+        "resumed",
+        "next",
+        "stale",
+        "stopped",
+        "viewer",
+        "idle",
+        "woken",
+        "quiet",
+        "restarted",
+    ];
+    const DONE: &str = "CASSIST_PLAYER_LINK_HA_OK";
+    let python = std::env::var_os("CASSIST_SYNTHETIC_HA_PYTHON").expect("the client's Python");
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let (mut fixture, address) = networked();
+    for name in ["1 first", "2 second"] {
+        fixture.track(&format!("album/{name}.flac"), LONG);
+    }
+    for number in 1..=1_000 {
+        fixture.track(&format!("many/{number:04}.flac"), LONG);
+    }
+    fixture.wait("network control", |fixture| {
+        fixture.status()["lan"]["state"] == "running"
+    });
+    let view_only = code(&fixture, &address, &["pair", "--view-only"]);
+    let code = code(&fixture, &address, &["pair"]);
+    // Dies with this test, like the server.
+    let mut client = Command::new("/usr/bin/python3")
+        .args(["-ISB", "-c", LAUNCH])
+        .arg(std::process::id().to_string())
+        .args(["default-children", "", ""])
+        .arg(python)
+        .args(["-I", "-B"])
+        .arg(checkout.join("tools/ha-client/player_link_driver.py"))
+        .arg(checkout)
+        .env_clear()
+        .env("HOME", &fixture.root)
+        .env("TMPDIR", &fixture.root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Never an argument or in the environment, where others could read it.
+    let mut input = client.stdin.take().unwrap();
+    write!(input, "{code}\n{address}\n{view_only}\n").unwrap();
+    drop(input);
+    let mut said = Vec::new();
+    for line in BufReader::new(client.stdout.take().unwrap()).lines() {
+        let line = line.unwrap();
+        match line.as_str() {
+            "idle" => fixture.accept(&["play", "album"]),
+            "quiet" => {
+                fixture.wait("tools to end", Fixture::children_gone);
+                let (status, log) = fixture.signal_server(Signal::SIGTERM);
+                assert!(status.success());
+                assert_eq!(log, "identity_key_created\n");
+                fixture.start();
+            }
+            // The first device that used its code, not the first code.
+            "restarted" => assert!(fixture.client(&["unpair", "1"]).0),
+            _ => {}
+        }
+        said.push(line);
+    }
+    let status = client.wait().unwrap();
+    // The engine may ask a device to come again later just after it has left.
+    let waited = said.extract_if(.., |line| line == "waited").count();
+    let expected = [STEPS, &[DONE]].concat();
+    assert_eq!(said, expected);
+    assert!(status.success());
+    fixture.wait("tools to end", Fixture::children_gone);
+    let (status, log) = fixture.signal_server(Signal::SIGTERM);
+    assert!(status.success());
+    assert_eq!(log, "", "the same key, and nothing to report");
+    // Not captured, so that a caller can demand it.
+    let mut output = io::stdout().lock();
+    writeln!(output, "{DONE} waited={waited}").unwrap();
+    output.flush().unwrap();
 }
