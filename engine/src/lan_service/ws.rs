@@ -2105,7 +2105,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
             // Part 2b. It never waits, so it needs no place.
             Asked::Watch => self.fail(id, "unavailable").await,
             Asked::Browse(folder) => self.admit_browse(id, deadline, player, folder).await,
-            Asked::Page(folder, cursor) => self.next_page(id, folder, cursor).await,
+            Asked::Page(folder, cursor) => self.next_page(id, deadline, folder, cursor).await,
             Asked::Play(entry) => self.admit_play(id, deadline, player, entry).await,
             Asked::Control(Control::Stop) => self.admit_stop(id, deadline).await,
             Asked::Control(control) => self.admit_control(id, deadline, control).await,
@@ -2135,6 +2135,9 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
         // Admitted, so the old cursors end now, also if this fails. The new list
         // needs the memory of the old one.
         self.pages = None;
+        if Instant::now() >= deadline {
+            return self.fail(id, "deadline_exceeded").await;
+        }
         let number = self.flight.orders().number();
         let root;
         let known;
@@ -2166,23 +2169,32 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
     }
 
     /// Needs neither storage nor more memory, so it is answered at once.
-    async fn next_page(&mut self, id: u32, folder: Identifier, cursor: Identifier) -> Open {
+    async fn next_page(
+        &mut self,
+        id: u32,
+        deadline: Instant,
+        folder: Identifier,
+        cursor: Identifier,
+    ) -> Open {
         if !self.flight.is_free(Place::Browse) {
             return self.fail(id, "rate_limited").await;
         }
         let now = Instant::now();
+        if now >= deadline {
+            return self.fail(id, "deadline_exceeded").await;
+        }
         let first = self
             .pages
             .as_ref()
             .and_then(|pages| pages.find(folder, cursor, now));
         match first {
-            Some(first) => self.page(id, first).await,
+            Some(first) => self.page(id, deadline, first).await,
             None => self.fail(id, "cursor_expired").await,
         }
     }
 
     /// Sends one page of the held list.
-    async fn page(&mut self, id: u32, first: usize) -> Open {
+    async fn page(&mut self, id: u32, deadline: Instant, first: usize) -> Open {
         let (state, admission) = (self.state, self.admission);
         let Some(pages) = &mut self.pages else {
             return self.fail(id, "cursor_expired").await;
@@ -2203,6 +2215,9 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
         };
         if pages.is_only_one() {
             self.pages = None;
+        }
+        if Instant::now() >= deadline {
+            return self.fail(id, "deadline_exceeded").await;
         }
         match result.filter(|result| result.len() <= MAX_RESULT_BODY) {
             Some(result) => self.reply(result).await,
@@ -2400,7 +2415,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
                         if self.pages.is_none() {
                             return self.fail(job.id, "unavailable").await;
                         }
-                        self.page(job.id, 0).await
+                        self.page(job.id, job.deadline, 0).await
                     }
                     Err(code) => self.fail(job.id, code).await,
                 }
