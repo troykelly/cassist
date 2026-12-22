@@ -15,13 +15,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Central European time, without any zone file.
-const EUROPE: &str = "CET-1CEST,M3.5.0,M10.5.0/3";
 const ADDRESS: &str = "https://192.168.1.20:8443";
-/// 22 December 2026, 19:14 UTC.
-const WINTER: u64 = 1_797_966_840;
-const DAY: u64 = 24 * 60 * 60;
-/// Long past every run of this test.
+/// 13 September 2020 in UTC.
+const PAST: u64 = 1_600_000_000;
+/// 2 October 2096 in UTC, long after every run of this test.
 const FUTURE: u64 = 4_000_000_000;
 const NO_PLAYER: &str = "\
 No player is running for this user.
@@ -52,7 +49,6 @@ impl Home {
             .arg("player")
             .args(args)
             .env("XDG_RUNTIME_DIR", &self.0)
-            .env("TZ", EUROPE)
             .stdin(Stdio::null());
         command
     }
@@ -164,7 +160,7 @@ fn removal(number: Option<u32>, found: bool, saved: &str) -> Value {
 
 /// `unpair` first asks for the list, to say which pairing it was.
 fn unpair(id: &str, answer: &Value) -> (Option<i32>, String, String) {
-    let list = paired(&[entry(3, true, WINTER, FUTURE, false)], &[]);
+    let list = paired(&[entry(3, true, FUTURE, FUTURE, false)], &[]);
     run_raw(&["unpair", id], vec![line(&list), line(answer)])
 }
 
@@ -202,9 +198,8 @@ The code works once, within 5 minutes. Do not share it with anyone else.
 }
 
 #[test]
-fn pair_warns_about_a_new_key_and_a_wrong_clock() {
-    let stdout = accepted(&["pair"], &pair(true, true));
-    let clock = stdout.find("This computer's clock seems to be wrong. It says ");
+fn pair_mentions_a_missing_record_before_the_code() {
+    let stdout = accepted(&["pair"], &pair(true, false));
     let key = stdout.find(
         "\
 The player has no record of an earlier pairing. That is normal the first time.
@@ -212,9 +207,25 @@ If you paired devices before, check that the player was started with its old
 state folder. If that folder is lost, pair those devices again.
 ",
     );
-    let secret = stdout.find(&code());
-    assert!(clock.is_some() && clock < key && key < secret, "{stdout}");
-    assert!(stdout.contains("\nUntil then, the player refuses to pair a device.\n"));
+    assert!(key.is_some() && key < stdout.find(&code()), "{stdout}");
+}
+
+#[test]
+fn a_wrong_clock_gives_no_code() {
+    for answer in [json!({"error": "clock_behind"}), pair(false, true)] {
+        let (status, stdout, stderr) = run(&["pair"], &answer);
+        assert_eq!((status, stdout.as_str()), (Some(1), ""));
+        let lines: Vec<_> = stderr.lines().collect();
+        assert_eq!(lines.len(), 3, "{stderr}");
+        assert!(lines[0].starts_with("This computer's clock seems to be wrong. It says 20"));
+        assert_eq!(
+            lines[1..],
+            [
+                "Correct the date and time, then run the pair command.",
+                "No code was made."
+            ]
+        );
+    }
 }
 
 #[test]
@@ -250,42 +261,22 @@ fn requests_say_what_was_asked() {
 }
 
 #[test]
-fn paired_lists_in_local_time() {
-    let list = paired(
-        &[
-            entry(12, true, WINTER, FUTURE, true),
-            // Before the change to winter time.
-            entry(3, false, WINTER - 60 * DAY, 1_000_000_000, false),
-        ],
-        &[],
-    );
+fn paired_shows_age_and_time_left() {
+    let entries = [
+        entry(12, true, PAST, FUTURE, true),
+        // A wrong clock can cause both of these.
+        entry(3, false, FUTURE, PAST, false),
+    ];
+    let stdout = accepted(&["paired"], &paired(&entries, &[]));
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines[0], "Pairings, newest first:");
+    assert!(lines[3].starts_with("12  control    "), "{stdout}");
+    assert!(lines[3].contains(" days ago (2020-09-13 UTC)  in "));
+    assert!(lines[3].ends_with(" days (2096-10-02 UTC)"));
     assert_eq!(
-        accepted(&["paired"], &list),
-        "\
-Pairings, newest first. Times are in local time.
-
-ID  Access     Paired            Ends
-12  control    2026-12-22 20:14  2096-10-02 09:06
-3   view only  2026-10-23 21:14  2001-09-09 03:46 (ended)
-
-ID 12 was paired with the newest code.
-To remove a pairing, use its ID. For ID 12, run:
-cassist-engine player unpair 12
-"
+        lines[4],
+        "3   view only  in the future (2096-10-02 UTC)  ended (2020-09-13 UTC)"
     );
-}
-
-#[test]
-fn paired_says_if_only_utc_is_known() {
-    let home = Home::new();
-    let list = paired(&[entry(3, true, WINTER, u64::MAX, false)], &[]);
-    let player = home.player(vec![line(&list)]);
-    let output = home.command(&["paired"]).env("TZ", "").output().unwrap();
-    player.join().unwrap();
-    let (code, stdout, _) = shown(output);
-    assert_eq!(code, Some(0));
-    assert!(stdout.starts_with("Pairings, newest first. Times are in UTC, not local time.\n"));
-    assert!(stdout.contains("\n3   control    2026-12-22 19:14  unknown\n"));
 }
 
 #[test]
@@ -296,10 +287,11 @@ fn paired_shows_none_and_thirty_two() {
     );
     let highest = u32::MAX;
     let all: Vec<_> = (0..32)
-        .map(|index| entry(highest - index, true, WINTER, FUTURE, false))
+        .map(|index| entry(highest - index, true, PAST, FUTURE, false))
         .collect();
     let stdout = accepted(&["paired"], &paired(&all, &["pairing_no_place"]));
-    let rows = |line: &&str| line.contains("  control    2026-12-22 20:14  ");
+    let rows =
+        |line: &&str| line.contains("  control    ") && line.contains(" (2020-09-13 UTC)  in ");
     assert_eq!(stdout.lines().filter(rows).count(), 32);
     assert!(stdout.ends_with(
         "
@@ -322,7 +314,7 @@ again with the ID that you removed.",
         (
             "storage_full",
             "\
-The disk is full, so the pairings could not be saved.
+The disk was full when the pairings were last saved.
 Free some space on the disk with the player's state folder.",
         ),
         (
@@ -372,20 +364,25 @@ To try again with a new code, run: cassist-engine player pair",
 
 #[test]
 fn unpair_succeeds_only_if_saved() {
-    const WHICH: &str = "Pairing 3 (control, paired 2026-12-22 20:14) is removed.\n";
+    const WHICH: &str = "Pairing 3 (control, paired in the future, 2096-10-02 UTC) is removed.\n";
     let saved = |text: String| (Some(0), text, String::new());
     assert_eq!(
         unpair("3", &removal(Some(3), true, "saved")),
         saved(format!("{WHICH}This is saved.\n"))
     );
+    // The grant ID of a code that nobody used.
+    assert_eq!(
+        unpair("AAAAAAAAAAAAAAAAAAAAAA", &removal(None, true, "saved")),
+        saved("This code can no longer be used.\nThis is saved.\n".into())
+    );
     // Repeated after it was not saved.
     assert_eq!(
         unpair("7", &removal(Some(7), false, "saved")),
-        saved("Pairing 7 is no longer paired.\nThis is saved.\n".into())
+        saved("No device is paired with ID 7.\nThis is saved.\n".into())
     );
     assert_eq!(
         unpair("AAAAAAAAAAAAAAAAAAAAAA", &removal(None, false, "saved")),
-        saved("No device is paired with this ID now.\nThis is saved.\n".into())
+        saved("No device is paired with this ID.\nThis is saved.\n".into())
     );
     for (state, problem) in [
         (
@@ -497,6 +494,21 @@ Then restart the player.
 ",
         ),
         (
+            json!({"error": "lan_failed", "reason": "pairing_store_other_identity"}),
+            "\
+Network control of this player is not running.
+The saved pairings belong to another address, port or key of this player.
+Usually, this computer has got a new address.
+1. To keep the pairings, give this computer its old address again, for example
+   with a reservation in your router. Then start the player again with the old
+   address and port. All pairings work again.
+2. Only if you cannot do that: every device must be paired again.
+   Stop the player. In the folder that the option --state names, rename the
+   folder \"pairings\" to \"pairings-old\". Change nothing else there: the folder
+   \"identity\" holds the player's key. Then start the player.
+",
+        ),
+        (
             json!({"error": "lan_failed", "reason": "new_reason"}),
             "\
 Network control of this player is not running.
@@ -508,7 +520,7 @@ Restart the player. If this stays, look at the player's own messages.
             json!({"error": "lan_player_not_offered"}),
             "\
 This version of the player cannot be used from other devices yet.
-No code was made.
+No code was made. There is nothing you need to do.
 ",
         ),
         (
@@ -685,6 +697,17 @@ fn an_output_that_nobody_reads_is_an_error_without_a_panic() {
     // 101 would be a panic.
     assert_eq!(status.code(), Some(1));
     player.join().unwrap();
+
+    // A full disk behind standard output.
+    let home = Home::new();
+    let player = home.player(vec![line(&pair(false, false))]);
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let output = home.command(&["pair"]).stdout(full).output().unwrap();
+    assert_eq!(shown(output), expected);
+    player.join().unwrap();
     for args in [&["paired", "x"][..], &["unknown"]] {
         let status = home.command(args).stderr(closed()).status().unwrap();
         assert_eq!(status.code(), Some(1));
@@ -724,7 +747,14 @@ Wait a few seconds. Then run this again.
             "\
 Network control of this player is not running.
 This computer does not have the address that the player should use.
-Check the network, and that your router still gives out this address.
+Check the network. If your router has given this computer a new address:
+1. To keep the pairings, give it the old one again, for example with a
+   reservation in your router. All pairings work again.
+2. Only if you cannot do that: every device must be paired again.
+   Stop the player. In the folder that the option --state names, rename the
+   folder \"pairings\" to \"pairings-old\". Change nothing else there: the folder
+   \"identity\" holds the player's key. Then start the player
+   with the new address.
 The player tries again by itself. To check, run: cassist-engine player status
 Its address is:
 https://192.168.1.20:8443

@@ -69,6 +69,7 @@ identity_unsafe_file internal invalid_arguments invalid_position invalid_respons
 lan_address_not_private lan_listener_ambiguous lan_listener_invalid lan_listener_missing lan_listener_not_passed
 lan_listener_unknown lan_port_refused
 lan_player_not_offered
+lan_no_thread pairing_authority_unavailable pairing_right_not_storable
 lan_unavailable library_io library_unavailable malformed_request not_a_regular_file not_active not_found not_running
 nothing_playable output_failed output_unavailable path_refused permission_denied player_unavailable request_too_large
 runtime_directory_missing runtime_directory_refused server_io shutdown_incomplete shutting_down socket_refused
@@ -84,8 +85,9 @@ clock_behind clock_not_set restart_needed save_failed storage_full
 storage_slow unsaved_removal
 identity_key_created lan_service_failed pairing_directory_in_use pairing_save_unconfirmed
 '''.split())
-# Found by the same search, but not error names: states, a warning from "list", and an instruction to serde.
-NOT_ERRORS = {'stopped', 'playing', 'paused', 'failed', 'list_truncated', 'snake_case'}
+# Found by the same search, but not error names: states, a warning from "list", an
+# instruction to serde, and two words in the list of pairings.
+NOT_ERRORS = {'stopped', 'playing', 'paused', 'failed', 'list_truncated', 'snake_case', 'ended', 's'}
 ENGINE = r'''#!/bin/sh
 # {label}
 [ "$*" = "player status" ] || exit 64

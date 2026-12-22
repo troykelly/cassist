@@ -511,6 +511,7 @@ client, the private socket or startup, and must not reach the wire.
 | `lan_listener_ambiguous`, `lan_listener_missing`, `lan_listener_unknown`, `lan_unavailable` | never | never | never |
 | `lan_listener_invalid`, `lan_listener_not_passed` | never | never | never |
 | `lan_player_not_offered` | never | never | never |
+| `lan_no_thread`, `pairing_authority_unavailable`, `pairing_right_not_storable` | never | never | never |
 | `state_directory_missing`, `state_directory_refused`, `state_option_missing` | never | never | never |
 | `identity_clock_wrong`, `identity_failed`, `identity_in_use`, `identity_no_space`, `identity_unavailable` | never | never | never |
 | `identity_key_damaged`, `identity_key_missing`, `identity_unsafe_directory`, `identity_unsafe_file` | never | never | never |

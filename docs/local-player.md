@@ -78,7 +78,7 @@ offer the player to other devices, so `pair` makes no code and says:
 
 ```text
 This version of the player cannot be used from other devices yet.
-No code was made.
+No code was made. There is nothing you need to do.
 ```
 
 The other commands below already work. The installer does not turn network control on.
@@ -131,18 +131,18 @@ With `--view-only`, the second line is `It cannot control the player.` The code 
 shown once and cannot be shown again. Run `pair` again for another one. It is kept out
 of errors and of the player's messages, but your terminal may keep what it showed.
 
-Before the code, `pair` also says if this computer's clock seems to be wrong, or if the
-player has no record of an earlier pairing. That is normal the first time. Later, it can
-mean that the state folder is missing or empty.
+`pair` makes no code if this computer's clock seems to be wrong. Before the code, it also
+says if the player has no record of an earlier pairing. That is normal the first time.
+Later, it can mean that the state folder is missing or empty.
 
 `paired` lists the pairings, newest first:
 
 ```text
-Pairings, newest first. Times are in local time.
+Pairings, newest first:
 
-ID  Access     Paired            Ends
-12  control    2026-12-22 20:14  2027-01-21 20:14
-3   view only  2026-10-23 21:14  2026-11-22 20:14 (ended)
+ID  Access     Paired                          Ends
+12  control    5 minutes ago (2026-12-22 UTC)  in 29 days (2027-01-21 UTC)
+3   view only  21 days ago (2026-12-01 UTC)    in 9 days (2026-12-31 UTC)
 
 ID 12 was paired with the newest code.
 To remove a pairing, use its ID. For ID 12, run:
@@ -150,15 +150,22 @@ cassist-engine player unpair 12
 ```
 
 Below the list it names problems, such as a full disk, a wrong clock or a removal that
-is not saved. The times use the zone in `TZ`, or else that of the system in
-`/etc/localtime`. If neither can be read, they are in UTC and the first line says so.
+is not saved. The dates are in UTC, so near midnight they can differ from yours by one
+day. Ages and remaining times are rounded down. If this computer's clock was wrong when
+a device was paired, they are wrong too: `in the future` means that the clock was ahead
+then, or is behind now. A pairing that has ended leaves the list.
+
+If the player says that the clock is wrong although it is right, the clock was far ahead
+before, and the saved pairings hold that time. Then begin a new list of pairings, as
+described below for a new address.
+
 A pairing keeps its ID, and no other pairing gets it while the saved pairings exist.
 IDs start again after the state folder is emptied or an older copy of it is restored.
 
 `unpair` removes one pairing at once:
 
 ```text
-Pairing 3 (view only, paired 2026-10-23 21:14) is removed.
+Pairing 3 (view only, paired 21 days ago, 2026-12-01 UTC) is removed.
 This is saved.
 ```
 
@@ -166,15 +173,15 @@ It exits 0 only if the removal is saved. Otherwise the device is removed for now
 may be paired again after the player restarts:
 
 ```text
-Pairing 3 (view only, paired 2026-10-23 21:14) is removed.
+Pairing 3 (view only, paired 21 days ago, 2026-12-01 UTC) is removed.
 But this is not saved. If the player restarts, the device may be paired again.
 Run this again:
 cassist-engine player unpair 3
 If that does not help, this shows more: cassist-engine player paired
 ```
 
-Repeating it is safe. It then says `Pairing 3 is no longer paired.` and saves again. An
-ID that was never used gives:
+Repeating it is safe. It then says `No device is paired with ID 3.` and saves again.
+An ID that was never used gives:
 
 ```text
 There is no pairing with this ID. Nothing was removed.
@@ -211,8 +218,22 @@ There is no free place for another device: 32 are paired.
 Remove one first. To see them, run: cassist-engine player paired
 ```
 
-Keep this computer's address the same, for example with a reservation in your router.
-With a new address, every device must be paired again.
+Keep this computer's address the same, for example with a reservation in your router. The
+saved pairings belong to one address, port and key. With another address or port, network
+control does not start, even if no device was ever paired. There are two ways out:
+
+1. Give this computer its old address again, and start the player with it. All pairings
+   work again. If the player still runs with the old address, it turns network control on
+   by itself.
+2. Only if you cannot do that, begin a new list of pairings. Stop the player, rename the
+   folder `pairings` in its state folder, start the player with the new address, and pair
+   every device again. IDs start at 1 again. With the state folder from the example above:
+
+   ```sh
+   mv -T "$HOME/cassist-state/pairings" "$HOME/cassist-state/pairings-old"
+   ```
+
+   Change nothing else in the state folder. Its folder `identity` holds the player's key.
 
 Network control never holds up the music. If it fails, the player plays on, says why in
 `status` and in its log, and tries again by itself if waiting can help. With network
@@ -232,7 +253,8 @@ https://192.168.1.20:8443
 
 Use the client of the same version as the running server. An older client refuses
 fields it does not know, so its `status` fails with `invalid_response` while a track
-is shown, although the player is fine. Its other commands still work.
+is shown, although the player is fine. With network control on, it always fails. Its
+other commands still work.
 
 The [private installer](private-install.md) can meet this after an interrupted
 upgrade: it asks with the old client while the new server may already run, and then

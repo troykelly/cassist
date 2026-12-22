@@ -15,7 +15,6 @@ mod owner;
 mod protocol;
 pub(crate) mod remote;
 mod server;
-mod zone;
 
 use std::{
     borrow::Cow,

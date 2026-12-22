@@ -7,7 +7,6 @@
 use super::{
     client::ask,
     protocol::{LanAnswer, LanReport, PairCode, PairingEntry, RemovalSave, Request},
-    zone::Zone,
 };
 use crate::lan::GrantId;
 use std::{
@@ -136,10 +135,7 @@ fn carry_out(
             _ => refused(command, error),
         });
     }
-    let zone = Zone::of_system();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |time| time.as_secs());
+    let now = unix_now();
     let text = match (&request, response.lan) {
         (
             Request::Pair { view_only },
@@ -151,18 +147,14 @@ fn carry_out(
                 clock_warning,
             }),
         ) if is_address(&address) => {
-            let clock = clock_warning.then(|| clock_wrong(&zone, now));
-            pair_text(
-                *view_only,
-                &address,
-                &code,
-                expires_in_seconds,
-                new_key,
-                clock,
-            )
+            // Such a code could not be used.
+            if clock_warning {
+                return Err(refused(command, "clock_behind"));
+            }
+            pair_text(*view_only, &address, &code, expires_in_seconds, new_key)
         }
         (Request::Paired {}, Some(LanAnswer::Paired { pairings, health })) => {
-            paired_text(&pairings, &health, &zone, now)
+            paired_text(&pairings, &health, now)
         }
         (
             Request::Unpair { pairing },
@@ -173,12 +165,18 @@ fn carry_out(
             }),
         ) => {
             let entry = before.iter().find(|entry| Some(entry.number) == number);
-            let which = entry.map(|entry| describe(entry, &zone));
+            let which = entry.map(|entry| describe(entry, now));
             unpair_text(pairing, number, which, found, &saved)?
         }
         _ => return Err(refused(command, "invalid_response")),
     };
     Ok(Zeroizing::new(text))
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs())
 }
 
 /// `https://ADDRESS:PORT`, which cannot control a terminal.
@@ -204,7 +202,6 @@ fn pair_text(
     code: &PairCode,
     expires_in_seconds: u64,
     new_key: bool,
-    clock: Option<String>,
 ) -> String {
     let control = if view_only {
         "It cannot control the player.\nA pairing usually lasts 30 days."
@@ -216,10 +213,6 @@ fn pair_text(
     text.push_str("A device that you pair sees the names of your music folders and files.\n");
     text.push_str(control);
     text.push_str("\n\n");
-    if let Some(clock) = clock {
-        text.push_str(&clock);
-        text.push_str("\n\n");
-    }
     if new_key {
         text.push_str(
             "\
@@ -243,28 +236,21 @@ state folder. If that folder is lost, pair those devices again.
     text
 }
 
-fn paired_text(pairings: &[PairingEntry], health: &[String], zone: &Zone, now: u64) -> String {
+fn paired_text(pairings: &[PairingEntry], health: &[String], now: u64) -> String {
     let mut text = String::new();
     if pairings.is_empty() {
         text.push_str("No device is paired.\nTo pair one, run: cassist-engine player pair\n");
     } else {
-        text.push_str(if zone.is_utc() {
-            "Pairings, newest first. Times are in UTC, not local time.\n\n"
-        } else {
-            "Pairings, newest first. Times are in local time.\n\n"
-        });
+        text.push_str("Pairings, newest first:\n\n");
         let width = |entry: &PairingEntry| entry.number.to_string().len();
         let width = pairings.iter().map(width).max().unwrap_or(0).max(2);
         let mut row = |id: &str, access: &str, paired: &str, ends: &str| {
-            let _ = writeln!(text, "{id:<width$}  {access:<9}  {paired:<16}  {ends}");
+            let _ = writeln!(text, "{id:<width$}  {access:<9}  {paired:<30}  {ends}");
         };
         row("ID", "Access", "Paired", "Ends");
         for entry in pairings {
-            let mut ends = show(zone, entry.expires_at);
-            if entry.expires_at <= now {
-                ends.push_str(" (ended)");
-            }
-            let paired = show(zone, entry.paired_at);
+            let paired = dated(&age(entry.paired_at, now), entry.paired_at);
+            let ends = dated(&remaining(entry.expires_at, now), entry.expires_at);
             row(&entry.number.to_string(), access(entry), &paired, &ends);
         }
         text.push('\n');
@@ -285,14 +271,64 @@ fn paired_text(pairings: &[PairingEntry], health: &[String], zone: &Zone, now: u
             continue;
         }
         text.push('\n');
-        text.push_str(&health_text(name, zone, now));
+        text.push_str(&health_text(name, now));
         text.push('\n');
     }
     text
 }
 
-fn show(zone: &Zone, time: u64) -> String {
-    zone.show(time).unwrap_or_else(|| "unknown".into())
+const MINUTE: u64 = 60;
+const HOUR: u64 = 60 * MINUTE;
+const DAY: u64 = 24 * HOUR;
+
+/// Whole units only, rounded down. `None` for less than a minute.
+fn span(seconds: u64) -> Option<String> {
+    let (count, unit) = match seconds {
+        DAY.. => (seconds / DAY, "day"),
+        HOUR.. => (seconds / HOUR, "hour"),
+        MINUTE.. => (seconds / MINUTE, "minute"),
+        _ => return None,
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    Some(format!("{count} {unit}{plural}"))
+}
+
+fn age(time: u64, now: u64) -> String {
+    match now.checked_sub(time).map(span) {
+        Some(Some(span)) => format!("{span} ago"),
+        Some(None) => "just now".into(),
+        // The clock was ahead then, or is behind now.
+        None => "in the future".into(),
+    }
+}
+
+fn remaining(time: u64, now: u64) -> String {
+    match time.checked_sub(now) {
+        None | Some(0) => "ended".into(),
+        Some(left) => span(left).map_or("in under a minute".into(), |span| format!("in {span}")),
+    }
+}
+
+fn dated(relative: &str, time: u64) -> String {
+    format!("{relative} ({} UTC)", date(time))
+}
+
+/// The date in UTC, such as `2026-12-22`.
+fn date(unix_seconds: u64) -> String {
+    // The last second of the year 9999.
+    if unix_seconds > 253_402_300_799 {
+        return "unknown date".into();
+    }
+    // Years begin in March here, so that a leap day comes last. An era has 400.
+    let days = unix_seconds / DAY + 719_468;
+    let day = days % 146_097;
+    let year = (day - day / 1_460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let day = day - (153 * month + 2) / 5 + 1;
+    let month = if month < 10 { month + 3 } else { month - 9 };
+    let year = year + days / 146_097 * 400 + u64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 fn access(entry: &PairingEntry) -> &'static str {
@@ -303,27 +339,27 @@ fn access(entry: &PairingEntry) -> &'static str {
     }
 }
 
-fn describe(entry: &PairingEntry, zone: &Zone) -> String {
-    let utc = if zone.is_utc() { " UTC" } else { "" };
-    format!(
-        "{}, paired {}{utc}",
-        access(entry),
-        show(zone, entry.paired_at)
-    )
+fn describe(entry: &PairingEntry, now: u64) -> String {
+    let (age, date) = (age(entry.paired_at, now), date(entry.paired_at));
+    format!("{}, paired {age}, {date} UTC", access(entry))
 }
 
-fn clock_wrong(zone: &Zone, now: u64) -> String {
-    let utc = if zone.is_utc() { " UTC" } else { "" };
+fn clock_wrong(now: u64) -> String {
+    let clock = clock_now(now);
+    format!("{clock}\nUntil then, the player refuses to pair a device.")
+}
+
+fn clock_now(now: u64) -> String {
+    let (hour, minute) = (now % DAY / HOUR, now % HOUR / MINUTE);
     format!(
         "\
-This computer's clock seems to be wrong. It says {}{utc}.
-Correct the date and time, then run the pair command.
-Until then, the player refuses to pair a device.",
-        show(zone, now)
+This computer's clock seems to be wrong. It says {} {hour:02}:{minute:02} UTC.
+Correct the date and time, then run the pair command.",
+        date(now)
     )
 }
 
-fn health_text(name: &str, zone: &Zone, now: u64) -> Cow<'static, str> {
+fn health_text(name: &str, now: u64) -> Cow<'static, str> {
     Cow::Borrowed(match name {
         "unsaved_removal" => {
             "\
@@ -333,7 +369,7 @@ again with the ID that you removed."
         }
         "storage_full" => {
             "\
-The disk is full, so the pairings could not be saved.
+The disk was full when the pairings were last saved.
 Free some space on the disk with the player's state folder."
         }
         "save_failed" => {
@@ -351,7 +387,7 @@ Run this again in a minute. If this note stays, check the disk."
 Pairings can no longer be saved. A removed device may be paired again later.
 Restart the player, check this list, and remove devices again if needed."
         }
-        "clock_behind" => return clock_wrong(zone, now).into(),
+        "clock_behind" => return clock_wrong(now).into(),
         "pairing_no_place" => {
             "\
 There is no free place for another device: 32 are paired.
@@ -391,10 +427,13 @@ To see the pairings, run: cassist-engine player paired"
     let id = number.map_or_else(|| given.to_owned(), |number| number.to_string());
     let which = which.map_or_else(String::new, |which| format!(" ({which})"));
     let done = match (found, number) {
-        (true, _) => format!("Pairing {id}{which} is removed."),
-        (false, Some(_)) => format!("Pairing {id} is no longer paired."),
+        (true, Some(_)) => format!("Pairing {id}{which} is removed."),
+        // The grant ID of a code that nobody has used.
+        (true, None) => "This code can no longer be used.".into(),
+        // Removed, ended, or never paired as its save failed: nobody knows.
+        (false, Some(_)) => format!("No device is paired with ID {id}."),
         // A whole grant ID, which the player keeps no trace of.
-        (false, None) => "No device is paired with this ID now.".into(),
+        (false, None) => "No device is paired with this ID.".into(),
     };
     let again = format!("cassist-engine player unpair {id}");
     let problem = match saved {
@@ -452,6 +491,7 @@ Network control of this player is still starting.
 Wait a few seconds. Then run this again."
                 .into()
         }
+        "clock_behind" => return format!("{}\nNo code was made.", clock_now(unix_now())),
         "lan_failed" => return lan_failed("lan_unavailable"),
         "lan_unavailable" => {
             return "\
@@ -478,7 +518,7 @@ Restart the player. Then run this again."
         "lan_player_not_offered" => {
             return "\
 This version of the player cannot be used from other devices yet.
-No code was made."
+No code was made. There is nothing you need to do."
                 .into()
         }
         "pairing_no_place" => {
@@ -550,6 +590,7 @@ fn lan_failed(reason: &str) -> String {
     });
     let step = match step {
         Step::Restart(first) => format!("{first}\n{RESTART}"),
+        Step::Follow(steps) => steps.into(),
         Step::Retries(hint) => format!(
             "\
 {hint}
@@ -563,6 +604,8 @@ The player tries again by itself. To check, run: cassist-engine player status"
 }
 
 enum Step {
+    /// All that the owner has to do.
+    Follow(&'static str),
     /// The owner must do this and then restart the player.
     Restart(&'static str),
     /// It may go away without the owner, who can do this.
@@ -572,7 +615,7 @@ enum Step {
 }
 
 fn lan_reason(reason: &str) -> Option<(Cow<'static, str>, Step)> {
-    use Step::{Check, Restart, Retries};
+    use Step::{Check, Follow, Restart, Retries};
 
     const PRIVATE: &str = "\
 Only you may have access to it: mode 0700 for the folder, 0600 for its files.";
@@ -585,7 +628,17 @@ devices that you removed since that backup may be paired again.";
     let (cause, step) = match reason {
         "lan_address_missing" => (
             "This computer does not have the address that the player should use.",
-            Retries("Check the network, and that your router still gives out this address."),
+            Retries(
+                "\
+Check the network. If your router has given this computer a new address:
+1. To keep the pairings, give it the old one again, for example with a
+   reservation in your router. All pairings work again.
+2. Only if you cannot do that: every device must be paired again.
+   Stop the player. In the folder that the option --state names, rename the
+   folder \"pairings\" to \"pairings-old\". Change nothing else there: the folder
+   \"identity\" holds the player's key. Then start the player
+   with the new address.",
+            ),
         ),
         "lan_port_in_use" => (
             "Another program uses the player's port.",
@@ -599,6 +652,13 @@ devices that you removed since that backup may be paired again.";
             "The disk with the player's state folder takes long to answer.",
             Retries("If this stays, check that disk."),
         ),
+        "lan_no_thread" => (
+            "This computer had too few resources to run it.",
+            Retries("If this stays, close other programs."),
+        ),
+        "pairing_authority_unavailable" | "pairing_right_not_storable" => {
+            ("The player could not set up its pairings.", Check)
+        }
         "lan_service_ended" => ("It stopped by itself.", Retries("Wait a few seconds.")),
         "lan_process_not_protected" => (
             "The system did not let the player protect its key in memory.",
@@ -651,17 +711,37 @@ The systemd socket needs exactly one ListenStream= with an address and a port.",
             Restart("Install the version that you used before, or a newer one."),
         ),
         "pairing_store_other_identity" => (
-            "The address or key of this player has changed since devices were paired.",
-            Restart("Give the player its old address, port and state folder again."),
+            "\
+The saved pairings belong to another address, port or key of this player.
+Usually, this computer has got a new address.",
+            Follow(
+                "\
+1. To keep the pairings, give this computer its old address again, for example
+   with a reservation in your router. Then start the player again with the old
+   address and port. All pairings work again.
+2. Only if you cannot do that: every device must be paired again.
+   Stop the player. In the folder that the option --state names, rename the
+   folder \"pairings\" to \"pairings-old\". Change nothing else there: the folder
+   \"identity\" holds the player's key. Then start the player.",
+            ),
         ),
-        "identity_clock_wrong" => ("This computer's clock is not set.", Restart(CLOCK)),
+        "identity_clock_wrong" => (
+            "This computer's clock is not set.",
+            Retries("Correct the date and time, or wait until this computer has set them."),
+        ),
         "pairing_clock_ahead" => (
             "This computer's clock is far ahead of the time in the saved pairings.",
             Restart(CLOCK),
         ),
         "pairing_stored_clock_ahead" => (
             "The time in the saved pairings is far ahead of this computer's clock.",
-            Restart(CLOCK),
+            Restart(
+                "\
+Correct the date and time. If they are right, the clock was wrong before. Then
+every device must be paired again: stop the player. In the folder that the
+option --state names, rename the folder \"pairings\" to \"pairings-old\". Change
+nothing else there.",
+            ),
         ),
         "identity_no_space" | "pairing_save_no_space" => (
             "The disk with the player's state folder is full.",
@@ -686,11 +766,14 @@ mod tests {
     use super::*;
 
     /// All that can stop the network part.
-    const REASONS: [&str; 38] = [
+    const REASONS: [&str; 41] = [
         "lan_address_missing",
         "lan_port_in_use",
         "lan_listener_failed",
         "lan_storage_slow",
+        "lan_no_thread",
+        "pairing_authority_unavailable",
+        "pairing_right_not_storable",
         "lan_service_ended",
         "lan_process_not_protected",
         "lan_unavailable",
@@ -734,7 +817,7 @@ mod tests {
             assert!(!text.contains(reason), "{text}");
             assert!(!text.contains("does not know"), "{text}");
             assert!(text.lines().count() >= 3, "{text}");
-            assert!(text.contains("estart the player") || text.contains("tries again by itself"));
+            assert!(text.contains("tart the player") || text.contains("tries again by itself"));
             assert!(text.lines().all(|line| line.len() <= 80), "{text}");
         }
     }
@@ -773,8 +856,7 @@ mod tests {
     #[test]
     fn a_code_never_moves_while_its_text_grows() {
         let code = PairCode::new(Zeroizing::new("x".repeat(1_024))).unwrap();
-        let clock = Some(clock_wrong(&Zone::Utc, u64::MAX));
-        let text = pair_text(false, "https://192.168.1.20:8443", &code, 300, true, clock);
+        let text = pair_text(false, "https://192.168.1.20:8443", &code, 300, true);
         assert!(text.capacity() == 4 * 1024, "{}", text.len());
     }
 
@@ -793,5 +875,83 @@ mod tests {
         for code in ["", "a b", "a\n", "a=", "\u{1b}[2J", &"a".repeat(1_025)] {
             assert!(PairCode::new(Zeroizing::new(code.into())).is_none());
         }
+    }
+
+    #[test]
+    fn shows_whole_units_and_never_zero() {
+        const NOW: u64 = 1_797_966_840;
+        for (seconds, ago, left) in [
+            (1, "just now", "in under a minute"),
+            (59, "just now", "in under a minute"),
+            (60, "1 minute ago", "in 1 minute"),
+            (HOUR - 1, "59 minutes ago", "in 59 minutes"),
+            (HOUR, "1 hour ago", "in 1 hour"),
+            (DAY - 1, "23 hours ago", "in 23 hours"),
+            (DAY, "1 day ago", "in 1 day"),
+            (30 * DAY - 1, "29 days ago", "in 29 days"),
+        ] {
+            assert_eq!(age(NOW - seconds, NOW), ago);
+            assert_eq!(remaining(NOW + seconds, NOW), left);
+        }
+        assert_eq!(age(NOW, NOW), "just now");
+        assert_eq!(age(NOW + 1, NOW), "in the future");
+        assert_eq!(remaining(NOW, NOW), "ended");
+        assert_eq!(remaining(NOW - 1, NOW), "ended");
+    }
+
+    #[test]
+    fn shows_dates_in_utc() {
+        for (time, shown) in [
+            (0, "1970-01-01"),
+            (951_782_399, "2000-02-28"),
+            (951_782_400, "2000-02-29"),
+            (951_868_800, "2000-03-01"),
+            (1_798_761_599, "2026-12-31"),
+            (1_798_761_600, "2027-01-01"),
+            (1_835_395_200, "2028-02-29"),
+            (4_107_542_400, "2100-03-01"),
+            (253_402_300_799, "9999-12-31"),
+            (253_402_300_800, "unknown date"),
+            (u64::MAX, "unknown date"),
+        ] {
+            assert_eq!(date(time), shown);
+        }
+        assert!(clock_now(1_797_966_840).contains("It says 2026-12-22 19:14 UTC.\n"));
+    }
+
+    #[test]
+    fn lists_pairings_in_columns() {
+        const NOW: u64 = 1_797_966_840;
+        let entry = |number, control, paired_at, expires_at, latest_code| PairingEntry {
+            number,
+            control,
+            paired_at,
+            expires_at,
+            latest_code,
+        };
+        let list = [
+            entry(
+                12,
+                true,
+                NOW - 5 * MINUTE,
+                NOW + 30 * DAY - 5 * MINUTE,
+                true,
+            ),
+            entry(3, false, NOW - 21 * DAY, NOW + 9 * DAY, false),
+        ];
+        assert_eq!(
+            paired_text(&list, &[], NOW),
+            "\
+Pairings, newest first:
+
+ID  Access     Paired                          Ends
+12  control    5 minutes ago (2026-12-22 UTC)  in 29 days (2027-01-21 UTC)
+3   view only  21 days ago (2026-12-01 UTC)    in 9 days (2026-12-31 UTC)
+
+ID 12 was paired with the newest code.
+To remove a pairing, use its ID. For ID 12, run:
+cassist-engine player unpair 12
+"
+        );
     }
 }
