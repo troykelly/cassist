@@ -32,7 +32,7 @@ use std::{
     path::{Path, PathBuf},
     pin::pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU32, Ordering},
         mpsc, Arc, Mutex, MutexGuard, PoisonError,
     },
     time::Duration,
@@ -193,14 +193,14 @@ pub(super) struct Lan {
     /// The grant of the code that was issued last, however often the service
     /// starts.
     latest_code: Mutex<Option<GrantId>>,
-    /// Whether paired devices look for an earlier address. Known only to the
-    /// start that changed it, so it is kept until the player ends.
-    moved: Arc<AtomicBool>,
+    /// Pairings up to this number may look for an earlier address, or 0. Known
+    /// only to the start that changed it, so it is kept until the player ends.
+    moved_with: Arc<AtomicU32>,
     /// Locked only for steps that never wait for the disk.
     phase: Mutex<Phase>,
     /// Tests of pairing set this, as the service has no player yet.
     #[cfg(test)]
-    pretend_offered: AtomicBool,
+    pretend_offered: std::sync::atomic::AtomicBool,
 }
 
 enum Phase {
@@ -337,7 +337,7 @@ impl Lan {
             system,
             log,
             latest_code: Mutex::default(),
-            moved: Arc::default(),
+            moved_with: Arc::default(),
             phase: Mutex::new(Phase::Starting),
             #[cfg(test)]
             pretend_offered: true.into(),
@@ -402,16 +402,24 @@ impl Lan {
             given.recv().map_err(|_| gone())?
         };
         let (state, owner, system) = (self.state.clone(), self.owner, self.system);
-        let (log, has_moved) = (self.log.clone(), Arc::clone(&self.moved));
+        let (log, moved_with) = (self.log.clone(), Arc::clone(&self.moved_with));
         // PLAYER LINK: `run` gets the only one, and lends it to each start here.
         let mut started = pin!(on_a_thread(move || {
             (system.protect)().map_err(|_| NOT_PROTECTED)?;
-            // systemd can listen on an address that this computer lacks.
-            if passed && is_ours(address.ip()) == Some(false) {
+            // Before the store saves the address. It may be mistyped, or systemd
+            // can listen on one that this computer lacks.
+            if is_ours(address.ip()) == Some(false) {
                 return Err(ADDRESS_MISSING);
             }
-            let listener = |moved: bool| {
-                if moved && !has_moved.swap(true, Ordering::Relaxed) {
+            // Nor may a start that finds the port in use change what is stored.
+            // The port is taken for good only once the disk has answered.
+            if !passed {
+                let free = TcpListener::bind(address).map(drop);
+                free.map_err(|error| start_category(&error.into()))?;
+            }
+            let listener = |moved: Option<u32>| {
+                if let Some(number) = moved {
+                    moved_with.store(number, Ordering::Relaxed);
                     log.say(ADDRESS_CHANGED);
                 }
                 listener()
@@ -629,7 +637,8 @@ impl Lan {
             let controllers = running.service.paired_controllers().map_err(refusal)?;
             let health = running.service.pairing_health().map_err(refusal)?;
             let mut health = health_names(&health, controllers.len(), stuck);
-            if self.moved.load(Ordering::Relaxed) && !controllers.is_empty() {
+            let moved_with = self.moved_with.load(Ordering::Relaxed);
+            if controllers.iter().any(|entry| entry.number <= moved_with) {
                 health.push(ADDRESS_CHANGED.to_owned());
             }
             Ok(LanAnswer::Paired {
@@ -787,7 +796,7 @@ fn open(
     owner: u32,
     address: SocketAddr,
     now: fn() -> Option<u64>,
-    listener: impl FnOnce(bool) -> io::Result<TcpListener>,
+    listener: impl FnOnce(Option<u32>) -> io::Result<TcpListener>,
     log: &Log,
 ) -> Result<Running, &'static str> {
     let folder = Folder::open(state, owner).map_err(identity::Error::category)?;

@@ -223,9 +223,13 @@ Remove one first. To see them, run: cassist-engine player paired
 
 Keep this computer's address the same, for example with a reservation in your router. If
 it changes, start the player with the new one. All pairings stay valid, because they
-belong to the player's key and not to its address. No device follows by itself, so enter
-the new address on each one. After such a start, `paired` says so until the player stops.
-In Home Assistant, that needs **Reconfigure** with a new code for now.
+belong to the player's key and not to its address. But no device follows by itself.
+Enter the new address on each one that lets you change it, and pair the others again. In
+Home Assistant, that is **Reconfigure** with a new code. Each new code makes another
+pairing, so remove the old one with `unpair` afterwards.
+
+After an address change, `paired` shows a note about it until the player stops. No later
+start repeats it, and it can be missing if a start was interrupted.
 
 Never run two players with copies of the same state folder. They have the same key, so a
 device cannot tell them apart, and a device that you remove from one stays paired with the
@@ -242,9 +246,10 @@ mv -T "$HOME/cassist-state/pairings" "$HOME/cassist-state/pairings-old"
 If `pairings-old` already exists, use another unused name. Change nothing else in the
 state folder. Its folder `identity` holds the player's key.
 
-An older version of the player, for example after a rollback, accepts the pairings only at
-the address where the player last ran. At any other one, its network control does not start,
-and it says `pairing_store_other_identity` or that the pairings belong to another address.
+An older version of the player, for example after a rollback, accepts the pairings only
+at the address that was saved last. At any other one, its network control does not
+start, and it says `pairing_store_other_identity` or that the pairings belong to another
+address.
 
 Network control never holds up the music. If it fails, the player plays on, says why in
 `status` and in its log, and tries again by itself if waiting can help. With network

@@ -487,6 +487,48 @@ fn every_fault_while_the_origin_changes_leaves_the_old_or_the_new_one() {
     }
 }
 
+/// Each change counts, also back to an earlier origin, until it is saved.
+#[test]
+fn a_changed_origin_is_told_until_it_is_saved() {
+    let directory = Directory::seeded();
+    let other = Identity {
+        origin: "https://other.example:8443".to_owned(),
+        ..identity()
+    };
+    for origin in [&other, &identity()] {
+        for saves in [false, true] {
+            let (mut store, loaded) = Store::open(directory.descriptor(), origin).unwrap();
+            assert!(loaded.moved);
+            assert_eq!(loaded.records, old().records);
+            if saves {
+                save(&mut store, &loaded).unwrap();
+            }
+        }
+        let (_, loaded) = Store::open(directory.descriptor(), origin).unwrap();
+        assert!(!loaded.moved);
+    }
+}
+
+/// The caller sees a failure, but the new origin is there: nobody tells it again.
+#[test]
+fn an_origin_whose_save_only_seemed_to_fail_is_kept() {
+    let directory = Directory::seeded();
+    let other = Identity {
+        origin: "https://other.example:8443".to_owned(),
+        ..identity()
+    };
+    let (mut store, loaded) = Store::open(directory.descriptor(), &other).unwrap();
+    let plan = (At::First(Step::SyncDirectory), Fault::Fail(Errno::EIO));
+    fault::start(Some(plan), SHORT);
+    let result = save(&mut store, &loaded);
+    fault::finish();
+    assert_eq!(result, failed(Cause::Io(Errno::EIO), Durable::Unknown));
+    drop(store);
+    let (_, loaded) = Store::open(directory.descriptor(), &other).unwrap();
+    assert!(!loaded.moved);
+    assert_eq!(loaded.records, old().records);
+}
+
 #[test]
 fn every_fault_while_opening_changes_nothing() {
     let attempt = |plan| {

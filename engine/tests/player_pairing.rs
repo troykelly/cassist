@@ -348,9 +348,12 @@ To try again with a new code, run: cassist-engine player pair",
         (
             "address_changed",
             "\
-This player has got a new address since it last ran. The pairings are still
-valid, but a device finds the player only after you enter the new address there.
-To see the address, run: cassist-engine player status",
+The address of this player was changed. The pairings are still valid. If a device
+still uses the old address, enter the new one there, or pair it again.
+To see the address, run: cassist-engine player status
+Home Assistant asks for a new code too: select Reconfigure there.
+If you restored a backup, check this list: devices that you removed since then
+may be paired again.",
         ),
         (
             "new_problem",

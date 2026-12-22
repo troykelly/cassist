@@ -10,6 +10,7 @@ use std::{
     io::Read,
     net::{Ipv4Addr, TcpStream},
     os::unix::fs::PermissionsExt,
+    sync::atomic::AtomicBool,
 };
 
 const LONG: Duration = Duration::from_secs(20);
@@ -673,7 +674,8 @@ fn takes_a_port_as_soon_as_it_is_free() {
     });
     // Said once, although it was tried often.
     let said = home.said.lines();
-    assert_eq!(said, ["identity_key_created", PORT_IN_USE]);
+    assert_eq!(said, [PORT_IN_USE]);
+    assert!(!home.path("identity").exists());
 
     let Home {
         scratch,
@@ -1110,9 +1112,9 @@ fn pairings_stay_valid_at_another_address() {
     assert_eq!(fs::read(home.path("identity/key.der")).unwrap(), key);
 }
 
-/// The new address is saved before the port is known to be free.
+/// Devices still use the old address then, and may go on doing so.
 #[test]
-fn a_changed_address_is_not_forgotten_when_the_first_start_fails() {
+fn a_changed_address_is_saved_only_once_its_port_is_free() {
     let home = Arc::new(Home::new());
     let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let address = other.local_addr().unwrap();
@@ -1126,10 +1128,14 @@ fn a_changed_address_is_not_forgotten_when_the_first_start_fails() {
         let lan = home.lan(Source::Address(address), QUICK);
         with_running(&lan, async {
             until_failed(&lan, PORT_IN_USE).await;
+            assert!(home.stored().contains(&home.origin()));
             drop(other);
             until_running(&lan).await;
             assert_eq!(health(&lan), json!([ADDRESS_CHANGED]));
-            // Once the only device is gone, the note has no use.
+            // A device that is paired now knows the new address, so the note
+            // ends with the earlier one.
+            paired_device(&home, &lan, false).await;
+            assert_eq!(health(&lan), json!([ADDRESS_CHANGED]));
             assert_eq!(
                 seen(&lan.unpair("1").await),
                 removal(Some(1), true, "saved")
@@ -1138,7 +1144,7 @@ fn a_changed_address_is_not_forgotten_when_the_first_start_fails() {
         })
         .await;
     });
-    let expected = ["identity_key_created", ADDRESS_CHANGED, PORT_IN_USE];
+    let expected = ["identity_key_created", PORT_IN_USE, ADDRESS_CHANGED];
     assert_eq!(home.said.lines(), expected);
 }
 
@@ -1256,4 +1262,68 @@ fn starts_again_when_its_certificate_is_no_longer_valid() {
         .await;
     });
     assert_eq!(home.said.lines(), ["identity_key_created", CLOCK_WRONG]);
+}
+
+/// A mistyped address, or one that the computer has only later. Devices still
+/// use the old one, so it must not be replaced.
+#[test]
+fn an_address_of_another_computer_is_not_saved() {
+    let home = Arc::new(Home::new());
+    // Reserved for documentation, so no computer has it.
+    let missing = "192.0.2.77:8443".parse().unwrap();
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            paired_device(&home, &lan, false).await;
+        })
+        .await;
+        let before = home.stored();
+        let lan = home.lan(Source::Address(missing), QUICK);
+        with_running(&lan, until_failed(&lan, ADDRESS_MISSING)).await;
+        assert_eq!(home.stored(), before);
+        let lan = home.lan(home.passed(), QUICK);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            assert_eq!(health(&lan), json!([]));
+        })
+        .await;
+    });
+    let said = home.said.lines();
+    assert_eq!(said, ["identity_key_created", ADDRESS_MISSING]);
+}
+
+#[test]
+fn a_removed_device_stays_removed_at_another_address() {
+    let home = Home::new();
+    let start = |home: &Arc<Home>| home.lan(home.passed(), QUICK);
+    let home = Arc::new(home);
+    let tokens = block_on(async {
+        let lan = start(&home);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let removed = paired_device(&home, &lan, false).await;
+            let kept = paired_device(&home, &lan, false).await;
+            assert_eq!(
+                seen(&lan.unpair("1").await),
+                removal(Some(1), true, "saved")
+            );
+            [removed, kept]
+        })
+        .await
+    });
+    let home = Arc::into_inner(home).unwrap();
+    let home = Arc::new(Home {
+        held: TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+        ..home
+    });
+    block_on(async {
+        let lan = start(&home);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            assert_eq!(asked(&home, &tokens[0]).await, 401);
+            assert_eq!(asked(&home, &tokens[1]).await, 200);
+        })
+        .await;
+    });
 }

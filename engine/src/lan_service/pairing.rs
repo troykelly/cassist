@@ -472,25 +472,23 @@ impl LocalService {
 
     /// Opens the store, and only then asks for the listener on `address`. So
     /// its owner can use it until the disk has answered. `listener` is told
-    /// whether paired devices still look for another origin. That is saved by
-    /// then, so no later start says it again.
+    /// what `PairingStore::moved_with` says. The new origin is saved by then, so
+    /// no later start says it again.
     pub(crate) fn start_stored(
         address: SocketAddr,
         origin: &str,
         leaf: CertificateDer<'static>,
         key: PrivateKeyDer<'static>,
         directory: OwnedFd,
-        listener: impl FnOnce(bool) -> io::Result<TcpListener>,
+        listener: impl FnOnce(Option<u32>) -> io::Result<TcpListener>,
     ) -> Result<Self, PairingStartError> {
         let key = Zeroizing::new(key);
         let (identity, tls) = Identity::configure(address, origin, leaf, &key)?;
         // The process that has the player gives it here, with the echo.
         let state = open(identity, directory, ws::LocalPlayer::Off)?;
-        let moved = state
-            .pairings
-            .as_ref()
-            .is_some_and(|it| it.store.has_moved());
-        Self::listen_with_pairings(listener(moved)?, state, tls)
+        let pairings = state.pairings.as_ref();
+        let moved_with = pairings.and_then(|pairings| pairings.store.moved_with());
+        Self::listen_with_pairings(listener(moved_with)?, state, tls)
     }
 
     /// Whether the certificate is valid now. If not, every request is refused.

@@ -1404,8 +1404,8 @@ mod durable {
     /// not report whether that was saved.
     pub struct PairingStore {
         instance: [u8; 16],
-        /// See `has_moved`.
-        moved: bool,
+        /// See `moved_with`.
+        moved_with: Option<u32>,
         disk: Mutex<Box<dyn Disk>>,
     }
 
@@ -1450,10 +1450,12 @@ mod durable {
             LanAuthority::start_persistent(now, store, empty)
         }
 
-        /// Whether this start changed the origin of controllers that still exist.
-        /// Their clients look for the old one. The next start says false.
-        pub fn has_moved(&self) -> bool {
-            self.moved
+        /// If this start changed the stored origin while there were controllers:
+        /// the highest number given out by then. The clients of those up to it
+        /// may look for another origin. This is a hint, not a record: no later
+        /// start repeats it, not even if this one fails after its first save.
+        pub fn moved_with(&self) -> Option<u32> {
+            self.moved_with
         }
 
         /// Random per start, so clients can tell a restart.
@@ -1976,7 +1978,8 @@ mod durable {
             authority.saved_wall = now.unix_seconds;
             let store = PairingStore {
                 instance,
-                moved: loaded.moved && !authority.controllers.is_empty(),
+                moved_with: (loaded.moved && !authority.controllers.is_empty())
+                    .then(|| authority.last_pairing_number()),
                 disk: Mutex::new(disk),
             };
             Ok((authority, store))

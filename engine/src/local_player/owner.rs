@@ -397,9 +397,12 @@ Restart the player, check this list, and remove devices again if needed."
         "clock_behind" => return clock_wrong(now).into(),
         "address_changed" => {
             "\
-This player has got a new address since it last ran. The pairings are still
-valid, but a device finds the player only after you enter the new address there.
-To see the address, run: cassist-engine player status"
+The address of this player was changed. The pairings are still valid. If a device
+still uses the old address, enter the new one there, or pair it again.
+To see the address, run: cassist-engine player status
+Home Assistant asks for a new code too: select Reconfigure there.
+If you restored a backup, check this list: devices that you removed since then
+may be paired again."
         }
         "pairing_no_place" => {
             "\
@@ -745,7 +748,7 @@ Usually, only a part of that folder was restored or replaced.",
         ),
         "identity_clock_wrong" => (
             "This computer's clock is not set, or was just corrected.",
-            Retries("Correct the date and time, or wait until this computer has set them."),
+            Retries("Check the date and time, or wait until this computer has set them."),
         ),
         "pairing_clock_ahead" => (
             "This computer's clock is far ahead of the time in the saved pairings.",
