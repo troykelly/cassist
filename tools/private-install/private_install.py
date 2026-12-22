@@ -18,6 +18,7 @@ from pathlib import Path
 import platform
 import re
 import select
+import shlex
 import shutil
 import signal
 import stat
@@ -53,15 +54,19 @@ SANDBOX = ('NoNewPrivileges=yes', 'PrivateUsers=yes', 'ProtectSystem=strict', 'R
            'LockPersonality=yes', 'RestrictSUIDSGID=yes', 'RestrictNamespaces=yes', 'RestrictAddressFamilies=AF_UNIX',
            'SystemCallArchitectures=native', 'SystemCallFilter=@system-service',
            'SystemCallErrorNumber=EPERM')
-# How another file can weaken what we rely on. First, settings whose value in
-# force systemd reports; then lists, where only adding or only clearing weakens.
-RELIED_ON = {**{name: 'yes' for name in ('NoNewPrivileges', 'PrivateUsers', 'LockPersonality', 'RestrictSUIDSGID',
-                                         'RestrictNamespaces', 'RuntimeDirectoryPreserve')},
-             'ProtectSystem': 'strict', 'RestrictAddressFamilies': 'AF_UNIX', 'KillMode': 'control-group'}
-ADDING_WEAKENS = {'ReadWritePaths', 'BindPaths', 'StateDirectory', 'CacheDirectory', 'LogsDirectory',
-                  'ConfigurationDirectory', 'RootDirectory', 'RootImage', 'ExecStart', 'PermissionsStartOnly',
-                  'SystemCallFilter', 'SystemCallArchitectures'}
-CLEARING_WEAKENS = {'ReadOnlyPaths', 'ExecStart', 'ExecStartPre', 'SystemCallFilter', 'SystemCallArchitectures'}
+# Values that systemd must report as in force, whatever other files say.
+RELIED_ON = {**{name: ('yes',) for name in ('NoNewPrivileges', 'PrivateUsers', 'LockPersonality', 'RestrictSUIDSGID',
+                                            'RestrictNamespaces', 'RuntimeDirectoryPreserve')},
+             'ProtectSystem': ('strict',), 'RestrictAddressFamilies': ('AF_UNIX',),
+             'KillMode': ('control-group', 'mixed')}
+# Settings in other files that cannot weaken the protection. Anything not known
+# here is reported as unconfirmed, never as safe.
+HARMLESS = {'Description', 'Documentation', 'StartLimitIntervalSec', 'StartLimitInterval', 'StartLimitBurst',
+            'TimeoutSec', 'TimeoutStartSec', 'TimeoutStopSec', 'TimeoutAbortSec', 'TimeoutStopFailureMode',
+            'RestartSec', 'Nice', 'OOMScoreAdjust', 'CPUWeight', 'CPUQuota', 'IOWeight', 'MemoryHigh', 'MemoryMax',
+            'MemoryLimit', 'TasksMax', 'LimitCORE', 'LimitNOFILE', 'SyslogIdentifier'}
+OLD_NAMES = {'ReadWriteDirectories': 'ReadWritePaths', 'ReadOnlyDirectories': 'ReadOnlyPaths'}
+CLEARING_REMOVES = {'ReadOnlyPaths', 'ExecStartPre', 'SystemCallFilter', 'SystemCallArchitectures'}
 # Runs in the service's own sandbox before every start. systemd can skip file
 # protection without an error when it lacks permission, so prove it is there.
 CHECK = '; '.join((
@@ -91,6 +96,15 @@ class Refused(Exception):
     def __init__(self, *problems):
         super().__init__('\n'.join(problems))
         self.problems = problems
+
+
+class NoRecord(Refused):
+    """The install folder is there, but its record is damaged or missing."""
+
+    def __init__(self, what):
+        super().__init__(f'{what} Nothing was changed. If this tool made that folder, run uninstall: it removes what '
+                         'it can prove is its own, or says what to do by hand. Then you can install again.')
+        self.what = what
 
 
 class Failed(Exception):
@@ -173,24 +187,23 @@ WantedBy=default.target
 '''
 
 
-def service_settings(text):
-    """[(name, value)] from the [Service] section of a systemd file, in order."""
+def unit_settings(text):
+    """[(section, name, value)] from a systemd file. What cannot be read for certain appears as an unknown name."""
     found, section, held = [], '', ''
-    for line in text.splitlines():
+    if '\\' in text:
+        found.append(('', 'a backslash', ''))  # Joined lines and escapes: read below, but not trusted.
+    for line in re.split(r'[\n\r\0]', text):
         line = line.strip()
-        if line.startswith(('#', ';')) or not line and not held:
+        if not line or line.startswith(('#', ';')):
             continue
-        line = held + line
-        held = line[:-1] + ' ' if line.endswith('\\') else ''
-        if held:
-            continue
-        if line.startswith('['):
+        line, held = held + line, ''
+        if (len(line) - len(line.rstrip('\\'))) % 2:
+            held = line[:-1] + ' '
+        elif line.startswith('['):
             section = line
-        elif section == '[Service]' and '=' in line:
+        else:
             name, _, value = line.partition('=')
-            found.append((name.strip(), value.strip()))
-    if held:
-        raise ValueError('unfinished line')
+            found.append((section, name.strip(), value.strip()))
     return found
 
 
@@ -264,6 +277,7 @@ class Installer:
         self.unit = self.base('XDG_CONFIG_HOME', '.config') / 'systemd/user' / UNIT
         self.default_unit = self.unit
         self.removing = False
+        self.proven = False  # Whether a service file of ours names this install folder.
         self.lock_fd = None
         self.held = {}
         self.given_up = None
@@ -396,9 +410,8 @@ class Installer:
                 strange = set(os.listdir(self.root)) - {'lock', '.state.json.tmp'}
             except FileNotFoundError:  # An uninstall removed the folder just now.
                 strange = set()
-            if strange:
-                raise Refused(f'{shown(str(self.root))} has files but no install record. '
-                              'This tool will not take it over; move that folder away first.') from None
+            if strange and not self.proven:
+                raise NoRecord(f'{shown(str(self.root))} has files but no install record.') from None
             return dict(EMPTY)
         except (OSError, ValueError):
             state = None
@@ -409,7 +422,9 @@ class Installer:
                 or not (state['unit'] is None or isinstance(state['unit'], str))
                 or not all(state[key] is None or valid_entry(state[key]) for key in ('active', 'previous'))
                 or not (state['pending'] in (None, UNINSTALL) or valid_entry(state['pending']))):
-            raise Refused(f'The install record {shown(str(self.state_file))} is damaged. Nothing was changed.')
+            if self.proven:
+                return dict(EMPTY)
+            raise NoRecord(f'The install record {shown(str(self.state_file))} is damaged.')
         if not any_unit and state['unit'] is not None and real(state['unit']) != real(self.unit):
             raise Refused(f'This install put its service in {shown(state["unit"])}, but this run would use '
                           f'{shown(str(self.unit))}. Run it again with the XDG_CONFIG_HOME used to install. '
@@ -608,6 +623,13 @@ class Installer:
             raise Refused(f'{what} {UNIT} belongs to the install in {shown(owner)}, not to '
                           f'{shown(str(self.root))}. Run this again with the XDG_DATA_HOME used to install it.')
 
+    def refuse_mounts(self):
+        for mount in self.mounts():
+            for place in (self.root, Path(self.env.get('XDG_RUNTIME_DIR') or '/run') / RUNTIME):
+                if mount.point == real(place) or real(place) in mount.point.parents:
+                    raise Refused(f'Something is mounted at {shown(str(mount.point))}, inside a folder this tool '
+                                  'manages. Unmount it first, so that its files cannot be removed.')
+
     def guard(self, removing=False):
         """Refuse unless the unit, on disk and in systemd, is absent or belongs to this install folder.
 
@@ -615,11 +637,7 @@ class Installer:
         An uninstall also finds them where systemd or this shell now looks, and does
         not need to know every place systemd looks.
         """
-        for mount in self.mounts():
-            for place in (self.root, Path(self.env.get('XDG_RUNTIME_DIR') or '/run') / RUNTIME):
-                if mount.point == real(place) or real(place) in mount.point.parents:
-                    raise Refused(f'Something is mounted at {shown(str(mount.point))}, inside a folder this tool '
-                                  'manages. Unmount it first, so that its files cannot be removed.')
+        self.refuse_mounts()
         service = self.service()
         if 'LoadState' not in service or 'ActiveState' not in service:
             raise Refused(f'Your systemd user manager did not describe {UNIT}.')
@@ -667,40 +685,66 @@ class Installer:
                           'Its XDG_CONFIG_HOME is different; use the same value here.')
 
     def drop_ins(self, service=None):
-        """(What to say about other files that change our unit, or ''; whether they weaken its protection)."""
+        """What to say about other files that change our unit, and '', 'unsure' or 'removed' for its protection."""
         paths = (self.service() if service is None else service).get('DropInPaths', '').split()
         if not paths:
-            return '', False
+            return '', ''
         text = f'Other files change this service: {shown(" ".join(paths))}. '
-        weak = self.weakened(paths)
-        if not weak:
-            return text + 'They do not weaken the protection it relies on.', False
-        return text + (f'They weaken its protection, or could not be checked ({", ".join(weak)}). '
-                       'Move them away and run install again, unless you want them.'), True
-
-    def weakened(self, paths):
-        """The relied-on settings that these files weaken, and the files that cannot be read."""
-        weak, reported = set(), {}
+        code, out, _ = self.systemctl('show', *(word for name in RELIED_ON for word in ('-p', name)), UNIT, '--all',
+                                      timeout=10)
+        in_force = dict(line.split('=', 1) for line in out.splitlines() if '=' in line) if code == 0 else {}
+        removed = {name for name in RELIED_ON if in_force.get(name) and in_force[name] not in RELIED_ON[name]}
+        unsure = set()
+        try:
+            library = self.load(any_unit=True)['active']['library']
+        except (Refused, TypeError):
+            library = ''
         for path in paths:
             try:
-                settings = service_settings(Path(path).read_text())
+                settings = unit_settings(Path(path).read_text(encoding='utf-8-sig'))
             except (OSError, ValueError):
-                weak.add(shown(path))
+                unsure.add(shown(path))
                 continue
-            for name, value in settings:
-                if name in RELIED_ON and value != RELIED_ON[name]:
-                    # Another file may have the last word, so ask what is in force.
-                    if not reported:
-                        code, out, _ = self.systemctl(
-                            'show', *(word for name in RELIED_ON for word in ('-p', name)), UNIT, timeout=10)
-                        reported = dict(line.split('=', 1) for line in out.splitlines() if '=' in line)
-                    if reported.get(name) != RELIED_ON[name]:
-                        weak.add(name)
-                elif (name in CLEARING_WEAKENS and not value or name in ADDING_WEAKENS and value
-                      and not (name == 'SystemCallFilter' and value.startswith('~'))  # Allows less.
-                      and (name, value) != ('SystemCallArchitectures', 'native')):
-                    weak.add(name)
-        return sorted(weak)
+            for section, name, value in settings:
+                effect = self.effect(section, OLD_NAMES.get(name, name), value, in_force, library)
+                if effect:
+                    (removed if effect == 'removed' else unsure).add(shown(name))
+        unsure -= removed
+        if removed:
+            text += (f'They remove protection that this service needs ({", ".join(sorted(removed))}). '
+                     'Move them away and run install again. ')
+        if unsure:
+            text += (f'Their effect on its protection could not be confirmed ({", ".join(sorted(unsure))}). '
+                     'Check that you want them. ')
+        if not removed and not unsure:
+            text += 'All of their settings are known not to weaken its protection.'
+        return text.strip(), 'removed' if removed else 'unsure' if unsure else ''
+
+    def effect(self, section, name, value, in_force, library):
+        """'' if this setting is known not to weaken the protection, else 'unsure' or 'removed'."""
+        if name in HARMLESS:
+            return ''
+        if section != '[Service]':
+            return 'unsure'
+        if name in RELIED_ON:  # drop_ins() already compared what is in force.
+            return '' if in_force.get(name) in RELIED_ON[name] else 'unsure'
+        if name in CLEARING_REMOVES and not value or name == 'ExecStart' and re.match(r'[-@:!|]*\+', value):
+            return 'removed'
+        if (name == 'ReadOnlyPaths' or name == 'SystemCallFilter' and value.startswith('~')
+                or (name, value) == ('SystemCallArchitectures', 'native')):
+            return ''
+        if name == 'ReadWritePaths':
+            try:
+                paths = [word.lstrip('+-') for word in shlex.split(value)]
+            except ValueError:
+                return 'unsure'
+            if all(path == '/tmp' for path in paths):  # Already allowed.
+                return ''
+            root, music = real(self.root), real(library or self.root)
+            for path in (real(path) for path in paths if os.path.isabs(path) and '%' not in path):
+                if path in (root, music, *root.parents) or root in path.parents or music in path.parents:
+                    return 'removed'
+        return 'unsure'
 
     def mounts(self):
         """Every mount, in the kernel's order."""
@@ -1049,12 +1093,25 @@ class Installer:
 
     def remove_version(self, folder):
         self.step('remove version')
-        for name in ('manifest.json', BINARY, '.manifest.json.tmp', f'.{BINARY}.tmp'):
-            self.unlink(folder / name)
+        place = folder  # The folder that must be writable for the next removal.
         try:
+            for name in ('manifest.json', BINARY, '.manifest.json.tmp', f'.{BINARY}.tmp'):
+                self.unlink(folder / name)
+            place = folder.parent
             os.rmdir(folder)
-        except OSError:
-            self.say(f'Left {shown(str(folder))}: it holds files this tool did not create.')
+        except OSError as error:
+            if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                self.say(f'Left {shown(str(folder))}: it holds files this tool did not create.')
+                return
+            raise Failed(f'Files in {shown(str(place))} could not be removed: {error.strerror}. To allow it, run: '
+                         f'chmod u+rwx -- {shlex.quote(str(place))}') from error
+
+    def discard(self, folder):
+        """Remove a version that is no longer needed. Failing to must not stop anything else."""
+        try:
+            self.remove_version(folder)
+        except Failed as error:
+            self.say(str(error))
 
     def prune(self):
         """Keep active, rollback and the newest others up to KEEP; drop partial ones."""
@@ -1067,10 +1124,10 @@ class Installer:
             try:
                 spare.append(((folder / 'manifest.json').stat().st_mtime_ns, folder))
             except FileNotFoundError:
-                self.remove_version(folder)
+                self.discard(folder)
         spare.sort(reverse=True)
         for _, folder in spare[max(0, KEEP - max(2, len(needed))):]:
-            self.remove_version(folder)
+            self.discard(folder)
 
     # Service
 
@@ -1259,7 +1316,7 @@ class Installer:
             self.save(active=None, previous=state['previous'], pending=None, unit_digest=None)
             return True, 'There was no earlier version, so the service was removed.'
         if not self.intact(active['commit']):
-            raise Failed(self.damaged(active))
+            raise Failed(self.damaged(state))
         self.apply(active)
         reason = self.healthy(active)
         self.save(active=active, previous=state['previous'], pending=None)
@@ -1267,9 +1324,19 @@ class Installer:
             return False, f'Version {active["commit"][:12]} was put back, but {reason}.'
         return True, f'Version {active["commit"][:12]} was put back and is healthy.'
 
-    def damaged(self, entry):
-        return (f'The stored version {entry["commit"][:12]} is missing or damaged, so it was not started. To repair '
-                'it, check out that commit or a newer one and run install, or run uninstall to remove the player.')
+    def damaged(self, state):
+        """What to say when the active version cannot be used."""
+        text = (f'The stored version {state["active"]["commit"][:12]} is missing or damaged, so this tool will not '
+                'start it. ')
+        if self.usable(state['previous']):
+            text += f'Run rollback to use version {state["previous"]["commit"][:12]} instead, or c'
+        else:
+            text += 'C'
+        return text + ('heck out that commit or a newer one and run install to rebuild it, or run uninstall to '
+                       'remove the player.')
+
+    def usable(self, entry):
+        return bool(entry) and self.intact(entry['commit'])
 
     def settle(self):
         """Repair an interrupted run before checking anything a new version needs."""
@@ -1350,8 +1417,8 @@ class Installer:
             self.recover()
             state = self.load()
             if state['active'] == entry and not state['pending'] and self.applied(entry):
-                changed, serious = self.drop_ins()
-                self.say(f'{version} is already installed and running.' + ('' if serious else ' Nothing to do.'))
+                changed, doubt = self.drop_ins()
+                self.say(f'{version} is already installed and running.' + ('' if doubt else ' Nothing to do.'))
             else:
                 self.renew(entry)
                 changed, _ = self.drop_ins()
@@ -1380,7 +1447,7 @@ class Installer:
             if new and not state['pending']:  # Otherwise the service may still use it.
                 for folder in self.stored():
                     if folder.name == self.commit and folder.name not in kept:
-                        self.remove_version(folder)
+                        self.discard(folder)
             raise
         finally:
             with shielded():
@@ -1433,23 +1500,28 @@ class Installer:
             # Only an interrupted rollback continues. Undoing any other change is
             # already what was asked for; going back once more would be too far.
             if state['pending'] != state['previous']:
-                if not worked:
+                if worked:
+                    self.say('The interrupted change was undone. Run rollback again only to go back one version more.')
+                    return
+                if self.usable(state['active']) or not self.usable(state['previous']):
                     raise Failed(f'The interrupted change could not be undone. {self.advice(self.load())}'.strip())
-                self.say('The interrupted change was undone. Run rollback again only to go back one version more.')
-                return
+                self.say('Going back one version more, because the active one is damaged.')
         state = self.installed()
         target = state['previous']
         if not target:
             raise Refused('There is no earlier version to go back to.')
         if not self.intact(target['commit']):
-            raise Refused(f'The earlier version {target["commit"][:12]} is missing or damaged.')
+            raise Refused(f'The earlier version {target["commit"][:12]} is missing or damaged. '
+                          'To use it, check out that commit and run install.')
         self.preflight(target)
         with self.locked():
             self.guard()
             self.unchanged(state)
             self.recover()
             self.activate(target)
-            self.say(f'Went back to version {target["commit"][:12]}. Run rollback again to undo this.')
+            self.say(f'Went back to version {target["commit"][:12]}. '
+                     + ('Run rollback again to undo this.' if self.usable(state['active']) else
+                        'The version it replaced is damaged, so rollback cannot undo this.'))
             changed, _ = self.drop_ins()
             if changed:
                 self.say(changed)
@@ -1463,7 +1535,7 @@ class Installer:
         if not state['active']:
             return change + 'Run install to try again, or uninstall to remove what is left.'
         if not self.intact(state['active']['commit']):
-            return change + self.damaged(state['active'])
+            return change + self.damaged(state)
         if state['pending'] == state['previous']:
             return change + 'Run rollback to finish going back, or upgrade to install the current checkout.'
         return change + (f'Run rollback to put version {state["active"]["commit"][:12]} back, '
@@ -1502,7 +1574,7 @@ class Installer:
             self.say(f'{name}: {shown(active[name])}')
         problems = self.manager_problems()
         if not problems and not self.intact(active['commit']):
-            problems.append('The installed player file is missing or damaged. Run install again to rebuild it.')
+            problems.append(self.damaged(state))
         if not problems:
             try:
                 self.guard()
@@ -1517,8 +1589,8 @@ class Installer:
                 self.sleep(self.poll_seconds)
                 good, text, player = self.probe(active, max(1, deadline - self.clock()))
             self.say(f'Player: {text}')
-            changed, serious = self.drop_ins()
-            if serious:
+            changed, doubt = self.drop_ins()
+            if doubt == 'removed':
                 problems.append(changed)
             elif changed:
                 self.say(changed)
@@ -1550,7 +1622,11 @@ class Installer:
         self.remove_service()
         self.clear_build()
         for folder in self.stored():
-            self.remove_version(folder)
+            try:
+                self.remove_version(folder)
+            except Failed as error:
+                raise Failed(f'The uninstall is not finished: the service was removed, but some files were not. '
+                             f'{error}\nThen run uninstall again.') from error
         self.step('remove versions')
         try:
             os.rmdir(self.versions)
@@ -1567,10 +1643,13 @@ class Installer:
         if problems:
             raise Refused(*problems)
         self.removing = True
-        recorded = self.load(any_unit=True)['unit']
+        problems = self.manager_problems()
+        try:
+            recorded = self.load(any_unit=True)['unit']
+        except NoRecord as error:
+            recorded = self.prove(error.what, online=not problems)
         if recorded:
             self.unit = Path(recorded)  # Where the install put it, whatever this shell says now.
-        problems = self.manager_problems()
         if problems:
             self.disable_only(problems)
         units = self.guard(removing=True)
@@ -1586,7 +1665,32 @@ class Installer:
         others = [path for path in service.get('DropInPaths', '').split() if not path.startswith('/usr/')]
         if others:
             self.say(f'Left {shown(" ".join(others))}: this tool did not create it.')
+        for path in (self.root.iterdir() if self.root.is_dir() else ()):
+            if path != self.versions:  # Already reported.
+                self.say(f'Left {shown(str(path))}: this tool did not create it.')
         self.say('The player was removed. Your music folder was not touched.')
+
+    def prove(self, what, online):
+        """Without a record, our own service file must name this folder. Returns its path, or refuses with steps."""
+        self.refuse_mounts()  # Never suggest deleting a folder with a drive in it.
+        steps, reasons = [], [what]
+        try:
+            units = self.guard(removing=True) if online else self.unit_files()
+            if units and (not os.path.lexists(self.state_file) or stat.S_ISREG(os.lstat(self.state_file).st_mode)):
+                self.proven = True
+                self.say(f'{what} The service file shows that this folder is its own, so the uninstall continues.')
+                return str(units[0])
+            reasons.append('No service file proves that this folder belongs to this tool.' if not units else
+                           f'{shown(str(self.state_file))} is not an ordinary file.')
+            steps += [f'systemctl --user stop {UNIT}']
+            steps += [f'rm -- {shlex.quote(str(path))}' for path in (*units, *self.links(self.unit))]
+            steps += ['systemctl --user daemon-reload']
+        except Refused as error:  # Another service has our name; leave it alone.
+            reasons += error.problems
+        root = shlex.quote(str(self.root))
+        steps += [f'ls -lR -- {root}', f'rm -r -- {root}']
+        raise Refused(*reasons, 'So nothing was removed. If the listing shows only files you do not need, you can '
+                      'finish by hand with these commands:\n    ' + '\n    '.join(steps))
 
     def disable_only(self, problems):
         """Without systemd nothing can be stopped or confirmed, so only prevent the next start."""

@@ -503,16 +503,41 @@ class PrivateInstallTest(unittest.TestCase):
         binary.chmod(0o700)
         binary.write_text(binary.read_text() + '# damaged, but it still answers\n')
         restarts = (self.state / 'calls').read_text().count('--user restart')
-        self.assertIn('run install, or run uninstall', self.status_output())
+        engine = self.root / 'versions' / self.commits['one'] / 'cassist-engine'
+        self.assertIn('Run rollback to use version ' + self.commits['one'][:12], self.status_output())
+        engine.rename(engine.with_name('away'))
+        self.assertNotIn('Run rollback', self.status_output())
         tool = self.installer()
-        with self.assertRaisesRegex(Failed, 'could not be undone.*missing or damaged, so it was not started'):
+        with self.assertRaisesRegex(Failed, 'could not be undone.*missing or damaged, so this tool will not start it'):
             tool.rollback()
         self.assertNotIn('healthy', '\n'.join(tool.output))
         self.assertEqual((self.state / 'calls').read_text().count('--user restart'), restarts)
         self.assertEqual(self.record()['pending']['commit'], self.commits['three'])
+        engine.with_name('away').rename(engine)
         self.use('two')  # What the message says to do.
         self.install()
         self.assert_running('two', 'one')
+
+    def test_rollback_replaces_a_damaged_active_version(self):
+        def damage():
+            (self.root / 'versions' / self.commits['two'] / 'cassist-engine').unlink()
+            self.git('update-ref', '-d', 'refs/remotes/origin/main')  # No exception is needed.
+        self.install()
+        self.upgrade_to('two')
+        damage()
+        self.assertIn('Run rollback to use version', self.status_output())
+        tool = self.installer()
+        tool.rollback()
+        self.assert_running('one', 'two')
+        self.assertIn('rollback cannot undo this', tool.output[-1])
+        self.refuse('check out that commit and run install', lambda: self.installer().rollback())
+        self.load_world('fresh')
+        self.stopped_during_upgrade()
+        damage()
+        tool = self.installer()
+        tool.rollback()
+        self.assert_running('one', 'two')
+        self.assertIn('because the active one is damaged', '\n'.join(tool.output))
 
     def test_status_reports_an_interrupted_change(self):
         self.stopped_during_upgrade()
@@ -934,6 +959,80 @@ class PrivateInstallTest(unittest.TestCase):
         self.installer().uninstall()
         self.assert_removed()
 
+    def test_uninstall_without_a_usable_record(self):
+        self.install()
+        self.save_world('good record')
+        record = self.root / 'state.json'
+        for harm in (lambda: record.write_text('{'), record.unlink, lambda: record.write_text('[]')):
+            self.load_world('good record')
+            harm()
+            self.refuse('run uninstall: it removes what it can prove', self.install)
+            self.refuse('run uninstall', lambda: self.installer().status())
+            self.installer().uninstall()
+            self.assert_removed()
+        # Interrupted, it leaves a good record behind.
+        self.load_world('good record')
+        record.unlink()
+        pid = self.forked(lambda: self.at('remove current', lambda: os._exit(9)).uninstall())
+        self.assertEqual(self.finish(pid), 9)
+        self.installer().uninstall()
+        self.assert_removed()
+        # Without systemd, it can still prevent the next start.
+        self.load_world('good record')
+        record.write_text('{')
+        (self.state / 'manager').write_text('offline\n')
+        with self.assertRaisesRegex(Failed, 'not finished.*Its start link was removed'):
+            self.installer().uninstall()
+
+    def test_uninstall_without_proof_gives_steps_and_changes_nothing(self):
+        self.install()
+        record = self.root / 'state.json'
+        record.write_text('{')
+        self.save_world('bad record')
+        quoted = shlex.quote(str(self.root))
+        self.unit.unlink()
+        steps = self.refuse('No service file proves', lambda: self.installer().uninstall())[-1]
+        for step in (f'systemctl --user stop {UNIT}', f'rm -- {shlex.quote(str(self.link))}', f'rm -r -- {quoted}'):
+            self.assertIn(f'\n    {step}', steps)
+        self.assertTrue((self.state / 'active').exists())
+        # Another service has our name: only the folder is ours to talk about.
+        self.load_world('bad record')
+        self.unit.write_text('[Service]\nExecStart=/bin/true\n')
+        steps = self.refuse('not created by this tool', lambda: self.installer().uninstall())[-1]
+        self.assertIn(f'rm -r -- {quoted}', steps)
+        self.assertNotIn('systemctl', steps)
+        # A drive inside the folder: never suggest deleting it.
+        self.load_world('bad record')
+        self.unit.unlink()
+        table = self.state / 'mountinfo'
+        place = str(self.root / 'x').replace(' ', '\\040')
+        table.write_text(table.read_text() + f'2 1 0:2 / {place} rw - synthetic none rw\n')
+        for problem in self.refuse('Something is mounted', lambda: self.installer().uninstall()):
+            self.assertNotIn('rm -r', problem)
+
+    def test_uninstall_reports_a_file_named_current(self):
+        self.install()
+        current = self.root / 'current'
+        current.unlink()
+        current.write_text('mine')
+        self.assertIn(f'Left {current}: this tool did not create it.', self.uninstall_output())
+        self.assertEqual(current.read_text(), 'mine')
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can write everywhere')
+    def test_a_read_only_version_folder_is_named(self):
+        self.install()
+        for folder in (self.root / 'versions' / self.commits['one'], self.root / 'versions'):
+            folder.chmod(0o500)
+            try:
+                with self.assertRaises(Failed) as caught:
+                    self.installer().uninstall()
+            finally:
+                folder.chmod(0o700)
+            self.assertIn(f'chmod u+rwx -- {shlex.quote(str(folder))}\nThen run uninstall again.',
+                          str(caught.exception))
+        self.installer().uninstall()
+        self.assert_removed()
+
     def test_an_unfinished_foreign_file_is_left(self):
         self.install()
         temporary = self.unit.with_name(f'.{UNIT}.tmp')
@@ -969,43 +1068,58 @@ class PrivateInstallTest(unittest.TestCase):
 
     def in_force(self, **changes):
         (self.state / 'in-force').write_text(''.join(
-            f'{name}={value}\n' for name, value in {**private_install.RELIED_ON, **changes}.items()))
+            f'{name}={value}\n' for name, value in
+            {**{name: values[0] for name, values in private_install.RELIED_ON.items()}, **changes}.items()))
 
-    def test_files_that_weaken_the_service_are_reported(self):
+    def test_files_that_remove_protection_fail_status(self):
         self.install()
         self.in_force(ProtectSystem='no')
         self.drop_in('ProtectSystem=no')
-        self.assertIn('weaken its protection, or could not be checked (ProtectSystem)', self.status_output())
+        self.assertIn('remove protection that this service needs (ProtectSystem)', self.status_output())
         repeat = '\n'.join(self.install().output)
         self.assertIn('extra.conf', repeat)
         self.assertNotIn('Nothing to do', repeat)
         self.assertIn('extra.conf', '\n'.join(self.upgrade_to('two').output))
         self.in_force()
-        for line in ('ReadWritePaths=/srv', 'BindPaths=/srv', 'ReadOnlyPaths=', 'ExecStartPre=', 'SystemCallFilter=',
-                     'SystemCallFilter=@mount', 'SystemCallArchitectures=x86', 'StateDirectory=x',
-                     'ReadWritePaths=\\\n# comment\n/srv'):
+        for line in ('ReadOnlyPaths=', 'ReadOnlyDirectories=', 'ExecStartPre=', 'SystemCallFilter=', 'ReadWritePaths=/',
+                     'SystemCallArchitectures=', 'ExecStart=-+/bin/true', f'ReadWritePaths=/srv "{self.music}"',
+                     f'ReadWriteDirectories="{self.music}/new"', f'ReadWritePaths={self.world}',
+                     '\ufeff[Service]\nReadOnlyPaths='):
             with self.subTest(line):
                 self.drop_in(line)
-                self.assertIn(line.split('=')[0], self.status_output())
-        self.drop_in('KillMode=none')
-        (self.state / 'in-force').write_text('')  # systemd does not say.
-        self.assertIn('(KillMode)', self.status_output())
-        (self.state / 'drop-ins').write_text('/nonexistent/x.conf')
-        self.assertIn('could not be checked (/nonexistent/x.conf)', self.status_output())
-        self.assertIn('Left /nonexistent/x.conf', self.uninstall_output())
+                if line.startswith('\ufeff'):
+                    (self.state / 'extra.conf').write_text(line)
+                self.assertIn('remove protection', self.status_output())
 
-    def test_harmless_changes_are_reported_but_healthy(self):
+    def test_unknown_changes_are_never_called_safe(self):
         self.install()
         self.in_force()
-        for line in ('TimeoutStopSec=30', 'Environment=X=ProtectSystem=no', 'ReadOnlyPaths=/srv',
-                     'ProtectSystem=strict',
-                     '# ProtectSystem=no', 'SystemCallFilter=~@chown', 'ExecStartPre=/bin/true',
-                     'ProtectSystem=no\nProtectSystem=strict', '[Unit]\nExecStart=x'):
+        for line in ('PrivateMounts=no', 'ReadWritePaths=/srv', 'BindPaths=/srv', 'Environment=LD_PRELOAD=/x', 'User=x',
+                     'SystemCallFilter=@mount', 'SystemCallArchitectures=x86', 'ReadWritePaths=%h', '[Unit]\nExecStart=x',
+                     'ReadWritePaths="', 'TimeoutStopSec=1\\ \nPrivateMounts=no', 'Description=x\\\\\nPrivateMounts=no',
+                     'no equals sign'):
             with self.subTest(line):
                 self.drop_in(line)
-                tool = self.installer()
-                self.assertTrue(tool.status(), tool.output)
-                self.assertIn('They do not weaken the protection', '\n'.join(tool.output))
+                text = '\n'.join(self.healthy_output())
+                self.assertIn('could not be confirmed', text)
+                self.assertNotIn('known not to weaken', text)
+        self.assertNotIn('Nothing to do', '\n'.join(self.install().output))
+        self.drop_in('KillMode=none')
+        (self.state / 'in-force').write_text('')  # systemd does not say.
+        self.assertIn('could not be confirmed (KillMode)', '\n'.join(self.healthy_output()))
+        (self.state / 'drop-ins').write_text('/nonexistent/x.conf')
+        self.assertIn('could not be confirmed (/nonexistent/x.conf)', '\n'.join(self.healthy_output()))
+        self.assertIn('Left /nonexistent/x.conf', self.uninstall_output())
+
+    def test_known_harmless_changes_are_reported(self):
+        self.install()
+        self.in_force()
+        for line in ('TimeoutStopSec=30', 'ReadOnlyPaths=/srv', 'ProtectSystem=strict', '# ProtectSystem=no',
+                     'SystemCallFilter=~@chown', 'ReadWritePaths=/tmp', 'ReadWriteDirectories=-/tmp',
+                     'ProtectSystem=no\nProtectSystem=strict', '[Unit]\nDescription=Mine'):
+            with self.subTest(line):
+                self.drop_in(line)
+                self.assertIn('known not to weaken its protection', '\n'.join(self.healthy_output()))
         self.assertIn('Nothing to do', '\n'.join(self.install().output))
 
     def test_a_new_template_is_not_mistaken_for_an_edit(self):

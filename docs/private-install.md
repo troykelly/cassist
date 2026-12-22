@@ -65,7 +65,8 @@ tools/private-install/private_install.py uninstall
 - **status** changes nothing. It exits 0 only when the player is healthy. It
   explains any interrupted change and which command settles it. It also reports
   an edited service file and any other file that changes the service. Such a file
-  makes `status` fail only if it weakens the protection, or cannot be checked.
+  makes `status` fail only if it clearly removes protection. Settings that the
+  tool does not know are reported as not confirmed.
 - **uninstall** removes the service and files this tool created, and nothing else.
 
 Exit codes: 0 success, 1 failed or unhealthy, 2 refused, 130 interrupted. A
@@ -107,9 +108,14 @@ put it, even if `XDG_CONFIG_HOME` has changed since. If systemd cannot be reache
 it only removes the links that start the service, says whether it found any,
 lists what is left and says how to finish.
 
-If the stored version that should be put back is missing or damaged, the tool
-does not start it. Check out that commit or a newer one and run `install`, which
-builds it again and needs the owner's exception, or run `uninstall`.
+If the active version is missing or damaged, the tool does not start it. If the
+earlier version is intact, `rollback` uses it, without an exception. Otherwise
+check out that commit or a newer one and run `install`, which builds it again
+and needs the owner's exception, or run `uninstall`.
+
+If the install record is damaged or missing, run `uninstall`. If the service file
+proves that the data folder is its own, it removes the install as usual. If not,
+it changes nothing and prints the exact commands to finish by hand.
 
 Changing version restarts the player, so the music stops. The player's own log is
 in `journalctl --user -u cassist-player.service`.
