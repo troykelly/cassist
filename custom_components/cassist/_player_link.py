@@ -1,0 +1,434 @@
+"""One live connection to the local player; no Home Assistant import.
+
+The link never reconnects, never sends a command twice and never asks for the
+state by itself. ``api/app-wire/local-player.md`` defines the rules.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import secrets
+import socket
+import sys
+from collections import deque
+from dataclasses import dataclass
+from typing import Protocol
+
+import h11
+from wsproto import events as ws
+from wsproto.connection import ConnectionState
+from wsproto.utilities import ProtocolError
+
+from . import _player_wire as wire
+from . import client
+from ._local_transport import open_pinned
+from ._player_types import Command, NotNegotiated, Page, Reply, RequestFailed, Snapshot
+from .const import REQUEST_SECONDS
+
+_LOGGER = logging.getLogger(__name__)
+_CHUNK = 8192
+_CLOSE_SECONDS = 2
+_MAX_FRAGMENTS = 512  # the engine needs one; more would only cost time
+
+
+class LinkEvents(Protocol):
+    """Plain callbacks on the event loop. They must not block or raise.
+
+    They can come as soon as ``open_link`` has returned.
+    """
+
+    def snapshot(self, snapshot: Snapshot) -> None:
+        """Show a later snapshot; ``watch()`` itself returns the first one."""
+
+    def watch_ended(self, code: str) -> None:
+        """The engine ended the live watch; the connection is still open."""
+
+    def lost(self) -> None:
+        """The connection is gone. Called once, unless ``close()`` came first.
+
+        Open requests get their outcome right after this call.
+        """
+
+
+@dataclass(slots=True, repr=False)
+class _Request:
+    slot: str
+    operation: str
+    done: asyncio.Future
+    timer: asyncio.TimerHandle
+    folder: str | None = None
+    abandoned: bool = False  # its caller was cancelled
+
+
+@dataclass(slots=True, repr=False)
+class _Watch:
+    id: str
+    sequence: int = 0
+    accepted: bool = False  # the first snapshot is acknowledged
+    ended: str | None = None
+
+
+class _Messages:
+    """Complete text messages over one upgraded stream, with bounded memory."""
+
+    def __init__(self, reader, writer, connection, pending) -> None:
+        self._reader = reader
+        self.writer = writer
+        self._wire = connection
+        self._events = pending[0]
+
+    async def receive(self, limit: int) -> bytes:
+        text = bytearray()
+        fragments = 0
+        # Raw bytes also count, so that empty fragments and frame headers
+        # cannot keep one message going for ever.
+        budget = limit + _CHUNK
+        async with asyncio.timeout(None) as deadline:
+            while True:
+                event = next(self._events, None)
+                if event is None:
+                    chunk = await self._reader.read(_CHUNK)
+                    if not chunk:
+                        raise ConnectionError
+                    budget -= len(chunk)
+                    if budget < 0:
+                        raise client.ProtocolFailure
+                    self._wire.receive_data(chunk)
+                    self._events = self._wire.events()
+                elif isinstance(event, ws.TextMessage):
+                    data = event.data.encode("utf-8")
+                    fragments += 1
+                    if fragments > _MAX_FRAGMENTS or len(text) + len(data) > limit:
+                        raise client.ProtocolFailure
+                    text += data
+                    if event.message_finished:
+                        return bytes(text)
+                    if fragments == 1:
+                        deadline.reschedule(asyncio.get_running_loop().time() + REQUEST_SECONDS)
+                elif isinstance(event, (ws.Ping, ws.Pong)):
+                    if isinstance(event, ws.Ping):
+                        self.writer.write(self._wire.send(event.response()))
+                        # Do not read on while the peer does not take answers.
+                        await self.writer.drain()
+                    if not fragments:
+                        budget = limit + _CHUNK
+                elif isinstance(event, ws.CloseConnection) and self._wire.state is ConnectionState.REMOTE_CLOSING:
+                    raise ConnectionError
+                else:  # A binary message, or a frame that wsproto refused.
+                    raise client.ProtocolFailure
+
+    def packet(self, text: str) -> bytes:
+        return self._wire.send(ws.TextMessage(data=text))
+
+    def goodbye(self) -> bytes:
+        return self._wire.send(ws.CloseConnection(code=1000))
+
+
+class PlayerLink:
+    """At most one watch request, browse, command and ``stop`` at a time.
+
+    A second one while the first still has a waiting caller is a mistake in the
+    calling code and raises ``RuntimeError``.
+    """
+
+    def __init__(self, messages: _Messages, instance: str, events: LinkEvents) -> None:
+        self.instance = instance
+        self._messages = messages
+        self._events = events
+        self._loop = asyncio.get_running_loop()
+        self._first_id = self._next_id = secrets.randbelow(2**31 - 1) + 1
+        self._requests: dict[int, _Request] = {}
+        self._slots: dict[str, _Request] = {}
+        self._watch: _Watch | None = None
+        # Events of these can still be on their way.
+        self._retired: deque[str] = deque(maxlen=4)
+        self._over = False
+        self._task = self._loop.create_task(self._run(), name="cassist player link")
+
+    async def watch(self) -> Snapshot:
+        """Close an old watch, register a new one and return its first snapshot.
+
+        Without an answer in time the whole connection ends, because a late
+        answer would start a watch that nobody knows of. That is ``lost`` too.
+        """
+        self._check_slot("watch")
+        self._close_watch()
+        request = self._start("watch", wire.WATCH, {})
+        if request is None:
+            raise RequestFailed("lost")
+        try:
+            start = await asyncio.shield(request.done)
+        except asyncio.CancelledError:
+            request.abandoned = True
+            if self._watch is not None and not self._watch.accepted:
+                self._close_watch()
+            raise
+        if isinstance(start, RequestFailed):
+            raise start
+        current = self._watch
+        if self._over or current is None or current.id != start.watch:
+            raise RequestFailed("lost")
+        if current.ended is not None:
+            self._watch = None
+            raise RequestFailed(current.ended)
+        # Acknowledge here and not on arrival: then no later snapshot can
+        # overtake the first one.
+        current.accepted = True
+        self._send(wire.watch_ack(current.id, 0))
+        return start.snapshot
+
+    async def command(self, command: Command) -> Reply:
+        """Send once. Every outcome is a ``Reply``; only a misuse raises."""
+        body = wire.command_body(command)
+        if isinstance(body, Reply):
+            return body
+        slot = "stop" if command.kind == "stop" else "command"
+        if self._check_slot(slot, raising=False):
+            # The command of a cancelled caller has no answer yet. The engine
+            # would refuse this one in the same way.
+            return Reply("error", "rate_limited")
+        request = self._start(slot, wire.COMMAND, body)
+        if request is None:
+            return Reply("not_sent")
+        return await self._wait(request)
+
+    async def browse(self, id: str | None = None, cursor: str | None = None) -> Page:
+        """Fetch one page of a folder; without ``id`` that is the library root."""
+        body = wire.browse_body(id, cursor)
+        if isinstance(body, str):
+            raise RequestFailed(body)
+        self._check_slot("browse")
+        request = self._start("browse", wire.BROWSE, body, folder=id)
+        if request is None:
+            raise RequestFailed("lost")
+        result = await self._wait(request)
+        if isinstance(result, RequestFailed):
+            raise result
+        return result
+
+    async def close(self) -> None:
+        """Close for good. Open commands become ``unknown``; ``lost`` is not called."""
+        writer = self._messages.writer
+        try:
+            if not self._over:
+                self._finish()
+                try:
+                    writer.write(self._messages.goodbye())
+                    writer.close()
+                except (OSError, ProtocolError):
+                    writer.transport.abort()
+            # The engine accepts one connection per controller. So let it see
+            # the end before the caller opens another one.
+            await asyncio.wait({self._task}, timeout=_CLOSE_SECONDS)
+        finally:
+            writer.transport.abort()
+
+    # Requests
+
+    def _check_slot(self, slot: str, *, raising: bool = True) -> bool:
+        request = self._slots.get(slot)
+        if request is None:
+            return False
+        if not request.abandoned:
+            raise RuntimeError("the player link has such a request already")
+        if raising:
+            raise RequestFailed("rate_limited")
+        return True
+
+    def _start(self, slot: str, operation: str, body: dict, *, folder: str | None = None) -> _Request | None:
+        """Write one request, or return None if not a byte of it was written."""
+        number = self._next_id
+        if number >= 2**32 or not self._send(wire.request(number, operation, body)):
+            return None
+        self._next_id += 1
+        request = _Request(
+            slot, operation, self._loop.create_future(),
+            self._loop.call_later(REQUEST_SECONDS, self._expire, number), folder,
+        )
+        self._requests[number] = self._slots[slot] = request
+        return request
+
+    def _send(self, text: str) -> bool:
+        writer = self._messages.writer
+        if self._over or writer.transport.is_closing():
+            return False
+        try:
+            packet = self._messages.packet(text)
+        except ProtocolError:
+            return False
+        # From here on, bytes may have left. There is no drain here: requests
+        # are few and small, and the reading side waits for acknowledgements.
+        writer.write(packet)
+        return True
+
+    @staticmethod
+    async def _wait(request: _Request):
+        try:
+            return await asyncio.shield(request.done)
+        except asyncio.CancelledError:
+            request.abandoned = True
+            raise
+
+    def _take(self, number: int) -> _Request:
+        request = self._requests.pop(number)
+        del self._slots[request.slot]
+        request.timer.cancel()
+        return request
+
+    def _expire(self, number: int) -> None:
+        operation = self._requests[number].operation
+        if operation == wire.WATCH:
+            # Its late result would start a watch that nobody knows of.
+            self._lose()
+            return
+        request = self._take(number)
+        request.done.set_result(
+            Reply("unknown") if operation == wire.COMMAND else RequestFailed("deadline_exceeded")
+        )
+
+    # Incoming
+
+    async def _run(self) -> None:
+        try:
+            while True:
+                raw = await self._messages.receive(wire.MESSAGE_LIMIT)
+                if not self._over:
+                    self._handle(wire.message(raw, self._loop.time()))
+                    # Read no more while the engine does not take our answers.
+                    await self._messages.writer.drain()
+        except (OSError, TimeoutError, ProtocolError, client.ProtocolFailure):
+            pass
+        except Exception as error:  # noqa: BLE001 - its text could hold a title
+            _LOGGER.error("The player connection stopped: %s", type(error).__name__)
+        finally:
+            self._lose()
+
+    def _handle(self, message: wire.Result | wire.Failure | wire.WatchEvent | wire.WatchEnd) -> None:
+        if isinstance(message, (wire.Result, wire.Failure)):
+            self._reply(message)
+        elif message.watch in self._retired:
+            return
+        elif self._watch is None or message.watch != self._watch.id:
+            raise client.ProtocolFailure
+        elif isinstance(message, wire.WatchEnd):
+            self._retired.append(self._watch.id)
+            if self._watch.accepted:
+                self._watch = None
+                self._events.watch_ended(message.code)
+            else:  # watch() has not returned yet, and reports it.
+                self._watch.ended = message.code
+        else:
+            self._event(self._watch, message)
+
+    def _event(self, watch: _Watch, message: wire.WatchEvent) -> None:
+        if message.sequence <= watch.sequence:
+            return
+        if not watch.accepted or message.sequence != watch.sequence + 1:
+            raise client.ProtocolFailure
+        self._events.snapshot(message.snapshot)
+        watch.sequence = message.sequence
+        self._send(wire.watch_ack(watch.id, message.sequence))
+
+    def _reply(self, message: wire.Result | wire.Failure) -> None:
+        request = self._requests.get(message.id)
+        if request is None:
+            # A late reply is ignored; a reply to nothing is a fault.
+            if self._first_id <= message.id < self._next_id:
+                return
+            raise client.ProtocolFailure
+        # Check first: after a malformed reply the request is still open, and
+        # _lose() then gives it its outcome.
+        if isinstance(message, wire.Failure):
+            failure = wire.failure(request.operation, message)
+            outcome = (
+                Reply("error", failure.code) if request.operation == wire.COMMAND
+                else RequestFailed(failure.code, failure.retry_after)
+            )
+        elif request.operation == wire.COMMAND:
+            outcome = wire.command_result(message.body)
+        elif request.operation == wire.BROWSE:
+            outcome = wire.page(message.body, request.folder)
+        else:
+            outcome = wire.watch_result(message.body, self._loop.time())
+            self._watch = _Watch(outcome.watch)
+            if request.abandoned:
+                self._close_watch()
+        self._take(message.id)
+        request.done.set_result(outcome)
+
+    def _close_watch(self) -> None:
+        watch, self._watch = self._watch, None
+        if watch is not None and watch.ended is None:
+            self._retired.append(watch.id)
+            self._send(wire.watch_close(watch.id))
+
+    # The end
+
+    def _finish(self) -> None:
+        self._over = True
+        self._watch = None
+        for number in list(self._requests):
+            request = self._take(number)
+            request.done.set_result(
+                Reply("unknown") if request.operation == wire.COMMAND else RequestFailed("lost")
+            )
+
+    def _lose(self) -> None:
+        self._messages.writer.transport.abort()
+        if not self._over:
+            self._finish()
+            self._events.lost()
+
+
+async def open_link(credentials: client.Credentials, events: LinkEvents) -> PlayerLink:
+    """Connect once, and offer and require the local-player extension.
+
+    The saved instance is not compared: the pin and the accepted bearer prove
+    the engine, and a restarted engine has a new instance.
+    """
+    if not client._valid_credentials(credentials):
+        # A fault in our own storage; nobody was contacted.
+        raise client.Unavailable
+    writer = None
+    opened = False
+    try:
+        async with asyncio.timeout(REQUEST_SECONDS):
+            reader, writer = await open_pinned(credentials._origin, credentials._pin)
+            if not _watch_for_silence(writer):
+                raise NotNegotiated  # Without it we may not even offer.
+            connection, pending, echoed = await client._negotiate(reader, writer, credentials, player=True)
+            if not echoed:
+                raise NotNegotiated
+            messages = _Messages(reader, writer, connection, pending)
+            instance, in_flight = client._read_hello(await messages.receive(wire.HELLO_LIMIT))
+            if in_flight != wire.MAX_IN_FLIGHT:
+                raise client.ProtocolFailure
+        link = PlayerLink(messages, instance, events)
+        opened = True
+        return link
+    except (OSError, TimeoutError):
+        raise client.Unavailable() from None
+    except (ValueError, TypeError, RecursionError, ProtocolError, h11.ProtocolError):
+        raise client.ProtocolFailure() from None
+    finally:
+        if writer is not None and not opened:
+            writer.transport.abort()
+
+
+def _watch_for_silence(writer: asyncio.StreamWriter) -> bool:
+    """Let the kernel notice a vanished engine; False if it cannot."""
+    if writer.transport.is_closing():
+        raise ConnectionError
+    idle = getattr(socket, "TCP_KEEPIDLE", None) or getattr(socket, "TCP_KEEPALIVE", None)
+    try:
+        connection = writer.get_extra_info("socket")
+        connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        connection.setsockopt(socket.IPPROTO_TCP, idle, 15)
+        connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5)
+        connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+        if sys.platform == "linux":
+            connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 30_000)
+    except (OSError, AttributeError, TypeError):
+        return False
+    return True

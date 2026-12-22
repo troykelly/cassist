@@ -11,7 +11,17 @@ import re
 from dataclasses import dataclass
 
 from . import client
-from ._player_types import Command, Item, Page, PlayerState, Queue, Reply, Skipped, Snapshot, Track
+from ._player_types import (
+    Command,
+    Item,
+    Page,
+    PlayerState,
+    Queue,
+    Reply,
+    Skipped,
+    Snapshot,
+    Track,
+)
 from .const import REQUEST_SECONDS
 
 HELLO_LIMIT = 1024
@@ -191,9 +201,10 @@ def command_result(body: object) -> Reply:
     return Reply(outcome)
 
 
-def browse_error(failure: Failure) -> Failure:
-    _need(failure.code in _BROWSE_ERRORS)
-    return failure
+def failure(operation: str, value: Failure) -> Failure:
+    """Refuse a base error that this operation can never have."""
+    _need(value.code in _BROWSE_ERRORS if operation == BROWSE else value.code != "cursor_expired")
+    return value
 
 
 def page(body: object, asked: str | None) -> Page:

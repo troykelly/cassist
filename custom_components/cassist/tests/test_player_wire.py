@@ -206,7 +206,10 @@ class PlayerWireTest(unittest.TestCase):
             self.refuse("error", value)
         for code in ("forbidden", "unsupported_operation"):
             with self.assertRaises(client.ProtocolFailure):
-                wire.browse_error(wire.Failure(1, code, None))
+                wire.failure(wire.BROWSE, wire.Failure(1, code, None))
+        for operation in (wire.WATCH, wire.COMMAND):
+            with self.assertRaises(client.ProtocolFailure):
+                wire.failure(operation, wire.Failure(1, "cursor_expired", None))
 
 
 if __name__ == "__main__":
