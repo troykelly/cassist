@@ -881,23 +881,21 @@ fn local_wave_offer_and_request_are_opt_in() {
 fn local_wave_revoke_between_projection_and_transport_denies_release() {
     use crate::{
         lan::Secret,
-        lan_service::{LocalService, LocalWaveMetadata},
+        lan_service::{identity::Identity, LocalService, LocalWaveMetadata},
     };
     use rustls::pki_types::PrivatePkcs8KeyDer;
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let address = listener.local_addr().unwrap();
     let origin = format!("https://{address}");
-    // Use the genuinely bound service once the test's temporary reservation retires.
-    drop(listener);
     let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-    let service = LocalService::bind_with_local_wave(
-        address,
-        &origin,
-        cert.cert.into(),
-        PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-        LocalWaveMetadata::new(2, 48_000, 2).unwrap(),
-    )
-    .unwrap();
+    let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into();
+    let (identity, tls) = Identity::configure(address, &origin, cert.cert.into(), &key).unwrap();
+    // Hand over the bound listener. Rebinding its port could fail while a
+    // process that another test is starting still holds a copy.
+    let metadata = LocalWaveMetadata::new(2, 48_000, 2).unwrap();
+    let service =
+        LocalService::start_configured(listener, identity, tls, None, None, Some(metadata))
+            .unwrap();
     let handoff = service.issue_local_wave_read().unwrap();
     let envelope: Value = serde_json::from_slice(&handoff.envelope).unwrap();
     let grant = Secret::parse(envelope["grant"].as_str().unwrap()).unwrap();
