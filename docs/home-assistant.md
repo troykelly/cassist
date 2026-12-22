@@ -125,10 +125,11 @@ Home Assistant, in writing and for one exact commit. There are no automatic upda
 - **Better wait until the [private installer](private-install.md) offers network control.**
   Its service cannot be reached over the network yet. Starting the player in a terminal
   with network control, as the [player's guide](local-player.md#pairing-devices) shows, is
-  possible but **not recommended**. It then runs without the protection of that service: a
-  fault in the player, or in the program that decodes your music, could reach everything
-  that your user can, also your files and the network. The player's own secret key lies in
-  a folder that your other programs can read. And the music ends with the terminal.
+  possible but **not recommended**. It then runs without the protection of that service.
+  A damaged or hostile music file that takes over the player, or the program that decodes
+  your music, could then change your files and use the network as you. It could also read
+  the player's secret key, as every other program of your user can. And the music ends
+  with the terminal.
 - Home Assistant needs the internet at the first start with Cassist, because it downloads
   the Python packages that Cassist needs.
 
