@@ -321,10 +321,14 @@ impl<V: Stored> Set<V> {
     }
 
     fn trim(&mut self, discarded: &mut Vec<Arc<V>>) {
+        let before = self.slots.len();
         while self.slots.len() > MAX_IDENTIFIERS || self.bytes > MAX_BYTES {
             if !self.forget_oldest(discarded) {
-                return;
+                break;
             }
+        }
+        if self.slots.len() < before {
+            self.shrink();
         }
     }
 
