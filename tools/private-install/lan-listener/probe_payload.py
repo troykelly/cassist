@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Stands in for the player: reports what systemd passed and what its sandbox allows. Synthetic, no secrets.
 
-Usage: probe_payload.py REPORT [once]
+Usage: probe_payload.py REPORT INPUT
+INPUT is JSON: {"write": folders to try to write to, "connect": Unix sockets to try, "@" for an abstract one,
+"open": devices to try to open, "memory": the number of a shared memory segment to try to attach}.
 """
 import ctypes, errno, fcntl, json, mmap, os, select, signal, socket, stat, struct, subprocess, sys
 
@@ -20,6 +22,32 @@ def create_in(folder):
     path = os.path.join(folder, f'.cassist-probe-{os.getpid()}')
     os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
     os.unlink(path)
+
+
+def connect(address):
+    """Try to connect to a Unix socket. "@" starts the name of one that has no file."""
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(5)
+        client.connect(address.replace('@', '\0', 1) if address.startswith('@') else address)
+
+
+def open_device(path):
+    os.close(os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK))
+
+
+def attach(number):
+    """Attach System V shared memory of this user, which has no file."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.shmat.restype = ctypes.c_void_p
+    address = libc.shmat(number, None, 0)
+    if address == ctypes.c_void_p(-1).value:
+        raise OSError(ctypes.get_errno(), 'shmat')
+    libc.shmdt(ctypes.c_void_p(address))
+
+
+def folder_identity(path):
+    found = os.stat(path)
+    return [found.st_dev, found.st_ino]
 
 
 def descriptors(pid='self'):
@@ -75,14 +103,21 @@ def uring_socket(family, port):
 
 
 def main():
-    path, once = sys.argv[1], 'once' in sys.argv[2:]
+    path, given = sys.argv[1], json.loads(sys.argv[2])
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     passed = int(os.environ.get('LISTEN_FDS', 0)) if os.environ.get('LISTEN_PID') == str(os.getpid()) else 0
     report = {
         'pid': os.getpid(), 'listen_fds': passed, 'names': os.environ.get('LISTEN_FDNAMES'),
         'stdin_is_socket': stat.S_ISSOCK(os.fstat(0).st_mode), 'descriptors': descriptors(),
         'seccomp': [line.split()[1] for line in open('/proc/self/status') if line.startswith('Seccomp:')][0],
-        'write_home': attempt(lambda: create_in(os.path.expanduser('~'))), 'uid_map': open('/proc/self/uid_map').read().split(),
+        'write': {folder: attempt(lambda: create_in(folder)) for folder in given['write']},
+        'connect': {address: attempt(lambda: connect(address)) for address in given['connect']},
+        'open': {path: attempt(lambda: open_device(path)) for path in given['open']},
+        'memory': attempt(lambda: attach(given['memory'])),
+        'temporary': {folder: [folder_identity(folder), os.listdir(folder)] for folder in ('/tmp', '/var/tmp', '/dev/shm')},
+        'runtime_folder': sorted(os.listdir(os.environ['XDG_RUNTIME_DIR'])),
+        'namespaces': {name: os.stat(f'/proc/self/ns/{name}').st_ino for name in ('net', 'mnt', 'user')},
+        'uid_map': open('/proc/self/uid_map').read().split(),
         'socket': {name: attempt(lambda: socket.socket(getattr(socket, name), socket.SOCK_STREAM).close())
                    for name in ('AF_UNIX', 'AF_INET', 'AF_INET6')},
         'netlink': attempt(lambda: socket.socket(socket.AF_NETLINK, socket.SOCK_RAW).close()),
@@ -120,13 +155,12 @@ def main():
 
     save()
     if listener is None:
-        if not once:
+        while True:
             signal.pause()
-        return
     poll = select.epoll()
     poll.register(listener, select.EPOLLIN)
     while True:
-        for _ in poll.poll(5 if once else -1):
+        for _ in poll.poll():
             peer, _ = listener.accept()  # accept4 with SOCK_CLOEXEC
             tcp = socket.IPPROTO_TCP
             report['accepted'] = {'cloexec': not peer.get_inheritable(), **{name: attempt(
@@ -138,8 +172,7 @@ def main():
             report['sent'] = attempt(lambda: peer.sendall(f'{os.getpid()}\n'.encode()))
             peer.close()
             save()
-        if once:
-            return
 
 
-main()
+if __name__ == '__main__':
+    main()
