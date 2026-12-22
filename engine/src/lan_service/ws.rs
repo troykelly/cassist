@@ -1590,7 +1590,7 @@ impl<'a> Base<'a> {
         true
     }
 
-    fn start(&self, new: Request, now: Instant) -> Pending<'a> {
+    fn start(&mut self, new: Request, now: Instant) -> Pending<'a> {
         let (state, admission) = (self.state, self.admission);
         let locator = match &new.operation {
             Ok(AppOperation::Detail(id) | AppOperation::Library(Browse::Children(id, _))) => {
