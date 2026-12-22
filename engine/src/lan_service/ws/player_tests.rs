@@ -13,7 +13,7 @@ use crate::{
     },
 };
 use rustls::pki_types::PrivatePkcs8KeyDer;
-use std::sync::{Arc, TryLockError, Weak};
+use std::sync::{atomic::AtomicUsize, Arc, TryLockError, Weak};
 use tokio::{
     io::DuplexStream,
     sync::{mpsc, oneshot},
@@ -48,6 +48,35 @@ struct Fake {
     events: mpsc::UnboundedSender<Event>,
     refuse: Arc<Mutex<Option<NotTaken>>>,
     show: Arc<Mutex<Show>>,
+    /// How many calls to storage were dropped before they began.
+    unpolled: Arc<AtomicUsize>,
+}
+
+/// The real player can drop the call when this is polled or dropped. So the
+/// authority must not be locked then.
+struct Unlocked<T> {
+    state: Weak<State>,
+    work: flight::Work<'static, T>,
+    /// Counts the drop, until this is polled.
+    unpolled: Option<Arc<AtomicUsize>>,
+}
+
+impl<T> Future for Unlocked<T> {
+    type Output = T;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        assert_unlocked(&self.state);
+        self.unpolled = None;
+        self.work.as_mut().poll(cx)
+    }
+}
+
+impl<T> Drop for Unlocked<T> {
+    fn drop(&mut self) {
+        assert_unlocked(&self.state);
+        if let Some(unpolled) = &self.unpolled {
+            unpolled.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// What the player shows. Without `changed` it is gone.
@@ -142,6 +171,17 @@ impl Fake {
         assert!(self.events.send(event).is_ok());
     }
 
+    fn unlocked<T: 'static>(
+        &self,
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> flight::Work<'static, T> {
+        Box::pin(Unlocked {
+            state: self.state.clone(),
+            work: Box::pin(work),
+            unpolled: Some(Arc::clone(&self.unpolled)),
+        })
+    }
+
     fn assert_locked(&self) {
         let state = self.state.upgrade().unwrap();
         assert!(matches!(
@@ -183,20 +223,13 @@ impl Player for Fake {
         let (done, result) = oneshot::channel();
         let title = folder.title().map(str::to_owned);
         self.tell(Event::Browse(title, done, call));
-        let state = self.state.clone();
-        Box::pin(async move {
-            // The real player can drop the call when this is polled.
-            assert_unlocked(&state);
-            result.await.unwrap_or(Err("unavailable"))
-        })
+        self.unlocked(async { result.await.unwrap_or(Err("unavailable")) })
     }
 
     fn prepare(&self, _: &PlayerEntry, call: Call) -> Preparing {
         let (done, result) = oneshot::channel();
         self.tell(Event::Prepare(done, call, self.clone()));
-        let state = self.state.clone();
-        Box::pin(async move {
-            assert_unlocked(&state);
+        self.unlocked(async {
             let gone = Err(Refusal::Error("unavailable"));
             result.await.unwrap_or(gone)
         })
@@ -315,6 +348,7 @@ impl Rig {
             events,
             refuse: Arc::default(),
             show: Arc::default(),
+            unpolled: Arc::default(),
         };
         let rig = Self {
             service,
@@ -1733,5 +1767,64 @@ fn a_player_controller_gets_no_other_operation() {
             peer.code(id, "capability_unsupported").await;
         }
         peer.quiet(5).await;
+    });
+}
+
+/// The fake player checks each drop.
+#[test]
+fn a_storage_call_that_never_began_is_dropped_without_the_authority_lock() {
+    use flight::Operation as Asked;
+    let (rig, mut events) = Rig::new();
+    let admission = rig.admission(true);
+    let state: &State = &rig.service.state;
+    let track = Identifier::parse(&rig.track()).unwrap();
+    block_on(async {
+        let (client, server) = tokio::io::duplex(WIDE);
+        let mut ws = server_socket(server, state, &admission).await;
+        let mut peer = Peer::new(client, String::new()).await;
+        let mut socket = rig.socket(&mut ws, &admission);
+        let later = Instant::now() + LIMIT;
+        let unpolled = || rig.player.unpolled.load(Ordering::Relaxed);
+
+        // By a cancel.
+        assert!(socket.admit(1, later, Asked::Browse(None)).await.is_ok());
+        assert!(socket.flight.cancel(1));
+        assert_eq!(unpolled(), 1);
+        drop(events.recv().await);
+        // By a `stop`, which then goes to the player with the authority locked.
+        assert!(socket.admit(2, later, Asked::Play(track)).await.is_ok());
+        let play = events.recv().await;
+        let stop = Asked::Control(Control::Stop);
+        assert!(socket.admit(3, later, stop).await.is_ok());
+        assert_eq!(unpolled(), 2);
+        peer.code(2, "cancelled").await;
+        assert!(events.recv().await.unwrap().is_handed(STOP));
+        drop(play);
+        // By a revocation and the end of the connection.
+        assert!(socket.admit(4, later, Asked::Browse(None)).await.is_ok());
+        rig.revoke();
+        assert_eq!(unpolled(), 2);
+        drop(socket);
+        assert_eq!(unpolled(), 3);
+    });
+}
+
+#[test]
+fn only_a_message_about_the_player_asks_for_its_right() {
+    let (rig, _events) = Rig::with(Permission::Control, engine());
+    let admission = rig.admission(true);
+    let state: &State = &rig.service.state;
+    block_on(async {
+        for about_player in [false, true] {
+            let (_client, server) = tokio::io::duplex(WIDE);
+            let mut ws = server_socket(server, state, &admission).await;
+            let mut socket = rig.socket(&mut ws, &admission);
+            if about_player {
+                let reply = socket.reply("{}".into()).await;
+                assert!(matches!(reply, Err(End::Silent)));
+            } else {
+                assert!(socket.tell("{}".into()).await.is_ok());
+            }
+        }
     });
 }

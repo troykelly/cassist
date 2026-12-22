@@ -931,10 +931,8 @@ fn a_device_plays_stops_and_sees_the_end_of_the_real_player() {
 
         real.fixture.end();
         let end = answer(&mut socket).await;
-        assert_eq!(
-            (&end["type"], &end["code"]),
-            (&"watchEnd".into(), &"unavailable".into())
-        );
+        assert_eq!(end["type"], "watchEnd");
+        assert_eq!(end["code"], "unavailable");
         command(&mut socket, 5, "stop").await;
         assert_eq!(answer(&mut socket).await["code"], "unavailable");
     });
@@ -971,6 +969,28 @@ fn a_service_that_starts_again_still_knows_the_command_without_an_answer() {
         command(&mut socket, 2, "resume").await;
         assert_eq!(answer(&mut socket).await["body"]["reason"], "not_active");
     });
+    service.shutdown().unwrap();
+}
+
+/// Whoever drops such a future may hold the authority: that takes only the order
+/// book, which comes after it in the lock order.
+#[test]
+fn a_call_that_never_began_may_be_dropped_with_the_authority_locked() {
+    let real = RealPlayer::new();
+    let fixture = Fixture::new();
+    let service = fixture.start_with(real.given()).unwrap();
+    pair(&service, &player(&service));
+    let id = service.paired_controllers().unwrap()[0].controller_id;
+    let orders = real.linked.controllers.get(id);
+    let call = |slot| orders.open(slot, orders.number()).ok().unwrap().into();
+    let root = real.linked.player.root();
+    let browsing = real.linked.player.browse(&root, call(Slot::Browse));
+    let preparing = real.linked.player.prepare(&root, call(Slot::Play));
+    let authority = service.state.authority().unwrap();
+    drop(browsing);
+    drop(preparing);
+    drop(authority);
+    assert!(!orders.is_open(Slot::Browse) && !orders.is_open(Slot::Play));
     service.shutdown().unwrap();
 }
 

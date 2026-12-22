@@ -663,8 +663,8 @@ engine may echo the header. Parts of some can exist earlier; the
 
 - **A connection to the player.** The player has an interface for other code in its own
   process, with [change signals](#what-the-player-must-signal), track instances, folder
-  lists in playing order and [commands in order](#how-the-player-must-take-commands). No
-  network code uses it yet. The player must run inside the engine process that serves
+  lists in playing order and [commands in order](#how-the-player-must-take-commands). The
+  LAN service can use it, but nothing gives it a player yet. The player must run inside the engine process that serves
   the paired connection. Its private socket
   [must not be proxied](../../docs/local-player.md#decisions) to an app.
 - **Identifiers, pages, cursors and limits** for each controller.
