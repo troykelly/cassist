@@ -564,6 +564,54 @@ class ConnectionTest(RuntimeCase):
                 self.player = await self.set_up(self.entry)
         save.assert_not_called()
 
+    async def test_a_second_cancel_does_not_cut_off_the_way_back(self):
+        gate, setup = await self.slow_setup()
+        with self.assertLogs(level="ERROR"):
+            for _ in range(3):
+                setup.cancel()
+                await self.idle()
+                self.assertFalse(setup.done())
+            gate.set()
+            await asyncio.wait([setup])
+        self.assertTrue(setup.cancelled())
+        self.hass.config_entries.async_unload_platforms.assert_awaited_once()
+        self.assertEqual((self.links, self.time.timers), (0, []))
+
+    async def cancelled_removal(self, delete):
+        """The browser goes away twice while the token is being deleted."""
+        await self.live()
+        await self.unload(self.entry)
+        gate = asyncio.Event()
+        begun = asyncio.Event()
+
+        async def slow(*arguments):
+            begun.set()
+            await gate.wait()
+            await delete(*arguments)
+
+        manager = self.hass.config_entries
+        with patch.object(self.pairings, "remove", slow), patch.object(manager, "_async_schedule_save") as save:
+            removing = asyncio.create_task(manager.async_remove(self.entry.entry_id))
+            await begun.wait()
+            for _ in range(2):
+                removing.cancel()
+                await self.idle()
+                self.assertFalse(removing.done())
+            gate.set()
+            await asyncio.wait([removing])
+            await self.idle()
+        save.assert_called()  # or the entry would be back after a restart
+
+    async def test_a_cancelled_removal_is_still_complete(self):
+        await self.cancelled_removal(self.pairings.remove)
+        self.assertIsNone(await self.pairings.pairing(self.entry.data["pairing"]))
+        self.assertEqual(self.issues(), set())
+
+    async def test_a_cancelled_removal_still_says_what_is_left(self):
+        with self.assertLogs("custom_components.cassist", "WARNING"):
+            await self.cancelled_removal(AsyncMock(side_effect=StorageFailed))
+        self.assertEqual(self.issues(), {"pairing_not_deleted"})
+
     async def test_loading_that_never_ends_is_cut_off_after_a_while(self):
         cut_off = []
 

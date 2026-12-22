@@ -322,6 +322,56 @@ class RepairsTest(RuntimeCase):
         await self.until(lambda: self.player.access is Access.LIVE and not self.player._tasks)
         self.assertIsNone(await self.silent_since())
 
+    async def test_a_drop_while_the_date_is_being_cleared(self):
+        await self.silent()
+        await self.try_after(3600)
+        gate, real = asyncio.Event(), self.pairings.set_flags
+
+        async def slow(handle, **flags):
+            await gate.wait()
+            await real(handle, **flags)
+
+        self.engine.upgrade = "accept"
+        with patch.object(self.pairings, "set_flags", slow):
+            self.time.advance(60)
+            await self.until(lambda: self.player.access is Access.LIVE)
+            self.engine.upgrade = "503"
+            await self.engine.drop()
+            await self.until(lambda: self.player.access is Access.WAITING)
+            gate.set()
+            await self.attempt_failed()
+        self.engine.upgrade = "accept"
+        self.time.advance(90)
+        await self.until(lambda: self.player.access is Access.LIVE and not self.player._tasks)
+        self.assertIsNone(await self.silent_since())
+
+    async def test_a_date_that_could_not_be_saved_is_tried_again(self):
+        await self.silent()
+        began = int(self.time.wall)
+        with (
+            patch.object(PairingFile, "set_flags", side_effect=StorageFailed),
+            self.assertLogs("custom_components.cassist", "WARNING"),
+        ):
+            await self.try_after(3600)
+        self.assertIsNone(await self.silent_since())
+        await self.try_after(60)
+        self.assertEqual(await self.silent_since(), began)
+
+    async def test_a_token_that_goes_later_takes_its_repair_along(self):
+        await self.live()
+        await self.unload(self.entry)
+        with (
+            patch.object(self.pairings, "remove", side_effect=StorageFailed),
+            self.assertLogs("custom_components.cassist", "WARNING"),
+        ):
+            await self.remove()
+        self.assertEqual(self.issues(), {"pairing_not_deleted"})
+        with patch.object(self.pairings, "tidy", AsyncMock()):
+            await issues.tidy(self.hass)
+        self.assertEqual(self.issues(), {"pairing_not_deleted"})  # it is still there
+        await issues.tidy(self.hass)
+        self.assertEqual(self.issues(), set())
+
     async def test_the_repair_goes_when_nothing_tries_again(self):
         cases = (("401", Access.REMOVED, set()), ("no_echo", Access.UPDATE_NEEDED, {"update_needed"}))
         for upgrade, access, repairs_left in cases:
