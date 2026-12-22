@@ -207,10 +207,14 @@ If you deleted the files first, Home Assistant reports "Integration cassist not 
   folder `.storage`. Remove the pairing on the music computer. The key is useless then,
   also in backups, so you do not have to do anything else.
 
-  To delete the key too, install Cassist again, restart, and open the window to add a
-  Cassist player. You can close it without pairing. If no Cassist player is listed in Home
-  Assistant, Cassist then deletes all its old keys, and a repair tells you what to check on
-  the music computer. After that, delete the folder `custom_components/cassist` again.
+  If you also want to delete the key, install the allowed commit again, restart, and open
+  the window to add a Cassist player. You can close it without pairing. If no Cassist
+  player is listed in Home Assistant, Cassist then normally deletes all its old keys, and a
+  repair tells you what to check on the music computer. It keeps a file from a newer
+  version for at least 30 more days of running; the repair then names that file. Do what
+  the repair says and select **Done** first: without Cassist's files, Home Assistant cannot
+  show its text. Then delete the folder `custom_components/cassist` again, and restart Home
+  Assistant.
 
   If no repair appears, the key may still be there. That happens, for example, while a
   damaged copy of Home Assistant's list of integrations is in `.storage`. Its name begins
