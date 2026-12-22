@@ -44,9 +44,14 @@ def explicit_entry_verification(
     The caller supplies protected volatile storage. This neither issues nor
     redeems a grant. Keep entry data/options empty and do not persist the
     handle. Setup must be directly awaited on the same task; component
-    bootstrap and child tasks are not approval paths.
+    bootstrap and child tasks are not approval paths. A task that inherited a
+    spent approval may open its own; one that inherited a live approval may not.
     """
-    if entry.domain != DOMAIN or type(handle) is not str or not 1 <= len(handle) <= 256 or _APPROVAL.get() is not None:
+    inherited = _APPROVAL.get()
+    if (
+        entry.domain != DOMAIN or type(handle) is not str or not 1 <= len(handle) <= 256
+        or (inherited is not None and inherited.binding is not None)
+    ):
         raise ValueError("Invalid Cassist verification scope")
     owner = asyncio.current_task()
     if owner is None:

@@ -1,3 +1,5 @@
 {
-  "response": "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: application/problem+json\r\nContent-Length: 75\r\nWWW-Authenticate: Bearer realm=\"cassist-local\"\r\n\r\n{\"type\":\"/problems/unauthenticated\",\"title\":\"Unauthenticated\",\"status\":401}"
+  "response": "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: application/problem+json\r\nContent-Length: 75\r\nWWW-Authenticate: Bearer realm=\"cassist-local\"\r\n\r\n{\"type\":\"/problems/unauthenticated\",\"title\":\"Unauthenticated\",\"status\":401}",
+  "rate_limited": "HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: application/problem+json\r\nContent-Length: 69\r\nRetry-After: 1\r\n\r\n{\"type\":\"/problems/rate_limited\",\"title\":\"Rate limited\",\"status\":429}",
+  "unavailable": "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: application/problem+json\r\nContent-Length: 67\r\nRetry-After: 1\r\n\r\n{\"type\":\"/problems/unavailable\",\"title\":\"Unavailable\",\"status\":503}"
 }

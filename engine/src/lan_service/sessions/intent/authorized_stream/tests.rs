@@ -305,6 +305,7 @@ enum Forecast {
     WorkerStalled,
     WorkerClockLoss,
     WorkerExpiry,
+    WorkerExpiryOnWake,
     WorkerLate,
     WorkerRevokedBeforeStart,
     WorkerEarlyAlarm,
@@ -416,6 +417,7 @@ fn run_with_timing(fault: Forecast, timing: Timing) {
             | Forecast::WorkerStalled
             | Forecast::WorkerClockLoss
             | Forecast::WorkerExpiry
+            | Forecast::WorkerExpiryOnWake
             | Forecast::WorkerLate
             | Forecast::WorkerRevokedBeforeStart
             | Forecast::WorkerEarlyAlarm
@@ -783,6 +785,7 @@ fn run_with_timing(fault: Forecast, timing: Timing) {
             | Forecast::WorkerStalled
             | Forecast::WorkerClockLoss
             | Forecast::WorkerExpiry
+            | Forecast::WorkerExpiryOnWake
             | Forecast::WorkerLate
             | Forecast::WorkerRevokedBeforeStart
             | Forecast::WorkerEarlyAlarm
@@ -800,6 +803,8 @@ fn run_with_timing(fault: Forecast, timing: Timing) {
         if matches!(fault, Forecast::WorkerRevokedBeforeStart) {
             fence.revoke();
         }
+        // The fixture's last observation is at 100 ms and is valid for 200 ms.
+        const EXPIRY: u64 = 300_000_001;
         // Drive a chosen synthetic event schedule, independent of host timer
         // resolution and decoder thread scheduling; the UDP socket stays real.
         let origin_ns = match fault {
@@ -807,7 +812,7 @@ fn run_with_timing(fault: Forecast, timing: Timing) {
                 101_000_100
             }
             Forecast::WorkerLate => 160_000_000,
-            Forecast::WorkerExpiry => 300_000_001,
+            Forecast::WorkerExpiry => EXPIRY,
             _ => NOW,
         };
         let anchor = worker::FixtureSchedule::new(origin_ns).with_early_alarms(match fault {
@@ -815,6 +820,13 @@ fn run_with_timing(fault: Forecast, timing: Timing) {
             Forecast::WorkerRepeatedEarlyAlarm => 2,
             _ => 0,
         });
+        // Every packet window here closes before expiry, so only a late wake
+        // can carry a running worker from a valid observation to an expired one.
+        let anchor = if matches!(fault, Forecast::WorkerExpiryOnWake) {
+            anchor.with_late_wake(EXPIRY)
+        } else {
+            anchor
+        };
         let epoch = ptp.epoch();
         if matches!(
             fault,
@@ -977,6 +989,17 @@ fn run_with_timing(fault: Forecast, timing: Timing) {
                     "{end:?}, {cost:?}"
                 );
                 assert_eq!((cost.polls, cost.packets, cost.captures), (0, 0, 0));
+                // Already expired: end before any loan or wait, not after one.
+                assert_eq!((cost.decode_loans, cost.timer_wakes), (0, 0));
+            }
+            Forecast::WorkerExpiryOnWake => {
+                // The clock's own expiry would end as a stream timing error.
+                assert!(
+                    matches!(end, worker::End::ClockExpired),
+                    "{end:?}, {cost:?}"
+                );
+                assert!(cost.polls > 0 && cost.timer_wakes > 0, "{cost:?}");
+                assert_eq!((cost.packets, cost.captures), (0, 0));
             }
             Forecast::WorkerLate => {
                 assert!(
@@ -1139,6 +1162,7 @@ fn event_worker_uses_real_nonblocking_udp_and_drains() {
         Forecast::WorkerStalled,
         Forecast::WorkerClockLoss,
         Forecast::WorkerExpiry,
+        Forecast::WorkerExpiryOnWake,
         Forecast::WorkerLate,
         Forecast::WorkerRevokedBeforeStart,
         Forecast::WorkerEarlyAlarm,

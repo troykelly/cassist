@@ -32,7 +32,10 @@ class InvalidHandoff(ClientError):
 
 
 class Unavailable(ClientError):
-    """No usable stored record, connection or live response is available."""
+    """No usable stored record, connection or live response is available.
+
+    This includes a temporary engine refusal. The caller decides when to retry.
+    """
 
 
 class ProtocolFailure(ClientError):
@@ -97,7 +100,13 @@ _ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _PROTOCOL = "cassist.app.v1"
 _IO_TIMEOUT = 5
 _UPGRADE_LIMIT = 8192
-_DENIAL_LIMIT = 1024
+_REFUSAL_LIMIT = 1024
+# The only upgrade refusals with a meaning beyond a protocol failure.
+_REFUSALS = {
+    401: ("/problems/unauthenticated", "Unauthenticated", ReauthenticationRequired),
+    429: ("/problems/rate_limited", "Rate limited", Unavailable),
+    503: ("/problems/unavailable", "Unavailable", Unavailable),
+}
 
 
 def _fields(value: object, required: set[str]) -> bool:
@@ -444,12 +453,17 @@ async def _ws_text(reader, writer, wire, pending, limit: int) -> bytes:
     raise ProtocolFailure
 
 
-async def _upgrade_denial(reader, check, head, data):
+async def _upgrade_refusal(reader, check, head, data):
+    kind, title, error = _REFUSALS[head.status_code]
     expected = {
         b"connection": b"close", b"cache-control": b"no-store",
         b"content-type": b"application/problem+json",
-        b"www-authenticate": b'Bearer realm="cassist-local"',
     }
+    varying = {b"content-length"}
+    if head.status_code == 401:
+        expected[b"www-authenticate"] = b'Bearer realm="cassist-local"'
+    else:
+        varying.add(b"retry-after")
     # Inspect the original fields too: h11 may collapse identical lengths
     # (including a comma list) and unfold obsolete continuation lines.
     block, separator, _ = data.partition(b"\r\n\r\n")
@@ -462,11 +476,16 @@ async def _upgrade_denial(reader, check, head, data):
         if not colon:
             raise ProtocolFailure
         raw_headers.append((name, value.strip(b" \t")))
-    headers = _headers(raw_headers, expected.keys() | {b"content-length"})
+    headers = _headers(raw_headers, expected.keys() | varying)
     length = headers.pop(b"content-length", b"")
+    if b"retry-after" in varying:
+        # Check the v1 form and range only. This client never waits or retries.
+        delay = headers.pop(b"retry-after", b"")
+        if not re.fullmatch(rb"[1-9][0-9]{0,4}", delay) or int(delay) > 86400:
+            raise ProtocolFailure
     if (
         head.http_version != b"1.1" or headers != expected
-        or not re.fullmatch(rb"[1-9][0-9]{0,3}", length) or int(length) > _DENIAL_LIMIT
+        or not re.fullmatch(rb"[1-9][0-9]{0,3}", length) or int(length) > _REFUSAL_LIMIT
     ):
         raise ProtocolFailure
 
@@ -491,11 +510,10 @@ async def _upgrade_denial(reader, check, head, data):
             problem = _json(body)
             if (
                 _fields(problem, {"type", "title", "status"})
-                and problem["type"] == "/problems/unauthenticated"
-                and problem["title"] == "Unauthenticated"
-                and type(problem["status"]) is int and problem["status"] == 401
+                and problem["type"] == kind and problem["title"] == title
+                and type(problem["status"]) is int and problem["status"] == head.status_code
             ):
-                raise ReauthenticationRequired
+                raise error
             raise ProtocolFailure
         else:
             raise ProtocolFailure
@@ -528,8 +546,8 @@ async def _upgrade(reader, writer, credentials: Credentials):
         head = check.next_event()
         if head is h11.NEED_DATA:
             continue
-        if isinstance(head, h11.Response) and head.status_code == 401:
-            await _upgrade_denial(reader, check, head, bytes(data))
+        if isinstance(head, h11.Response) and head.status_code in _REFUSALS:
+            await _upgrade_refusal(reader, check, head, bytes(data))
         if not isinstance(head, h11.InformationalResponse) or head.status_code != 101 or head.http_version != b"1.1":
             raise ProtocolFailure
         headers = _headers(head.headers, {b"connection", b"upgrade", b"sec-websocket-accept", b"sec-websocket-protocol"})
