@@ -1,5 +1,6 @@
 """Repairs exist exactly while they are true, and their windows act once."""
 
+import asyncio
 import unittest
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -14,7 +15,12 @@ from custom_components.cassist._local_transport import IdentityMismatch
 from custom_components.cassist.const import COMMANDS, DOMAIN
 from custom_components.cassist.runtime import Access
 from custom_components.cassist.storage import PairingFile, StorageFailed
-from custom_components.cassist.tests.runtime_fixture import DAY, NAME, RuntimeCase
+from custom_components.cassist.tests.runtime_fixture import (
+    DAY,
+    NAME,
+    EntryVersion,
+    RuntimeCase,
+)
 
 
 def repairs_manager(hass):
@@ -48,6 +54,19 @@ class RepairsTest(RuntimeCase):
         self.time.advance(7 * DAY)
         self.assertEqual(self.issues(), set())  # "ends soon" is not true any more
         self.assertIs(player.access, Access.LIVE)  # the engine decides, not the date
+
+    async def test_the_reminder_follows_a_changed_clock(self):
+        await self.live(days=30)
+        self.time.wall += 24 * DAY  # corrected, or the computer was suspended
+        self.assertEqual(self.issues(), set())
+        self.time.advance(DAY)
+        self.assertEqual(self.issues(), {"approval_ending"})
+        self.time.wall += 30 * DAY  # far ahead: over
+        self.time.advance(DAY)
+        self.assertEqual(self.issues(), set())
+        self.time.wall -= 30 * DAY  # and back
+        self.time.advance(DAY)
+        self.assertEqual(self.issues(), {"approval_ending"})
 
     async def test_the_reminder_is_there_at_setup_and_goes_with_access(self):
         player = await self.live(days=6)
@@ -89,6 +108,23 @@ class RepairsTest(RuntimeCase):
             self.assertEqual(result["next_flow"][1], window["flow_id"])
         self.assertEqual(self.issues(), {"approval_ending"})  # until paired again
 
+    async def test_two_windows_of_the_reminder_open_one_pairing_window(self):
+        await self.live(days=6)
+        gate = asyncio.Event()
+
+        async def slow(flow, _input=None):
+            await gate.wait()
+            return flow.async_show_form(step_id="reconfigure")
+
+        flows = [await self.open_fix("approval_ending") for _ in range(2)]
+        with patch.object(EntryVersion, "async_step_reconfigure", slow):
+            both = [asyncio.create_task(flow.async_step_confirm({})) for flow in flows]
+            await self.idle()
+            gate.set()
+            results = await asyncio.gather(*both)
+        window, = self.hass.config_entries.flow.async_progress()
+        self.assertEqual({result["next_flow"][1] for result in results}, {window["flow_id"]})
+
     async def not_confirmed(self):
         self.entry = await self.add_entry()
         with patch.object(_player_link, "open_link", mismatch):
@@ -118,6 +154,18 @@ class RepairsTest(RuntimeCase):
         self.time.advance(3600)
         await self.idle()
         self.assertEqual(self.links, links)  # only a person tries again
+
+    async def test_a_refusal_for_now_keeps_the_repair(self):
+        flow = await self.not_confirmed()
+        for upgrade in ("503", "429"):
+            self.engine.upgrade = upgrade
+            result = await flow.async_step_confirm({})
+            self.assertEqual(result["errors"], {"base": "no_answer"})
+            self.assertEqual(self.issues(), {"not_confirmed"})
+        self.assertNotIn("retry", self.player._timers)
+        self.engine.upgrade = "accept"
+        self.assertIs((await flow.async_step_confirm({}))["type"], FlowResultType.CREATE_ENTRY)
+        self.assertEqual(self.issues(), set())
 
 
 class LeftoverTest(RuntimeCase):

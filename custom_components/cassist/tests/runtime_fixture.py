@@ -16,6 +16,7 @@ from homeassistant.config_entries import (
     ConfigFlow,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import frame
 from homeassistant.helpers import issue_registry as ir
 
 from custom_components import cassist
@@ -81,6 +82,7 @@ class RuntimeCase(unittest.IsolatedAsyncioTestCase):
         self.hass = HomeAssistant(temporary)
         self.addAsyncCleanup(self.hass.async_stop, force=True)
         loader.async_setup(self.hass)
+        frame.async_setup(self.hass)
         self.hass.config_entries = ConfigEntries(self.hass, {})
         await ir.async_load(self.hass)
         self.integration = loader.Integration(
@@ -132,6 +134,20 @@ class RuntimeCase(unittest.IsolatedAsyncioTestCase):
         async with entry.setup_lock:
             return await entry.async_unload(self.hass, integration=self.integration)
 
+    async def remove(self):
+        """Remove the entry as Core does, up to its registries."""
+        await self.hass.config_entries._async_remove(self.entry.entry_id)
+
+    async def pair_again(self):
+        """Give the entry a new token as the flow does, before the reload."""
+        attempt = await self.pairings.begin_attempt(NAME)
+        credentials = replace(self.engine.credentials(), _expires=int(self.time.wall + 30 * DAY))
+        handle = await self.pairings.save(credentials, attempt=attempt)
+        await self.pairings.set_flags(handle, watched=True)
+        await self.pairings.adopt(attempt, handle, self.entry.data["pairing"])
+        object.__setattr__(self.entry, "data", MappingProxyType({"pairing": handle}))
+        return handle
+
     async def live(self, **options):
         """An entry with a live watch."""
         self.entry = await self.add_entry(**options)
@@ -151,10 +167,10 @@ class RuntimeCase(unittest.IsolatedAsyncioTestCase):
         for _ in range(50):
             await asyncio.sleep(0)
 
-    def expire(self):
+    def expire(self, *slots):
         """Pass the 5 seconds that a command may take, for the oldest one."""
         link = self.player._link
-        link._expire(next(n for n, r in link._requests.items() if r.slot in ("command", "stop")))
+        link._expire(next(n for n, r in link._requests.items() if r.slot in (slots or ("command", "stop"))))
 
     def issues(self):
         return {issue.translation_key for issue in ir.async_get(self.hass).issues.values()}

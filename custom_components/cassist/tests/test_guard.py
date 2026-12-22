@@ -104,6 +104,14 @@ class GuardTest(unittest.TestCase):
         self.guard.snapshot(self.guard.epoch)
         self.assertTrue(self.guard.blocked)  # the old acceptance is gone too
 
+    def test_the_minute_of_the_old_block_does_not_end_the_new_one(self):
+        self.block()
+        self.guard.unknown()
+        self.assertIsNone(self.guard.due)
+        self.now += 61
+        self.guard.tick()
+        self.assertTrue(self.guard.needs_snapshot)
+
     def test_starts_blocked_after_an_unsettled_run(self):
         guard = Guard(lambda: self.now, blocked=True)
         self.assertEqual(guard.refusal("pause", person=False), "automation_refused")

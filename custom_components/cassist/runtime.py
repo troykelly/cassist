@@ -37,10 +37,12 @@ from ._player_types import (
 )
 from .const import (
     CONF_PAIRING,
+    DOMAIN,
     LIVE_SECONDS,
     RECONNECT_SECONDS,
     REMINDER_SECONDS,
     REQUEST_SECONDS,
+    WATCH_RETRY_CODES,
 )
 from .storage import PairingFile, StorageFailed
 
@@ -54,11 +56,13 @@ _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS = (Platform.MEDIA_PLAYER, Platform.SENSOR)
 IDLE_SECONDS = 60  # the engine closes a connection without a watch after this
+STOP_SECONDS = 10  # at most, before a removal goes on without it
+DAY = 86400
+LAST_DATE = 253402300799  # the end of the year 9999
 BROWSE_SECONDS = 20
 BROWSE_PAGES = 16
 BROWSE_WAITING = 4
 # Any other error says that the engine does not follow the contract.
-_WATCH_LATER = {"lost", "resync_required", "unavailable", "rate_limited", "deadline_exceeded", "cancelled"}
 _COMMAND_ERRORS = {"unavailable", "rate_limited", "deadline_exceeded", "cancelled", "forbidden"}
 
 type Attempt = Literal["ok", "not_confirmed", "no_answer"]
@@ -74,6 +78,7 @@ class Access(StrEnum):
     REMOVED = auto()
     NOT_CONFIRMED = auto()
     UPDATE_NEEDED = auto()
+    NO_ANSWER = auto()  # never live with this pairing: nothing tries again
 
 
 class Timer(Protocol):
@@ -129,7 +134,7 @@ class PlayerRuntime:
     ) -> None:
         self.access = Access.CONNECTING
         self.snapshot: Snapshot | None = None
-        self.expires = datetime.fromtimestamp(stored.expires, UTC)
+        self.expires = datetime.fromtimestamp(min(stored.expires, LAST_DATE), UTC)
         self.instance: str | None = None
         self._hass = hass
         self._entry = entry
@@ -141,6 +146,7 @@ class PlayerRuntime:
         self._around = around or Surroundings(hass.loop.time, hass.loop.call_later)
         self._guard = Guard(self._around.now, blocked=not stored.settled)
         self._subscribers: list[Callable[[], None]] = []
+        self._shown: tuple[object, ...] | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
         self._timers: dict[str, Timer] = {}
         self._link: _player_link.PlayerLink | None = None
@@ -154,7 +160,11 @@ class PlayerRuntime:
         self._commands: dict[Literal["stop", "other"], asyncio.Task[Reply]] = {}
         self._browse_lock = asyncio.Lock()
         self._browse_runs = 0
-        self._remove_stop_listener: Callable[[], None] | None = None
+        self._stopping: asyncio.Task[None] | None = None
+        # From the beginning, because the platforms can take a while to load.
+        self._remove_stop_listener: Callable[[], None] | None = hass.bus.async_listen_once(
+            EVENT_HOMEASSISTANT_STOP, self._on_home_assistant_stop,
+        )
 
     # For the entities
 
@@ -189,8 +199,9 @@ class PlayerRuntime:
         if task is None:
             slot = "stop" if stop else "other"
             task = self._spawn(self._send(link, command), "command")
-            self._commands[slot] = task
-            task.add_done_callback(lambda _: self._commands.pop(slot))
+            if not task.done():  # it is, if the link answered by itself
+                self._commands[slot] = task
+                task.add_done_callback(lambda _: self._commands.pop(slot))
         # A cancelled script must not lose the outcome.
         return await asyncio.shield(task)
 
@@ -232,9 +243,8 @@ class PlayerRuntime:
 
     def start(self) -> None:
         """Make the one attempt that each setup permits."""
-        self._remove_stop_listener = self._hass.bus.async_listen_once(
-            EVENT_HOMEASSISTANT_STOP, self._on_home_assistant_stop,
-        )
+        if self._stopped or self._hass.is_stopping:
+            return
         self._check_reminder()
         self._start_attempt()
 
@@ -244,9 +254,16 @@ class PlayerRuntime:
         await self.stop()
 
     async def stop(self) -> None:
-        """Leave no task, timer or connection behind."""
-        if self._stopped:
-            return
+        """Leave no task, timer or connection behind.
+
+        An unload and the end of Home Assistant can meet here. Both wait for
+        the same work, which goes on if one of them gives up.
+        """
+        if self._stopping is None:
+            self._stopping = self._hass.async_create_task(self._stop(), "cassist stop", eager_start=True)
+        await asyncio.shield(self._stopping)
+
+    async def _stop(self) -> None:
         self._guard.tick()
         settled = not self._guard.blocked and not self._commands
         self._stopped = True
@@ -336,7 +353,7 @@ class PlayerRuntime:
                 self._end(Access.UPDATE_NEEDED)
             case RequestFailed(code="not_found"):
                 self._end(Access.REMOVED)
-            case RequestFailed(code=code) if code not in _WATCH_LATER:
+            case RequestFailed(code=code) if code not in WATCH_RETRY_CODES:
                 self._end(Access.UPDATE_NEEDED)
             case RequestFailed():
                 if error.code == "lost":
@@ -346,16 +363,13 @@ class PlayerRuntime:
                 if not isinstance(error, client.Unavailable):
                     # Only the type: a text could hold something private.
                     _LOGGER.error("Unexpected %s while connecting to the player", type(error).__name__)
-                retry_after = getattr(error, "retry_after", None)
                 self._drop_link()
-                if repair and retry_after is None:
-                    # Still not confirmed, and only a person may try again.
+                if repair:
+                    # The repair stays until a connection works, and only a
+                    # person may try again.
                     self._end(Access.NOT_CONFIRMED)
                     return "no_answer"
-                # Only the confirmed player can have sent a Retry-After.
-                if retry_after is not None:
-                    self._set_issue(issues.NOT_CONFIRMED, False)
-                self._wait(retry_after)
+                self._wait(getattr(error, "retry_after", None))
         return "ok"
 
     def _live(self, snapshot: Snapshot) -> None:
@@ -393,8 +407,9 @@ class PlayerRuntime:
                 self._drop_link()
             self._set_timer("retry", delay, self._start_attempt)
         else:
-            # Never live with this pairing: only a person may try again.
+            # The contract forbids another attempt; a reload makes one.
             self._drop_link()
+            self.access = Access.NO_ANSWER
         self._notify()
 
     def _end(self, access: Access) -> None:
@@ -557,11 +572,11 @@ class PlayerRuntime:
             return
         left = self._ends - self._around.wall()
         self._set_issue(issues.APPROVAL_ENDING, 0 < left <= REMINDER_SECONDS)
-        # Checks again when it fires, in case the clock was changed. After the
-        # end, "ends soon" is no longer true.
-        if left > 0:
-            wait = left - REMINDER_SECONDS if left > REMINDER_SECONDS else left
-            self._set_timer("reminder", wait, self._check_reminder)
+        # After the end, "ends soon" is no longer true. Timers do not follow a
+        # changed clock or a suspended computer, so compare the dates again at
+        # least once a day. That reads nothing from the player.
+        wait = left - REMINDER_SECONDS if left > REMINDER_SECONDS else left
+        self._set_timer("reminder", min(wait, DAY) if wait > 0 else DAY, self._check_reminder)
 
     def _set_issue(self, kind: str, present: bool) -> None:
         issues.set_entry_issue(self._hass, self._entry, kind, present)
@@ -608,9 +623,17 @@ class PlayerRuntime:
             timer.cancel()
 
     def _notify(self) -> None:
-        if not self._stopped:
-            for changed in tuple(self._subscribers):
+        """Tell the subscribers, but only if something is different."""
+        shown = (self.access, self.snapshot, self.unconfirmed, self.instance)
+        if self._stopped or shown == self._shown:
+            return
+        self._shown = shown
+        for changed in tuple(self._subscribers):
+            try:
                 changed()
+            except Exception as error:  # noqa: BLE001
+                # The others must hear it, and a command must keep its reply.
+                _LOGGER.error("Unexpected %s while showing the player", type(error).__name__)
 
 
 async def async_setup_player(
@@ -628,13 +651,20 @@ async def async_setup_player(
             await pairings.set_flags(handle, settled=False)
     except StorageFailed:
         # Not ConfigEntryNotReady: Core would plan attempts of its own.
-        raise ConfigEntryError("The saved pairing could not be read or changed") from None
+        raise ConfigEntryError(translation_domain=DOMAIN, translation_key="pairing_unreadable") from None
     if stored is None:
-        raise ConfigEntryAuthFailed("The saved pairing is missing")
+        raise ConfigEntryAuthFailed(translation_domain=DOMAIN, translation_key="pairing_missing")
     try:
         await issues.raise_leftovers(hass)
     except StorageFailed:
         _LOGGER.warning("Could not look for unfinished pairings of Cassist")
+    if hass.is_stopping:
+        # Nothing was sent, so this must not cost the next start a quiet minute.
+        # The entities may still load; start() then does nothing.
+        try:
+            await pairings.set_flags(handle, settled=stored.settled)
+        except StorageFailed:
+            _LOGGER.warning("Could not save the state of %s", entry.title)
     runtime = entry.runtime_data = PlayerRuntime(hass, entry, pairings, stored, around)
     try:
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -656,9 +686,21 @@ async def async_unload_player(hass: HomeAssistant, entry: ConfigEntry) -> bool |
 
 async def async_remove_player(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Delete the token; the pairing on the player ends by itself."""
+    # Still there only if the platforms could not be unloaded. Core then
+    # removes the entry without calling the unload again.
+    if isinstance(runtime := getattr(entry, "runtime_data", None), PlayerRuntime):
+        try:
+            async with asyncio.timeout(STOP_SECONDS):
+                await runtime.stop()
+        except TimeoutError:
+            _LOGGER.warning("The connection to %s did not end in time", entry.title)
+        except Exception as error:  # noqa: BLE001 - the token must go anyway
+            _LOGGER.error("Unexpected %s while stopping the player", type(error).__name__)
+        runtime.remove_issues()
     handle = entry.data.get(CONF_PAIRING)
     if isinstance(handle, str):
         try:
-            await PairingFile.get(hass).delete(handle)
+            # Core has taken this entry out of its list already.
+            await PairingFile.get(hass).remove(handle, issues.used_handles(hass))
         except StorageFailed:
             _LOGGER.warning("Could not delete the saved pairing of %s", entry.title)
