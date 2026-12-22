@@ -49,14 +49,28 @@ part of the directory. Entries whose names are not UTF-8, or contain control or
 text-direction characters, are not shown or playable. Standard error reports
 their count as `unsupported_names`.
 
-`aac` means a raw ADTS stream. AAC in an MP4 container must be named `m4a`.
+The first audio stream in a file is played. Its codec must be listed here for the
+file's extension:
+
+| Extension | Accepted codecs |
+| --- | --- |
+| `flac` | FLAC |
+| `mp3` | MP3 |
+| `m4a` | AAC, ALAC or MP3, in an MP4 container |
+| `aac` | AAC, as a raw ADTS stream |
+| `wav` | Little-endian PCM: unsigned 8-bit; signed 16-, 24- or 32-bit; 32- or 64-bit float; A-law; mu-law |
+
+Any other codec fails with `decoder_failed`, even if the installed `ffmpeg`
+supports it.
 
 Pause sends silence and keeps the device open; stop releases it. Pause and seek
 take effect after audio already queued for the device. Once the last audio of a
-track has been rendered, pause no longer holds it and the track ends. Seeking past
-the end finishes the track. Seeking in raw ADTS files is approximate. Seeking in
-MP3 decodes from the start to land on the right audio, so far seeks in very long
-files start after a silence.
+track has been rendered, pause no longer holds it and the track ends.
+
+A seek past the end counts as a normal end of track: the state becomes `stopped`,
+not `failed`. A seek beyond 7 days is refused with `invalid_position`. Seeking in
+raw ADTS files is approximate. Seeking in MP3 decodes from the start to land on
+the right audio, so far seeks in very long files start after a silence.
 
 Raw `hw:` devices are refused with `unsupported_device`: they do not convert, and
 may play at the wrong speed. Use `default` or `plughw:`. Other names that bypass
@@ -71,9 +85,10 @@ storage. The other commands still work.
 ## Failures
 
 - **Decoder stall:** If the decoder produces nothing for 15 seconds while audio is
-  needed, playback fails with `decoder_failed`. After a seek the limit is longer,
-  because some files must be decoded from the start. Until then the output is
-  silent.
+  needed, playback fails with `decoder_failed`. The first audio after a seek may
+  take 30 seconds. MP3 is decoded from the start to find the position, so it gets a
+  further twentieth of the position, up to 5 minutes in total. Until then the
+  output is silent.
 - **Damaged files:** A file with no decodable audio, or an MP4 whose index is
   missing, fails. `ffmpeg` skips damaged parts and reports success for most
   truncated FLAC, MP3, AAC, WAV and MP4 files, so these can end early and look
@@ -82,7 +97,8 @@ storage. The other commands still work.
   programs. A decoder that hangs without writing, or an `aplay` stuck in the sound
   driver, can survive. A decoder that spins is limited to one hour of CPU time.
 - **Unresponsive storage:** If a network or FUSE filesystem stops responding,
-  commands can return `player_busy` until it recovers.
+  commands can return `player_busy` until it recovers. If it blocks the player's
+  own thread, for example while closing a track, sound stops too.
 
 ## Access
 
@@ -112,7 +128,7 @@ the [broadcast architecture](architecture.md).
 **`ffmpeg` and `aplay` are external programs.** The owner supplies both paths.
 The engine gains no codec or ALSA dependency, and neither program is bundled or
 distributed. Decoder faults stay in a separate process. The cost is extra
-processes, and supported files depend on the installed `ffmpeg`.
+processes, and the installed `ffmpeg` must include decoders for the codecs above.
 
 **The CLI is outside the app WSS rule.** The [app transport decision](ws-routing.md)
 governs how apps choose between verified local WSS and the remote path. This CLI is

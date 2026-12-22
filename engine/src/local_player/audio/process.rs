@@ -116,8 +116,9 @@ fn command(program: &Path) -> Command {
 /// newer `fd:` protocol is missing from older releases still shipped by
 /// distributions, and would share the offset.
 ///
-/// Files are untrusted, so memory, processor time, threads, streams, probing
-/// and codecs are limited. Cover art is a video stream; it is not decoded.
+/// Files are untrusted, so processor time, threads, streams, probing, codecs
+/// and the size of each single allocation are limited. Total memory is not.
+/// Cover art is a video stream; it is not decoded.
 ///
 /// Before the input, `-ss` seeks in the file. In a variable bit rate MP3 that
 /// lands far from the requested position, so for MP3 it comes after the input:

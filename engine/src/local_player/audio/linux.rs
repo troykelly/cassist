@@ -22,7 +22,7 @@ use nix::{
 
 use super::{
     process::{Decoder, Output, DECODER_TOKEN, OUTPUT_TOKEN},
-    Config, Error, State, Status, Track,
+    Config, Error, Format, State, Status, Track,
 };
 use crate::{
     session::{Limits, Session},
@@ -48,9 +48,11 @@ const DECODER_EXIT_LIMIT: Duration = Duration::from_secs(2);
 const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 /// Rendering may run ahead of its speed limit by this much, to fill buffers.
 const BURST: Duration = Duration::from_secs(1);
-/// A decoder may have to decode everything before a seek target first. It is
-/// expected to manage at least this multiple of real time.
+/// An MP3 seek decodes everything before its target. Decoding is expected to
+/// manage at least this multiple of real time.
 const SEEK_DECODE_SPEED: u32 = 20;
+/// Seven days: longer than any real track.
+const MAX_POSITION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// Only while a child is known to be finishing, never while playing or idle.
 const EXIT_POLL: Duration = Duration::from_millis(5);
 
@@ -62,6 +64,10 @@ pub(super) struct Timing {
     pub(super) grace: Duration,
     /// The decoder delivers nothing although its audio is needed.
     pub(super) decoder_stall: Duration,
+    /// Added for the first audio after a seek, to find the position.
+    pub(super) seek_allowance: Duration,
+    /// Most that the first audio may take in any case.
+    pub(super) first_audio_limit: Duration,
     /// The output accepts nothing.
     pub(super) output_stall: Duration,
     /// Multiple of real time. A sound card is slower; a device that does not
@@ -73,13 +79,22 @@ impl Timing {
     pub(super) const NORMAL: Self = Self {
         grace: Duration::from_millis(40),
         decoder_stall: Duration::from_secs(15),
+        seek_allowance: Duration::from_secs(15),
+        first_audio_limit: Duration::from_secs(5 * 60),
         output_stall: Duration::from_secs(10),
         speed: 2,
     };
 
     /// How long the first audio may take when starting at `position_ms`.
-    pub(super) fn first_audio(self, position_ms: u64) -> Duration {
-        self.decoder_stall + Duration::from_millis(position_ms) / SEEK_DECODE_SPEED
+    pub(super) fn first_audio(self, format: Format, position_ms: u64) -> Duration {
+        let mut limit = self.decoder_stall;
+        if position_ms > 0 {
+            limit += self.seek_allowance;
+            if format == Format::Mp3 {
+                limit += Duration::from_millis(position_ms) / SEEK_DECODE_SPEED;
+            }
+        }
+        limit.min(self.first_audio_limit)
     }
 }
 
@@ -502,8 +517,7 @@ impl Owner {
     }
 
     fn seek(&mut self, position_ms: u64) -> Result<(), Error> {
-        // About 49 days, and far from any overflow here or in the decoder.
-        if position_ms > u64::from(u32::MAX) {
+        if position_ms > MAX_POSITION_MS {
             return Err(Error::InvalidPosition);
         }
         let Some(active) = self.active.take() else {
@@ -544,6 +558,7 @@ impl Owner {
                 Output::spawn(&self.epoll, &self.config)?
             }
         };
+        let decoder_limit = self.timing.first_audio(track.format, position_ms);
         let decoder = Decoder::spawn(
             &self.epoll,
             &self.config,
@@ -563,7 +578,7 @@ impl Owner {
             next_frame: start_frame,
             decoder,
             decoder_ended: None,
-            decoder_limit: self.timing.first_audio(position_ms),
+            decoder_limit,
             starved: None,
             output,
             draining: None,

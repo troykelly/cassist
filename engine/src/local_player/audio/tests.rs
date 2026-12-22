@@ -37,6 +37,8 @@ const BLOCK_FRAMES: usize = 1024;
 const STEADY: Timing = Timing {
     grace: Duration::from_secs(60),
     decoder_stall: Duration::from_secs(60),
+    seek_allowance: Duration::ZERO,
+    first_audio_limit: Duration::from_secs(600),
     output_stall: Duration::from_secs(60),
     speed: 1_000_000,
 };
@@ -46,8 +48,10 @@ const EAGER: Timing = Timing {
     ..STEADY
 };
 
-// A stub that hangs watches its parent, so it cannot outlive a dead test. The
-// others end when a pipe closes.
+// A stub that hangs watches for the test process to stop being its parent, so
+// it cannot outlive a dead test, even one that died before the stub started.
+// The kernel is asked each time: `$PPID` is fixed, and may name the adopter or
+// a reused process. The other stubs end by themselves or when a pipe closes.
 const FFMPEG: &str = r#"#!/bin/sh
 at=0.000
 while [ $# -gt 0 ]; do
@@ -57,6 +61,8 @@ done
 dir=${0%/*}
 echo $$ >> "$dir/decoders"
 read -r mode < "$dir/decoder-mode"
+read -r test < "$dir/test"
+attended() { read -r _ _ _ parent _ < /proc/$$/stat && [ "$parent" = "$test" ]; }
 part() { /usr/bin/head -c 80000 /proc/self/fd/0; }
 case $mode in
 corrupt) exit 1 ;;
@@ -66,7 +72,15 @@ late-end) part; /usr/bin/sleep 0.3; exit 0 ;;
 crash) part; exit 3 ;;
 stall)
     part
-    while kill -0 "$PPID" 2>/dev/null; do /usr/bin/sleep 0.2; done
+    while attended; do /usr/bin/sleep 0.2; done
+    exit 0
+    ;;
+late-start)
+    for turn in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        attended || exit 1
+        /usr/bin/sleep 0.2
+    done
+    part
     exit 0
     ;;
 slow)
@@ -86,12 +100,14 @@ const APLAY: &str = r#"#!/bin/sh
 dir=${0%/*}
 echo $$ >> "$dir/outputs"
 read -r mode < "$dir/output-mode"
+read -r test < "$dir/test"
+attended() { read -r _ _ _ parent _ < /proc/$$/stat && [ "$parent" = "$test" ]; }
 exec 3<>"$dir/speaker" >"$dir/speaker" 3>&-
 case $mode in
 lost) /usr/bin/head -c 8192; exit 1 ;;
 unpaced) exec /usr/bin/cat > /dev/null ;;
 blocked)
-    while kill -0 "$PPID" 2>/dev/null; do /usr/bin/sleep 0.2; done
+    while attended; do /usr/bin/sleep 0.2; done
     exit 0
     ;;
 esac
@@ -113,6 +129,7 @@ impl Rig {
         mkfifo(&rig.0.join("speaker"), Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
         rig.mode("decoder", "normal");
         rig.mode("output", "normal");
+        fs::write(rig.0.join("test"), format!("{}\n", std::process::id())).unwrap();
         rig
     }
 
@@ -539,19 +556,61 @@ fn a_slow_decoder_does_not_fail() {
     let mut speaker = Speaker::open(&rig);
     player.play(rig.track(480_000)).unwrap();
     let heard = speaker.until(&player, State::Stopped);
-    assert_eq!(heard.len() as u64, 12 * PARTIAL);
+    // The stub sends the same part twelve times.
+    let sent = (0..12).flat_map(|_| 0..PARTIAL);
+    assert!(heard.into_iter().eq(sent));
     rig.assert_no_children();
 }
 
 #[test]
-fn the_first_audio_after_a_far_seek_may_take_longer() {
-    let hour = 3_600_000;
-    let normal = Timing::NORMAL;
-    assert_eq!(normal.first_audio(0), normal.decoder_stall);
-    assert_eq!(
-        normal.first_audio(hour),
-        normal.decoder_stall + Duration::from_secs(180)
-    );
+fn only_mp3_seeks_are_allowed_time_by_position() {
+    const HOUR: u64 = 3_600_000;
+    let limit = |format, position_ms| Timing::NORMAL.first_audio(format, position_ms).as_secs();
+    for format in [Format::Flac, Format::Mp4, Format::Aac, Format::Wav] {
+        assert_eq!(limit(format, 0), 15);
+        assert_eq!(limit(format, 1), 30);
+        assert_eq!(limit(format, 20 * HOUR), 30);
+    }
+    assert_eq!(limit(Format::Mp3, 0), 15);
+    assert_eq!(limit(Format::Mp3, HOUR), 210);
+    assert_eq!(limit(Format::Mp3, 20 * HOUR), 300);
+}
+
+/// The first audio comes after four seconds, twice the ordinary limit, so it
+/// is heard only if the player really applied a longer one.
+#[test]
+fn the_first_audio_after_a_seek_gets_its_allowance() {
+    const FAR: u64 = 1_200_000; // One more minute for MP3.
+    let minute = Duration::from_secs(60);
+    let rig = Rig::new();
+    rig.mode("decoder", "late-start");
+    for (format, position_ms, seek_allowance, state) in [
+        (Format::Mp3, 0, minute, State::Failed),
+        (Format::Mp3, FAR, Duration::ZERO, State::Stopped),
+        (Format::Mp4, FAR, Duration::ZERO, State::Failed),
+        (Format::Mp4, FAR, minute, State::Stopped),
+    ] {
+        let player = rig.player(Timing {
+            decoder_stall: Duration::from_secs(2),
+            seek_allowance,
+            ..EAGER
+        });
+        let mut speaker = Speaker::open(&rig);
+        let track = Track {
+            format,
+            ..rig.track(PARTIAL)
+        };
+        player.play(track).unwrap();
+        player.seek(position_ms).unwrap();
+        let heard = speaker.until(&player, state);
+        if state == State::Failed {
+            assert!(heard.is_empty());
+            assert_eq!(player.status().error, Some("decoder_failed"));
+        } else {
+            assert!(heard.into_iter().eq(0..PARTIAL));
+        }
+        rig.assert_no_children();
+    }
 }
 
 #[test]
