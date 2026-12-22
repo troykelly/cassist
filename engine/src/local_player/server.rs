@@ -15,16 +15,18 @@ use std::{
     fs::{File, Permissions},
     io,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    panic::{catch_unwind, AssertUnwindSafe},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
+    runtime::Handle,
     signal::unix::{signal, SignalKind},
     sync::{OwnedSemaphorePermit, Semaphore},
-    task::{spawn_blocking, JoinSet},
+    task::{spawn_blocking, JoinHandle, JoinSet},
     time::timeout,
 };
 
@@ -43,7 +45,36 @@ pub(super) struct Shared {
     /// Empty once shutdown has begun. Locked only to hand over a command or to
     /// read the status, neither of which waits.
     player: Mutex<Option<Player>>,
+    left_open: LeftOpen,
     user: u32,
+}
+
+/// Files of refused plays that found no thread to close them. The next call to
+/// storage does it before it opens anything. So at most one is here for each
+/// storage slot and each connection, which are what kept them open until then.
+struct LeftOpen(Mutex<Vec<Command>>);
+
+impl Drop for LeftOpen {
+    /// The process is ending and closes them. Doing it here might never return.
+    fn drop(&mut self) {
+        let files = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
+        std::mem::forget(std::mem::take(files));
+    }
+}
+
+/// Work for a thread that may fail to start. Whoever comes first takes it.
+struct Offer<T>(Arc<Mutex<Option<T>>>);
+
+impl<T> Offer<T> {
+    fn new(work: T) -> (Self, Self) {
+        let work = Arc::new(Mutex::new(Some(work)));
+        (Self(Arc::clone(&work)), Self(work))
+    }
+
+    fn take(&self) -> Option<T> {
+        let mut work = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        work.take()
+    }
 }
 
 impl Shared {
@@ -52,8 +83,89 @@ impl Shared {
             library,
             library_calls: Arc::new(Semaphore::new(LIBRARY_CALLS)),
             player: Mutex::new(Some(player)),
+            left_open: LeftOpen(Mutex::new(Vec::new())),
             user,
         })
+    }
+
+    /// Storage can hang without limit. Each call gets its slot to keep until it
+    /// really returns, so stuck calls can use up neither threads nor all
+    /// connections. `None` if no slot is free or no thread can start; `call` is
+    /// then dropped right here.
+    pub(super) fn call_storage<T: Send + 'static>(
+        self: &Arc<Self>,
+        runtime: &Handle,
+        call: impl FnOnce(&Arc<Self>, OwnedSemaphorePermit) -> T + Send + 'static,
+    ) -> Option<JoinHandle<Option<T>>> {
+        let slot = Arc::clone(&self.library_calls).try_acquire_owned().ok()?;
+        let (offer, offered) = Offer::new((call, slot));
+        let shared = Arc::clone(self);
+        let work = move || {
+            let (call, slot) = offered.take()?;
+            shared.close_left_open();
+            Some(call(&shared, slot))
+        };
+        // Tokio panics if it cannot start a thread, but leaves the work queued,
+        // where it would keep the slot. So that must be taken back.
+        let started = catch_unwind(AssertUnwindSafe(|| runtime.spawn_blocking(work)));
+        if started.is_err() {
+            drop(offer.take());
+        }
+        started.ok()
+    }
+
+    /// Closes the file of a refused play. That may never return, so it is left to
+    /// a thread of its own. `kept` is what limits these threads.
+    pub(super) fn close<K: Send + 'static>(self: &Arc<Self>, command: Command, kept: K) {
+        if !matches!(command, Command::Play(_)) {
+            return;
+        }
+        let (offer, offered) = Offer::new((command, kept));
+        let shared = Arc::clone(self);
+        let thread = std::thread::Builder::new().name("local-player-close".into());
+        #[cfg(test)]
+        let thread = if NO_THREADS.get() {
+            thread.stack_size(IMPOSSIBLE_STACK)
+        } else {
+            thread
+        };
+        let started = thread.spawn(move || {
+            if let Some((command, kept)) = offered.take() {
+                shared.close_here(command);
+                drop(kept);
+            }
+        });
+        if started.is_err() {
+            if let Some((command, kept)) = offer.take() {
+                self.lock_left_open().push(command);
+                // Only now, or there could be more of them than is said above.
+                drop(kept);
+            }
+        }
+    }
+
+    fn close_left_open(&self) {
+        let files = std::mem::take(&mut *self.lock_left_open());
+        for command in files {
+            self.close_here(command);
+        }
+    }
+
+    fn close_here(&self, command: Command) {
+        // Tests make storage hang here as well.
+        #[cfg(test)]
+        drop(self.library.hang.blocking_read());
+        drop(command);
+    }
+
+    fn lock_left_open(&self) -> MutexGuard<'_, Vec<Command>> {
+        let files = &self.left_open.0;
+        files.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(super) fn count_left_open(&self) -> usize {
+        self.lock_left_open().len()
     }
 
     /// Its tools do not exist, so nothing can be played.
@@ -148,11 +260,18 @@ fn opener(library: &Arc<Library>) -> Opener {
     Arc::new(move |path: &str| library.track(path))
 }
 
-pub(super) fn lock_player(shared: &Shared) -> std::sync::MutexGuard<'_, Option<Player>> {
-    shared
-        .player
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+/// More than there are addresses, so no thread can start with it.
+#[cfg(test)]
+pub(super) const IMPOSSIBLE_STACK: usize = 1 << 50;
+
+#[cfg(test)]
+thread_local! {
+    /// Closing a file finds no thread to spare, if asked for on this one.
+    pub(super) static NO_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn lock_player(shared: &Shared) -> MutexGuard<'_, Option<Player>> {
+    shared.player.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The listening socket, removed on drop if it is still the one bound here.
@@ -322,7 +441,7 @@ async fn execute(
 }
 
 async fn carry_out(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     permit: &Arc<OwnedSemaphorePermit>,
     command: Command,
 ) -> Result<(), Error> {
@@ -335,13 +454,9 @@ async fn carry_out(
     let mut completion = match handed {
         Ok(completion) => completion,
         Err((error, command)) => {
-            // It may hold a file, and closing that may never return. It keeps
-            // the connection's permit, which limits how many threads that takes.
-            let permit = Arc::clone(permit);
-            drop(spawn_blocking(move || {
-                let _permit = permit;
-                drop(command);
-            }));
+            // It may hold a file. The connection's permit is kept until that is
+            // closed.
+            shared.close(command, Arc::clone(permit));
             return Err(error);
         }
     };
@@ -352,22 +467,15 @@ async fn carry_out(
     }
 }
 
-/// Storage can hang without limit. Each call keeps its slot until it really
-/// returns, so stuck calls can use up neither threads nor all connections.
 async fn library_call<T: Send + 'static>(
     shared: &Arc<Shared>,
     call: impl FnOnce(&Library) -> Result<T, &'static str> + Send + 'static,
 ) -> Result<T, &'static str> {
-    let slot = Arc::clone(&shared.library_calls)
-        .try_acquire_owned()
-        .map_err(|_| "library_busy")?;
-    let shared = Arc::clone(shared);
-    spawn_blocking(move || {
-        let _slot = slot;
-        call(&shared.library)
-    })
-    .await
-    .map_err(|_| "server_io")?
+    let call = move |shared: &Arc<Shared>, _slot: OwnedSemaphorePermit| call(&shared.library);
+    let started = shared
+        .call_storage(&Handle::current(), call)
+        .ok_or("library_busy")?;
+    started.await.ok().flatten().unwrap_or(Err("server_io"))
 }
 
 fn report(player: &Player) -> StatusReport {
@@ -527,5 +635,21 @@ mod tests {
             assert_eq!(pause, json!({ "error": "not_active" }));
         };
         serve_while(&path, &shared, body);
+    }
+
+    #[test]
+    fn a_call_that_finds_no_thread_is_refused_and_keeps_no_slot() {
+        let scratch = Scratch::new();
+        let shared = Shared::idle(&scratch.0);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .thread_stack_size(IMPOSSIBLE_STACK)
+            .build()
+            .unwrap();
+        // More often than there are slots. Tokio prints a panic each time.
+        for _ in 0..=LIBRARY_CALLS {
+            let listed = runtime.block_on(library_call(&shared, |library| library.list(None)));
+            assert_eq!(listed.err(), Some("library_busy"));
+            assert_eq!(shared.library_calls.available_permits(), LIBRARY_CALLS);
+        }
     }
 }

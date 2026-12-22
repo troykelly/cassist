@@ -198,8 +198,8 @@ while the player is busy with another, and further ones get `player_busy` at onc
 `stop` is never refused because the queue is full, but it keeps its turn behind what
 is already waiting.
 
-`library_busy` means four `list` or `play` requests are already waiting for
-storage. The other commands still work.
+`library_busy` means four `list` or `play` requests are already waiting for storage,
+or that the system has no thread to spare. The other commands still work.
 
 ## Failures
 

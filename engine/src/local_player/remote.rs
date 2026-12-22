@@ -8,10 +8,10 @@
 
 use super::{
     audio::{Changes, Command, Completion, Error, Refusal, State, MAX_POSITION_MS},
-    library::{Library, Listing, Selection},
+    library::{Listing, Selection},
     server::{lock_player, Shared},
 };
-use std::{fmt, mem::ManuallyDrop, sync::Arc, time::Instant};
+use std::{fmt, sync::Arc, time::Instant};
 use tokio::{runtime::Handle, sync::OwnedSemaphorePermit};
 
 /// The one player of this process. Clones share it. None of them keeps the
@@ -153,8 +153,8 @@ impl RemotePlayer {
         held: impl Send + 'static,
     ) -> Result<FolderList, LibraryError> {
         let folder = folder.clone();
-        self.read(held, move |library, _slot, _held| {
-            let listing = library.browse(&folder.path())?;
+        self.read(held, move |shared, _slot, _held| {
+            let listing = shared.library.browse(&folder.path())?;
             Ok(FolderList::new(folder, listing))
         })
         .await
@@ -170,18 +170,17 @@ impl RemotePlayer {
         held: H,
     ) -> Result<Prepared<H>, LibraryError> {
         let entry = entry.clone();
-        self.read(held, move |library, slot, held| {
+        self.read(held, move |shared, slot, held| {
             let directory = entry.kind == EntryKind::Folder;
-            let command = match library.open_listed(&entry.path(), directory)? {
+            let command = match shared.library.open_listed(&entry.path(), directory)? {
                 Selection::Track(track) => Command::Play(track),
                 Selection::Folder(folder, _) => Command::PlayFolder(folder),
             };
             Ok(Prepared {
                 opened: Some(Opened {
                     command,
-                    _slot: slot,
-                    #[cfg(test)]
-                    library: Arc::clone(library),
+                    slot,
+                    shared: Arc::clone(shared),
                 }),
                 held: Some(held),
             })
@@ -192,65 +191,37 @@ impl RemotePlayer {
     async fn read<T: Send + 'static, H: Send + 'static>(
         &self,
         held: H,
-        read: impl FnOnce(&Arc<Library>, OwnedSemaphorePermit, H) -> Result<T, &'static str>
+        read: impl FnOnce(&Arc<Shared>, OwnedSemaphorePermit, H) -> Result<T, &'static str>
             + Send
             + 'static,
     ) -> Result<T, LibraryError> {
         if self.is_gone() {
             return Err(LibraryError::Gone);
         }
-        let slot = Arc::clone(&self.shared.library_calls)
-            .try_acquire_owned()
-            .map_err(|_| LibraryError::Busy)?;
-        let shared = Arc::clone(&self.shared);
         let call = self
-            .storage
-            .spawn_blocking(move || read(&shared.library, slot, held));
+            .shared
+            .call_storage(&self.storage, move |shared, slot| read(shared, slot, held))
+            .ok_or(LibraryError::Busy)?;
         match call.await {
-            Ok(answer) => answer.map_err(LibraryError::from_name),
+            Ok(Some(answer)) => answer.map_err(LibraryError::from_name),
             // It never ran, because the player's runtime has ended.
             Err(error) if error.is_cancelled() => Err(LibraryError::Gone),
-            Err(_) => Err(LibraryError::Io),
+            Ok(None) | Err(_) => Err(LibraryError::Io),
         }
     }
 }
 
-/// What was opened for a play, with the storage slot that it took.
+/// What was opened for a play, with the storage slot that it took. The slot is
+/// kept until the file is closed, or left for the next storage call to close.
 struct Opened {
     command: Command,
-    _slot: OwnedSemaphorePermit,
-    #[cfg(test)]
-    library: Arc<Library>,
+    slot: OwnedSemaphorePermit,
+    shared: Arc<Shared>,
 }
 
 impl Opened {
-    /// Closing a file may never return, so that is left to a thread of its own.
-    /// The slot is kept until then, which limits these threads.
-    ///
-    /// Without a thread to spare, the file stays open and its slot taken for as
-    /// long as the process runs. So this can happen no more often than there are
-    /// slots, and the caller never waits.
     fn close(self) {
-        if !matches!(self.command, Command::Play(_)) {
-            return;
-        }
-        let thread = std::thread::Builder::new().name("local-player-close".into());
-        #[cfg(test)]
-        let thread = if tests::NO_THREADS.get() {
-            // More than there are addresses, so the system refuses it.
-            thread.stack_size(1 << 50)
-        } else {
-            thread
-        };
-        // If this fails, it drops the closure, but not what is wrapped here.
-        let opened = ManuallyDrop::new(self);
-        let _ = thread.spawn(move || {
-            let opened = ManuallyDrop::into_inner(opened);
-            // Tests make storage hang here as well.
-            #[cfg(test)]
-            drop(opened.library.hang.blocking_read());
-            drop(opened);
-        });
+        self.shared.close(self.command, self.slot);
     }
 }
 
@@ -576,10 +547,20 @@ impl FolderList {
 
 /// Something that can be played, open and checked. Keeps its storage slot until
 /// it is handed over, or its file is closed on another thread: do not let it
-/// wait for anything. Dropping it drops `held` on the same thread.
+/// wait for anything. Dropping it drops `held` on the same thread; to do that
+/// elsewhere, use [`discard`](Self::discard).
 pub(crate) struct Prepared<H> {
     opened: Option<Opened>,
     held: Option<H>,
+}
+
+impl<H> Prepared<H> {
+    /// Gives up the play and returns `held`, never dropping it. So a stop can
+    /// drop a waiting play under a lock that dropping `held` takes.
+    #[must_use = "dropping `held` may take a lock"]
+    pub(crate) fn discard(mut self) -> H {
+        self.held.take().expect("only taken here or by a play")
+    }
 }
 
 impl<H> Drop for Prepared<H> {
@@ -606,7 +587,7 @@ impl<H> Drop for Prepared<H> {
 /// | `Gone` | error `unavailable` | `unavailable` |
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LibraryError {
-    /// All storage calls are taken. Nothing was read.
+    /// All storage calls are taken, or the system has no thread to spare.
     Busy,
     /// Not there, not reachable without a symlink, or now another kind.
     NotFound,
@@ -636,10 +617,12 @@ impl LibraryError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_player::Scratch;
+    use crate::local_player::{
+        server::{IMPOSSIBLE_STACK, NO_THREADS},
+        Scratch,
+    };
     use nix::{sys::stat::Mode, unistd::mkfifo};
     use std::{
-        cell::Cell,
         fs,
         future::Future,
         os::unix::fs::symlink,
@@ -650,11 +633,6 @@ mod tests {
     use tokio::{runtime::Runtime, time::timeout};
 
     const LIMIT: Duration = Duration::from_secs(20);
-
-    thread_local! {
-        /// Closing a file finds no thread to spare, if asked for on this one.
-        pub(super) static NO_THREADS: Cell<bool> = const { Cell::new(false) };
-    }
 
     struct Rig {
         remote: RemotePlayer,
@@ -699,6 +677,16 @@ mod tests {
 
         fn free_slots(&self) -> usize {
             self.remote.shared.library_calls.available_permits()
+        }
+
+        /// How often this process has a file of the library open.
+        fn count_open(&self, name: &str) -> usize {
+            let path = self.library.join(name).canonicalize().unwrap();
+            fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|link| fs::read_link(link.ok()?.path()).ok())
+                .filter(|target| *target == path)
+                .count()
         }
 
         fn order(&self, command: Command) {
@@ -1142,6 +1130,18 @@ mod tests {
             let root = Entry::root();
             let track = rig.entry(&root, "1").await;
             let authority = Arc::new(Mutex::new(()));
+            for entry in [&root, &track] {
+                let permit = Permit(Arc::clone(&authority));
+                let prepared = rig.remote.prepare(entry, permit).await.unwrap();
+                let permit = {
+                    let _deciding = authority.lock().unwrap();
+                    prepared.discard()
+                };
+                drop(permit);
+                until("not closed", || rig.free_slots() == 4).await;
+                assert_eq!(rig.count_open("1.flac"), 0);
+            }
+            assert!(rig.remote.snapshot().unwrap().track.is_none());
             for gone in [false, true] {
                 for entry in [&root, &track] {
                     let permit = Permit(Arc::clone(&authority));
@@ -1186,16 +1186,58 @@ mod tests {
                 }
                 NO_THREADS.set(false);
                 // Returned, although the file is still open.
-                assert_eq!(rig.free_slots(), before);
-                drop(hang);
+                assert_eq!(rig.count_open("1.flac"), 1);
+                let left_open = rig.remote.shared.count_left_open();
                 if threads {
+                    assert_eq!((rig.free_slots(), left_open), (before, 0));
+                    drop(hang);
                     until("still open", || rig.free_slots() == before + 1).await;
+                } else {
+                    // Nothing runs for it, so it keeps no slot either.
+                    assert_eq!((rig.free_slots(), left_open), (before + 1, 1));
+                    drop(hang);
+                    // Whatever reads storage next closes it first.
+                    rig.browse(&Entry::root()).await;
                 }
+                assert_eq!(rig.count_open("1.flac"), 0);
             }
-            // Both that found no thread keep their slots. The others still work.
-            assert_eq!(rig.free_slots(), 2);
+
+            // As many at once as there can be.
+            let mut prepared = Vec::new();
+            for _ in 0..4 {
+                prepared.push(rig.remote.prepare(&track, ()).await.unwrap());
+            }
+            NO_THREADS.set(true);
+            drop(prepared);
+            NO_THREADS.set(false);
+            assert_eq!(rig.remote.shared.count_left_open(), 4);
+            assert_eq!((rig.count_open("1.flac"), rig.free_slots()), (4, 4));
             assert!(rig.remote.prepare(&track, ()).await.is_ok());
+            assert_eq!(rig.remote.shared.count_left_open(), 0);
+            until("still open", || rig.count_open("1.flac") == 0).await;
         });
+    }
+
+    #[test]
+    fn without_a_thread_for_storage_nothing_is_kept() {
+        let storage = tokio::runtime::Builder::new_current_thread()
+            .thread_stack_size(IMPOSSIBLE_STACK)
+            .build()
+            .unwrap();
+        let rig = Rig::new(storage.handle().clone());
+        let held = Arc::new(());
+        runtime().block_on(async {
+            let root = Entry::root();
+            // More often than there are slots. Tokio prints a panic each time.
+            for _ in 0..3 {
+                let browsed = rig.remote.browse(&root, Arc::clone(&held)).await.err();
+                assert_eq!(browsed, Some(LibraryError::Busy));
+                let prepared = rig.remote.prepare(&root, Arc::clone(&held)).await.err();
+                assert_eq!(prepared, Some(LibraryError::Busy));
+                assert_eq!((Arc::strong_count(&held), rig.free_slots()), (1, 4));
+            }
+        });
+        assert!(rig.remote.snapshot().is_ok());
     }
 
     #[test]
