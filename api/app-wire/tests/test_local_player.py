@@ -56,6 +56,7 @@ OUTCOMES = {
         'socket_unavailable', 'user_unavailable',
         'lan_address_invalid', 'lan_address_not_private', 'lan_port_refused',
         'lan_listener_ambiguous', 'lan_listener_missing', 'lan_listener_unknown', 'lan_unavailable',
+        'lan_listener_invalid', 'lan_listener_not_passed',
         'state_directory_missing', 'state_directory_refused', 'state_option_missing',
         'identity_clock_wrong', 'identity_failed', 'identity_in_use', 'identity_no_space',
         'identity_unavailable', 'identity_key_damaged', 'identity_key_missing',
