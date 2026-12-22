@@ -3,8 +3,9 @@
 This extends the [app WebSocket protocol](README.md) so that a paired client, such
 as Home Assistant, can browse, watch and control the engine's private
 [local player](../../docs/local-player.md). It is a contract with offline tests.
-No engine or client implements it yet; see
-[what the player lacks](#what-the-player-cannot-provide-today).
+No engine echoes its header yet, so no client can use it; see
+[what is still missing](#what-the-player-cannot-provide-today). An engine can already
+contain parts of it.
 
 The [schema](local-player.schema.json) defines every message. The
 [examples](local-player.examples.json) hold valid and invalid frames for each.
@@ -649,14 +650,16 @@ reconnecting.
 
 | Client | Engine | Result |
 | --- | --- | --- |
-| Offers | Does not know the header | No echo. The base protocol works; the client shows the player as unsupported |
+| Offers | Does not know the header, or does not negotiate it yet | No echo. The base protocol works; the client shows the player as unsupported |
 | Does not offer | Supports it | Nothing changes. A `localplayer.*` request gets `capability_unsupported` |
 | Does not offer | Does not know the operation | `unsupported_operation` |
 | Offers | Supports it, no player or no right | Echo, then `not_found` |
 
 ## What the player cannot provide today
 
-The contract asks for these. They must exist before an engine may echo the header:
+The contract asks for these. All of them must be complete and work together before an
+engine may echo the header. Parts of some can exist earlier; the
+[LAN service](../../engine/lan-service.md) describes what it has:
 
 - **A connection to the player.** The player has an interface for other code in its own
   process, with [change signals](#what-the-player-must-signal), track instances, folder
@@ -665,7 +668,8 @@ The contract asks for these. They must exist before an engine may echo the heade
   the paired connection. Its private socket
   [must not be proxied](../../docs/local-player.md#decisions) to an app.
 - **Identifiers, pages, cursors and limits** for each controller.
-- **The local-player right**, its grant, and a choice for the operator to give it.
+- **A way for the operator to give the local-player right.** The engine's authority
+  already knows the right.
 - **Four requests in progress** on one connection. The
   [LAN service](../../engine/lan-service.md#native-app-wss) allows one today. Also the
   rules for cancelled commands and for `stop`, and TCP keepalive.
@@ -679,10 +683,12 @@ These gaps do not block the contract, but clients should know them:
 - `durationMs` stays null for files that state no length, such as raw AAC.
 - A wait for storage or decoding is not shown while it lasts, and neither are names left
   out of a listing.
-- The engine forgets all pairings when it restarts. A client then gets `401`, stops and
-  must be paired again. Lasting pairings are separate work. They must follow the `503`
-  rule [above](#reconnection), and keep the local-player right too: a restored pairing without it gets `not_found`, which also
-  stops the client. Only then does reconnection survive an engine restart.
+- An engine forgets all pairings when it restarts, unless it was started with a store
+  for them. The player's own process does not use such a store yet. Without one, a
+  client gets `401` after a restart, stops and must be paired again. Stored pairings
+  must follow the `503` rule [above](#reconnection), and keep the local-player right
+  too: a restored pairing without it gets `not_found`, which also stops the client. Only
+  then does reconnection survive an engine restart.
 - An engine accepts two app connections in total, and a client that watches all day
   keeps one. More are needed before general use, as a separate change.
 

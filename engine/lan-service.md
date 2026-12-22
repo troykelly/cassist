@@ -173,7 +173,9 @@ Separately, both peers use
 [kernel TCP keepalive](../api/app-wire/local-player.md#connections-and-vanished-clients)
 on every connection that negotiated that header, from the first one on and with or
 without a watch. Polling and application keepalives stay forbidden there too. This
-service does not echo that header yet, so none of this has an effect today. The
+service does not echo that header yet, so no client may reconnect under this exception
+today. The service may turn on kernel keepalive for a socket as soon as its upgrade
+offers the header, even if it does not echo it. The
 control owner fences each binding;
 local revocation or binding replacement wakes and closes an affected socket.
 Controller monotonic expiry has a one-shot deadline. Existing authority

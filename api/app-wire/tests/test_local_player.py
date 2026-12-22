@@ -354,6 +354,9 @@ class LocalPlayer(unittest.TestCase):
         for path, sentence in (
             ('engine/lan-service.md', 'on every connection that negotiated that header, from the first '
              'one on and with or without a watch.'),
+            ('engine/lan-service.md', 'This service does not echo that header yet, so no client may '
+             'reconnect under this exception today. The service may turn on kernel keepalive for a '
+             'socket as soon as its upgrade offers the header, even if it does not echo it.'),
             ('api/app-wire/README.md', 'while it is loading them or cannot read them, it answers the '
              '`503` below instead, never this `401`.'),
             ('docs/ws-routing.md', 'has ended: one whose trigger is unknown, and one triggered by the '
