@@ -70,7 +70,7 @@ OUTCOMES = {
         'pairing_capacity', 'pairing_clock_ahead', 'pairing_failed', 'pairing_no_place', 'pairing_save_failed',
         'pairing_save_invalid', 'pairing_save_no_space', 'pairing_save_too_large', 'pairing_save_unknown',
         'clock_behind', 'clock_not_set', 'restart_needed', 'save_failed', 'storage_full',
-        'storage_slow', 'unsaved_removal',
+        'storage_slow', 'unsaved_removal', 'owner_not_confirmed',
         'address_changed', 'identity_key_created', 'lan_service_failed', 'pairing_directory_in_use', 'pairing_save_unconfirmed',
         ), NEVER),
 }

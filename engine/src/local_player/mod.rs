@@ -6,6 +6,7 @@
 mod audio;
 mod client;
 mod confine;
+mod confirm;
 #[cfg(test)]
 pub(crate) mod fixture;
 mod identity;

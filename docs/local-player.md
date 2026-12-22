@@ -260,8 +260,8 @@ https://192.168.1.20:8443
 
 Use the client of the same version as the running server. An older client refuses
 fields it does not know, so its `status` fails with `invalid_response` while a track
-is shown, although the player is fine. With network control on, it always fails. Its
-other commands still work.
+is shown, although the player is fine. With network control on, it always fails, and so
+do `pair`, `paired` and `unpair`. Its other commands still work.
 
 The [private installer](private-install.md) can meet this after an interrupted
 upgrade: it asks with the old client while the new server may already run, and then
@@ -427,6 +427,11 @@ or that the system has no thread to spare. The other commands still work.
   mode 0700 and the socket is mode 0600. The server and client each check that
   the other has the same UID. There is no network listener unless you turn on network
   control.
+- `pair`, `paired` and `unpair` need more than the right user, because `ffmpeg` and
+  `aplay` run as the same one. The server makes an empty file with a random name in that
+  directory, and the command has to change its mode. If it cannot, the answer is
+  `owner_not_confirmed`. This keeps out a helper only if it was started with limits that
+  forbid such a change.
 - A request is one JSON line of at most 4 KiB, answered by one JSON line. Eight
   connections are served at once. Reads, writes and commands have deadlines.
 - A lock on the socket directory allows one server per user. The kernel releases

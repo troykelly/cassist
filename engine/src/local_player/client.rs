@@ -2,6 +2,7 @@
 //! Sends one command to the running server and prints its answer.
 //! The answers about pairing are printed by `owner`.
 
+use super::confirm::{confirm, Question};
 use super::library::MAX_NAME;
 use super::protocol::{
     current_user, socket_directory, Request, Response, COMMAND_LIMIT, IO_LIMIT, MAX_REQUEST,
@@ -62,7 +63,14 @@ async fn exchange(
         return Err("wrong_user");
     }
     stream.write_all(line).await.map_err(|_| "client_io")?;
-    read_line(stream.take(MAX_RESPONSE)).await
+    let answer = read_line((&mut stream).take(MAX_RESPONSE)).await?;
+    let Ok(question) = serde_json::from_slice::<Question>(&answer) else {
+        return Ok(answer);
+    };
+    let directory = socket.parent().ok_or("client_io")?;
+    confirm(directory, &question, user).map_err(|_| "owner_not_confirmed")?;
+    stream.write_all(b"\n").await.map_err(|_| "client_io")?;
+    read_line((&mut stream).take(MAX_RESPONSE)).await
 }
 
 /// Reads one line. It can hold a pairing code, so no unwiped copy may stay in a

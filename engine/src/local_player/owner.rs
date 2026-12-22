@@ -560,6 +560,13 @@ This computer's clock is not set, so no device can be paired.
 Correct the date and time. Then run this again."
                 .into()
         }
+        "owner_not_confirmed" => {
+            return "\
+The player could not make sure that this command comes from you.
+Run it in a normal terminal of the user who started the player, on the same
+computer and outside any container."
+                .into()
+        }
         "timed_out" => "The player did not answer in time.".into(),
         "invalid_response" | "client_io" => UNUSABLE.into(),
         "server_io" | "internal" => "The player could not carry this out.".into(),

@@ -1031,6 +1031,43 @@ fn answers_the_owner_while_music_plays() {
     assert_eq!(log, "identity_key_created\n");
 }
 
+/// A helper that was taken over can connect, but cannot change a mode.
+#[test]
+fn gives_no_code_to_someone_who_cannot_change_a_mode() {
+    let (fixture, _) = networked();
+    fixture.wait("network control", |fixture| {
+        fixture.status()["lan"]["state"] == "running"
+    });
+    let directory = fixture.path("run/cassist");
+    let count = || fs::read_dir(&directory).unwrap().count();
+    let before = count();
+    for request in [
+        &b"{\"command\":\"pair\",\"viewOnly\":false}\n"[..],
+        b"{\"command\":\"paired\"}\n",
+        b"{\"command\":\"unpair\",\"pairing\":\"1\"}\n",
+    ] {
+        for answer in [b"\n", b"x"] {
+            let mut stream = fixture.connect();
+            stream.write_all(request).unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let question: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            let file = directory.join(question["confirm"].as_str().unwrap());
+            let found = fs::metadata(&file).unwrap();
+            assert_eq!(
+                (found.permissions().mode() & 0o7777, found.len()),
+                (0o600, 0)
+            );
+            stream.write_all(answer).unwrap();
+            let refused: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            assert_eq!(refused, json!({"error": "owner_not_confirmed"}));
+            assert!(!file.exists());
+        }
+    }
+    // The owner's command does it without a word.
+    assert!(fixture.client(&["paired"]).0);
+    assert_eq!(count(), before);
+}
+
 #[test]
 fn keeps_its_memory_out_of_core_dumps_and_debuggers() {
     let (fixture, _) = networked();
