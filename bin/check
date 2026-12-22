@@ -37,6 +37,7 @@ python3 -B -m unittest -v release.rights.test_engine release.rights.test_link
 python3 -B -m unittest discover -s cloud/cost -v
 python3 -B -m unittest discover -s tools/sync-lab -v
 python3 -B -m unittest discover -s tools/arm-lab -v
+python3 -B -m unittest discover -s tools/private-install -v
 python3 -B docs/emby/check_parity.py
 python3 -B docs/emby/test_check_parity.py
 bash -n api/v1/tests/check
