@@ -5,6 +5,7 @@
 
 mod audio;
 mod client;
+mod identity;
 mod library;
 mod protocol;
 pub(crate) mod remote;
