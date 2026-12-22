@@ -620,7 +620,7 @@ exception for this extension:
 
 | Document | Exception |
 | --- | --- |
-| [LAN service](../../engine/lan-service.md#native-app-wss) | Reconnecting in the background, and kernel TCP keepalive |
+| [LAN service](../../engine/lan-service.md#native-app-wss) | Reconnecting in the background. Also kernel TCP keepalive, on every connection that negotiated the header |
 | [App wire](README.md#authenticated-binding-before-hello), direct proof | Adopting the instance of a restarted engine |
 | [App wire](README.md#authenticated-binding-before-hello), temporary refusal | Retrying, also by the Home Assistant client |
 | [App wire](README.md#bounds-and-lifecycle), `cancel` | Using the reply to a cancelled command |
@@ -634,8 +634,9 @@ not permit an engine to echo it: that needs
 [everything the contract asks for](#what-the-player-cannot-provide-today).
 
 The [v1 API](../v1/README.md#bootstrap-and-authority) also lets any client save a mark
-before it sends a pairing grant. The mark only leads to a text for the owner. It never
-permits a second send, and it has nothing to do with reconnecting.
+before it sends a pairing grant. The mark holds no grant, nonce or token and only leads
+to a text for the owner. It never permits a second send, and it has nothing to do with
+reconnecting.
 
 ## Versions
 
