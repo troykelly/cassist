@@ -20,7 +20,7 @@ The [local transport](lan-service.md) provides an explicitly configured HTTPS li
 
 ## Stored controller records
 
-On Linux, `PairingStore::open` starts an authority whose player controllers survive a restart. Every other constructor stays memory-only. No listener uses the store yet.
+On Linux, `PairingStore::open` starts an authority whose player controllers survive a restart. Every other constructor stays memory-only. `LocalService::bind_with_pairings` uses it: see [Stored player pairings](lan-service.md#stored-player-pairings). The player process does not start that service yet.
 
 Only grants with exactly the `local_player` right are stored. That right allows `ReadLocalPlayer` and, with `control`, `ControlLocalPlayer`, and nothing else, not even `ReadEngine`. No other right allows those two. A stored record names no right, so each restored controller gets exactly this one, to read or to control. A stored controller's rights cannot be replaced: revoke it and pair again.
 
@@ -49,6 +49,12 @@ What remains:
 - A power cut loses up to about an hour of running time if the clock is over an hour behind, and up to about a day otherwise. The latter includes systems that restore a recently saved clock at boot, because that clock looks correct. Failed saves lose more. Running time that is cut off before a save never counts, and this can repeat without limit. So a token can stay valid for as long as someone keeps the clock wrong and cuts the power early. Revoking it is the remedy.
 - If a controller expires while the player is off, or after the last save before a power cut, and the clock is then set back, it returns to whoever holds its token. It has at most the life left at the last saved time. Nothing on disk shows that more time passed.
 - A clock that jumps far ahead while the player runs expires pairings. If that time is saved, correcting the clock does not undo it.
+
+### The list of paired controllers
+
+`paired_controllers` lists the stored controllers from memory, newest first: controller ID, grant ID, permission, time of pairing and expiry, never a token or digest. The time of pairing is the expiry minus 30 days, so it is right only while every pairing lasts 30 days, and wrong if the clock was wrong when pairing. Two devices with the same permission, paired in the same minute, look alike: if in doubt, revoke both and pair again.
+
+Possible later: a label that the owner gives, and a stored time of pairing. Both need a new version of the store.
 
 ### Locks and slow disks
 
