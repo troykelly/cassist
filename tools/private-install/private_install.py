@@ -12,6 +12,7 @@ from contextlib import contextmanager
 import errno
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -42,15 +43,17 @@ PIN_FILE = '.github/workflows/scaffold.yml'
 EXCEPTION_FILE = 'tools/private-install/owner-exception.json'
 EXCEPTION_KEYS = {'schema', 'machine', 'decision'}  # 'owner' is optional: the repository is public.
 SETTINGS = ('library', 'device', 'ffmpeg', 'aplay')
-ENTRY_KEYS = {'commit', 'mount', 'sound', *SETTINGS}
+ENTRY_KEYS = {'commit', 'mount', 'sound', 'lan', *SETTINGS}
+LAN_KEYS = {'address', 'port', 'state'}
 COMMIT = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})\Z')
 KEEP = 3  # Active, rollback and one more.
 # 'pending' is None, a version entry or UNINSTALL. 'unit_digest' is None, a digest or
 # RESTART_DUE. A new field, or a new word in either, needs a higher schema: older
 # versions would misread the record, and they write UNINSTALL into 'pending'.
-# Schema 2 added RESTART_DUE, and schema 3 'sound' in version entries. Older ones are
-# still read, and become 3 when written.
-EMPTY = {'schema': 3, 'unit': None, 'unit_digest': None, 'command': None, 'active': None, 'previous': None,
+# Schema 2 added RESTART_DUE, schema 3 'sound' in version entries, and schema 4 'lan':
+# None if network control is off, else its address, port and state folder. Older ones
+# are still read, and become 4 when written.
+EMPTY = {'schema': 4, 'unit': None, 'unit_digest': None, 'command': None, 'active': None, 'previous': None,
          'pending': None}
 UNINSTALL = 'uninstall'
 # In place of the unit's digest until a player started from that unit was healthy.
@@ -433,12 +436,41 @@ def valid_path(value):
         return False
 
 
-def valid_entry(entry):
-    if (not isinstance(entry, dict) or set(entry) != ENTRY_KEYS
-            or not all(isinstance(value, str) for value in entry.values())):
+def lan_address(text, port):
+    """The address in its one normal form, or None if the player would refuse it: see mod.rs, private_address()."""
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if address.version == 4:
+        private = any(address in ipaddress.ip_network(network) for network in (
+            '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8', '169.254.0.0/16'))
+    else:
+        private = (address in ipaddress.ip_network('fc00::/7') or address.is_loopback) and not address.scope_id
+    return str(address) if private and type(port) is int and 1024 <= port <= 65535 else None
+
+
+def valid_lan(lan):
+    """Whether this is a record of network control: None if it is off."""
+    if lan is None:
+        return True
+    if not isinstance(lan, dict) or set(lan) != LAN_KEYS or not valid_path(lan['state']):
         return False
     try:
-        for value in entry.values():
+        quote(lan['state'])
+    except ValueError:
+        return False
+    return isinstance(lan['address'], str) and lan_address(lan['address'], lan['port']) == lan['address']
+
+
+def valid_entry(entry):
+    if not isinstance(entry, dict) or set(entry) != ENTRY_KEYS or not valid_lan(entry['lan']):
+        return False
+    texts = [value for name, value in entry.items() if name != 'lan']
+    if not all(isinstance(value, str) for value in texts):
+        return False
+    try:
+        for value in texts:
             quote(value)  # Nothing else is ever installed.
     except ValueError:
         return False
@@ -449,7 +481,8 @@ def newer(state):
     """Whether a record has fields that this version does not know."""
     entries = [state.get(key) for key in ('active', 'previous', 'pending')]
     return (type(state.get('schema')) is int and state['schema'] > EMPTY['schema'] or bool(set(state) - set(EMPTY))
-            or any(isinstance(entry, dict) and set(entry) - ENTRY_KEYS for entry in entries))
+            or any(isinstance(entry, dict) and (set(entry) - ENTRY_KEYS or isinstance(entry.get('lan'), dict)
+                                                and set(entry['lan']) - LAN_KEYS) for entry in entries))
 
 
 def real(path):
@@ -650,11 +683,12 @@ class Installer:
             state = None
         if isinstance(state, dict):
             state = {'unit_digest': None, 'command': None, **state}  # Older installs did not record these.
-            if state.get('schema') in (1, 2):
-                for entry in (state.get('active'), state.get('previous'), state.get('pending')):
-                    if isinstance(entry, dict):
-                        entry.setdefault('sound', 'any')
-        if (not isinstance(state, dict) or set(state) != set(EMPTY) or state['schema'] not in (1, 2, 3)
+            for entry in (state.get('active'), state.get('previous'), state.get('pending')):
+                if isinstance(entry, dict) and state.get('schema') in (1, 2):
+                    entry.setdefault('sound', 'any')
+                if isinstance(entry, dict) and state.get('schema') in (1, 2, 3):
+                    entry.setdefault('lan', None)
+        if (not isinstance(state, dict) or set(state) != set(EMPTY) or state['schema'] not in (1, 2, 3, 4)
                 or not (state['unit_digest'] is None or isinstance(state['unit_digest'], str))
                 or not all(state[key] is None or valid_path(state[key]) for key in ('unit', 'command'))
                 or not all(state[key] is None or valid_entry(state[key]) for key in ('active', 'previous'))
@@ -2274,7 +2308,7 @@ class Installer:
         self.allow_sound_server = allow_sound_server
         active = self.load()['active'] or {}
         self.deploy({'library': library, 'device': device, 'mount': self.drive(library) if library else '',
-                     'sound': active['sound'] if active.get('device') == device else '',
+                     'sound': active['sound'] if active.get('device') == device else '', 'lan': active.get('lan'),
                      'ffmpeg': tool('ffmpeg', ffmpeg), 'aplay': tool('aplay', aplay)})
 
     def installed(self):
@@ -2290,7 +2324,7 @@ class Installer:
         if self.load()['pending'] != UNINSTALL:
             self.settle()
         state = self.installed()
-        self.deploy({name: state['active'][name] for name in (*SETTINGS, 'mount', 'sound')}, state)
+        self.deploy({name: state['active'][name] for name in (*SETTINGS, 'mount', 'sound', 'lan')}, state)
 
     def rollback(self):
         """Needs no permission, network or git: both versions are already installed."""

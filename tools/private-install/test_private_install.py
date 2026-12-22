@@ -875,12 +875,58 @@ class PrivateInstallTest(unittest.TestCase):
             self.edit_record(command=wrong)
             self.refuse('is damaged', lambda: self.installer().status())
 
+    LAN = {'address': '192.168.1.20', 'port': 8443, 'state': '/home/u/.local/state/cassist-player'}
+
+    def test_the_record_of_network_control(self):
+        self.install()
+        self.assertIsNone(self.record()['active']['lan'])  # Off by default.
+        active = self.record()['active']
+        self.save_world('off')
+        for change, damaged in (
+                ({}, False), ({'address': 'fd12::5'}, False), ({'port': 1024}, False), ({'port': 65535}, False),
+                ({'address': '8.8.8.8'}, True), ({'address': '0.0.0.0'}, True), ({'address': '100.64.0.1'}, True),
+                ({'address': '192.168.001.20'}, True), ({'address': 'FD12::5'}, True), ({'address': 'fe80::1'}, True),
+                ({'address': 'fd12::5%eth0'}, True), ({'address': 'host'}, True), ({'address': 5}, True),
+                ({'port': 1023}, True), ({'port': 65536}, True), ({'port': '8443'}, True), ({'port': True}, True),
+                ({'state': 'relative'}, True), ({'state': '/a\0b'}, True), ({'state': None}, True)):
+            self.load_world('off')
+            self.edit_record(active={**active, 'lan': {**self.LAN, **change}})
+            with self.subTest(change):
+                if damaged:
+                    self.refuse('is damaged', lambda: self.installer().load())
+                else:
+                    self.assertEqual(self.installer().load()['active']['lan'], {**self.LAN, **change})
+        self.edit_record(active={**active, 'lan': {**self.LAN, 'future': 1}})
+        self.refuse('was written by a newer version', lambda: self.installer().status())
+
+    def test_an_install_from_before_network_control_has_it_off(self):
+        self.install()
+        self.upgrade_to('two')
+        record = self.record()
+        for name in ('active', 'previous'):
+            del record[name]['lan']
+        for schema in (1, 2, 3):
+            (self.root / 'state.json').write_text(json.dumps({**record, 'schema': schema}))
+            self.assertIsNone(self.installer().load()['active']['lan'])
+        self.installer().rollback()
+        self.assertEqual((self.record()['schema'], self.record()['active']['lan']), (4, None))
+        (self.root / 'state.json').write_text(json.dumps({**record, 'schema': 4}))
+        self.refuse('is damaged', lambda: self.installer().status())  # Schema 4 always has it.
+
+    def test_addresses_are_judged_as_the_player_does(self):
+        source = (Path(private_install.__file__).parents[2] / 'engine/src/local_player/mod.rs').read_text()
+        rule = source[source.index('fn private_address'):]
+        rule = rule[:rule.index('\n}\n')]
+        for part in ('ip.is_private() || ip.is_loopback() || ip.is_link_local()',
+                     'ip.is_unique_local() || ip.is_loopback()', 'scope_id() != 0', 'port() < 1024'):
+            self.assertIn(part, rule, 'the rule changed: see lan_address()')
+
     def test_a_record_from_a_newer_version_is_named(self):
         self.install()
         self.upgrade_to('two')
         self.save_world('two versions')
         active = self.record()['active']
-        for change in ({'future': None}, {'schema': 4}, {'active': {**active, 'future': 'x'}},
+        for change in ({'future': None}, {'schema': 5}, {'active': {**active, 'future': 'x'}},
                        {'pending': {**active, 'future': 'x'}}):
             self.load_world('two versions')
             self.edit_record(**change)
@@ -1067,7 +1113,7 @@ class PrivateInstallTest(unittest.TestCase):
     def test_a_record_of_the_first_schema_is_read_and_renewed(self):
         self.install()
         self.upgrade_to('two')
-        self.assertEqual(self.record()['schema'], 3)  # So that older tools say that it is newer.
+        self.assertEqual(self.record()['schema'], 4)  # So that older tools say that it is newer.
         self.edit_record(schema=1)
         self.save_world('first schema')
         for name, active, previous in (('install', 'two', 'one'), ('rollback', 'one', 'two')):
@@ -1076,7 +1122,7 @@ class PrivateInstallTest(unittest.TestCase):
             self.assertEqual(self.record()['schema'], 1)
             (self.state / 'active').unlink()  # So that install has something to do.
             self.commands()[name]()
-            self.assertEqual(self.record()['schema'], 3)
+            self.assertEqual(self.record()['schema'], 4)
             self.assert_running(active, previous)
         self.load_world('first schema')
         self.installer().uninstall()
@@ -1731,7 +1777,7 @@ class PrivateInstallTest(unittest.TestCase):
             self.load_world(f'schema {schema}')
             self.healthy_output()
             self.installer().rollback()
-            self.assertEqual((self.record()['active']['sound'], self.record()['schema']), ('any', 3))
+            self.assertEqual((self.record()['active']['sound'], self.record()['schema']), ('any', 4))
             self.assertTrue(set(private_install.SOUND['any'][0]) <= set(self.unit.read_text().splitlines()))
             self.assertIn('can reach a sound server', '\n'.join(self.healthy_output()))
             self.sounds('ALSA <-> PulseAudio PCM I/O Plugin')
@@ -1863,7 +1909,7 @@ class PrivateInstallTest(unittest.TestCase):
 
     def test_music_on_a_drive_below_run_is_shown_to_the_service(self):
         entry = {'library': '/run/media/u/my %h "drive"/Music', 'mount': '/run/media/u/my %h "drive"', 'device': 'x',
-                 'ffmpeg': '/f', 'aplay': '/a', 'commit': 'a' * 40, 'sound': 'direct'}
+                 'ffmpeg': '/f', 'aplay': '/a', 'commit': 'a' * 40, 'sound': 'direct', 'lan': None}
         self.assertIn(r'BindReadOnlyPaths="-/run/media/u/my %%h \"drive\""',
                       unit_text(self.root / 'current/cassist-engine', entry).splitlines())
         tool = self.installer()
@@ -3380,7 +3426,7 @@ class RealProtectionTest(unittest.TestCase):
         home, run = '/home/player', f'/run/user/{os.getuid()}'
         root = Path(home, '.local/share/cassist-private-player')
         entry = {'commit': 'a' * 40, 'library': f'{home}/Music', 'mount': '', 'device': 'default',
-                 'sound': sound, 'ffmpeg': '/bin/true', 'aplay': '/bin/true'}
+                 'sound': sound, 'lan': None, 'ffmpeg': '/bin/true', 'aplay': '/bin/true'}
         engine = root / 'current/cassist-engine'
         text = unit_text(engine, entry)
         settings = [item[1:] for item in private_install.unit_settings(text) if item[0] == '[Service]']
