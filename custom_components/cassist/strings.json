@@ -134,6 +134,10 @@
       "title": "{name} needs an update",
       "description": "This version of Cassist is too old to use with Home Assistant. Update Cassist on the music computer. Then go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reload**."
     },
+    "no_connection": {
+      "title": "No connection to {name} for a day or more",
+      "description": "Home Assistant has had no working connection to {name} for a day or more. It keeps trying, and this message goes away by itself when the connection works.\n\n- Check that the music computer is on, the player is running and both are on your network.\n- If the player has a new address, go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reconfigure**.\n\nIf you turned the player off on purpose, you can ignore this message."
+    },
     "pairing_uncertain_again": {
       "title": "A Cassist pairing may be left on the player",
       "fix_flow": {
