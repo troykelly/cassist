@@ -1425,7 +1425,7 @@ impl LocalPlayer {
     pub(super) fn registry(&self) -> Registry {
         let mut registry = Registry::default();
         if let Self::On(Some(linked)) = self {
-            registry.2 = std::sync::Arc::clone(&linked.controllers);
+            registry.2 = std::sync::Arc::clone(linked.controllers());
         }
         registry
     }
@@ -1433,7 +1433,7 @@ impl LocalPlayer {
     fn extension(&self) -> Extension<'_> {
         match self {
             Self::Off => Extension::Off,
-            Self::On(linked) => Extension::On(linked.as_ref().map(|linked| &*linked.player)),
+            Self::On(linked) => Extension::On(linked.as_ref().map(Linked::player)),
         }
     }
 }

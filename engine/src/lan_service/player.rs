@@ -100,22 +100,34 @@ impl Named for Entry {
     }
 }
 
-/// The player, and what its controllers have open. It outlives the local service:
-/// if that ends and starts again in this process, give it a clone of the same
-/// one. Otherwise a command without an answer would be forgotten, and the
-/// controller's next one taken too early.
+/// The player, and what its controllers have open. A clone shares both. The service
+/// can only get a clone of the one in `remote::PlayerLink`, which outlives it: the
+/// fields and `new` are private to this module.
 #[derive(Clone)]
 pub(super) struct Linked {
-    pub(super) player: Arc<dyn flight::Player>,
-    pub(super) controllers: Arc<orders::Controllers>,
+    player: Arc<dyn flight::Player>,
+    controllers: Arc<orders::Controllers>,
 }
 
 impl Linked {
-    pub(super) fn new(player: impl flight::Player + 'static) -> Self {
+    fn new(player: impl flight::Player + 'static) -> Self {
         Self {
             player: Arc::new(player),
             controllers: Arc::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(player: impl flight::Player + 'static) -> Self {
+        Self::new(player)
+    }
+
+    pub(super) fn player(&self) -> &dyn flight::Player {
+        &*self.player
+    }
+
+    pub(super) fn controllers(&self) -> &Arc<orders::Controllers> {
+        &self.controllers
     }
 }
 
