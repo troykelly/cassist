@@ -601,6 +601,7 @@ class Installer:
         self.default_unit = self.unit
         self.command = Path(self.home or '/') / '.local/bin' / BINARY
         self.removing = False
+        self.explained = ''
         self.proven = False  # Whether a service file of ours names this install folder.
         self.newer_command = None  # From the record of a newer version.
         self.allow_sound_server = False
@@ -683,7 +684,7 @@ class Installer:
 
     def describe(self, unit):
         names = ('LoadState', 'ActiveState', 'MainPID', 'NeedDaemonReload', 'FragmentPath', 'ControlGroup',
-                 'ExecMainCode', 'ExecMainStatus',
+                 'ExecMainCode', 'ExecMainStatus', 'Result',
                  'DropInPaths')
         code, out, _ = self.systemctl('show', *(word for name in names for word in ('-p', name)), unit, timeout=10)
         return dict(line.split('=', 1) for line in out.splitlines() if '=' in line) if code == 0 else {}
@@ -1857,6 +1858,7 @@ class Installer:
             report = None
         if not isinstance(report, dict):
             report = {}
+        self.explained = err[:2000]  # The player's own words about network control, for people.
         return code == 0 and report.get('state') in ('stopped', 'playing', 'paused', 'failed'), text, report
 
     def start_failure(self):
@@ -2694,9 +2696,8 @@ class Installer:
                 raise Failed(f'Network control is off. {doubt}')
         self.say('Network control is off and its port is closed. The key and the paired devices were kept.')
 
-    def port_doubt(self, lan):
-        """'' if nothing answers at the port of network control any more, else what to say about it."""
-        where = f'{self.host(lan["address"])} port {lan["port"]}'
+    def port_state(self, lan):
+        """Really connects: 'open', 'closed', 'no address' if this machine does not have it now, or what went wrong."""
         with socket.socket(socket.AF_INET6 if ':' in lan['address'] else socket.AF_INET, socket.SOCK_STREAM) as test:
             test.settimeout(3)
             try:
@@ -2704,11 +2705,57 @@ class Installer:
                 test.bind((lan['address'], 0))
                 test.connect((lan['address'], lan['port']))
             except OSError as error:
-                if error.errno in (errno.ECONNREFUSED, errno.EADDRNOTAVAIL):
-                    return ''
-                return f'It could not be confirmed that {where} is closed: {error.strerror or error}.'
+                return {errno.ECONNREFUSED: 'closed', errno.EADDRNOTAVAIL: 'no address'}.get(
+                    error.errno, error.strerror or str(error))
+        return 'open'
+
+    def port_doubt(self, lan):
+        """'' if nothing answers at the port of network control any more, else what to say about it."""
+        where, state = f'{self.host(lan["address"])} port {lan["port"]}', self.port_state(lan)
+        if state in ('closed', 'no address'):
+            return ''
+        if state != 'open':
+            return f'It could not be confirmed that {where} is closed: {state}.'
         return (f'Something still answers at {where}. It is not the player of this install, which was stopped. '
                 f'To find it: ss -ltnp "sport = :{lan["port"]}"')
+
+    def lan_report(self, lan, active_state, player):
+        """What status says of network control. Music does not depend on it, so none of this is a failure."""
+        port, unit = self.port_state(lan), self.describe(SOCKET)
+        where = f'{self.host(lan["address"])} port {lan["port"]}'
+        if port == 'no address':
+            self.say(f'Network control cannot be reached: this machine does not have the address {lan["address"]} now. '
+                     'If it was given a new one, either give it the old one again, for example with a reservation in '
+                     'your router, or run: lan on --address NEW. The pairings stay valid. With a new address, enter it '
+                     'on each device; in Home Assistant, choose Reconfigure, which needs a new code.')
+            return
+        self.say(f'Port of network control, tried just now from this machine: {where} is '
+                 + {'open': 'open', 'closed': 'closed'}.get(port, f'in an unknown state: {port}') + '.')
+        again = f'systemctl --user reset-failed {SOCKET}; systemctl --user restart {UNIT}'
+        if unit.get('ActiveState') == 'failed':
+            result = unit.get('Result', '')
+            cause = ('something else answers there. To find it: '
+                     f'ss -ltnp "sport = :{lan["port"]}". Stop it' if port == 'open' else
+                     'there were too many attempts in a short time. Wait a minute' if result.endswith('limit-hit') else
+                     f'the cause is not known ({shown(result) or "no answer"}). See: journalctl --user -u {SOCKET}')
+            self.say(f'systemd could not keep that port open for the player: {cause}. Then run, which stops the music '
+                     f'for a moment: {again}')
+        elif active_state != 'active':
+            self.say('It is closed while the player cannot start, and opens again together with the player.')
+        else:
+            report = player.get('lan')
+            state = report.get('state') if isinstance(report, dict) else None
+            if state == 'running' and port == 'open':
+                self.say('Network control runs. This does not show whether other devices get through a firewall.')
+            elif state == 'running':
+                self.say(f'The player says that network control runs, but it cannot be reached. Try again. If this '
+                         f'stays, run, which stops the music for a moment: {again}')
+            elif state in ('starting', 'failed') and self.explained.strip():
+                for line in self.explained.strip().splitlines():
+                    self.say(shown(line))
+            else:
+                reason = report.get('reason') if isinstance(report, dict) else None
+                self.say(f'The player did not say that network control runs ({shown(str(reason or "no answer"))}).')
 
     @staticmethod
     def host(address):
@@ -2868,9 +2915,12 @@ class Installer:
         for name in SETTINGS:
             self.say(f'{name}: {shown(active[name])}')
         lan = active['lan']
-        self.say('Network control: ' + (f'on, https://{self.host(lan["address"])}:{lan["port"]}' if lan else 'off'
-                 + ('. The key and the paired devices are kept. To turn it on: lan on --address ADDRESS'
-                    if LAN_OFFERED and self.lan_folders() else '')))
+        self.say('Network control: ' + (f'on, https://{self.host(lan["address"])}:{lan["port"]}' if lan else 'off'))
+        if not lan and state['previous'] and state['previous']['lan']:
+            self.say(f'It was on with version {state["previous"]["commit"][:12]}. Neither rollback nor upgrade turns '
+                     'it on again.')
+        if not lan and LAN_OFFERED and self.lan_folders():
+            self.say('The key and the paired devices are kept. To turn it on: lan on --address ADDRESS')
         problems = self.manager_problems()
         if not problems and not self.intact(active['commit']):
             problems.append(self.damaged(state))
@@ -2888,6 +2938,8 @@ class Installer:
                 self.sleep(self.poll_seconds)
                 good, text, player = self.probe(active, max(1, deadline - self.clock()))
             self.say(f'Player: {text}')
+            if lan:
+                self.lan_report(lan, active_state, player)
             changed, doubt = self.drop_ins()
             if doubt == 'removed':
                 problems.append(changed)

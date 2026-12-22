@@ -215,11 +215,15 @@ class Manager:
         return 0, ''.join(f'{name}={value}\n' for name, value in {
             'DropInPaths': self.text('socket-drop-ins'), 'LoadState': 'loaded' if fragment else 'not-found',
             'FragmentPath': fragment,
-            'ActiveState': 'active' if (self.state / 'socket-active').exists() else 'inactive'}.items()), ''
+            'Result': self.text('socket-result', 'success'),
+            'ActiveState': 'active' if (self.state / 'socket-active').exists() else
+            'failed' if (self.state / 'socket-result').exists() else 'inactive'}.items()), ''
 
     def show(self, _option, first, *_rest):
         if _rest and _rest[-1] == private_install.SOCKET:
-            return self.show_socket()
+            asked = {first, *_rest}
+            code, out, err = self.show_socket()  # As systemctl: only what was asked for.
+            return code, ''.join(line for line in out.splitlines(True) if line.partition('=')[0] in asked), err
         if first == 'NoNewPrivileges':
             return 0, self.text('in-force'), ''
         if first == 'ExecStartPre':
@@ -1079,6 +1083,8 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertTrue((self.state / 'socket-active').exists())
         self.installer().rollback()  # The earlier version was installed without network control.
         self.assertFalse(self.socket.exists() or (self.state / 'socket-active').exists())
+        self.assertIn(f'It was on with version {self.commits["two"][:12]}. Neither rollback nor upgrade turns it on',
+                      '\n'.join(self.healthy_output()))
         self.assertNotIn('--state', self.unit.read_text())
         self.assertEqual((folder / 'identity/key').read_text(), 'key')
         # Going forward again never opens a port by itself.
@@ -1088,6 +1094,7 @@ class PrivateInstallTest(unittest.TestCase):
         self.upgrade_to('three')
         self.assertIsNone(self.record()['active']['lan'])
         self.assertIn('Network control: off', '\n'.join(self.healthy_output()))
+        self.assertNotIn('It was on with', '\n'.join(self.healthy_output()))  # No longer the version before.
         self.allow_lan()
         self.assertIn('To turn it on: lan on --address', '\n'.join(self.healthy_output()))
         self.assertEqual((folder / 'identity/key').read_text(), 'key')
@@ -1325,6 +1332,7 @@ class PrivateInstallTest(unittest.TestCase):
             client.close()
         self.assertEqual(tool.port_doubt(lan), '')
         self.assertEqual(tool.port_doubt({**lan, 'address': '192.0.2.1'}), '')  # Not an address of this machine now.
+        self.assertEqual(tool.port_state({**lan, 'address': '192.0.2.1'}), 'no address')
         with unittest.mock.patch('socket.socket.connect', side_effect=TimeoutError('timed out')):
             self.assertIn('could not be confirmed', tool.port_doubt(lan))
         self.with_lan()
@@ -1333,6 +1341,58 @@ class PrivateInstallTest(unittest.TestCase):
                 self.installer().lan('off')
         self.assertIsNone(self.record()['active']['lan'])
         self.assertTrue((self.state / 'active').exists())
+
+    def lan_said(self, port, healthy=True):
+        """What status says of network control, with a given answer from the port."""
+        tool = self.installer()
+        with unittest.mock.patch.object(Installer, 'port_state', return_value=port):
+            self.assertEqual(tool.status(), healthy, tool.output)
+        return '\n'.join(tool.output)
+
+    def test_status_of_the_port(self):
+        self.with_lan()
+        self.answer_lan(state='running')
+        text = self.lan_said('open')
+        self.assertIn('192.168.1.20 port 8443 is open.\nNetwork control runs.', text)
+        text = self.lan_said('closed')
+        self.assertIn('port 8443 is closed.\nThe player says that network control runs, but it cannot be reached', text)
+        self.assertIn('unknown state: timed out.', self.lan_said('timed out'))
+        text = self.lan_said('no address')
+        for part in ('does not have the address 192.168.1.20 now', 'lan on --address NEW', 'pairings stay valid',
+                     'Home Assistant, choose Reconfigure'):
+            self.assertIn(part, text)
+        self.assertNotIn('Network control runs', text)
+        (self.state / 'socket-active').unlink()
+        for result, port, part in (('resources', 'open', 'something else answers there'),
+                                   ('trigger-limit-hit', 'closed', 'too many attempts'),
+                                   ('start-limit-hit', 'closed', 'too many attempts'),
+                                   ('resources', 'closed', 'cause is not known (resources)')):
+            (self.state / 'socket-result').write_text(result)
+            with self.subTest(result, port=port):
+                text = self.lan_said(port)
+                self.assertRegex(text, f'could not keep that port open for the player: .*{re.escape(part)}')
+                self.assertIn('reset-failed cassist-player.socket; systemctl --user restart cassist-player.service',
+                              text)
+                self.assertNotIn('Network control runs', text)
+        (self.state / 'socket-result').unlink()
+        (self.state / 'active').unlink()
+        self.assertIn('opens again together with the player', self.lan_said('closed', healthy=False))
+
+    def test_status_passes_on_the_words_of_the_player(self):
+        self.with_lan()
+        self.answer_lan(state='failed', reason='lan_storage_slow')
+        self.assertIn('did not say that network control runs (lan_storage_slow)', self.lan_said('open'))
+        engine = self.root / 'current/cassist-engine'
+        words = 'Network control of this player is not running.\nThe disk is slow.\x1b[1m\n'
+        engine.write_text(engine.read_text() + f'printf %s {shlex.quote(words)} >&2\n')
+        manifest = engine.with_name('manifest.json')
+        manifest.write_text(json.dumps({**json.loads(manifest.read_text()), 'sha256': private_install.digest(engine)}))
+        text = self.lan_said('open')
+        self.assertIn('is open.\nNetwork control of this player is not running.\n', text)
+        self.assertIn('The disk is slow.', text)
+        self.assertNotIn('\x1b', text)
+        self.answer_lan()
+        self.assertIn('did not say that network control runs (no answer)', self.lan_said('open'))
 
     def test_a_port_can_be_used_again_at_once(self):
         """After lan off, which ends the connections, the system keeps traces of them for a minute."""

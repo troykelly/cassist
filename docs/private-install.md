@@ -152,6 +152,15 @@ A later `upgrade` does not turn it on again: run `lan on`.
 While the player cannot start, for example without a sound card, the port is closed. It
 opens for a moment at each retry, every 15 seconds, and stays open once the player runs.
 
+`status` tries the port from this machine and says whether it is open. It names an
+address that this machine no longer has, a port that systemd could not keep open, and
+the player's own reason if network control does not run. None of that makes `status`
+fail, because the music goes on. It cannot see a firewall or other devices.
+
+If the address changed, run `lan on --address NEW`. The pairings stay valid. Enter the
+new address on each device; in Home Assistant, choose Reconfigure, which needs a new
+code.
+
 Music does not depend on any of this. The player also starts without the folder below
 or without the port. The programs of the check before each start never get the open
 port. Other systemd files for the port that start programs or open another port are
