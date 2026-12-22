@@ -13,6 +13,7 @@ from unittest.mock import patch
 from homeassistant import loader
 from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers import issue_registry as ir
 
 from custom_components.cassist.storage import PairingFile
 from custom_components.cassist.tests import test_end_to_end
@@ -123,6 +124,31 @@ class OrphanedKeyTest(InterruptedCase):
         await self.start_flow()
         self.assert_no_key_on_disk(first, self.engine)
         self.assertEqual([issue.translation_key for issue in self.issues().values()], [ORPHANED])
+
+    async def test_a_second_time_there_is_a_new_repair(self):
+        """Whatever the owner did with the first one, and never two at once."""
+        for answer in ("done", "ignored", "nothing yet"):
+            with self.subTest(answer):
+                await self.settled_pair()
+                await self.orphan()
+                await self.start_flow()
+                first = self.issues()[ORPHANED].issue_id
+                if answer == "done":
+                    await self.fix(ORPHANED)
+                elif answer == "ignored":
+                    ir.async_ignore_issue(self.hass, "cassist", first, True)
+                await self.settled_pair()
+                await self.orphan()
+                await self.start_flow()
+                self.assert_no_key_on_disk()
+                issue = self.issues()[ORPHANED]
+                self.assertNotEqual(issue.issue_id, first)
+                self.assertIsNone(issue.dismissed_version)
+                self.assertEqual(
+                    [key for key in ir.async_get(self.hass).issues if key[0] == "cassist"],
+                    [("cassist", issue.issue_id)])
+                await self.fix(ORPHANED)
+                self.assertEqual(self.issues(), {})
 
     async def test_killed_between_the_deletion_and_the_repair(self):
         await self.settled_pair()
