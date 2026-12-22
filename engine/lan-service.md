@@ -439,6 +439,10 @@ check. On other systems it remains a test dependency.
 `sd-listen-fds` 0.2.0 (MIT or Apache-2.0, MIT selected) is a runtime dependency on
 Linux only. It takes over the listener that systemd passes to the local player, which
 needs unsafe code that the engine forbids in its own source. It has no dependencies.
+
+`seccompiler` 0.5.0 (Apache-2.0 or BSD-3-Clause, Apache-2.0 selected) is a runtime
+dependency on Linux only. It limits the system calls that `ffmpeg` can make for the
+local player, which also needs unsafe code. It depends only on `libc`.
 It trusts the numbers it is given, so the player first checks that they are open.
 
 The raw WebSocket codec pins `tokio-tungstenite` and `tungstenite` 0.30.0,

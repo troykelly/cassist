@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Starts a helper program so that it can do little harm if a music file takes
+//! it over.
+//!
+//! The engine runs itself in this mode. It limits itself, and then becomes the
+//! helper, which keeps the process number. So the player kills and waits for the
+//! right process, and no code has to run between `fork` and `exec`.
+//!
+//! The filter lists what is allowed. Everything else fails as if the kernel did
+//! not know it, which also covers calls that later kernels add. It follows that
+//! a helper cannot change modes, make namespaces, open anything for writing,
+//! use sockets, start other processes, or reach the player's process.
+
+use nix::{
+    errno::Errno,
+    fcntl::OFlag,
+    libc,
+    sys::{prctl, signal::Signal},
+    unistd::{close, getppid, Pid},
+};
+use seccompiler::{
+    BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+    SeccompRule, TargetArch,
+};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    os::{fd::RawFd, unix::process::CommandExt},
+    process::Command,
+};
+
+/// The first argument after `player`. Not for owners, so it is in no help.
+pub(super) const MODE: &str = "confined-helper";
+
+/// The helper was not limited, and so was not started.
+const NOT_CONFINED: i32 = 125;
+/// It was limited, but its program cannot be run.
+const NOT_STARTED: i32 = 126;
+
+/// Takes the kind of helper, the player's process number, the lifeline or `-`,
+/// and then the program with its arguments.
+///
+/// The lifeline is an open file that the player has locked and passes on. The
+/// lock lasts until the player and all its helpers are gone, however they end,
+/// because the helper can neither close it nor unlock it.
+pub(super) fn run(args: impl Iterator<Item = OsString>) -> ! {
+    let code = match prepare(args) {
+        // Only returns if it failed.
+        Some(mut program) => {
+            let _ = program.exec();
+            NOT_STARTED
+        }
+        None => NOT_CONFINED,
+    };
+    std::process::exit(code)
+}
+
+fn prepare(mut args: impl Iterator<Item = OsString>) -> Option<Command> {
+    let kind = args.next()?;
+    let player = Pid::from_raw(args.next()?.to_str()?.parse().ok()?);
+    let lifeline = args.next()?;
+    let lifeline = match lifeline.to_str()? {
+        "-" => None,
+        number => Some(number.parse::<RawFd>().ok().filter(|number| *number > 2)?),
+    };
+    let mut program = Command::new(args.next()?);
+    program.args(args);
+
+    // It belongs to the thread that started this. That is the player's own,
+    // which lives as long as the player does. If the player has gone already,
+    // this process has another parent by now, and no signal would come.
+    prctl::set_pdeathsig(Signal::SIGKILL).ok()?;
+    if getppid() != player {
+        return None;
+    }
+    close_all_but(lifeline)?;
+    let filter = match kind.to_str()? {
+        "decoder" => decoder_filter(lifeline)?,
+        // What `aplay` needs is to be measured with real sound cards first.
+        _ => return None,
+    };
+    // This also sets `no_new_privs`, so no setuid program can shed the filter.
+    seccompiler::apply_filter(&filter).ok()?;
+    Some(program)
+}
+
+/// Closes whatever the player let slip, except for the standard streams.
+fn close_all_but(lifeline: Option<RawFd>) -> Option<()> {
+    let mut open = Vec::new();
+    for entry in std::fs::read_dir("/proc/self/fd").ok()? {
+        open.push(entry.ok()?.file_name().to_str()?.parse::<RawFd>().ok()?);
+    }
+    if lifeline.is_some_and(|lifeline| !open.contains(&lifeline)) {
+        return None;
+    }
+    for number in open {
+        if number > 2 && Some(number) != lifeline {
+            match close(number) {
+                // The folder that was read just now is in its own list.
+                Ok(()) | Err(Errno::EBADF) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+    Some(())
+}
+
+/// Every call that `ffmpeg` made to decode each supported format, and what its
+/// C library may use in their place. Measured on 64-bit ARM.
+const PLAIN: &[libc::c_long] = &[
+    libc::SYS_brk,
+    libc::SYS_clock_getres,
+    libc::SYS_clock_gettime,
+    libc::SYS_clock_nanosleep,
+    libc::SYS_dup,
+    libc::SYS_execve,
+    libc::SYS_exit,
+    libc::SYS_exit_group,
+    libc::SYS_faccessat,
+    libc::SYS_fstat,
+    libc::SYS_futex,
+    libc::SYS_getegid,
+    libc::SYS_geteuid,
+    libc::SYS_getgid,
+    libc::SYS_getpid,
+    libc::SYS_getrandom,
+    libc::SYS_getrusage,
+    libc::SYS_gettid,
+    libc::SYS_getuid,
+    libc::SYS_lseek,
+    libc::SYS_madvise,
+    libc::SYS_mmap,
+    libc::SYS_mprotect,
+    libc::SYS_mremap,
+    libc::SYS_munmap,
+    libc::SYS_newfstatat,
+    libc::SYS_ppoll,
+    libc::SYS_pread64,
+    libc::SYS_read,
+    libc::SYS_readlinkat,
+    libc::SYS_readv,
+    libc::SYS_restart_syscall,
+    libc::SYS_rseq,
+    libc::SYS_rt_sigaction,
+    libc::SYS_rt_sigprocmask,
+    libc::SYS_rt_sigreturn,
+    libc::SYS_sched_getaffinity,
+    libc::SYS_sched_yield,
+    libc::SYS_set_robust_list,
+    libc::SYS_set_tid_address,
+    libc::SYS_sigaltstack,
+    libc::SYS_statfs,
+    libc::SYS_uname,
+    libc::SYS_write,
+    libc::SYS_writev,
+];
+
+/// Older forms that only this architecture has. None of them can write to a
+/// path, start a process or reach another one.
+#[cfg(target_arch = "x86_64")]
+const OLDER: &[libc::c_long] = &[
+    libc::SYS_access,
+    libc::SYS_arch_prctl,
+    libc::SYS_poll,
+    libc::SYS_readlink,
+    libc::SYS_stat,
+];
+#[cfg(not(target_arch = "x86_64"))]
+const OLDER: &[libc::c_long] = &[];
+
+fn decoder_filter(lifeline: Option<RawFd>) -> Option<BpfProgram> {
+    // The numbers above were checked for these two only.
+    if !cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) {
+        return None;
+    }
+    let mut rules = BTreeMap::new();
+    for call in PLAIN.iter().chain(OLDER) {
+        rules.insert(*call, Vec::new());
+    }
+    // Read only, and never made or emptied.
+    let writing = OFlag::O_ACCMODE | OFlag::O_CREAT | OFlag::O_TRUNC | OFlag::O_TMPFILE;
+    let writing = writing - OFlag::O_DIRECTORY;
+    rules.insert(
+        libc::SYS_openat,
+        vec![SeccompRule::new(vec![masked(2, writing.bits(), 0)?]).ok()?],
+    );
+    // Threads, but no processes and no namespaces. `clone3` hides its flags from
+    // a filter. It is refused, and the C library then uses this one.
+    let namespaces = libc::CLONE_NEWCGROUP
+        | libc::CLONE_NEWIPC
+        | libc::CLONE_NEWNET
+        | libc::CLONE_NEWNS
+        | libc::CLONE_NEWPID
+        | libc::CLONE_NEWTIME
+        | libc::CLONE_NEWUSER
+        | libc::CLONE_NEWUTS;
+    let thread = libc::CLONE_THREAD;
+    rules.insert(
+        libc::SYS_clone,
+        vec![SeccompRule::new(vec![masked(0, namespaces | thread, thread)?]).ok()?],
+    );
+    // Only for itself. `abort` needs the second one.
+    let this = i32::try_from(std::process::id()).ok()?;
+    rules.insert(libc::SYS_prlimit64, vec![one_of(0, 0)?]);
+    rules.insert(libc::SYS_tgkill, vec![one_of(0, this)?]);
+    // Not the one that stops it from ending with the player.
+    rules.insert(
+        libc::SYS_prctl,
+        vec![
+            one_of(0, libc::PR_CAPBSET_READ)?,
+            one_of(0, libc::PR_GET_NAME)?,
+            one_of(0, libc::PR_SET_NAME)?,
+        ],
+    );
+    // Whether a stream is a terminal. Another request types into the owner's.
+    let is_terminal = i32::try_from(libc::TCGETS).ok()?;
+    rules.insert(libc::SYS_ioctl, vec![one_of(1, is_terminal)?]);
+    // Not the ones that send signals to others or change locks.
+    let mut descriptors = Vec::new();
+    for command in [
+        libc::F_DUPFD,
+        libc::F_DUPFD_CLOEXEC,
+        libc::F_GETFD,
+        libc::F_GETFL,
+        libc::F_SETFD,
+        libc::F_SETFL,
+    ] {
+        let mut conditions = vec![equal(1, command)?];
+        conditions.extend(other_than(lifeline)?);
+        descriptors.push(SeccompRule::new(conditions).ok()?);
+    }
+    rules.insert(libc::SYS_fcntl, descriptors);
+    let closing = other_than(lifeline)?;
+    let closing = match closing.is_empty() {
+        true => Vec::new(),
+        false => vec![SeccompRule::new(closing).ok()?],
+    };
+    rules.insert(libc::SYS_close, closing);
+
+    let unknown = SeccompAction::Errno(u32::try_from(libc::ENOSYS).ok()?);
+    let target = TargetArch::try_from(std::env::consts::ARCH).ok()?;
+    SeccompFilter::new(rules, unknown, SeccompAction::Allow, target)
+        .ok()?
+        .try_into()
+        .ok()
+}
+
+/// On the lower half of an argument, which is all that the kernel looks at in
+/// these calls.
+fn condition(argument: u8, operator: SeccompCmpOp, value: i32) -> Option<SeccompCondition> {
+    let value = u64::from(value.cast_unsigned());
+    SeccompCondition::new(argument, SeccompCmpArgLen::Dword, operator, value).ok()
+}
+
+fn equal(argument: u8, value: i32) -> Option<SeccompCondition> {
+    condition(argument, SeccompCmpOp::Eq, value)
+}
+
+fn masked(argument: u8, mask: i32, value: i32) -> Option<SeccompCondition> {
+    let mask = u64::from(mask.cast_unsigned());
+    condition(argument, SeccompCmpOp::MaskedEq(mask), value)
+}
+
+fn one_of(argument: u8, value: i32) -> Option<SeccompRule> {
+    SeccompRule::new(vec![equal(argument, value)?]).ok()
+}
+
+fn other_than(lifeline: Option<RawFd>) -> Option<Vec<SeccompCondition>> {
+    match lifeline {
+        Some(number) => Some(vec![condition(0, SeccompCmpOp::Ne, number)?]),
+        None => Some(Vec::new()),
+    }
+}

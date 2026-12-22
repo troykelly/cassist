@@ -5,6 +5,7 @@
 
 mod audio;
 mod client;
+mod confine;
 #[cfg(test)]
 pub(crate) mod fixture;
 mod identity;
@@ -31,6 +32,9 @@ const USAGE: &str = "invalid_arguments";
 pub fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let mut args = args.peekable();
     let command = args.peek().and_then(|name| name.to_str());
+    if command == Some(confine::MODE) {
+        confine::run(args.skip(1));
+    }
     if let Some(command) = command.and_then(owner::Command::named) {
         args.next();
         return owner::run(command, args);

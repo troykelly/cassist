@@ -43,6 +43,8 @@ nix = { version = "=0.32.0", default-features = false, features = ["event", "fs"
 rcgen = { version = "=0.14.12", default-features = false, features = ["ring"] }
 # Takes over the listener that systemd passes, which needs unsafe code.
 sd-listen-fds = "=0.2.0"
+# Limits which system calls a helper program can make, which needs unsafe code.
+seccompiler = "=0.5.0"
 tokio = { version = "=1.54.2", features = ["signal"] }
 
 [dev-dependencies]
