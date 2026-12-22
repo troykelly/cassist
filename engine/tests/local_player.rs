@@ -565,6 +565,8 @@ fn plays_pauses_resumes_seeks_and_stops() {
             "renderedPositionMs": 0,
             "error": null,
             "presentation": "unknown",
+            "trackInstance": 1,
+            "durationMs": null,
         })
     );
     assert!(fixture.lines("aplay.log")[0].ends_with(&format!("-D {DEVICE}")));
@@ -645,6 +647,26 @@ fn ends_and_fails_tracks() {
     assert!(fixture.children_gone());
 }
 
+/// The stub cannot decode it, but its header alone states the length.
+#[test]
+fn status_shows_the_length_a_file_states() {
+    let fixture = Fixture::started();
+    let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+    wav.extend(8_000_u32.to_le_bytes());
+    wav.extend(8_000_u32.to_le_bytes());
+    wav.extend(b"\x01\0\x08\0data");
+    wav.extend(12_000_u32.to_le_bytes());
+    wav.resize(wav.len() + 12_000, 0x80);
+    fs::write(fixture.path("library/tone.wav"), wav).unwrap();
+    for instance in 1..=2 {
+        fixture.accept(&["play", "tone.wav"]);
+        assert_eq!(fixture.status()["trackInstance"], instance);
+        fixture.wait("length", |fixture| fixture.status()["durationMs"] == 1_500);
+    }
+    fixture.accept(&["stop"]);
+    assert_eq!(fixture.status(), stopped());
+}
+
 #[test]
 fn plays_a_folder_in_natural_order() {
     let fixture = Fixture::started();
@@ -673,6 +695,8 @@ fn plays_a_folder_in_natural_order() {
             "renderedPositionMs": 0,
             "error": null,
             "presentation": "unknown",
+            "trackInstance": 1,
+            "durationMs": null,
             "queuePosition": 1,
             "queueLength": 3,
         })
@@ -1066,6 +1090,8 @@ fn a_stalled_decoder_fails_the_track() {
             "renderedPositionMs": 1_024,
             "error": "decoder_failed",
             "presentation": "unknown",
+            "trackInstance": 1,
+            "durationMs": null,
         })
     );
     assert!(fixture.children_gone());

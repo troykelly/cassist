@@ -350,6 +350,8 @@ fn report(player: &Player) -> StatusReport {
         rendered_position_ms: status.rendered_position_ms,
         error: status.error.map(str::to_owned),
         presentation: "unknown".to_owned(),
+        track_instance: status.instance,
+        duration_ms: status.instance.map(|_| status.duration_ms),
         queue_position: status.queue.map(|queue| queue.position),
         queue_length: status.queue.map(|queue| queue.length),
         queue_truncated: status
