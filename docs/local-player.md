@@ -86,11 +86,11 @@ take over `ffmpeg` could therefore:
 Even with network control off, such a file could do anything that your user may do.
 Network control adds the key and the pairings to what it can reach.
 
-The player does not prevent this yet. So use network control only on a computer where you
-accept that risk. The installer does not offer it for this reason. This warning goes away
-once `ffmpeg` and `aplay` can reach neither the state folder nor the player's commands,
-directly or through another program of your user.
-If you suspect such a file, [make a new key](#if-the-key-may-be-known-to-others).
+The player does not prevent this yet. So use network control only on a computer where
+you accept that risk. The installer does not offer it for this reason. This warning goes
+away once `ffmpeg` and `aplay` can reach neither the state folder nor the player's
+commands, directly or through another program of your user. If you suspect such a file,
+[make a new key](#if-the-key-may-be-known-to-others).
 
 To turn network control on, make a private folder once, and add two options to the
 `serve` command:
@@ -291,8 +291,8 @@ copied the state folder:
 
    If `cassist-state-old` already exists, use another unused name.
 3. Could such a file have left a program behind that still runs as your user? It could
-   read the new key too. If you cannot rule that out, leave network control off and stop
-   here.
+   read the new key too. If you cannot rule that out, start the player without network
+   control. Then only remove the player on each device, and do not pair it again.
 4. Start the player. It makes a new key, and no device is paired.
 5. On each device, remove the player first, then pair it as a new one. This matters:
    until you remove it, the device still trusts the old key. In Home Assistant, check your
