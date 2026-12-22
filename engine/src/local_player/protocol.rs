@@ -56,6 +56,16 @@ pub(super) struct StatusReport {
     pub(super) error: Option<String>,
     /// What a listener hears is not measured.
     pub(super) presentation: String,
+    /// Differs for every playback of a track. Absent without a track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) track_instance: Option<u64>,
+    /// Absent without a track, and null if its length is unknown.
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) duration_ms: Option<Option<u64>>,
     /// Position from 1 in the folder being played. Absent for a single file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) queue_position: Option<usize>,
@@ -69,6 +79,11 @@ pub(super) struct StatusReport {
     pub(super) skipped_tracks: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) last_skipped: Option<Skipped>,
+}
+
+/// Keeps null apart from an absent field.
+fn nullable<'de, D: serde::Deserializer<'de>>(source: D) -> Result<Option<Option<u64>>, D::Error> {
+    Option::deserialize(source).map(Some)
 }
 
 #[derive(Deserialize, Serialize)]

@@ -43,14 +43,17 @@ non-zero and prints one short error category, such as `not_found`,
 | `renderedPositionMs` | Position in the audio the engine has rendered |
 | `error` | Error category, or null |
 | `presentation` | Always `unknown` |
+| `trackInstance` | Number of this playback, never used twice while the server runs |
+| `durationMs` | [Length](#length) the file states, or null if unknown or not yet read |
 | `queuePosition` | Place of `track` in the folder being played, from 1 |
 | `queueLength` | Number of files in that folder's queue |
 | `queueTruncated` | `true` if the folder holds more than the queue |
 | `skippedTracks` | Number of files in the folder that could not be played |
 | `lastSkipped` | Of those, the one tried last: its `track` and `error` |
 
-The last five are absent when they do not apply. The queue fields are absent for a
-single file. After a folder ends, the two skip fields stay until the next `play` or
+The last seven are absent when they do not apply. The queue fields are absent for a
+single file. `trackInstance` changes whenever a file starts, even the same one again.
+Pause, resume and seek keep it. After a folder ends, the two skip fields stay until the next `play` or
 `stop`.
 
 `list` prints one sorted entry per line, relative to the library root, with `/`
@@ -61,6 +64,28 @@ standard error. When the first limit applies, the entries shown are an arbitrary
 part of the directory. Entries whose names are not UTF-8, or contain control or
 text-direction characters, are not shown or playable. Standard error reports
 their count as `unsupported_names`.
+
+### Length
+
+`durationMs` is what the file itself states. It is never estimated from the size or
+the bit rate. It can differ from what the decoder produces by about one codec frame,
+and a damaged file can state a wrong length.
+
+| Extension | Length comes from | Null if |
+| --- | --- | --- |
+| `flac` | Sample count in STREAMINFO | The encoder left it out |
+| `wav` | Size of the audio data | The file is cut off, or was written without a size |
+| `m4a` | Length of the first audio track after edits | The file is fragmented, or its index is damaged |
+| `mp3` | Frame count in a Xing or Info header, less the padding the encoder noted | There is no such header, or its size does not match the file |
+| `aac` | Nothing: raw ADTS states no length | Always |
+
+Most encoders write the MP3 header, for variable bit rates too. Without it, only
+reading the whole file would tell, so the length stays unknown.
+
+The player reads the length from the file it already opened, on a thread of its own,
+once the decoder has started. It makes at most 512 small reads, begins none after 5
+seconds, and decodes nothing. A read that hangs cannot be cancelled. While four of
+them hang, the length of further files stays unknown. Playback waits for none of this.
 
 ## Folders
 
