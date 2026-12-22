@@ -1055,10 +1055,10 @@ fn a_full_disk_is_named_only_while_the_last_save_says_so() {
     assert_eq!(health_names(&health, 1, false), ["pairing_failed"]);
 }
 
-/// The pairings belong to one address. Another one needs the owner: without the
-/// folder of the pairings, the player starts again with the same key.
+/// What the owner is told: go back to the old address, or else rename the folder
+/// of the pairings. Neither changes the key.
 #[test]
-fn another_address_needs_the_pairings_to_be_removed() {
+fn another_address_needs_the_old_one_or_a_new_folder_of_pairings() {
     let first = Home::new();
     let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let run = |source: Source, category: Option<&str>| {
@@ -1078,7 +1078,8 @@ fn another_address_needs_the_pairings_to_be_removed() {
     let before = key();
     let source = || Source::Passed(other.try_clone().unwrap());
     run(source(), Some("pairing_store_other_identity"));
-    fs::remove_dir_all(first.path("pairings")).unwrap();
+    run(first.passed(), None);
+    fs::rename(first.path("pairings"), first.path("pairings-old")).unwrap();
     run(source(), None);
     assert_eq!(key(), before);
 }
