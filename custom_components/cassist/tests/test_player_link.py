@@ -10,7 +10,9 @@ import unittest
 from dataclasses import replace
 from unittest.mock import patch
 
+from wsproto import ConnectionType
 from wsproto import events as ws
+from wsproto.connection import Connection
 
 from custom_components.cassist import _player_link as module
 from custom_components.cassist import client
@@ -229,6 +231,71 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(asyncio, "open_connection", side_effect=ssl.SSLError(1, "x")):
             await self.refused(IdentityMismatch)
 
+    async def alerting(self, level, code):
+        """A peer that answers the TLS hello with one alert."""
+        async def alert(reader, writer):
+            await reader.read(4096)
+            writer.write(bytes([21, 3, 3, 0, 2, level, code]))
+            await writer.drain()
+            writer.close()
+
+        server = await asyncio.start_server(alert, "127.0.0.1", 0)
+        self.addCleanup(server.close)
+        origin = client._origin(f"https://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+        return replace(self.engine.credentials(), _origin=origin)
+
+    async def test_alert_before_a_certificate_is_a_lost_connection(self):
+        # close_notify, unexpected_message, handshake_failure, internal_error,
+        # user_canceled, the oddly named ones, and one that has no name.
+        for level, code in ((1, 0), (2, 0), (2, 10), (2, 40), (2, 80), (2, 90), (2, 110), (2, 112), (2, 113),
+                            (2, 116), (2, 120), (2, 255)):
+            with self.subTest(level=level, code=code):
+                await self.refused(client.Unavailable, await self.alerting(level, code))
+
+    async def test_our_own_tls_failures_stay_a_wrong_identity(self):
+        import ssl
+        # A peer that does not prove its key, or that speaks no TLS we accept.
+        for number, reason in ((123, "BAD_SIGNATURE"), (267, "WRONG_VERSION_NUMBER"), (258, "UNSUPPORTED_PROTOCOL"),
+                               (134, "CERTIFICATE_VERIFY_FAILED"), (0, "NOT_SSLV3_ALERT_CLOSE_NOTIFY")):
+            error = ssl.SSLError(1, "x")
+            error.reason = reason
+            with self.subTest(reason=reason, number=number), patch.object(
+                asyncio, "open_connection", side_effect=error,
+            ):
+                await self.refused(IdentityMismatch)
+        for number in (999, 1256):
+            error = ssl.SSLError(1, f"[SSL] unknown error (0x{0xA000000 + number:x}) (_ssl.c:1)")
+            with patch.object(asyncio, "open_connection", side_effect=error):
+                await self.refused(IdentityMismatch)
+
+        async def not_tls(reader, writer):
+            await reader.read(4096)
+            writer.write(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            await writer.drain()
+            await reader.read(1)
+            writer.close()
+
+        server = await asyncio.start_server(not_tls, "127.0.0.1", 0)
+        self.addCleanup(server.close)
+        origin = client._origin(f"https://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+        await self.refused(IdentityMismatch, replace(self.engine.credentials(), _origin=origin))
+
+    async def test_a_failed_opening_leaves_no_connection(self):
+        writers = []
+        real = module.open_pinned
+
+        async def opened(*arguments):
+            reader, writer = await real(*arguments)
+            writers.append(writer)
+            return reader, writer
+
+        with patch.object(module, "open_pinned", opened):
+            for mode, error in (("no_echo", NotNegotiated), ("401", client.ReauthenticationRequired)):
+                self.engine.upgrade = mode
+                await self.refused(error)
+                self.assertTrue(writers[-1].transport.is_closing())
+        self.assertEqual(len(writers), 2)
+
     async def test_broken_upgrade_and_hello(self):
         await self.refused(client.ProtocolFailure, await self.raw_server(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
         hello = {
@@ -396,6 +463,8 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(await link.command(PLAY), Reply("rejected", "stale_track"))
         self.assertEqual(await link.command(PLAY), UNKNOWN)
+        self.assertEqual(await link.command(PLAY), Reply("error", "rate_limited"))
+        await self.engine.release()  # Only now has the player answered it.
         self.assertEqual(await link.command(PLAY), Reply("error", "deadline_exceeded"))
         self.engine.right = "read"
         self.assertEqual(await link.command(PLAY), Reply("error", "forbidden"))
@@ -488,6 +557,8 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
         link = await self.link()
         with patch.object(module, "REQUEST_SECONDS", 0.1):
             await self.fails(link.browse(), "deadline_exceeded")
+        await self.fails(link.browse(FOLDER), "rate_limited")
+        self.engine.release_browse()
         self.assertEqual((await link.browse(FOLDER)).items, ())
 
     async def test_watch_without_an_answer_ends_the_connection(self):
@@ -508,6 +579,23 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await task
         await link.browse()
+        await self.engine.until(lambda: not self.engine.watching)
+        await link.watch()
+        await self.engine.settled()
+
+    async def test_watch_cancelled_after_its_result_arrived(self):
+        link = await self.link()
+        real = link._reply
+
+        def reply(message):
+            real(message)
+            task.cancel()
+
+        with patch.object(link, "_reply", reply):
+            task = asyncio.ensure_future(link.watch())
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertIsNone(link._watch)
         await self.engine.until(lambda: not self.engine.watching)
         await link.watch()
         await self.engine.settled()
@@ -573,12 +661,199 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
                 await link.close()
                 await self.engine.until(lambda: not self.engine.connections)
 
+    def pings(self, count, kind=ws.Ping):
+        connection = self.engine._connection()
+        connection.writer.write(b"".join(connection.wire.send(kind(payload=b"")) for _ in range(count)))
+
+    async def test_a_few_control_frames_are_fine_and_a_flood_is_not(self):
+        for kind in (ws.Ping, ws.Pong):
+            with self.subTest(kind=kind.__name__):
+                self.events = Events()
+                link = await self.link()
+                self.pings(module._MAX_CONTROLS, kind)
+                self.assertEqual(await link.command(Command("pause")), ACCEPTED)
+                self.assertEqual(self.events.losses, 0)
+                self.pings(1, kind)  # Messages in between do not help.
+                await self.events.until(lambda: self.events.losses)
+                await self.engine.until(lambda: not self.engine.connections)
+
+    async def test_a_slow_stream_of_control_frames_ends_too(self):
+        with patch.object(module, "_CONTROL_SECONDS", 0):  # as if a minute passed after each
+            link = await self.link()
+            self.pings(module._MAX_CONTROLS)
+            self.assertEqual(await link.command(Command("pause")), ACCEPTED)
+            self.pings(module._MAX_CONTROLS)
+            self.assertEqual(await link.command(Command("pause")), ACCEPTED)
+            self.pings(module._MAX_CONTROLS + 1)
+            await self.events.until(lambda: self.events.losses)
+
+    async def test_a_flood_of_messages_ends(self):
+        await self.link(watching=True)
+        for _ in range(module._MAX_UNASKED):
+            await self.engine.publish(self.snapshot())
+            await self.engine.settled()
+        self.assertEqual((len(self.events.snapshots), self.events.losses), (module._MAX_UNASKED, 0))
+        await self.engine.publish(self.snapshot())
+        await self.events.until(lambda: self.events.losses)
+        self.assertEqual(len(self.events.snapshots), module._MAX_UNASKED)
+
+    async def test_replies_to_requests_are_not_counted(self):
+        link = await self.link()
+        for _ in range(module._MAX_UNASKED * 2):
+            self.assertEqual(await link.command(Command("next")), ACCEPTED)
+
+    async def test_reading_a_full_buffer_gives_way_to_others(self):
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"\x8a\x00" * (module._CHUNK * 5))  # ten chunks of pongs
+        reader.feed_eof()
+        turns = 0
+
+        def turn():
+            nonlocal turns, handle
+            turns += 1
+            handle = loop.call_soon(turn)
+
+        loop = asyncio.get_running_loop()
+        handle = loop.call_soon(turn)
+        with patch.object(module, "_MAX_CONTROLS", 10**6):
+            messages = module._Messages(
+                reader, None, Connection(ConnectionType.CLIENT), [iter(())], b"",
+            )
+            with self.assertRaises(ConnectionError):
+                await messages.receive(100)
+        handle.cancel()
+        self.assertGreaterEqual(turns, 10)
+
+    async def test_incomplete_frame_has_a_deadline(self):
+        # One byte of a header, a header, a header with a length, and a ping.
+        for data in (b"\x81", b"\x81\x05", b"\x81\x7e\x01", b"\x81\x7e\x01\x00", b"\x89\x01"):
+            with self.subTest(data=data), patch.object(module, "REQUEST_SECONDS", 0.1):
+                self.events = Events()
+                link = await self.link()
+                self.engine._connection().writer.write(data)
+                await self.events.until(lambda: self.events.losses)
+                await link.close()
+                await self.engine.until(lambda: not self.engine.connections)
+
+    async def test_no_deadline_between_complete_frames(self):
+        with patch.object(module, "REQUEST_SECONDS", 0.1):
+            link = await self.link(watching=True)
+            connection = self.engine._connection()
+            ping = connection.wire.send(ws.Ping(payload=b"x" * 125))
+            connection.writer.write(ping[:60])
+            await connection.writer.drain()
+            await asyncio.sleep(0.02)
+            connection.writer.write(ping[60:])
+            await asyncio.sleep(0.25)
+            self.assertEqual(self.events.losses, 0)
+            self.assertEqual(await link.command(Command("pause")), ACCEPTED)
+
+    def test_position_inside_a_frame(self):
+        for size in (0, 1, 125, 126, 65535, 65536):
+            if size < 126:
+                length = bytes([size])
+            else:
+                length = b"\x7e" + size.to_bytes(2) if size < 65536 else b"\x7f" + size.to_bytes(8)
+            frame = b"\x81" + length + b"x" * size
+            for step in (1, 7, 8192, len(frame) + 5):
+                frames = module._Frames()
+                stream = frame * 2
+                for at in range(0, len(stream), step):
+                    frames.feed(stream[at:at + step])
+                    done = min(at + step, len(stream))
+                    self.assertEqual(frames.inside, done % len(frame) != 0, (size, step, done))
+
+    async def test_hello_that_arrives_with_the_upgrade(self):
+        real = module.client._negotiate
+
+        async def negotiate(reader, writer, credentials, **options):
+            return await real(_Joined(reader), writer, credentials, **options)
+
+        class _Joined:
+            """Deliver the upgrade and the first byte of the hello in one read."""
+
+            def __init__(self, reader):
+                self.reader = reader
+
+            async def read(self, _size):
+                data = bytearray()
+                while b"\r\n\r\n" not in data or not data.partition(b"\r\n\r\n")[2]:
+                    data += await self.reader.read(1 if b"\r\n\r\n" in data else 4)
+                return bytes(data)
+
+        with patch.object(module.client, "_negotiate", negotiate), patch.object(module, "REQUEST_SECONDS", 0.1):
+            link = await self.link()
+            self.assertFalse(link._messages._frames.inside)
+            await asyncio.sleep(0.2)
+        self.assertEqual(await link.command(Command("pause")), ACCEPTED)
+
+    async def test_a_message_right_behind_a_large_one(self):
+        link = await self.link()
+
+        async def reply(connection, number, _body):
+            text = json.dumps({"type": "result", "id": number, "body": {"outcome": "accepted"}}).ljust(68 * 1024)
+            parts = [*text[:511], text[511:]]
+            packets = [
+                connection.wire.send(ws.TextMessage(data=part, message_finished=index == 512))
+                for index, part in enumerate(parts, 1)
+            ]
+            late = json.dumps({"type": "error", "id": number, "code": "cancelled"}).ljust(9000)
+            connection.writer.write(b"".join(packets) + connection.wire.send(ws.TextMessage(data=late)))
+
+        with patch.object(self.engine, "_command", reply):
+            for _ in range(10):
+                self.assertEqual(await link.command(PLAY), ACCEPTED)
+        self.assertEqual(await link.command(PLAY), ACCEPTED)
+        self.assertEqual(self.events.losses, 0)
+
+    async def test_no_more_is_read_while_answers_are_stuck(self):
+        link = await self.link(watching=True)
+        stuck = asyncio.Event()
+        with patch.object(link._messages.writer, "drain", stuck.wait):
+            await self.engine.publish(self.snapshot())
+            await self.engine.settled()
+            await self.engine.publish(self.snapshot())
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(self.events.snapshots), 1)
+            stuck.set()
+            await self.events.until(lambda: len(self.events.snapshots) == 2)
+
     async def test_unfinished_message_has_a_deadline(self):
         with patch.object(module, "REQUEST_SECONDS", 0.2):
             await self.link()
             connection = self.engine._connection()
             connection.writer.write(connection.wire.send(ws.TextMessage(data="{", message_finished=False)))
             await self.events.until(lambda: self.events.losses)
+
+    async def test_a_timer_ends_with_its_request(self):
+        with patch.object(module, "REQUEST_SECONDS", 0.05):
+            link = await self.link()
+            self.assertEqual(await link.command(Command("pause")), ACCEPTED)
+            await link.browse()
+            await asyncio.sleep(0.15)
+        self.assertEqual((self.problems, self.events.losses), ([], 0))
+
+    async def test_request_numbers_start_at_random(self):
+        first, second = await self.link(), await self.link()
+        self.assertNotEqual(first._first_id, second._first_id)
+        self.assertLess(max(first._first_id, second._first_id), 2**31)
+
+    async def test_reply_to_a_request_not_sent_yet(self):
+        for offset in (0, -2):  # The next number, and one before the first.
+            with self.subTest(offset=offset):
+                self.events = Events()
+                link = await self.link()
+                await link.command(Command("pause"))
+                await self.engine.send_raw({"type": "error", "id": link._next_id + offset, "code": "cancelled"})
+                await self.events.until(lambda: self.events.losses)
+                await self.engine.until(lambda: not self.engine.connections)
+
+    async def test_closing_transport_takes_no_command(self):
+        link = await self.link()
+        with patch.object(link._messages.writer.transport, "is_closing", return_value=True):
+            self.assertEqual(await link.command(PLAY), Reply("not_sent"))
+        self.assertEqual(await link.command(Command("next")), ACCEPTED)
+        self.assertEqual([c["kind"] for c in self.engine.commands], ["next"])
 
     async def test_an_idle_link_sends_nothing(self):
         link = await self.link(watching=True)
@@ -603,6 +878,21 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await link.command(PLAY), Reply("not_sent"))
         self.assertEqual(self.events.losses, 0)
         self.assertTrue(link._task.done())
+
+    async def test_close_does_not_wait_for_a_silent_engine(self):
+        silent = asyncio.Event()
+
+        async def read(*_):
+            await silent.wait()
+
+        with patch.object(self.engine, "_read", read), patch.object(module, "_CLOSE_SECONDS", 0.05):
+            link = await self.link()
+            # As if the TLS goodbye got no answer either.
+            with patch.object(link._messages.writer, "close"):
+                await link.close()
+            done, _ = await asyncio.wait({link._task}, timeout=0.5)
+            self.assertTrue(done)
+            silent.set()
 
     async def test_close_after_a_loss(self):
         link = await self.link(watching=True)
@@ -686,6 +976,66 @@ class FakeEngineTest(unittest.IsolatedAsyncioTestCase):
             link._slots["command"] = next(iter(link._requests.values()))
             await engine.release()
             self.assertEqual(await play, ACCEPTED)
+            await link.close()
+
+    async def again(self, engine, link, credentials):
+        await engine.drop()
+        await link.close()
+        link = await open_link(credentials, Events())
+        self.addAsyncCleanup(link.close)
+        return link
+
+    async def test_a_command_counts_across_connections(self):
+        async with FakeEngine() as engine:
+            credentials = engine.credentials()
+            for reply in (HOLD, {"outcome": "unknown"}):
+                with self.subTest(reply=str(reply)[:12]):
+                    link = await open_link(credentials, Events())
+                    engine.answer(reply)
+                    waiting = asyncio.ensure_future(link.command(Command("next")))
+                    await engine.until(lambda: engine.commands and engine.commands[-1]["kind"] == "next")
+                    link = await self.again(engine, link, credentials)
+                    self.assertEqual(await waiting, UNKNOWN)
+                    self.assertEqual(await link.command(Command("pause")), Reply("error", "rate_limited"))
+                    stop = asyncio.ensure_future(link.command(Command("stop")))
+                    await engine.until(lambda: engine.commands[-1]["kind"] == "stop")
+                    await link.browse()
+                    self.assertFalse(stop.done())  # The player takes it in its turn.
+                    await engine.release()
+                    self.assertEqual(await stop, ACCEPTED)
+                    self.assertEqual(await link.command(Command("pause")), ACCEPTED)
+                    await link.close()
+                    await engine.until(lambda: not engine.connections)
+
+    async def test_a_play_that_waits_for_storage_is_dropped_with_its_connection(self):
+        async with FakeEngine() as engine:
+            credentials = engine.credentials()
+            link = await open_link(credentials, Events())
+            engine.answer(HOLD)
+            play = asyncio.ensure_future(link.command(PLAY))
+            await engine.until(lambda: engine.commands)
+            link = await self.again(engine, link, credentials)
+            self.assertEqual(await play, UNKNOWN)
+            self.assertEqual(await link.command(Command("pause")), ACCEPTED)
+            self.assertEqual(await link.command(PLAY), Reply("error", "rate_limited"))
+            await engine.release()
+            self.assertEqual(await link.command(PLAY), ACCEPTED)
+            await link.close()
+
+    async def test_one_browse_waits_for_storage_across_connections(self):
+        async with FakeEngine() as engine:
+            engine.folders[None] = [None]
+            credentials = engine.credentials()
+            link = await open_link(credentials, Events())
+            browse = asyncio.ensure_future(link.browse())
+            await engine.until(lambda: engine._browsing)
+            link = await self.again(engine, link, credentials)
+            for wanted in (browse, link.browse(FOLDER)):
+                with self.assertRaises(RequestFailed) as failure:
+                    await wanted
+            self.assertEqual(failure.exception.code, "rate_limited")
+            engine.release_browse()
+            await link.browse(FOLDER)
             await link.close()
 
 
