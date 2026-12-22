@@ -72,6 +72,13 @@ synthetic success path; timing still measures the Python leg, not supervisor
 startup/retirement. It is not proof of the custody failure matrix, real HA
 Core setup, secure durable storage, owner enrollment or installed service.
 
+If preparing the client's pinned wheels fails, the refusal also names the fixed
+step (`download <package>`, `create environment`, `install wheels` or
+`check wheels`) and its exit status, signal, start failure or timeout, or a size
+or checksum mismatch. It never includes command output, paths, URLs or exception
+text. Nothing is retried. If removing private scratch then fails too, the
+original cause is still the one reported.
+
 The additional `--native-eligible-exec` opt-in requires both native flags and
 the same exact Linux x64 checkout. It reuses the linked executable, collector,
 and prepared Python environment (cryptography only for a fresh in-memory TLS

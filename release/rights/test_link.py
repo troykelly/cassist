@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
@@ -6,14 +7,18 @@ import os
 from pathlib import Path
 import signal
 import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
+import traceback
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from release.rights import _arm64_archive as arm_archive
+from release.rights import ha_client
+from release.rights import link
 from release.rights.link import (ACTIVATION_WITNESS, CORE, RING, SOURCE, ActivationReceiptRefused, CleanupUnconfirmed,
                                  Refused, activation_harness, archive, cleanup_activation, collect_activation,
                                  eligible_exec_pass, executable_snapshot, gnu_build_id, native, native_inputs, open_executable, outputs,
@@ -486,3 +491,161 @@ class ActivationCleanupTests(unittest.TestCase):
             with self.assertRaises(CleanupUnconfirmed):
                 cleanup_activation(proc, True)
             kill.assert_not_called()
+
+
+class ClientPreparationTests(unittest.TestCase):
+    TARGET = "x86_64-unknown-linux-gnu"
+    PIN = "a" * 64
+    STAGE = f"Post-link evidence refused for {TARGET}: private native synthetic client wheels"
+    SECRET = "synthetic-secret-marker"
+    PAYLOADS = {"alpha": b"first wheel", "beta": b"second wheel"}
+    WHEELS = tuple((f"{name}-1.0-py3-none-any.whl", f"aa/bb/{name}", len(data), hashlib.sha256(data).hexdigest())
+                   for name, data in PAYLOADS.items())
+    LABELS = ("download alpha", "download beta", "create environment", "install wheels", "check wheels")
+
+    @staticmethod
+    def label(command):
+        if command[0] == "/usr/bin/curl":
+            return "download " + Path(command[command.index("--output") + 1]).name.split("-")[0]
+        return {"venv": "create environment", "install": "install wheels", "check": "check wheels"}[
+            next(word for word in command if word in ("venv", "install", "check"))]
+
+    def refuse(self, fail=None, *, failing=None, payloads=PAYLOADS, executable=sys.executable, version=(3, 13, 5),
+               clock=None, cleanup_fails=False):
+        """Run the real checker entry with only its build and runtime stages replaced."""
+        real_run, self.commands = subprocess.run, []
+
+        def run(command, **kwargs):
+            if command[0] == "cargo":
+                return None
+            label = self.label(command)
+            self.commands.append((label, command, kwargs))
+            if label == failing:
+                if fail is None:
+                    return real_run(command, **kwargs)
+                raise fail(command)
+            if label.startswith("download "):
+                data = payloads[label.removeprefix("download ")]
+                if data is not None:
+                    Path(command[command.index("--output") + 1]).write_bytes(data)
+            return None
+
+        out, err = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory(prefix=self.SECRET) as temp:
+            identity = ((1, 2, 3), hashlib.sha256(b"engine").hexdigest())
+            argv = ["link", "--target", self.TARGET, "--native-activation", "--native-ha-client", "--commit", self.PIN]
+            interpreter = SimpleNamespace(version_info=version, implementation=SimpleNamespace(name="cpython"),
+                                          platform="linux", executable=str(executable))
+            with (patch.object(sys, "argv", argv), patch.dict(os.environ, RUNNER_TEMP=temp, SYNTHETIC=self.SECRET),
+                  patch.multiple(link, native_inputs=lambda *args: True, outputs=lambda *args: (Path("exe"), Path("ar")),
+                                 read_bytes=lambda *args: b"engine", open_executable=lambda path: io.BytesIO(),
+                                 executable_snapshot=lambda *args: identity, native=lambda *args: (3, "b" * 64),
+                                 archive=lambda *args: (2, "c" * 64), ring_symbols=lambda *args: 4,
+                                 activation_harness=lambda *args: Path("harness"),
+                                 run_activation=lambda *args: (11, 22)),
+                  patch.object(subprocess, "check_output",
+                               side_effect=lambda command, **kwargs: self.PIN.encode() if "rev-parse" in command else b""),
+                  patch.object(subprocess, "run", side_effect=run),
+                  patch.multiple(ha_client, WHEELS=self.WHEELS, sys=interpreter,
+                                 platform=SimpleNamespace(machine=lambda: "x86_64"),
+                                 sysconfig=SimpleNamespace(get_config_var=lambda name: 0),
+                                 time=SimpleNamespace(monotonic=clock or (lambda: 100.0))),
+                  redirect_stdout(out), redirect_stderr(err)):
+                if cleanup_fails:
+                    with patch.object(link.shutil, "rmtree", side_effect=OSError(self.SECRET)):
+                        status = self.exit_status()
+                else:
+                    status = self.exit_status()
+                    self.assertEqual(list(Path(temp).iterdir()), [])
+        return status, out.getvalue(), err.getvalue()
+
+    @staticmethod
+    def exit_status():
+        try:
+            link.main()
+        except SystemExit as exc:
+            return exc.code
+        return 0
+
+    def assert_refused(self, result, detail):
+        # Exact equality also proves no path, URL, output or exception text is added.
+        self.assertEqual(result, (1, "", f"{self.STAGE}: {detail}\n"))
+        self.assertNotIn(self.SECRET, result[2])
+
+    def test_success_output_commands_and_limits_are_unchanged(self):
+        status, out, err = self.refuse()
+        self.assertEqual((status, err), (0, ""))
+        self.assertEqual(out, json.dumps({
+            "binary_sha256": hashlib.sha256(b"engine").hexdigest(), "build_id_or_uuid_sha256": "b" * 64,
+            "commit": self.PIN, "declared_dynamic_library_count": 3, "format": "ELF64", "machine": "x86_64",
+            "release_rights": "blocked", "ring_archive_sha256": hashlib.sha256(b"engine").hexdigest(),
+            "ring_defined_symbol_count": 4, "ring_object_count": 2, "ring_ordered_object_hashes_sha256": "c" * 64,
+            "runtime_elapsed_ms": 11, "runtime_exit_code": 0, "runtime_ha_client": "pass",
+            "runtime_ha_client_elapsed_ms": 22, "runtime_ha_client_prepare_ms": 0,
+            "runtime_ha_client_profile": "linux-read-custody-v1", "runtime_ha_client_python": "3.13.5",
+            "runtime_result": "pass", "runtime_test": link.ACTIVATION_TEST,
+            "scope": "post-link-observation+synthetic-runtime", "target": self.TARGET}, sort_keys=True) + "\n")
+        self.assertEqual(tuple(label for label, _, _ in self.commands), self.LABELS)
+        self.assertEqual([kwargs["timeout"] for _, _, kwargs in self.commands], [21, 21, 20, 30, 10])
+        for _, _, kwargs in self.commands:
+            self.assertTrue(kwargs["check"])
+            self.assertEqual({kwargs[name] for name in ("stdin", "stdout", "stderr")}, {subprocess.DEVNULL})
+        self.assertIn("--require-hashes", self.commands[3][1])
+
+    def test_every_command_reports_exit_signal_timeout_and_start_failure(self):
+        secret = self.SECRET
+        for label in self.LABELS:
+            for detail, fail in (
+                ("exit status 28", lambda command: subprocess.CalledProcessError(28, command, secret, secret)),
+                ("signal 9", lambda command: subprocess.CalledProcessError(-9, command, secret, secret)),
+                ("timed out", lambda command: subprocess.TimeoutExpired(command, 1, secret, secret)),
+                ("could not start", lambda command: FileNotFoundError(2, secret, command[0])),
+            ):
+                with self.subTest(label=label, detail=detail):
+                    self.assert_refused(self.refuse(fail, failing=label), f"{label}: {detail}")
+                    self.assertEqual(self.commands[-1][0], label)  # Nothing runs after, or retries, a failure.
+                    self.assertEqual(len(self.commands), self.LABELS.index(label) + 1)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX shell")
+    def test_real_process_status_and_signal_never_expose_its_output(self):
+        with tempfile.TemporaryDirectory(prefix=self.SECRET) as temp:
+            script = Path(temp) / "python"
+            for body, detail in (("exit 7", "exit status 7"), ("kill -KILL $$", "signal 9")):
+                script.write_text(f"#!/bin/sh\necho {self.SECRET}\necho {self.SECRET} >&2\n{body}\n")
+                script.chmod(0o700)
+                with self.subTest(detail=detail):
+                    self.assert_refused(self.refuse(failing="create environment", executable=script),
+                                        f"create environment: {detail}")
+
+    def test_wheel_mismatch_reports_only_the_package(self):
+        for data, detail in ((b"second whee", "size mismatch"), (b"second wheel!", "size mismatch"),
+                             (b"SECOND wheel", "checksum mismatch"), (None, "file unreadable")):
+            with self.subTest(detail=detail):
+                self.assert_refused(self.refuse(payloads={**self.PAYLOADS, "beta": data}), f"download beta: {detail}")
+                self.assertEqual(len(self.commands), 2)
+        # curl itself stops at the pinned size; only its downloads give 63 that meaning.
+        for label, detail in (("download beta", "size mismatch"), ("install wheels", "exit status 63")):
+            with self.subTest(label=label):
+                self.assert_refused(self.refuse(lambda command: subprocess.CalledProcessError(63, command),
+                                                failing=label), f"{label}: {detail}")
+
+    def test_total_limit_and_interpreter_have_fixed_labels(self):
+        ticks = iter((100.0, 100.0, 190.0))
+        self.assert_refused(self.refuse(clock=lambda: next(ticks)), "download beta: total time limit reached")
+        self.assertEqual(len(self.commands), 1)
+        self.assert_refused(self.refuse(version=(3, 13, 4)), "unsupported interpreter")
+        self.assertEqual(self.commands, [])
+
+    def test_original_failure_survives_cleanup_failure(self):
+        self.assert_refused(self.refuse(lambda command: subprocess.CalledProcessError(6, command),
+                                        failing="download alpha", cleanup_fails=True), "download alpha: exit status 6")
+
+    def test_refusal_traceback_would_not_render_the_command(self):
+        with self.assertRaises(ha_client.ClientPreparationRefused) as caught:
+            with ha_client.command_label("install wheels"):
+                raise subprocess.CalledProcessError(1, [self.SECRET], self.SECRET)
+        self.assertNotIn(self.SECRET, "".join(traceback.format_exception(caught.exception)))
+
+    def test_pinned_package_names_are_the_only_download_labels(self):
+        self.assertEqual([ha_client.package_name(row[0]) for row in ha_client.WHEELS],
+                         ["asn1crypto", "cryptography", "h11", "idna", "wsproto", "cffi", "pycparser"])
