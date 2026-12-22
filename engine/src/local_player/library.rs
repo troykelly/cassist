@@ -43,6 +43,9 @@ pub(super) struct Listing {
     pub(super) unsupported_names: usize,
 }
 
+/// Longest name shown or played, in bytes. Most file systems allow no more.
+const MAX_NAME: usize = 255;
+
 /// What `play` was asked for.
 pub(super) enum Selection {
     Track(Track),
@@ -86,31 +89,50 @@ impl Library {
                     error => category(error),
                 })?
         };
-        let mut listing = scan(&folder, false)?;
-        listing
-            .entries
-            .sort_unstable_by(|left, right| natural_order(&left.name, &right.name));
-        listing.limit();
-        let names: Vec<_> = listing.entries.drain(..).map(|entry| entry.name).collect();
-        if names.is_empty() {
-            // A folder named like a file, with no music in it.
-            return Err(if format.is_some() {
-                "not_a_regular_file"
-            } else {
-                "nothing_playable"
-            });
+        read_folder(&folder, if root { "" } else { path })
+            .map(|(folder, left_out)| Selection::Folder(folder, left_out))
+            .map_err(|error| match error {
+                // A folder named like a file, with no music in it.
+                "nothing_playable" if format.is_some() => "not_a_regular_file",
+                error => error,
+            })
+    }
+
+    /// Opens what an earlier listing showed, only if it is still the same kind.
+    /// The path is `.` for the root.
+    pub(super) fn open_listed(
+        &self,
+        path: &str,
+        directory: bool,
+    ) -> Result<Selection, &'static str> {
+        let root = path == ".";
+        if !root {
+            check_path(path)?;
         }
-        let folder = Folder {
-            path: if root {
-                String::new()
-            } else {
-                path.trim_end_matches('/').to_owned()
-            },
-            names,
-            truncated: listing.truncated,
-        };
-        let partial = listing.truncated || listing.unsupported_names > 0;
-        Ok(Selection::Folder(folder, partial.then_some(listing)))
+        if directory {
+            // Anything else than a directory is `not_found` here.
+            let folder = self.open_beneath(path, OFlag::O_DIRECTORY)?;
+            let (folder, left_out) = read_folder(&folder, if root { "" } else { path })?;
+            return Ok(Selection::Folder(folder, left_out));
+        }
+        let format = format_of(path).ok_or("unsupported_type")?;
+        let file = self.open_beneath(path, OFlag::O_NOCTTY)?;
+        if file.metadata().map_err(|_| "library_io")?.is_dir() {
+            return Err("not_found");
+        }
+        regular(file, format, path).map(Selection::Track)
+    }
+
+    /// Folders and playable files of one folder, in playing order. The path is
+    /// `.` for the root.
+    pub(super) fn browse(&self, path: &str) -> Result<Listing, &'static str> {
+        if path != "." {
+            check_path(path)?;
+        }
+        let directory = self.open_beneath(path, OFlag::O_DIRECTORY)?;
+        let mut listing = scan(&directory, true)?;
+        listing.sort_for_playing();
+        Ok(listing)
     }
 
     pub(super) fn track(&self, path: &str) -> Result<Track, &'static str> {
@@ -149,6 +171,24 @@ impl Library {
             );
         openat2(&self.root, path, how).map(File::from)
     }
+}
+
+/// The files to play in a directory already opened, in order. The listing has no
+/// entries, and is there only if something was left out.
+fn read_folder(directory: &File, path: &str) -> Result<(Folder, Option<Listing>), &'static str> {
+    let mut listing = scan(directory, false)?;
+    listing.sort_for_playing();
+    let names: Vec<_> = listing.entries.drain(..).map(|entry| entry.name).collect();
+    if names.is_empty() {
+        return Err("nothing_playable");
+    }
+    let folder = Folder {
+        path: path.trim_end_matches('/').to_owned(),
+        names,
+        truncated: listing.truncated,
+    };
+    let partial = listing.truncated || listing.unsupported_names > 0;
+    Ok((folder, partial.then_some(listing)))
 }
 
 fn regular(file: File, format: Format, path: &str) -> Result<Track, &'static str> {
@@ -197,7 +237,7 @@ fn scan(directory: &File, directories: bool) -> Result<Listing, &'static str> {
             continue;
         }
         match entry.file_name().into_string() {
-            Ok(name) if displayable(&name) => {
+            Ok(name) if name.len() <= MAX_NAME && displayable(&name) => {
                 if kind.is_dir() && directories || kind.is_file() && format_of(&name).is_some() {
                     listing.entries.push(Entry {
                         name,
@@ -212,6 +252,12 @@ fn scan(directory: &File, directories: bool) -> Result<Listing, &'static str> {
 }
 
 impl Listing {
+    fn sort_for_playing(&mut self) {
+        self.entries
+            .sort_unstable_by(|left, right| natural_order(&left.name, &right.name));
+        self.limit();
+    }
+
     /// Call after sorting, so that the first entries in order are kept.
     fn limit(&mut self) {
         if self.entries.len() > MAX_LISTED {
@@ -262,7 +308,7 @@ fn check_path(path: &str) -> Result<(), &'static str> {
         .strip_suffix('/')
         .unwrap_or(path)
         .split('/')
-        .all(|part| !matches!(part, "" | "." | ".."));
+        .all(|part| !matches!(part, "" | "." | "..") && part.len() <= MAX_NAME);
     if plain && displayable(path) {
         Ok(())
     } else {
@@ -378,6 +424,9 @@ mod tests {
             assert!(!displayable(&name), "{name:?}");
             assert_eq!(check_path(&name), Err("path_refused"), "{name:?}");
         }
+        let name = |length: usize| format!("a/{}.flac", "x".repeat(length - 5));
+        assert_eq!(check_path(&name(MAX_NAME)), Ok(()));
+        assert_eq!(check_path(&name(MAX_NAME + 1)), Err("path_refused"));
         // Right-to-left letters themselves are ordinary names.
         assert!(displayable("\u{5e9}\u{5d9}\u{5e8}.flac"));
     }

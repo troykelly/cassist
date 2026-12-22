@@ -37,13 +37,37 @@ const LIBRARY_CALLS: usize = 4;
 /// command may still take effect.
 const ANSWER_LIMIT: Duration = Duration::from_secs(4);
 
-struct Shared {
-    library: Arc<Library>,
-    library_calls: Arc<Semaphore>,
+pub(super) struct Shared {
+    pub(super) library: Arc<Library>,
+    pub(super) library_calls: Arc<Semaphore>,
     /// Empty once shutdown has begun. Locked only to hand over a command or to
     /// read the status, neither of which waits.
     player: Mutex<Option<Player>>,
     user: u32,
+}
+
+impl Shared {
+    fn new(library: Arc<Library>, player: Player, user: u32) -> Arc<Self> {
+        Arc::new(Self {
+            library,
+            library_calls: Arc::new(Semaphore::new(LIBRARY_CALLS)),
+            player: Mutex::new(Some(player)),
+            user,
+        })
+    }
+
+    /// Its tools do not exist, so nothing can be played.
+    #[cfg(test)]
+    pub(super) fn idle(root: &std::path::Path) -> Arc<Self> {
+        let library = Arc::new(Library::open(root).unwrap());
+        let config = super::audio::Config {
+            ffmpeg: "/nonexistent".into(),
+            aplay: "/nonexistent".into(),
+            device: "none".into(),
+        };
+        let player = Player::start(config, opener(&library)).unwrap();
+        Self::new(library, player, current_user().unwrap())
+    }
 }
 
 pub(super) fn run(options: ServeOptions) -> Result<(), &'static str> {
@@ -91,12 +115,7 @@ async fn serve(
         .map_err(|_| "timed_out")?
         .map_err(|_| "server_io")?
         .map_err(|error| error.category())?;
-    let shared = Arc::new(Shared {
-        library,
-        library_calls: Arc::new(Semaphore::new(LIBRARY_CALLS)),
-        player: Mutex::new(Some(player)),
-        user,
-    });
+    let shared = Shared::new(library, player, user);
 
     let result = match Socket::bind(path) {
         Ok(socket) => {
@@ -129,7 +148,7 @@ fn opener(library: &Arc<Library>) -> Opener {
     Arc::new(move |path: &str| library.track(path))
 }
 
-fn lock_player(shared: &Shared) -> std::sync::MutexGuard<'_, Option<Player>> {
+pub(super) fn lock_player(shared: &Shared) -> std::sync::MutexGuard<'_, Option<Player>> {
     shared
         .player
         .lock()
@@ -383,7 +402,7 @@ fn report(player: &Player) -> StatusReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_player::{audio::Config, Scratch};
+    use crate::local_player::Scratch;
     use serde_json::{json, Value};
     use std::{future::Future, path::Path};
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -399,28 +418,6 @@ mod tests {
         let mut line = String::new();
         BufReader::new(stream).read_line(&mut line).await.unwrap();
         serde_json::from_str(&line).unwrap()
-    }
-
-    /// Its tools do not exist, so nothing can be played.
-    fn idle(scratch: &Scratch) -> Arc<Shared> {
-        let library = Arc::new(Library::open(&scratch.0).unwrap());
-        Arc::new(Shared {
-            library: Arc::clone(&library),
-            library_calls: Arc::new(Semaphore::new(LIBRARY_CALLS)),
-            // Never started: no request here reaches `play`.
-            player: Mutex::new(Some(
-                Player::start(
-                    Config {
-                        ffmpeg: "/nonexistent".into(),
-                        aplay: "/nonexistent".into(),
-                        device: "none".into(),
-                    },
-                    opener(&library),
-                )
-                .unwrap(),
-            )),
-            user: current_user().unwrap(),
-        })
     }
 
     fn serve_while(path: &Path, shared: &Arc<Shared>, body: impl Future<Output = ()>) {
@@ -440,7 +437,7 @@ mod tests {
     #[test]
     fn hung_storage_leaves_the_player_controllable() {
         let scratch = Scratch::new();
-        let shared = idle(&scratch);
+        let shared = Shared::idle(&scratch.0);
         let path = scratch.0.join(SOCKET);
         let list = json!({ "command": "list", "path": null });
         let play = json!({ "command": "play", "path": "missing.flac" });
@@ -490,7 +487,7 @@ mod tests {
     #[test]
     fn a_busy_player_keeps_answering_what_it_can() {
         let scratch = Scratch::new();
-        let shared = idle(&scratch);
+        let shared = Shared::idle(&scratch.0);
         let path = scratch.0.join(SOCKET);
         let body = async {
             let (running, is_running) = std::sync::mpsc::channel();

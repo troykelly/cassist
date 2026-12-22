@@ -59,7 +59,7 @@ const BURST: Duration = Duration::from_secs(1);
 /// manage at least this multiple of real time.
 const SEEK_DECODE_SPEED: u32 = 20;
 /// Seven days: longer than any real track.
-pub(super) const MAX_POSITION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+pub(in crate::local_player) const MAX_POSITION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// `previous` later than this into a track goes back to its start.
 const RESTART_FRAMES: u64 = 3 * SAMPLE_RATE as u64;
 /// Threads opening files, counting those given up on while storage hangs. A
@@ -226,9 +226,13 @@ impl Player {
     }
 
     /// Subscribe before reading the status that the first wait starts from.
-    #[cfg_attr(not(test), allow(dead_code, reason = "for a later watcher"))]
     pub(in crate::local_player) fn changes(&self) -> Changes {
         self.board.subscribe()
+    }
+
+    /// The owner thread has ended, although this handle still exists.
+    pub(in crate::local_player) fn has_ended(&self) -> bool {
+        self.board.has_ended()
     }
 
     pub(in crate::local_player) fn status(&self) -> Status {
@@ -239,6 +243,8 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         let dropped = self.handover.close();
+        // Now, because the owner may be stuck and never say so itself.
+        self.board.end();
         if !dropped.is_empty() {
             let _ = thread::Builder::new()
                 .name("local-player-drop".into())
@@ -493,7 +499,10 @@ impl Drop for Owner {
         }
         // Last, so that those who wait for a command behind this one find the
         // final status.
-        drop(self.handover.close());
+        let dropped = self.handover.close();
+        self.board.end();
+        // Closing their files may never return, so nothing comes after this.
+        drop(dropped);
     }
 }
 

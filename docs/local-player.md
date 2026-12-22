@@ -58,12 +58,12 @@ Pause, resume and seek keep it. After a folder ends, the two skip fields stay un
 
 `list` prints one sorted entry per line, relative to the library root, with `/`
 after directories. It shows directories and `flac`, `mp3`, `m4a`, `aac` and `wav`
-files. One request reads one directory, examines at most 16,384 entries and
-prints at most 1,024. If either limit applies, it prints `list_truncated` on
-standard error. When the first limit applies, the entries shown are an arbitrary
-part of the directory. Entries whose names are not UTF-8, or contain control or
-text-direction characters, are not shown or playable. Standard error reports
-their count as `unsupported_names`.
+files. One request reads one directory, examines at most 16,384 entries and prints
+at most 1,024. If either limit applies, it prints `list_truncated` on standard
+error. When the first limit applies, the entries shown are an arbitrary part of the
+directory. Entries whose names are not UTF-8, are longer than 255 bytes, or contain
+control or text-direction characters, are not shown or playable. Standard error
+reports their count as `unsupported_names`.
 
 ### Different versions
 
@@ -191,10 +191,10 @@ trying again.
 
 A command that the player has not finished 4 seconds after taking it gets
 `player_busy`, also if it only waited behind others. `list`, and a `play` that still
-waits for storage, get `timed_out` after 10 seconds. At most
-four commands wait while the player is busy with another, and further ones get
-`player_busy` at once. `stop` is never refused because the queue is full, but it keeps
-its turn behind what is already waiting.
+waits for storage, get `timed_out` after 10 seconds. At most four commands wait
+while the player is busy with another, and further ones get `player_busy` at once.
+`stop` is never refused because the queue is full, but it keeps its turn behind what
+is already waiting.
 
 `library_busy` means four `list` or `play` requests are already waiting for
 storage. The other commands still work.
