@@ -86,9 +86,9 @@ storage. The other commands still work.
 
 - **Decoder stall:** If the decoder produces nothing for 15 seconds while audio is
   needed, playback fails with `decoder_failed`. The first audio after a seek may
-  take 30 seconds. MP3 is decoded from the start to find the position, so it gets a
-  further twentieth of the position, up to 5 minutes in total. Until then the
-  output is silent.
+  take 30 seconds, except that a seek to 0 has the ordinary 15 second limit. MP3 is
+  decoded from the start to find the position, so it gets a further twentieth of
+  the position, up to 5 minutes in total. Until then the output is silent.
 - **Damaged files:** A file with no decodable audio, or an MP4 whose index is
   missing, fails. `ffmpeg` skips damaged parts and reports success for most
   truncated FLAC, MP3, AAC, WAV and MP4 files, so these can end early and look

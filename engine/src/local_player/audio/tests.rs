@@ -126,11 +126,15 @@ impl Rig {
         ));
         fs::create_dir(&dir).unwrap();
         let rig = Self(dir);
-        mkfifo(&rig.0.join("speaker"), Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        rig.new_fifo();
         rig.mode("decoder", "normal");
         rig.mode("output", "normal");
         fs::write(rig.0.join("test"), format!("{}\n", std::process::id())).unwrap();
         rig
+    }
+
+    fn new_fifo(&self) {
+        mkfifo(&self.0.join("speaker"), Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
     }
 
     fn new() -> Self {
@@ -234,7 +238,13 @@ struct Speaker {
 
 impl Speaker {
     /// Open before `play`, with no earlier output process left.
+    ///
+    /// Always a new FIFO. Closing ours does not discard what is left in it if
+    /// a concurrent test is just starting a process: between fork and exec that
+    /// holds a copy of every descriptor here, close-on-exec or not.
     fn open(rig: &Rig) -> Self {
+        fs::remove_file(rig.0.join("speaker")).unwrap();
+        rig.new_fifo();
         let file = File::options()
             .read(true)
             .custom_flags(OFlag::O_NONBLOCK.bits())
@@ -370,6 +380,39 @@ impl Speaker {
     }
 }
 
+/// Exact comparison that says where and how the content differs.
+#[track_caller]
+fn assert_heard(heard: &[u64], expected: impl IntoIterator<Item = u64>, case: &str) {
+    let mut expected = expected.into_iter();
+    let total = heard.len();
+    for (index, &frame) in heard.iter().enumerate() {
+        let wanted = expected.next();
+        assert_eq!(
+            Some(frame),
+            wanted,
+            "{case}: heard (left) differs at index {index} of {total}"
+        );
+    }
+    let missing = expected.next();
+    assert_eq!(missing, None, "{case}: ended early after {total} frames");
+}
+
+/// A second reader stands in for a process that is between fork and exec.
+#[test]
+fn a_new_speaker_never_hears_an_earlier_one() {
+    let rig = Rig::empty();
+    let earlier = Speaker::open(&rig);
+    let inherited = earlier.file.try_clone().unwrap();
+    let mut writer = File::options()
+        .write(true)
+        .open(rig.0.join("speaker"))
+        .unwrap();
+    writer.write_all(&[1; 4_096]).unwrap();
+    drop((writer, earlier));
+    assert!(!Speaker::open(&rig).receive());
+    drop(inherited);
+}
+
 #[test]
 fn plays_every_frame_of_a_long_track_once_then_stops() {
     const FRAMES: u64 = 1_100_123; // 22.9 s, and 4.4 MB even as S16.
@@ -379,8 +422,7 @@ fn plays_every_frame_of_a_long_track_once_then_stops() {
     player.play(rig.track(FRAMES)).unwrap();
     assert_eq!(player.status().track.as_deref(), Some("synthetic"));
     let heard = speaker.until(&player, State::Stopped);
-    assert_eq!(heard.len() as u64, FRAMES);
-    assert!(heard.into_iter().eq(0..FRAMES));
+    assert_heard(&heard, 0..FRAMES, "long");
     assert_eq!(speaker.silent, 0);
     let status = player.status();
     assert_eq!((status.track, status.error), (None, None));
@@ -398,7 +440,7 @@ fn an_early_or_late_end_plays_what_was_decoded() {
         let mut speaker = Speaker::open(&rig);
         player.play(rig.track(480_000)).unwrap();
         let heard = speaker.until(&player, State::Stopped);
-        assert!(heard.into_iter().eq(0..PARTIAL), "{mode}");
+        assert_heard(&heard, 0..PARTIAL, mode);
         assert_eq!(speaker.silent, 0, "{mode}");
         rig.assert_no_children();
     }
@@ -534,8 +576,9 @@ fn a_stalled_decoder_fails_but_pausing_does_not_count() {
     player.resume().unwrap();
     let resumed = Instant::now();
     let heard = speaker.until(&player, State::Failed);
+    let first = last.map_or(0, |frame| frame + 1);
+    assert_heard(&heard, first..PARTIAL, "stalled");
     assert!(resumed.elapsed() >= limit);
-    assert_eq!(heard.last().copied().or(last), Some(PARTIAL - 1));
     let status = player.status();
     assert_eq!(status.error, Some(Error::DecoderFailed.category()));
     assert_eq!(status.rendered_position_ms, PARTIAL / 48);
@@ -558,7 +601,7 @@ fn a_slow_decoder_does_not_fail() {
     let heard = speaker.until(&player, State::Stopped);
     // The stub sends the same part twelve times.
     let sent = (0..12).flat_map(|_| 0..PARTIAL);
-    assert!(heard.into_iter().eq(sent));
+    assert_heard(&heard, sent, "slow");
     rig.assert_no_children();
 }
 
@@ -604,10 +647,10 @@ fn the_first_audio_after_a_seek_gets_its_allowance() {
         player.seek(position_ms).unwrap();
         let heard = speaker.until(&player, state);
         if state == State::Failed {
-            assert!(heard.is_empty());
+            assert_heard(&heard, 0..0, "refused");
             assert_eq!(player.status().error, Some("decoder_failed"));
         } else {
-            assert!(heard.into_iter().eq(0..PARTIAL));
+            assert_heard(&heard, 0..PARTIAL, "allowed");
         }
         rig.assert_no_children();
     }
@@ -625,7 +668,8 @@ fn a_blocked_output_fails_and_recovers() {
     player.play(rig.track(480_000)).unwrap();
     // Commands are still served meanwhile.
     player.seek(1_000).unwrap();
-    assert!(speaker.until(&player, State::Failed).is_empty());
+    let heard = speaker.until(&player, State::Failed);
+    assert_heard(&heard, 0..0, "blocked");
     let status = player.status();
     assert_eq!(status.error, Some(Error::OutputFailed.category()));
     rig.assert_no_children();
@@ -683,7 +727,13 @@ fn child_failures_are_reported_and_recovered() {
         let mut speaker = Speaker::open(&rig);
         player.play(rig.track(960_000)).unwrap();
         let heard = speaker.until(&player, State::Failed);
-        assert!(heard.iter().copied().eq(0..heard.len() as u64), "{mode}");
+        let expected = match mode {
+            // The output is killed, perhaps before it passed everything on.
+            "crash" => (heard.len() as u64).min(PARTIAL),
+            "lost" => 8_192 / 4,
+            _ => 0,
+        };
+        assert_heard(&heard, 0..expected, mode);
         let status = player.status();
         assert_eq!(status.error, Some(error.category()), "{mode}");
         if mode == "crash" {
