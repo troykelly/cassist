@@ -381,10 +381,10 @@ thread_local! {
     pub(super) static NO_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// For threads that call storage or serve the network part. Their stack is what Rust and Tokio give a
-/// thread by default, but not changed by the environment. It only reserves
-/// addresses: memory is used as far as the stack really grows. These calls do
-/// not recurse, and keep lists and names on the heap.
+/// For threads that call storage or serve the network part. Their stack is what
+/// Rust and Tokio give a thread by default, but not changed by the environment.
+/// It only reserves addresses: memory is used as far as the stack really grows.
+/// These calls do not recurse, and keep lists and names on the heap.
 pub(super) fn thread_builder(name: &str) -> std::thread::Builder {
     let stack = 2 * 1024 * 1024;
     // More than there are addresses, so the system refuses it.
