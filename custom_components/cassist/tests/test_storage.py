@@ -678,8 +678,9 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
             await self.file.told(name)
             clock.time.return_value = 4_000_000_000  # a wrong clock proves nothing
             self.assertEqual((await self.file.recover()).again_in, 6 * 3600)
-            clock.monotonic.return_value += 29 * day
-            await self.file.recover()
+            for days in (10, 19):  # each step counts once
+                clock.monotonic.return_value += days * day
+                await self.file.recover()
             clock.monotonic.return_value = 7.0  # after a restart it starts anew
             again = self.restarted()
             await again.recover()
@@ -780,6 +781,8 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
         foreign = [
             f"cassist.pairings2.corrupt.{time}", f"other.cassist.pairings.corrupt.{time}", "cassist.pairings.corrupt.mine",
             f"{ours}.bak", "cassist.pairings.backup", "cassist.pairings.newer.mine",
+            f"cassist.pairings.newer.{'0' * 32}.bak", f"cassist.pairings.unusable.{'0' * 32}.bak",
+            ours.replace("2026", "\u0662\u0660\u0662\u0666"),  # digits, but not Core's
         ]
         for name in (ours, *foreign):
             self.path.with_name(name).write_text(TOKEN)
