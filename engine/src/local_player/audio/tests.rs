@@ -2076,7 +2076,7 @@ fn a_late_beginning_counts_from_the_last_seek_or_resume() {
         let mut speaker = Speaker::open(&rig);
         let mut changes = player.changes();
         // The track is accepted, but nothing of it can be rendered yet.
-        let held = player.hold_after(Order::Play(rig.track(PARTIAL)));
+        let mut held = player.hold_after(Order::Play(rig.track(PARTIAL)));
         assert!(woken(&mut changes));
         clock.forward(200);
         // Nothing is said until there is content.
@@ -2086,6 +2086,11 @@ fn a_late_beginning_counts_from_the_last_seek_or_resume() {
             "seek" => drop(player.order(seek_to(10)).unwrap()),
             "resume" => {
                 drop(player.order(Order::Pause).unwrap());
+                let (paused, is_paused) = player.queue_hold();
+                drop(std::mem::replace(&mut held, paused));
+                is_paused.recv_timeout(HANG).unwrap();
+                // Time that passes while paused does not count either.
+                clock.forward(200);
                 drop(player.order(Order::Resume).unwrap());
             }
             _ => {}

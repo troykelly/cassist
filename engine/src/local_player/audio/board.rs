@@ -47,7 +47,8 @@ pub(super) struct Shown {
 
 pub(super) struct Board {
     shown: Mutex<Shown>,
-    changes: watch::Sender<()>,
+    /// Notified of every change. The value says whether the player has ended.
+    changes: watch::Sender<bool>,
 }
 
 impl Board {
@@ -57,7 +58,7 @@ impl Board {
                 view: View::STOPPED,
                 frame: 0,
             }),
-            changes: watch::Sender::new(()),
+            changes: watch::Sender::new(false),
         }
     }
 
@@ -76,9 +77,18 @@ impl Board {
         let changed = before.is_some_and(|before| before != shown.view);
         drop(shown);
         if changed {
-            // Never waits for a subscriber. It fails only if none is left.
-            let _ = self.changes.send(());
+            // Never waits for a subscriber.
+            self.changes.send_modify(|_| ());
         }
+    }
+
+    /// Call once no command is taken any more. Ends every wait, now and later.
+    pub(super) fn end(&self) {
+        self.changes.send_replace(true);
+    }
+
+    pub(super) fn has_ended(&self) -> bool {
+        *self.changes.borrow()
     }
 
     /// Ignored if another playback began while the length was being read.
@@ -123,13 +133,16 @@ impl Board {
 /// any point after a read ends the next wait at once. Several changes may end
 /// only one wait. Only waiting is offered, because a borrowed value could hold
 /// up the owner thread.
-pub(in crate::local_player) struct Changes(watch::Receiver<()>);
+pub(in crate::local_player) struct Changes(watch::Receiver<bool>);
 
 impl Changes {
     /// Returns `false` once the player is gone. May be cancelled freely.
-    #[cfg_attr(not(test), allow(dead_code, reason = "for a later watcher"))]
     pub(in crate::local_player) async fn wait(&mut self) -> bool {
-        self.0.changed().await.is_ok()
+        // Looked at first, for whoever subscribed or waited after the end.
+        if *self.0.borrow() {
+            return false;
+        }
+        self.0.changed().await.is_ok() && !*self.0.borrow()
     }
 }
 
@@ -198,6 +211,25 @@ mod tests {
                 assert!(changes.wait().await);
             }
             writer.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn the_end_ends_every_wait() {
+        run(async {
+            let board = Board::new();
+            let mut early = board.subscribe();
+            assert!(pending(&mut early).await);
+            assert!(!board.has_ended());
+            board.end();
+            // A later change does not take it back.
+            board.update(|shown| shown.view.skipped = 1);
+            let mut late = board.subscribe();
+            for changes in [&mut early, &mut late] {
+                assert!(!changes.wait().await);
+                assert!(!changes.wait().await);
+            }
+            assert!(board.has_ended());
         });
     }
 

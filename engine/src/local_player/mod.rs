@@ -7,6 +7,7 @@ mod audio;
 mod client;
 mod library;
 mod protocol;
+pub(crate) mod remote;
 mod server;
 
 use std::{borrow::Cow, ffi::OsString, io, path::PathBuf};
