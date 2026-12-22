@@ -9,19 +9,35 @@ a player that can be paired. This page describes what it does once both exist.
 Install it only from a published release, or earlier if the owner of this project has
 explicitly allowed it for your Home Assistant.
 
+**Do not try the commands `player pair`, `player paired` and `player unpair` yet.** Today's
+player does not have them; they come with the version that can be paired. `player stop`
+exists today.
+
+## Pair your player
+
+1. On the computer that plays the music, open a terminal as the user who runs the player, and run `cassist-engine player pair`. It shows an address and a code. The code works once, for 5 minutes. Do not share it.
+2. In Home Assistant, go to **Settings > Devices & services**, select **Add integration** and choose **Cassist**.
+3. Copy the address and the whole code into the form, then select **Pair**. On a phone, it is easier to open Home Assistant in a browser on the computer where you see the code.
+
+To let Home Assistant look but not control, run `cassist-engine player pair --view-only` instead.
+
+## Pair again
+
+Approval usually lasts 30 days. Home Assistant reminds you 7 days before it ends. To renew it, to change between view only and control, or when the player has a new address, run `cassist-engine player pair` again (with `--view-only` for view only). Then go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reconfigure**. If Home Assistant already asks you to pair again, answer that request.
+
 ## What you see
 
 | Entity | Shows |
 | --- | --- |
 | Media player | What is playing, the buttons, and your folders under Browse media |
-| Status | In words, what is wrong and what to do about it |
-| Approval ends | When the pairing ends. Pair again before that day to keep control |
+| Status | In words, how the player is and, if something is wrong, what to do |
+| Approval ends | The day the approval ends |
 
-A pairing that is view only shows the same, but has no buttons, and the screen offers no
-Browse media. The names of folders and files are not secret then: they can still be read
-with Home Assistant's action `media_player.browse_media`, also by automations.
-Titles are file names. Everyone who uses this Home Assistant can see them, and
-Home Assistant keeps the title of the current track in its history.
+If Status says there is no answer and asks you to reload, check the player first. Then go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reload**.
+
+## Who can see your file names
+
+Titles are file names. Everyone who uses this Home Assistant can see the names of your folders and files, and Home Assistant keeps the title of the current track in its history. View only hides the buttons and Browse media on the screen, but it does not keep names secret: Home Assistant's action `media_player.browse_media` can still read them, also in automations.
 
 ## When the player does not confirm a command
 
@@ -29,8 +45,9 @@ A command can get lost on the way, or its answer can. Home Assistant then does n
 know whether it worked. It never sends the command again by itself, because that
 could skip two tracks instead of one. Check what is playing before you try again.
 
-For about a minute after the player answers again, automations are refused, also
-those that stop the music. People can use the buttons.
+From then until about a minute after the player answers again, automations are
+refused, also those that stop the music. They are not run later. People can use the
+buttons. The wait ends sooner when the player accepts a command from a person.
 
 - **Programs with your access token count as you.** If you gave another program a
   long-lived access token, Home Assistant cannot tell its commands from yours. So it
@@ -66,11 +83,7 @@ integration cannot prevent this.
 
 ## Old pairings stay on the player
 
-If you remove the integration, Home Assistant deletes its own key. If you pair again, it
-deletes the old key once the new one has worked for about a minute. Backups of Home
-Assistant that you made before still contain the key. The
-player still lists the old pairing until it ends, which can take 30 days. To remove it
-at once, run this on the music computer:
+Backups of Home Assistant contain the key that controls your player. Keep them private. If you remove the integration, Home Assistant deletes its own copy of the key. If you pair again, it deletes the old key once the new one has worked for about a minute. Older backups still contain it. The player lists an old pairing until it ends, which can take 30 days. To remove it at once, run this on the music computer, as the user who runs the player:
 
 ```sh
 cassist-engine player paired      # the list, newest first, with an ID for each
