@@ -51,6 +51,10 @@ def _stand_in(name):
 class RealEngine:
     def __init__(self):
         self.program = str(Path(os.environ[VARIABLE]).resolve(strict=True))
+        # The stand-ins end themselves under a parent of any other name, and
+        # then every attempt to play fails.
+        if Path(self.program).name != "cassist-engine":
+            raise ValueError(f"{VARIABLE} must name a file called cassist-engine")
         self.commands, self.codes, self._tokens = [], [], set()
         self.pairings = self.upgrades = 0
         self.pin = None

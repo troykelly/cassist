@@ -97,7 +97,11 @@ class RealPlayer:
 
     async def block(self):
         """The player hangs for longer than a command may take, and then goes on."""
-        title = self.hass.states.get(test_end_to_end.PLAYER).attributes["media_title"]
+        shown = self.hass.states.get(test_end_to_end.PLAYER).attributes
+        title = shown["media_title"]
+        # After the last track there is no title to wait for.
+        self.assertLess(shown["queue_position"], shown["queue_length"])
+        # The client gives up after 5 s. From 10 s on the player would end the watch.
         self.engine.freeze()
         try:
             await self.refused("command_unconfirmed", "media_next_track")
