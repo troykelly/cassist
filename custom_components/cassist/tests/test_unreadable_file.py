@@ -26,6 +26,9 @@ class UnreadableFileTest(WholeCase):
         await self.boot()
         entry, = self.hass.config_entries.async_entries("cassist")
         self.assertIs(entry.state, ConfigEntryState.SETUP_ERROR)
+        # Core may be opening its window for a new code. If the entry goes in that
+        # moment, Core logs an error of its own and leaves nothing behind.
+        await self.hass.async_block_till_done()
         return entry
 
     def asides(self):

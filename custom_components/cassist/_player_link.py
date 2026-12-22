@@ -12,6 +12,7 @@ import secrets
 import socket
 import sys
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -40,6 +41,17 @@ _CONTROL_SECONDS = 60
 # second, and only after an acknowledgement; so this is over six times as many.
 _MAX_UNASKED = 64
 _UNASKED_SECONDS = 10
+# In any second, the contract allows a client 16 browse requests and 24 messages
+# of all kinds, apart from a stop. The engine refuses over 24 browse requests, and
+# over 32 messages, each stop included, end the connection. A browse waits for its
+# turn. A command never waits: beyond the limit it is refused here, and a stop is
+# always sent. The eight places above _PACE_MESSAGES are for what must go at once.
+# A command and a stop can become unknown together. Then a watch is closed, a new
+# one registered and its snapshot acknowledged, twice; and two events can follow.
+_PACE_SECONDS = 1
+_PACE_BROWSES = 12
+_PACE_MESSAGES = 16
+_MAX_MESSAGES = 24
 
 
 class LinkEvents(Protocol):
@@ -93,6 +105,39 @@ class _Quota:
         self._times.append(now)
 
 
+class _Pace:
+    """What was sent in the last second. It sets no timer.
+
+    Browse requests and commands each wait for the reply to the one before. So
+    even if the network delays messages, they reach the engine at most one more
+    than this in the same time.
+    """
+
+    def __init__(self, clock: Callable[[], float]) -> None:
+        self._clock = clock
+        self._messages: deque[float] = deque(maxlen=_MAX_MESSAGES)
+        self._browses: deque[float] = deque(maxlen=_PACE_BROWSES)
+
+    def sent(self) -> None:
+        self._messages.append(self._clock())
+
+    def browsed(self) -> None:
+        """The message just sent was a browse."""
+        self._browses.append(self._messages[-1])
+
+    def delay(self, limit: int) -> float:
+        """How long until fewer than ``limit`` messages were sent in a second."""
+        return self._until(self._messages, limit)
+
+    def browse_delay(self) -> float:
+        return max(self._until(self._messages, _PACE_MESSAGES), self._until(self._browses, _PACE_BROWSES))
+
+    def _until(self, times: deque[float], limit: int) -> float:
+        if len(times) < limit:
+            return 0.0
+        return max(0.0, times[-limit] + _PACE_SECONDS - self._clock())
+
+
 class _Frames:
     """Tell whether the stream stands inside a frame; wsproto does not say."""
 
@@ -140,6 +185,7 @@ class _Messages:
         self._frames = _Frames()
         self._frames.feed(trailing)
         self._controls = _Quota(_MAX_CONTROLS, _CONTROL_SECONDS)
+        self.pace = _Pace(asyncio.get_running_loop().time)
 
     async def receive(self, limit: int) -> bytes:
         text = bytearray()
@@ -178,8 +224,10 @@ class _Messages:
                     controls += started
                     if controls > _MAX_CONTROLS:
                         raise client.ProtocolFailure
-                    if isinstance(event, ws.Ping):
+                    # Beyond the limit a ping gets no answer; a later one does.
+                    if isinstance(event, ws.Ping) and self.pace.delay(_MAX_MESSAGES) <= 0:
                         self.writer.write(self._wire.send(event.response()))
+                        self.pace.sent()
                 elif isinstance(event, ws.CloseConnection) and self._wire.state is ConnectionState.REMOTE_CLOSING:
                     raise ConnectionError
                 else:  # A binary message, or a frame that wsproto refused.
@@ -211,7 +259,9 @@ class PlayerLink:
         # Events of these can still be on their way.
         self._retired: deque[str] = deque(maxlen=4)
         self._unasked = _Quota(_MAX_UNASKED, _UNASKED_SECONDS)
+        self._browsing = False
         self._over = False
+        self._ended = self._loop.create_future()
         self._task = self._loop.create_task(self._run(), name="cassist player link")
 
     async def watch(self) -> Snapshot:
@@ -256,24 +306,59 @@ class PlayerLink:
             # The command of a cancelled caller has no answer yet. The engine
             # would refuse this one in the same way.
             return Reply("error", "rate_limited")
+        if slot != "stop" and self._messages.pace.delay(_PACE_MESSAGES) > 0:
+            # Not sent, but the same as if the engine had refused it.
+            return Reply("error", "rate_limited")
         request = self._start(slot, wire.COMMAND, body)
         if request is None:
             return Reply("not_sent")
         return await self._wait(request)
 
     async def browse(self, id: str | None = None, cursor: str | None = None) -> Page:
-        """Fetch one page of a folder; without ``id`` that is the library root."""
+        """Fetch one page of a folder; without ``id`` that is the library root.
+
+        It may wait for its turn before it is sent, and is sent once more if the
+        engine asks for a pause. All of that is part of its time.
+        """
         body = wire.browse_body(id, cursor)
         if isinstance(body, str):
             raise RequestFailed(body)
+        if self._browsing:
+            raise RuntimeError("the player link has such a request already")
         self._check_slot("browse")
-        request = self._start("browse", wire.BROWSE, body, folder=id)
-        if request is None:
-            raise RequestFailed("lost")
-        result = await self._wait(request)
+        due = self._loop.time() + REQUEST_SECONDS
+        self._browsing = True
+        try:
+            await self._turn(0.0, due, RequestFailed("deadline_exceeded"))
+            result = await self._browse_once(id, body, due)
+            if isinstance(result, RequestFailed) and result.code == "rate_limited":
+                # Once more, and only after the time that the engine asks for.
+                # Such a refusal keeps the list that the cursor belongs to.
+                await self._turn(self._loop.time() + result.retry_after, due, result)
+                result = await self._browse_once(id, body, due)
+        finally:
+            self._browsing = False
         if isinstance(result, RequestFailed):
             raise result
         return result
+
+    async def _turn(self, earliest: float, due: float, failure: RequestFailed) -> None:
+        """Wait until a browse may go; raise ``failure`` if that is too late."""
+        while not self._over:
+            now = self._loop.time()
+            delay = max(0.0, earliest - now, self._messages.pace.browse_delay())
+            if now + delay >= due:
+                raise failure
+            if delay <= 0:
+                return
+            await asyncio.wait([self._ended], timeout=delay)
+
+    async def _browse_once(self, folder: str | None, body: dict, due: float) -> Page | RequestFailed:
+        request = self._start("browse", wire.BROWSE, body, folder=folder, due=due)
+        if request is None:
+            return RequestFailed("lost")
+        self._messages.pace.browsed()
+        return await self._wait(request)
 
     async def close(self) -> None:
         """Close for good. Open commands become ``unknown``; ``lost`` is not called."""
@@ -304,15 +389,20 @@ class PlayerLink:
             raise RequestFailed("rate_limited")
         return True
 
-    def _start(self, slot: str, operation: str, body: dict, *, folder: str | None = None) -> _Request | None:
+    def _start(
+        self, slot: str, operation: str, body: dict, *, folder: str | None = None, due: float | None = None,
+    ) -> _Request | None:
         """Write one request, or return None if not a byte of it was written."""
         number = self._next_id
-        if number >= 2**32 or not self._send(wire.request(number, operation, body)):
+        now = self._loop.time()
+        due = now + REQUEST_SECONDS if due is None else due
+        # The engine gives up when this side does.
+        if number >= 2**32 or not self._send(wire.request(number, operation, body, due - now)):
             return None
         self._next_id += 1
         request = _Request(
             slot, operation, self._loop.create_future(),
-            self._loop.call_later(REQUEST_SECONDS, self._expire, number), folder,
+            self._loop.call_at(due, self._expire, number), folder,
         )
         self._requests[number] = self._slots[slot] = request
         return request
@@ -328,6 +418,7 @@ class PlayerLink:
         # From here on, bytes may have left. There is no drain here: requests
         # are few and small, and the reading side waits for acknowledgements.
         writer.write(packet)
+        self._messages.pace.sent()
         return True
 
     @staticmethod
@@ -438,6 +529,7 @@ class PlayerLink:
 
     def _finish(self) -> None:
         self._over = True
+        self._ended.set_result(None)
         self._watch = None
         for number in list(self._requests):
             request = self._take(number)
