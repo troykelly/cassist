@@ -110,7 +110,8 @@ revocation:
   token and close its sockets before they return. At most two saves wait, apart
   from the pairings. The result is saved, not saved, or saved in a directory that
   the path no longer leads to. Limit the wait for it, and until then show
-  "revoked, not saved". Repeating a revocation saves again.
+  "revoked, not saved". Repeating a revocation saves again. If the list no longer
+  names the controller, `save_pairings` does the same.
 - **Retries.** Once a minute, one thread retries what is not saved.
 - **Shutdown.** `shutdown` saves a last time and waits up to three seconds until
   the directory is free. Dropping the service does neither.

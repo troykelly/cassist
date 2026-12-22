@@ -512,6 +512,9 @@ fn the_list_shows_when_and_how_each_controller_was_paired() {
         (control.id, Permission::Control),
     ];
     assert_eq!(shown, expected, "newest first");
+    let numbers: Vec<_> = list.iter().map(|c| c.number).collect();
+    assert_eq!(numbers, [2, 1], "only stored controllers have one");
+    assert!(list.iter().all(|c| c.name.is_empty()));
     for controller in &list {
         assert!((before..=after).contains(&controller.paired_at_unix_seconds));
         assert!(controller.expires_at_unix_seconds > after);
@@ -1004,4 +1007,17 @@ fn a_shutdown_can_save_and_still_leave_the_directory_in_use() {
         let service = fixture.start().ok();
         service.is_some_and(|s| s.paired_controllers().unwrap().len() == 1)
     });
+}
+
+#[test]
+fn a_removal_that_is_no_longer_listed_can_be_saved_again() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let id = unsaved_revocation(&service, &fixture);
+    assert!(service.paired_controllers().unwrap().is_empty());
+    let again = service.save_pairings(reopen(&fixture)).unwrap();
+    assert!(!again.found);
+    assert_eq!(again.wait(LONG).unwrap(), RevocationSave::Saved);
+    assert!(!stores(&fixture, id));
+    assert_eq!(settled(&service), HEALTHY);
 }

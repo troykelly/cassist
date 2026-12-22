@@ -31,7 +31,7 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
 };
 use sha2::{Digest, Sha256};
-use std::{fmt, os::fd::OwnedFd};
+use std::{borrow::Cow, fmt, os::fd::OwnedFd};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -41,10 +41,14 @@ mod tests;
 const FILE: &str = "controllers.json";
 /// One fixed name is enough: the directory lock admits a single writer.
 const TEMPORARY: &str = "controllers.json.tmp";
-const VERSION: u64 = 1;
+/// Version 1 had no numbers, names or times of pairing. No player ever used it,
+/// so it is refused like any other version, and not converted.
+const VERSION: u64 = 2;
 const MAX_FILE: usize = 64 * 1024;
 pub(super) const MAX_RECORDS: usize = 32;
 const MAX_ORIGIN: usize = 512;
+/// Bytes in the name that the owner gives a controller.
+const MAX_NAME: usize = 64;
 /// Above the largest valid encoding, so buffers holding digests never move.
 const ENCODED_CAPACITY: usize = 16 * 1024;
 
@@ -58,10 +62,17 @@ pub(super) struct Identity {
 #[derive(Clone)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 pub(super) struct Record {
+    /// Names this controller to the owner. Below `Loaded::next_number`, and
+    /// never given to another one.
+    pub(super) number: u32,
+    /// Given by the owner. Empty if there is none.
+    pub(super) name: String,
     pub(super) controller_id: String,
     pub(super) grant_id: String,
     pub(super) token_digest: Hash,
     pub(super) control: bool,
+    /// Unix seconds, by the wall clock at that moment.
+    pub(super) paired_at: u64,
     /// Unix seconds. Always the original expiry, never one extended by a load.
     pub(super) expires_at: u64,
 }
@@ -72,6 +83,8 @@ pub(super) struct Loaded {
     /// May include expired records: this module does not read a clock.
     pub(super) records: Vec<Record>,
     pub(super) wall_high_water: u64,
+    /// The number for the next controller, from 1.
+    pub(super) next_number: u32,
 }
 
 impl fmt::Debug for Identity {
@@ -221,6 +234,7 @@ pub(super) struct Store {
     owner: u32,
     identity: Identity,
     wall_high_water: u64,
+    next_number: u32,
     /// Whether the visible file is known to be durable. Only a complete save
     /// by this store shows that: see `open`.
     settled: bool,
@@ -242,9 +256,11 @@ impl Store {
             None => Loaded {
                 records: Vec::new(),
                 wall_high_water: 0,
+                next_number: 1,
             },
         };
         store.wall_high_water = loaded.wall_high_water;
+        store.next_number = loaded.next_number;
         store.clear_temporary()?;
         // An earlier process may have renamed the file and then stopped before
         // its directory sync. This does not settle the store: if that sync was
@@ -253,8 +269,9 @@ impl Store {
         Ok((store, loaded))
     }
 
-    /// Discards every record and the wall time, and opens the empty store. For
-    /// an explicit request only, never as a reaction to a failed `open`.
+    /// Discards every record and the wall time, starts the numbers again, and
+    /// opens the empty store. For an explicit request only, never as a reaction
+    /// to a failed `open`.
     ///
     /// It does not read the content, so the file may be damaged, too large, or
     /// of another identity or version. It must still be a private file of ours.
@@ -265,7 +282,7 @@ impl Store {
         store.clear_temporary()?;
         // Replacing is safer than removing. A second attempt to remove finds
         // nothing to do, and cannot show that the first one became durable.
-        store.save(&[], 0)?;
+        store.save(&[], 0, 1)?;
         Ok(store)
     }
 
@@ -313,17 +330,26 @@ impl Store {
             owner,
             identity: identity.clone(),
             wall_high_water: 0,
+            next_number: 1,
             settled: false,
         })
     }
 
-    /// Replaces the stored content. The stored wall time is the highest one
-    /// loaded or given to any accepted save so far, even if that save failed.
-    pub(super) fn save(&mut self, records: &[Record], wall_high_water: u64) -> Result<(), Error> {
+    /// Replaces the stored content. The stored wall time and next number are the
+    /// highest ones loaded or given to any accepted save so far, even if that
+    /// save failed.
+    pub(super) fn save(
+        &mut self,
+        records: &[Record],
+        wall_high_water: u64,
+        next_number: u32,
+    ) -> Result<(), Error> {
         let wall_high_water = wall_high_water.max(self.wall_high_water);
-        encode(&self.identity, records, wall_high_water)
+        let next_number = next_number.max(self.next_number);
+        encode(&self.identity, records, wall_high_water, next_number)
             .and_then(|bytes| {
                 self.wall_high_water = wall_high_water;
+                self.next_number = next_number;
                 self.replace(&bytes).map_err(Cause::from)
             })
             .map_err(|cause| Error::Save {
@@ -559,6 +585,7 @@ struct Body<'a> {
     origin: &'a str,
     pin: Hex,
     wall_high_water: u64,
+    next_number: u32,
     #[serde(borrow)]
     records: Vec<Entry<'a>>,
 }
@@ -566,10 +593,15 @@ struct Body<'a> {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Entry<'a> {
+    number: u32,
+    /// JSON escapes a quote or backslash in it, so it cannot always be borrowed.
+    #[serde(borrow)]
+    name: Cow<'a, str>,
     controller_id: &'a str,
     grant_id: &'a str,
     token_digest: Hex,
     control: bool,
+    paired_at: u64,
     expires_at: u64,
 }
 
@@ -590,13 +622,32 @@ fn valid_origin(origin: &str) -> bool {
             .all(|c| c.is_ascii_graphic() && c != b'"' && c != b'\\')
 }
 
-fn valid_records(records: &[Record]) -> bool {
+/// No characters that could break a line or reorder what the owner sees. The
+/// player refuses the same ones in the names of files.
+fn valid_name(name: &str) -> bool {
+    name.len() <= MAX_NAME
+        && !name.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{61c}' | '\u{200e}' | '\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+}
+
+fn valid_records(records: &[Record], next_number: u32) -> bool {
     records.iter().enumerate().all(|(index, record)| {
         ControllerId::parse(&record.controller_id).is_ok()
             && GrantId::parse(&record.grant_id).is_ok()
             && (1..=MAX_WIRE_INTEGER).contains(&record.expires_at)
+            && (1..record.expires_at).contains(&record.paired_at)
+            && (1..next_number).contains(&record.number)
+            && valid_name(&record.name)
             && records[..index].iter().all(|earlier| {
-                earlier.controller_id != record.controller_id
+                earlier.number != record.number
+                    && earlier.controller_id != record.controller_id
                     && earlier.grant_id != record.grant_id
                     // One token must not name two controllers.
                     && !bool::from(earlier.token_digest.ct_eq(&record.token_digest))
@@ -608,12 +659,14 @@ fn encode(
     identity: &Identity,
     records: &[Record],
     wall_high_water: u64,
+    next_number: u32,
 ) -> Result<Zeroizing<Vec<u8>>, Cause> {
     if records.len() > MAX_RECORDS {
         return Err(Cause::TooLarge);
     }
     if !valid_origin(&identity.origin)
-        || !valid_records(records)
+        || next_number == 0
+        || !valid_records(records, next_number)
         || wall_high_water > MAX_WIRE_INTEGER
     {
         return Err(Cause::Invalid);
@@ -622,13 +675,17 @@ fn encode(
         origin: &identity.origin,
         pin: Hex::new(&identity.pin),
         wall_high_water,
+        next_number,
         records: records
             .iter()
             .map(|record| Entry {
+                number: record.number,
+                name: Cow::Borrowed(&record.name),
                 controller_id: &record.controller_id,
                 grant_id: &record.grant_id,
                 token_digest: Hex::new(&record.token_digest),
                 control: record.control,
+                paired_at: record.paired_at,
                 expires_at: record.expires_at,
             })
             .collect(),
@@ -664,22 +721,31 @@ fn decode(bytes: &[u8], identity: &Identity) -> Result<Loaded, Error> {
             .records
             .iter()
             .map(|entry| Record {
+                number: entry.number,
+                name: entry.name.clone().into_owned(),
                 controller_id: entry.controller_id.to_owned(),
                 grant_id: entry.grant_id.to_owned(),
                 token_digest: *entry.token_digest.0,
                 control: entry.control,
+                paired_at: entry.paired_at,
                 expires_at: entry.expires_at,
             })
             .collect(),
         wall_high_water: body.wall_high_water,
+        next_number: body.next_number,
     };
     // Content has exactly one encoding. Comparing with it checks the values,
     // the checksum, and every byte that a JSON parser would let pass.
-    let expected =
-        encode(&found, &loaded.records, loaded.wall_high_water).map_err(|cause| match cause {
-            Cause::TooLarge => Error::TooLarge,
-            _ => Error::Damaged,
-        })?;
+    let expected = encode(
+        &found,
+        &loaded.records,
+        loaded.wall_high_water,
+        loaded.next_number,
+    )
+    .map_err(|cause| match cause {
+        Cause::TooLarge => Error::TooLarge,
+        _ => Error::Damaged,
+    })?;
     if expected.as_slice() != bytes {
         return Err(Error::Damaged);
     }

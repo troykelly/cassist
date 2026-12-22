@@ -34,6 +34,8 @@ const FAILURES: [Outcome; 3] = [
 struct Content {
     records: Vec<Record>,
     wall: u64,
+    /// 0 before the first save.
+    next_number: u32,
     saves: usize,
     plan: VecDeque<Outcome>,
     /// What a death right after each save would leave.
@@ -47,7 +49,8 @@ struct Content {
 struct Fake(Arc<Mutex<Content>>);
 
 impl Disk for Fake {
-    fn save(&mut self, records: &[Record], wall: u64) -> Result<(), Error> {
+    fn save(&mut self, records: &[Record], wall: u64, next_number: u32) -> Result<(), Error> {
+        assert!(records.iter().all(|record| record.number < next_number));
         let during = self.0.lock().unwrap().during.take();
         if let Some(during) = during {
             during();
@@ -58,6 +61,7 @@ impl Disk for Fake {
         if matches!(outcome, Outcome::Saved | Outcome::Unknown(true)) {
             content.records = records.to_vec();
             content.wall = content.wall.max(wall);
+            content.next_number = content.next_number.max(next_number);
         }
         let now = content.records.clone();
         content.history.push(now);
@@ -102,6 +106,7 @@ impl Fake {
             Loaded {
                 records: content.records.clone(),
                 wall_high_water: content.wall,
+                next_number: content.next_number.max(1),
             }
         };
         let now = ClockSample {
@@ -226,6 +231,12 @@ impl Player {
         self.allows(token, Operation::ReadLocalPlayer).is_ok()
     }
 
+    /// The numbers in the owner's list.
+    fn numbers(&self) -> Vec<u32> {
+        let list = self.authority.lock().unwrap().paired_controllers();
+        list.iter().map(|controller| controller.number).collect()
+    }
+
     fn controllers(&self) -> usize {
         self.authority.lock().unwrap().controllers.len()
     }
@@ -331,7 +342,7 @@ fn a_reset_needs_the_running_store_dropped_and_forgets_everything() {
     };
     let (_, loaded) = Store::open(directory.descriptor(), &identity).unwrap();
     assert!(loaded.records.is_empty());
-    assert_eq!(loaded.wall_high_water, START);
+    assert_eq!((loaded.wall_high_water, loaded.next_number), (START, 1));
 }
 
 #[test]
@@ -1259,4 +1270,68 @@ fn an_expiry_is_saved_but_is_no_unsaved_revocation() {
     assert_eq!(unsaved(&player), (true, false));
     assert_eq!(player.maintain(), Ok(true));
     assert_eq!((unsaved(&player), disk.count()), ((false, false), 0));
+}
+
+#[test]
+fn a_number_is_never_given_to_another_controller() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    player.pair(Permission::Read);
+    let (second, _) = player.pair(Permission::Control);
+    let (third, _) = player.pair(Permission::Read);
+    assert_eq!(player.numbers(), [3, 2, 1], "newest first");
+    assert!(player.revoke(third.id).found);
+    player.pair(Permission::Read);
+    assert_eq!(player.numbers(), [4, 2, 1]);
+    assert!(player.revoke(second.id).found);
+
+    let player = disk.start(START + 1).unwrap();
+    assert_eq!(player.numbers(), [4, 1], "the same after a restart");
+    player.pair(Permission::Read);
+    assert_eq!(player.numbers(), [5, 4, 1]);
+    player.advance(CREDENTIAL_SECS);
+    player.pair(Permission::Read);
+    assert_eq!(player.numbers(), [6], "the others have expired");
+}
+
+#[test]
+fn a_failed_save_uses_up_its_number() {
+    for outcome in FAILURES {
+        let disk = Fake::default();
+        let player = disk.start(START).unwrap();
+        let grant = player.issue(Permission::Read);
+        // The removal that follows an unknown result fails too.
+        disk.plan(&[outcome, FAILURES[0]]);
+        assert!(player.redeem(&grant, 1).is_err());
+        assert!(player.numbers().is_empty());
+        disk.plan(&[]);
+
+        // Death now. Whatever is listed then keeps its number to itself.
+        let restarted = disk.start(START).unwrap();
+        let left = restarted.numbers();
+        assert_eq!(left.len(), usize::from(outcome == Outcome::Unknown(true)));
+        restarted.pair(Permission::Read);
+        let numbers = restarted.numbers();
+        assert_eq!(numbers.len(), left.len() + 1);
+        assert!(left.iter().all(|number| *number < numbers[0]));
+
+        player.redeem(&grant, 1).unwrap();
+        assert_eq!(player.numbers(), [2]);
+    }
+}
+
+#[test]
+fn the_numbers_end_instead_of_starting_again() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    player.authority.lock().unwrap().next_number = u32::MAX - 1;
+    player.pair(Permission::Read);
+    let saves = disk.saves();
+    let grant = player.issue(Permission::Read);
+    assert_eq!(
+        player.redeem(&grant, 1).err(),
+        Some(RedeemError::Pairing(PairingError::Unavailable))
+    );
+    assert_eq!(player.numbers(), [u32::MAX - 1]);
+    assert_eq!(disk.saves(), saves);
 }

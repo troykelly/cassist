@@ -52,9 +52,13 @@ What remains:
 
 ### The list of paired controllers
 
-`paired_controllers` lists the stored controllers from memory, newest first: controller ID, grant ID, permission, time of pairing and expiry, never a token or digest. The time of pairing is the expiry minus 30 days, so it is right only while every pairing lasts 30 days, and wrong if the clock was wrong when pairing. Two devices with the same permission, paired in the same minute, look alike: if in doubt, revoke both and pair again.
+`paired_controllers` lists the stored controllers from memory, newest first: number, name, controller ID, grant ID, permission, time of pairing and expiry, never a token or digest. The time of pairing is wrong if the clock was wrong at that moment.
 
-Possible later: a label that the owner gives, and a stored time of pairing. Both need a new version of the store.
+The number is the short ID for the owner. A controller keeps it for life, and no other one gets it: the next number is stored with the controllers and only rises. A pairing whose save failed uses one up, so numbers can have gaps. Two things start the numbers again from an earlier point, so an old number can then mean another device: a reset, and restoring an older copy of the store.
+
+The name is for a label that the owner gives. It is always empty, as nothing can set it yet. It holds at most 64 bytes, without control or text-direction characters.
+
+This is version 2 of the store. Version 1 had no numbers, names or times of pairing. A file of version 1 is refused as `pairing_store_unsupported_version` and is not converted, because no player ever used that version.
 
 ### Locks and slow disks
 

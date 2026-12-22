@@ -502,6 +502,23 @@ impl LocalService {
         )
     }
 
+    /// Saves everything again. For an owner who repeats a removal that was not
+    /// saved, when the list no longer names that controller. `found` is false.
+    pub fn save_pairings(
+        &self,
+        reopen: impl FnOnce() -> io::Result<OwnedFd> + Send + 'static,
+    ) -> Result<PairingRevocation, PairingError> {
+        let pairings = self.pairings()?;
+        Ok(
+            self.save_revocation(pairings, false, reopen, move |state, store| {
+                Ok(Revocation {
+                    found: false,
+                    saved: store.save_now(&state.authority, ClockSample::now),
+                })
+            }),
+        )
+    }
+
     fn pairings(&self) -> Result<&Pairings, PairingError> {
         self.state
             .pairings
