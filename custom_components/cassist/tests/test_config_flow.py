@@ -2,14 +2,12 @@
 
 import asyncio
 import base64
-import importlib.util
 import json
 import logging
-import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import MappingProxyType, ModuleType
+from types import MappingProxyType
 from unittest.mock import AsyncMock, Mock, patch
 
 from homeassistant import loader
@@ -31,16 +29,10 @@ from homeassistant.helpers import (
 from homeassistant.util.file import WriteError
 
 from custom_components import cassist
-from custom_components.cassist import client, handoff
+from custom_components.cassist import client, config_flow, handoff
 from custom_components.cassist.const import CONF_PAIRING, DOMAIN, TITLE
 from custom_components.cassist.storage import PairingFile, StorageFailed
 from custom_components.cassist.tests.fake_engine import FakeEngine
-
-if importlib.util.find_spec("custom_components.cassist.issues") is None:
-    # Until issues.py is merged. Each test replaces its functions anyway.
-    sys.modules["custom_components.cassist.issues"] = cassist.issues = ModuleType("issues")
-
-from custom_components.cassist import config_flow
 
 FORM, ABORT, CREATED = FlowResultType.FORM, FlowResultType.ABORT, FlowResultType.CREATE_ENTRY
 WRITE = "homeassistant.helpers.storage.write_utf8_file_atomic"

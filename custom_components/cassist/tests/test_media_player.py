@@ -17,7 +17,16 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 from homeassistant.util.ulid import ulid_at_time
 
-# First: it stands in for the runtime until that module exists.
+from custom_components.cassist import media_player
+from custom_components.cassist._player_types import (
+    Command,
+    PlayerState,
+    Queue,
+    Refused,
+    Reply,
+    RequestFailed,
+)
+from custom_components.cassist.entity import is_person
 from custom_components.cassist.tests.player_fixture import (
     DOMAIN,
     FOLDER_ID,
@@ -38,18 +47,6 @@ from custom_components.cassist.tests.player_fixture import (
     snapshot,
     track,
 )
-
-# isort: split
-from custom_components.cassist import media_player
-from custom_components.cassist._player_types import (
-    Command,
-    PlayerState,
-    Queue,
-    Refused,
-    Reply,
-    RequestFailed,
-)
-from custom_components.cassist.entity import is_person
 
 Feature = MediaPlayerEntityFeature
 IDLE = Feature.STOP | Feature.PLAY_MEDIA | Feature.BROWSE_MEDIA

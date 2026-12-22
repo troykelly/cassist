@@ -5,14 +5,11 @@ for. It proves nothing about the connection, the quiet minute or the engine.
 """
 
 import asyncio
-import sys
 import tempfile
 import unittest
 from datetime import UTC, datetime
-from enum import StrEnum, auto
-from importlib.util import find_spec
 from pathlib import Path
-from types import MappingProxyType, ModuleType, SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from homeassistant import loader
@@ -35,24 +32,6 @@ from custom_components.cassist._player_types import (
     Snapshot,
     Track,
 )
-
-if find_spec("custom_components.cassist.runtime") is None:
-    # Until job C is merged. Afterwards the real module is used.
-    _stub = ModuleType("custom_components.cassist.runtime")
-
-    class _Access(StrEnum):
-        CONNECTING = auto()
-        LIVE = auto()
-        WAITING = auto()
-        EXPIRED = auto()
-        REMOVED = auto()
-        NOT_CONFIRMED = auto()
-        UPDATE_NEEDED = auto()
-
-    _stub.Access = _Access
-    _stub.PlayerRuntime = type("PlayerRuntime", (), {})
-    sys.modules[_stub.__name__] = _stub
-
 from custom_components.cassist.runtime import Access
 
 DOMAIN = "cassist"

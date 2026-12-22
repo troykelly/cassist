@@ -8,7 +8,9 @@ from pathlib import Path
 from homeassistant.helpers.json import ExtendedJSONEncoder
 from homeassistant.util import dt as dt_util
 
-# First: it stands in for the runtime until that module exists.
+from custom_components.cassist._player_types import PlayerState
+from custom_components.cassist.diagnostics import async_get_config_entry_diagnostics
+from custom_components.cassist.sensor import STATUSES
 from custom_components.cassist.tests.player_fixture import (
     APPROVAL,
     INSTANCE,
@@ -21,11 +23,6 @@ from custom_components.cassist.tests.player_fixture import (
     PlayerCase,
     snapshot,
 )
-
-# isort: split
-from custom_components.cassist._player_types import PlayerState
-from custom_components.cassist.diagnostics import async_get_config_entry_diagnostics
-from custom_components.cassist.sensor import STATUSES
 
 HERE = Path(__file__).parents[1]
 
