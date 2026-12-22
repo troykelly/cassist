@@ -14,6 +14,7 @@ from homeassistant import loader
 from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.translation import async_get_translations
 
 from custom_components.cassist.storage import PairingFile
 from custom_components.cassist.tests import test_end_to_end
@@ -66,6 +67,9 @@ class OrphanedKeyTest(InterruptedCase):
         self.assertTrue(self.tokens())  # or this would prove nothing
         await self.boot()
 
+    async def texts(self):
+        return await async_get_translations(self.hass, "en", "issues", {"cassist"})
+
     def assert_no_key_on_disk(self, *engines):
         for path in Path(self.config).rglob("*"):
             if path.is_file():
@@ -87,6 +91,11 @@ class OrphanedKeyTest(InterruptedCase):
 
         await self.restart()
         self.assertEqual(self.issues().keys(), {ORPHANED})
+        # The guide says to answer it before the files go again: this is why.
+        self.assertTrue(await self.texts())
+        async with self.without_our_files():
+            self.assertEqual((self.issues().keys(), await self.texts()), ({ORPHANED}, {}))
+        await self.boot()
         self.assertIs((await self.fix(ORPHANED))["type"], FlowResultType.CREATE_ENTRY)
         await self.restart()
         await self.start_flow()
