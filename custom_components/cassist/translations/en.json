@@ -150,6 +150,18 @@
         }
       }
     },
+    "pairing_not_deleted": {
+      "title": "A key for {name} may be left in Home Assistant",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Remove the old pairing",
+            "description": "{name} was removed, but Home Assistant could not delete its saved key. The key stops working when its pairing is removed on the player. On the music computer:\n\n1. Run this to see the pairings, newest first:\n   `{paired_command}`\n2. Remove the pairing of this Home Assistant with its ID from the list. For ID 3, run:\n   `{unpair_command} 3`\n3. When it is removed, select **Done**.",
+            "submit": "Done"
+          }
+        }
+      }
+    },
     "pairing_uncertain_again": {
       "title": "A Cassist pairing may be left on the player",
       "fix_flow": {
