@@ -256,8 +256,11 @@ fn a_helper_gets_no_other_open_file_and_keeps_its_lifeline() {
     let secret = File::create(scratch.path("secret")).unwrap();
     let lifeline = File::create(scratch.path("lifeline")).unwrap();
     pass_on(&secret);
+    let second = File::create(scratch.path("second")).unwrap();
     pass_on(&lifeline);
+    pass_on(&second);
     let (secret, lifeline) = (secret.as_raw_fd(), lifeline.as_raw_fd());
+    let second = second.as_raw_fd();
     let close = libc::SYS_close;
     let fcntl = libc::SYS_fcntl;
     let calls = [
@@ -265,12 +268,14 @@ fn a_helper_gets_no_other_open_file_and_keeps_its_lifeline() {
         // To close it, to have it closed by the next program, or to copy it.
         format!("close lifeline,{close},{lifeline}"),
         format!("drop lifeline,{fcntl},{lifeline},2,1"),
+        format!("close second,{close},{second}"),
+        format!("drop second,{fcntl},{second},2,1"),
         format!("copy lifeline,{fcntl},{lifeline},0,0"),
         format!("replace lifeline,{},0,{lifeline},0", libc::SYS_dup3),
         format!("range,{},3,1000,0", libc::SYS_close_range),
         format!("close another,{close},0"),
     ];
-    let output = decoder(&lifeline.to_string())
+    let output = decoder(&format!("{lifeline},{second}"))
         .args([PERL, "-e", CALLS])
         .arg(calls.join(";"))
         .output()
@@ -278,6 +283,7 @@ fn a_helper_gets_no_other_open_file_and_keeps_its_lifeline() {
     let (bad, unknown) = (libc::EBADF, libc::ENOSYS);
     let expected = format!(
         "secret {bad}\nclose lifeline {unknown}\ndrop lifeline {unknown}\n\
+         close second {unknown}\ndrop second {unknown}\n\
          copy lifeline {unknown}\nreplace lifeline {unknown}\nrange {unknown}\nclose another 0\n"
     );
     assert_eq!(text(&output), expected);
@@ -297,7 +303,7 @@ fn what_cannot_be_limited_is_not_started() {
     assert_eq!(run(helper("other", this, "no-lifeline")), NOT_CONFINED);
     assert_eq!(run(helper("decoder", 1, "no-lifeline")), NOT_CONFINED);
     // Number 3 is what the launcher itself opens next.
-    for lifeline in ["2", "3", "900", "x", "", "-"] {
+    for lifeline in ["2", "3", "900", "x", "", "-", "900,901", "9,", ","] {
         assert_eq!(run(helper("decoder", this, lifeline)), NOT_CONFINED);
     }
     let missing = decoder("no-lifeline")

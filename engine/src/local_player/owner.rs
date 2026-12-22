@@ -572,6 +572,14 @@ Run it in a normal terminal of the user who started the player, on the same
 computer and outside any container."
                 .into()
         }
+        "confirmation_unavailable" => {
+            return "\
+The player could not check that this command comes from you. It makes a small
+file for that in the folder that XDG_RUNTIME_DIR names, such as /run/user/1000.
+That folder may be full. Delete what you do not need there, but not its folder
+\"cassist\". Then run this again."
+                .into()
+        }
         "timed_out" => "The player did not answer in time.".into(),
         "invalid_response" | "client_io" => UNUSABLE.into(),
         "server_io" | "internal" => "The player could not carry this out.".into(),
@@ -651,7 +659,8 @@ fn lan_reason(reason: &str) -> Option<(Cow<'static, str>, Step)> {
     use Step::{Check, Follow, Restart, Retries};
 
     const PRIVATE: &str = "\
-Only you may have access to it: mode 0700 for the folder, 0600 for its files.";
+Only you may have access to it: mode 0700 for the folder, 0600 for its files.
+Its folders \"identity\" and \"pairings\" may hold no other folders.";
     const BACKUP: &str = "\
 Restore the folder from a backup. Without one, use a new, empty state folder
 and pair your devices again. After a restore, check the list of pairings:
@@ -758,7 +767,16 @@ The systemd socket needs exactly one ListenStream= with an address and a port.",
             Restart(
                 "\
 Stop any other player that uses it, and any ffmpeg or aplay that is left over
-from an earlier one. If there is none, check the disk with that folder.",
+from an earlier one. If there is none, check the disk with that folder, and
+every network drive that this computer uses.",
+            ),
+        ),
+        "lan_lock_unavailable" => (
+            "The player could not make the lock that protects its key at a start.",
+            Restart(
+                "\
+Free some space in the folder that XDG_RUNTIME_DIR names, such as
+/run/user/1000.",
             ),
         ),
         "state_directory_entered" => (
@@ -766,15 +784,20 @@ from an earlier one. If there is none, check the disk with that folder.",
             Restart("Close it. It can be a terminal or a file manager that shows that folder."),
         ),
         "state_directory_opened" => (
-            "The player's state folder was opened or used by another program meanwhile.",
-            Restart("Change nothing there while it runs. It closes the folder itself."),
+            "The player's state folder was opened or changed while the player ran.",
+            Restart(
+                "\
+Change nothing there while it runs, and keep backup programs away from it.
+It closes the folder itself.",
+            ),
         ),
         "state_directory_not_closed" => (
             "The player could not close its state folder to other programs of yours.",
             Restart(
                 "\
 Do not run the player as root. Put the folder on a disk of this computer with
-an ordinary Linux file system, such as ext4 or btrfs.",
+an ordinary Linux file system, such as ext4 or btrfs. The music plays on, but a
+damaged music file could reach the player's key until this is solved.",
             ),
         ),
         "identity_key_missing" => (
@@ -849,7 +872,7 @@ mod tests {
     use super::*;
 
     /// All that can stop the network part.
-    const REASONS: [&str; 47] = [
+    const REASONS: [&str; 48] = [
         "lan_address_missing",
         "lan_port_in_use",
         "lan_listener_failed",
@@ -862,6 +885,7 @@ mod tests {
         "lan_helpers_not_protected",
         "lan_sound_not_direct",
         "lan_unavailable",
+        "lan_lock_unavailable",
         "lan_listener_not_passed",
         "lan_listener_invalid",
         "lan_address_not_private",

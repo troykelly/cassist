@@ -247,13 +247,23 @@ folder again when it starts.
 
 If it cannot close the folder, network control stays off. This happens as root, on a disk
 without file modes, and on network drives. It also stays off if another program of yours,
-such as a terminal, is inside the folder. `status` says which it is. A version of the
+such as a terminal, is inside the folder. `status` says which it is. If the player cannot
+even close it again, the music still plays, and a damaged music file could then reach the
+key. A version of the
 player from before this change refuses a closed folder with `identity_unsafe_directory`:
 run `chmod 700` before you go back to it.
 
 If the disk hangs in the very moment in which the player has the folder open at its start,
 the music waits until it answers. This protects the key. In all other cases, a problem
-with the folder does not hold up the music for more than some seconds.
+with the folder does not hold up the music for more than about 20 seconds.
+
+A helper program that a damaged music file took over could outlive the player. So every
+helper keeps two locks: one on the state folder, and one on the folder `helpers` beside the
+player's socket. While any of them is left, the next player does not open the state folder,
+and says `state_directory_not_ready`. The second lock is for a disk that is too slow to give
+the first one. It does not help if you delete `helpers` or start the next player with
+another `XDG_RUNTIME_DIR`. If it cannot be made, network control stays off and says
+`lan_lock_unavailable`.
 
 With network control on, `ffmpeg` runs with limits: it can read files and decode, but not
 write, use the network, start programs, or reach the player. If this system or its
@@ -267,8 +277,9 @@ that begins with `plughw:`. With PulseAudio, PipeWire or `default` it stays off 
 `lan_sound_not_direct`, because a sound server can start programs without these limits.
 
 These limits do not keep `ffmpeg` from reading your other files. If you start the player
-by hand, that includes the terminal in which `pair` shows a code. What it reads can only
-leave as sound.
+by hand, that includes the terminal in which `pair` shows a code. The command `pair` closes
+its memory to other programs, which makes a code harder to read there, not impossible. What
+it reads can only leave as sound.
 
 An older version of the player, for example after a rollback, accepts the pairings only
 at the address that was saved last. At any other one, its network control does not
@@ -463,7 +474,8 @@ or that the system has no thread to spare. The other commands still work.
 - `pair`, `paired` and `unpair` need more than the right user, because `ffmpeg` and
   `aplay` run as the same one. The server makes an empty file with a random name in that
   directory, and the command has to change its mode. If it cannot, the answer is
-  `owner_not_confirmed`. This keeps out a helper only if it was started with limits that
+  `owner_not_confirmed`. If the server cannot make the file, for example because that
+  directory is full, it is `confirmation_unavailable`. This keeps out a helper only if it was started with limits that
   forbid such a change.
 - A request is one JSON line of at most 4 KiB, answered by one JSON line. Eight
   connections are served at once. Reads, writes and commands have deadlines.

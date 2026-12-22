@@ -25,6 +25,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use std::{
+    fs::File,
     io::{self, Write},
     net::{IpAddr, SocketAddr, TcpListener},
     os::fd::OwnedFd,
@@ -65,9 +66,8 @@ const UNAVAILABLE: &str = "lan_unavailable";
 /// the next start.
 const STATE_NOT_READY: &str = "state_directory_not_ready";
 const STATE_OPENED: &str = "state_directory_opened";
-/// How long the player waits for the state folder at its start, and again if that
-/// is just being opened then.
-const CLAIM_LIMIT: Duration = Duration::from_secs(5);
+/// The lock for helpers in the runtime folder could not be made.
+const NO_LOCK: &str = "lan_lock_unavailable";
 const CLAIM_PAUSE: Duration = Duration::from_millis(50);
 /// How long `ffmpeg` may take for a moment of silence in every format.
 const CHECK_LIMIT: Duration = Duration::from_secs(4);
@@ -93,6 +93,9 @@ const SETTLE_WAIT: Duration = Duration::from_secs(1);
 const EARLIEST_CLOCK: u64 = 1_767_225_600;
 
 struct Timing {
+    /// How long the player waits at its start for each lock and for the state
+    /// folder, and again if that is just being opened then.
+    claim: Duration,
     /// Before the first new attempt. Each further pause is twice as long.
     first_pause: Duration,
     longest_pause: Duration,
@@ -104,6 +107,7 @@ struct Timing {
 }
 
 const TIMING: Timing = Timing {
+    claim: Duration::from_secs(5),
     first_pause: Duration::from_secs(1),
     longest_pause: Duration::from_secs(60),
     patience: Duration::from_secs(20),
@@ -214,6 +218,9 @@ pub(super) struct Lan {
     /// Pairings up to this number may look for an earlier address, or 0. Known
     /// only to the start that changed it, so it is kept until the player ends.
     moved_with: Arc<AtomicU32>,
+    /// Locked exclusively while the state folder is opened, and then shared with
+    /// every helper. `None` if it could not be made.
+    barrier: Option<File>,
     /// The state folder, for as long as the player runs, or why there is none.
     claimed: OnceLock<Result<Arc<Folder>, &'static str>>,
     /// Locked only for steps that never wait for the disk.
@@ -320,11 +327,13 @@ struct Removal {
 }
 
 impl Lan {
-    /// `passed` is what systemd passed. Starts only the thread of the log.
+    /// `passed` is what systemd passed, and `runtime` the private directory of the
+    /// socket. Starts only the thread of the log.
     pub(super) fn new(
         options: LanOptions,
         passed: Result<Option<TcpListener>, &'static str>,
         owner: u32,
+        runtime: &Path,
     ) -> Arc<Self> {
         let source = match (options.listener, passed) {
             (LanListener::Address(address), _) => Source::Address(address),
@@ -334,7 +343,9 @@ impl Lan {
         };
         let log = Log::start(io::stderr());
         let state = options.state;
-        Arc::new(Self::with(source, state, owner, TIMING, SYSTEM, log))
+        let mut lan = Self::with(source, state, owner, TIMING, SYSTEM, log);
+        lan.barrier = identity::open_barrier(runtime).ok();
+        Arc::new(lan)
     }
 
     fn with(
@@ -355,6 +366,7 @@ impl Lan {
             log,
             latest_code: Mutex::default(),
             moved_with: Arc::default(),
+            barrier: None,
             claimed: OnceLock::new(),
             phase: Mutex::new(Phase::Starting),
         }
@@ -374,60 +386,74 @@ impl Lan {
         const OPENING: u8 = 1;
         const TOO_LATE: u8 = 2;
         const SHUT: u8 = 3;
+        // First, because a helper could keep a way into this process.
+        let protected = (self.system.protect)();
+        let alone = match is_direct(&audio.device) {
+            true => self.wait_until_alone().await,
+            false => Err(SOUND_NOT_DIRECT),
+        };
         let step = Arc::new(AtomicU8::new(WAITING));
         let turn = |step: &AtomicU8, to| {
             let turned = step.compare_exchange(WAITING, to, Ordering::SeqCst, Ordering::SeqCst);
             turned.is_ok()
         };
         let (state, owner, system) = (self.state.clone(), self.owner, self.system);
-        let (ffmpeg, direct) = (audio.ffmpeg.clone(), is_direct(&audio.device));
+        let (ffmpeg, limit) = (audio.ffmpeg.clone(), self.timing.claim);
         let own = Arc::clone(&step);
         let limited = Arc::new(AtomicBool::new(false));
         let can_limit = Arc::clone(&limited);
-        let claim = move || {
-            // First, because a helper could keep a way into this process.
-            (system.protect)().map_err(|_| NOT_PROTECTED)?;
-            if !(system.can_confine)(&ffmpeg) {
-                return Err(HELPERS_NOT_PROTECTED);
-            }
-            can_limit.store(true, Ordering::SeqCst);
-            if !direct {
-                return Err(SOUND_NOT_DIRECT);
-            }
-            let locked = Instant::now() + CLAIM_LIMIT;
-            loop {
-                let begin = || turn(&own, OPENING);
-                match Folder::open(&state, owner, Access::Closed, begin) {
-                    // An earlier player, or one of its helpers, is still ending.
-                    Err(identity::Error::InUse)
-                        if own.load(Ordering::SeqCst) == WAITING && Instant::now() < locked =>
-                    {
-                        std::thread::sleep(CLAIM_PAUSE);
-                    }
-                    Err(identity::Error::InUse) => return Err(STATE_NOT_READY),
-                    Ok(folder) => {
-                        own.store(SHUT, Ordering::SeqCst);
-                        let settled = folder.settle().map(Arc::new);
-                        return settled.map_err(identity::Error::category);
-                    }
-                    Err(error) => return Err(error.category()),
-                }
+        // Not part of the answer, because the disk can delay that.
+        let lifeline = Arc::new(Mutex::new(None));
+        let keep = {
+            let lifeline = Arc::clone(&lifeline);
+            move |kept: OwnedFd| {
+                *lifeline.lock().unwrap_or_else(PoisonError::into_inner) = Some(kept);
             }
         };
-        let path = self.state.clone();
-        let mut claimed = pin!(on_a_thread(move || {
-            let result = claim();
-            let lifeline = match &result {
-                Ok(folder) => folder.lifeline().ok(),
-                Err(_) => identity::keep_shut(&path, owner),
+        let claim = move || {
+            let opened = || {
+                protected.map_err(|_| NOT_PROTECTED)?;
+                if !(system.can_confine)(&ffmpeg) {
+                    return Err(HELPERS_NOT_PROTECTED);
+                }
+                can_limit.store(true, Ordering::SeqCst);
+                alone?;
+                let locked = Instant::now() + limit;
+                loop {
+                    let begin = || turn(&own, OPENING);
+                    match Folder::open(&state, owner, Access::Closed, begin) {
+                        // An earlier player, or one of its helpers, is still ending.
+                        Err(identity::Error::InUse)
+                            if own.load(Ordering::SeqCst) == WAITING && Instant::now() < locked =>
+                        {
+                            std::thread::sleep(CLAIM_PAUSE);
+                        }
+                        Err(identity::Error::InUse) => return Err(STATE_NOT_READY),
+                        Ok(folder) => {
+                            own.store(SHUT, Ordering::SeqCst);
+                            keep(folder.lifeline().map_err(|_| STATE_NOT_READY)?);
+                            let settled = folder.settle().map(Arc::new);
+                            return settled.map_err(identity::Error::category);
+                        }
+                        Err(error) => return Err(error.category()),
+                    }
+                }
             };
-            match (result, lifeline) {
-                // No helper may run without one then.
-                (Ok(_), None) => (Err(STATE_NOT_READY), None),
-                other => other,
+            let result = opened();
+            if result.is_ok() {
+                return result;
             }
-        }));
-        let mut result = timeout(CLAIM_LIMIT + CHECK_LIMIT, &mut claimed).await;
+            let (lifeline, shut) = identity::keep_shut(&state, owner);
+            if let Some(lifeline) = lifeline {
+                keep(lifeline);
+            }
+            match shut {
+                true => result,
+                false => Err(identity::Error::NotClosed.category()),
+            }
+        };
+        let mut claimed = pin!(on_a_thread(claim));
+        let mut result = timeout(limit + CHECK_LIMIT, &mut claimed).await;
         if result.is_err() {
             // It ends at its next look, unless it has begun.
             turn(&step, TOO_LATE);
@@ -437,20 +463,55 @@ impl Lan {
                 result = timeout(CLAIM_PAUSE, &mut claimed).await;
             }
             if result.is_err() {
-                result = timeout(CLAIM_LIMIT, &mut claimed).await;
+                result = timeout(limit, &mut claimed).await;
             }
         }
-        let (result, lifeline) = match result {
+        // From here on, that thread never opens the folder any more.
+        let result = match result {
             Ok(Ok(claimed)) => claimed,
-            Ok(Err(NoAnswer::Panicked)) => (Err(UNAVAILABLE), None),
+            Ok(Err(NoAnswer::Panicked)) => Err(UNAVAILABLE),
             // Also without a thread to spare. There is no second attempt.
-            Ok(Err(NoAnswer::NotStarted)) | Err(_) => (Err(STATE_NOT_READY), None),
+            Ok(Err(NoAnswer::NotStarted)) | Err(_) => Err(STATE_NOT_READY),
+        };
+        let kept = lifeline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let mut lifelines = Vec::from_iter(kept);
+        let result = match self.share_barrier() {
+            Ok(lifeline) => {
+                lifelines.push(lifeline);
+                result
+            }
+            Err(category) => result.and(Err(category)),
         };
         let _ = self.claimed.set(result);
         Helpers {
             confined: limited.load(Ordering::SeqCst),
-            lifeline,
+            lifelines,
         }
+    }
+
+    /// Waits for the helpers of an earlier player to be gone, which share this
+    /// lock. Nobody opens the state folder without it.
+    async fn wait_until_alone(&self) -> Result<(), &'static str> {
+        let barrier = self.barrier.as_ref().ok_or(NO_LOCK)?;
+        let end = Instant::now() + self.timing.claim;
+        while barrier.try_lock().is_err() {
+            if Instant::now() >= end {
+                return Err(STATE_NOT_READY);
+            }
+            sleep(CLAIM_PAUSE).await;
+        }
+        Ok(())
+    }
+
+    /// For the helpers of this run, whether or not it opened the state folder.
+    fn share_barrier(&self) -> Result<OwnedFd, &'static str> {
+        let barrier = self.barrier.as_ref().ok_or(NO_LOCK)?;
+        barrier.try_lock_shared().map_err(|_| STATE_NOT_READY)?;
+        let copy = barrier.try_clone().map_err(|_| STATE_NOT_READY)?;
+        identity::as_lifeline(copy).map_err(|_| STATE_NOT_READY)
     }
 
     /// Keeps the service running. Never returns: abort it, and then call `stop`.
@@ -593,14 +654,22 @@ impl Lan {
         let Some(Ok(folder)) = self.claimed.get() else {
             return std::future::pending().await;
         };
+        let mut search = None;
         while folder.is_untouched() {
             sleep(self.timing.look_again).await;
             // Somebody may have come in who could not be seen before. If that
-            // cannot be told now, it was told at the start.
-            let folder = Arc::clone(folder);
-            let entered = on_a_thread(move || folder.is_entered()).await;
-            if matches!(entered, Ok(Ok(true))) {
-                return;
+            // cannot be told now, it was told at the start. One search at a time,
+            // as it can hang, and the look above must not wait for it.
+            let running = search.get_or_insert_with(|| {
+                let folder = Arc::clone(folder);
+                Box::pin(on_a_thread(move || folder.is_entered()))
+            });
+            let answer = timeout(SETTLE_WAIT, running.as_mut()).await;
+            if let Ok(entered) = answer {
+                search = None;
+                if matches!(entered, Ok(Ok(true))) {
+                    return;
+                }
             }
         }
     }

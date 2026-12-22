@@ -323,7 +323,10 @@ async fn serve(
     let _child = handler(SignalKind::child())?;
 
     // Without network control, a passed listener is closed right here.
-    let lan = options.lan.map(|options| Lan::new(options, passed, user));
+    let runtime = path.parent().ok_or("server_io")?;
+    let lan = options
+        .lan
+        .map(|options| Lan::new(options, passed, user, runtime));
     if let Some(lan) = &lan {
         options.audio.helpers = tokio::select! {
             helpers = lan.claim(&options.audio) => helpers,
@@ -527,8 +530,9 @@ async fn confirmed(
     }
     let socket = stream.local_addr().map_err(|_| "server_io")?;
     let directory = socket.as_pathname().and_then(Path::parent);
+    // For example, the runtime folder is full.
     let (challenge, question) =
-        Challenge::new(directory.ok_or("server_io")?).map_err(|_| "server_io")?;
+        Challenge::new(directory.ok_or("server_io")?).map_err(|_| "confirmation_unavailable")?;
     let mut line = serde_json::to_vec(&question).map_err(|_| "server_io")?;
     line.push(b'\n');
     let mut answer = [0];

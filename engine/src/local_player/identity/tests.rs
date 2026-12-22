@@ -393,7 +393,6 @@ fn only_the_owner_of_the_state_directory_sets_its_mode() {
     let state = Synthetic::seeded();
     state.mode("", 0o500);
     state.fails(Error::UnsafeDirectory);
-    state.mode("", 0o700); // Or it could not be removed.
 }
 
 /// A crash can leave this behind if the umask removes bits of the owner.
@@ -474,7 +473,6 @@ fn a_closed_state_directory_works_only_from_inside() {
     state.mode("pairings", 0o755);
     assert_eq!(open(true).map(drop).unwrap_err(), Error::UnsafeDirectory);
     assert_eq!(mode(), 0o400);
-    state.mode("", 0o700); // Or it could not be removed.
 }
 
 /// A program that is inside already shows the way through `/proc`.
@@ -500,29 +498,35 @@ fn a_program_inside_the_folder_is_noticed() {
     state.mode("", 0o700);
     let key = key.or_else(|_| File::open(state.path("identity/key.der")));
     inside(sleep().stdin(key.unwrap()));
-    // One thread of a program.
+    // One thread of a program: where it works, and what it alone has open.
     let place = r#"
 import ctypes, os, sys, threading, time
 def enter():
-    ctypes.CDLL(None).unshare(0x200)
-    os.chdir(sys.argv[1])
+    ctypes.CDLL(None).unshare(0x600)
+    if sys.argv[2] == "work":
+        os.chdir(sys.argv[1])
+    else:
+        os.open(sys.argv[1], os.O_RDONLY)
     print(flush=True)
     time.sleep(60)
 threading.Thread(target=enter, daemon=True).start()
 time.sleep(60)
 "#;
-    state.mode("", 0o700);
-    let mut thread = std::process::Command::new("/usr/bin/python3")
-        .args(["-ISB", "-c", place])
-        .arg(state.path("pairings"))
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut ready = [0];
-    std::io::Read::read_exact(thread.stdout.as_mut().unwrap(), &mut ready).unwrap();
-    assert_eq!(open().unwrap_err(), Error::Entered);
-    thread.kill().unwrap();
-    thread.wait().unwrap();
+    for way in ["work", "open"] {
+        state.mode("", 0o700);
+        let mut thread = std::process::Command::new("/usr/bin/python3")
+            .args(["-ISB", "-c", place])
+            .arg(state.path("pairings"))
+            .arg(way)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = [0];
+        std::io::Read::read_exact(thread.stdout.as_mut().unwrap(), &mut ready).unwrap();
+        assert_eq!(open().unwrap_err(), Error::Entered);
+        thread.kill().unwrap();
+        thread.wait().unwrap();
+    }
     // In the folder itself, it gets no further.
     state.mode("", 0o700);
     let mut outside = sleep()
@@ -533,7 +537,6 @@ time.sleep(60)
     assert_eq!(open(), Ok(()));
     outside.kill().unwrap();
     outside.wait().unwrap();
-    state.mode("", 0o700); // Or it could not be removed.
 }
 
 /// What `cp -a` makes of a closed folder: the same mode, and nothing in it.
@@ -549,7 +552,6 @@ fn an_empty_copy_of_a_closed_folder_gets_no_new_key() {
         assert_eq!(fs::read_dir(state.path("")).unwrap().count(), 0);
         state.mode("", 0o400);
     }
-    state.mode("", 0o700); // Or it could not be removed.
 }
 
 /// A run that cannot use the folder has helpers all the same.
@@ -560,25 +562,62 @@ fn a_folder_that_is_not_used_is_shut_and_locked() {
     let path = state.path("");
     let mode = || fs::metadata(&path).unwrap().mode() & 0o7777;
     assert_eq!(mode(), 0o700);
-    let lifeline = keep_shut(&path, user).unwrap();
+    let (lifeline, shut) = keep_shut(&path, user);
+    assert!(lifeline.is_some() && shut);
     assert_eq!(mode(), 0o400);
     let open = || Folder::open(&path, user, Access::Closed, || true);
     assert_eq!(open().map(drop).unwrap_err(), Error::InUse);
-    assert!(keep_shut(&path, user).is_none());
+    // The lock is shared, and each one that has it keeps the next player out.
+    let (another, _) = keep_shut(&path, user);
     drop(lifeline);
+    assert_eq!(open().map(drop).unwrap_err(), Error::InUse);
+    assert!(another.is_some());
+    drop(another);
     let folder = open().and_then(Folder::settle).unwrap();
-    assert!(folder.is_untouched());
+    // Also beside a player that uses the folder.
+    let (beside, _) = keep_shut(&path, user);
+    assert!(beside.is_some() && folder.is_untouched());
     // Open for a moment, and closed again before anybody looked.
     state.mode("", 0o700);
     state.mode("", 0o400);
     assert!(!folder.is_untouched());
-    state.mode("", 0o700); // Or it could not be removed.
 
     // A new one is not shut, or it would look like an empty copy.
     let state = Synthetic::new();
-    assert!(keep_shut(&state.path(""), user).is_some());
+    let (lifeline, shut) = keep_shut(&state.path(""), user);
+    assert!(lifeline.is_some() && shut);
     let mode = fs::metadata(state.path("")).unwrap().mode() & 0o7777;
     assert_eq!(mode, 0o700);
+}
+
+/// Somebody in such a folder would get out through its parents, unnoticed.
+#[test]
+fn a_folder_below_the_inner_ones_is_refused() {
+    for inner in ["identity", "pairings"] {
+        let state = Synthetic::seeded();
+        fs::create_dir(state.path(inner).join("extra")).unwrap();
+        let user = current_user().unwrap();
+        let opened = Folder::open(&state.path(""), user, Access::Closed, || true);
+        let settled = opened.and_then(Folder::settle);
+        assert_eq!(settled.map(drop).unwrap_err(), Error::UnsafeDirectory);
+        let mode = fs::metadata(state.path("")).unwrap().mode() & 0o7777;
+        assert_eq!(mode, 0o400);
+    }
+}
+
+#[test]
+fn finds_where_an_inner_folder_is_mounted_alone() {
+    let found = |line: &str| mounted_alone(line.as_bytes());
+    let place =
+        |root: &str, place: &str| found(&format!("36 35 98:0 {root} {place} rw - ext4 x rw"));
+    assert_eq!(place("/state/identity", "/mnt/a"), Some("mnt/a".into()));
+    assert_eq!(place("/s/pairings", "/mnt/a\\040b"), Some("mnt/a b".into()));
+    assert_eq!(place("/s/identity/key.der", "/k"), Some("k".into()));
+    assert_eq!(place("/", "/identity"), None);
+    assert_eq!(place("/state", "/mnt"), None);
+    for line in ["", "36", "36 35 98:0 /identity"] {
+        assert_eq!(found(line), None);
+    }
 }
 
 /// Otherwise the next start would miss a key that never was.

@@ -142,14 +142,14 @@ pub(super) fn decoder_command(
 /// The same with the limits of `confine`, by way of this very program.
 fn confined_decoder_command(
     ffmpeg: &Path,
-    lifeline: Option<RawFd>,
+    lifelines: &[RawFd],
     file: &File,
     format: Format,
     position_ms: u64,
 ) -> io::Result<Command> {
     let mut command = command(Path::new(confine::THIS_PROGRAM));
     command
-        .args(confine::decoder_arguments(lifeline))
+        .args(confine::decoder_arguments(lifelines))
         .arg(ffmpeg);
     with_decoder_arguments(command, file, format, position_ms)
 }
@@ -169,7 +169,7 @@ pub(super) fn can_decode_confined(ffmpeg: &Path, limit: Duration) -> bool {
         let input = memory("sample")?;
         (&input).write_all(sample)?;
         let decoded = memory("decoded")?;
-        let child = confined_decoder_command(ffmpeg, None, &input, format, 0)?
+        let child = confined_decoder_command(ffmpeg, &[], &input, format, 0)?
             .stdout(decoded.try_clone()?)
             .spawn()?;
         Ok((Process(Some(child)), decoded))
@@ -279,8 +279,9 @@ impl Decoder {
         position_ms: u64,
     ) -> Result<Self, Error> {
         let prepared = if config.helpers.confined {
-            let lifeline = config.helpers.lifeline.as_ref().map(AsRawFd::as_raw_fd);
-            confined_decoder_command(&config.ffmpeg, lifeline, file, format, position_ms)
+            let lifelines = config.helpers.lifelines.iter().map(AsRawFd::as_raw_fd);
+            let lifelines: Vec<RawFd> = lifelines.collect();
+            confined_decoder_command(&config.ffmpeg, &lifelines, file, format, position_ms)
         } else {
             decoder_command(&config.ffmpeg, file, format, position_ms)
         };

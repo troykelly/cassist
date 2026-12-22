@@ -33,9 +33,9 @@ pub(super) struct Config {
 pub(super) struct Helpers {
     /// `ffmpeg` runs with limits. See `confine`.
     pub(super) confined: bool,
-    /// Every helper inherits it while this exists, with or without limits. Always
-    /// there while network control is on.
-    pub(super) lifeline: Option<OwnedFd>,
+    /// Shared locks. Every helper inherits them while this exists, with or without
+    /// limits. The next player opens its state folder only once all are gone.
+    pub(super) lifelines: Vec<OwnedFd>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

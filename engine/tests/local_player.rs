@@ -1125,6 +1125,100 @@ syswrite(STDOUT, pack('f<*', (0.5, 0.5) x $done));
     assert_eq!(fs::metadata(&state).unwrap().mode() & 0o7777, 0o400);
 }
 
+/// Decoders that were taken over, and outlive their player. They end by
+/// themselves after a minute, should the test fail.
+struct Stayed(Pid);
+
+impl Stayed {
+    /// Also `None` if this kernel ends it with its player.
+    fn after(fixture: &mut Fixture) -> Option<Self> {
+        let marker = fixture.path("stays");
+        let marker = marker.as_os_str().as_encoded_bytes();
+        let find = || {
+            fs::read_dir("/proc").unwrap().flatten().find_map(|entry| {
+                let command = fs::read(entry.path().join("cmdline")).ok()?;
+                let last = command
+                    .strip_suffix(b"\0")?
+                    .rsplit(|byte| *byte == 0)
+                    .next()?;
+                let number = entry.file_name().to_str()?.parse().ok()?;
+                (last == marker).then(|| Self(Pid::from_raw(number)))
+            })
+        };
+        fixture.accept(&["play", "evil.flac"]);
+        fixture.wait("the helper", |_| {
+            // Not ended by looking at it.
+            find().map(std::mem::forget).is_some()
+        });
+        let helper = find().unwrap();
+        fixture.signal_server(Signal::SIGKILL);
+        std::thread::sleep(Duration::from_millis(300));
+        kill(helper.0, None).is_ok().then_some(helper)
+    }
+
+    fn end(self) {
+        let process = Path::new("/proc").join(self.0.to_string()).join("fd");
+        drop(self);
+        let deadline = Instant::now() + LIMIT;
+        while fs::read_dir(&process).is_ok_and(|mut files| files.next().is_some()) {
+            assert!(Instant::now() < deadline, "the helper does not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for Stayed {
+    fn drop(&mut self) {
+        let _ = kill(self.0, Signal::SIGKILL);
+    }
+}
+
+/// The key is in reach at the start of a player, so none may start beside a helper
+/// that is left over: neither one of a player that used the key, nor one of a
+/// player that could not.
+#[test]
+fn a_helper_that_stays_keeps_network_control_of_the_next_player_off() {
+    let (mut fixture, _) = networked();
+    let (status, _) = fixture.signal_server(Signal::SIGTERM);
+    assert!(status.success());
+    let stay = r#"#!/usr/bin/perl
+use threads;
+my %arg = map { $ARGV[$_] => $ARGV[$_ + 1] } 0 .. $#ARGV - 1;
+open(my $track, '<', $arg{'-i'} =~ s/^file://r) or exit 1;
+if (<$track> eq 'stay') {
+    threads->create(sub {
+        exec '/usr/bin/perl', '-e', 'my $end = time + 60; 1 while time < $end', 'ROOT/stays'
+    })->join;
+}
+binmode STDOUT;
+syswrite(STDOUT, pack('f<*', 0.5, 0.5));
+"#
+    .replace("ROOT", fixture.root.to_str().unwrap());
+    fs::write(fixture.path("ffmpeg"), stay).unwrap();
+    fixture.track("evil.flac", "stay");
+    let running = |fixture: &Fixture| fixture.status()["lan"]["state"] == "running";
+    let not_ready =
+        |fixture: &Fixture| fixture.status()["lan"]["reason"] == "state_directory_not_ready";
+
+    fixture.start();
+    fixture.wait("network control", running);
+    let Some(first) = Stayed::after(&mut fixture) else {
+        return;
+    };
+    fixture.start();
+    fixture.wait("the refusal beside the first helper", not_ready);
+    first.end();
+    let second = Stayed::after(&mut fixture).expect("another helper that stays");
+    fixture.start();
+    fixture.wait("the refusal beside the second helper", not_ready);
+    let state = fs::metadata(fixture.path("state")).unwrap();
+    assert_eq!(state.mode() & 0o7777, 0o400);
+    second.end();
+    fixture.signal_server(Signal::SIGTERM);
+    fixture.start();
+    fixture.wait("network control again", running);
+}
+
 /// A helper that was taken over can connect, but cannot change a mode.
 #[test]
 fn gives_no_code_to_someone_who_cannot_change_a_mode() {
@@ -1160,6 +1254,13 @@ fn gives_no_code_to_someone_who_cannot_change_a_mode() {
     // The owner's command does it without a word.
     assert!(fixture.client(&["paired"]).0);
     assert_eq!(count(), before);
+    // No file can be made, as if the runtime folder were full. As root, it can.
+    if fs::metadata(&directory).unwrap().uid() != 0 {
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
+        let answer = fixture.raw(b"{\"command\":\"paired\"}\n", true);
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(answer, json!({"error": "confirmation_unavailable"}));
+    }
 }
 
 #[test]

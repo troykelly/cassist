@@ -22,7 +22,7 @@ use nix::{
             TMPFS_MAGIC, XFS_SUPER_MAGIC,
         },
     },
-    unistd::{fsync, read, unlinkat, write, UnlinkatFlags},
+    unistd::{fsync, mkdir, read, unlinkat, write, UnlinkatFlags},
 };
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, KeyUsagePurpose,
@@ -38,12 +38,13 @@ use ring::{
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use std::{
     collections::HashSet,
+    ffi::OsString,
     fmt,
     fs::{File, TryLockError},
     net::IpAddr,
     os::{
         fd::{AsRawFd, OwnedFd},
-        unix::fs::MetadataExt,
+        unix::{ffi::OsStringExt, fs::MetadataExt},
     },
     path::{Path, PathBuf},
     time::Duration,
@@ -206,8 +207,9 @@ const CLOSED: u32 = 0o400;
 /// The open state directory. Keep it until the player ends: everything is
 /// reached through it, and it keeps other players away from the key.
 pub(super) struct Folder {
-    /// Locked, together with every lifeline. Closing it does not unlock those,
-    /// which `Flock` would do.
+    /// Locked, together with every lifeline: exclusively while it is opened, and
+    /// shared from then on. Closing it does not unlock those, which `Flock` would
+    /// do. Never turned back into an exclusive lock: a failed try can lose it.
     state: File,
     path: PathBuf,
     /// Also locked, because an older player locks only this one.
@@ -261,14 +263,19 @@ impl Folder {
         if !begin() {
             return Err(Error::InUse);
         }
+        let was_closed = is(CLOSED);
         fchmod(&state, Mode::from_bits_truncate(OPEN))?;
         let folders = open_all(&state, owner);
         let mut closed_at = None;
         // Also after an error, unless nothing is in it yet: a closed folder
         // without a key would be taken for an empty copy.
-        if access == Access::Closed && (folders.is_ok() || has_identity(&state)?) {
+        let has_key = || has_identity(&state) != Ok(false);
+        if access == Access::Closed && (folders.is_ok() || was_closed || has_key()) {
             close(&state)?;
             closed_at = Some(changed_at(&state)?);
+            // Linux does this in one step, so nobody else gets the lock. If that
+            // is ever not so, this fails, or `settle` sees the change.
+            state.try_lock_shared().map_err(|_| Error::InUse)?;
         }
         let (identity, pairings) = folders?;
         Ok(Self {
@@ -287,7 +294,7 @@ impl Folder {
         // Also if nothing was made: an earlier player may have stopped before this.
         step(Step::SyncState, || fsync(&self.state))?;
         if self.closed_at.is_some() {
-            if !self.is_closed()? {
+            if !self.is_closed()? || !self.is_untouched() {
                 return Err(Error::NotClosed);
             }
             // Only now, as nobody else gets in from here on.
@@ -337,6 +344,11 @@ impl Folder {
                 let entry = entry.map_err(|error| errno(&error))?;
                 // It can be a temporary file that is gone by now.
                 if let Ok(stat) = entry.metadata() {
+                    // No player makes one. Somebody deeper inside would not be
+                    // noticed below.
+                    if stat.is_dir() {
+                        return Err(Error::UnsafeDirectory);
+                    }
                     inside.insert((stat.dev(), stat.ino()));
                 }
             }
@@ -549,30 +561,55 @@ fn folder_error(error: Errno) -> Error {
     }
 }
 
-fn as_lifeline(locked: File) -> Result<OwnedFd, Error> {
-    fcntl(&locked, FcntlArg::F_SETFD(FdFlag::empty()))?;
+/// A folder in the private directory of the socket, which is in memory. It is
+/// locked like the state directory, and at once also if the disk is slow. Only
+/// the lock counts, so it is never removed.
+pub(super) fn open_barrier(directory: &Path) -> Result<File, Error> {
+    let path = directory.join("helpers");
+    match mkdir(&path, Mode::S_IRWXU) {
+        Ok(()) | Err(Errno::EEXIST) => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(open(&path, FOLDER, Mode::empty())?.into())
+}
+
+pub(super) fn as_lifeline(locked: File) -> Result<OwnedFd, Error> {
+    // Tests run side by side in one process, and start programs that would keep
+    // the locks of others.
+    if cfg!(not(test)) {
+        fcntl(&locked, FcntlArg::F_SETFD(FdFlag::empty()))?;
+    }
     Ok(locked.into())
 }
 
 /// For a run of the player that cannot use the state directory. Its helpers must
 /// not find it open, for example after an update of the player. One that outlives
-/// this run must keep the next player from opening it: that is what the result is
-/// for. There is none if somebody else has the lock.
-pub(super) fn keep_shut(state: &Path, owner: u32) -> Option<OwnedFd> {
+/// this run must keep the next player from opening it: that is what the lifeline
+/// is for. It shares the lock with everybody who does not open the folder.
+///
+/// Also returns whether the folder is shut, as far as it has to be.
+pub(super) fn keep_shut(state: &Path, owner: u32) -> (Option<OwnedFd>, bool) {
     let path: PathBuf = state.components().collect();
-    let state = File::from(open(&path, FOLDER, Mode::empty()).ok()?);
-    let locked = state.try_lock().is_ok();
+    let Ok(state) = open(&path, FOLDER, Mode::empty()).map(File::from) else {
+        return (None, true);
+    };
+    // Another player has it for itself only for the moment of opening it.
+    let locked = (0..20).any(|before| {
+        if before > 0 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        state.try_lock_shared().is_ok()
+    });
     let is_open = fstat(&state).is_ok_and(|stat| is_private(&stat, SFlag::S_IFDIR, OPEN, owner));
-    if is_open && has_identity(&state) == Ok(true) {
-        close(&state).ok()?;
-    }
-    locked.then(|| as_lifeline(state).ok()).flatten()
+    let has_key = || has_identity(&state) != Ok(false);
+    let shut = !is_open || !has_key() || close(&state).is_ok();
+    (locked.then(|| as_lifeline(state).ok()).flatten(), shut)
 }
 
 fn close(state: &File) -> Result<(), Error> {
     let closed = || fchmod(state, Mode::from_bits_truncate(CLOSED));
     // Once more, because helpers run next to it otherwise.
-    Ok(closed().or_else(|_| closed())?)
+    closed().or_else(|_| closed()).map_err(|_| Error::NotClosed)
 }
 
 fn changed_at(state: &File) -> Result<(i64, i64), Error> {
@@ -589,6 +626,35 @@ fn has_identity(state: &File) -> Result<bool, Error> {
         }
     }
     Ok(false)
+}
+
+/// Where a line of `mountinfo` mounts something that is named like one of the
+/// inner folders, or lies in such a folder. Without the slash at the beginning.
+fn mounted_alone(line: &[u8]) -> Option<PathBuf> {
+    let mut fields = line.split(|byte| *byte == b' ').skip(3);
+    let (root, place) = (fields.next()?, fields.next()?);
+    let mut names = root.rsplit(|byte| *byte == b'/').take(2);
+    if !names.any(|name| name == b"identity" || name == b"pairings") {
+        return None;
+    }
+    // Spaces and the like are written as a backslash and three octal digits.
+    let mut path = Vec::with_capacity(place.len());
+    let mut rest = place.strip_prefix(b"/")?;
+    while let Some((first, after)) = rest.split_first() {
+        let digits = after.get(..3).filter(|_| *first == b'\\');
+        let digits = digits.and_then(|digits| std::str::from_utf8(digits).ok());
+        match digits.and_then(|digits| u8::from_str_radix(digits, 8).ok()) {
+            Some(byte) => {
+                path.push(byte);
+                rest = &after[3..];
+            }
+            None => {
+                path.push(*first);
+                rest = after;
+            }
+        }
+    }
+    Some(OsString::from_vec(path).into())
 }
 
 /// Whether any other process works in one of these places or has it open.
@@ -618,7 +684,25 @@ fn someone_is_in(inside: &HashSet<(u64, u64)>) -> Result<bool, Error> {
     for process in list("/proc".into())? {
         let name = process.file_name().and_then(|name| name.to_str());
         let name = name.unwrap_or_default();
-        if name == own || !name.bytes().all(|byte| byte.is_ascii_digit()) {
+        if !name.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        // One of the folders or files can be mounted alone at another place. A
+        // process that has ended has no mounts, which is an error of its own.
+        let mounts = match std::fs::read(process.join("mountinfo")) {
+            Err(error) if errno(&error) == Errno::EINVAL => Vec::new(),
+            mounts => unless_hidden(mounts)?.unwrap_or_default(),
+        };
+        for place in mounts
+            .split(|byte| *byte == b'\n')
+            .filter_map(mounted_alone)
+        {
+            if is_in(process.join("root").join(place))? {
+                return Ok(true);
+            }
+        }
+        // What this process has open is meant to be.
+        if name == own {
             continue;
         }
         // Each thread can have a working directory of its own.
@@ -626,10 +710,11 @@ fn someone_is_in(inside: &HashSet<(u64, u64)>) -> Result<bool, Error> {
             if is_in(thread.join("cwd"))? || is_in(thread.join("root"))? {
                 return Ok(true);
             }
-        }
-        for file in list(process.join("fd"))? {
-            if is_in(file)? {
-                return Ok(true);
+            // It can have files of its own too, and outlive the first thread.
+            for file in list(thread.join("fd"))? {
+                if is_in(file)? {
+                    return Ok(true);
+                }
             }
         }
     }

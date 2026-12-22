@@ -35,7 +35,8 @@ pub(super) const MODE: &str = "confined-helper";
 /// Even if its file was replaced or removed since the player started.
 pub(super) const THIS_PROGRAM: &str = "/proc/self/exe";
 
-/// Instead of the number of a lifeline. Never while a key can be in reach.
+/// Instead of the numbers of lifelines. For the trial before any music, and if the
+/// player has no lock at all.
 const NO_LIFELINE: &str = "no-lifeline";
 
 /// The helper was not limited, and so was not started.
@@ -45,15 +46,19 @@ const NOT_STARTED: i32 = 126;
 
 /// What comes before the path of `ffmpeg`. Must be used by the process that
 /// starts it, on a thread that outlives it.
-pub(super) fn decoder_arguments(lifeline: Option<RawFd>) -> [String; 5] {
-    let lifeline = lifeline.map_or_else(|| NO_LIFELINE.to_owned(), |number| number.to_string());
+pub(super) fn decoder_arguments(lifelines: &[RawFd]) -> [String; 5] {
+    let numbers: Vec<String> = lifelines.iter().map(RawFd::to_string).collect();
+    let lifelines = match numbers.is_empty() {
+        true => NO_LIFELINE.to_owned(),
+        false => numbers.join(","),
+    };
     let player = std::process::id().to_string();
     [
         "player".into(),
         MODE.into(),
         "decoder".into(),
         player,
-        lifeline,
+        lifelines,
     ]
 }
 
@@ -62,10 +67,10 @@ pub(super) fn did_not_start(status: ExitStatus) -> bool {
     matches!(status.code(), Some(NOT_CONFINED | NOT_STARTED))
 }
 
-/// Takes the kind of helper, the player's process number, the lifeline,
-/// and then the program with its arguments.
+/// Takes the kind of helper, the player's process number, the lifelines with
+/// commas between them, and then the program with its arguments.
 ///
-/// The lifeline is an open file that the player has locked and passes on. The
+/// A lifeline is an open file that the player has locked and passes on. The
 /// lock lasts until the player and all its helpers are gone, however they end,
 /// because the helper can neither close its last copy nor unlock it.
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> ! {
@@ -83,17 +88,20 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> ! {
 fn prepare(mut args: impl Iterator<Item = OsString>) -> Option<Command> {
     let kind = args.next()?;
     let player = Pid::from_raw(args.next()?.to_str()?.parse().ok()?);
-    let lifeline = args.next()?;
-    let lifeline = match lifeline.to_str()? {
-        NO_LIFELINE => None,
-        number => Some(number.parse::<RawFd>().ok().filter(|number| *number > 2)?),
+    let lifelines = args.next()?;
+    let lifelines: Vec<RawFd> = match lifelines.to_str()? {
+        NO_LIFELINE => Vec::new(),
+        numbers => numbers
+            .split(',')
+            .map(|number| number.parse::<RawFd>().ok().filter(|number| *number > 2))
+            .collect::<Option<_>>()?,
     };
     let mut program = Command::new(args.next()?);
     program.args(args);
 
     // This ends an ordinary helper with the player. One that was taken over can
     // escape it: it starts a thread, and another program from there. So only the
-    // lifeline shows that no helper is left.
+    // lifelines show that no helper is left.
     //
     // The signal comes when the thread ends that started this, which is the
     // player's own. If the player has gone already, this process has another
@@ -102,9 +110,9 @@ fn prepare(mut args: impl Iterator<Item = OsString>) -> Option<Command> {
     if getppid() != player {
         return None;
     }
-    close_all_but(lifeline)?;
+    close_all_but(&lifelines)?;
     let filter = match kind.to_str()? {
-        "decoder" => decoder_filter(lifeline)?,
+        "decoder" => decoder_filter(&lifelines)?,
         // What `aplay` needs is to be measured with real sound cards first.
         _ => return None,
     };
@@ -114,9 +122,9 @@ fn prepare(mut args: impl Iterator<Item = OsString>) -> Option<Command> {
 }
 
 /// Closes whatever the player let slip, except for the standard streams.
-fn close_all_but(lifeline: Option<RawFd>) -> Option<()> {
+fn close_all_but(lifelines: &[RawFd]) -> Option<()> {
     // Before the folder below is opened, which could get that very number.
-    if let Some(number) = lifeline {
+    for number in lifelines {
         std::fs::symlink_metadata(format!("/proc/self/fd/{number}")).ok()?;
     }
     let mut open = Vec::new();
@@ -124,7 +132,7 @@ fn close_all_but(lifeline: Option<RawFd>) -> Option<()> {
         open.push(entry.ok()?.file_name().to_str()?.parse::<RawFd>().ok()?);
     }
     for number in open {
-        if number > 2 && Some(number) != lifeline {
+        if number > 2 && !lifelines.contains(&number) {
             match close(number) {
                 // The folder that was read just now is in its own list.
                 Ok(()) | Err(Errno::EBADF) => {}
@@ -198,7 +206,7 @@ const OLDER: &[libc::c_long] = &[
 #[cfg(not(target_arch = "x86_64"))]
 const OLDER: &[libc::c_long] = &[];
 
-fn decoder_filter(lifeline: Option<RawFd>) -> Option<BpfProgram> {
+fn decoder_filter(lifelines: &[RawFd]) -> Option<BpfProgram> {
     // The numbers above were checked for these two only.
     if !cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) {
         return None;
@@ -260,11 +268,11 @@ fn decoder_filter(lifeline: Option<RawFd>) -> Option<BpfProgram> {
             // On a terminal, it sends signals to whatever runs there.
             conditions.push(masked(2, libc::O_ASYNC, 0)?);
         }
-        conditions.extend(other_than(lifeline)?);
+        conditions.extend(other_than(lifelines)?);
         descriptors.push(SeccompRule::new(conditions).ok()?);
     }
     rules.insert(libc::SYS_fcntl, descriptors);
-    let closing = other_than(lifeline)?;
+    let closing = other_than(lifelines)?;
     let closing = match closing.is_empty() {
         true => Vec::new(),
         false => vec![SeccompRule::new(closing).ok()?],
@@ -299,9 +307,7 @@ fn one_of(argument: u8, value: i32) -> Option<SeccompRule> {
     SeccompRule::new(vec![equal(argument, value)?]).ok()
 }
 
-fn other_than(lifeline: Option<RawFd>) -> Option<Vec<SeccompCondition>> {
-    match lifeline {
-        Some(number) => Some(vec![condition(0, SeccompCmpOp::Ne, number)?]),
-        None => Some(Vec::new()),
-    }
+fn other_than(lifelines: &[RawFd]) -> Option<Vec<SeccompCondition>> {
+    let other = |number: &RawFd| condition(0, SeccompCmpOp::Ne, *number);
+    lifelines.iter().map(other).collect()
 }

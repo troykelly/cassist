@@ -217,6 +217,16 @@ impl Scratch {
 #[cfg(test)]
 impl Drop for Scratch {
     fn drop(&mut self) {
+        // A failed test can leave a folder closed, which could not be removed then.
+        fn open_up(path: &std::path::Path) {
+            use std::os::unix::fs::PermissionsExt;
+            if std::fs::symlink_metadata(path).is_ok_and(|found| found.is_dir()) {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+                let entries = std::fs::read_dir(path).into_iter().flatten().flatten();
+                entries.for_each(|entry| open_up(&entry.path()));
+            }
+        }
+        open_up(&self.0);
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }

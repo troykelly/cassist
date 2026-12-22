@@ -16,6 +16,7 @@ use std::{
 const LONG: Duration = Duration::from_secs(20);
 /// Short pauses, and patience that no healthy start here uses up.
 const QUICK: Timing = Timing {
+    claim: Duration::from_millis(300),
     first_pause: Duration::from_millis(20),
     longest_pause: Duration::from_millis(100),
     patience: Duration::from_secs(20),
@@ -69,6 +70,8 @@ impl Write for Closed {
 /// One computer: its state directory and the listener that systemd holds.
 struct Home {
     scratch: Scratch,
+    /// The private directory of the socket.
+    runtime: Scratch,
     held: TcpListener,
     owner: u32,
     said: Said,
@@ -81,6 +84,7 @@ impl Home {
         fs::set_permissions(&scratch.0, Permissions::from_mode(0o700)).unwrap();
         Self {
             scratch,
+            runtime: Scratch::new(),
             held: TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
             owner: current_user().unwrap(),
             said: Said::default(),
@@ -116,6 +120,14 @@ impl Home {
         let state = self.scratch.0.clone();
         let log = Log::start(output);
         Arc::new(Lan::with(source, state, self.owner, timing, FREE, log))
+    }
+
+    /// Uses the lock for helpers in `runtime`.
+    fn player(&self, runtime: &Path, system: System) -> Lan {
+        let (state, log) = (self.scratch.0.clone(), Log::start(self.said.clone()));
+        let mut lan = Lan::with(self.passed(), state, self.owner, QUICK, system, log);
+        lan.barrier = Some(identity::open_barrier(runtime).unwrap());
+        lan
     }
 
     /// The file that the pairings are saved to.
@@ -683,9 +695,11 @@ fn a_claimed_state_folder_stays_closed_while_the_service_runs() {
     let home = Arc::new(Home::new());
     let mode = || fs::metadata(&home.scratch.0).unwrap().permissions().mode() & 0o7777;
     block_on(async {
-        let lan = home.lan(home.passed(), QUICK);
+        let runtime = &home.runtime.0;
+        let lan = Arc::new(home.player(runtime, FREE));
         let helpers = lan.claim(&audio("plughw:0")).await;
-        assert!(helpers.confined && helpers.lifeline.is_some());
+        assert!(helpers.confined);
+        assert_eq!(helpers.lifelines.len(), 2);
         assert_eq!(mode(), 0o400);
         with_running(&lan, async {
             until_running(&lan).await;
@@ -705,10 +719,12 @@ fn a_claimed_state_folder_stays_closed_while_the_service_runs() {
         })
         .await;
         // Another one has to wait, and then gives up without opening it.
-        let second = home.lan(home.passed(), QUICK);
+        let second = home.player(runtime, FREE);
         let held = lan.claimed.get().unwrap().clone().unwrap();
         let limited = second.claim(&audio("plughw:0")).await;
-        assert!(limited.confined && limited.lifeline.is_none());
+        // Its helpers keep the next one out all the same.
+        assert!(limited.confined);
+        assert_eq!(limited.lifelines.len(), 2);
         assert_eq!(
             second.claimed.get().unwrap().as_ref().err(),
             Some(&STATE_NOT_READY)
@@ -721,15 +737,14 @@ fn a_claimed_state_folder_stays_closed_while_the_service_runs() {
             can_confine: |_| false,
             ..FREE
         };
-        let log = Log::start(home.said.clone());
-        let state = home.scratch.0.clone();
-        let third = Lan::with(home.passed(), state, home.owner, QUICK, system, log);
+        let third = home.player(runtime, system);
         let unlimited = third.claim(&audio("plughw:0")).await;
-        assert!(!unlimited.confined && unlimited.lifeline.is_none());
+        assert!(!unlimited.confined);
+        assert_eq!(unlimited.lifelines.len(), 2);
         let failed = third.claimed.get().unwrap().as_ref().err();
         assert_eq!(failed, Some(&HELPERS_NOT_PROTECTED));
         // The lock lasts as long as a helper holds the lifeline.
-        drop((lan, second));
+        drop((lan, second, third, limited, unlimited));
         let folder = || unclaimed(&home.scratch.0, home.owner).map(drop);
         assert_eq!(folder(), Err(IDENTITY_IN_USE));
         drop(helpers);
@@ -747,11 +762,9 @@ fn a_claimed_state_folder_stays_closed_while_the_service_runs() {
                 can_confine,
                 ..FREE
             };
-            let log = Log::start(home.said.clone());
-            let state = home.scratch.0.clone();
-            let lan = Lan::with(home.passed(), state, home.owner, QUICK, system, log);
+            let lan = home.player(runtime, system);
             let helpers = lan.claim(&audio(device)).await;
-            assert!(helpers.lifeline.is_some());
+            assert_eq!(helpers.lifelines.len(), 2);
             assert_eq!(helpers.confined, category == SOUND_NOT_DIRECT);
             assert_eq!(lan.claimed.get().unwrap().as_ref().err(), Some(&category));
             assert_eq!(folder(), Err(IDENTITY_IN_USE));
@@ -759,7 +772,90 @@ fn a_claimed_state_folder_stays_closed_while_the_service_runs() {
         }
         assert_eq!(folder(), Ok(()));
     });
-    fs::set_permissions(&home.scratch.0, Permissions::from_mode(0o700)).unwrap();
+}
+
+/// What a claim that failed says, or `None`.
+fn claim_failure(lan: &Lan) -> Option<&'static str> {
+    lan.claimed.get().unwrap().as_ref().err().copied()
+}
+
+/// An old helper holds the lock, so the second player cannot open the folder. The
+/// old helper ends, and one of the second player stays. Each player has another
+/// runtime folder here, so only the lock of the state folder can tell.
+#[test]
+fn a_helper_of_a_player_without_the_folder_keeps_the_next_one_out() {
+    let home = Home::new();
+    let runtimes = [(); 4].map(|()| Scratch::new());
+    let players = runtimes
+        .each_ref()
+        .map(|runtime| home.player(&runtime.0, FREE));
+    let device = audio("plughw:0");
+    block_on(async {
+        let [first, second, third, fourth] = players;
+        let old = first.claim(&device).await;
+        assert_eq!(claim_failure(&first), None);
+        drop(first);
+        let stays = second.claim(&device).await;
+        assert_eq!(claim_failure(&second), Some(STATE_NOT_READY));
+        drop((old, second));
+        let refused = third.claim(&device).await;
+        assert_eq!(claim_failure(&third), Some(STATE_NOT_READY));
+        drop((stays, third, refused));
+        fourth.claim(&device).await;
+        assert_eq!(claim_failure(&fourth), None);
+    });
+}
+
+/// The second player gets nothing from the state folder in time, not even its
+/// lock. Its helper stays, and only the lock in the runtime folder can tell.
+#[test]
+fn a_helper_of_a_player_with_a_slow_disk_keeps_the_next_one_out() {
+    static HANGS: AtomicBool = AtomicBool::new(true);
+    let home = Home::new();
+    let hang = System {
+        can_confine: |_| {
+            while HANGS.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            true
+        },
+        ..FREE
+    };
+    let device = audio("plughw:0");
+    block_on(async {
+        let runtime = &home.runtime.0;
+        let slow = home.player(runtime, hang);
+        let stays = slow.claim(&device).await;
+        assert_eq!(claim_failure(&slow), Some(STATE_NOT_READY));
+        assert_eq!(stays.lifelines.len(), 1);
+        drop(slow);
+        // Nobody has the lock of the folder itself.
+        assert_eq!(unclaimed(&home.scratch.0, home.owner).map(drop), Ok(()));
+        let next = home.player(runtime, FREE);
+        let refused = next.claim(&device).await;
+        assert_eq!(claim_failure(&next), Some(STATE_NOT_READY));
+        drop((stays, next, refused));
+        let last = home.player(runtime, FREE);
+        last.claim(&device).await;
+        assert_eq!(claim_failure(&last), None);
+        HANGS.store(false, Ordering::Relaxed);
+    });
+}
+
+/// Music plays without it, but the folder stays shut.
+#[test]
+fn without_the_lock_in_the_runtime_folder_nothing_is_opened() {
+    let home = Home::new();
+    fs::write(home.runtime.0.join("helpers"), "").unwrap();
+    assert!(identity::open_barrier(&home.runtime.0).is_err());
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        let helpers = lan.claim(&audio("plughw:0")).await;
+        assert_eq!(claim_failure(&lan), Some(NO_LOCK));
+        assert!(helpers.confined);
+        assert_eq!(helpers.lifelines.len(), 1);
+    });
+    assert!(!home.path("identity").exists());
 }
 
 #[test]
