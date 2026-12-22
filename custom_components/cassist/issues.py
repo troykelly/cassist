@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable, Coroutine
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import CALLBACK_TYPE, HassJob, HomeAssistant, callback
 from homeassistant.helpers import issue_registry as ir
@@ -28,6 +29,8 @@ NO_CONNECTION = "no_connection"
 # pairing file stays the only mark that survives a crash.
 SAVED_SECONDS = 60
 _LEFTOVERS = "cassist.leftovers"
+_RECOVERY = "cassist.recovery"
+REMOVED_SECONDS = 5  # Core's file names a removed entry for about a second
 
 
 def used_handles(hass: HomeAssistant) -> set[str] | None:
@@ -126,7 +129,7 @@ def leftover(hass: HomeAssistant, attempt: str, name: str | None) -> None:
         # look, because Core only logs a failed write. Without proof the mark
         # stays, and the next setup or flow raises the repair again.
         issue = ir.async_get(hass).async_get_issue(DOMAIN, f"leftover_{attempt}")
-        if issue is None or await hass.async_add_executor_job(_is_saved, hass, attempt):
+        if issue is None or await hass.async_add_executor_job(_is_saved, hass, f"leftover_{attempt}"):
             await _forget(hass, attempt)
 
     pending[attempt] = async_call_later(
@@ -148,13 +151,82 @@ async def finish_leftover(hass: HomeAssistant, attempt: str) -> None:
     await _forget(hass, attempt)
 
 
-def _is_saved(hass: HomeAssistant, attempt: str) -> bool:
+async def recover(hass: HomeAssistant) -> None:
+    """Make way for a new pairing file if the old one cannot be used.
+
+    The storage does the work and says what is left: whom to tell, and when
+    another call is useful. Whatever goes wrong is a StorageFailed, which the
+    callers pass over: this must never stop a pairing or a setup. If the file
+    really cannot be used, their own next step fails before anything is sent.
+    """
+    try:
+        recovery = await PairingFile.get(hass).recover()
+    except StorageFailed:
+        raise
+    except Exception as error:  # noqa: BLE001 - only the type may be shown
+        _LOGGER.error("Unexpected %s while looking after the saved pairings", type(error).__name__)
+        raise StorageFailed from None
+    for name in recovery.untold:
+        issue_id = f"unreadable_{name}"
+        if issue_id in hass.data.get(_RECOVERY, {}):
+            continue  # raised a moment ago; it may be done already
+        ir.async_create_issue(
+            hass, DOMAIN, issue_id,
+            data={"kind": "done"},
+            is_fixable=True,
+            is_persistent=True,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="pairings_unreadable",
+            translation_placeholders={**COMMANDS, "file": name},
+        )
+        _later(hass, issue_id, SAVED_SECONDS, _tell, name)
+    if recovery.again_in is not None:
+        recover_later(hass, recovery.again_in)
+
+
+async def _tell(hass: HomeAssistant, name: str) -> None:
+    """The note in the storage may go once the repair is saved, or is done."""
+    issue_id = f"unreadable_{name}"
+    if ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None or (
+        await hass.async_add_executor_job(_is_saved, hass, issue_id)
+    ):
+        await PairingFile.get(hass).told(name)
+
+
+@callback
+def recover_later(hass: HomeAssistant, delay: float) -> None:
+    """Call recover() once more; a new time replaces the old one."""
+    _later(hass, "recover", delay, recover)
+
+
+@callback
+def _later(
+    hass: HomeAssistant, name: str, delay: float,
+    action: Callable[..., Coroutine[Any, Any, None]], *arguments: str,
+) -> None:
+    timers: dict[str, CALLBACK_TYPE] = hass.data.setdefault(_RECOVERY, {})
+    if cancel := timers.pop(name, None):
+        cancel()
+
+    async def run(_now: datetime) -> None:
+        timers.pop(name, None)
+        try:
+            await action(hass, *arguments)
+        except StorageFailed:
+            _LOGGER.warning("Could not look after the saved pairings of Cassist")
+
+    timers[name] = async_call_later(
+        hass, delay, HassJob(run, f"cassist {name}", cancel_on_shutdown=True),
+    )
+
+
+def _is_saved(hass: HomeAssistant, issue_id: str) -> bool:
     """Look for the repair in Core's own file; runs in the executor."""
     try:
         with open(hass.config.path(STORAGE_DIR, ir.STORAGE_KEY), encoding="utf-8") as file:
             saved = json.load(file)["data"]["issues"]
         return any(
-            issue["domain"] == DOMAIN and issue["issue_id"] == f"leftover_{attempt}" and issue["is_persistent"]
+            issue["domain"] == DOMAIN and issue["issue_id"] == issue_id and issue["is_persistent"]
             for issue in saved
         )
     except (OSError, ValueError, KeyError, TypeError):

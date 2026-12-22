@@ -685,6 +685,10 @@ async def async_setup_player(
     pairings = PairingFile.get(hass)
     handle = entry.data.get(CONF_PAIRING)
     try:
+        await issues.recover(hass)
+    except StorageFailed:
+        pass  # the next step meets the same file, and says so
+    try:
         stored = await pairings.pairing(handle) if isinstance(handle, str) else None
         if stored is not None:
             # Until a clean end, a restart must assume an open command. If this
@@ -791,3 +795,5 @@ async def async_remove_player(hass: HomeAssistant, entry: ConfigEntry) -> None:
         # that back if it goes after all.
         issues.set_not_deleted(hass, entry, True)
         deleting.add_done_callback(settled)
+    # An unusable file can make way once Core has saved that no entry is left.
+    issues.recover_later(hass, issues.REMOVED_SECONDS)
