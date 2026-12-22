@@ -96,6 +96,8 @@ _STATES = {"unsupported", "unavailable", "available"}
 _ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _PROTOCOL = "cassist.app.v1"
 _IO_TIMEOUT = 5
+_UPGRADE_LIMIT = 8192
+_DENIAL_LIMIT = 1024
 
 
 def _fields(value: object, required: set[str]) -> bool:
@@ -261,7 +263,7 @@ def _valid_credentials(credentials: object) -> bool:
         return (
             original == credentials._origin
             and type(credentials._pin) is bytes and len(credentials._pin) == 32
-            and type(credentials._expires) is int and time.time() < credentials._expires <= 9007199254740991
+            and type(credentials._expires) is int and 0 < credentials._expires <= 9007199254740991
             and len(_b64(credentials._token, 32)) == 32
             and len(_b64(credentials._instance, 16)) == 16
         )
@@ -442,6 +444,63 @@ async def _ws_text(reader, writer, wire, pending, limit: int) -> bytes:
     raise ProtocolFailure
 
 
+async def _upgrade_denial(reader, check, head, data):
+    expected = {
+        b"connection": b"close", b"cache-control": b"no-store",
+        b"content-type": b"application/problem+json",
+        b"www-authenticate": b'Bearer realm="cassist-local"',
+    }
+    # Inspect the original fields too: h11 may collapse identical lengths
+    # (including a comma list) and unfold obsolete continuation lines.
+    block, separator, _ = data.partition(b"\r\n\r\n")
+    lines = block.split(b"\r\n")
+    if not separator or any(b"\n" in line or b"\r" in line for line in lines):
+        raise ProtocolFailure
+    raw_headers = []
+    for line in lines[1:]:
+        name, colon, value = line.partition(b":")
+        if not colon:
+            raise ProtocolFailure
+        raw_headers.append((name, value.strip(b" \t")))
+    headers = _headers(raw_headers, expected.keys() | {b"content-length"})
+    length = headers.pop(b"content-length", b"")
+    if (
+        head.http_version != b"1.1" or headers != expected
+        or not re.fullmatch(rb"[1-9][0-9]{0,3}", length) or int(length) > _DENIAL_LIMIT
+    ):
+        raise ProtocolFailure
+
+    size = int(length)
+    remaining = _UPGRADE_LIMIT - len(data)
+    body = bytearray()
+    while True:
+        event = check.next_event()
+        if event is h11.NEED_DATA:
+            if not remaining:
+                raise ProtocolFailure
+            chunk = await reader.read(min(2048, remaining))
+            if not chunk:
+                raise ProtocolFailure
+            remaining -= len(chunk)
+            check.receive_data(chunk)
+        elif isinstance(event, h11.Data):
+            body.extend(event.data)
+            if len(body) > size:
+                raise ProtocolFailure
+        elif isinstance(event, h11.EndOfMessage) and len(body) == size and not check.trailing_data[0]:
+            problem = _json(body)
+            if (
+                _fields(problem, {"type", "title", "status"})
+                and problem["type"] == "/problems/unauthenticated"
+                and problem["title"] == "Unauthenticated"
+                and type(problem["status"]) is int and problem["status"] == 401
+            ):
+                raise ReauthenticationRequired
+            raise ProtocolFailure
+        else:
+            raise ProtocolFailure
+
+
 async def _upgrade(reader, writer, credentials: Credentials):
     wire = WSConnection(ConnectionType.CLIENT)
     packet = wire.send(events.Request(
@@ -451,7 +510,7 @@ async def _upgrade(reader, writer, credentials: Credentials):
     # h11 validates singleton headers before wsproto consumes/normalizes the
     # negotiation. Its synthetic request only primes local parser state; the
     # actual wsproto-generated upgrade (and its original key) goes out once.
-    check = h11.Connection(h11.CLIENT, max_incomplete_event_size=8192)
+    check = h11.Connection(h11.CLIENT, max_incomplete_event_size=_UPGRADE_LIMIT)
     check.send(h11.Request(method=b"GET", target=b"/v1/app", headers=[
         (b"Host", credentials._origin.authority.encode("ascii")),
         (b"Connection", b"Upgrade"), (b"Upgrade", b"websocket"),
@@ -460,8 +519,8 @@ async def _upgrade(reader, writer, credentials: Credentials):
     writer.write(packet)
     await writer.drain()
     data = bytearray()
-    while len(data) < 8192:
-        chunk = await reader.read(min(2048, 8192 - len(data)))
+    while len(data) < _UPGRADE_LIMIT:
+        chunk = await reader.read(min(2048, _UPGRADE_LIMIT - len(data)))
         if not chunk:
             raise ConnectionError
         data.extend(chunk)
@@ -470,7 +529,7 @@ async def _upgrade(reader, writer, credentials: Credentials):
         if head is h11.NEED_DATA:
             continue
         if isinstance(head, h11.Response) and head.status_code == 401:
-            raise ReauthenticationRequired
+            await _upgrade_denial(reader, check, head, bytes(data))
         if not isinstance(head, h11.InformationalResponse) or head.status_code != 101 or head.http_version != b"1.1":
             raise ProtocolFailure
         headers = _headers(head.headers, {b"connection", b"upgrade", b"sec-websocket-accept", b"sec-websocket-protocol"})
@@ -507,8 +566,12 @@ async def verify_capabilities(handle: str, store: CredentialStore) -> Capability
             # Opaque credential store failures cannot disclose store details;
             # cancellation is not a credential fault.
             except Exception:  # noqa: BLE001
-                raise ReauthenticationRequired() from None
+                raise Unavailable() from None
+            if credentials is None:
+                raise ReauthenticationRequired
             if not _valid_credentials(credentials):
+                raise ProtocolFailure
+            if credentials._expires <= time.time():
                 raise ReauthenticationRequired
             reader, writer = await open_pinned(credentials._origin, credentials._pin)
             wire, pending = await _upgrade(reader, writer, credentials)
