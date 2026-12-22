@@ -269,7 +269,7 @@ It also runs the tests of the [local player](home-assistant.md):
 | `test_texts.py` | 8 | One text for each outcome, all from `strings.json` |
 | `test_media_player.py`, `test_sensor.py` | 26, 8 | The entities on a real Core, over a synthetic runtime |
 | `test_guard.py`, `test_runtime.py`, `test_repairs.py` | 13, 64, 16 | Reconnecting, the quiet minute, repairs and the reminder, with a clock that only the test moves |
-| `test_storage.py`, `test_config_flow.py` | 41, 47 | The pairing file and the pairing window |
+| `test_storage.py`, `test_config_flow.py` | 43, 51 | The pairing file and the pairing window |
 | `test_end_to_end.py` | 9 | All parts together on a real Core, from pairing to removal, against the fake engine |
 | `test_interruptions.py` | 15 | The same after a crash, and after the pairing window was closed at each step |
 | `test_pairing_again.py` | 5 | Double clicks, two pairing windows and a quick removal, while entities load slowly |
