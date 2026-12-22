@@ -286,6 +286,20 @@ Assistant's own validator, from the official image of that Core release, named b
 its digest. The container has no network and a read-only view of the integration.
 None of these tests uses a real engine, a browser or a Home Assistant server.
 
+`test_real_engine.py` runs 26 of the end-to-end tests once more against the real
+player. The check above builds no engine, so it only says that they did not run.
+With a built engine, run them by hand from the top of the checkout:
+
+```sh
+CASSIST_SYNTHETIC_PLAYER=/path/to/cassist-engine \
+  .venv-ha-core/bin/python -B -m custom_components.cassist.tests.test_real_engine
+```
+
+It ends with `CASSIST_HA_REAL_PLAYER_OK` and the number of tests, or with an error.
+It uses one computer, loopback, and stand-ins for the decoder and the sound card.
+The tests that need a lost reply, a refusal at will or a certain moment inside the
+engine stay with the fake engine; the file lists them.
+
 The manager fixture copies the unmodified hooks and client into a temporary
 config directory and writes its own private manifest and minimal flow there.
 The filesystem loader and native entry manager take the cold add, reload, failed
