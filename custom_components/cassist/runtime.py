@@ -369,13 +369,17 @@ class PlayerRuntime:
                 if not isinstance(error, client.Unavailable):
                     # Only the type: a text could hold something private.
                     _LOGGER.error("Unexpected %s while connecting to the player", type(error).__name__)
+                retry_after = getattr(error, "retry_after", None)
                 self._drop_link()
-                if repair:
-                    # The repair stays until a connection works, and only a
-                    # person may try again.
+                if repair and (retry_after is None or not self._watched):
+                    # The repair stays, and only a person may try again.
                     self._end(Access.NOT_CONFIRMED)
                     return "no_answer"
-                self._wait(getattr(error, "retry_after", None))
+                if retry_after is not None:
+                    # A refusal for now comes after the check of the pin, so
+                    # the player has proven itself.
+                    self._set_issue(issues.NOT_CONFIRMED, False)
+                self._wait(retry_after)
         return "ok"
 
     def _live(self, snapshot: Snapshot) -> None:
@@ -743,7 +747,12 @@ async def _undo(
 
 
 async def async_unload_player(hass: HomeAssistant, entry: ConfigEntry) -> bool | None:
-    """Unload the entities, then end everything that runs."""
+    """Unload the entities, then end everything that runs.
+
+    The last step writes to the pairing file and has no time limit: a disk that
+    never answers holds the unload. A limit would report an end that is not
+    one, and the next setup would read the file while this one still writes.
+    """
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
     await entry.runtime_data.stop()
@@ -765,9 +774,20 @@ async def async_remove_player(hass: HomeAssistant, entry: ConfigEntry) -> None:
             _LOGGER.error("Unexpected %s while stopping the player", type(error).__name__)
         runtime.remove_issues()
     handle = entry.data.get(CONF_PAIRING)
-    if isinstance(handle, str):
-        try:
-            # Core has taken this entry out of its list already.
-            await PairingFile.get(hass).remove(handle, issues.used_handles(hass))
-        except StorageFailed:
-            _LOGGER.warning("Could not delete the saved pairing of %s", entry.title)
+    if not isinstance(handle, str):
+        return
+    # Core has taken this entry out of its list already.
+    deleting = hass.async_create_task(
+        PairingFile.get(hass).remove(handle, issues.used_handles(hass)), "cassist delete pairing",
+    )
+
+    def settled(task: asyncio.Task[None]) -> None:
+        issues.set_not_deleted(hass, entry, task.cancelled() or task.exception() is not None)
+
+    if (await asyncio.wait([deleting], timeout=STOP_SECONDS))[0]:
+        settled(deleting)
+    else:
+        # A disk can hang. Say that the token may still be there, and take
+        # that back if it goes after all.
+        issues.set_not_deleted(hass, entry, True)
+        deleting.add_done_callback(settled)

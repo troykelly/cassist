@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -16,6 +17,8 @@ from .storage import PairingFile, StorageFailed
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
+
+_LOGGER = logging.getLogger(__name__)
 
 APPROVAL_ENDING = "approval_ending"
 NOT_CONFIRMED = "not_confirmed"
@@ -64,6 +67,30 @@ def set_entry_issue(hass: HomeAssistant, entry: ConfigEntry, kind: str, present:
         severity=ir.IssueSeverity.WARNING,
         translation_key=kind,
         translation_placeholders={"name": entry.title},
+    )
+
+
+@callback
+def set_not_deleted(hass: HomeAssistant, entry: ConfigEntry, present: bool) -> None:
+    """Say that the token of a removed entry may still be in the file.
+
+    Removing the pairing on the player makes it useless. Persistent, because
+    after a restart nothing of Cassist may be loaded; Core's plain confirm step
+    is enough for "Done".
+    """
+    issue_id = f"not_deleted_{entry.entry_id}"
+    if not present:
+        ir.async_delete_issue(hass, DOMAIN, issue_id)
+        return
+    _LOGGER.warning("Could not delete the saved pairing of %s", entry.title)
+    ir.async_create_issue(
+        hass, DOMAIN, issue_id,
+        data={"kind": "done"},
+        is_fixable=True,
+        is_persistent=True,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key="pairing_not_deleted",
+        translation_placeholders={**COMMANDS, "name": entry.title},
     )
 
 

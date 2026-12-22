@@ -10,7 +10,7 @@ from homeassistant.config_entries import ConfigEntry, ConfigEntryDisabler
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir
 
-from custom_components.cassist import _player_link, issues, repairs
+from custom_components.cassist import _player_link, issues, repairs, runtime
 from custom_components.cassist._local_transport import IdentityMismatch
 from custom_components.cassist.const import COMMANDS, DOMAIN
 from custom_components.cassist.runtime import Access
@@ -125,8 +125,8 @@ class RepairsTest(RuntimeCase):
         window, = self.hass.config_entries.flow.async_progress()
         self.assertEqual({result["next_flow"][1] for result in results}, {window["flow_id"]})
 
-    async def not_confirmed(self):
-        self.entry = await self.add_entry()
+    async def not_confirmed(self, **options):
+        self.entry = await self.add_entry(**options)
         with patch.object(_player_link, "open_link", mismatch):
             self.player = await self.set_up(self.entry)
             await self.until(lambda: self.player.access is Access.NOT_CONFIRMED)
@@ -155,8 +155,20 @@ class RepairsTest(RuntimeCase):
         await self.idle()
         self.assertEqual(self.links, links)  # only a person tries again
 
-    async def test_a_refusal_for_now_keeps_the_repair(self):
-        flow = await self.not_confirmed()
+    async def test_a_refusal_for_now_proves_the_player(self):
+        for upgrade in ("503", "429"):
+            with self.subTest(upgrade=upgrade):
+                self.engine.upgrade, self.engine.retry_after = "accept", 45
+                flow = await self.not_confirmed()
+                self.engine.upgrade = upgrade
+                result = await flow.async_step_confirm({})
+                self.assertIs(result["type"], FlowResultType.CREATE_ENTRY)
+                self.assertEqual((self.issues(), self.player.access), (set(), Access.WAITING))
+                self.assertEqual(self.player._timers["retry"].when - self.time.now, 45)
+                await self.unload(self.entry)
+
+    async def test_a_refusal_for_now_keeps_the_repair_of_a_player_never_live(self):
+        flow = await self.not_confirmed(watched=False)
         for upgrade in ("503", "429"):
             self.engine.upgrade = upgrade
             result = await flow.async_step_confirm({})
@@ -166,6 +178,39 @@ class RepairsTest(RuntimeCase):
         self.engine.upgrade = "accept"
         self.assertIs((await flow.async_step_confirm({}))["type"], FlowResultType.CREATE_ENTRY)
         self.assertEqual(self.issues(), set())
+
+    async def test_a_token_that_may_be_left_is_said_and_taken_back(self):
+        await self.live()
+        await self.unload(self.entry)
+        gate, real = asyncio.Event(), self.pairings.remove
+        self.addCleanup(gate.set)
+
+        async def slow(*arguments):
+            await gate.wait()
+            await real(*arguments)
+
+        with (
+            patch.object(self.pairings, "remove", slow), patch.object(runtime, "STOP_SECONDS", 0.01),
+            self.assertLogs("custom_components.cassist", "WARNING"),
+        ):
+            await self.remove()  # comes back, although the disk hangs
+        issue, = ir.async_get(self.hass).issues.values()
+        self.assertEqual((issue.translation_key, issue.is_persistent), ("pairing_not_deleted", True))
+        self.assertEqual(issue.translation_placeholders, {**COMMANDS, "name": NAME})
+        gate.set()
+        await self.until(lambda: not self.issues())
+        self.assertIsNone(await self.pairings.pairing(self.entry.data["pairing"]))
+
+    async def test_a_token_that_could_not_be_deleted_is_said_until_done(self):
+        await self.live()
+        await self.unload(self.entry)
+        with (
+            patch.object(self.pairings, "remove", side_effect=StorageFailed),
+            self.assertLogs("custom_components.cassist", "WARNING"),
+        ):
+            await self.remove()
+        flow = await self.open_fix("pairing_not_deleted")
+        self.assertIs((await flow.async_step_confirm({}))["type"], FlowResultType.CREATE_ENTRY)
 
     async def silent(self):
         """A live player that then stops answering."""

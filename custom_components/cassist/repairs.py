@@ -93,10 +93,18 @@ class LeftoverFlow(_Flow):
         return self.async_create_entry(data={})
 
 
+class DoneFlow(_Flow):
+    """The owner has read it and done what it says."""
+
+    async def _confirmed(self) -> RepairsFlowResult:
+        return self.async_create_entry(data={})
+
+
 _FLOWS: dict[object, type[_Flow]] = {
     issues.APPROVAL_ENDING: ApprovalEndingFlow,
     issues.NOT_CONFIRMED: NotConfirmedFlow,
     "leftover": LeftoverFlow,
+    "done": DoneFlow,
 }
 
 
