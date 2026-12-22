@@ -56,10 +56,17 @@ fn source() -> Source {
     }
 }
 
-/// Synthetic capture `index`, taken at `index` * 100 ms and readable 100 ns
-/// later, on a clock with no rate error.
-pub(super) fn capture(epoch: bc::Epoch, index: u64) -> Capture {
-    let at = index * 100_000_000;
+const CAPTURE_NS: u64 = 62_500_000;
+/// Media frames per `CAPTURE_NS` of CLOCK_MONOTONIC: no rate error, and the
+/// slowest and fastest clocks that `BroadcastClock` can accept (0.1%).
+pub(super) const NOMINAL: u64 = 3000;
+pub(super) const SLOWEST: u64 = 2997;
+pub(super) const FASTEST: u64 = 3003;
+
+/// Synthetic capture `index`, readable 100 ns after it was taken.
+pub(super) fn capture(epoch: bc::Epoch, index: u64, rate: u64) -> Capture {
+    let at = index * CAPTURE_NS;
+    let frame = index * rate;
     Capture {
         epoch,
         source: source(),
@@ -70,27 +77,33 @@ pub(super) fn capture(epoch: bc::Epoch, index: u64) -> Capture {
         hardware_timestamping: true,
         before_ns: at,
         after_ns: at + 100,
-        frame: index * 4800,
-        phc_tai_ns: 1_000_000_000 + at,
+        frame,
+        phc_tai_ns: 1_000_000_000 + frame * 62_500 / 3,
         offset_ns: -50,
         clock_error_ns: 100.try_into().unwrap(),
         latch_error_ns: 50.try_into().unwrap(),
     }
 }
 
-pub(super) fn clock() -> (BroadcastClock, Admission) {
+pub(super) fn clock(rate: u64) -> (BroadcastClock, Admission) {
+    // A clock that admits the full rate error must reserve its phase drift.
+    let (max_rate_error_ppb, max_error_ns) = if rate == NOMINAL {
+        (1000, 5000)
+    } else {
+        (1_000_000, 900_000)
+    };
     let mut clock = BroadcastClock::new(bc::Config {
         sample_rate: 48_000.try_into().unwrap(),
-        min_spacing_ns: 100_000_000.try_into().unwrap(),
+        min_spacing_ns: CAPTURE_NS.try_into().unwrap(),
         max_age_ns: 200_000_000.try_into().unwrap(),
         horizon_frames: 9600.try_into().unwrap(),
-        max_rate_error_ppb: 1000,
-        max_error_ns: 5000.try_into().unwrap(),
+        max_rate_error_ppb,
+        max_error_ns: max_error_ns.try_into().unwrap(),
     })
     .unwrap();
     let admission = Admission::arm(&mut clock, source(), 0).unwrap();
     for index in 0..2 {
-        let sample = capture(admission.epoch(), index);
+        let sample = capture(admission.epoch(), index, rate);
         admission
             .submit(&mut clock, sample.after_ns, sample)
             .unwrap();
@@ -219,7 +232,7 @@ pub(super) fn sealed_ramp(frames: u32) -> SealedLocalWave {
 fn seek_stop_releases_mapping_for_real_same_graph_successor() {
     const SEEK: u64 = 80;
     let wav = sealed_ramp(192);
-    let (mut clock, admission) = clock();
+    let (mut clock, admission) = clock(NOMINAL);
     let profile = Profile::l16(&[0, 1]).unwrap();
     let owner = target(&mut clock, &admission, profile);
     let (control, mut render) = graph();

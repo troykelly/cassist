@@ -38,10 +38,13 @@ use std::{
 const SAMPLES: usize = FRAMES * 2;
 pub(crate) type SeekApply<'a> = dyn FnMut(Instant, &dyn Fn() -> Instant) -> bool + 'a;
 // 48 frames at 48 kHz, rounded down at the maximum clock rate accepted by
-// BroadcastClock (nominal * 1.001). Scheduled due times step by this, so the
-// schedule never runs slower than the media; the opening edge of the packet
-// window supplies the exact rate once the schedule meets it.
-const SCHEDULE_STEP_NS: u64 = 999_000;
+// BroadcastClock (nominal * 1.001): the least media period.
+const LEAST_PERIOD_NS: u64 = 999_000;
+// Scheduled due times step by this, about 5% faster than the media at every
+// accepted rate. A late first send therefore regains its stall margin at about
+// 50 us per packet instead of keeping it or bursting. The opening edge of the
+// packet window supplies the exact rate once the schedule meets it.
+const SCHEDULE_STEP_NS: u64 = 950_000;
 // Catch-up spacing. The floor caps catch-up at four packets per millisecond.
 // The ceiling leaves almost half of every period to recover lateness: a gap
 // near the period loses ordinary wake latency until the window is missed.
@@ -496,9 +499,7 @@ impl<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>> Stream<'a, '_, '_, Sink> {
 
     /// Only a sealed local source may be replaced. Refuse before the caller can
     /// start a helper, open a socket or consume the one-shot policy. Also
-    /// returns the least time to the boundary: even while catching up, the
-    /// owner enforces its minimum gap between packets. That is a lower bound,
-    /// not a forecast; on-time output takes the longer media period.
+    /// returns the least time to the boundary, a lower bound and not a forecast.
     #[cfg(any(target_os = "linux", test))] // same gate as the only composed caller
     pub(crate) fn switch_work(
         &self,
@@ -514,7 +515,7 @@ impl<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>> Stream<'a, '_, '_, Sink> {
         let work = self.mapping_work(programme, frame)?;
         // `state.programme` is unsent, so this many whole gaps must follow it.
         let packets = programme.checked_sub(state.programme)? / FRAMES as u64;
-        let least = packets.checked_mul(state.min_gap_ns.get())?;
+        let least = least_ns(packets, state.min_gap_ns.get(), state.budget.max_lead_ns)?;
         Some((
             SwitchWork { work, gate },
             std::time::Duration::from_nanos(least),
@@ -647,6 +648,21 @@ impl<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>> Stream<'a, '_, '_, Sink> {
     pub fn stop(&mut self) {
         self.state.take();
     }
+}
+
+/// Least time from now, with a packet still unsent, to the send `packets` later.
+/// Every packet between them takes the minimum gap. Separately, now is no later
+/// than the unsent packet's window close, and the later send no earlier than its
+/// own window opening. Those openings are at least `LEAST_PERIOD_NS` apart per
+/// packet, and a window is shorter than `max_lead_ns` by more than the clock can
+/// drift over one observation age. If now is past the close, the stream ends and
+/// never reaches the later packet.
+#[cfg(any(target_os = "linux", test))] // same gate as its only caller
+fn least_ns(packets: u64, min_gap_ns: u64, max_lead_ns: u64) -> Option<u64> {
+    let paced = packets
+        .checked_mul(LEAST_PERIOD_NS)?
+        .saturating_sub(max_lead_ns);
+    Some(packets.checked_mul(min_gap_ns)?.max(paced))
 }
 
 fn decode_position_matches(

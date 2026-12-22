@@ -50,22 +50,27 @@ event or one absolute packet/observation deadline. No repeating render timer,
 unspaced burst, alternate clock, network retry or detached decoder is used.
 
 Packets are paced from their schedule, not from the previous actual send. The
-first send starts the schedule, each later due time is 999,000 ns after the
+first send starts the schedule, each later due time is 950,000 ns after the
 previous due time, and no packet leaves before its due time or its packet
-window opens. That step is the 1 ms period at the fastest accepted clock, so
-the window's opening edge sets the long-term rate. A packet that wakes late is
-sent at once if its window is still open. Later packets then catch up in order,
-with `min_gap_ns` as the least time between send admissions. The gap must be
-250,000 to 500,000 ns; `start_stream` refuses anything else as
-`InvalidCadence`, since a gap near the period cannot recover wake latency.
-With gap `g` and constant wake latency below `1 ms - g`, lateness does not
-accumulate. After a stall that leaves a packet `D` late, at most
-`D / (1 ms - g - wake latency) + 1` packets run closer than the period. A late
-first send is worked off at 1 µs per packet, not by a burst. `D` cannot
-exceed the packet window: beyond it the stream still ends as `Late`, with no
-skipped, repeated or reordered packet. Seek and URL-switch boundaries keep the
-same schedule and gap. These bounds cover send admission only, with no claim
-about wire spacing or presentation accuracy.
+window opens. Media periods are 999,000 to 1,001,002 ns over the accepted clock
+rates, so the schedule always gains on the media and the window's opening edge
+then sets the long-term rate. A packet that wakes late is sent at once if its
+window is still open. Later packets then catch up in order, with `min_gap_ns`
+as the least time between send admissions. The gap must be 250,000 to
+500,000 ns; `start_stream` refuses anything else as `InvalidCadence`, since a
+gap near the period cannot recover wake latency.
+
+With gap `g` and constant wake latency below about `1 ms - g`, lateness does not
+accumulate. At the nominal rate, a stall that leaves a packet `D` late makes at
+most `D / (1 ms - g - wake latency) + 1` packets run closer than 950,000 ns.
+There is no separate cap: `D` is limited only by the packet window, so a wider
+window permits a longer catch-up run. A late first send does not cause such a
+run. It is worked off at 49 to 51 µs per packet, depending on the clock rate,
+and until then that much less of the window is left to absorb a stall. Beyond
+the window the stream still ends as `Late`, with no skipped, repeated or
+reordered packet. Seek and URL-switch boundaries keep the same schedule and gap.
+These bounds cover send admission only, with no claim about wire spacing or
+presentation accuracy.
 
 The private Linux composition reads checked `CLOCK_MONOTONIC` in the
 collector's time namespace for semantic checks, including the recheck before
