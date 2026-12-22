@@ -3,7 +3,15 @@
 //! The file is replaced as a whole: write a temporary file, sync it, rename it
 //! over the old one, sync the directory. A crash leaves the old content or the
 //! new content, never a mixture. Anything unexpected on disk is an error for
-//! the caller to report. It is never treated as an empty store.
+//! the caller to report. It is never treated as an empty store. Only an explicit
+//! `Store::reset` discards content.
+//!
+//! The checksum detects damage, not tampering: whoever can write the file can
+//! also write a matching checksum. Nor can the store tell that an older copy
+//! was restored. Such a copy can bring back a revoked controller until its
+//! original expiry. Stop the player before restoring one. If the directory is
+//! replaced while the store is open, saves go to the old directory, not to the
+//! one that the path names now. `Store::is_directory` lets the caller check.
 //!
 //! Every call blocks on the filesystem. Keep them off render and async threads.
 //! The caller creates the directory, and makes its own entry durable.
@@ -82,10 +90,11 @@ impl fmt::Debug for Record {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Durable {
     /// The content from before this save is certainly still the durable one.
+    /// Given only after this `Store` has completed a save.
     Old,
     /// A crash now may leave the content of this save, of the one before it,
-    /// or of an earlier save that also ended as unknown. A later successful
-    /// save settles it.
+    /// or of an earlier one, by this process or a previous one, that was not
+    /// known to be durable. A later successful save settles it.
     Unknown,
 }
 
@@ -110,7 +119,7 @@ pub(super) enum Error {
     OtherIdentity,
     /// Opening failed in the operating system. Says nothing about the content.
     Unavailable(Errno),
-    /// The only error that `Store::save` returns.
+    /// The only error that `Store::save` returns. `Store::reset` may too.
     Save {
         cause: Cause,
         durable: Durable,
@@ -212,7 +221,8 @@ pub(super) struct Store {
     owner: u32,
     identity: Identity,
     wall_high_water: u64,
-    /// Whether the visible file, or its absence, is known to be durable.
+    /// Whether the visible file is known to be durable. Only a complete save
+    /// by this store shows that: see `open`.
     settled: bool,
 }
 
@@ -226,6 +236,50 @@ impl fmt::Debug for Store {
 
 impl Store {
     pub(super) fn open(dir: OwnedFd, identity: &Identity) -> Result<(Self, Loaded), Error> {
+        let mut store = Self::claim(dir, identity)?;
+        let loaded = match read_file(&store.directory, store.owner)? {
+            Some(bytes) => decode(&bytes, identity)?,
+            None => Loaded {
+                records: Vec::new(),
+                wall_high_water: 0,
+            },
+        };
+        store.wall_high_water = loaded.wall_high_water;
+        store.clear_temporary()?;
+        // An earlier process may have renamed the file and then stopped before
+        // its directory sync. This does not settle the store: if that sync was
+        // tried and failed, the system may report the failure only that once.
+        store.sync_directory().map_err(Error::Unavailable)?;
+        Ok((store, loaded))
+    }
+
+    /// Discards every record and the wall time, and opens the empty store. For
+    /// an explicit request only, never as a reaction to a failed `open`.
+    ///
+    /// It does not read the content, so the file may be damaged, too large, or
+    /// of another identity or version. It must still be a private file of ours.
+    /// After an error the old content may remain: call this again.
+    pub(super) fn reset(dir: OwnedFd, identity: &Identity) -> Result<Self, Error> {
+        let mut store = Self::claim(dir, identity)?;
+        open_file(&store.directory, store.owner)?;
+        store.clear_temporary()?;
+        // Replacing is safer than removing. A second attempt to remove finds
+        // nothing to do, and cannot show that the first one became durable.
+        store.save(&[], 0)?;
+        Ok(store)
+    }
+
+    /// Whether `dir` is the directory that this store holds. Open the path
+    /// again and pass the result, to learn whether it was replaced.
+    pub(super) fn is_directory(&self, dir: &OwnedFd) -> Result<bool, Error> {
+        let stat = |fd: &OwnedFd| step(Step::StatDirectory, || fstat(fd));
+        let held = stat(&self.directory).map_err(Error::Unavailable)?;
+        let other = stat(dir).map_err(Error::Unavailable)?;
+        Ok((held.st_dev, held.st_ino) == (other.st_dev, other.st_ino))
+    }
+
+    /// Checks and locks the directory, and touches nothing in it.
+    fn claim(dir: OwnedFd, identity: &Identity) -> Result<Self, Error> {
         if !valid_origin(&identity.origin) {
             return Err(Error::InvalidIdentity);
         }
@@ -254,29 +308,13 @@ impl Store {
             Errno::EWOULDBLOCK => Error::InUse,
             other => Error::Unavailable(other),
         })?;
-
-        let loaded = match read_file(&directory, owner)? {
-            Some(bytes) => decode(&bytes, identity)?,
-            None => Loaded {
-                records: Vec::new(),
-                wall_high_water: 0,
-            },
-        };
-        let mut store = Self {
+        Ok(Self {
             directory,
             owner,
             identity: identity.clone(),
-            wall_high_water: loaded.wall_high_water,
+            wall_high_water: 0,
             settled: false,
-        };
-        store.remove_temporary().map_err(|error| match error {
-            Errno::EEXIST => Error::UnsafeFile,
-            other => Error::Unavailable(other),
-        })?;
-        // An earlier process may have renamed the file and then stopped, or
-        // failed, before its directory sync.
-        store.sync_directory().map_err(Error::Unavailable)?;
-        Ok((store, loaded))
+        })
     }
 
     /// Replaces the stored content. The stored wall time is the highest one
@@ -314,7 +352,9 @@ impl Store {
             let _ = self.remove_temporary();
             return Err(error);
         }
-        self.sync_directory()
+        self.sync_directory()?;
+        self.settled = true;
+        Ok(())
     }
 
     fn write_temporary(&self, bytes: &[u8]) -> nix::Result<()> {
@@ -341,10 +381,15 @@ impl Store {
         step(Step::SyncTemporary, || fsync(&file))
     }
 
-    fn sync_directory(&mut self) -> nix::Result<()> {
-        step(Step::SyncDirectory, || fsync(&*self.directory))?;
-        self.settled = true;
-        Ok(())
+    fn sync_directory(&self) -> nix::Result<()> {
+        step(Step::SyncDirectory, || fsync(&*self.directory))
+    }
+
+    fn clear_temporary(&self) -> Result<(), Error> {
+        self.remove_temporary().map_err(|error| match error {
+            Errno::EEXIST => Error::UnsafeFile,
+            other => Error::Unavailable(other),
+        })
     }
 
     /// Removes a temporary file of ours. Anything else under that name stays,
@@ -382,7 +427,8 @@ fn is_private(stat: &FileStat, kind: SFlag, mode: u32, owner: u32) -> bool {
         && stat.st_uid == owner
 }
 
-fn read_file(directory: &OwnedFd, owner: u32) -> Result<Option<Zeroizing<Vec<u8>>>, Error> {
+/// The stored file, if there is one, once it is known to be private and ours.
+fn open_file(directory: &OwnedFd, owner: u32) -> Result<Option<OwnedFd>, Error> {
     let file = match step(Step::OpenFile, || {
         // Nonblocking, so that a FIFO is refused instead of waited for.
         let flags = OFlag::O_RDONLY
@@ -402,6 +448,13 @@ fn read_file(directory: &OwnedFd, owner: u32) -> Result<Option<Zeroizing<Vec<u8>
     if !is_private(&stat, SFlag::S_IFREG, 0o600, owner) || stat.st_nlink != 1 {
         return Err(Error::UnsafeFile);
     }
+    Ok(Some(file))
+}
+
+fn read_file(directory: &OwnedFd, owner: u32) -> Result<Option<Zeroizing<Vec<u8>>>, Error> {
+    let Some(file) = open_file(directory, owner)? else {
+        return Ok(None);
+    };
     // One byte more than allowed shows a file that is too large.
     let mut bytes = Zeroizing::new(vec![0_u8; MAX_FILE + 1]);
     let mut length = 0;

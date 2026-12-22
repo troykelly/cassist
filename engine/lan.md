@@ -18,6 +18,16 @@ The handler must derive target, source and graph references from authoritative e
 
 The [local transport](lan-service.md) provides an explicitly configured HTTPS listener for pairing and capability reads. Still required before exposing the full API: authenticated local operator administration/handoff, session/output/graph handler integration (including ACL derivation, atomic commit, and normal write idempotency), protected client credential storage, and an explicit persistent-state, rotation and restart design if credentials are to survive a restart. In-memory restart intentionally invalidates every grant, receipt and controller. Validate against real clients (TLS, reconnect, no opt-out traffic) before claiming v1 conformance.
 
+## Stored controller records
+
+`lan::persist` (Linux only) can keep controller records in one private directory. Nothing calls it yet, so a restart still discards all state as described above. When it is used, these limits apply:
+
+- The file's checksum detects damage, not tampering. Whoever can write the file can also write a matching checksum.
+- The store cannot tell that an older copy was restored. Restoring one can bring back a revoked controller until its original expiry.
+- Stop the player before restoring a copy. A running player does not read the file again, and its next save overwrites it.
+- Do not replace the directory while the player runs. Saves then go to the old directory, not to the one that the path names now. The store can check whether a newly opened directory is still the one it holds, but the caller must ask.
+- A damaged file, or one for another identity or version, is an error and is left unchanged. A separate, explicit reset discards all records and the stored wall-clock high-water mark. It is never automatic, and refuses a file that is not a private file of the player's own user.
+
 ## Bounds and dependencies
 
 The engine has separate bounds of 64 pending grants, 64 unexpired recovery records, 256 consumed markers and 256 active controllers. Capacity failures never consume a grant, evict a usable receipt, or extend any deadline. Revoked recovery entries remain reserved until their original expiry but their key is erased immediately. Each paired controller has one ACL moved from its grant, not duplicated in a receipt: up to 64 target IDs, 64 source IDs, 16 graph IDs and 16 editable graph IDs of up to 64 bytes each. At peak 320 ACLs, that's at most 3.125 MiB of identifier bytes plus approximately 800 KiB of 64-bit string descriptors, excluding allocator overhead and the bounded record tables. Session shares are independently bounded by controller capacity. Digest lookup hashes the one incoming credential and scans at most 256 fixed-size bearer digests; no allocation per auth read. Recovery adds HMAC, two digests and bounded lookups. There is no per-frame work and no wire traffic in this module. These are design bounds, not physical Pi performance evidence.

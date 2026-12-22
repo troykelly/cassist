@@ -333,7 +333,7 @@ fn the_largest_content_fits_without_growing_a_buffer() {
 
 #[test]
 fn every_fault_while_saving_leaves_old_or_new_and_reports_the_truth() {
-    for seeded in [true, false] {
+    for (seeded, settled) in [(true, true), (true, false), (false, false)] {
         let before = if seeded { old() } else { content(&[], 0) };
         let new = content(&[1, 2, 3], 20);
         let later = content(&[2, 5], 30);
@@ -345,6 +345,9 @@ fn every_fault_while_saving_leaves_old_or_new_and_reports_the_truth() {
                 Directory::new()
             };
             let (mut store, _) = directory.open().unwrap();
+            if settled {
+                save(&mut store, &before).unwrap();
+            }
             directory.put(TEMPORARY, b"stale");
             fault::start(plan, SHORT);
             let result = save(&mut store, &new);
@@ -367,7 +370,7 @@ fn every_fault_while_saving_leaves_old_or_new_and_reports_the_truth() {
                 for retry in [false, true] {
                     let (directory, mut store, result, trace) =
                         attempt(Some((At::Call(index), fault)));
-                    let case = format!("{seeded} {:?} {fault:?} {retry}", call.step);
+                    let case = format!("{seeded} {settled} {:?} {fault:?} {retry}", call.step);
                     let renamed = trace
                         .iter()
                         .any(|call| call.step == Step::Rename && call.done);
@@ -386,7 +389,7 @@ fn every_fault_while_saving_leaves_old_or_new_and_reports_the_truth() {
                             // "Old" is a promise, so the name never changed.
                             assert!(durable == Durable::Unknown || !renamed, "{case}");
                             // "Unknown" is given only where it is needed.
-                            assert_eq!(durable == Durable::Unknown, tried, "{case}");
+                            assert_eq!(durable == Durable::Unknown, tried || !settled, "{case}");
                         }
                         (_, result) => panic!("{case}: {result:?}"),
                     }
@@ -456,6 +459,8 @@ fn the_result_stays_unknown_until_the_directory_is_synced() {
         result
     };
     let io = Cause::Io(Errno::EIO);
+    // No save opens the stored file, so this plan never strikes.
+    assert_eq!(save_with(Step::OpenFile, &[1]), Ok(()));
     assert_eq!(
         save_with(Step::CreateTemporary, &[2]),
         failed(io, Durable::Old)
@@ -469,7 +474,6 @@ fn the_result_stays_unknown_until_the_directory_is_synced() {
         save_with(Step::CreateTemporary, &[4]),
         failed(io, Durable::Unknown)
     );
-    // No save opens the stored file, so this plan never strikes.
     assert_eq!(save_with(Step::OpenFile, &[5]), Ok(()));
     assert_eq!(
         save_with(Step::CreateTemporary, &[6]),
@@ -477,6 +481,152 @@ fn the_result_stays_unknown_until_the_directory_is_synced() {
     );
     drop(store);
     assert_eq!(directory.loaded(), content(&[5], 10));
+}
+
+#[test]
+fn opening_does_not_settle_what_an_earlier_store_left_unknown() {
+    let fail_at = |store: &mut Store, step, numbers: &[u8]| {
+        let plan = (At::First(step), Fault::Fail(Errno::EIO));
+        fault::start(Some(plan), usize::MAX);
+        let result = save(store, &content(numbers, 10));
+        fault::finish();
+        result
+    };
+    let unknown = failed(Cause::Io(Errno::EIO), Durable::Unknown);
+    for directory in [Directory::seeded(), Directory::new()] {
+        let (mut store, _) = directory.open().unwrap();
+        assert_eq!(fail_at(&mut store, Step::SyncDirectory, &[2]), unknown);
+        drop(store);
+
+        // The sync in `open` succeeds, but proves nothing about the last one.
+        let (mut store, loaded) = directory.open().unwrap();
+        assert_eq!(loaded, content(&[2], 10));
+        assert_eq!(fail_at(&mut store, Step::CreateTemporary, &[3]), unknown);
+        assert_eq!(
+            store.save(&[], MAX_WIRE_INTEGER + 1),
+            failed(Cause::Invalid, Durable::Unknown)
+        );
+        save(&mut store, &loaded).unwrap();
+        assert_eq!(
+            fail_at(&mut store, Step::CreateTemporary, &[3]),
+            failed(Cause::Io(Errno::EIO), Durable::Old)
+        );
+    }
+}
+
+#[test]
+fn a_reset_empties_any_file_that_is_ours() {
+    let other = Identity {
+        pin: [8; 32],
+        ..identity()
+    };
+    let foreign = encode(&other, &old().records, 10).unwrap().to_vec();
+    for (name, bytes) in [
+        ("missing", None),
+        ("intact", Some(GOLDEN.as_bytes().to_vec())),
+        ("damaged", Some(b"{".to_vec())),
+        ("oversized", Some(vec![b' '; MAX_FILE + 1])),
+        ("later version", Some(br#"{"version":2}"#.to_vec())),
+        ("other identity", Some(foreign)),
+    ] {
+        let directory = Directory::new();
+        if let Some(bytes) = bytes {
+            directory.put(FILE, &bytes);
+        }
+        directory.put(TEMPORARY, b"stale");
+        let mut store = Store::reset(directory.descriptor(), &identity()).unwrap();
+        assert_eq!(directory.open().unwrap_err(), Error::InUse, "{name}");
+        assert_eq!(directory.names(), [FILE], "{name}");
+        assert_eq!(
+            store.save(&[], MAX_WIRE_INTEGER + 1),
+            failed(Cause::Invalid, Durable::Old),
+            "{name}"
+        );
+        drop(store);
+
+        // The wall time starts again too.
+        let (mut store, loaded) = directory.open().unwrap();
+        assert_eq!(loaded, content(&[], 0), "{name}");
+        save(&mut store, &content(&[2], 5)).unwrap();
+        drop(store);
+        assert_eq!(directory.loaded(), content(&[2], 5), "{name}");
+    }
+}
+
+#[test]
+fn every_fault_in_a_reset_leaves_old_or_empty_and_can_be_retried() {
+    let attempt = |plan| {
+        let directory = Directory::seeded();
+        directory.put(TEMPORARY, b"stale");
+        fault::start(plan, SHORT);
+        let result = Store::reset(directory.descriptor(), &identity()).map(drop);
+        (directory, result, fault::finish())
+    };
+    let (_, result, calls) = attempt(None);
+    assert_eq!(result, Ok(()));
+    for step in STEPS {
+        let used = calls.iter().any(|call| call.step == step);
+        assert_eq!(used, step != Step::ReadFile, "{step:?}");
+    }
+
+    for (index, call) in calls.iter().enumerate() {
+        for fault in FAULTS {
+            let (directory, result, trace) = attempt(Some((At::Call(index), fault)));
+            let case = format!("{index} {:?} {fault:?}", call.step);
+            let renamed = trace
+                .iter()
+                .any(|call| call.step == Step::Rename && call.done);
+            match (fault, result) {
+                (Fault::Interrupt, result) => assert_eq!(result, Ok(()), "{case}"),
+                (Fault::DieBefore | Fault::DieAfter, _) => {}
+                (Fault::Fail(error) | Fault::FailAfter(error), Err(Error::Unavailable(found))) => {
+                    assert_eq!(found, error, "{case}");
+                    assert!(!renamed, "{case}");
+                }
+                (Fault::Fail(error) | Fault::FailAfter(error), result) => {
+                    assert_eq!(
+                        result,
+                        failed(Cause::from(error), Durable::Unknown),
+                        "{case}"
+                    );
+                }
+            }
+            let expected = if renamed { content(&[], 0) } else { old() };
+            assert_eq!(directory.loaded(), expected, "{case}");
+            drop(Store::reset(directory.descriptor(), &identity()).unwrap());
+            assert_eq!(directory.loaded(), content(&[], 0), "{case}");
+            assert_eq!(directory.names(), [FILE], "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_replaced_directory_can_be_noticed() {
+    let directory = Directory::seeded();
+    let elsewhere = Directory::new();
+    let (mut store, _) = directory.open().unwrap();
+    assert_eq!(store.is_directory(&directory.descriptor()), Ok(true));
+    assert_eq!(store.is_directory(&elsewhere.descriptor()), Ok(false));
+
+    let moved = elsewhere.path("moved");
+    fs::rename(&directory.0, &moved).unwrap();
+    fs::create_dir(&directory.0).unwrap();
+    directory.mode(0o700);
+    assert_eq!(store.is_directory(&directory.descriptor()), Ok(false));
+    // Saves still go to the directory that the store holds.
+    save(&mut store, &content(&[2], 20)).unwrap();
+    assert!(directory.names().is_empty());
+    let held: OwnedFd = File::open(&moved).unwrap().into();
+    assert_eq!(store.is_directory(&held), Ok(true));
+    drop(store);
+    assert_eq!(Store::open(held, &identity()).unwrap().1, content(&[2], 20));
+
+    let (store, _) = directory.open().unwrap();
+    let plan = (At::First(Step::StatDirectory), Fault::Fail(Errno::EIO));
+    fault::start(Some(plan), usize::MAX);
+    let result = store.is_directory(&elsewhere.descriptor());
+    fault::finish();
+    assert_eq!(result, Err(Error::Unavailable(Errno::EIO)));
 }
 
 #[test]
@@ -644,6 +794,8 @@ fn an_unsafe_directory_is_refused() {
             Error::UnsafeDirectory,
             "{mode:o}"
         );
+        let reset = Store::reset(directory.descriptor(), &identity());
+        assert_eq!(reset.unwrap_err(), Error::UnsafeDirectory, "{mode:o}");
     }
     directory.mode(0o700);
     directory.set_mode(FILE, 0o700);
@@ -686,6 +838,8 @@ fn an_unsafe_file_is_refused_and_left_alone() {
         change(&directory);
         let names = directory.names();
         assert_eq!(directory.open().unwrap_err(), Error::UnsafeFile, "{name}");
+        let reset = Store::reset(directory.descriptor(), &identity());
+        assert_eq!(reset.unwrap_err(), Error::UnsafeFile, "{name}");
         assert_eq!(directory.names(), names, "{name}");
     }
 }
@@ -694,6 +848,7 @@ fn an_unsafe_file_is_refused_and_left_alone() {
 fn another_owner_is_refused() {
     let directory = Directory::seeded();
     let (mut store, _) = directory.open().unwrap();
+    save(&mut store, &old()).unwrap();
     let metadata = fs::metadata(&directory.0).unwrap();
     assert_eq!(store.owner, metadata.uid());
     assert_eq!(effective_owner(), Ok(metadata.uid()));
@@ -742,6 +897,7 @@ fn only_our_own_stale_temporary_file_is_removed() {
     for (name, place) in places {
         let directory = Directory::seeded();
         let (mut store, _) = directory.open().unwrap();
+        save(&mut store, &old()).unwrap();
         place(&directory);
         assert_eq!(
             save(&mut store, &content(&[2], 20)),
@@ -750,6 +906,8 @@ fn only_our_own_stale_temporary_file_is_removed() {
         );
         drop(store);
         assert_eq!(directory.open().unwrap_err(), Error::UnsafeFile, "{name}");
+        let reset = Store::reset(directory.descriptor(), &identity());
+        assert_eq!(reset.unwrap_err(), Error::UnsafeFile, "{name}");
         assert_eq!(directory.names(), [FILE, TEMPORARY], "{name}");
         assert_eq!(
             fs::read(directory.path(FILE)).unwrap(),
@@ -771,6 +929,8 @@ fn a_second_opener_is_told_that_the_store_is_in_use() {
         Store::open(duplicate, &identity()).unwrap_err(),
         Error::InUse
     );
+    let reset = Store::reset(directory.descriptor(), &identity());
+    assert_eq!(reset.unwrap_err(), Error::InUse);
     // The refused openers did not disturb the first one.
     save(&mut store, &content(&[2], 20)).unwrap();
     assert_eq!(directory.open().unwrap_err(), Error::InUse);
@@ -802,6 +962,7 @@ fn the_wall_high_water_never_decreases() {
 fn content_that_could_not_be_loaded_is_not_saved() {
     let directory = Directory::seeded();
     let (mut store, _) = directory.open().unwrap();
+    save(&mut store, &old()).unwrap();
     let many: Vec<_> = (0..=MAX_RECORDS)
         .map(|number| record(u8::try_from(number).unwrap()))
         .collect();
