@@ -43,13 +43,15 @@ EXCEPTION_KEYS = {'schema', 'machine', 'decision'}  # 'owner' is optional: the r
 SETTINGS = ('library', 'device', 'ffmpeg', 'aplay')
 COMMIT = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})\Z')
 KEEP = 3  # Active, rollback and one more.
-# 'pending' is None, a version entry or UNINSTALL. A new word there needs a higher
-# schema: older versions would call the record damaged, and they write UNINSTALL there.
-EMPTY = {'schema': 1, 'unit': None, 'unit_digest': None, 'command': None, 'active': None, 'previous': None,
+# 'pending' is None, a version entry or UNINSTALL. 'unit_digest' is None, a digest or
+# RESTART_DUE. A new field, or a new word in either, needs a higher schema: older
+# versions would misread the record, and they write UNINSTALL into 'pending'.
+# Schema 2 added RESTART_DUE. Schema 1 is still read, and becomes 2 when written.
+EMPTY = {'schema': 2, 'unit': None, 'unit_digest': None, 'command': None, 'active': None, 'previous': None,
          'pending': None}
-# The first commit whose tool can read a record with the 'command' field.
-RECORD_SINCE = 'fea4435cf206'
 UNINSTALL = 'uninstall'
+# In place of the unit's digest until a player started from that unit was healthy.
+RESTART_DUE = 'restart due'
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 # A build must not pick up compiler flags or wrappers from the caller's shell.
 BUILD_ENV = {'HOME', 'PATH', 'LANG', 'TMPDIR', 'USER', 'LOGNAME', 'RUSTUP_HOME',
@@ -572,7 +574,7 @@ class Installer:
             state = None
         if isinstance(state, dict):
             state = {'unit_digest': None, 'command': None, **state}  # Older installs did not record these.
-        if (not isinstance(state, dict) or set(state) != set(EMPTY) or state['schema'] != 1
+        if (not isinstance(state, dict) or set(state) != set(EMPTY) or state['schema'] not in (1, 2)
                 or not (state['unit_digest'] is None or isinstance(state['unit_digest'], str))
                 or not all(state[key] is None or valid_path(state[key]) for key in ('unit', 'command'))
                 or not all(state[key] is None or valid_entry(state[key]) for key in ('active', 'previous'))
@@ -590,7 +592,7 @@ class Installer:
         return state
 
     def save(self, **changes):
-        state = {**self.load(), 'unit': str(self.unit), **changes}
+        state = {**self.load(), 'schema': EMPTY['schema'], 'unit': str(self.unit), **changes}
         self.write(self.state_file, json.dumps(state, indent=1, sort_keys=True).encode() + b'\n')
         return state
 
@@ -862,14 +864,18 @@ class Installer:
                 found.setdefault(real(place), place)
         return list(found.values())
 
-    def require_unit_path(self):
-        """systemd must look where we write, or enabling and starting would go wrong."""
+    def unit_path(self):
+        """The folders where systemd looks for services, or [] if it does not say."""
         code, out, _ = self.run(['busctl', '--user', '--json=short', 'get-property', 'org.freedesktop.systemd1',
                                  '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager', 'UnitPath'], 10)
         try:
-            folders = [real(path) for path in json.loads(out)['data']] if code == 0 else []
+            return [real(path) for path in json.loads(out)['data']] if code == 0 else []
         except (ValueError, KeyError, TypeError):
-            folders = []
+            return []
+
+    def require_unit_path(self):
+        """systemd must look where we write, or enabling and starting would go wrong."""
+        folders = self.unit_path()
         if not folders:
             raise Refused('Your systemd user manager did not say (through busctl) where it looks for services.')
         if real(self.unit.parent) not in folders:
@@ -889,7 +895,8 @@ class Installer:
         removed = {name for name in relied_on if in_place(name, in_force.get(name), self.run_folder) is False}
         # Do not blame other files for what our own older service file lacks; status names that.
         missing = self.missing_protection()
-        if any('io_uring' in line for line in missing):
+        if (any('io_uring' in line for line in missing)
+                and not in_force.get('SystemCallFilter', '~').startswith('~')):
             removed.discard('SystemCallFilter')
         removed -= {line.partition('=')[0] for line in missing} - {'SystemCallFilter'}
         unsure = set()
@@ -1234,20 +1241,22 @@ class Installer:
                 raise Refused(f'You cannot write to {shown(str(folder))}, so nothing can be installed there, and the '
                               'service\'s protection could not be tested on it.')
         code, err = self.sandboxed(entry, '/bin/sh', '-c', *check_words(place, entry))
+        failed = 'The player could not run as a service here, so the new version was not installed: '
         if code in CHECK_FAILURES:
-            raise Refused(f'The player could not run as a service here, so nothing was changed: {self.explain(code)}.')
-        if code == 0:
-            code, err = self.sandboxed(entry, sys.executable, '-I', '-S', '-c', PROBE,
-                                       str(os.stat('/proc/self/ns/net').st_ino))
-            if code == 79:
-                raise Refused('The player could not run as a service here, so nothing was changed: '
-                              f'{self.explain(code)}.')
-            if code == 75:
-                raise Refused('systemd did not block io_uring for the service, so the player and ffmpeg could reach '
-                              'the network. Nothing was changed.')
+            raise Refused(f'{failed}{self.explain(code)}.')
         if code != 0:
-            self.say(f'The service\'s protection could not be fully tested first ({shown(err.strip()[:200]) or code}). '
-                     'Most of it is tested when it starts.')
+            self.say(f'The service\'s protection could not be tested first ({shown(err.strip()[:200]) or code}). It is '
+                     'tested when the player starts, except that nothing then tests whether io_uring is blocked.')
+            return
+        code, err = self.sandboxed(entry, sys.executable, '-I', '-S', '-c', PROBE,
+                                   str(os.stat('/proc/self/ns/net').st_ino))
+        if code == 79:
+            raise Refused(f'{failed}{self.explain(code)}.')
+        if code != 0:
+            raise Refused(('systemd did not block io_uring for the service, so the player and ffmpeg could reach other '
+                           'programs and the network.' if code == 75 else 'It could not be tested whether io_uring is '
+                           f'blocked for the service ({shown(err.strip()[:200]) or code}).')
+                          + ' The new version was not installed.')
 
     def sandboxed(self, entry, *words):
         # Here systemd takes paths as they are: %t works only in a unit file.
@@ -1508,8 +1517,9 @@ class Installer:
         self.refuse_hand_started()
         self.switch(entry['commit'])
         text = unit_text(self.current / BINARY, entry).encode()
+        # First, so that no failure can leave an older process running unnoticed.
+        self.save(unit_digest=RESTART_DUE)
         self.write(self.unit, text)
-        self.save(unit_digest=hashlib.sha256(text).hexdigest())
         self.manage('daemon-reload')
         self.guard()  # systemd must now have loaded this file, not another one.
         self.manage('enable', UNIT)
@@ -1549,6 +1559,36 @@ class Installer:
             return True
         return False if self.as_written(state['active']) else None
 
+    def started_before_a_change(self):
+        """Whether files that can change our service were added or removed after the player started.
+
+        It may then still run with protection that another file had weakened.
+        """
+        started = self.process_start(self.service().get('MainPID', '0'))
+        if started is None:
+            return False
+        for folder in self.unit_path():
+            if folder.name.startswith(('generator', 'transient')):
+                continue  # systemd rewrites these by itself.
+            places = [folder / f'{name}.d' for name in (UNIT, 'cassist-.service', 'service')]
+            if not folder.is_relative_to('/usr'):
+                places.append(folder)  # Changes when such a folder is removed.
+            for place in places:
+                try:
+                    if place.stat().st_mtime > started + 1:  # The start is only known to about 0.01 s.
+                        return True
+                except OSError:
+                    pass
+        return False
+
+    def process_start(self, pid):
+        """When a process started, on the clock that files use, or None."""
+        try:
+            ticks = int(Path(f'/proc/{int(pid)}/stat').read_text().rsplit(')', 1)[1].split()[19])
+        except (OSError, ValueError, IndexError):
+            return None
+        return time.time() - time.clock_gettime(time.CLOCK_BOOTTIME) + ticks / os.sysconf('SC_CLK_TCK')
+
     def missing_protection(self):
         """The protection lines that the installed service file does not have, from before they were added."""
         try:
@@ -1559,7 +1599,8 @@ class Installer:
 
     def applied(self, entry):
         """Whether everything already matches, so a repeat need not stop the music."""
-        return (self.as_written(entry) and self.service().get('NeedDaemonReload') == 'no'
+        return (self.as_written(entry) and self.load()['unit_digest'] != RESTART_DUE
+                and not self.started_before_a_change() and self.service().get('NeedDaemonReload') == 'no'
                 and self.systemctl('is-enabled', UNIT)[0] == 0 and not self.healthy(entry, fresh=False))
 
     def remove_service(self):
@@ -1789,7 +1830,8 @@ class Installer:
             raise Failed(self.damaged(state))
         self.apply(active)
         reason = self.healthy(active)
-        self.save(active=active, previous=state['previous'], pending=None)
+        self.save(active=active, previous=state['previous'], pending=None,
+                  unit_digest=RESTART_DUE if reason else digest(self.unit))
         if reason:
             return False, f'Version {active["commit"][:12]} was put back, but {reason}.'
         return True, f'Version {active["commit"][:12]} was put back and is healthy.'
@@ -1852,14 +1894,14 @@ class Installer:
             reason = self.healthy(target)
             if reason:
                 raise Failed(f'Version {target["commit"][:12]} did not start properly: {reason}.')
-            self.save(active=target, pending=None,
+            self.save(active=target, pending=None, unit_digest=digest(self.unit),
                       previous=before['previous'] if old in (None, target) else old)
         except BaseException as error:
             with shielded():
                 self.say('The change did not finish. Putting things back.')
                 try:
                     if old == target and isinstance(error, Failed):
-                        self.save(pending=before['pending'])  # Keep the digest of the file written since.
+                        self.save(pending=before['pending'])  # A restart stays due.
                         outcome = 'It was already the active version, so there was nothing to put back.'
                     else:
                         outcome = self.restore(before)[1]
@@ -1999,9 +2041,8 @@ class Installer:
             raise Refused('There is no earlier version to go back to.')
         if not self.intact(target['commit']):
             raise Refused(f'The earlier version {target["commit"][:12]} is missing or damaged. '
-                          f'To use it, check out that commit and run install. If that commit is from before '
-                          f'{RECORD_SINCE}, its tool cannot read this install, so run uninstall from this checkout '
-                          'first.')
+                          'To use it, check out that commit and run install. A tool older than this one cannot '
+                          'manage this install, so run uninstall from this checkout first.')
         self.preflight(target)
         with self.locked():
             self.guard()
@@ -2011,8 +2052,8 @@ class Installer:
             self.say(f'Went back to version {target["commit"][:12]}. '
                      + ('Run rollback again to undo this.' if self.usable(state['active']) else
                         'The version it replaced is damaged, so rollback cannot undo this.')
-                     + ' Keep using the tool from this checkout or a newer one: commits from before '
-                     f'{RECORD_SINCE} cannot manage this install.')
+                     + ' Keep using the tool from this checkout or a newer one: older ones cannot manage this '
+                     'install.')
             changed, _ = self.drop_ins()
             if changed:
                 self.say(changed)
@@ -2088,7 +2129,14 @@ class Installer:
                 problems.append(changed)
             elif changed:
                 self.say(changed)
-            changed = None if state['pending'] else self.changed(state)
+            due = state['unit_digest'] == RESTART_DUE and not state['pending']
+            changed = False if due else None if state['pending'] else self.changed(state)
+            if due:
+                problems.append('The last start of the player was not confirmed, so it may still run with older '
+                                'settings or protection. Run install again.')
+            elif self.started_before_a_change():
+                self.say('Service files were added or removed after the player started, so it may still run with other '
+                         'settings or protection. Run install again to restart it if they were about this player.')
             if changed:
                 problems.append('The service file or version link was changed since it was installed. '
                                 'Run install again to repair it.')

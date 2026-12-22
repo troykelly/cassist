@@ -319,6 +319,9 @@ class PrivateInstallTest(unittest.TestCase):
         tool.build_seconds = LIMIT * 2
         tool.cgroups, tool.cargo_config = self.state / 'cgroup', self.state / 'cargo-config'
         tool.machine_id, tool.mountinfo = self.state / 'machine-id', self.state / 'mountinfo'
+        # The stub's player started when the stub last wrote this file.
+        active = self.state / 'active'
+        tool.process_start = lambda _pid: active.stat().st_mtime if active.exists() else None
         tool.kernel, tool.cards = self.state / 'kernel', self.state / 'cards'
         tool.hidden_folders = (self.world / 'hidden',)  # The tests themselves live in /tmp.
         tool.meminfo, tool.build_disk = self.state / 'meminfo', 0  # Ignore this machine's own room.
@@ -859,7 +862,7 @@ class PrivateInstallTest(unittest.TestCase):
         self.upgrade_to('two')
         self.save_world('two versions')
         active = self.record()['active']
-        for change in ({'future': None}, {'schema': 2}, {'active': {**active, 'future': 'x'}},
+        for change in ({'future': None}, {'schema': 3}, {'active': {**active, 'future': 'x'}},
                        {'pending': {**active, 'future': 'x'}}):
             self.load_world('two versions')
             self.edit_record(**change)
@@ -876,7 +879,7 @@ class PrivateInstallTest(unittest.TestCase):
         self.load_world('two versions')
         for schema in (0, True, '2', None):  # Not a newer version, just wrong.
             self.edit_record(schema=schema)
-            if schema is not True:  # Equal to 1, as before.
+            if schema is not True:  # Equal to 1.
                 self.refuse('is damaged', lambda: self.installer().status())
 
     NEWER = {'future': {'ratio': 'R', 'name': 'é'}}
@@ -1038,14 +1041,28 @@ class PrivateInstallTest(unittest.TestCase):
         self.upgrade_to('two')
         tool = self.installer()
         tool.rollback()
-        text = '\n'.join(tool.output)
-        self.assertIn(f'commits from before {private_install.RECORD_SINCE} cannot manage this install', text)
+        self.assertIn('older ones cannot manage this install', '\n'.join(tool.output))
         (self.root / 'versions' / self.commits['two'] / 'cassist-engine').unlink()
         problem, = self.refuse('check out that commit', lambda: self.installer().rollback())
-        self.assertIn(f'from before {private_install.RECORD_SINCE}, its tool cannot read this install, so run '
-                      'uninstall from this checkout first', problem)
-        guide = Path(private_install.__file__).parents[2] / 'docs/private-install.md'
-        self.assertIn(private_install.RECORD_SINCE, guide.read_text())
+        self.assertIn('run uninstall from this checkout first', problem)
+
+    def test_a_record_of_the_first_schema_is_read_and_renewed(self):
+        self.install()
+        self.upgrade_to('two')
+        self.assertEqual(self.record()['schema'], 2)  # So that older tools say that it is newer.
+        self.edit_record(schema=1)
+        self.save_world('first schema')
+        for name, active, previous in (('install', 'two', 'one'), ('rollback', 'one', 'two')):
+            self.load_world('first schema')
+            self.assertTrue(self.installer().status())
+            self.assertEqual(self.record()['schema'], 1)
+            (self.state / 'active').unlink()  # So that install has something to do.
+            self.commands()[name]()
+            self.assertEqual(self.record()['schema'], 2)
+            self.assert_running(active, previous)
+        self.load_world('first schema')
+        self.installer().uninstall()
+        self.assert_removed()
 
     def test_an_install_with_another_home_moves_the_command(self):
         self.install()
@@ -2103,6 +2120,61 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertIn(line, self.unit.read_text().splitlines())
         self.assert_running('two', 'one')
 
+    def test_a_player_from_before_a_failed_restart_is_noticed(self):
+        with self.without_io_uring_line():
+            self.install()
+        self.save_world('old process')
+        for verb in ('daemon-reload', 'enable', 'restart'):
+            self.load_world('old process')
+            pid = (self.state / 'pid').read_text()
+            (self.state / f'fail-{verb}').touch()
+            with self.subTest(verb):
+                with self.assertRaises(Failed):
+                    self.install()
+                (self.state / f'fail-{verb}').unlink()
+                self.assertEqual((self.state / 'pid').read_text(), pid)  # The old process still runs.
+                self.assertIn('may still run with older settings or protection', self.status_output())
+                self.assertNotIn('Nothing to do', '\n'.join(self.install().output))
+                self.assertNotEqual((self.state / 'pid').read_text(), pid)
+                self.assert_running('one')
+
+    def test_a_player_started_before_files_changed_is_restarted(self):
+        self.install()
+        pid = (self.state / 'pid').read_text()
+        later = (self.state / 'active').stat().st_mtime + 100
+        extra = self.unit.with_name(f'{UNIT}.d')
+        extra.mkdir()
+        for place in (extra, self.unit.parent):
+            os.utime(self.unit.parent, (1, 1))
+            os.utime(extra, (1, 1))
+            self.assertIn('Nothing to do', '\n'.join(self.install().output))
+            os.utime(place, (later, later))
+            with self.subTest(place):
+                self.assertIn('after the player started', '\n'.join(self.healthy_output()))
+                self.assertNotIn('Nothing to do', '\n'.join(self.install().output))
+                self.assertNotEqual((self.state / 'pid').read_text(), pid)
+                pid = (self.state / 'pid').read_text()
+
+    def test_the_start_of_a_process_is_on_the_clock_of_files(self):
+        marker = self.world / 'marker'
+        with subprocess.Popen(['sleep', '60'], env=self.env) as child:
+            try:
+                marker.touch()
+                started = Installer(self.checkout, env=self.env).process_start(str(child.pid))
+            finally:
+                child.kill()
+        self.assertLess(abs(marker.stat().st_mtime - started), 5)
+        for pid in ('0', '', 'x'):
+            self.assertIsNone(Installer(self.checkout, env=self.env).process_start(pid))
+
+    def test_a_filter_that_is_gone_is_reported_for_an_older_install(self):
+        with self.without_io_uring_line():
+            self.install()
+        (self.state / 'drop-ins').write_text('/nonexistent/x.conf')
+        for value in ('~', '~io_uring_setup'):
+            self.in_force(SystemCallFilter=value)
+            self.assertIn('remove protection that this service needs (SystemCallFilter)', self.status_output())
+
     def test_the_filter_lines_are_in_the_order_that_denies(self):
         self.install()
         lines = [line for line in self.unit.read_text().splitlines() if line.startswith('SystemCallFilter')]
@@ -2342,14 +2414,15 @@ class PrivateInstallTest(unittest.TestCase):
             (self.state / f'{name}-exit').unlink()
         self.assertFalse((self.state / 'cargo').exists())
         self.assert_running('one')
-        for name in ('rehearsal', 'probe'):
-            (self.state / f'{name}-exit').write_text('1')  # For example, too old for one of the options.
-            self.assertIn('could not be fully tested first', '\n'.join(self.install().output))
-            (self.state / f'{name}-exit').unlink()
+        (self.state / 'probe-exit').write_text('1')
+        self.refuse('could not be tested whether io_uring is blocked', lambda: self.upgrade_to('two'))
+        (self.state / 'probe-exit').unlink()
+        (self.state / 'rehearsal-exit').write_text('1')  # For example, too old for one of the options.
+        self.assertIn('nothing then tests whether io_uring is blocked', '\n'.join(self.upgrade_to('two').output))
 
     def test_a_blocked_first_install_leaves_nothing(self):
         (self.state / 'rehearsal-exit').write_text('217')
-        self.refuse('nothing was changed', self.install)
+        self.refuse('new version was not installed', self.install)
         self.assert_removed()
 
     def limit_namespaces(self, name, value):
@@ -2388,7 +2461,7 @@ class PrivateInstallTest(unittest.TestCase):
             for code in private_install.CHECK_FAILURES:
                 (self.state / 'rehearsal-exit').write_text(str(code))
                 with self.subTest(limit=limit, code=code):
-                    problem, = self.refuse('so nothing was changed', self.install)
+                    problem, = self.refuse('so the new version was not installed', self.install)
                     self.assertNotIn('{', problem)
                     named = limit and code in private_install.NEED_NAMESPACES
                     for _, _, text in limits:

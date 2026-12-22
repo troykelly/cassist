@@ -125,8 +125,9 @@ back, and the new build is removed. A failed first install removes the service.
 
 Before `install` or `upgrade` changes anything, short-lived services with the same
 protection run the check below and try io_uring, which must be blocked. A machine
-that fails is refused. Where systemd cannot run that test, the tool says so, and
-the check waits until the player starts. The tool also warns if
+that fails is refused, also if only io_uring could not be tested. Where systemd
+cannot run such a service at all, the tool says so, and the check waits until the
+player starts, but nothing then tests io_uring. The tool also warns if
 less than 2 GB of disk space or 1 GB of memory and swap is free. Those limits
 are guesses: no build on a small machine has been measured.
 
@@ -157,10 +158,10 @@ run `install` from this checkout or a newer one, which replaces it and needs the
 owner's exception, or run `uninstall`.
 
 Always manage an install with the tool from the checkout that made it, or a newer
-one. Commits from before `fea4435cf206` cannot manage an install made since: they
-call its record damaged. To go back to one of them, first run `uninstall` with the
-newer tool: uninstalling with an older one may leave things behind. The current
-tool says so when a newer version wrote the record.
+one. An older tool cannot manage it: depending on its age, it says that a newer
+version wrote the record, or calls the record damaged. To go back to an older
+checkout's tool, first run `uninstall` with the newer one: uninstalling with an
+older one may leave things behind.
 
 If the install record is damaged or missing, run `uninstall`. If the service file
 proves that the data folder is its own, it removes the install as usual. If not,
@@ -248,7 +249,15 @@ If the sound server itself is restarted, restart the player too: it still sees t
 old socket.
 
 An install from before a protection was added gets it at the next `install`,
-`upgrade` or `rollback` with the current tool, and `status` says so until then.
+`upgrade` or `rollback` with the current tool, and `status` says so until then. An
+older checkout's tool, used on an install that the current tool has not touched
+yet, does not add it, and its `rollback` writes the service file without it. Once
+the current tool has changed the install, older tools refuse to.
+
+If a restart fails, an older player may still be running without newer protection.
+The tool records that a restart is due before it changes the service, and `status`
+fails until a new start has proved healthy. `status` also says when service files
+changed after the player started, and `install` then restarts it.
 
 ### Sharing the sound card
 
