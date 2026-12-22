@@ -20,7 +20,7 @@ fn job(id: u32, deadline: Instant, stage: Stage<'static>) -> Job<'static> {
         deadline,
         number: u64::from(id),
         stage,
-        memory: None,
+        _memory: None,
     }
 }
 

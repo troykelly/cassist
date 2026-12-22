@@ -213,7 +213,7 @@ pub(in crate::lan_service) struct Job<'a> {
     pub(in crate::lan_service) number: u64,
     pub(in crate::lan_service) stage: Stage<'a>,
     /// Kept as long as the request is in progress.
-    pub(in crate::lan_service) memory: Option<Reservation>,
+    pub(in crate::lan_service) _memory: Option<Reservation>,
 }
 
 impl Job<'_> {

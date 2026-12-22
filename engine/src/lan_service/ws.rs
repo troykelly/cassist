@@ -1839,7 +1839,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
             deadline,
             number: 0,
             stage: Stage::Base(Box::pin(work)),
-            memory,
+            _memory: memory,
         };
         self.flight.put(Place::Other, job);
         Ok(())
@@ -1870,7 +1870,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
                     deadline,
                     number: 0,
                     stage: Stage::Reading(self.player.watch()),
-                    memory,
+                    _memory: memory,
                 };
                 self.flight.put(Place::Other, job);
                 Ok(())
@@ -1901,7 +1901,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
             deadline,
             number,
             stage: Stage::Reading(self.player.browse(body, call)),
-            memory,
+            _memory: memory,
         };
         self.flight.put(Place::Browse, job);
         Ok(())
@@ -1920,7 +1920,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
                 deadline,
                 number,
                 stage: Stage::Waiting(command),
-                memory: None,
+                _memory: None,
             };
             self.flight.put(place, job);
             self.hand_over_stops().await?;
@@ -1958,7 +1958,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
             deadline,
             number,
             stage,
-            memory,
+            _memory: memory,
         };
         if kind != flight::Kind::Play {
             let job = job(Stage::Waiting(self.player.command(kind, body)));
