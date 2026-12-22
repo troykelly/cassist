@@ -200,11 +200,13 @@ system image, or worktree files.
 ## LAN listener under systemd
 
 The [hosted listener check](../.github/workflows/lan-listener.yml) runs the installer's
-own service file in the systemd user manager of two Ubuntu runners (24.04 and 26.04). A small program lies where the installer puts the player, so its findings come
-from the running main process, not only from the check at the start. The test covers:
+own service file in the systemd user manager of two Ubuntu runners (24.04 and 26.04).
+A small program lies where the installer puts the player, so its findings come from
+the running main process, not only from the check at the start. The test covers:
 
-- the protection: a network of its own with nothing in it, and no way to other programs' sockets, terminals
-  or shared memory, or to write to the home, install or music folder;
+- the protection: a network of its own with nothing in it, and no way to other
+  programs' sockets, terminals or shared memory, or to write to the home, install or
+  music folder;
 - a TCP listener that systemd passes to the service, and a start without one;
 - stopping, crashing, and a start that must fail because a protection is missing.
 
