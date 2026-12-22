@@ -6,10 +6,11 @@
 //! position reported here is what was *rendered*: up to about a third of a
 //! second of it can still be queued in the output pipe, `aplay` and ALSA.
 
-use std::{fs::File, path::PathBuf};
+use std::{fs::File, path::PathBuf, sync::Arc};
 
 mod linux;
 mod process;
+mod queue;
 #[cfg(test)]
 mod tests;
 
@@ -42,6 +43,20 @@ pub(super) struct Track {
     pub(super) label: String,
 }
 
+/// Names of the files to play in order, at least one. They are opened only when
+/// needed, so any of them may have changed or gone by then.
+pub(super) struct Folder {
+    /// From the library root, without a final slash.
+    pub(super) path: String,
+    pub(super) names: Vec<String>,
+    /// The directory holds more than was read into `names`.
+    pub(super) truncated: bool,
+}
+
+/// Opens one track by its path from the library root, checking it again. Runs
+/// on a thread of its own, because storage may never answer.
+pub(super) type Opener = Arc<dyn Fn(&str) -> Result<Track, &'static str> + Send + Sync>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum State {
     Stopped,
@@ -57,6 +72,20 @@ pub(super) struct Status {
     /// Content rendered so far, not content heard.
     pub(super) rendered_position_ms: u64,
     pub(super) error: Option<&'static str>,
+    /// Only for a folder. Kept if it fails, like `track`.
+    pub(super) queue: Option<QueueStatus>,
+    /// Tracks of the folder that could not be played when last tried. Kept
+    /// after the folder ends, until the next `play` or `stop`.
+    pub(super) skipped: usize,
+    pub(super) last_skipped: Option<(String, &'static str)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct QueueStatus {
+    /// Counted from 1.
+    pub(super) position: usize,
+    pub(super) length: usize,
+    pub(super) truncated: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +99,8 @@ pub(super) enum Error {
     DecoderFailed,
     OutputUnavailable,
     OutputFailed,
+    /// A track of a folder could not be opened, for this reason.
+    Library(&'static str),
     Internal,
 }
 
@@ -85,6 +116,7 @@ impl Error {
             Self::DecoderFailed => "decoder_failed",
             Self::OutputUnavailable => "output_unavailable",
             Self::OutputFailed => "output_failed",
+            Self::Library(category) => category,
             Self::Internal => "internal",
         }
     }

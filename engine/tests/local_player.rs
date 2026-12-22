@@ -646,6 +646,119 @@ fn ends_and_fails_tracks() {
 }
 
 #[test]
+fn plays_a_folder_in_natural_order() {
+    let fixture = Fixture::started();
+    for (name, text) in [
+        ("album/10.flac", "24000"),
+        ("album/2.MP3", "30000"),
+        ("album/1.wav", LONG),
+        ("album/cover.txt", LONG),
+        ("album/bonus/0.flac", LONG),
+    ] {
+        fixture.track(name, text);
+    }
+    symlink("1.wav", fixture.path("library").join("album/0.flac")).unwrap();
+    fixture.refuse(&["next"], "not_active");
+    fixture.refuse(&["previous"], "not_active");
+
+    fixture.accept(&["play", "album/"]);
+    fixture.wait_for_signal();
+    let mut status = fixture.status();
+    status["renderedPositionMs"] = json!(0);
+    assert_eq!(
+        status,
+        json!({
+            "state": "playing",
+            "track": "album/1.wav",
+            "renderedPositionMs": 0,
+            "error": null,
+            "presentation": "unknown",
+            "queuePosition": 1,
+            "queueLength": 3,
+        })
+    );
+
+    // A folder without music is refused, and changes nothing.
+    fs::create_dir(fixture.path("library/empty")).unwrap();
+    fixture.refuse(&["play", "empty"], "nothing_playable");
+    fixture.refuse(&["play", "missing"], "not_found");
+    assert_eq!(fixture.status()["queueLength"], 3);
+
+    // 6,000 seconds is the end of the first track. The rest plays by itself.
+    fixture.accept(&["seek", "5999000"]);
+    fixture.wait("end of folder", |fixture| fixture.status() == stopped());
+    assert!(fixture.children_gone());
+    let runs = fixture.runs(0);
+    assert_eq!(runs.len(), 4, "{runs:?}");
+    assert_eq!(runs[0].start, 0);
+    let end: u64 = LONG.parse().unwrap();
+    assert_eq!(runs[1..], [end - 48_000..end, 0..30_000, 0..24_000]);
+    assert_eq!(fixture.lines("aplay.log").len(), 1);
+
+    fixture.accept(&["play", "album"]);
+    fixture.accept(&["next"]);
+    fixture.accept(&["previous"]);
+    fixture.accept(&["stop"]);
+    assert_eq!(fixture.status(), stopped());
+    assert!(fixture.children_gone());
+}
+
+#[test]
+fn skips_files_that_change_before_their_turn() {
+    let fixture = Fixture::started();
+    for index in [1, 2, 3, 5] {
+        fixture.track(&format!("album/{index}.flac"), LONG);
+    }
+    fixture.track("album/4.flac", "24000");
+    let outside = fixture.path("outside.flac");
+    fs::write(&outside, LONG).unwrap();
+    fixture.accept(&["play", "album"]);
+    fixture.wait_for_signal();
+
+    let album = fixture.path("library/album");
+    fs::remove_file(album.join("2.flac")).unwrap();
+    for name in ["3.flac", "5.flac"] {
+        fs::remove_file(album.join(name)).unwrap();
+    }
+    symlink(&outside, album.join("3.flac")).unwrap();
+    mkfifo(&album.join("5.flac"), Mode::S_IRWXU).unwrap();
+    fixture.accept(&["next"]);
+    fixture.wait("end of folder", |fixture| {
+        fixture.status()["state"] == "stopped"
+    });
+    let runs = fixture.runs(0);
+    assert_eq!((runs.len(), &runs[1]), (2, &(0..24_000)), "{runs:?}");
+    assert_eq!(fixture.lines("ffmpeg.log").len(), 2);
+
+    // The note outlasts the folder, until the next `play` or `stop`.
+    let mut expected = stopped();
+    expected["skippedTracks"] = json!(3);
+    expected["lastSkipped"] = json!({
+        "track": "album/5.flac",
+        "error": "not_a_regular_file",
+    });
+    assert_eq!(fixture.status(), expected);
+    fixture.accept(&["stop"]);
+    assert_eq!(fixture.status(), stopped());
+}
+
+#[test]
+fn reports_a_truncated_folder() {
+    let fixture = Fixture::started();
+    for index in 0..1_025 {
+        fixture.track(&format!("album/{index}.wav"), LONG);
+    }
+    assert_eq!(
+        fixture.client(&["play", "album"]),
+        (true, String::new(), "list_truncated\n".to_owned())
+    );
+    let status = fixture.status();
+    assert_eq!(status["track"], "album/0.wav");
+    assert_eq!(status["queueLength"], 1_024);
+    assert_eq!(status["queueTruncated"], true);
+}
+
+#[test]
 fn refuses_files_outside_the_library() {
     let fixture = Fixture::started();
     fixture.play_long_track();
@@ -733,6 +846,8 @@ fn refuses_bad_requests_without_disturbing_playback() {
         &["pause", "now"],
         &["play"],
         &["play", "a.flac", "b.flac"],
+        &["next", "2"],
+        &["previous", "1"],
         &["erase"],
         &["serve"],
         &["serve", "--library", "relative"],

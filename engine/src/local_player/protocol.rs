@@ -29,6 +29,8 @@ pub(super) enum Request {
     Pause {},
     Resume {},
     Stop {},
+    Next {},
+    Previous {},
     Status {},
     Seek { milliseconds: u64 },
 }
@@ -40,6 +42,7 @@ pub(super) struct Response {
     pub(super) error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) status: Option<StatusReport>,
+    /// For `play`, holds no entries: it only reports what a queue left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) listing: Option<Listing>,
 }
@@ -53,6 +56,26 @@ pub(super) struct StatusReport {
     pub(super) error: Option<String>,
     /// What a listener hears is not measured.
     pub(super) presentation: String,
+    /// Position from 1 in the folder being played. Absent for a single file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) queue_position: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) queue_length: Option<usize>,
+    /// Present, and true, if the folder holds more than the queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) queue_truncated: Option<bool>,
+    /// Present if any track of the folder could not be played.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) skipped_tracks: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) last_skipped: Option<Skipped>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Skipped {
+    pub(super) track: String,
+    pub(super) error: String,
 }
 
 /// Finds the private socket directory, creating it only for the server.

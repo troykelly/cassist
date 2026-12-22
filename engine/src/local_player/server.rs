@@ -2,11 +2,11 @@
 //! Same-user control server on a private Unix socket. It never uses a network.
 
 use super::{
-    audio::{Error, Player, State},
-    library::Library,
+    audio::{Error, Opener, Player, State},
+    library::{Library, Selection},
     protocol::{
-        current_user, socket_directory, Request, Response, StatusReport, COMMAND_LIMIT, IO_LIMIT,
-        MAX_REQUEST, SOCKET,
+        current_user, socket_directory, Request, Response, Skipped, StatusReport, COMMAND_LIMIT,
+        IO_LIMIT, MAX_REQUEST, SOCKET,
     },
     ServeOptions,
 };
@@ -35,7 +35,7 @@ const MAX_CONNECTIONS: usize = 8;
 const LIBRARY_CALLS: usize = 4;
 
 struct Shared {
-    library: Library,
+    library: Arc<Library>,
     library_calls: Arc<Semaphore>,
     /// Empty once shutdown has begun.
     player: Mutex<Option<Player>>,
@@ -79,7 +79,9 @@ async fn serve(
     // exit status of every child.
     let _child = handler(SignalKind::child())?;
 
-    let start = spawn_blocking(move || Player::start(options.audio));
+    let library = Arc::new(library);
+    let opener = opener(&library);
+    let start = spawn_blocking(move || Player::start(options.audio, opener));
     let player = timeout(COMMAND_LIMIT, start)
         .await
         .map_err(|_| "timed_out")?
@@ -114,6 +116,12 @@ async fn serve(
         Ok(Ok(())) => result,
         _ => Err("shutdown_incomplete"),
     }
+}
+
+/// Opens each track of a folder when the player reaches it.
+fn opener(library: &Arc<Library>) -> Opener {
+    let library = Arc::clone(library);
+    Arc::new(move |path: &str| library.track(path))
 }
 
 fn lock_player(shared: &Shared) -> std::sync::MutexGuard<'_, Option<Player>> {
@@ -253,9 +261,18 @@ async fn execute(
             });
         }
         Request::Play { path } => {
-            // If this wait is given up, the track is dropped, not played late.
-            let track = library_call(shared, move |library| library.track(&path)).await?;
-            return player_call(shared, permit, |player| accepted(player.play(track))).await;
+            // If this wait is given up, the choice is dropped, not played late.
+            let selection = library_call(shared, move |library| library.select(&path)).await?;
+            return player_call(shared, permit, |player| match selection {
+                Selection::Track(track) => accepted(player.play(track)),
+                Selection::Folder(folder, listing) => {
+                    accepted(player.play_folder(folder)).map(|response| Response {
+                        listing,
+                        ..response
+                    })
+                }
+            })
+            .await;
         }
         Request::Seek { milliseconds } => {
             return player_call(shared, permit, move |player| {
@@ -266,6 +283,8 @@ async fn execute(
         Request::Pause {} => |player: &Player| accepted(player.pause()),
         Request::Resume {} => |player: &Player| accepted(player.resume()),
         Request::Stop {} => |player: &Player| accepted(player.stop()),
+        Request::Next {} => |player: &Player| accepted(player.next()),
+        Request::Previous {} => |player: &Player| accepted(player.previous()),
         Request::Status {} => |player: &Player| {
             Ok(Response {
                 status: Some(report(player)),
@@ -331,6 +350,16 @@ fn report(player: &Player) -> StatusReport {
         rendered_position_ms: status.rendered_position_ms,
         error: status.error.map(str::to_owned),
         presentation: "unknown".to_owned(),
+        queue_position: status.queue.map(|queue| queue.position),
+        queue_length: status.queue.map(|queue| queue.length),
+        queue_truncated: status
+            .queue
+            .and_then(|queue| queue.truncated.then_some(true)),
+        skipped_tracks: Some(status.skipped).filter(|skipped| *skipped > 0),
+        last_skipped: status.last_skipped.map(|(track, error)| Skipped {
+            track,
+            error: error.to_owned(),
+        }),
     }
 }
 
@@ -358,16 +387,20 @@ mod tests {
     #[test]
     fn hung_storage_leaves_the_player_controllable() {
         let scratch = Scratch::new();
+        let library = Arc::new(Library::open(&scratch.0).unwrap());
         let shared = Arc::new(Shared {
-            library: Library::open(&scratch.0).unwrap(),
+            library: Arc::clone(&library),
             library_calls: Arc::new(Semaphore::new(LIBRARY_CALLS)),
             // Never started: no request here reaches `play`.
             player: Mutex::new(Some(
-                Player::start(Config {
-                    ffmpeg: "/nonexistent".into(),
-                    aplay: "/nonexistent".into(),
-                    device: "none".into(),
-                })
+                Player::start(
+                    Config {
+                        ffmpeg: "/nonexistent".into(),
+                        aplay: "/nonexistent".into(),
+                        device: "none".into(),
+                    },
+                    opener(&library),
+                )
                 .unwrap(),
             )),
             user: current_user().unwrap(),

@@ -18,6 +18,9 @@ Then control it from another shell as the same user:
 cassist-engine player list                  # the library root
 cassist-engine player list albums/first     # one directory
 cassist-engine player play albums/first/01.flac
+cassist-engine player play albums/first     # the files in one folder, in order
+cassist-engine player next
+cassist-engine player previous
 cassist-engine player pause
 cassist-engine player resume
 cassist-engine player seek 90000            # milliseconds from the start
@@ -39,6 +42,15 @@ non-zero and prints one short error category, such as `not_found`,
 | `renderedPositionMs` | Position in the audio the engine has rendered |
 | `error` | Error category, or null |
 | `presentation` | Always `unknown` |
+| `queuePosition` | Place of `track` in the folder being played, from 1 |
+| `queueLength` | Number of files in that folder's queue |
+| `queueTruncated` | `true` if the folder holds more than the queue |
+| `skippedTracks` | Number of files in the folder that could not be played |
+| `lastSkipped` | The latest of them: its `track` and `error` |
+
+The last five are absent when they do not apply. The queue fields are absent for a
+single file. After a folder ends, the two skip fields stay until the next `play` or
+`stop`.
 
 `list` prints one sorted entry per line, relative to the library root, with `/`
 after directories. It shows directories and `flac`, `mp3`, `m4a`, `aac` and `wav`
@@ -48,6 +60,45 @@ standard error. When the first limit applies, the entries shown are an arbitrary
 part of the directory. Entries whose names are not UTF-8, or contain control or
 text-direction characters, are not shown or playable. Standard error reports
 their count as `unsupported_names`.
+
+## Folders
+
+`play` with a folder plays its playable files in order and then stops. It does not
+enter folders inside it. Numbers in names sort by value, so `2` comes before `10`,
+and letters sort without regard to case. `list` keeps its plain byte order. Tags and
+disc numbers are not read. A queue has the same limits as `list`: 16,384 entries
+examined and 1,024 files. `play` prints `list_truncated` and `unsupported_names` on
+standard error when they apply. A folder without playable files is refused with
+`nothing_playable`.
+
+The names are read once, by `play`. Each file is opened, with every check repeated,
+only when its turn comes or shortly before, so files may change until then.
+
+- `next` starts the next file. On the last file, or a single file, it ends playback.
+- `previous` restarts the file if more than 3 seconds of it have been rendered.
+  Otherwise it starts the file before. On the first file, or a single file, it
+  always restarts.
+- Both discard audio already queued for the device, by starting the output again.
+  Both keep a paused player paused, at the start of the chosen file.
+- `pause`, `resume` and `seek` act on the current file. A seek past its end moves on
+  to the next file. `stop` clears the queue.
+- With nothing playing, `next` and `previous` are refused with `not_active`.
+
+A file that cannot be opened or decoded is skipped and noted in `status`. If it fails
+part of the way through, the part before is heard. After `previous`, bad files are
+passed towards the start; if none plays, the search turns round. If no file in the
+folder can be played, the state becomes `failed` with the last error. A lost output,
+a missing program, or storage that does not answer for 15 seconds ends the queue as
+`failed` instead of skipping through it.
+
+One output program runs from file to file. No decoded frame is dropped or repeated
+between files, and the next decoder starts once the current one has finished
+decoding, usually a fraction of a second before its audio is needed. If the next
+file is not ready in time, silence fills the gap. This is **not** a promise of
+gapless playback: MP3 and AAC files can carry encoder padding, and it is heard
+wherever `ffmpeg` does not remove it.
+
+## Formats
 
 The first audio stream in a file is played. Its codec must be listed here for the
 file's extension:
@@ -129,6 +180,14 @@ the [broadcast architecture](architecture.md).
 The engine gains no codec or ALSA dependency, and neither program is bundled or
 distributed. Decoder faults stay in a separate process. The cost is extra
 processes, and the installed `ffmpeg` must include decoders for the codecs above.
+
+**The folder queue is private to this player.** The [v1 API](../api/v1/README.md)
+has no autonomous queue advance. That rule is unchanged: it governs sessions that
+controllers share over the network, where a queue that moved by itself would race
+with their conditional commands. Here one user on one machine asks one process to
+play a folder. The queue is a list of names in memory, has no entry IDs or revisions,
+is not stored, and is not visible to any v1 session. It must not become a way around
+the v1 contract.
 
 **The CLI is outside the app WSS rule.** The [app transport decision](ws-routing.md)
 governs how apps choose between verified local WSS and the remote path. This CLI is

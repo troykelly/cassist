@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Read-only access confined to one library directory opened at startup.
 
-use super::audio::{Format, Track};
+use super::audio::{Folder, Format, Track};
 use nix::{
     errno::Errno,
     fcntl::{openat2, OFlag, OpenHow, ResolveFlag},
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    cmp::Ordering,
     fs::File,
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::Path,
@@ -15,7 +16,7 @@ use std::{
 
 /// Entries examined per request, whether or not they are playable.
 const MAX_SCANNED: usize = 16_384;
-/// Entries returned per request.
+/// Entries returned per request, and the most tracks in one queue.
 const MAX_LISTED: usize = 1_024;
 
 pub(super) struct Library {
@@ -42,6 +43,14 @@ pub(super) struct Listing {
     pub(super) unsupported_names: usize,
 }
 
+/// What `play` was asked for.
+pub(super) enum Selection {
+    Track(Track),
+    /// With a listing that has no entries if the folder holds more than the
+    /// queue, or names that cannot be shown.
+    Folder(Folder, Option<Listing>),
+}
+
 impl Library {
     pub(super) fn open(root: &Path) -> Result<Self, &'static str> {
         std::fs::OpenOptions::new()
@@ -56,18 +65,50 @@ impl Library {
             .map_err(|_| "library_unavailable")
     }
 
+    /// Finds a file or a folder to play. The files in a folder are not opened.
+    pub(super) fn select(&self, path: &str) -> Result<Selection, &'static str> {
+        check_path(path)?;
+        let format = format_of(path);
+        let folder = if let Some(format) = format {
+            let file = self.open_beneath(path, OFlag::O_NOCTTY)?;
+            if !file.metadata().map_err(|_| "library_io")?.is_dir() {
+                return regular(file, format, path).map(Selection::Track);
+            }
+            file
+        } else {
+            self.open_raw(path, OFlag::O_DIRECTORY)
+                .map_err(|error| match error {
+                    Errno::ENOTDIR => "unsupported_type",
+                    error => category(error),
+                })?
+        };
+        let mut listing = scan(&folder, false)?;
+        listing
+            .entries
+            .sort_unstable_by(|left, right| natural_order(&left.name, &right.name));
+        listing.limit();
+        let names: Vec<_> = listing.entries.drain(..).map(|entry| entry.name).collect();
+        if names.is_empty() {
+            // A folder named like a file, with no music in it.
+            return Err(if format.is_some() {
+                "not_a_regular_file"
+            } else {
+                "nothing_playable"
+            });
+        }
+        let folder = Folder {
+            path: path.trim_end_matches('/').to_owned(),
+            names,
+            truncated: listing.truncated,
+        };
+        let partial = listing.truncated || listing.unsupported_names > 0;
+        Ok(Selection::Folder(folder, partial.then_some(listing)))
+    }
+
     pub(super) fn track(&self, path: &str) -> Result<Track, &'static str> {
         check_path(path)?;
         let format = format_of(path).ok_or("unsupported_type")?;
-        let file = self.open_beneath(path, OFlag::O_NOCTTY)?;
-        if !file.metadata().map_err(|_| "library_io")?.is_file() {
-            return Err("not_a_regular_file");
-        }
-        Ok(Track {
-            file,
-            format,
-            label: path.to_owned(),
-        })
+        regular(self.open_beneath(path, OFlag::O_NOCTTY)?, format, path)
     }
 
     pub(super) fn list(&self, path: Option<&str>) -> Result<Listing, &'static str> {
@@ -75,50 +116,19 @@ impl Library {
             check_path(path)?;
         }
         let directory = self.open_beneath(path.unwrap_or("."), OFlag::O_DIRECTORY)?;
-        // Read the directory already opened above, never its name again.
-        let reader = std::fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))
-            .map_err(|_| "library_io")?;
-        let mut listing = Listing {
-            entries: Vec::new(),
-            truncated: false,
-            unsupported_names: 0,
-        };
-        for (scanned, entry) in reader.enumerate() {
-            if scanned == MAX_SCANNED {
-                listing.truncated = true;
-                break;
-            }
-            let entry = entry.map_err(|_| "library_io")?;
-            // This type does not follow symlinks, so they are left out here.
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if !kind.is_dir() && !kind.is_file() {
-                continue;
-            }
-            match entry.file_name().into_string() {
-                Ok(name) if displayable(&name) => {
-                    if kind.is_dir() || format_of(&name).is_some() {
-                        listing.entries.push(Entry {
-                            name,
-                            directory: kind.is_dir(),
-                        });
-                    }
-                }
-                _ => listing.unsupported_names += 1,
-            }
-        }
+        let mut listing = scan(&directory, true)?;
         listing
             .entries
             .sort_unstable_by(|left, right| left.name.cmp(&right.name));
-        if listing.entries.len() > MAX_LISTED {
-            listing.entries.truncate(MAX_LISTED);
-            listing.truncated = true;
-        }
+        listing.limit();
         Ok(listing)
     }
 
     fn open_beneath(&self, path: &str, extra: OFlag) -> Result<File, &'static str> {
+        self.open_raw(path, extra).map_err(category)
+    }
+
+    fn open_raw(&self, path: &str, extra: OFlag) -> Result<File, Errno> {
         #[cfg(test)]
         drop(self.hang.blocking_read());
         // Non-blocking so that opening a FIFO returns at once and can be refused.
@@ -129,16 +139,112 @@ impl Library {
                     | ResolveFlag::RESOLVE_NO_SYMLINKS
                     | ResolveFlag::RESOLVE_NO_MAGICLINKS,
             );
-        openat2(&self.root, path, how)
-            .map(File::from)
-            .map_err(|error| match error {
-                Errno::ENOENT | Errno::ENOTDIR => "not_found",
-                Errno::ELOOP | Errno::EXDEV => "path_refused",
-                Errno::EACCES | Errno::EPERM => "permission_denied",
-                Errno::ENXIO => "not_a_regular_file",
-                Errno::ENOSYS => "unsupported_kernel",
-                _ => "library_io",
-            })
+        openat2(&self.root, path, how).map(File::from)
+    }
+}
+
+fn regular(file: File, format: Format, path: &str) -> Result<Track, &'static str> {
+    if !file.metadata().map_err(|_| "library_io")?.is_file() {
+        return Err("not_a_regular_file");
+    }
+    Ok(Track {
+        file,
+        format,
+        label: path.to_owned(),
+    })
+}
+
+fn category(error: Errno) -> &'static str {
+    match error {
+        Errno::ENOENT | Errno::ENOTDIR => "not_found",
+        Errno::ELOOP | Errno::EXDEV => "path_refused",
+        Errno::EACCES | Errno::EPERM => "permission_denied",
+        Errno::ENXIO => "not_a_regular_file",
+        Errno::ENOSYS => "unsupported_kernel",
+        _ => "library_io",
+    }
+}
+
+/// Reads a directory already opened, never its name again. Leaves out what is
+/// neither playable nor, if they are wanted, a directory.
+fn scan(directory: &File, directories: bool) -> Result<Listing, &'static str> {
+    let reader = std::fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+        .map_err(|_| "library_io")?;
+    let mut listing = Listing {
+        entries: Vec::new(),
+        truncated: false,
+        unsupported_names: 0,
+    };
+    for (scanned, entry) in reader.enumerate() {
+        if scanned == MAX_SCANNED {
+            listing.truncated = true;
+            break;
+        }
+        let entry = entry.map_err(|_| "library_io")?;
+        // This type does not follow symlinks, so they are left out here.
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if !kind.is_dir() && !kind.is_file() {
+            continue;
+        }
+        match entry.file_name().into_string() {
+            Ok(name) if displayable(&name) => {
+                if kind.is_dir() && directories || kind.is_file() && format_of(&name).is_some() {
+                    listing.entries.push(Entry {
+                        name,
+                        directory: kind.is_dir(),
+                    });
+                }
+            }
+            _ => listing.unsupported_names += 1,
+        }
+    }
+    Ok(listing)
+}
+
+impl Listing {
+    /// Call after sorting, so that the first entries in order are kept.
+    fn limit(&mut self) {
+        if self.entries.len() > MAX_LISTED {
+            self.entries.truncate(MAX_LISTED);
+            self.truncated = true;
+        }
+    }
+}
+
+/// Compares names as people do: runs of ASCII digits by value, so `2` comes
+/// before `10`, and letters without regard to case. Names that differ only in
+/// case or leading zeros fall back to the order of their bytes.
+fn natural_order(left: &str, right: &str) -> Ordering {
+    let digits = |text: &str| {
+        text.bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count()
+    };
+    let (mut a, mut b) = (left, right);
+    loop {
+        let (a_digits, b_digits) = (digits(a), digits(b));
+        let (order, a_rest, b_rest) = if a_digits > 0 && b_digits > 0 {
+            let (a_number, a_rest) = a.split_at(a_digits);
+            let (b_number, b_rest) = b.split_at(b_digits);
+            let a_number = a_number.trim_start_matches('0');
+            let b_number = b_number.trim_start_matches('0');
+            // Any length of number, without overflow.
+            let order = (a_number.len(), a_number).cmp(&(b_number.len(), b_number));
+            (order, a_rest, b_rest)
+        } else {
+            let (mut a_rest, mut b_rest) = (a.chars(), b.chars());
+            let (Some(x), Some(y)) = (a_rest.next(), b_rest.next()) else {
+                return a.len().cmp(&b.len()).then_with(|| left.cmp(right));
+            };
+            let order = x.to_lowercase().cmp(y.to_lowercase());
+            (order, a_rest.as_str(), b_rest.as_str())
+        };
+        if order.is_ne() {
+            return order;
+        }
+        (a, b) = (a_rest, b_rest);
     }
 }
 
@@ -220,6 +326,38 @@ mod tests {
         let process = Library::open(Path::new("/proc/self")).unwrap();
         let magic = process.open_beneath("cwd", OFlag::empty()).map(drop);
         assert_eq!(magic, Err("path_refused"));
+    }
+
+    #[test]
+    fn a_folder_is_played_in_natural_order() {
+        let sorted = [
+            "",
+            "1",
+            "01 a",
+            "1 b",
+            "2",
+            "10",
+            "99999999999999999999999",
+            "100000000000000000000000",
+            "a",
+            "B",
+            "b",
+            "Track 2.flac",
+            "track 9.flac",
+            "Track 10.flac",
+            "track 10b.flac",
+            "\u{c9}t\u{e9} 2",
+            "\u{e9}t\u{e9} 10",
+        ];
+        for (at, left) in sorted.iter().enumerate() {
+            for (other, right) in sorted.iter().enumerate() {
+                assert_eq!(
+                    natural_order(left, right),
+                    at.cmp(&other),
+                    "{left:?} {right:?}"
+                );
+            }
+        }
     }
 
     #[test]

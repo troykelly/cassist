@@ -43,6 +43,8 @@ fn dispatch(mut args: impl Iterator<Item = OsString>) -> Result<(), Cow<'static,
         ("pause", None) => Request::Pause {},
         ("resume", None) => Request::Resume {},
         ("stop", None) => Request::Stop {},
+        ("next", None) => Request::Next {},
+        ("previous", None) => Request::Previous {},
         ("status", None) => Request::Status {},
         ("seek", Some(position)) => Request::Seek {
             milliseconds: position.parse().map_err(|_| USAGE)?,

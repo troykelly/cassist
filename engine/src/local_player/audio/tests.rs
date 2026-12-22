@@ -8,7 +8,10 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -21,7 +24,10 @@ use nix::{
     unistd::mkfifo,
 };
 
-use super::{linux::Timing, process::decoder_command, Config, Error, Format, Player, State, Track};
+use super::{
+    linux::Timing, process::decoder_command, Config, Error, Folder, Format, Opener, Player, State,
+    Track,
+};
 
 /// Only reached by a broken build; no test passes by waiting this long.
 const HANG: Duration = Duration::from_secs(30);
@@ -172,11 +178,20 @@ impl Rig {
     }
 
     fn player(&self, timing: Timing) -> Player {
-        Player::start_with(self.config("default"), timing).unwrap()
+        Player::start_with(self.config("default"), self.opener(), timing).unwrap()
     }
 
     fn track(&self, frames: u64) -> Track {
         let path = self.0.join("track");
+        Self::write_content(&path, frames);
+        Track {
+            file: File::open(path).unwrap(),
+            format: Format::Flac,
+            label: "synthetic".into(),
+        }
+    }
+
+    fn write_content(path: &Path, frames: u64) {
         let mut bytes = Vec::new();
         for frame in 0..frames {
             let left = (frame & 0x3fff) as f32 / 32_768.0;
@@ -184,11 +199,42 @@ impl Rig {
             bytes.extend(left.to_le_bytes());
             bytes.extend(right.to_le_bytes());
         }
-        fs::write(&path, bytes).unwrap();
-        Track {
-            file: File::open(path).unwrap(),
-            format: Format::Flac,
-            label: "synthetic".into(),
+        fs::write(path, bytes).unwrap();
+    }
+
+    /// Opens below the rig. The real one is tested with the whole server.
+    fn opener(&self) -> Opener {
+        let root = self.0.clone();
+        Arc::new(move |path: &str| -> Result<Track, &'static str> {
+            Ok(Track {
+                file: File::open(root.join(path)).map_err(|_| "not_found")?,
+                format: match path.rsplit('.').next() {
+                    Some("mp3") => Format::Mp3,
+                    Some("m4a") => Format::Mp4,
+                    Some("aac") => Format::Aac,
+                    Some("wav") => Format::Wav,
+                    _ => Format::Flac,
+                },
+                label: path.to_owned(),
+            })
+        })
+    }
+
+    /// One file for each length in frames. `Some(0)` has no audio, so it does
+    /// not decode; `None` is missing.
+    fn album(&self, lengths: &[Option<u64>]) -> Folder {
+        let path = self.0.join("album");
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path).unwrap();
+        for (index, length) in lengths.iter().enumerate() {
+            if let Some(frames) = length {
+                Self::write_content(&path.join(index.to_string()), *frames);
+            }
+        }
+        Folder {
+            path: "album".into(),
+            names: (0..lengths.len()).map(|index| index.to_string()).collect(),
+            truncated: false,
         }
     }
 
@@ -696,10 +742,10 @@ fn an_output_that_does_not_pace_is_not_fed_without_limit() {
 fn raw_devices_are_refused() {
     let rig = Rig::empty();
     for device in ["hw", "hw:0,0", "hw:CARD=Synthetic"] {
-        let refused = Player::start(rig.config(device)).err();
+        let refused = Player::start(rig.config(device), rig.opener()).err();
         assert_eq!(refused, Some(Error::UnsupportedDevice));
     }
-    assert!(Player::start(rig.config("plughw:0,0")).is_ok());
+    assert!(Player::start(rig.config("plughw:0,0"), rig.opener()).is_ok());
 }
 
 fn assert_recovers(rig: &Rig, player: &Player) {
@@ -776,6 +822,289 @@ fn commands_without_a_track_are_refused() {
     assert_eq!(player.status().state, State::Stopped);
 }
 
+/// Position in the queue, its length, and the track shown.
+#[track_caller]
+fn assert_at(player: &Player, position: usize, length: usize) {
+    let status = player.status();
+    let queue = status.queue.unwrap();
+    assert_eq!((queue.position, queue.length), (position, length));
+    assert_eq!(status.track, Some(format!("album/{}", position - 1)));
+}
+
+#[test]
+fn a_folder_plays_every_frame_in_order_through_one_output() {
+    // Part blocks, a track shorter than a block, and one beyond every buffer.
+    const LENGTHS: [u64; 5] = [30_001, 1, 700, 200_003, 1_024];
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    player.play_folder(rig.album(&LENGTHS.map(Some))).unwrap();
+    assert_eq!(player.status().state, State::Playing);
+    let heard = speaker.until(&player, State::Stopped);
+    assert_heard(&heard, LENGTHS.into_iter().flat_map(|end| 0..end), "folder");
+    assert_eq!(speaker.silent, 0);
+    assert_eq!(rig.started("outputs").len(), 1);
+    assert_eq!(rig.started("decoders").len(), LENGTHS.len());
+    let status = player.status();
+    assert_eq!((status.track, status.queue), (None, None));
+    assert_eq!((status.skipped, status.last_skipped), (0, None));
+    rig.assert_no_children();
+}
+
+#[test]
+fn next_and_previous_move_and_stop_at_the_ends() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    player.play_folder(rig.album(&[Some(480_000); 3])).unwrap();
+    speaker.expect(0..5_000);
+    assert_at(&player, 1, 3);
+    player.next().unwrap();
+    assert_at(&player, 2, 3);
+    speaker.seek(5_000, 0);
+    speaker.expect(1..5_000);
+    // Not yet three seconds in, whatever is buffered.
+    player.previous().unwrap();
+    assert_at(&player, 1, 3);
+    speaker.seek(5_000, 0);
+    speaker.expect(1..5_000);
+    // There is nothing before the first track.
+    player.previous().unwrap();
+    assert_at(&player, 1, 3);
+    speaker.seek(5_000, 0);
+    speaker.expect(1..5_000);
+
+    player.next().unwrap();
+    speaker.seek(5_000, 0);
+    speaker.expect(1..150_000);
+    player.previous().unwrap();
+    assert_at(&player, 2, 3);
+    speaker.seek(150_000, 0);
+    assert_eq!((rig.alive("decoders"), rig.alive("outputs")), (1, 1));
+
+    player.next().unwrap();
+    assert_at(&player, 3, 3);
+    player.next().unwrap();
+    let status = player.status();
+    assert_eq!((status.state, status.track), (State::Stopped, None));
+    assert_eq!(status.queue, None);
+    rig.assert_no_children();
+    assert_eq!(player.next(), Err(Error::NotActive));
+    assert_eq!(player.previous(), Err(Error::NotActive));
+}
+
+#[test]
+fn a_single_track_restarts_or_ends() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(480_000)).unwrap();
+    speaker.expect(0..5_000);
+    player.previous().unwrap();
+    speaker.seek(5_000, 0);
+    assert_eq!(player.status().queue, None);
+    player.next().unwrap();
+    assert_eq!(player.status().state, State::Stopped);
+    rig.assert_no_children();
+}
+
+#[test]
+fn moving_while_paused_stays_paused_at_the_start() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    player.play_folder(rig.album(&[Some(480_000); 3])).unwrap();
+    speaker.expect(0..5_000);
+    player.pause().unwrap();
+    speaker.silence(5_000);
+    for (forwards, position) in [(true, 2), (true, 3), (false, 2)] {
+        if forwards {
+            player.next().unwrap();
+        } else {
+            player.previous().unwrap();
+        }
+        assert_at(&player, position, 3);
+        let status = player.status();
+        assert_eq!(status.state, State::Paused);
+        assert_eq!(status.rendered_position_ms, 0);
+        // Nothing of any track is heard.
+        assert_eq!(speaker.silence(0), 0);
+        assert_at(&player, position, 3);
+    }
+    // The track is open but not begun. It still accepts a position.
+    player.seek(2_000).unwrap();
+    assert_eq!(player.status().rendered_position_ms, 2_000);
+    player.resume().unwrap();
+    speaker.expect(96_000..150_000);
+    assert_at(&player, 2, 3);
+}
+
+#[test]
+fn a_seek_near_the_end_still_moves_on() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    for (position_ms, rest) in [(9_900, 475_200..480_000), (60_000, 0..0)] {
+        let mut speaker = Speaker::open(&rig);
+        let album = rig.album(&[Some(480_000), Some(30_000)]);
+        player.play_folder(album).unwrap();
+        speaker.expect(0..1_000);
+        player.seek(position_ms).unwrap();
+        let heard = speaker.until(&player, State::Stopped);
+        // What was already on its way when the seek came, then the rest.
+        let expected: Vec<_> = rest.chain(0..30_000).collect();
+        let before = heard.len() - expected.len();
+        assert_heard(&heard[..before], 1_000..1_000 + before as u64, "before");
+        assert_heard(&heard[before..], expected, "after");
+        rig.assert_no_children();
+    }
+}
+
+#[test]
+fn bad_tracks_are_skipped_and_reported() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    let album = rig.album(&[Some(0), Some(20_000), Some(0), None, Some(30_000), None]);
+    player.play_folder(album).unwrap();
+    let heard = speaker.until(&player, State::Stopped);
+    assert_heard(&heard, (0..20_000).chain(0..30_000), "skipping");
+    assert_eq!(speaker.silent, 0);
+    let status = player.status();
+    assert_eq!((status.error, status.skipped), (None, 4));
+    let last = Some(("album/5".to_owned(), "not_found"));
+    assert_eq!(status.last_skipped, last);
+    rig.assert_no_children();
+    player.stop().unwrap();
+    assert_eq!(player.status().skipped, 0);
+
+    // Going back passes a bad track as well.
+    let mut speaker = Speaker::open(&rig);
+    let album = rig.album(&[Some(480_000), Some(0), Some(480_000)]);
+    player.play_folder(album).unwrap();
+    speaker.expect(0..5_000);
+    player.next().unwrap();
+    speaker.seek(5_000, 0);
+    speaker.expect(1..5_000);
+    assert_at(&player, 3, 3);
+    player.previous().unwrap();
+    speaker.seek(5_000, 0);
+    assert_at(&player, 1, 3);
+}
+
+#[test]
+fn a_folder_of_bad_tracks_fails_after_trying_each_once() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    for (lengths, decoders, error) in [
+        (&[Some(0), None, Some(0)][..], 2, "decoder_failed"),
+        (&[None, Some(0), None][..], 1, "not_found"),
+    ] {
+        let _ = fs::remove_file(rig.0.join("decoders"));
+        let mut speaker = Speaker::open(&rig);
+        player.play_folder(rig.album(lengths)).unwrap();
+        let heard = speaker.until(&player, State::Failed);
+        assert_heard(&heard, 0..0, "all bad");
+        let status = player.status();
+        assert_eq!((status.error, status.skipped), (Some(error), 3));
+        assert_eq!(rig.started("decoders").len(), decoders);
+        rig.assert_no_children();
+        assert_eq!(player.next(), Err(Error::NotActive));
+        drop(speaker);
+        assert_recovers(&rig, &player);
+    }
+}
+
+#[test]
+fn a_lost_output_or_missing_tool_ends_the_queue() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    // Lost after 2,048 frames, with room for 4,096 more in its pipe.
+    rig.mode("output", "lost");
+    let mut speaker = Speaker::open(&rig);
+    player.play_folder(rig.album(&[Some(1_000); 20])).unwrap();
+    speaker.until(&player, State::Failed);
+    let status = player.status();
+    assert_eq!(status.error, Some(Error::OutputFailed.category()));
+    assert_eq!(status.skipped, 0);
+    assert!((2..20).contains(&status.queue.unwrap().position));
+    rig.assert_no_children();
+    drop(speaker);
+
+    rig.mode("output", "normal");
+    fs::remove_file(rig.0.join("ffmpeg")).unwrap();
+    let mut speaker = Speaker::open(&rig);
+    player.play_folder(rig.album(&[Some(1_000); 20])).unwrap();
+    speaker.until(&player, State::Failed);
+    let status = player.status();
+    assert_eq!(status.error, Some(Error::DecoderUnavailable.category()));
+    assert_eq!(status.skipped, 0);
+    assert_at(&player, 1, 20);
+    rig.assert_no_children();
+    drop(speaker);
+    rig.install("ffmpeg", FFMPEG);
+    assert_recovers(&rig, &player);
+}
+
+#[test]
+fn storage_that_hangs_between_tracks_ends_the_queue() {
+    let rig = Rig::new();
+    let released = Arc::new(AtomicBool::new(false));
+    let (open, gate) = (rig.opener(), Arc::clone(&released));
+    let opener: Opener = Arc::new(move |path: &str| {
+        while path == "album/1" && !gate.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        open(path)
+    });
+    let timing = Timing {
+        decoder_stall: Duration::from_secs(2),
+        ..EAGER
+    };
+    let player = Player::start_with(rig.config("default"), opener, timing).unwrap();
+    let mut speaker = Speaker::open(&rig);
+    player.play_folder(rig.album(&[Some(5_000); 3])).unwrap();
+    let heard = speaker.until(&player, State::Failed);
+    assert_heard(&heard, 0..5_000, "before the hang");
+    assert_eq!(player.status().error, Some("library_io"));
+    rig.assert_no_children();
+    drop(speaker);
+    // The late answer is not played.
+    assert_recovers(&rig, &player);
+    released.store(true, Ordering::Relaxed);
+    assert_recovers(&rig, &player);
+}
+
+#[test]
+fn rapid_moves_leave_one_track_playing() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    player.play_folder(rig.album(&[Some(480_000); 4])).unwrap();
+    for _ in 0..6 {
+        player.next().unwrap();
+        player.next().unwrap();
+        for _ in 0..3 {
+            player.previous().unwrap();
+        }
+    }
+    player.next().unwrap();
+    player.next().unwrap();
+    assert_at(&player, 3, 4);
+    // Earlier starts may be heard; only the last goes on beyond the buffers.
+    let mut next = 0;
+    while next < BEYOND_BUFFERS as u64 {
+        let frame = speaker.content();
+        assert!(frame == next || frame == 0, "{frame} after {next}");
+        next = frame + 1;
+    }
+    assert_at(&player, 3, 4);
+    assert_eq!((rig.alive("decoders"), rig.alive("outputs")), (1, 1));
+    player.stop().unwrap();
+    assert_eq!(player.status().queue, None);
+    rig.assert_no_children();
+    assert_eq!(player.next(), Err(Error::NotActive));
+}
+
 #[test]
 #[ignore = "needs /usr/bin/ffmpeg with FLAC, MP3, AAC and ALAC encoders"]
 fn real_ffmpeg_decodes_and_seeks_each_format() {
@@ -794,6 +1123,8 @@ fn real_ffmpeg_decodes_and_seeks_each_format() {
         .status()
         .unwrap();
     assert!(status.success());
+    fs::create_dir(rig.0.join("album")).unwrap();
+    let (mut names, mut expected) = (Vec::new(), Vec::new());
     for (name, codec, rate, format, extra) in [
         ("a.flac", "flac", "48000", Format::Flac, COVER),
         ("constant.mp3", "libmp3lame", "48000", Format::Mp3, COVER),
@@ -803,7 +1134,7 @@ fn real_ffmpeg_decodes_and_seeks_each_format() {
         ("a.aac", "aac", "48000", Format::Aac, PLAIN),
         ("a.wav", "pcm_s16le", "44100", Format::Wav, PLAIN),
     ] {
-        let path = rig.0.join(name);
+        let path = rig.0.join("album").join(name);
         let tone = format!("{TONE}{rate}");
         let status = Command::new(ffmpeg)
             .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
@@ -842,5 +1173,46 @@ fn real_ffmpeg_decodes_and_seeks_each_format() {
                 / 4_000.0;
             assert!(difference < 0.02, "{name} {position_ms}: {difference}");
         }
+        names.push(name.to_owned());
+        expected.extend(whole);
     }
+
+    // All of them as one folder: exactly what each decoder produced, in order.
+    rig.install("aplay", APLAY);
+    let config = Config {
+        ffmpeg: ffmpeg.into(),
+        ..rig.config("default")
+    };
+    let player = Player::start_with(config, rig.opener(), STEADY).unwrap();
+    let mut speaker = Speaker::open(&rig);
+    let path = "album".to_owned();
+    let folder = Folder {
+        path,
+        names,
+        truncated: false,
+    };
+    player.play_folder(folder).unwrap();
+    let mut heard = Vec::new();
+    let deadline = Instant::now() + HANG * 4;
+    loop {
+        let state = player.status().state;
+        while speaker.receive() {
+            heard.append(&mut speaker.bytes);
+        }
+        if state != State::Playing {
+            break;
+        }
+        assert!(Instant::now() < deadline, "folder did not end");
+        speaker.wait(5);
+    }
+    let status = player.status();
+    assert_eq!((status.state, status.skipped), (State::Stopped, 0));
+    let (frames, rest) = heard.as_chunks::<4>();
+    assert!(rest.is_empty());
+    assert_eq!(frames.len(), expected.len());
+    for (index, (frame, sample)) in frames.iter().zip(&expected).enumerate() {
+        let left = f32::from(i16::from_le_bytes([frame[0], frame[1]]));
+        assert!((left - sample * 32_768.0).abs() <= 1.0, "frame {index}");
+    }
+    assert_eq!(rig.started("outputs").len(), 1);
 }
