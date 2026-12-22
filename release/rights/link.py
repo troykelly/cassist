@@ -2,7 +2,7 @@
 """Run the existing CI release link once and inspect its private output."""
 
 import argparse
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 import hashlib
 import json
 import os
@@ -20,6 +20,7 @@ import time
 
 from release.rights.engine import RING, SOURCE, TARGETS
 from release.rights import _arm64_archive
+from release.rights.ha_client import ClientPreparationRefused, prepare
 
 CORE = "ring_core_0_17_14_"
 MAX_BINARY = _arm64_archive.MAX_BINARY
@@ -59,15 +60,16 @@ def receipt_stage(label):
 @contextmanager
 def private_build_directory(parent):
     directory = tempfile.mkdtemp(prefix="cassist-link-", dir=parent)
-    retain = False
     try:
         yield directory
     except CleanupUnconfirmed:
-        retain = True
-        raise
-    finally:
-        if not retain:
+        raise  # A live process may still use the directory.
+    except BaseException:
+        # Already refusing: a cleanup error must not replace the original cause.
+        with suppress(OSError):
             shutil.rmtree(directory)
+        raise
+    shutil.rmtree(directory)
 
 
 def require(ok):
@@ -614,7 +616,6 @@ def main():
                     ha_python = None
                     if args.native_ha_client:
                         stage = "private native synthetic client wheels"
-                        from release.rights.ha_client import prepare
                         client_dir = private / "ha-client"
                         client_dir.mkdir(mode=0o700)
                         ha_python, prepare_ms = prepare(client_dir)
@@ -652,6 +653,8 @@ def main():
         parser.exit(1, f"Post-link evidence refused for {target}: synthetic activation cleanup unconfirmed; runner disposal required\n")
     except ActivationReceiptRefused as exc:
         parser.exit(1, f"Post-link evidence refused for {target}: {exc}\n")
+    except ClientPreparationRefused as exc:
+        parser.exit(1, f"Post-link evidence refused for {target}: {stage}: {exc}\n")
     except (AttributeError, KeyError, TypeError, ValueError, OSError, struct.error, subprocess.SubprocessError):
         parser.exit(1, f"Post-link evidence refused for {target}: {stage}\n")
 
