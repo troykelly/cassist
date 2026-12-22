@@ -488,6 +488,12 @@ impl LocalService {
         release
     }
 
+    /// Each save stops once it has begun, until the result is dropped.
+    #[cfg(test)]
+    pub(crate) fn pause_saves(&self) -> mpsc::Sender<()> {
+        self.state.pairings.as_ref().unwrap().store.pause_saves()
+    }
+
     /// Makes the service end by itself, with an error, within about a second.
     #[cfg(test)]
     pub(crate) fn fail_soon(&self) {

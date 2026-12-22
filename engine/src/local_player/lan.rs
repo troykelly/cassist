@@ -9,12 +9,13 @@
 use super::{
     identity::{self, Folder},
     protocol::{LanAnswer, LanReport, PairCode, PairingEntry, RemovalSave, Response},
+    server::thread_builder,
     LanListener, LanOptions,
 };
 use crate::{
     lan::{
-        AccessList, ClockSample, GrantId, PairingError, Permission, RedeemError, GRANT_SECS,
-        MAX_PAIRINGS,
+        AccessList, ClockSample, GrantId, PairedController, PairingError, Permission, RedeemError,
+        GRANT_SECS, MAX_PAIRINGS,
     },
     lan_service::{
         LocalService, PairingHealth, PairingRevocation, PairingShutdownError, PairingStartError,
@@ -48,6 +49,9 @@ const LISTENER_FAILED: &str = "lan_listener_failed";
 const NOT_PROTECTED: &str = "lan_process_not_protected";
 const SERVICE_ENDED: &str = "lan_service_ended";
 const STORAGE_SLOW: &str = "lan_storage_slow";
+/// The system had no thread to spare, which can pass within moments.
+const NO_THREAD: &str = "lan_no_thread";
+const CLOCK_WRONG: &str = "identity_clock_wrong";
 const UNAVAILABLE: &str = "lan_unavailable";
 /// This version pairs nobody, as devices could not use the player.
 const NOT_OFFERED: &str = "lan_player_not_offered";
@@ -64,6 +68,8 @@ const FLUSH_WAIT: Duration = Duration::from_millis(500);
 const REMOVAL_WAIT: Duration = Duration::from_secs(5);
 /// A save that runs for this long means that the storage does not answer.
 const SLOW_SAVE: Duration = Duration::from_secs(3);
+/// Work that is only quick ends within this time.
+const SETTLE_WAIT: Duration = Duration::from_secs(1);
 /// 1 January 2026. A clock before this was never set.
 const EARLIEST_CLOCK: u64 = 1_767_225_600;
 
@@ -90,10 +96,28 @@ fn may_pass(category: &str) -> bool {
             | PORT_IN_USE
             | LISTENER_FAILED
             | SERVICE_ENDED
+            | NO_THREAD
+            // Many small computers have no battery for their clock. It is right
+            // once the time has come over the network, often after this start.
+            | CLOCK_WRONG
             | IDENTITY_IN_USE
             | STORE_IN_USE
     )
 }
+
+/// What this needs from the system, so that tests can replace it.
+#[derive(Clone, Copy)]
+struct System {
+    /// Keeps the key out of core dumps, and away from debuggers.
+    protect: fn() -> nix::Result<()>,
+    /// The clock, in Unix seconds. `None` if it is before 1970.
+    now: fn() -> Option<u64>,
+}
+
+const SYSTEM: System = System {
+    protect: || nix::sys::prctl::set_dumpable(false),
+    now: || ClockSample::now().ok().map(|now| now.unix_seconds),
+};
 
 enum Source {
     Address(SocketAddr),
@@ -154,8 +178,7 @@ pub(super) struct Lan {
     owner: u32,
     timing: Timing,
     began: Instant,
-    /// Keeps the key out of core dumps, and away from debuggers.
-    protect: fn() -> nix::Result<()>,
+    system: System,
     log: Log,
     /// The grant of the code that was issued last, however often the service
     /// starts.
@@ -268,10 +291,9 @@ impl Lan {
             (LanListener::Systemd, Ok(None)) => Source::Unusable("lan_listener_not_passed"),
             (LanListener::Systemd, Err(category)) => Source::Unusable(category),
         };
-        let protect = || nix::sys::prctl::set_dumpable(false);
         let log = Log::start(io::stderr());
         let state = options.state;
-        Arc::new(Self::with(source, state, owner, TIMING, protect, log))
+        Arc::new(Self::with(source, state, owner, TIMING, SYSTEM, log))
     }
 
     fn with(
@@ -279,7 +301,7 @@ impl Lan {
         state: PathBuf,
         owner: u32,
         timing: Timing,
-        protect: fn() -> nix::Result<()>,
+        system: System,
         log: Log,
     ) -> Self {
         Self {
@@ -288,7 +310,7 @@ impl Lan {
             owner,
             timing,
             began: Instant::now(),
-            protect,
+            system,
             log,
             latest_code: Mutex::default(),
             phase: Mutex::new(Phase::Starting),
@@ -329,7 +351,7 @@ impl Lan {
         if let Phase::Running(running) = phase {
             let log = self.log.clone();
             let ended = on_a_thread(move || running.shut_down(&log));
-            if timeout(limit, ended).await.is_err() {
+            if !matches!(timeout(limit, ended).await, Ok(Ok(()))) {
                 self.log.say("pairing_save_unconfirmed");
             }
         }
@@ -357,23 +379,25 @@ impl Lan {
             ask.send(give).map_err(|_| gone())?;
             given.recv().map_err(|_| gone())?
         };
-        let (state, owner, protect) = (self.state.clone(), self.owner, self.protect);
+        let (state, owner, system) = (self.state.clone(), self.owner, self.system);
         let log = self.log.clone();
         // PLAYER LINK: `run` gets the only one, and lends it to each start here.
         let mut started = pin!(on_a_thread(move || {
-            protect().map_err(|_| NOT_PROTECTED)?;
+            (system.protect)().map_err(|_| NOT_PROTECTED)?;
             // systemd can listen on an address that this computer lacks.
             if passed && is_ours(address.ip()) == Some(false) {
                 return Err(ADDRESS_MISSING);
             }
-            open(&state, owner, address, listener, &log)
+            open(&state, owner, address, system.now, listener, &log)
         }));
         let mut patience = pin!(sleep(self.timing.patience));
         let (mut slow, mut given) = (false, false);
         loop {
             tokio::select! {
                 biased;
-                started = &mut started => return started.unwrap_or(Err(UNAVAILABLE)),
+                started = &mut started => {
+                    return started.unwrap_or_else(|failed| Err(failed.category()));
+                }
                 // Nothing turns clients away any more when this runs.
                 give = &mut asked, if !given => {
                     given = true;
@@ -400,7 +424,7 @@ impl Lan {
         if let Phase::Running(running) = phase {
             self.log.say(SERVICE_ENDED);
             let log = self.log.clone();
-            on_a_thread(move || running.shut_down(&log)).await;
+            let _ = on_a_thread(move || running.shut_down(&log)).await;
         }
     }
 
@@ -515,11 +539,13 @@ impl Lan {
         if !self.is_offered(service) {
             return Err(NOT_OFFERED.into());
         }
-        let now = ClockSample::now().map_err(|_| "clock_not_set")?;
-        if now.unix_seconds < EARLIEST_CLOCK {
+        if (self.system.now)().is_none_or(|now| now < EARLIEST_CLOCK) {
             return Err("clock_not_set".into());
         }
-        let clock_warning = service.pairing_health().map_err(refusal)?.clock_behind;
+        // The same check as when a device uses the code: it would be refused.
+        if service.pairing_health().map_err(refusal)?.clock_behind {
+            return Err("clock_behind".into());
+        }
         if service.paired_controllers().map_err(refusal)?.len() >= MAX_PAIRINGS {
             return Err("pairing_no_place".into());
         }
@@ -540,17 +566,40 @@ impl Lan {
             code,
             expires_in_seconds: GRANT_SECS,
             new_key,
-            clock_warning,
+            clock_warning: false, // A wrong clock gets no code at all.
         })
     }
 
-    pub(super) fn paired(&self) -> Response {
+    pub(super) async fn paired(&self) -> Response {
+        self.list(self.waits_without_saving().await)
+    }
+
+    /// Whether something waits for the disk all the time, but no save runs. Then
+    /// opening the directory hangs. A single look cannot tell that from work.
+    async fn waits_without_saving(&self) -> bool {
+        let end = Instant::now() + SETTLE_WAIT;
+        loop {
+            let waits = self.with_service(|running| {
+                let health = running.service.pairing_health().map_err(refusal)?;
+                Ok(health.waiting > 0 && health.saving_for.is_none())
+            });
+            if waits != Ok(true) {
+                return false;
+            }
+            if Instant::now() >= end {
+                return true;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn list(&self, stuck: bool) -> Response {
         let latest = *self.latest_code();
         respond(self.with_service(|running| {
             let controllers = running.service.paired_controllers().map_err(refusal)?;
             let health = running.service.pairing_health().map_err(refusal)?;
             Ok(LanAnswer::Paired {
-                health: health_names(&health, controllers.len()),
+                health: health_names(&health, controllers.len(), stuck),
                 pairings: controllers
                     .iter()
                     .map(|controller| PairingEntry {
@@ -566,25 +615,51 @@ impl Lan {
     }
 
     pub(super) async fn unpair(&self, pairing: &str) -> Response {
-        let removal = match self.with_service(|running| self.remove(running, pairing)) {
-            Ok(removal) => removal,
-            Err(refusal) => return respond(Err(refusal)),
-        };
-        let saved = match removal.save {
+        respond(self.remove_and_wait(pairing).await)
+    }
+
+    async fn remove_and_wait(&self, pairing: &str) -> Result<LanAnswer, Refusal> {
+        let end = Instant::now() + REMOVAL_WAIT;
+        let removal = self.with_service(|running| self.remove(running, pairing))?;
+        let (number, mut found) = (removal.number, removal.found);
+        let mut saved = match removal.save {
+            Some(save) => saved_by(save, end).await,
             None => RemovalSave::RemovedBefore,
-            Some(save) => match on_a_thread(move || save.wait(REMOVAL_WAIT)).await {
-                Some(Ok(RevocationSave::Saved)) => RemovalSave::Saved,
-                Some(Ok(RevocationSave::NotSaved(_))) => RemovalSave::NotSaved,
-                Some(Ok(RevocationSave::DirectoryReplaced)) => RemovalSave::DirectoryReplaced,
-                // Also if no thread can wait: the save itself still runs.
-                Some(Err(_)) | None => RemovalSave::StillSaving,
-            },
         };
-        respond(Ok(LanAnswer::Unpair {
-            number: removal.number,
-            found: removal.found,
+        // A pairing gets its number before it is saved, and is listed only
+        // after that. So this one may have appeared while we waited behind it.
+        if let Some(number) = number.filter(|_| !found) {
+            let late = self.with_service(|running| self.remove_listed(running, number))?;
+            if let Some(save) = late {
+                found = true;
+                saved = saved_by(save, end).await;
+            }
+        }
+        Ok(LanAnswer::Unpair {
+            number,
+            found,
             saved,
-        }))
+        })
+    }
+
+    fn remove_listed(
+        &self,
+        running: &Running,
+        number: u32,
+    ) -> Result<Option<PairingRevocation>, Refusal> {
+        let listed = running.service.paired_controllers().map_err(refusal)?;
+        let listed = listed.iter().find(|entry| entry.number == number);
+        let revoke = |entry: &PairedController| {
+            let reopen = self.reopen();
+            running.service.revoke_grant_saved(entry.grant_id, reopen)
+        };
+        listed.map(revoke).transpose().map_err(refusal)
+    }
+
+    /// Opens the directory of the pairings again, to check a save.
+    fn reopen(&self) -> impl FnOnce() -> io::Result<OwnedFd> + Send + 'static {
+        let path = self.state.join("pairings");
+        move || open_directory(&path)
     }
 
     /// Up to 10 digits are a number, and anything else must be a grant ID.
@@ -601,8 +676,7 @@ impl Lan {
             Ok(id) => controller.grant_id == id,
             Err(number) => Some(controller.number) == number,
         });
-        let path = self.state.join("pairings");
-        let reopen = move || open_directory(&path);
+        let reopen = self.reopen();
 
         let grant = listed.map(|controller| controller.grant_id).or(named.ok());
         if let Some(id) = grant {
@@ -627,6 +701,17 @@ impl Lan {
     }
 }
 
+async fn saved_by(save: PairingRevocation, end: Instant) -> RemovalSave {
+    let wait = end.saturating_duration_since(Instant::now());
+    match on_a_thread(move || save.wait(wait)).await {
+        Ok(Ok(RevocationSave::Saved)) => RemovalSave::Saved,
+        Ok(Ok(RevocationSave::NotSaved(_))) => RemovalSave::NotSaved,
+        Ok(Ok(RevocationSave::DirectoryReplaced)) => RemovalSave::DirectoryReplaced,
+        // Also if no thread can wait: the save itself still runs.
+        Ok(Err(_)) | Err(_) => RemovalSave::StillSaving,
+    }
+}
+
 fn refusal(error: PairingError) -> Refusal {
     match error {
         PairingError::Capacity => "pairing_capacity".into(),
@@ -635,13 +720,11 @@ fn refusal(error: PairingError) -> Refusal {
 }
 
 /// Fixed names of what the owner should know, without repetition.
-fn health_names(health: &PairingHealth, paired: usize) -> Vec<String> {
-    let failed_save = match (health.save_error, health.failed_pairing) {
-        (Some(error), _) | (None, Some(RedeemError::NotSaved(error))) => Some(error),
-        _ => None,
-    };
-    let full = failed_save.is_some_and(|error| error.no_space());
-    let slow = health.saving_for.is_some_and(|time| time >= SLOW_SAVE);
+/// `stuck` means that the disk hangs although no save runs.
+fn health_names(health: &PairingHealth, paired: usize, stuck: bool) -> Vec<String> {
+    // Only the last save tells about the disk now. An old pairing does not.
+    let full = health.save_error.is_some_and(|error| error.no_space());
+    let slow = stuck || health.saving_for.is_some_and(|time| time >= SLOW_SAVE);
     // The others are shown by what is true now.
     let failed_pairing = matches!(
         health.failed_pairing,
@@ -669,13 +752,14 @@ fn open(
     state: &Path,
     owner: u32,
     address: SocketAddr,
+    now: fn() -> Option<u64>,
     listener: impl FnOnce() -> io::Result<TcpListener>,
     log: &Log,
 ) -> Result<Running, &'static str> {
     let folder = Folder::open(state, owner).map_err(identity::Error::category)?;
-    let now = ClockSample::now().map_err(|_| identity::Error::Clock.category())?;
+    let now = now().ok_or(CLOCK_WRONG)?;
     let identity = folder
-        .load(address.ip(), now.unix_seconds)
+        .load(address.ip(), now)
         .map_err(identity::Error::category)?;
     if identity.created {
         log.say("identity_key_created");
@@ -758,13 +842,30 @@ fn lists_v4(table: &str, address: &str) -> Option<bool> {
     any.then_some(false)
 }
 
-/// Not on Tokio's pool: that panics if no thread can start. `None` if so, or if
-/// `work` panicked. Whoever gives up waiting leaves the thread behind.
-async fn on_a_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+/// Why `on_a_thread` has no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoAnswer {
+    NotStarted,
+    Panicked,
+}
+
+impl NoAnswer {
+    fn category(self) -> &'static str {
+        match self {
+            Self::NotStarted => NO_THREAD,
+            Self::Panicked => UNAVAILABLE,
+        }
+    }
+}
+
+/// Not on Tokio's pool: that panics if no thread can start. Whoever gives up
+/// waiting leaves the thread behind.
+async fn on_a_thread<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, NoAnswer> {
     let (answer, answered) = oneshot::channel();
-    std::thread::Builder::new()
-        .name("local-player-network".into())
+    thread_builder("local-player-network")
         .spawn(move || drop(answer.send(work())))
-        .ok()?;
-    answered.await.ok()
+        .map_err(|_| NoAnswer::NotStarted)?;
+    answered.await.map_err(|_| NoAnswer::Panicked)
 }

@@ -1173,6 +1173,15 @@ mod durable {
             }
         }
 
+        /// What a save on a full disk reports.
+        #[cfg(test)]
+        pub(crate) fn synthetic_no_space() -> Self {
+            Self(Failure::Store(persist::Error::Save {
+                cause: persist::Cause::NoSpace,
+                durable: persist::Durable::Old,
+            }))
+        }
+
         /// Whether freeing disk space may help. The category cannot say so
         /// while it is also unknown what the disk holds.
         pub fn no_space(&self) -> bool {
@@ -1719,6 +1728,35 @@ mod durable {
         #[cfg(test)]
         pub(crate) fn hold_disk(&self) -> impl Sized + '_ {
             self.disk().unwrap()
+        }
+
+        /// From now on, each save stops before it writes, with its number and
+        /// its snapshot taken, until the result is dropped.
+        #[cfg(test)]
+        pub(crate) fn pause_saves(&self) -> std::sync::mpsc::Sender<()> {
+            type Real = std::sync::Arc<Mutex<Option<Box<dyn Disk>>>>;
+            struct Paused(Real, std::sync::mpsc::Receiver<()>);
+            impl Disk for Paused {
+                fn save(
+                    &mut self,
+                    records: &[Record],
+                    wall: u64,
+                    next_number: u32,
+                ) -> Result<(), persist::Error> {
+                    let _ = self.1.recv();
+                    let mut real = self.0.lock().unwrap();
+                    real.as_mut().unwrap().save(records, wall, next_number)
+                }
+                fn is_directory(&self, dir: &OwnedFd) -> Result<bool, persist::Error> {
+                    self.0.lock().unwrap().as_ref().unwrap().is_directory(dir)
+                }
+            }
+            let (go_on, paused) = std::sync::mpsc::channel();
+            let real = Real::default();
+            let paused = Box::new(Paused(real.clone(), paused));
+            let before = std::mem::replace(&mut *self.disk().unwrap(), paused);
+            *real.lock().unwrap() = Some(before);
+            go_on
         }
 
         /// A panic during a save leaves the content unknown: save no more.

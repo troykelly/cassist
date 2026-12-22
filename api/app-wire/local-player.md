@@ -700,12 +700,11 @@ These gaps do not block the contract, but clients should know them:
 - A wait for storage or decoding is not shown while it lasts, and neither are names left
   out of a listing.
 - An engine forgets all pairings when it restarts, unless it was started with a store
-  for them. The player's
-own process uses such a store if its owner turns network control on. Without one, a
-  client gets `401` after a restart, stops and must be paired again. Stored pairings
-  must follow the `503` rule [above](#reconnection), and keep the local-player right
-  too: a restored pairing without it gets `not_found`, which also stops the client. Only
-  then does reconnection survive an engine restart.
+  for them. The player's own process uses such a store if its owner turns network
+  control on. Without one, a client gets `401` after a restart, stops and must be paired
+  again. Stored pairings must follow the `503` rule [above](#reconnection), and keep the
+  local-player right too: a restored pairing without it gets `not_found`, which also
+  stops the client. Only then does reconnection survive an engine restart.
 - An engine accepts two app connections in total, and a client that watches all day
   keeps one. More are needed before general use, as a separate change.
 

@@ -25,6 +25,12 @@ const IMPATIENT: Timing = Timing {
     ..QUICK
 };
 
+/// The real clock, but the test program itself stays as it is.
+const FREE: System = System {
+    protect: || Ok(()),
+    ..SYSTEM
+};
+
 /// What a full disk, a closed pipe or a reader sees of the log.
 #[derive(Clone, Default)]
 struct Said(Arc<Mutex<Vec<u8>>>);
@@ -106,7 +112,7 @@ impl Home {
     ) -> Arc<Lan> {
         let state = self.scratch.0.clone();
         let log = Log::start(output);
-        Arc::new(Lan::with(source, state, self.owner, timing, || Ok(()), log))
+        Arc::new(Lan::with(source, state, self.owner, timing, FREE, log))
     }
 
     /// The file that the pairings are saved to.
@@ -301,14 +307,14 @@ fn removal(number: Option<u32>, found: bool, saved: &str) -> Value {
 }
 
 fn numbers(lan: &Lan) -> Vec<u64> {
-    let answer = seen(&lan.paired());
+    let answer = seen(&lan.list(false));
     let pairings = answer["lan"]["paired"]["pairings"].as_array().unwrap();
     let number = |entry: &Value| entry["number"].as_u64().unwrap();
     pairings.iter().map(number).collect()
 }
 
 fn health(lan: &Lan) -> Value {
-    seen(&lan.paired())["lan"]["paired"]["health"].clone()
+    seen(&lan.list(false))["lan"]["paired"]["health"].clone()
 }
 
 #[test]
@@ -336,7 +342,7 @@ fn a_code_pairs_one_device_that_stays_paired_after_a_restart() {
             let first = paired_device(&home, &lan, false).await;
             let second = paired_device(&home, &lan, true).await;
             assert_ne!(first, second);
-            let list = seen(&lan.paired());
+            let list = seen(&lan.list(false));
             let list = &list["lan"]["paired"];
             assert_eq!(list["health"], json!([]));
             let shown = |index: usize| {
@@ -347,13 +353,13 @@ fn a_code_pairs_one_device_that_stays_paired_after_a_restart() {
             assert_eq!(shown(1), (&json!(1), &json!(true), &json!(false)));
             assert_eq!(seen(&lan.pair(false))["lan"]["pair"]["newKey"], false);
             // The last code is unused now, so it belongs to none of them.
-            let list = seen(&lan.paired());
+            let list = seen(&lan.list(false));
             assert_eq!(list["lan"]["paired"]["pairings"][0]["latestCode"], false);
             first
         })
         .await;
         assert!(lan.report().is_none());
-        assert_eq!(seen(&lan.paired()), json!({"error": "shutting_down"}));
+        assert_eq!(seen(&lan.list(false)), json!({"error": "shutting_down"}));
 
         let again = home.lan(home.passed(), QUICK);
         with_running(&again, async {
@@ -479,6 +485,10 @@ fn a_hanging_disk_delays_neither_answers_nor_other_commands() {
             assert!(begun.elapsed() < super::super::protocol::COMMAND_LIMIT);
             assert_eq!(health(&lan), json!(["unsaved_removal"]));
             assert_eq!(asked(&home, &token).await, 401);
+            // No save runs, but the removal still waits.
+            let list = seen(&lan.paired().await);
+            let expected = json!(["unsaved_removal", "storage_slow"]);
+            assert_eq!(list["lan"]["paired"]["health"], expected);
             drop(held);
             let repeated = seen(&lan.unpair("1").await);
             assert_eq!(repeated, removal(Some(1), false, "saved"));
@@ -548,7 +558,7 @@ fn refuses_a_code_when_every_place_is_taken() {
             let full = json!({"error": "pairing_no_place"});
             assert_eq!(seen(&lan.pair(false)), full);
             assert_eq!(health(&lan), json!(["pairing_no_place"]));
-            let answer = serde_json::to_vec(&lan.paired()).unwrap();
+            let answer = serde_json::to_vec(&lan.list(false)).unwrap();
             assert!((answer.len() as u64) < super::super::protocol::MAX_RESPONSE / 2);
             assert_eq!(
                 seen(&lan.unpair("7").await),
@@ -581,7 +591,7 @@ fn a_service_that_ends_by_itself_starts_again_with_its_pairings() {
                 assert_eq!(asked(&home, &token).await, 200);
                 sleep(Duration::from_millis(50)).await;
             }
-            let list = seen(&lan.paired());
+            let list = seen(&lan.list(false));
             // Also what the player remembers beside the store.
             assert_eq!(list["lan"]["paired"]["pairings"][0]["latestCode"], true);
         })
@@ -610,7 +620,7 @@ fn turns_clients_away_while_the_owner_is_needed() {
             assert!(TURN_AWAY_PAUSE * 32 > Duration::from_secs(1));
             let failed = json!({"error": "lan_failed", "reason": "identity_unsafe_directory"});
             assert_eq!(seen(&lan.pair(false)), failed);
-            assert_eq!(seen(&lan.paired()), failed);
+            assert_eq!(seen(&lan.list(false)), failed);
             assert_eq!(seen(&lan.unpair("1").await), failed);
             let report = lan.report().unwrap();
             assert_eq!(report.address, Some(home.origin()));
@@ -676,7 +686,7 @@ fn takes_a_port_as_soon_as_it_is_free() {
         let state_directory = scratch.0.clone();
         let log = Log::start(said);
         let source = Source::Address(address);
-        let lan = Lan::with(source, state_directory, owner, QUICK, || Ok(()), log);
+        let lan = Lan::with(source, state_directory, owner, QUICK, FREE, log);
         let lan = Arc::new(lan);
         with_running(&lan, until_running(&lan)).await;
     });
@@ -707,7 +717,10 @@ fn makes_no_key_in_a_process_that_could_leak_it() {
             home.scratch.0.clone(),
             home.owner,
             QUICK,
-            || Err(Errno::EPERM),
+            System {
+                protect: || Err(Errno::EPERM),
+                ..FREE
+            },
             Log::start(home.said.clone()),
         ));
         with_running(&lan, async {
@@ -724,12 +737,13 @@ fn makes_no_key_in_a_process_that_could_leak_it() {
 fn storage_that_hangs_at_the_start_is_shown_and_does_not_stop_the_end() {
     static HANGS: AtomicBool = AtomicBool::new(true);
     let home = Arc::new(Home::new());
-    let hang = || -> nix::Result<()> {
+    let protect = || -> nix::Result<()> {
         while HANGS.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(5));
         }
         Ok(())
     };
+    let hang = System { protect, ..FREE };
     let lan = || {
         let state = home.scratch.0.clone();
         let log = Log::start(home.said.clone());
@@ -900,13 +914,13 @@ fn names_every_health_problem_once() {
         failed_pairing: None,
     };
     let none: [&str; 0] = [];
-    assert_eq!(health_names(&HEALTHY, 0), none);
+    assert_eq!(health_names(&HEALTHY, 0, false), none);
     let quick = PairingHealth {
         saving_for: Some(Duration::from_secs(1)),
         waiting: 1,
         ..HEALTHY
     };
-    assert_eq!(health_names(&quick, 31), none);
+    assert_eq!(health_names(&quick, 31, false), none);
     let bad = PairingHealth {
         unsaved_removal: true,
         saving_for: Some(SLOW_SAVE),
@@ -923,11 +937,148 @@ fn names_every_health_problem_once() {
         "pairing_no_place",
         "pairing_failed",
     ];
-    assert_eq!(health_names(&bad, MAX_PAIRINGS), expected);
+    assert_eq!(health_names(&bad, MAX_PAIRINGS, false), expected);
     // Told by what is true now, not by an old attempt.
     let place = PairingHealth {
         failed_pairing: Some(RedeemError::NoPlace),
         ..HEALTHY
     };
-    assert_eq!(health_names(&place, 31), none);
+    assert_eq!(health_names(&place, 31, false), none);
+}
+
+/// The clock is right only some time after the player has started.
+#[test]
+fn starts_once_the_clock_is_right_and_gives_no_code_while_it_is_not() {
+    static RIGHT: AtomicBool = AtomicBool::new(false);
+    let home = Arc::new(Home::new());
+    let now = || {
+        let right = RIGHT.load(Ordering::Relaxed);
+        if right {
+            (SYSTEM.now)()
+        } else {
+            Some(EARLIEST_CLOCK - 1)
+        }
+    };
+    let system = System { now, ..FREE };
+    block_on(async {
+        let state = home.scratch.0.clone();
+        let log = Log::start(home.said.clone());
+        let lan = Lan::with(home.passed(), state, home.owner, QUICK, system, log);
+        let lan = Arc::new(lan);
+        with_running(&lan, async {
+            until_failed(&lan, CLOCK_WRONG).await;
+            assert!(turned_away(&home).await);
+            assert!(!home.path("identity/key.der").exists());
+            RIGHT.store(true, Ordering::Relaxed);
+            until_running(&lan).await;
+            assert!(seen(&lan.pair(false))["lan"]["pair"].is_object());
+            RIGHT.store(false, Ordering::Relaxed);
+            assert_eq!(seen(&lan.pair(false)), json!({"error": "clock_not_set"}));
+        })
+        .await;
+    });
+    assert_eq!(home.said.lines(), [CLOCK_WRONG, "identity_key_created"]);
+}
+
+/// Its number exists while it is saved, but the list does not name it yet.
+#[test]
+fn unpairs_a_pairing_that_is_still_being_saved() {
+    let home = Arc::new(Home::new());
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let used = grant(&seen(&lan.pair(false)));
+            let paused = service(&lan).pause_saves();
+            let device = Arc::clone(&home);
+            let pairing = tokio::spawn(aside(move || {
+                request(&device, &redeem_text(&device, &used))
+            }));
+            until("the number of the pairing", || {
+                service(&lan).last_pairing_number() == Ok(1)
+            })
+            .await;
+            assert_eq!(numbers(&lan), [0_u64; 0]);
+            let owner = Arc::clone(&lan);
+            let removed = tokio::spawn(async move { seen(&owner.unpair("1").await) });
+            // The removal waits behind the save of the pairing.
+            until("both", || {
+                service(&lan).pairing_health().unwrap().waiting == 2
+            })
+            .await;
+            drop(paused);
+            assert_eq!(removed.await.unwrap(), removal(Some(1), true, "saved"));
+            let (status, body) = pairing.await.unwrap();
+            if status == 201 {
+                let body: Value = serde_json::from_str(&body).unwrap();
+                let token = body["accessToken"].as_str().unwrap();
+                assert_eq!(asked(&home, token).await, 401);
+            }
+            assert_eq!(numbers(&lan), [0_u64; 0]);
+        })
+        .await;
+    });
+}
+
+#[test]
+fn a_start_without_a_thread_is_tried_again() {
+    use super::super::server::NO_THREADS;
+    let home = Home::new();
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        NO_THREADS.set(true);
+        with_running(&lan, async {
+            until_failed(&lan, NO_THREAD).await;
+            NO_THREADS.set(false);
+            until_running(&lan).await;
+        })
+        .await;
+        let panicked: Result<(), _> = on_a_thread(|| panic!("ends on purpose")).await;
+        assert_eq!(panicked, Err(NoAnswer::Panicked));
+    });
+}
+
+#[test]
+fn a_full_disk_is_named_only_while_the_last_save_says_so() {
+    let full = crate::lan::StoreError::synthetic_no_space();
+    let mut health = PairingHealth {
+        unsaved_removal: false,
+        save_error: Some(full),
+        saving_for: None,
+        restart_needed: false,
+        waiting: 0,
+        clock_behind: false,
+        failed_pairing: Some(RedeemError::NotSaved(full)),
+    };
+    assert_eq!(health_names(&health, 1, false), ["storage_full"]);
+    health.save_error = None;
+    assert_eq!(health_names(&health, 1, false), ["pairing_failed"]);
+}
+
+/// The pairings belong to one address. Another one needs the owner: without the
+/// folder of the pairings, the player starts again with the same key.
+#[test]
+fn another_address_needs_the_pairings_to_be_removed() {
+    let first = Home::new();
+    let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let run = |source: Source, category: Option<&str>| {
+        block_on(async {
+            let lan = first.lan(source, QUICK);
+            with_running(&lan, async {
+                match category {
+                    None => until_running(&lan).await,
+                    Some(category) => until_failed(&lan, category).await,
+                }
+            })
+            .await;
+        });
+    };
+    let key = || fs::read(first.path("identity/key.der")).unwrap();
+    run(first.passed(), None);
+    let before = key();
+    let source = || Source::Passed(other.try_clone().unwrap());
+    run(source(), Some("pairing_store_other_identity"));
+    fs::remove_dir_all(first.path("pairings")).unwrap();
+    run(source(), None);
+    assert_eq!(key(), before);
 }
