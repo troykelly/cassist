@@ -1132,10 +1132,7 @@ fn a_changed_address_is_saved_only_once_its_port_is_free() {
             drop(other);
             until_running(&lan).await;
             assert_eq!(health(&lan), json!([ADDRESS_CHANGED]));
-            // A device that is paired now knows the new address, so the note
-            // ends with the earlier one.
-            paired_device(&home, &lan, false).await;
-            assert_eq!(health(&lan), json!([ADDRESS_CHANGED]));
+            // The note ends with the last device from before the change.
             assert_eq!(
                 seen(&lan.unpair("1").await),
                 removal(Some(1), true, "saved")
@@ -1323,6 +1320,16 @@ fn a_removed_device_stays_removed_at_another_address() {
             until_running(&lan).await;
             assert_eq!(asked(&home, &tokens[0]).await, 401);
             assert_eq!(asked(&home, &tokens[1]).await, 200);
+            // A device that is paired now knows the new address, so the note
+            // does not stay for it.
+            paired_device(&home, &lan, false).await;
+            assert_eq!(numbers(&lan), [3, 2]);
+            assert_eq!(health(&lan), json!([ADDRESS_CHANGED]));
+            assert_eq!(
+                seen(&lan.unpair("2").await),
+                removal(Some(2), true, "saved")
+            );
+            assert_eq!(health(&lan), json!([]));
         })
         .await;
     });
