@@ -411,8 +411,9 @@ impl From<PairingError> for PairingStartError {
 impl LocalService {
     /// Like `bind`, but player controllers survive a restart. They are stored
     /// in `directory`, an open private directory (0700) whose own entry the
-    /// caller has made durable. It belongs to this origin and TLS key: with
-    /// another one, the store refuses to open.
+    /// caller has made durable. It belongs to this TLS key: with another one,
+    /// the store refuses to open. It follows another origin, but no client does
+    /// so by itself: its owner has to enter the new one there.
     ///
     /// This blocks on the disk, without a limit. Call it on a thread that may
     /// wait, and do not call it again while an earlier call still runs. End the
@@ -424,7 +425,7 @@ impl LocalService {
         key: PrivateKeyDer<'static>,
         directory: OwnedFd,
     ) -> Result<Self, PairingStartError> {
-        Self::start_stored(address, origin, leaf, key, directory, || {
+        Self::start_stored(address, origin, leaf, key, directory, |_| {
             TcpListener::bind(address)
         })
     }
@@ -439,24 +440,30 @@ impl LocalService {
         directory: OwnedFd,
     ) -> Result<Self, PairingStartError> {
         let address = listener.local_addr()?;
-        Self::start_stored(address, origin, leaf, key, directory, || Ok(listener))
+        Self::start_stored(address, origin, leaf, key, directory, |_| Ok(listener))
     }
 
     /// Opens the store, and only then asks for the listener on `address`. So
-    /// its owner can use it until the disk has answered.
+    /// its owner can use it until the disk has answered. `listener` is told
+    /// whether paired devices still look for another origin. That is saved by
+    /// then, so no later start says it again.
     pub(crate) fn start_stored(
         address: SocketAddr,
         origin: &str,
         leaf: CertificateDer<'static>,
         key: PrivateKeyDer<'static>,
         directory: OwnedFd,
-        listener: impl FnOnce() -> io::Result<TcpListener>,
+        listener: impl FnOnce(bool) -> io::Result<TcpListener>,
     ) -> Result<Self, PairingStartError> {
         let key = Zeroizing::new(key);
         let (identity, tls) = Identity::configure(address, origin, leaf, &key)?;
         // The process that has the player gives it here, with the echo.
         let state = open(identity, directory, ws::LocalPlayer::Off)?;
-        Self::listen_with_pairings(listener()?, state, tls)
+        let moved = state
+            .pairings
+            .as_ref()
+            .is_some_and(|it| it.store.has_moved());
+        Self::listen_with_pairings(listener(moved)?, state, tls)
     }
 
     /// Whether paired devices can use the player. Until then, give nobody a

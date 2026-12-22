@@ -71,7 +71,7 @@ OUTCOMES = {
         'pairing_save_invalid', 'pairing_save_no_space', 'pairing_save_too_large', 'pairing_save_unknown',
         'clock_behind', 'clock_not_set', 'restart_needed', 'save_failed', 'storage_full',
         'storage_slow', 'unsaved_removal',
-        'identity_key_created', 'lan_service_failed', 'pairing_directory_in_use', 'pairing_save_unconfirmed',
+        'address_changed', 'identity_key_created', 'lan_service_failed', 'pairing_directory_in_use', 'pairing_save_unconfirmed',
         ), NEVER),
 }
 

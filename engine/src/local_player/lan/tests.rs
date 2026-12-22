@@ -10,7 +10,6 @@ use std::{
     io::Read,
     net::{Ipv4Addr, TcpStream},
     os::unix::fs::PermissionsExt,
-    sync::atomic::{AtomicBool, Ordering},
 };
 
 const LONG: Duration = Duration::from_secs(20);
@@ -1056,15 +1055,100 @@ fn a_full_disk_is_named_only_while_the_last_save_says_so() {
     assert_eq!(health_names(&health, 1, false), ["pairing_failed"]);
 }
 
-/// What the owner is told: go back to the old address, or else rename the folder
-/// of the pairings. Neither changes the key.
+/// The router gave the computer another address. Only the key counts.
 #[test]
-fn another_address_needs_the_old_one_or_a_new_folder_of_pairings() {
-    let first = Home::new();
+fn pairings_stay_valid_at_another_address() {
+    let home = Home::new();
+    let run = |home: Home, moves: bool, said: &[&str], pairs: bool, token: Option<&str>| {
+        let home = Arc::new(Home {
+            said: Said::default(),
+            ..home
+        });
+        let paired = block_on(async {
+            let lan = home.lan(home.passed(), QUICK);
+            with_running(&lan, async {
+                until_running(&lan).await;
+                assert_eq!(lan.report().unwrap().address, Some(home.origin()));
+                let expected = if moves {
+                    json!([ADDRESS_CHANGED])
+                } else {
+                    json!([])
+                };
+                assert_eq!(health(&lan), expected);
+                if let Some(token) = token {
+                    assert_eq!(asked(&home, token).await, 200);
+                }
+                if pairs {
+                    return Some(paired_device(&home, &lan, false).await);
+                }
+                None
+            })
+            .await
+        });
+        assert_eq!(home.said.lines(), said);
+        (Arc::into_inner(home).unwrap(), paired)
+    };
+    let elsewhere = |home: Home| Home {
+        held: TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+        ..home
+    };
+    let (home, _) = run(home, false, &["identity_key_created"], false, None);
+    let key = fs::read(home.path("identity/key.der")).unwrap();
+    // Nobody is paired, so nobody has to be told.
+    let (home, token) = run(elsewhere(home), false, &[], true, None);
+    let token = token.unwrap();
+    let (home, _) = run(
+        elsewhere(home),
+        true,
+        &[ADDRESS_CHANGED],
+        false,
+        Some(&token),
+    );
+    assert!(home.stored().contains(&home.origin()));
+    // Said by one start only.
+    let (home, _) = run(home, false, &[], false, Some(&token));
+    assert_eq!(fs::read(home.path("identity/key.der")).unwrap(), key);
+}
+
+/// The new address is saved before the port is known to be free.
+#[test]
+fn a_changed_address_is_not_forgotten_when_the_first_start_fails() {
+    let home = Arc::new(Home::new());
     let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let run = |source: Source, category: Option<&str>| {
+    let address = other.local_addr().unwrap();
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            paired_device(&home, &lan, false).await;
+        })
+        .await;
+        let lan = home.lan(Source::Address(address), QUICK);
+        with_running(&lan, async {
+            until_failed(&lan, PORT_IN_USE).await;
+            drop(other);
+            until_running(&lan).await;
+            assert_eq!(health(&lan), json!([ADDRESS_CHANGED]));
+            // Once the only device is gone, the note has no use.
+            assert_eq!(
+                seen(&lan.unpair("1").await),
+                removal(Some(1), true, "saved")
+            );
+            assert_eq!(health(&lan), json!([]));
+        })
+        .await;
+    });
+    let expected = ["identity_key_created", ADDRESS_CHANGED, PORT_IN_USE];
+    assert_eq!(home.said.lines(), expected);
+}
+
+/// What the owner is told then: rename the folder of the pairings.
+#[test]
+fn another_key_gets_none_of_the_pairings() {
+    let home = Home::new();
+    let run = |category: Option<&str>| {
         block_on(async {
-            let lan = first.lan(source, QUICK);
+            let lan = home.lan(home.passed(), QUICK);
             with_running(&lan, async {
                 match category {
                     None => until_running(&lan).await,
@@ -1074,15 +1158,20 @@ fn another_address_needs_the_old_one_or_a_new_folder_of_pairings() {
             .await;
         });
     };
-    let key = || fs::read(first.path("identity/key.der")).unwrap();
-    run(first.passed(), None);
-    let before = key();
-    let source = || Source::Passed(other.try_clone().unwrap());
-    run(source(), Some("pairing_store_other_identity"));
-    run(first.passed(), None);
-    fs::rename(first.path("pairings"), first.path("pairings-old")).unwrap();
-    run(source(), None);
-    assert_eq!(key(), before);
+    run(None);
+    // A new key is made only without any pairings, so hide them meanwhile.
+    fs::rename(home.path("pairings"), home.path("pairings-old")).unwrap();
+    fs::remove_dir_all(home.path("identity")).unwrap();
+    run(None);
+    let key = fs::read(home.path("identity/key.der")).unwrap();
+    fs::rename(home.path("pairings"), home.path("pairings-new")).unwrap();
+    fs::rename(home.path("pairings-old"), home.path("pairings")).unwrap();
+    let before = home.stored();
+    run(Some("pairing_store_other_identity"));
+    assert_eq!(home.stored(), before);
+    fs::rename(home.path("pairings"), home.path("pairings-old")).unwrap();
+    run(None);
+    assert_eq!(fs::read(home.path("identity/key.der")).unwrap(), key);
 }
 
 const DAYS: Duration = Duration::from_secs(24 * 60 * 60);

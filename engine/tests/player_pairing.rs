@@ -346,6 +346,13 @@ The player could not finish the last pairing.
 To try again with a new code, run: cassist-engine player pair",
         ),
         (
+            "address_changed",
+            "\
+This player has got a new address since it last ran. The pairings are still
+valid, but a device finds the player only after you enter the new address there.
+To see the address, run: cassist-engine player status",
+        ),
+        (
             "new_problem",
             "The player reports something this command does not know: new_problem",
         ),
@@ -503,16 +510,15 @@ Then restart the player.
             json!({"error": "lan_failed", "reason": "pairing_store_other_identity"}),
             "\
 Network control of this player is not running.
-The saved pairings belong to another address, port or key of this player.
-Usually, this computer has got a new address.
-1. To keep the pairings, give this computer its old address again, for example
-   with a reservation in your router. Then start the player again with the old
-   address and port. All pairings work again.
+The saved pairings belong to another key than the one in the state folder.
+Usually, only a part of that folder was restored or replaced.
+1. To keep the pairings, stop the player. Restore the whole folder that the
+   option --state names from one backup. Its folders \"identity\" and \"pairings\"
+   belong together. Then start the player, and check the list of pairings:
+   devices that you removed since that backup may be paired again.
 2. Only if you cannot do that: every device must be paired again.
-   Stop the player. In the folder that the option --state names, rename the
-   folder \"pairings\" to an unused name, such as \"pairings-old\". Change nothing
-   else there: the folder \"identity\" holds the player's key. Then start the
-   player.
+   Stop the player. In the same folder, rename \"pairings\" to an unused name,
+   such as \"pairings-old\". Then start the player.
 ",
         ),
         (
@@ -779,14 +785,11 @@ Network control of this player is not running.
 This computer does not have the address that the player should use.
 Check the network. The player tries again by itself. If your router has given
 this computer a new address:
-1. To keep the pairings, give it the old one again, for example with a
-   reservation in your router. All pairings work again, and the player turns
-   network control on by itself.
-2. Only if you cannot do that: every device must be paired again.
-   Stop the player. In the folder that the option --state names, rename the
-   folder \"pairings\" to an unused name, such as \"pairings-old\". Change nothing
-   else there: the folder \"identity\" holds the player's key. Then start the
-   player with the new address.
+1. To change nothing on your devices, give it the old one again, for example
+   with a reservation in your router. The player then turns network control on
+   by itself.
+2. Or start the player with the new address. All pairings stay valid, but you
+   have to enter the new address on each device.
 To check, run: cassist-engine player status
 Its address is:
 https://192.168.1.20:8443

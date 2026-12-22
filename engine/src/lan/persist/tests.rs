@@ -276,6 +276,7 @@ fn content(numbers: &[u8], wall_high_water: u64) -> Loaded {
         records: numbers.iter().copied().map(record).collect(),
         wall_high_water,
         next_number: if wall_high_water == 0 { 1 } else { NEXT },
+        moved: false,
     }
 }
 
@@ -437,6 +438,51 @@ fn every_fault_while_saving_leaves_old_or_new_and_reports_the_truth() {
                     assert_eq!(directory.names(), [FILE], "{case}");
                 }
             }
+        }
+    }
+}
+
+/// The owner starts the player with a new address. A crash leaves one of both.
+#[test]
+fn every_fault_while_the_origin_changes_leaves_the_old_or_the_new_one() {
+    let other = Identity {
+        origin: "https://other.example:8443".to_owned(),
+        ..identity()
+    };
+    let attempt = |plan| {
+        let directory = Directory::seeded();
+        directory.put(TEMPORARY, b"stale");
+        fault::start(plan, SHORT);
+        let result = Store::open(directory.descriptor(), &other).and_then(|(mut store, loaded)| {
+            assert!(loaded.moved);
+            assert_eq!(loaded.records, old().records);
+            save(&mut store, &loaded)
+        });
+        (directory, result, fault::finish())
+    };
+    let stored = |directory: &Directory, identity: &Identity| {
+        let (_, loaded) = Store::open(directory.descriptor(), identity).unwrap();
+        assert_eq!(loaded.records, old().records);
+        assert_eq!(loaded.next_number, NEXT);
+        assert_eq!(loaded.wall_high_water, 10);
+        !loaded.moved
+    };
+    let (directory, result, calls) = attempt(None);
+    assert_eq!(result, Ok(()));
+    assert!(stored(&directory, &other));
+
+    for (index, call) in calls.iter().enumerate() {
+        for fault in FAULTS {
+            let (directory, result, trace) = attempt(Some((At::Call(index), fault)));
+            let case = format!("{:?} {fault:?}", call.step);
+            if matches!(fault, Fault::Interrupt) {
+                assert_eq!(result, Ok(()), "{case}");
+            }
+            let renamed = trace
+                .iter()
+                .any(|call| call.step == Step::Rename && call.done);
+            assert_eq!(stored(&directory, &other), renamed, "{case}");
+            assert_eq!(stored(&directory, &identity()), !renamed, "{case}");
         }
     }
 }
@@ -839,11 +885,6 @@ fn a_refused_file_is_reported_and_left_alone() {
             "different later format",
             br#"{"version":9,"content":[]}"#.to_vec(),
             Error::UnsupportedVersion,
-        ),
-        (
-            "other origin",
-            body("engine.example", "other.example"),
-            Error::OtherIdentity,
         ),
         (
             "other pin",
