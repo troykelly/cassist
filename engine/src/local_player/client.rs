@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Sends one command to the running server and prints its answer.
 
+use super::library::MAX_NAME;
 use super::protocol::{
     current_user, socket_directory, Request, Response, COMMAND_LIMIT, IO_LIMIT, MAX_REQUEST,
     MAX_RESPONSE, SOCKET,
@@ -85,7 +86,12 @@ fn print(request: &Request, response: &Response) -> std::io::Result<()> {
             writeln!(stderr, "list_truncated")?;
         }
         if listing.unsupported_names > 0 {
-            writeln!(stderr, "unsupported_names {}", listing.unsupported_names)?;
+            writeln!(
+                stderr,
+                "unsupported_names {}: left out, because a name is not UTF-8, is longer than \
+                 {MAX_NAME} bytes, or contains control or text-direction characters",
+                listing.unsupported_names
+            )?;
         }
     }
     stdout.flush()

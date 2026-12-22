@@ -8,6 +8,10 @@
 
 use std::{fs::File, path::PathBuf, sync::Arc};
 
+mod anchor;
+mod board;
+mod handover;
+mod length;
 mod linux;
 mod process;
 mod queue;
@@ -69,6 +73,17 @@ pub(super) enum State {
 pub(super) struct Status {
     pub(super) state: State,
     pub(super) track: Option<String>,
+    /// Differs for every playback of a track since the server started, even of
+    /// the same one again. Pausing and seeking keep it. `None` without a track.
+    pub(super) instance: Option<u64>,
+    /// As the file states it. `None` if it does not, or is not yet read.
+    pub(super) duration_ms: Option<u64>,
+    /// Seeks accepted since the server started. A difference means that the
+    /// position jumped, even if several changes were noticed as one.
+    pub(super) seeks: u64,
+    /// Rises with each real pause and resume, and when the position turns out
+    /// to be more than a second from where it should be by then.
+    pub(super) clock_breaks: u64,
     /// Content rendered so far, not content heard.
     pub(super) rendered_position_ms: u64,
     pub(super) error: Option<&'static str>,
@@ -91,8 +106,11 @@ pub(super) struct QueueStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Error {
     Unavailable,
+    ShuttingDown,
     Busy,
     NotActive,
+    /// The playback that a command was meant for is over.
+    TrackChanged,
     InvalidPosition,
     UnsupportedDevice,
     DecoderUnavailable,
@@ -110,8 +128,10 @@ impl Error {
     pub(super) fn category(&self) -> &'static str {
         match self {
             Self::Unavailable => "player_unavailable",
+            Self::ShuttingDown => "shutting_down",
             Self::Busy => "player_busy",
             Self::NotActive => "not_active",
+            Self::TrackChanged => "track_changed",
             Self::InvalidPosition => "invalid_position",
             Self::UnsupportedDevice => "unsupported_device",
             Self::DecoderUnavailable => "decoder_unavailable",
@@ -124,4 +144,6 @@ impl Error {
     }
 }
 
-pub(super) use linux::Player;
+pub(super) use board::Changes;
+pub(super) use handover::{Command, Completion, Refusal};
+pub(super) use linux::{Player, MAX_POSITION_MS};

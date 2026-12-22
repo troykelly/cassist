@@ -43,24 +43,66 @@ non-zero and prints one short error category, such as `not_found`,
 | `renderedPositionMs` | Position in the audio the engine has rendered |
 | `error` | Error category, or null |
 | `presentation` | Always `unknown` |
+| `trackInstance` | Number of this playback, never used twice while the server runs |
+| `durationMs` | [Length](#length) the file states, or null if unknown or not yet read |
 | `queuePosition` | Place of `track` in the folder being played, from 1 |
 | `queueLength` | Number of files in that folder's queue |
 | `queueTruncated` | `true` if the folder holds more than the queue |
 | `skippedTracks` | Number of files in the folder that could not be played |
 | `lastSkipped` | Of those, the one tried last: its `track` and `error` |
 
-The last five are absent when they do not apply. The queue fields are absent for a
-single file. After a folder ends, the two skip fields stay until the next `play` or
+The last seven are absent when they do not apply. The queue fields are absent for a
+single file. `trackInstance` changes whenever a file starts, even the same one again.
+Pause, resume and seek keep it. After a folder ends, the two skip fields stay until the next `play` or
 `stop`.
 
 `list` prints one sorted entry per line, relative to the library root, with `/`
 after directories. It shows directories and `flac`, `mp3`, `m4a`, `aac` and `wav`
-files. One request reads one directory, examines at most 16,384 entries and
-prints at most 1,024. If either limit applies, it prints `list_truncated` on
-standard error. When the first limit applies, the entries shown are an arbitrary
-part of the directory. Entries whose names are not UTF-8, or contain control or
-text-direction characters, are not shown or playable. Standard error reports
-their count as `unsupported_names`.
+files. One request reads one directory, examines at most 16,384 entries and prints
+at most 1,024. If either limit applies, it prints `list_truncated` on standard
+error. When the first limit applies, the entries shown are an arbitrary part of the
+directory. Entries whose names are not UTF-8, are longer than 255 bytes, or contain
+control or text-direction characters, are not shown or playable. Some network shares
+allow names over 255 bytes, for example 90 Chinese characters. If any entry is left
+out, standard error says how many and why, in a line that begins with
+`unsupported_names`.
+
+### Different versions
+
+Use the client of the same version as the running server. An older client refuses
+fields it does not know, so its `status` fails with `invalid_response` while a track
+is shown, although the player is fine. Its other commands still work.
+
+The [private installer](private-install.md) can meet this after an interrupted
+upgrade: it asks with the old client while the new server may already run, and then
+its `status` can wrongly say that the player is not healthy. Run the command that
+its `status` names to finish or undo the upgrade. Nothing needs to be uninstalled. To
+check the player first, run `player stop`, which ends the music, and then the
+installer's `status` again. It should no longer call the player unhealthy, but it
+still fails until the interrupted upgrade is settled.
+
+### Length
+
+`durationMs` is what the file itself states. It is never estimated from the size or
+the bit rate. It can differ from what the decoder produces by about one codec frame,
+and a damaged file can state a wrong length.
+
+| Extension | Length comes from | Null if |
+| --- | --- | --- |
+| `flac` | Sample count in STREAMINFO | The encoder left it out |
+| `wav` | Size of the audio data | The file is cut off, or was written without a size |
+| `m4a` | Length of the first audio track after edits | The file is fragmented, or its index is damaged |
+| `mp3` | Frame count in a Xing or Info header, less the padding the encoder noted | There is no such header, or its size does not match the file |
+| `aac` | Nothing: raw ADTS states no length | Always |
+
+Most encoders write the MP3 header, for variable bit rates too. Without it, only
+reading the whole file would tell, so the length stays unknown.
+
+The player reads the length from the file it already opened, on a thread of its own,
+once the decoder has started. It makes at most 512 small reads, begins none after 5
+seconds, and decodes nothing. A read that hangs cannot be cancelled. While four of
+them hang, the length of further files stays unknown, until one of the four answers.
+Playback waits for none of this.
 
 ## Folders
 
@@ -149,8 +191,15 @@ conversion, such as an alias for a raw device, cannot be detected.
 `player_busy` or `timed_out` means the outcome is unknown: check `status` before
 trying again.
 
-`library_busy` means four `list` or `play` requests are already waiting for
-storage. The other commands still work.
+A command that the player has not finished 4 seconds after taking it gets
+`player_busy`, also if it only waited behind others. `list`, and a `play` that still
+waits for storage, get `timed_out` after 10 seconds. At most four commands wait
+while the player is busy with another, and further ones get `player_busy` at once.
+`stop` is never refused because the queue is full, but it keeps its turn behind what
+is already waiting.
+
+`library_busy` means four `list` or `play` requests are already waiting for storage,
+or that the system has no thread to spare. The other commands still work.
 
 ## Failures
 
@@ -160,7 +209,10 @@ storage. The other commands still work.
   [Folders](#folders). The first audio after a seek may take 30 seconds, except that
   a seek to 0 has the ordinary 15 second limit. MP3 is decoded from the start to
   find the position, so it gets a further twentieth of the position, up to 5 minutes
-  in total. Until then the output is silent.
+  in total. Until then the output is silent. A pause ends a stall that has not
+  failed yet, and after the resume the decoder gets its full time again. So
+  alternating `pause` and `resume` can postpone the failure. Repeating `resume`
+  alone changes nothing.
 - **Damaged files:** A file with no decodable audio, or an MP4 whose index is
   missing, fails. `ffmpeg` skips damaged parts and reports success for most
   truncated FLAC, MP3, AAC, WAV and MP4 files, so these can end early and look
@@ -170,7 +222,10 @@ storage. The other commands still work.
   driver, can survive. A decoder that spins is limited to one hour of CPU time.
 - **Unresponsive storage:** If a network or FUSE filesystem stops responding,
   commands can return `player_busy` until it recovers. If it blocks the player's
-  own thread, for example while closing a track, sound stops too.
+  own thread, for example while closing a track, sound stops too. If the system had no
+  thread to spare when a `play` was refused, its file is closed by the next `list` or
+  `play`, whoever sends it. That one can then hang too. Others still work meanwhile:
+  only one request at a time closes such files.
 
 ## Access
 
@@ -209,6 +264,14 @@ with their conditional commands. Here one user on one machine asks one process t
 play a folder. The queue is a list of names in memory, has no entry IDs or revisions,
 is not stored, and is not visible to any v1 session. It must not become a way around
 the v1 contract.
+
+**Watchers are told when the position leaves its line.** Code inside the server can
+wait for changes and work out the position in between, so a position that moves in real
+time wakes nobody. Each seek, pause and resume is counted. So is a position more than 1
+second ahead or behind, once content is rendered again: waits and clock drift add up,
+and time that is caught up does not count. A device that does not play in real time,
+such as ALSA `null`, runs ahead and causes about one such change a second. The counts
+are not part of `status`.
 
 **The CLI is outside the app WSS rule.** The [app transport decision](ws-routing.md)
 governs how apps choose between verified local WSS and the remote path. This CLI is
