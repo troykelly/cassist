@@ -1,0 +1,1195 @@
+use super::*;
+use crate::{
+    lan::{AccessList, Permission, Secret},
+    lan_service::{http, ws, PairingHandoff},
+};
+use rustls::pki_types::PrivatePkcs8KeyDer;
+use serde_json::Value;
+use std::{
+    fs::{self, File, Permissions},
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    time::Instant,
+};
+use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+
+/// One synthetic player: its identity, address and pairing directory. They stay
+/// the same when the service restarts.
+struct Fixture {
+    path: PathBuf,
+    listener: TcpListener,
+    leaf: CertificateDer<'static>,
+    key: Vec<u8>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "cassist-synthetic-service-{:032x}",
+            u128::from_ne_bytes(nonce)
+        ));
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
+        let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        Self {
+            path,
+            listener: TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap(),
+            leaf: certificate.cert.into(),
+            key: certificate.signing_key.serialize_der(),
+        }
+    }
+
+    fn directory(&self) -> OwnedFd {
+        File::open(&self.path).unwrap().into()
+    }
+
+    fn address(&self) -> SocketAddr {
+        self.listener.local_addr().unwrap()
+    }
+
+    fn key(&self) -> PrivateKeyDer<'static> {
+        PrivatePkcs8KeyDer::from(self.key.clone()).into()
+    }
+
+    /// Hands over a copy of the bound listener. Binding the port again could
+    /// fail while a process that another test starts still holds a copy.
+    fn start(&self) -> Result<LocalService, PairingStartError> {
+        self.start_with(ws::LocalPlayer::Off)
+    }
+
+    fn start_with(&self, player: ws::LocalPlayer) -> Result<LocalService, PairingStartError> {
+        let address = self.address();
+        let origin = format!("https://{address}");
+        let (identity, tls) =
+            Identity::configure(address, &origin, self.leaf.clone(), &self.key()).unwrap();
+        let state = open(identity, self.directory(), player)?;
+        LocalService::listen_with_pairings(self.listener.try_clone().unwrap(), state, tls)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Longer than any save here takes.
+const LONG: Duration = Duration::from_secs(20);
+
+/// Opens the pairing directory again, as the owner does after a revocation.
+fn reopen(fixture: &Fixture) -> impl FnOnce() -> io::Result<OwnedFd> + Send + 'static {
+    let path = fixture.path.clone();
+    move || File::open(path).map(OwnedFd::from)
+}
+
+/// A result arrives just before its slot is free again.
+fn wait_for_revoke_slots(service: &LocalService) {
+    wait_for("revocation slots", || {
+        pairings(service).revokes.available_permits() == REVOKE_SLOTS
+    });
+}
+
+fn revoke(service: &LocalService, fixture: &Fixture, id: GrantId) -> (bool, RevocationSave) {
+    let revocation = service.revoke_grant_saved(id, reopen(fixture)).unwrap();
+    (revocation.found, revocation.wait(LONG).unwrap())
+}
+
+/// Whether the stored file names this grant.
+fn stores(fixture: &Fixture, id: GrantId) -> bool {
+    fs::read_to_string(fixture.path.join("controllers.json"))
+        .unwrap()
+        .contains(&id.wire())
+}
+
+fn category(result: Result<LocalService, PairingStartError>) -> &'static str {
+    match result {
+        Err(PairingStartError::Store(error)) => error.category(),
+        Err(PairingStartError::Listener(error)) => panic!("not a store error: {error}"),
+        Ok(_) => panic!("must not start"),
+    }
+}
+
+#[test]
+fn a_store_failure_keeps_its_category_and_leaves_no_lock() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    assert_eq!(category(fixture.start()), "pairing_store_in_use");
+    service.shutdown().unwrap();
+
+    fs::set_permissions(&fixture.path, Permissions::from_mode(0o755)).unwrap();
+    let address = fixture.address();
+    let result = LocalService::bind_with_pairings(
+        address,
+        &format!("https://{address}"),
+        fixture.leaf.clone(),
+        fixture.key(),
+        fixture.directory(),
+    );
+    assert_eq!(category(result), "pairing_store_unsafe_directory");
+    fs::set_permissions(&fixture.path, Permissions::from_mode(0o700)).unwrap();
+    drop(fixture.start().unwrap());
+}
+
+#[test]
+fn only_a_service_with_a_store_uses_its_instance() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let pairings = service.state.pairings.as_ref().unwrap();
+    let instance = URL_SAFE_NO_PAD.encode(pairings.store.instance());
+    assert_eq!(service.state.instance, instance);
+    service.shutdown().unwrap();
+    assert_ne!(fixture.start().unwrap().state.instance, instance);
+
+    let address = fixture.address();
+    let memory = LocalService::start(
+        fixture.listener.try_clone().unwrap(),
+        &format!("https://{address}"),
+        fixture.leaf.clone(),
+        fixture.key(),
+    )
+    .unwrap();
+    assert!(memory.state.pairings.is_none());
+}
+
+/// One request through the real handler, over memory instead of TLS.
+fn exchange(service: &LocalService, request: &str) -> String {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (mut client, mut server) = duplex(16 * 1024);
+        client.write_all(request.as_bytes()).await.unwrap();
+        http::serve(&mut server, &service.state).await.unwrap();
+        drop(server);
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        response
+    })
+}
+
+fn status(response: &str) -> u16 {
+    response.split(' ').nth(1).unwrap().parse().unwrap()
+}
+
+fn body(response: &str) -> Value {
+    serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+fn issue(service: &LocalService, acl: AccessList) -> PairingHandoff {
+    service.issue_grant(Permission::Control, acl).unwrap()
+}
+
+fn player(service: &LocalService) -> PairingHandoff {
+    issue(service, AccessList::for_local_player())
+}
+
+/// A grant whose controller is never stored.
+fn narrow(service: &LocalService) -> PairingHandoff {
+    let acl = AccessList::new(&["target"], &["source"], &["graph"], &[]).unwrap();
+    issue(service, acl)
+}
+
+fn redeem_request(service: &LocalService, grant: &str, nonce: u8) -> String {
+    let nonce = URL_SAFE_NO_PAD.encode([nonce; 32]);
+    let body = serde_json::json!({"grant": grant, "retryNonce": nonce}).to_string();
+    format!(
+        "POST /v1/pairing HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        service.address,
+        body.len()
+    )
+}
+
+fn redeem_secret(service: &LocalService, grant: &str, nonce: u8) -> String {
+    exchange(service, &redeem_request(service, grant, nonce))
+}
+
+fn redeem_grant(service: &LocalService, grant: &PairingHandoff, nonce: u8) -> String {
+    redeem_secret(service, &secret(grant), nonce)
+}
+
+/// Pairs, and returns the access token.
+fn pair(service: &LocalService, grant: &PairingHandoff) -> String {
+    let response = redeem_grant(service, grant, 1);
+    assert_eq!(status(&response), 201, "{response}");
+    body(&response)["accessToken"].as_str().unwrap().to_owned()
+}
+
+fn get(service: &LocalService, path: &str, token: &str) -> u16 {
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\n\r\n",
+        service.address
+    );
+    status(&exchange(service, &request))
+}
+
+fn upgrade(service: &LocalService, token: &str) -> u16 {
+    let request = format!(
+        "GET /v1/app HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Protocol: cassist.app.v1\r\nAuthorization: Bearer {token}\r\n\r\n",
+        service.address
+    );
+    status(&exchange(service, &request))
+}
+
+fn pairings(service: &LocalService) -> &Pairings {
+    service.state.pairings.as_ref().unwrap()
+}
+
+fn parts(error: &io::Error) -> &PairingShutdownError {
+    error.get_ref().unwrap().downcast_ref().unwrap()
+}
+
+fn secret(grant: &PairingHandoff) -> String {
+    let envelope: Value = serde_json::from_slice(&grant.envelope).unwrap();
+    envelope["grant"].as_str().unwrap().to_owned()
+}
+
+/// Starts or joins the save of a pairing, as the handler does, without a wait.
+fn start_save(
+    state: &Arc<State>,
+    grant: &PairingHandoff,
+    nonce: u8,
+) -> Result<watch::Receiver<SaveResult>, Problem> {
+    let request = PairingRequest {
+        grant: Secret::parse(&secret(grant)).unwrap(),
+        retry_nonce: Secret::parse(&URL_SAFE_NO_PAD.encode([nonce; 32])).unwrap(),
+    };
+    start_or_join(state, &Arc::new(request))
+}
+
+/// Another thread panics while it holds what `hold` returns.
+fn panic_holding<T>(hold: impl FnOnce() -> T + Send) {
+    thread::scope(|scope| {
+        let panicked = scope.spawn(|| {
+            let _held = hold();
+            panic!("synthetic panic");
+        });
+        assert!(panicked.join().is_err());
+    });
+}
+
+fn wait_for(what: &str, ready: impl Fn() -> bool) {
+    let limit = Instant::now() + Duration::from_secs(20);
+    while !ready() {
+        assert!(Instant::now() < limit, "timed out: {what}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_stored_token_survives_a_restart_and_opens_only_the_app_socket() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    let token = pair(&service, &grant);
+    assert_eq!(pair(&service, &grant), token, "a replay");
+    let other = pair(&service, &narrow(&service));
+    assert_eq!(get(&service, "/v1/capabilities", &other), 200);
+    service.shutdown().unwrap();
+
+    let service = fixture.start().unwrap();
+    // 404 and not 401: the token is valid, but has no right to the others.
+    for (path, expected) in [
+        ("/v1/capabilities", 200),
+        ("/v1/sessions", 404),
+        ("/v1/providers", 404),
+    ] {
+        assert_eq!(get(&service, path, &token), expected, "{path}");
+        assert_eq!(get(&service, path, &other), 401, "{path}");
+    }
+    assert_eq!(upgrade(&service, &token), 101);
+    assert_eq!(upgrade(&service, &other), 401);
+    assert_eq!(status(&redeem_grant(&service, &grant, 1)), 403);
+}
+
+#[test]
+fn a_slow_disk_limits_waiting_pairings_and_loses_none() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grants = [player(&service), player(&service), player(&service)];
+    let slots = &pairings(&service).redeems;
+    let held = pairings(&service).store.hold_disk();
+    thread::scope(|scope| {
+        let waiting = [&grants[0], &grants[1]].map(|grant| {
+            let service = &service;
+            scope.spawn(move || redeem_grant(service, grant, 1))
+        });
+        wait_for("both slots", || slots.available_permits() == 0);
+        let refused = redeem_grant(&service, &grants[2], 1);
+        assert_eq!(status(&refused), 429);
+        assert!(refused.contains("Retry-After: "));
+        // None of these needs the disk.
+        let invalid = redeem_secret(&service, &URL_SAFE_NO_PAD.encode([9; 32]), 1);
+        assert_eq!(status(&invalid), 403);
+        let token = pair(&service, &narrow(&service));
+        assert_eq!(get(&service, "/v1/capabilities", &token), 200);
+        for waiting in waiting {
+            let response = waiting.join().unwrap();
+            assert_eq!(status(&response), 503);
+            assert!(response.contains("Retry-After: "));
+        }
+    });
+    assert_eq!(slots.available_permits(), 0, "the saves still wait");
+    drop(held);
+    wait_for("the saves", || slots.available_permits() == REDEEM_SLOTS);
+    for grant in &grants {
+        let token = pair(&service, grant);
+        assert_eq!(get(&service, "/v1/capabilities", &token), 200);
+    }
+}
+
+#[test]
+fn a_pairing_that_is_not_saved_is_unavailable_and_keeps_the_grant() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    // A directory under the temporary name makes every save fail.
+    let blocker = fixture.path.join("controllers.json.tmp");
+    fs::create_dir(&blocker).unwrap();
+    assert_eq!(status(&redeem_grant(&service, &grant, 1)), 503);
+    fs::remove_dir(&blocker).unwrap();
+    pair(&service, &grant);
+
+    let problem = |error: RedeemError| Problem::from(error);
+    assert!(matches!(
+        problem(RedeemError::ClockBehind),
+        Problem::Unavailable
+    ));
+    assert!(matches!(
+        problem(PairingError::Capacity.into()),
+        Problem::RateLimited
+    ));
+    assert!(matches!(
+        problem(PairingError::InvalidGrant.into()),
+        Problem::InvalidGrant
+    ));
+}
+
+#[test]
+fn a_revocation_reports_whether_it_was_saved_and_where() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    let token = pair(&service, &grant);
+    let blocker = fixture.path.join("controllers.json.tmp");
+    fs::create_dir(&blocker).unwrap();
+    let (found, save) = revoke(&service, &fixture, grant.id);
+    let RevocationSave::NotSaved(Some(error)) = save else {
+        panic!("{save:?}");
+    };
+    assert!(found);
+    assert_eq!(error.category(), "pairing_save_failed");
+    assert_eq!(get(&service, "/v1/capabilities", &token), 401);
+    assert!(stores(&fixture, grant.id));
+    fs::remove_dir(&blocker).unwrap();
+    let repeated = revoke(&service, &fixture, grant.id);
+    assert_eq!(repeated, (false, RevocationSave::Saved));
+    assert!(!stores(&fixture, grant.id));
+
+    wait_for_revoke_slots(&service);
+    let elsewhere = Fixture::new();
+    let replaced = (false, RevocationSave::DirectoryReplaced);
+    assert_eq!(revoke(&service, &elsewhere, grant.id), replaced);
+    let missing = service.revoke_grant_saved(grant.id, || Err(io::ErrorKind::NotFound.into()));
+    let save = missing.unwrap().wait(LONG).unwrap();
+    assert_eq!(save, RevocationSave::DirectoryReplaced);
+}
+
+#[test]
+fn a_revocation_closes_sockets_while_the_disk_hangs() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let [first, second, last] = [(); 3].map(|()| narrow(&service));
+    let stored = player(&service);
+    let tokens = [&first, &second, &last].map(|grant| pair(&service, grant));
+    let stored_token = pair(&service, &stored);
+    let socket = |token: &str| {
+        let bearer = Secret::parse(token).unwrap();
+        ws::Admission::new(&service.state, bearer, false, false, false).unwrap()
+    };
+    let slots = &pairings(&service).revokes;
+    wait_for("the redemption", || {
+        pairings(&service).redeems.available_permits() == REDEEM_SLOTS
+    });
+    let held = pairings(&service).store.hold_disk();
+    let waiting = service
+        .revoke_grant_saved(first.id, reopen(&fixture))
+        .unwrap();
+    let open = socket(&tokens[1]);
+    let player_socket = socket(&stored_token);
+    let also_waiting = service
+        .revoke_grant_saved(second.id, reopen(&fixture))
+        .unwrap();
+    assert!(open.is_invalidated());
+    assert_eq!(slots.available_permits(), 0);
+    drop(open); // Only two sockets fit.
+    assert!(!player_socket.is_invalidated());
+
+    // No slot is left. Only the save is missing.
+    let open = socket(&tokens[2]);
+    for (id, token) in [(last.id, &tokens[2]), (stored.id, &stored_token)] {
+        let not_saved = (true, RevocationSave::NotSaved(None));
+        assert_eq!(revoke(&service, &fixture, id), not_saved);
+        assert_eq!(get(&service, "/v1/capabilities", token), 401);
+    }
+    assert!(open.is_invalidated());
+    assert!(player_socket.is_invalidated());
+    assert!(service.paired_controllers().unwrap().is_empty());
+    let waiting = waiting.wait(Duration::ZERO).unwrap_err();
+    assert!(waiting.found);
+
+    drop(held);
+    for waiting in [waiting, also_waiting] {
+        assert_eq!(waiting.wait(LONG).unwrap(), RevocationSave::Saved);
+    }
+    wait_for("a free slot", || slots.available_permits() > 0);
+    let repeated = revoke(&service, &fixture, stored.id);
+    assert_eq!(repeated, (false, RevocationSave::Saved));
+    assert!(!stores(&fixture, stored.id));
+}
+
+#[test]
+fn a_late_pairing_is_listed_recoverable_and_revocable() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    let held = pairings(&service).store.hold_disk();
+    assert_eq!(status(&redeem_grant(&service, &grant, 1)), 503);
+    assert!(service.paired_controllers().unwrap().is_empty());
+    drop(held);
+    wait_for("the late pairing", || {
+        !service.paired_controllers().unwrap().is_empty()
+    });
+    let list = service.paired_controllers().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].grant_id, grant.id);
+    let token = pair(&service, &grant);
+    assert_eq!(get(&service, "/v1/capabilities", &token), 200);
+    let revoked = revoke(&service, &fixture, grant.id);
+    assert_eq!(revoked, (true, RevocationSave::Saved));
+    assert!(service.paired_controllers().unwrap().is_empty());
+    assert_eq!(get(&service, "/v1/capabilities", &token), 401);
+}
+
+#[test]
+fn a_grant_revoked_while_its_pairing_waits_leaves_no_controller() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    let held = pairings(&service).store.hold_disk();
+    thread::scope(|scope| {
+        let redeeming = scope.spawn(|| redeem_grant(&service, &grant, 1));
+        wait_for("the redemption", || {
+            pairings(&service).redeems.available_permits() < REDEEM_SLOTS
+        });
+        let revocation = service
+            .revoke_grant_saved(grant.id, reopen(&fixture))
+            .unwrap();
+        assert!(revocation.found);
+        drop(held);
+        assert_eq!(revocation.wait(LONG).unwrap(), RevocationSave::Saved);
+        // 503 only if this machine is so slow that the client's wait ended.
+        assert!(matches!(status(&redeeming.join().unwrap()), 403 | 503));
+    });
+    wait_for("the redemption", || {
+        pairings(&service).redeems.available_permits() == REDEEM_SLOTS
+    });
+    assert!(service.paired_controllers().unwrap().is_empty());
+    assert!(!stores(&fixture, grant.id));
+    assert_eq!(status(&redeem_grant(&service, &grant, 1)), 403);
+}
+
+#[test]
+fn the_list_shows_when_and_how_each_controller_was_paired() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let before = ClockSample::now().unwrap().unix_seconds;
+    let control = player(&service);
+    pair(&service, &control);
+    let read = service
+        .issue_grant(Permission::Read, AccessList::for_local_player())
+        .unwrap();
+    pair(&service, &read);
+    pair(&service, &narrow(&service)); // Not stored, so not listed.
+    let after = ClockSample::now().unwrap().unix_seconds;
+    let list = service.paired_controllers().unwrap();
+    let shown: Vec<_> = list.iter().map(|c| (c.grant_id, c.permission)).collect();
+    let expected = [
+        (read.id, Permission::Read),
+        (control.id, Permission::Control),
+    ];
+    assert_eq!(shown, expected, "newest first");
+    let numbers: Vec<_> = list.iter().map(|c| c.number).collect();
+    assert_eq!(numbers, [2, 1], "only stored controllers have one");
+    assert!(list.iter().all(|c| c.name.is_empty()));
+    for controller in &list {
+        assert!((before..=after).contains(&controller.paired_at_unix_seconds));
+        assert!(controller.expires_at_unix_seconds > after);
+    }
+    service.shutdown().unwrap();
+    let service = fixture.start().unwrap();
+    assert_eq!(service.paired_controllers().unwrap(), list);
+
+    let id = list[1].controller_id;
+    let revocation = service.revoke_controller_saved(id, reopen(&fixture));
+    let save = revocation.unwrap().wait(LONG).unwrap();
+    assert_eq!(save, RevocationSave::Saved);
+    assert_eq!(service.paired_controllers().unwrap(), list[..1]);
+}
+
+/// Leaves a revocation that is in effect, but not saved.
+fn unsaved_revocation(service: &LocalService, fixture: &Fixture) -> GrantId {
+    let grant = player(service);
+    pair(service, &grant);
+    let blocker = fixture.path.join("controllers.json.tmp");
+    fs::create_dir(&blocker).unwrap();
+    let (_, save) = revoke(service, fixture, grant.id);
+    assert!(matches!(save, RevocationSave::NotSaved(Some(_))));
+    fs::remove_dir(&blocker).unwrap();
+    assert!(stores(fixture, grant.id));
+    grant.id
+}
+
+#[test]
+fn the_keeper_retries_an_unsaved_revocation() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let id = unsaved_revocation(&service, &fixture);
+    // The service's own keeper does the same, but only after a minute.
+    let keeper = Keeper::start(&service.state, Duration::from_millis(10)).unwrap();
+    wait_for("the retry", || !stores(&fixture, id));
+    drop(keeper);
+}
+
+#[test]
+fn only_a_shutdown_makes_a_last_save() {
+    for shutdown in [true, false] {
+        let fixture = Fixture::new();
+        let service = fixture.start().unwrap();
+        let id = unsaved_revocation(&service, &fixture);
+        if shutdown {
+            service.shutdown().unwrap();
+            assert!(!stores(&fixture, id));
+            // Free at once, without any wait here.
+            fixture.start().unwrap().shutdown().unwrap();
+        } else {
+            drop(service);
+            wait_for("a free directory", || fixture.start().is_ok());
+            assert!(stores(&fixture, id));
+        }
+    }
+}
+
+#[test]
+fn a_shutdown_ends_in_time_while_the_disk_hangs() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let state = Arc::clone(&service.state);
+    let held = state.pairings.as_ref().unwrap().store.hold_disk();
+    let begin = Instant::now();
+    let error = service.shutdown().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    let parts = parts(&error);
+    assert!(parts.service.is_none());
+    assert_eq!(parts.save, Some(ShutdownSaveError::NotConfirmed));
+    assert!(parts.directory_in_use);
+    // The player has ten seconds.
+    assert!(begin.elapsed() < Duration::from_secs(8));
+    assert_eq!(category(fixture.start()), "pairing_store_in_use");
+    drop(held);
+    drop(state);
+    wait_for("a free directory", || fixture.start().is_ok());
+}
+
+#[test]
+fn a_retry_joins_the_save_of_its_grant() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let state = &service.state;
+    let grants = [player(&service), player(&service), player(&service)];
+    let slots = &pairings(&service).redeems;
+    let held = pairings(&service).store.hold_disk();
+    let first = start_save(state, &grants[0], 1).unwrap();
+    let retry = start_save(state, &grants[0], 1).unwrap();
+    let wrong_nonce = start_save(state, &grants[0], 2).unwrap();
+    assert_eq!(slots.available_permits(), REDEEM_SLOTS - 1);
+    let other = start_save(state, &grants[1], 1).unwrap();
+    assert_eq!(slots.available_permits(), 0);
+    assert!(matches!(
+        start_save(state, &grants[2], 1),
+        Err(Problem::RateLimited)
+    ));
+    // Still possible when every slot is taken.
+    drop(start_save(state, &grants[0], 1).unwrap());
+    drop(held);
+    wait_for("the saves", || slots.available_permits() == REDEEM_SLOTS);
+    for result in [first, retry, wrong_nonce, other] {
+        assert_eq!(*result.borrow(), Some(Ok(())));
+    }
+    assert_eq!(status(&redeem_grant(&service, &grants[0], 2)), 403);
+    pair(&service, &grants[0]);
+    pair(&service, &grants[2]);
+}
+
+#[test]
+fn revocations_are_saved_while_all_pairing_slots_wait() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let old = player(&service);
+    pair(&service, &old);
+    let grants = [player(&service), player(&service)];
+    let slots = &pairings(&service).redeems;
+    wait_for("the redemption", || {
+        slots.available_permits() == REDEEM_SLOTS
+    });
+    let held = pairings(&service).store.hold_disk();
+    let saves = grants
+        .each_ref()
+        .map(|grant| start_save(&service.state, grant, 1).unwrap());
+    assert_eq!(slots.available_permits(), 0);
+    let revocation = service
+        .revoke_grant_saved(old.id, reopen(&fixture))
+        .unwrap();
+    // It has a place of its own, so it waits instead of giving up.
+    let revocation = revocation.wait(Duration::ZERO).unwrap_err();
+    drop(held);
+    assert_eq!(revocation.wait(LONG).unwrap(), RevocationSave::Saved);
+    wait_for("the saves", || slots.available_permits() == REDEEM_SLOTS);
+    for save in saves {
+        assert_eq!(*save.borrow(), Some(Ok(())));
+    }
+    assert!(!stores(&fixture, old.id));
+}
+
+#[test]
+fn a_revocation_between_the_save_and_the_reply_withholds_the_token() {
+    use std::future::Future;
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    let request = redeem_request(&service, &secret(&grant), 1);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let response = runtime.block_on(async {
+        let (mut client, mut server) = duplex(16 * 1024);
+        client.write_all(request.as_bytes()).await.unwrap();
+        {
+            let mut serve = std::pin::pin!(http::serve(&mut server, &service.state));
+            let waits = std::future::poll_fn(|cx| {
+                // The disk hangs for as long as this first step takes.
+                let _held = pairings(&service).store.hold_disk();
+                std::task::Poll::Ready(serve.as_mut().poll(cx).is_pending())
+            });
+            assert!(waits.await);
+            // The handler does not run meanwhile, as this blocks its thread.
+            wait_for("the save", || {
+                !service.paired_controllers().unwrap().is_empty()
+            });
+            let revoked = revoke(&service, &fixture, grant.id);
+            assert_eq!(revoked, (true, RevocationSave::Saved));
+            serve.await.unwrap();
+        }
+        drop(server);
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        response
+    });
+    assert_eq!(status(&response), 403);
+    assert!(!response.contains("accessToken"));
+}
+
+#[test]
+fn the_directory_is_opened_again_only_after_the_save() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    pair(&service, &grant);
+    let (tell, seen) = mpsc::channel();
+    let open = reopen(&fixture);
+    let (file, id) = (fixture.path.join("controllers.json"), grant.id.wire());
+    let revocation = service.revoke_grant_saved(grant.id, move || {
+        let stored = fs::read_to_string(file)?.contains(&id);
+        tell.send(stored).unwrap();
+        open()
+    });
+    let save = revocation.unwrap().wait(LONG).unwrap();
+    assert_eq!(save, RevocationSave::Saved);
+    assert_eq!(seen.try_recv(), Ok(false));
+}
+
+#[test]
+fn a_revoked_controller_loses_its_socket_while_the_disk_hangs() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    pair(&service, &player(&service));
+    let response = body(&redeem_grant(&service, &player(&service), 1));
+    let id = ControllerId::parse(response["controllerId"].as_str().unwrap()).unwrap();
+    let bearer = Secret::parse(response["accessToken"].as_str().unwrap()).unwrap();
+    let socket = ws::Admission::new(&service.state, bearer, false, false, false).unwrap();
+    let held = pairings(&service).store.hold_disk();
+    let revocation = service
+        .revoke_controller_saved(id, reopen(&fixture))
+        .unwrap();
+    assert!(revocation.found);
+    assert!(socket.is_invalidated());
+    drop(held);
+    assert_eq!(revocation.wait(LONG).unwrap(), RevocationSave::Saved);
+    assert_eq!(service.paired_controllers().unwrap().len(), 1);
+}
+
+/// A `Held` is all that the player keeps of this service for a call.
+#[test]
+fn a_command_that_the_player_still_has_does_not_keep_the_directory() {
+    use crate::lan_service::player::orders::Slot;
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    pair(&service, &player(&service));
+    let id = service.paired_controllers().unwrap()[0].controller_id;
+    let orders = service.state.app.controllers().get(id);
+    let command = orders.open(Slot::Command, orders.number()).ok().unwrap();
+    drop(orders);
+    service.shutdown().unwrap();
+    let again = fixture.start().unwrap();
+    assert_eq!(again.paired_controllers().unwrap().len(), 1);
+    drop(command);
+}
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
+
+/// An app socket over real TLS that offers the player extension.
+async fn player_socket(service: &LocalService, fixture: &Fixture, token: &str) -> Socket {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(fixture.leaf.clone()).unwrap();
+    let mut config =
+        rustls::ClientConfig::builder_with_provider(crate::lan_service::tls_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let socket = tokio::net::TcpStream::connect(service.address)
+        .await
+        .unwrap();
+    let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let mut tls = connector.connect(name, socket).await.unwrap();
+    let request = format!(
+        "GET /v1/app HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Protocol: cassist.app.v1\r\nCassist-Local-Player: 1\r\n\
+         Authorization: Bearer {token}\r\n\r\n",
+        service.address
+    );
+    tls.write_all(request.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(tls.read_u8().await.unwrap());
+    }
+    assert!(head.starts_with(b"HTTP/1.1 101 "));
+    let role = tokio_tungstenite::tungstenite::protocol::Role::Client;
+    Socket::from_raw_socket(tls, role, None).await
+}
+
+async fn ask(socket: &mut Socket, id: u32, op: &str, body: Value) {
+    use futures_util::SinkExt as _;
+    let request =
+        serde_json::json!({"type":"request","id":id,"op":op,"timeoutMs":5000,"body":body});
+    let message = tokio_tungstenite::tungstenite::Message::Text(request.to_string().into());
+    socket.send(message).await.unwrap();
+}
+
+async fn answer(socket: &mut Socket) -> Value {
+    use futures_util::StreamExt as _;
+    let message = socket.next().await.unwrap().unwrap();
+    serde_json::from_str(message.to_text().unwrap()).unwrap()
+}
+
+/// The whole way with the real player, up to a shutdown in which neither the
+/// storage nor the player answers.
+#[test]
+fn a_shutdown_does_not_wait_for_the_real_player_or_its_storage() {
+    let player_fixture = crate::local_player::fixture::Fixture::new();
+    player_fixture.file("synthetic.flac");
+    let fixture = Fixture::new();
+    let given = ws::LocalPlayer::On(Some(Arc::new(player_fixture.player())));
+    let service = fixture.start_with(given).unwrap();
+    let token = pair(&service, &player(&service));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let hang = std::cell::OnceCell::new();
+    let hold = std::cell::OnceCell::new();
+    let socket = runtime.block_on(async {
+        let steps = async {
+            let mut socket = player_socket(&service, &fixture, &token).await;
+            assert_eq!(answer(&mut socket).await["maxInFlight"], 4);
+            let empty = || serde_json::json!({});
+            ask(&mut socket, 1, "localplayer.browse", empty()).await;
+            let list = answer(&mut socket).await;
+            assert_eq!(list["body"]["items"][0]["title"], "synthetic");
+            ask(&mut socket, 2, "localplayer.watch", empty()).await;
+            let watch = answer(&mut socket).await;
+            assert_eq!(watch["body"]["snapshot"]["state"], "stopped");
+
+            assert!(hang.set(player_fixture.hang_storage()).is_ok());
+            assert!(hold.set(player_fixture.hold()).is_ok());
+            ask(&mut socket, 3, "localplayer.browse", empty()).await;
+            let pause = serde_json::json!({"kind":"pause"});
+            ask(&mut socket, 4, "localplayer.command", pause).await;
+            // Its answer comes after both have begun.
+            ask(&mut socket, 5, "engine.capabilities", empty()).await;
+            let reply = answer(&mut socket).await;
+            assert_eq!(reply["type"], "result");
+            assert_eq!(reply["id"], 5);
+            socket
+        };
+        timeout(LONG, steps).await.unwrap()
+    });
+    let begin = Instant::now();
+    service.shutdown().unwrap();
+    // Less than what a shutdown gives work that keeps the directory.
+    assert!(begin.elapsed() < STOP_WAIT);
+    // The directory is free, although both calls still wait.
+    fixture.start().unwrap().shutdown().unwrap();
+    drop(hold);
+    drop(hang);
+    drop(socket);
+}
+
+#[test]
+fn a_shutdown_waits_for_a_pairing_that_is_being_saved() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    let state = Arc::clone(&service.state);
+    let (tell, holding) = mpsc::channel();
+    let slow_disk = thread::spawn(move || {
+        let held = state.pairings.as_ref().unwrap().store.hold_disk();
+        tell.send(()).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        drop(held);
+    });
+    holding.recv().unwrap();
+    drop(start_save(&service.state, &grant, 1).unwrap());
+    service.shutdown().unwrap();
+    slow_disk.join().unwrap();
+    let list = fixture.start().unwrap().paired_controllers().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].grant_id, grant.id);
+}
+
+#[test]
+fn a_failed_authority_loses_no_stored_pairing_and_refuses_no_token() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    let token = pair(&service, &grant);
+    let next = player(&service);
+    panic_holding(|| service.state.authority.lock().unwrap());
+    // 503 and never 401 or 403: the client keeps its credential.
+    assert_eq!(get(&service, "/v1/capabilities", &token), 503);
+    assert_eq!(status(&redeem_grant(&service, &next, 1)), 503);
+    assert!(service.paired_controllers().is_err());
+    let revocation = service.revoke_grant_saved(grant.id, reopen(&fixture));
+    assert_eq!(revocation.err(), Some(PairingError::Unavailable));
+    let error = service.shutdown().unwrap_err();
+    let parts = parts(&error);
+    let Some(ShutdownSaveError::Failed(save)) = parts.save else {
+        panic!("{parts:?}");
+    };
+    assert_eq!(save.category(), "pairing_authority_unavailable");
+    assert!(!parts.directory_in_use, "a restart is possible at once");
+    let service = fixture.start().unwrap();
+    assert_eq!(get(&service, "/v1/capabilities", &token), 200);
+}
+
+#[test]
+fn a_shutdown_keeps_the_errors_of_the_service_and_of_the_save() {
+    let fixture = Fixture::new();
+    let mut service = fixture.start().unwrap();
+    let id = unsaved_revocation(&service, &fixture);
+    service.join().unwrap();
+    let blocker = fixture.path.join("controllers.json.tmp");
+    fs::create_dir(&blocker).unwrap();
+    let keeper = service.pairing_keeper.take().unwrap();
+    let failed = Err(io::ErrorKind::BrokenPipe.into());
+    let error = keeper.stop(&service.state, failed).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    let parts = parts(&error);
+    assert!(parts.service.is_some());
+    assert!(matches!(parts.save, Some(ShutdownSaveError::Failed(_))));
+    assert!(!parts.directory_in_use);
+    assert_eq!(
+        error.to_string(),
+        "local service shutdown incomplete: service failed; pairing_save_failed;"
+    );
+    assert!(stores(&fixture, id));
+}
+
+/// A process that another test starts holds copies of all descriptors for a
+/// moment. The store gives up its lock itself, so that such a copy keeps none.
+#[test]
+fn a_copied_descriptor_keeps_no_directory_lock() {
+    use nix::fcntl::{Flock, FlockArg};
+    let fixture = Fixture::new();
+    let lock = || {
+        let directory = File::open(&fixture.path).unwrap();
+        Flock::lock(directory, FlockArg::LockExclusiveNonblock).map_err(|(_, error)| error)
+    };
+    let held = lock().unwrap();
+    let copy = held.try_clone().unwrap();
+    assert!(lock().is_err());
+    drop(held);
+    drop(lock().unwrap());
+    drop(copy);
+}
+
+const HEALTHY: PairingHealth = PairingHealth {
+    unsaved_removal: false,
+    save_error: None,
+    saving_for: None,
+    restart_needed: false,
+    waiting: 0,
+    clock_behind: false,
+    failed_pairing: None,
+};
+
+/// The health once no save runs any more.
+fn settled(service: &LocalService) -> PairingHealth {
+    wait_for("all saves", || {
+        service.pairing_health().unwrap().waiting == 0
+    });
+    service.pairing_health().unwrap()
+}
+
+#[test]
+fn the_owner_sees_an_unsaved_revocation_until_it_is_saved() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    assert_eq!(service.pairing_health().unwrap(), HEALTHY);
+    let id = unsaved_revocation(&service, &fixture);
+    let health = settled(&service);
+    assert!(health.unsaved_removal);
+    let error = health.save_error.unwrap();
+    assert_eq!(error.category(), "pairing_save_failed");
+
+    // Also while the save that should end this still runs.
+    let held = pairings(&service).store.hold_disk();
+    let repeated = service.revoke_grant_saved(id, reopen(&fixture)).unwrap();
+    let health = service.pairing_health().unwrap();
+    assert!(health.unsaved_removal);
+    assert_eq!(health.waiting, 1);
+    drop(held);
+    assert_eq!(repeated.wait(LONG).unwrap(), RevocationSave::Saved);
+    assert_eq!(settled(&service), HEALTHY);
+}
+
+#[test]
+fn the_owner_sees_why_the_last_pairing_failed() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let failure = || {
+        let health = settled(&service);
+        health.failed_pairing.map(|error| error.category())
+    };
+    let grant = player(&service);
+    let blocker = fixture.path.join("controllers.json.tmp");
+    fs::create_dir(&blocker).unwrap();
+    assert_eq!(status(&redeem_grant(&service, &grant, 1)), 503);
+    fs::remove_dir(&blocker).unwrap();
+    assert_eq!(failure(), Some("pairing_save_failed"));
+    pair(&service, &grant);
+    assert_eq!(settled(&service), HEALTHY);
+
+    for _ in 1..32 {
+        pair(&service, &player(&service));
+        settled(&service);
+    }
+    let one_more = player(&service);
+    assert_eq!(status(&redeem_grant(&service, &one_more, 1)), 429);
+    assert_eq!(failure(), Some("pairing_no_place"));
+    let revoked = revoke(&service, &fixture, grant.id);
+    assert_eq!(revoked, (true, RevocationSave::Saved));
+    pair(&service, &one_more);
+    assert_eq!(failure(), None);
+}
+
+#[test]
+fn the_owner_sees_that_the_clock_stops_pairings() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    // As if the clock had been 24 days ahead until now.
+    // Sampled under the lock, or the service might read a later time first.
+    let mut authority = service.state.authority().unwrap();
+    let mut ahead = ClockSample::now().unwrap();
+    ahead.unix_seconds += 24 * 24 * 60 * 60;
+    authority.maintain(ahead).unwrap();
+    drop(authority);
+    assert!(service.pairing_health().unwrap().clock_behind);
+    let grant = player(&service);
+    assert_eq!(status(&redeem_grant(&service, &grant, 1)), 503);
+    let failed = settled(&service).failed_pairing;
+    assert_eq!(failed, Some(RedeemError::ClockBehind));
+}
+
+#[test]
+fn the_owner_sees_that_only_a_restart_helps() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    pair(&service, &grant);
+    settled(&service);
+    panic_holding(|| pairings(&service).store.hold_disk());
+    assert!(service.pairing_health().unwrap().restart_needed);
+    let (found, save) = revoke(&service, &fixture, grant.id);
+    assert!(found && matches!(save, RevocationSave::NotSaved(Some(_))));
+    let health = settled(&service);
+    assert!(health.restart_needed && health.unsaved_removal);
+    let error = service.shutdown().unwrap_err();
+    assert!(!parts(&error).directory_in_use);
+    // The restart brings the controller back. The owner can revoke it again.
+    let service = fixture.start().unwrap();
+    assert_eq!(service.pairing_health().unwrap(), HEALTHY);
+    let revoked = revoke(&service, &fixture, grant.id);
+    assert_eq!(revoked, (true, RevocationSave::Saved));
+}
+
+#[test]
+fn a_grant_revoked_during_its_save_is_no_failed_pairing() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    let held = pairings(&service).store.hold_disk();
+    let save = start_save(&service.state, &grant, 1).unwrap();
+    let revocation = service.revoke_grant_saved(grant.id, reopen(&fixture));
+    drop(held);
+    let revocation = revocation.unwrap();
+    assert!(revocation.found);
+    assert_eq!(revocation.wait(LONG).unwrap(), RevocationSave::Saved);
+    // The owner did this, so there is nothing to report.
+    assert_eq!(settled(&service), HEALTHY);
+    let refused = Err(PairingError::InvalidGrant.into());
+    assert_eq!(*save.borrow(), Some(refused));
+}
+
+/// Shuts down while a revocation, already saved, opens its directory again.
+/// `release` gets the sender that lets it go on.
+fn shutdown_while_reopening(
+    fixture: &Fixture,
+    release: impl FnOnce(mpsc::Sender<()>),
+) -> io::Result<()> {
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    pair(&service, &grant);
+    let open = reopen(fixture);
+    let (tell, reopening) = mpsc::channel();
+    let (go_on, wait) = mpsc::channel::<()>();
+    let revocation = service.revoke_grant_saved(grant.id, move || {
+        tell.send(()).unwrap();
+        let _ = wait.recv();
+        open()
+    });
+    assert!(revocation.unwrap().found);
+    reopening.recv_timeout(LONG).unwrap();
+    // A pairing that is being saved at the same time is not lost.
+    drop(start_save(&service.state, &player(&service), 1).unwrap());
+    release(go_on);
+    service.shutdown()
+}
+
+#[test]
+fn a_shutdown_waits_until_a_revocation_has_checked_its_directory() {
+    let fixture = Fixture::new();
+    let mut slow = None;
+    let ended = shutdown_while_reopening(&fixture, |go_on| {
+        slow = Some(thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            drop(go_on);
+        }));
+    });
+    ended.unwrap();
+    // Free at once, without any wait here.
+    let service = fixture.start().unwrap();
+    assert_eq!(service.paired_controllers().unwrap().len(), 1);
+    slow.unwrap().join().unwrap();
+}
+
+#[test]
+fn a_shutdown_can_save_and_still_leave_the_directory_in_use() {
+    let fixture = Fixture::new();
+    let mut held = None;
+    let error = shutdown_while_reopening(&fixture, |go_on| held = Some(go_on)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    let parts = parts(&error);
+    assert!(parts.service.is_none());
+    assert_eq!(parts.save, None);
+    assert!(parts.directory_in_use);
+    assert_eq!(category(fixture.start()), "pairing_store_in_use");
+    drop(held);
+    wait_for("a free directory", || {
+        let service = fixture.start().ok();
+        service.is_some_and(|s| s.paired_controllers().unwrap().len() == 1)
+    });
+}
+
+#[test]
+fn a_removal_that_is_no_longer_listed_can_be_saved_again() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let id = unsaved_revocation(&service, &fixture);
+    assert!(service.paired_controllers().unwrap().is_empty());
+    let again = service.save_pairings(reopen(&fixture)).unwrap();
+    assert!(!again.found);
+    assert_eq!(again.wait(LONG).unwrap(), RevocationSave::Saved);
+    assert!(!stores(&fixture, id));
+    assert_eq!(settled(&service), HEALTHY);
+}
+
+#[test]
+fn the_owner_sees_how_long_a_save_runs_unless_it_broke() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    service.state.authority().unwrap().pretend_to_save();
+    assert!(service.pairing_health().unwrap().saving_for.is_some());
+    // A save that panicked never ends, but it does not run either.
+    panic_holding(|| pairings(&service).store.hold_disk());
+    let health = service.pairing_health().unwrap();
+    assert!(health.restart_needed);
+    assert_eq!(health.saving_for, None);
+}
+
+#[test]
+fn a_directory_check_that_hangs_shows_as_waiting_without_a_save() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    pair(&service, &grant);
+    assert_eq!(settled(&service), HEALTHY);
+    let open = reopen(&fixture);
+    let (tell, reopening) = mpsc::channel();
+    let (go_on, wait) = mpsc::channel::<()>();
+    let revocation = service.revoke_grant_saved(grant.id, move || {
+        tell.send(()).unwrap();
+        let _ = wait.recv();
+        open()
+    });
+    reopening.recv_timeout(LONG).unwrap();
+    let hanging = PairingHealth {
+        waiting: 1,
+        ..HEALTHY
+    };
+    assert_eq!(service.pairing_health().unwrap(), hanging);
+    drop(go_on);
+    let save = revocation.unwrap().wait(LONG).unwrap();
+    assert_eq!(save, RevocationSave::Saved);
+    assert_eq!(settled(&service), HEALTHY);
+}

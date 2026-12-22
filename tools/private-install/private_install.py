@@ -43,7 +43,12 @@ EXCEPTION_KEYS = {'schema', 'machine', 'decision'}  # 'owner' is optional: the r
 SETTINGS = ('library', 'device', 'ffmpeg', 'aplay')
 COMMIT = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})\Z')
 KEEP = 3  # Active, rollback and one more.
-EMPTY = {'schema': 1, 'unit': None, 'unit_digest': None, 'active': None, 'previous': None, 'pending': None}
+# 'pending' is None, a version entry or UNINSTALL. A new word there needs a higher
+# schema: older versions would call the record damaged, and they write UNINSTALL there.
+EMPTY = {'schema': 1, 'unit': None, 'unit_digest': None, 'command': None, 'active': None, 'previous': None,
+         'pending': None}
+# The first commit whose tool can read a record with the 'command' field.
+RECORD_SINCE = 'fea4435cf206'
 UNINSTALL = 'uninstall'
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 # A build must not pick up compiler flags or wrappers from the caller's shell.
@@ -105,11 +110,23 @@ class NoAnswer(Refused):
 
 class NoRecord(Refused):
     """The install folder is there, but its record is damaged or missing."""
+    started = False  # Whether the record says that an uninstall has started.
 
     def __init__(self, what):
         super().__init__(f'{what} Nothing was changed. If this tool made that folder, run uninstall: it removes what '
                          'it can prove is its own, or says what to do by hand. Then you can install again.')
         self.what = what
+
+
+class NewerRecord(NoRecord):
+    """The record has parts that this version does not know."""
+
+    def __init__(self, what, started):
+        self.started = started
+        self.what = f'{what} This version may leave things that only the newer one knows about.'
+        Refused.__init__(self, f'{what} Nothing was changed. Use the tool from the checkout that made it, or a newer '
+                         'one. If you no longer have it, uninstall with this one removes what it can prove is its own, '
+                         'but may leave things that only the newer version knows about.')
 
 
 class Failed(Exception):
@@ -228,10 +245,58 @@ def sync_directory(path):
         os.close(fd)
 
 
+def with_uninstall(data):
+    """The bytes of a newer version's record with only 'pending' changed, or None if that is not certain."""
+    try:
+        text = data.decode('utf-8')
+        before = json.loads(text)
+        decoder, space = json.JSONDecoder(), re.compile(r'[ \t\n\r]*')
+        spans, position = [], text.index('{') + 1
+        while True:
+            name, position = decoder.raw_decode(text, space.match(text, position).end())
+            position = space.match(text, position).end() + 1  # The colon: json.loads() accepted the text.
+            start = space.match(text, position).end()
+            _, position = decoder.raw_decode(text, start)
+            if name == 'pending':
+                spans.append((start, position))
+            position = space.match(text, position).end() + 1
+            if text[position - 1] == '}':
+                break
+        (start, end), = spans  # Exactly one.
+        old = before['pending']
+        if not (old in (None, UNINSTALL) or valid_entry(old)):
+            return None  # It means something that only the newer version knows.
+        result = f'{text[:start]}{json.dumps(UNINSTALL)}{text[end:]}'
+        return result.encode('utf-8') if json.loads(result) == {**before, 'pending': UNINSTALL} else None
+    except (ValueError, KeyError, IndexError, TypeError):
+        return None
+
+
+def valid_path(value):
+    """Whether value is a full path that the system can look up."""
+    try:
+        return isinstance(value, str) and os.path.isabs(value) and b'\0' not in os.fsencode(value)
+    except UnicodeEncodeError:
+        return False
+
+
 def valid_entry(entry):
-    return (isinstance(entry, dict) and set(entry) == {'commit', 'mount', *SETTINGS}
-            and all(isinstance(value, str) for value in entry.values())
-            and bool(COMMIT.match(entry['commit'])))
+    if (not isinstance(entry, dict) or set(entry) != {'commit', 'mount', *SETTINGS}
+            or not all(isinstance(value, str) for value in entry.values())):
+        return False
+    try:
+        for value in entry.values():
+            quote(value)  # Nothing else is ever installed.
+    except ValueError:
+        return False
+    return bool(COMMIT.match(entry['commit']))
+
+
+def newer(state):
+    """Whether a record has fields that this version does not know."""
+    entries = [state.get(key) for key in ('active', 'previous', 'pending')]
+    return (type(state.get('schema')) is int and state['schema'] > EMPTY['schema'] or bool(set(state) - set(EMPTY))
+            or any(isinstance(entry, dict) and set(entry) - {'commit', 'mount', *SETTINGS} for entry in entries))
 
 
 def real(path):
@@ -281,6 +346,7 @@ class Installer:
         self.lock_file = self.root / 'lock'
         self.unit = self.base('XDG_CONFIG_HOME', '.config') / 'systemd/user' / UNIT
         self.default_unit = self.unit
+        self.command = Path(self.home or '/') / '.local/bin' / BINARY
         self.removing = False
         self.proven = False  # Whether a service file of ours names this install folder.
         self.lock_fd = None
@@ -421,14 +487,17 @@ class Installer:
         except (OSError, ValueError):
             state = None
         if isinstance(state, dict):
-            state = {'unit_digest': None, **state}  # Installs from before it was recorded lack it.
+            state = {'unit_digest': None, 'command': None, **state}  # Older installs did not record these.
         if (not isinstance(state, dict) or set(state) != set(EMPTY) or state['schema'] != 1
                 or not (state['unit_digest'] is None or isinstance(state['unit_digest'], str))
-                or not (state['unit'] is None or isinstance(state['unit'], str))
+                or not all(state[key] is None or valid_path(state[key]) for key in ('unit', 'command'))
                 or not all(state[key] is None or valid_entry(state[key]) for key in ('active', 'previous'))
                 or not (state['pending'] in (None, UNINSTALL) or valid_entry(state['pending']))):
             if self.proven:
                 return dict(EMPTY)
+            if isinstance(state, dict) and newer(state):
+                raise NewerRecord(f'The install record {shown(str(self.state_file))} was written by a newer version '
+                                  'of this tool.', state.get('pending') == UNINSTALL)
             raise NoRecord(f'The install record {shown(str(self.state_file))} is damaged.')
         if not any_unit and state['unit'] is not None and real(state['unit']) != real(self.unit):
             raise Refused(f'This install put its service in {shown(state["unit"])}, but this run would use '
@@ -440,6 +509,23 @@ class Installer:
         state = {**self.load(), 'unit': str(self.unit), **changes}
         self.write(self.state_file, json.dumps(state, indent=1, sort_keys=True).encode() + b'\n')
         return state
+
+    def mark_uninstall(self):
+        """Record that an uninstall has started. In a newer version's record, change nothing else."""
+        try:
+            data = self.state_file.read_bytes()
+            state = json.loads(data)
+        except (OSError, ValueError):
+            state = None
+        if not isinstance(state, dict) or not newer(state):
+            self.save(pending=UNINSTALL)
+            return
+        marked = with_uninstall(data)
+        if marked is None:
+            self.say('The install record was left unchanged, because this version cannot safely add to it that an '
+                     'uninstall has started.')
+        elif marked != data:
+            self.write(self.state_file, marked)
 
     @contextmanager
     def locked(self):
@@ -624,7 +710,7 @@ class Installer:
         return True
 
     def same_root(self, owner, what):
-        if '\0' in owner or real(owner) != real(self.root):
+        if not valid_path(owner) or real(owner) != real(self.root):
             raise Refused(f'{what} {UNIT} belongs to the install in {shown(owner)}, not to '
                           f'{shown(str(self.root))}. Run this again with the XDG_DATA_HOME used to install it.')
 
@@ -1015,6 +1101,9 @@ class Installer:
                 text += f' The folder {shown(str(folder))} does not allow it.'
                 if folder.stat().st_uid == os.geteuid():
                     text += f' To allow it, run: chmod u+rwx -- {shlex.quote(str(folder))}'
+                else:
+                    text += (f' It belongs to user {folder.stat().st_uid}: '
+                             'ask that user or an administrator to allow it.')
                 return text
         except OSError:
             pass  # Not even the folders can be examined, for example behind a link.
@@ -1321,6 +1410,7 @@ class Installer:
         self.manage('daemon-reload')
         self.confirm_stopped()
         self.systemctl('reset-failed', UNIT)
+        self.remove_command()
         self.step('remove current')
         self.unlink(self.root / '.current.tmp')
         if self.current.is_symlink():
@@ -1358,6 +1448,151 @@ class Installer:
                 raise Refused(f'{shown(str(link))} enables another {UNIT}, which this tool did not create.')
         return found
 
+    # The command: a link in ~/.local/bin to the current program, for typing by hand.
+
+    def our_command(self, path=None):
+        """True for our link, False for anything else there, None for nothing.
+
+        A link is ours if it leads to this install's current program.
+        """
+        try:
+            target = Path(os.readlink(path or self.command))
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as error:
+            if error.errno == errno.EINVAL:  # Not a link.
+                return False
+            raise
+        return (target.is_absolute() and target.parts[-2:] == ('current', BINARY)
+                and real(target.parent.parent) == real(self.root))
+
+    def commands(self):
+        """Where our link can be: the recorded place, and the usual one for this HOME."""
+        try:
+            recorded = self.load(any_unit=True)['command']
+        except Refused:
+            recorded = None
+        return list(dict.fromkeys([*([Path(recorded)] if recorded else []), self.command]))
+
+    def left_command(self):
+        """Our links that can be seen."""
+        found = []
+        for path in self.commands():
+            try:
+                found += [path] if self.our_command(path) else []
+            except OSError:
+                pass
+        return found
+
+    def sync_command(self, path):
+        try:
+            sync_directory(path.parent)
+        except OSError:
+            pass  # Not every folder that can be changed can be opened. The change itself was made.
+
+    def add_command(self, entry):
+        """Add the link unless something is there. The player works without it, so this never fails a run."""
+        try:
+            ours = self.our_command()
+            if ours is None:
+                self.check_command_folder(entry)
+            if ours is not False:
+                self.record_command()
+                if self.our_command() is None:
+                    self.step('add command')
+                    self.command.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        os.symlink(self.current / BINARY, self.command)  # Never replaces anything.
+                    except FileExistsError:
+                        pass  # Someone was faster; command_help() says what is there.
+                    except OSError as error:
+                        error.filename = str(self.command)  # Otherwise it names the program.
+                        raise
+                    self.sync_command(self.command)
+        except (Refused, Failed) as error:
+            self.say(f'The command was not added. {error}')
+        except OSError as error:
+            self.say(f'The command was not added. {self.blocked(error)}')
+        self.say(self.command_help())
+
+    def check_command_folder(self, entry):
+        place = self.command.parent
+        if self.within(place, entry['library'], self.mounts()):
+            raise Refused(f'{shown(str(place))} is in the music folder, where nothing is written.')
+        for folder in (place.parent, place):
+            if folder.is_symlink():
+                try:
+                    os.stat(folder)
+                except FileNotFoundError:
+                    raise Refused(f'The folder {shown(str(folder))} is a link that leads nowhere '
+                                  f'({shown(os.readlink(folder))}). Create that folder or remove the link, then run '
+                                  'install again.') from None
+
+    def record_command(self):
+        """Record where the link is before adding it, so that an uninstall with another HOME finds it."""
+        recorded = self.load()['command']
+        if recorded == str(self.command):
+            return
+        if recorded and not self.forget_command(Path(recorded)):  # Only one is recorded, so lose none.
+            raise Failed(f'The earlier one at {shown(recorded)} has to go first.')
+        self.save(command=str(self.command))
+
+    def command_help(self):
+        """How to control the player from this shell."""
+        program = self.current / BINARY
+        use = f'To control the player, use the full path: {shlex.quote(str(program))} player status'
+        try:
+            ours = self.our_command()
+        except OSError as error:
+            return f'{shown(str(self.command))} could not be checked: {error.strerror}. {use}'
+        if ours is None:
+            return f'There is no command {shown(str(self.command))}. {use}'
+        if not ours:
+            return (f'{shown(str(self.command))} already exists and was not created by this tool, so it was left '
+                    f'alone. It may be another program. {use}')
+        use = f'To control the player, use the full path: {shlex.quote(str(self.command))} player status'
+        path = self.env.get('PATH', '')
+        found = shutil.which(BINARY, path=path)
+        if found and real(found) != real(program):
+            return f'In this shell, {BINARY} runs another program, {shown(found)}. {use}'
+        if not found and real(self.command.parent) not in [real(place) for place in path.split(os.pathsep)
+                                                           if os.path.isabs(place)]:
+            return (f'{shown(str(self.command.parent))} is not on your PATH, so {BINARY} alone is not found. '
+                    f'Some systems add it at the next login. {use}')
+        return f'To control the player, run: {BINARY} player status'
+
+    def remove_command(self):
+        """Remove our link. Stops an uninstall only if the link is known to be there and cannot be removed."""
+        for path in self.commands():
+            self.forget_command(path)
+
+    def forget_command(self, path):
+        """Remove our link at path, leaving anything else. Returns False if it is, or may be, still there."""
+        name, known = shlex.quote(str(path)), False
+        try:
+            ours = self.our_command(path)
+            if ours:
+                self.step('remove command')
+                ours = known = self.our_command(path)  # Still there, and still ours?
+                if known and self.unlink(path):
+                    self.sync_command(path)
+        except OSError as error:
+            text = self.blocked(error)
+            if not known:
+                self.say(f'{text}\nSo it is not known whether this tool\'s command is there, and it was left alone. '
+                         f'When that is solved, look with: ls -l -- {name}\nIf it leads to '
+                         f'{shown(str(self.current / BINARY))}, delete it with: rm -- {name}')
+            elif self.removing:
+                raise Failed(f'The uninstall is not finished: the command {shown(str(path))} is still there. {text}'
+                             '\nWhen that is solved, run uninstall again.') from error
+            else:  # A leftover link must not block the next install.
+                self.say(f'The command {shown(str(path))} is still there. {text}\nWhen that is solved, run '
+                         'install again to use it, or uninstall to remove it.')
+            return False
+        if self.removing and ours is False:
+            self.say(f'Left {shown(str(path))}: this tool did not create it.')
+        return True
+
     def confirm_stopped(self):
         service = self.service()
         if service.get('ActiveState') not in ('inactive', 'failed') or service.get('MainPID') != '0':
@@ -1394,10 +1629,10 @@ class Installer:
         text = (f'The stored version {state["active"]["commit"][:12]} is missing or damaged, so this tool will not '
                 'start it. ')
         if self.usable(state['previous']):
-            text += f'Run rollback to use version {state["previous"]["commit"][:12]} instead, or c'
+            text += f'Run rollback to use version {state["previous"]["commit"][:12]} instead, or r'
         else:
-            text += 'C'
-        return text + ('heck out that commit or a newer one and run install to rebuild it, or run uninstall to '
+            text += 'R'
+        return text + ('un install from this checkout or a newer one to replace it, or run uninstall to '
                        'remove the player.')
 
     def usable(self, entry):
@@ -1490,6 +1725,7 @@ class Installer:
                          f'Sound from the service was not tested: play a track to check it. {self.sound_help(entry)}')
             if changed:
                 self.say(changed)
+            self.add_command(entry)
         self.explain_linger()
 
     def renew(self, entry):
@@ -1575,7 +1811,9 @@ class Installer:
             raise Refused('There is no earlier version to go back to.')
         if not self.intact(target['commit']):
             raise Refused(f'The earlier version {target["commit"][:12]} is missing or damaged. '
-                          'To use it, check out that commit and run install.')
+                          f'To use it, check out that commit and run install. If that commit is from before '
+                          f'{RECORD_SINCE}, its tool cannot read this install, so run uninstall from this checkout '
+                          'first.')
         self.preflight(target)
         with self.locked():
             self.guard()
@@ -1584,10 +1822,13 @@ class Installer:
             self.activate(target)
             self.say(f'Went back to version {target["commit"][:12]}. '
                      + ('Run rollback again to undo this.' if self.usable(state['active']) else
-                        'The version it replaced is damaged, so rollback cannot undo this.'))
+                        'The version it replaced is damaged, so rollback cannot undo this.')
+                     + ' Keep using the tool from this checkout or a newer one: commits from before '
+                     f'{RECORD_SINCE} cannot manage this install.')
             changed, _ = self.drop_ins()
             if changed:
                 self.say(changed)
+            self.add_command(target)
 
     def advice(self, state):
         if state['pending'] == UNINSTALL:
@@ -1628,8 +1869,10 @@ class Installer:
         if not active:
             running = self.service().get('ActiveState', 'inactive') not in ('inactive', 'failed')
             left = present or running or self.links(self.unit)
-            self.say('Not installed, but a service is still there. Run uninstall to remove it.' if left
-                     else 'Not installed.')
+            command = [] if left else self.left_command()
+            self.say('Not installed, but a service is still there. Run uninstall to remove it.' if left else
+                     f'Not installed, but the command {shown(str(command[0]))} is still there. '
+                     'Run uninstall to remove it.' if command else 'Not installed.')
             return False
         self.say(f'Active version: {active["commit"]}')
         self.say('Rollback version: ' + (state['previous']['commit'] if state['previous'] else 'none'))
@@ -1676,6 +1919,7 @@ class Installer:
                 problems.append('The player runs, but the last playback failed.')
                 if player.get('error') in ('output_unavailable', 'output_failed'):
                     problems.append(self.sound_help(active))
+            self.say(self.command_help())
             self.explain_linger()
         for problem in problems:
             self.say(problem)
@@ -1701,7 +1945,7 @@ class Installer:
         try:
             recorded = self.load(any_unit=True)['unit']
         except NoRecord as error:
-            recorded = self.prove(error.what, problems)
+            recorded = self.prove(error, problems)
         if recorded:
             self.unit = Path(recorded)  # Where the install put it, whatever this shell says now.
         if problems:
@@ -1709,13 +1953,14 @@ class Installer:
         units = self.guard(removing=True)
         links = [link for unit in (self.unit, self.default_unit, *units) for link in self.links(unit)]
         service = self.service()
-        if not self.root.exists() and not units and not links and service.get('LoadState') == 'not-found':
+        if (not self.root.exists() and not units and not links and not self.left_command()
+                and service.get('LoadState') == 'not-found'):
             self.say('Nothing to remove.')
             return
         try:
             with self.locked():
                 self.guard(removing=True)
-                self.save(pending=UNINSTALL)
+                self.mark_uninstall()
                 self.remove_files()
         except OSError as error:
             raise Failed(f'The uninstall is not finished. {self.blocked(error)}\nThen run uninstall again.') from error
@@ -1727,16 +1972,23 @@ class Installer:
                 self.say(f'Left {shown(str(path))}: this tool did not create it.')
         self.say('The player was removed. Your music folder was not touched.')
 
-    def prove(self, what, problems):
-        """Without a record, our own service file must name this folder. Returns its path, or refuses with steps."""
+    def prove(self, record, problems):
+        """Without a record we can use, prove that this folder is ours, or refuse with steps.
+
+        The proof is our own service file naming it, or a newer version's record saying
+        that an uninstall has started. Returns the service file's path, if there is one.
+        """
+        what = record.what
         self.refuse_mounts()  # Never suggest deleting a folder with a drive in it.
         steps = []
         try:
             units = self.unit_files() if problems else self.guard(removing=True)
-            if units and (not os.path.lexists(self.state_file) or stat.S_ISREG(os.lstat(self.state_file).st_mode)):
+            ordinary = not os.path.lexists(self.state_file) or stat.S_ISREG(os.lstat(self.state_file).st_mode)
+            if (units or record.started) and ordinary:
                 self.proven = True
-                self.say(f'{what} The service file shows that this folder is its own, so the uninstall continues.')
-                return str(units[0])
+                self.say(f'{what} ' + ('The service file shows that this folder is its own' if units else
+                                       'An uninstall had already started') + ', so the uninstall continues.')
+                return str(units[0]) if units else None
             reasons = ['No service file proves that this folder belongs to this tool.' if not units else
                        f'{shown(str(self.state_file))} is not an ordinary file.']
             steps += [f'systemctl --user stop {UNIT}']
@@ -1752,7 +2004,8 @@ class Installer:
             raise Refused(what, *problems, 'So nothing was removed, and a player may still be running. '
                           'Log in normally as this user and run uninstall again.')
         root = shlex.quote(str(self.root))
-        steps += [f'ls -lR -- {root}', f'rm -r --one-file-system -- {root}']
+        steps += [f'ls -lR -- {root}', *(f'rm -- {shlex.quote(str(path))}' for path in self.left_command()),
+                  f'rm -r --one-file-system -- {root}']
         raise Refused(what, *reasons, 'So nothing was removed. If the listing shows only files you do not need, you '
                       'can finish by hand with these commands:\n    ' + '\n    '.join(steps))
 
@@ -1762,11 +2015,11 @@ class Installer:
         if not self.root.exists() and not units:
             raise Refused(*problems)
         with self.locked():
-            self.save(pending=UNINSTALL)
+            self.mark_uninstall()
             removed = self.remove_links(units)
         start = ('Its start link was removed, so the player will not start by itself again.' if removed else
                  'No link that starts the player by itself was found.')
-        left = ', '.join(shown(str(path)) for path in (*units, self.root))
+        left = ', '.join(shown(str(path)) for path in (*units, *self.left_command(), self.root))
         raise Failed(f'The uninstall is not finished. {" ".join(problems)} {start} '
                      f'A player that is running was not stopped. Still there: {left}. To finish, log in normally '
                      'as this user and run uninstall again.')

@@ -3,8 +3,9 @@
 This extends the [app WebSocket protocol](README.md) so that a paired client, such
 as Home Assistant, can browse, watch and control the engine's private
 [local player](../../docs/local-player.md). It is a contract with offline tests.
-No engine or client implements it yet; see
-[what the player lacks](#what-the-player-cannot-provide-today).
+No engine echoes its header yet, so no client can use it; see
+[what is still missing](#what-the-player-cannot-provide-today). An engine can already
+contain parts of it.
 
 The [schema](local-player.schema.json) defines every message. The
 [examples](local-player.examples.json) hold valid and invalid frames for each.
@@ -297,7 +298,7 @@ in any state.
 
 - A user action is a new decision.
 - An automation is one only if its trigger has nothing to do with this player, such as
-  a time or a door. This needs a [change to existing wording](#existing-wording-to-change).
+  a time or a door. This is an [exception](#exceptions-in-older-documents) for this player.
 - An automation is not one if it was triggered by that snapshot, by any player state or
   availability that follows from the unknown command, or by the reconnection. That
   would be an automatic retry.
@@ -331,13 +332,13 @@ Why this is safe:
   `play` that is still waiting, and a lost connection drops anything not handed over.
 - **60 seconds outlast the effects of the unknown command.** The engine read that command
   before it sent the fresh snapshot, or lost it with the old connection. From then on it
-  takes at most 5 seconds until handover. The player then needs at most 6 steps: its
-  current work, the 4 places of its queue, and the separate place for a `stop`. The
-  unknown command is in one of these places. Each step takes up to 3 seconds, if all
-  three helper programs have to be killed. The event
-  can then wait 1 second for coalescing and 10 seconds for an acknowledgement. That is 34
-  seconds, and the rest is margin. So an automation triggered by the command taking
-  effect still meets the block.
+  takes at most 5 seconds until handover. The player then needs at most 10 steps: its
+  current work and 9 waiting commands, of which the unknown command is one. No more can
+  wait: at most 4 are not a `stop`, and a `stop` directly behind a waiting `stop` shares
+  its place. Each step takes up to 3 seconds, if all three helper programs have to be
+  killed. The event can then wait 1 second for coalescing and 10 seconds for an
+  acknowledgement. That is 46 seconds, and the rest is margin. So an automation
+  triggered by the command taking effect still meets the block.
 
 Two kinds of event can still come after the block has ended, and can then trigger an
 automation:
@@ -476,14 +477,14 @@ is shown, and identifiers in a page that differ from each other and the folder's
 
 ### Player error names
 
-This table covers every error name in the player today, and `track_changed`, which is
-being added for a seek that names its track instance. **Unknown** in the command
+This table covers every error name in the player today. **Unknown** in the command
 column is the outcome. "Never" means that the name belongs to the command-line
 client, the private socket or startup, and must not reach the wire.
 
 | Name | Command | Browse | In a snapshot |
 | --- | --- | --- | --- |
-| `player_busy`, `timed_out` | **unknown** | `unavailable` | never |
+| `player_busy` | full queue: error `rate_limited`; no answer yet: **unknown** | `unavailable` | never |
+| `timed_out` | **unknown** | `unavailable` | never |
 | `player_unavailable`, `server_io` | **unknown** | `unavailable` | never |
 | `shutting_down` | error `unavailable` | `unavailable` | never |
 | `not_active` | rejected `not_active` | never | never |
@@ -507,9 +508,10 @@ client, the private socket or startup, and must not reach the wire.
 | `already_running`, `library_unavailable`, `unsupported_device`, `shutdown_incomplete` | never | never | never |
 | `runtime_directory_missing`, `runtime_directory_refused`, `socket_refused`, `socket_unavailable`, `user_unavailable` | never | never | never |
 
-`player_busy` stays unknown even though it can also mean that the player's queue was
-full, because the name does not tell the two apart. It is to be split later into
-"nothing happened" and "unknown". `player_unavailable` and
+`player_busy` has two meanings, which the name alone does not tell apart. The player's
+interface inside the engine process does: it refuses a command at once when the queue is
+full, and reports a late answer separately. An engine that has only the name must treat
+it as unknown. `player_unavailable` and
 `server_io` can also follow a handover. A name that arrives where the table says
 "never", or that is new, is an engine fault: it becomes unknown for a command,
 `unavailable` for browse and `internal` in a snapshot.
@@ -612,56 +614,30 @@ A connection that never had a player watch gives no permission to reconnect.
 Reconnecting to refresh a position, or to keep a connection busy, is polling and
 remains forbidden.
 
-### Existing wording to change
+### Exceptions in older documents
 
-These sentences are quoted from the current documents, which this change leaves alone.
-All of them conflict with the rules above. They must be changed before an engine may
-echo the header. Until then they win: no client may reconnect by itself or adopt a new
-instance, and after an unknown outcome only a user action permits a new command.
+These documents forbid what this contract allows. Each keeps its rule and names one
+exception for this extension:
 
-> [engine/lan-service.md, about line 167](../../engine/lan-service.md#native-app-wss)
-> This is not a reconnect trigger: clients must not add background reconnects, polling, or keepalive workarounds.
+| Document | Exception |
+| --- | --- |
+| [LAN service](../../engine/lan-service.md#native-app-wss) | Reconnecting in the background. Also kernel TCP keepalive, on every connection that negotiated the header |
+| [App wire](README.md#authenticated-binding-before-hello), direct proof | Adopting the instance of a restarted engine |
+| [App wire](README.md#authenticated-binding-before-hello), temporary refusal | Retrying, also by the Home Assistant client |
+| [App wire](README.md#bounds-and-lifecycle), `cancel` | Using the reply to a cancelled command |
+| [v1 API](../v1/README.md#bootstrap-and-authority), `engineInstance` | Adopting the instance of a restarted engine |
+| [App transport](../../docs/ws-routing.md#select-exactly-one-route-per-app-and-engine) | An independent automation counts as a new decision |
 
-Proposed: "This is not a reconnect trigger. Clients must not add polling or
-application keepalives. A client may reconnect in the background only under the local
-player reconnection rules, and that extension also uses kernel TCP keepalive." Link
-"local player reconnection rules" to the section above.
+The exceptions apply only to a client and an engine that negotiated
+`Cassist-Local-Player: 1`. Every other client and extension keeps the rule itself. No
+engine echoes the header yet, so no client can use an exception today. The wording does
+not permit an engine to echo it: that needs
+[everything the contract asks for](#what-the-player-cannot-provide-today).
 
-> [README.md, about line 10](README.md#authenticated-binding-before-hello)
-> The Home Assistant client never retries; any other client's reconnect policy must be bounded and honour `Retry-After`.
-
-Proposed: "Any client's reconnect policy must be bounded and honour `Retry-After`. The
-Home Assistant client retries only under the
-[local player reconnection rules](local-player.md#reconnection), and never otherwise."
-
-> [README.md, about line 8](README.md#authenticated-binding-before-hello)
-> On a mismatch with a previously verified known instance, close and reacquire trusted state, not a cloud fallback.
-
-Proposed: "On a mismatch with a previously verified known instance, close and reacquire
-trusted state, not a cloud fallback. The one exception is a restarted engine whose
-certificate, origin, pin and bearer all verify, under the
-[local player reconnection rules](local-player.md#reconnection)."
-
-> [api/v1/README.md, about line 27](../v1/README.md#bootstrap-and-authority)
-> Older v1 receipts may omit it and remain credential-only; an instance-bound startup must not adopt its expectation from the hello it needs to check.
-
-Proposed: append "A client that already verified this pairing once may adopt the
-instance of a restarted engine under the local player reconnection rules." Link the
-last four words to the section above.
-
-> [README.md, about line 30](README.md#bounds-and-lifecycle)
-> A result already released cannot be recalled; client must drop all replies to locally cancelled IDs.
-
-Proposed: append "A negotiated extension can except an operation, as the
-[local player](local-player.md#cancelling-a-command) does for its commands."
-
-> [docs/ws-routing.md, about lines 67 to 69](../../docs/ws-routing.md#select-exactly-one-route-per-app-and-engine)
-> If unresolved, show uncertainty and require a new explicit decision, not an automatic retry.
-
-Proposed: append "For the local player, an automation whose trigger is independent of
-that player counts as an explicit decision. One triggered by the reconciling state or
-by the reconnection does not, and neither does one whose trigger is unknown, until the
-block defined by the local player contract has ended."
+The [v1 API](../v1/README.md#bootstrap-and-authority) also lets any client save a mark
+before it sends a pairing grant. The mark holds no grant, nonce or token and only leads
+to a text for the owner. It never permits a second send, and it has nothing to do with
+reconnecting.
 
 ## Versions
 
@@ -674,24 +650,26 @@ block defined by the local player contract has ended."
 
 | Client | Engine | Result |
 | --- | --- | --- |
-| Offers | Does not know the header | No echo. The base protocol works; the client shows the player as unsupported |
+| Offers | Does not know the header, or does not negotiate it yet | No echo. The base protocol works; the client shows the player as unsupported |
 | Does not offer | Supports it | Nothing changes. A `localplayer.*` request gets `capability_unsupported` |
 | Does not offer | Does not know the operation | `unsupported_operation` |
 | Offers | Supports it, no player or no right | Echo, then `not_found` |
 
 ## What the player cannot provide today
 
-The contract asks for these. They must exist before an engine may echo the header:
+The contract asks for these. All of them must be complete and work together before an
+engine may echo the header. Parts of some can exist earlier; the
+[LAN service](../../engine/lan-service.md) describes what it has:
 
-- **A place to run.** The player is its own process with a private socket that
-  [must not be proxied](../../docs/local-player.md#decisions) to an app. It must run
-  inside the engine process that serves the paired connection.
-- **Change notification**, as [set out below](#what-the-player-must-signal).
-- **Track instance**, and a seek that compares it in the player's own thread.
-- **Taking commands** [as set out below](#how-the-player-must-take-commands).
-- **Identifiers, pages and held lists.** `list` takes paths, returns all entries at
-  once, and sorts by bytes rather than in playing order.
-- **The local-player right**, its grant, and a choice for the operator to give it.
+- **A connection to the player.** The player has an interface for other code in its own
+  process, with [change signals](#what-the-player-must-signal), track instances, folder
+  lists in playing order and [commands in order](#how-the-player-must-take-commands). No
+  network code uses it yet. The player must run inside the engine process that serves
+  the paired connection. Its private socket
+  [must not be proxied](../../docs/local-player.md#decisions) to an app.
+- **Identifiers, pages, cursors and limits** for each controller.
+- **A way for the operator to give the local-player right.** The engine's authority
+  already knows the right.
 - **Four requests in progress** on one connection. The
   [LAN service](../../engine/lan-service.md#native-app-wss) allows one today. Also the
   rules for cancelled commands and for `stop`, and TCP keepalive.
@@ -705,10 +683,12 @@ These gaps do not block the contract, but clients should know them:
 - `durationMs` stays null for files that state no length, such as raw AAC.
 - A wait for storage or decoding is not shown while it lasts, and neither are names left
   out of a listing.
-- The engine forgets all pairings when it restarts. A client then gets `401`, stops and
-  must be paired again. Lasting pairings are separate work. They must follow the `503`
-  rule [above](#reconnection), and keep the local-player right too: a restored pairing without it gets `not_found`, which also
-  stops the client. Only then does reconnection survive an engine restart.
+- An engine forgets all pairings when it restarts, unless it was started with a store
+  for them. The player's own process does not use such a store yet. Without one, a
+  client gets `401` after a restart, stops and must be paired again. Stored pairings
+  must follow the `503` rule [above](#reconnection), and keep the local-player right
+  too: a restored pairing without it gets `not_found`, which also stops the client. Only
+  then does reconnection survive an engine restart.
 - An engine accepts two app connections in total, and a client that watches all day
   keeps one. More are needed before general use, as a separate change.
 
@@ -740,7 +720,7 @@ The player may render a little ahead to fill its buffers. That lead must stay be
 second on a real output. An output that does not play in real time, such as a test
 device, can cause an event each second, which is the coalescing limit.
 
-Player work in progress signals the first two rows, but not yet the last two.
+The player's interface inside the engine process signals all four rows.
 
 ### How the player must take commands
 
@@ -756,9 +736,9 @@ Player work in progress signals the first two rows, but not yet the last two.
   unknown. Nothing that was handed over runs any more, and further commands get
   `unavailable`.
 
-The player's author has confirmed this design, but it is not written yet. Today the
-player stops waiting after 4 seconds and reports `player_busy`, which it also reports for
-a full queue.
+The player's interface inside the engine process works like this. Its private socket for
+the command line does not tell as much: it waits 4 seconds for the end of a command and
+then reports `player_busy`, which it also reports for a full queue.
 
 ## Verification
 
