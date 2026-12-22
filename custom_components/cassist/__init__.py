@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -18,12 +19,15 @@ def _entry_module():
 
     return _entry
 
+_LOGGER = logging.getLogger(__name__)
+
 
 async def finish(hass: HomeAssistant, work: Coroutine[None, None, None], name: str) -> bool:
     """Do work that must not stop half way; return whether a cancel came.
 
     Core cancels what it does for a browser that goes away. The caller passes
-    that on once the work is done.
+    that on once the work is done. If the work fails as well, the cancel goes
+    first, as it would without this function; the error is logged by its type.
     """
     task = hass.async_create_task(work, name)
     cancelled = False
@@ -32,6 +36,9 @@ async def finish(hass: HomeAssistant, work: Coroutine[None, None, None], name: s
             await asyncio.wait([task])
         except asyncio.CancelledError:
             cancelled = True
+    if cancelled and not task.cancelled() and (error := task.exception()) is not None:
+        _LOGGER.error("Unexpected %s in %s", type(error).__name__, name)
+        raise asyncio.CancelledError from None
     task.result()
     return cancelled
 
@@ -90,8 +97,13 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         return
 
     async def remove() -> None:
-        player = await hass.async_add_import_executor_job(_player_module)
-        await player.async_remove_player(hass, entry)
+        try:
+            player = await hass.async_add_import_executor_job(_player_module)
+            await player.async_remove_player(hass, entry)
+        except Exception as error:  # noqa: BLE001
+            # Core would only log it. Together with a cancel it would end the
+            # removal right here, before Core has planned its save.
+            _LOGGER.error("Unexpected %s while removing the player", type(error).__name__)
 
     if await finish(hass, remove(), "cassist remove player") and (task := asyncio.current_task()):
         task.uncancel()

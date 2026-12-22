@@ -64,8 +64,7 @@ class InterruptedCase(WholeCase):
     def assert_grants(self, *, sent, accepted):
         """The engine got this many requests, and none for a used code."""
         self.assertEqual(self.engine.pairings, sent)
-        self.assertEqual(len(self.codes) - len(self.engine._grants), accepted)
-        self.assertEqual(len(self.engine._tokens), accepted)
+        self.assert_accepted(accepted)
 
     def tokens(self):
         return {record["token"] for record in self.stored()["pairings"].values()}
@@ -101,10 +100,10 @@ class CrashTest(InterruptedCase):
             await self.refused("automation_refused", service, person=False)
         self.assertEqual(self.sent(), ["next"])
         await self.call("media_stop")
-        await self.shows("skipped")
+        await self.shows(self.after_stop)
         self.assertEqual(self.sent(), ["next", "stop"])
-        await self.call("media_pause", person=False)
-        self.assertEqual(self.sent(), ["next", "stop", "pause"])
+        await self.call("media_stop", person=False)
+        self.assertEqual(self.sent(), ["next", "stop", "stop"])
         self.assertEqual((self.engine.pairings, self.tokens()), (1, self.engine._tokens))
 
     async def test_while_a_command_is_open(self):

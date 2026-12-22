@@ -12,8 +12,8 @@ explicitly allowed it for your Home Assistant.
 **Pairing needs a player version that supports network control, with network control
 switched on.** If `cassist-engine player pair` gives no code, it says why: follow what it
 says. A player that does not know the command is too old.
-Once the player supports it, the [player's guide](local-player.md) says how to switch
-network control on.
+The [player's guide](local-player.md#pairing-devices) says how to switch network control
+on.
 
 ## Pair your player
 
@@ -23,13 +23,15 @@ network control on.
 
 If adding Cassist right after removing it shows an unknown error, wait a moment and try again.
 
+If your browser closed or lost its connection while the player was being added, look under **Settings > Devices & services > Cassist**. If the player is there but does not work, open the three dots next to it and select **Reload**.
+
 To let Home Assistant look but not control, run `cassist-engine player pair --view-only` instead.
 
 ## Pair again
 
 Approval usually lasts 30 days. Home Assistant reminds you 7 days before it ends. To renew it, or to change between view only and control, run `cassist-engine player pair` again (with `--view-only` for view only). Then go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reconfigure**. If Home Assistant already asks you to pair again, answer that request.
 
-Give the music computer a fixed address, for example with a reservation in your router. If the address changes anyway, see the [player's guide](local-player.md) first. To go on with the new address, run `cassist-engine player pair` again, select **Reconfigure** as above, and enter the new address and code.
+Give the music computer a fixed address, for example with a reservation in your router. If the address changes anyway, see the [player's guide](local-player.md#pairing-devices) first. To go on with the new address, run `cassist-engine player pair` again, select **Reconfigure** as above, and enter the new address and code.
 
 ## What you see
 

@@ -27,15 +27,35 @@ account. It never uses `sudo` and never writes to the music folder.
 
 ## What the machine needs
 
-- 64-bit Linux on arm64 or x86_64, with systemd and a normal user login.
+- 64-bit Linux on arm64 or x86_64, with systemd 252 or newer and a normal user
+  login. Debian 11 and Ubuntu 22.04 have older ones and are refused.
+- The D-Bus of a user session. On Debian, Raspberry Pi OS and Ubuntu it comes with
+  the package `dbus-user-session`, which a minimal system may lack.
 - Python 3.10 or newer, git, `busctl` (part of systemd), a C compiler, and the exact Rust version pinned in
   [the CI workflow](../.github/workflows/scaffold.yml). The tool does not install them.
-- `ffmpeg` and `aplay`, a readable music folder, and a working ALSA device. Use
-  `default` or a `plughw:` name: the player refuses raw `hw:` devices.
+- `ffmpeg` and `aplay`, a readable music folder, and a sound card that ALSA can use.
+  Use a `plughw:` device: see [Sound](#sound). The player refuses raw `hw:` devices.
 - Permission for this account to create user namespaces, which systemd needs to
-  protect a user service. Some systems, such as Ubuntu with AppArmor limits, may
-  not allow it. The install then fails and says so; it never weakens the service.
+  protect a user service. Ubuntu 24.04 and 26.04 do not allow it by default: see
+  [Where the install is not possible](#where-the-install-is-not-possible).
 - A clean checkout of the commit to install, with no untracked files.
+
+### Where the install is not possible
+
+On Ubuntu 24.04 and 26.04, AppArmor stops ordinary accounts from using the user
+namespaces that the service's protection needs. The install is not possible there
+as the system comes. The tool tests this before it changes anything and refuses.
+It never weakens the service, changes system settings or uses `sudo`.
+
+The owner can choose:
+
+- **Another machine**, for example with Debian or Raspberry Pi OS. This is the
+  safe choice.
+- **Let an administrator allow it.** Setting
+  `kernel.apparmor_restrict_unprivileged_userns` to `0` does, but it removes that
+  protection from every program on the machine. An AppArmor profile for systemd
+  alone would be narrower. Neither has been tested with this tool.
+- **Not to install it there.**
 
 Each new version downloads the Rust packages named in `Cargo.lock` into a
 temporary folder, then builds offline. Your own Cargo configuration is not used,
@@ -47,7 +67,7 @@ commit file by file, so local Git attributes cannot change what is built.
 Run these from the checkout, as the user who will play music:
 
 ```sh
-tools/private-install/private_install.py install --library "/path/to/music" --device default
+tools/private-install/private_install.py install --library "/path/to/music" --device plughw:CARD=Device
 tools/private-install/private_install.py status
 tools/private-install/private_install.py upgrade
 tools/private-install/private_install.py rollback
@@ -106,13 +126,15 @@ is asked again. A player that reports `failed` right after starting is not
 healthy. If the version does not pass, the previous version and settings are put
 back, and the new build is removed. A failed first install removes the service.
 
-Before a long build, a short-lived service with the same protection runs the
-check below, so a machine that blocks it is refused early. Where systemd cannot
-run that test, the check waits until the player starts. The tool also warns if
+Before `install` or `upgrade` changes anything, short-lived services with the same
+protection run the check below and try io_uring, which must be blocked. A machine
+that fails is refused. So is one where such a service cannot be run or io_uring
+cannot be tested, because then nothing is known. The tool also warns if
 less than 2 GB of disk space or 1 GB of memory and swap is free. Those limits
 are guesses: no build on a small machine has been measured.
 
-Before each start, the service checks its own protection and runs `ffmpeg` and
+Before each start, the service's one command checks its own protection, then becomes
+the player. It also runs `ffmpeg` and
 `aplay` once to print their versions. It plays nothing. **Sound from the service
 is not tested**, including through PipeWire or PulseAudio: play a track to check.
 If there is no sound, run `status`. `output_unavailable` or `output_failed` means
@@ -139,10 +161,10 @@ run `install` from this checkout or a newer one, which replaces it and needs the
 owner's exception, or run `uninstall`.
 
 Always manage an install with the tool from the checkout that made it, or a newer
-one. Commits from before `fea4435cf206` cannot manage an install made since: they
-call its record damaged. To go back to one of them, first run `uninstall` with the
-newer tool: uninstalling with an older one may leave things behind. The current
-tool says so when a newer version wrote the record.
+one. An older tool cannot manage it: depending on its age, it says that a newer
+version wrote the record, or calls the record damaged. To go back to an older
+checkout's tool, first run `uninstall` with the newer one: uninstalling with an
+older one may leave things behind.
 
 If the install record is damaged or missing, run `uninstall`. If the service file
 proves that the data folder is its own, it removes the install as usual. If not,
@@ -194,12 +216,92 @@ tool marks it and deletes everything in a marked one, so keep nothing there. It
 never deletes or uses a `build` folder with files but no mark. Each version is stored by commit with its SHA-256 digest. At
 most three are kept, always including the active and rollback versions.
 
-Every folder mounted when the service starts is read-only to it, including the
-music, apart from `$XDG_RUNTIME_DIR/cassist` and `/tmp`, which ALSA needs to
-share a sound card. This does not cover a drive mounted later, even inside the
-music folder: systemd does not protect it until the service restarts. The player
-itself only reads music. It may use the sound card, local sockets and child
-processes, but not the network. Names with spaces, `%`, quotes or
+### What the service may do, and what it may not
+
+The player reads music files, which may come from anywhere, so the service that
+runs it and `ffmpeg` is kept apart from the rest of your account.
+
+It protects against a damaged or hostile music file that takes over `ffmpeg` or
+the player. Such a program can
+
+- read your files, but not change them: everything mounted when the service
+  starts is read-only to it, including your home folder and the music. It can
+  write only to `$XDG_RUNTIME_DIR/cassist` and to its own empty `/tmp`,
+  `/var/tmp` and `/dev/shm`;
+- not open network connections. It has a network of its own with nothing in it,
+  and io_uring, which gets around the older limit, is blocked;
+- not reach other programs through `/run`, `$XDG_RUNTIME_DIR`, `/tmp`, `/dev/shm`,
+  shared memory or your terminals. So it cannot ask D-Bus, systemd, Docker, Podman
+  or tmux to start programs outside. Of the devices it sees only the sound cards
+  and a few harmless ones.
+
+It does **not** protect against
+
+- reading: it can read what you can read, though it has no network to send it;
+- sockets that a program keeps in your home folder. If such a program starts
+  others on request, that is a way out;
+- a sound server, if you allow one: see [Sound](#sound);
+- signals: it can stop, slow down or disturb your other programs;
+- recording: a sound card that can record is within its reach;
+- a drive mounted later, even inside the music folder: it stays writable to the
+  service until the service restarts;
+- faults in Linux or systemd.
+
+What this rests on: the settings and the check were run with systemd 257, on a test
+system without control groups, a sound card or a sound server. Systemd 252, as in
+Debian 12, should behave the same according to its source, but nobody has run it.
+Older versions are refused.
+
+An install from before a protection was added gets it at the next `install`,
+`upgrade` or `rollback` with the current tool, and `status` says so until then. An
+older checkout's tool, used on an install that the current tool has not touched
+yet, does not add it, and its `rollback` writes the service file without it. Once
+the current tool has changed the install, older tools refuse to.
+
+If a restart fails, an older player may still be running without newer protection.
+The tool records that a restart is due before it changes the service, and `status`
+fails until a new start has proved healthy. `status` also says when files that
+change this service were added or removed after the player started, and `install`
+then restarts it. A file that takes protection away keeps the player from starting,
+so `install`, `upgrade` and `rollback` name it and refuse before changing anything.
+
+### Sound
+
+Use the sound card directly, with a `plughw:` device from the list that `aplay -L`
+prints. That needs no other program. Usually only one program can then use the card
+at a time; if another one holds it, playback fails with `output_failed`, and
+`install` and `status` name that program if the system says which it is. A card
+that is plugged in later is seen without a restart. If the machine had none at all when
+the service started, the service waits and tries again. If the system removes the
+folder `/dev/snd` with the last card and makes it anew later, the running player
+cannot see the card: `status` says so and gives the command to restart the player,
+and `install` restarts it.
+
+`default` often leads to PulseAudio or PipeWire. These sound servers let several
+programs play at once, but they are a risk here. They take requests to load program
+code from every program that may play sound. According to their source, a hostile
+music file could use that to run programs as you, outside all protection above. The
+whole attack was not tried, and PipeWire's own connection was not shown to be safer
+than PulseAudio's. So `install` refuses such a device unless you add
+`--allow-sound-server`. The service then sees that one server and no other.
+
+An install from before this was recorded keeps its device, and `status` mentions the
+risk. The next `install` or `upgrade` asks for the decision.
+
+With a sound server, the service sees it as it was at the start. If the server starts
+or restarts later, the player may have no sound until it restarts too. `status` and
+`install` treat that in the same way.
+
+ALSA's own mixing (`dmix`) shares memory between programs, which this service may not
+do, so such devices are refused.
+
+Nothing the service needs may be in `/tmp`, `/var/tmp`, `/run` or `/dev`: `install`
+refuses a music folder, `ffmpeg`, `aplay` or data folder there. A drive that the
+desktop mounted below `/run/media` works, if its name has no colon.
+
+### Names
+
+Names with spaces, `%`, quotes or
 backslashes work for the music folder and tools. Names that are not UTF-8 are
 refused. So are line breaks and control characters in the music folder's name,
 and those, quotes or backslashes in the data folder's name, because systemd
@@ -212,6 +314,9 @@ python3 -B -m unittest discover -s tools/private-install -v
 ```
 
 The tests are offline and use a temporary home with a stub player, build and
-systemd. They do not prove a real build, service, sandbox, sound device, late
-drive, reboot or target machine. Check those on the named machine once its
+systemd, which answers but protects nothing. Where systemd 257, `bwrap` and user
+namespaces are available, a few tests also run the service's own settings and
+check through systemd's real start program; elsewhere they are skipped as "NOT
+COVERED". No test proves a real build, user service, sound device, late drive,
+reboot or target machine. Check those on the named machine once its
 exception is recorded.

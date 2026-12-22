@@ -32,6 +32,12 @@ answered it, also on a new connection. Until then only a ``stop`` is taken:
 - None: the player has answered, but the reply is lost.
 - A ``stop`` behind an unanswered command is answered after ``release()``.
 
+Like the engine, it counts in windows of ``limit_seconds`` (1). A window starts with
+the first message after the last window is over. A connection that sends more than
+``message_limit`` messages (32) in one is cut without a close frame, and the last
+message is not carried out; this is a fault too. More than ``browse_limit`` browse
+requests (24) get ``rate_limited``, and their cursors stay valid.
+
 There are no deadlines: nothing is dropped only because time passes.
 
 Read these: ``commands`` (the body of every command that arrived, also of a
@@ -128,6 +134,7 @@ class _Connection:
         self.waiting = self.dirty = False  # for an acknowledgement; a newer snapshot
         self.timer: asyncio.TimerHandle | None = None
         self.cursors: dict[str, tuple[str | None, int]] = {}
+        self.browse_window, self.browses = 0.0, 0
 
     async def send(self, value) -> None:
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
@@ -158,6 +165,9 @@ class FakeEngine:
         self.echo = b"1"
         self.retry_after = 1
         self.acknowledge_seconds = 10
+        self.message_limit = 32
+        self.browse_limit = 24
+        self.limit_seconds: float = 1
         self.snapshot = self.example("watchResult", "Nothing playing")["body"]["snapshot"]
         first = self.example("browseResult", "First page of the root")["body"]
         last = copy.deepcopy(first) | {"nextCursor": None}
@@ -427,9 +437,16 @@ class FakeEngine:
 
     async def _read(self, reader, connection: _Connection) -> None:
         text = ""
+        clock = asyncio.get_running_loop().time
+        begun, count = clock(), 0
         while chunk := await reader.read(4096):
             connection.wire.receive_data(chunk)
             for event in connection.wire.events():
+                if getattr(event, "message_finished", True):
+                    if (now := clock()) - begun >= self.limit_seconds:
+                        begun, count = now, 0
+                    count += 1
+                    self._need(count <= self.message_limit, "too many messages in a second")
                 if isinstance(event, events.CloseConnection):
                     self._need(event.code == 1000, "the client closed with an error")
                     return
@@ -572,6 +589,13 @@ class FakeEngine:
             await self._respond(held.connection, held.number, reply)
 
     async def _browse(self, connection: _Connection, number: int, body: dict) -> None:
+        now = asyncio.get_running_loop().time()
+        if now - connection.browse_window >= self.limit_seconds:
+            connection.browse_window, connection.browses = now, 0
+        connection.browses += 1
+        if connection.browses > self.browse_limit:
+            await self._respond(connection, number, {"code": "rate_limited"})
+            return
         if self.right == "none":
             await self._respond(connection, number, {"code": "not_found"})
             return
