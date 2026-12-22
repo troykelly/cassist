@@ -204,6 +204,24 @@ pub(super) struct StatusReport {
     pub(super) skipped_tracks: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) last_skipped: Option<Skipped>,
+    /// Present only if the player was started with network control, because an
+    /// older client refuses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) lan: Option<LanReport>,
+}
+
+/// Whether paired devices can reach the player. Holds no secret.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LanReport {
+    /// `starting`, `running` or `failed`.
+    pub(super) state: String,
+    /// Only with `failed`: the category, as with `lan_failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) reason: Option<String>,
+    /// `https://ADDRESS:PORT`, if it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) address: Option<String>,
 }
 
 /// Keeps null apart from an absent field.

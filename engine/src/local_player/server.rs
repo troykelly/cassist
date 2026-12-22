@@ -631,6 +631,7 @@ fn report(player: &Player) -> StatusReport {
             track,
             error: error.to_owned(),
         }),
+        lan: None,
     }
 }
 
