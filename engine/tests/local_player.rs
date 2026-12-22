@@ -41,7 +41,7 @@ const LONG: &str = "288000000";
 /// however that happens. Optionally ignores SIGCHLD, as some parents do.
 const LAUNCH: &str = r#"
 import ctypes, os, signal, sys
-parent, children, passed, *command = sys.argv[1:]
+parent, children, names, count, *command = sys.argv[1:]
 PR_SET_PDEATHSIG = 1
 if ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0) != 0:
     sys.exit(1)
@@ -49,13 +49,15 @@ if os.getppid() != int(parent):
     sys.exit(1)
 if children == "ignore-children":
     signal.signal(signal.SIGCHLD, signal.SIG_IGN)
-if passed:
+if names:
     # As systemd does it: from 3 on, inherited, and for this process alone.
-    os.dup2(0, 3)
+    os.closerange(3, 256)
+    for number, _ in enumerate(names.split(":"), 3):
+        os.dup2(0, number)
     null = os.open(os.devnull, os.O_RDONLY)
     os.dup2(null, 0)
     os.close(null)
-    os.environ.update(LISTEN_PID=str(os.getpid()), LISTEN_FDS="1", LISTEN_FDNAMES=passed)
+    os.environ.update(LISTEN_PID=str(os.getpid()), LISTEN_FDS=count, LISTEN_FDNAMES=names)
 os.execv(command[0], command)
 "#;
 
@@ -139,8 +141,9 @@ struct Fixture {
     server: Option<Child>,
     /// Further options for the server.
     options: Vec<String>,
-    /// Passed to the next server as systemd does it, under this name.
-    passed: Cell<Option<(TcpListener, &'static str)>>,
+    /// Passed to the next server as systemd does it: once for each of these
+    /// names, and with this number of descriptors announced.
+    passed: Cell<Option<(TcpListener, &'static str, &'static str)>>,
     /// Every write of the server to standard error fails.
     reports_fail: bool,
     _serial: MutexGuard<'static, ()>,
@@ -216,9 +219,9 @@ impl Fixture {
     }
 
     fn spawn_server(&self, children: &str, device: &str) -> Child {
-        let (stdin, name) = match self.passed.take() {
-            Some((listener, name)) => (OwnedFd::from(listener).into(), name),
-            None => (Stdio::null(), ""),
+        let (stdin, names, count) = match self.passed.take() {
+            Some((listener, names, count)) => (OwnedFd::from(listener).into(), names, count),
+            None => (Stdio::null(), "", ""),
         };
         let stderr = if self.reports_fail {
             let full = fs::OpenOptions::new().write(true).open("/dev/full");
@@ -230,7 +233,7 @@ impl Fixture {
             .args(["-ISB", "-c", LAUNCH])
             .arg(std::process::id().to_string())
             .arg(children)
-            .arg(name)
+            .args([names, count])
             .arg(env!("CARGO_BIN_EXE_cassist-engine"))
             .args(["player", "serve", "--library"])
             .arg(self.path("library"))
@@ -988,17 +991,27 @@ fn plays_and_says_that_network_control_is_not_there_yet() {
 #[test]
 fn takes_the_listener_of_systemd_from_every_child_and_plays() {
     const LAN: &[&str] = &["--lan-listener", "systemd", "--state", "/nonexistent"];
+    const NAME: &str = "cassist-lan";
     for (options, passed, said) in [
-        (&[][..], Some("cassist-lan"), ""),
-        (LAN, Some("cassist-lan"), "lan_unavailable\n"),
-        (LAN, Some("other"), "lan_listener_invalid\n"),
+        (&[][..], Some((NAME, "1")), ""),
+        (LAN, Some((NAME, "1")), "lan_unavailable\n"),
         (LAN, None, "lan_listener_not_passed\n"),
+        (LAN, Some(("other", "1")), "lan_listener_invalid\n"),
+        // Two, a second one that is not there, and no number at all.
+        (
+            LAN,
+            Some(("cassist-lan:cassist-lan", "2")),
+            "lan_listener_invalid\n",
+        ),
+        (LAN, Some((NAME, "2")), "lan_listener_invalid\n"),
+        (LAN, Some((NAME, "one")), "lan_listener_invalid\n"),
+        (&[][..], Some((NAME, "one")), ""),
     ] {
         let mut fixture = Fixture::idle();
         fixture.options = options.iter().map(ToString::to_string).collect();
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
-        fixture.passed = Cell::new(passed.map(|name| (listener, name)));
+        fixture.passed = Cell::new(passed.map(|(names, count)| (listener, names, count)));
         fixture.start();
         fixture.play_long_track();
         let sockets = fixture.lines("sockets");
@@ -1011,6 +1024,17 @@ fn takes_the_listener_of_systemd_from_every_child_and_plays() {
         assert!(status.success());
         assert_eq!(stderr, said);
     }
+}
+
+#[test]
+fn bad_options_are_named_although_a_listener_was_passed() {
+    let mut fixture = Fixture::idle();
+    fixture.options = vec!["--state".into(), "/nonexistent".into()];
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    fixture.passed = Cell::new(Some((listener, "cassist-lan", "1")));
+    let (status, stderr) = finish(fixture.spawn_server("default-children", DEVICE));
+    assert!(!status.success());
+    assert_eq!(stderr, "lan_listener_missing\n");
 }
 
 #[test]
