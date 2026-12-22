@@ -59,6 +59,17 @@ reply on this local runtime. It does not prove how long the hosted platform
 keeps such a socket, a peer that also stops reading, or attachment, close or
 storage failures; those are injected only in the headless suites.
 
+## Expired reads on a shared leg
+
+Another synthetic owner holds one engine and two apps. The Node engine peer is
+paused past a 50 ms read of the first app, so it drops that read. The second
+app's next read must succeed on the same engine socket, and that event must
+bring the first app exactly one `deadline_exceeded`. This repeats three times
+warm with no SQL, then once as the first events after natural hibernation with
+the usual two keyed reads. The mandatory hosted step does the same with the
+Rust peer: the TLS shim forwards one byte of the read, waits 100 ms, then
+forwards the rest, because that peer times a read from its first byte.
+
 ## SQL-authoritative settlement trace
 
 The local settlement fixture uses the index's separate virgin schema and

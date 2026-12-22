@@ -66,13 +66,13 @@ export class NativeRelay extends DurableObject {
       // Entirely synthetic. Minted credentials never leave loopback; only
       // commitments from this known fixture allocation enter owner SQLite.
       const until = Date.now()+10_000;
-      const pairs = await Promise.all(scope.registrations.map(r=>Promise.all(['engine','app'].map(leg=>
+      const pairs = await Promise.all(scope.registrations.map(r=>Promise.all(['engine','app','app'].map(leg=>
         syntheticProof({environment,tenant,...r},leg,1,until)))));
       const grants = pairs.map(pair=>engine(expires,pair[0].lease));
       result = [provisionTenantRelay(this.counted,scope,Date.now(),'verified-virgin'),
         this.owner.applyEntitlement({environment,tenant,revision:1,paid:true,expires}),
         ...scope.registrations.map((r,i)=>this.owner.applyRegistration({environment,tenant,...r,revision:1,
-          engine:grants[i],apps:[app(expires,pairs[i][1].lease)]}))];
+          engine:grants[i],apps:pairs[i].slice(1).map(p=>app(expires,p.lease))}))];
       proofs = pairs.map(pair=>pair.map(p=>p.token));
       bindings = grants.map((grant,i)=>describe(scope.registrations[i],grant));
     } else if (url.pathname === '/replace' && request.method === 'POST') {
@@ -175,11 +175,11 @@ export default {fetch(request,env) {
     child.pathname=path.slice('/rust'.length);
     return env.RELAY.getByName('native-rust-relay').fetch(new Request(child,request));
   }
-  const held=/^\/withheld\/(replaced|oversized)(\/(?:allocate|replace|upgrade|legs))$/.exec(path);
+  const held=/^\/(withheld\/(?:replaced|oversized)|deadline)(\/(?:allocate|replace|upgrade|legs|observe))$/.exec(path);
   if (held) {
     const child=new URL(request.url);
     child.pathname=held[2];
-    return env.RELAY.getByName(`native-withheld-${held[1]}`).fetch(new Request(child,request));
+    return env.RELAY.getByName(`native-${held[1].replace('/','-')}`).fetch(new Request(child,request));
   }
   if (['/rust/engine','/rust/app','/rust/disconnect'].includes(path))
     return env.RELAY.getByName('native-rust-relay').fetch(request);

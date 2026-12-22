@@ -248,9 +248,13 @@ try {
   };
   async function connectEngine(slot,proof,binding,prefix='') {
     const socket = await open(slot,'engine',{proof,prefix});
-    const peer = {socket,reads:0,frames:0,bytes:0};
+    const peer = {socket,reads:0,frames:0,bytes:0,stall:0};
     const engine = bindEngineCapabilities({binding,socket,wallClock:()=>Date.now(),monotonicClock:()=>performance.now(),
-      withCapabilities:(_,release)=>{peer.reads++; return release(limits);}});
+      withCapabilities:(_,release)=>{
+        peer.reads++;
+        if (peer.stall) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,peer.stall);
+        return release(limits);
+      }});
     socket.addEventListener('message',({data})=>{
       peer.frames++; peer.bytes+=typeof data === 'string' ? bytes(data) : data.size;
       engine.receive(data);
@@ -400,10 +404,52 @@ try {
     assert.equal(engine.frames,3,'the retired app never reached the replacement engine');
     return {evicted:idle,listedAfterClose:closing.result,admitted:states(admitted.result.engine)};
   }
+  // One app's read expires in a paused engine. The other app keeps the same leg,
+  // and the expired app is told by that next event, also across hibernation.
+  async function expiredRead(first,second,id,arrange) {
+    const told=message(first);
+    told.catch(()=>{});
+    first.send(JSON.stringify({type:'request',id,op:'engine.capabilities',timeoutMs:50,body:{}}));
+    await arrange();
+    const served=message(second);
+    second.send(JSON.stringify({type:'request',id,op:'engine.capabilities',timeoutMs:2000,body:{}}));
+    assert.deepEqual(await told,{type:'error',id,code:'deadline_exceeded'});
+    const reply=await served;
+    assert.deepEqual([reply.type,reply.id],['result',id]);
+  }
+  async function deadline() {
+    const prefix='/deadline';
+    const held=await request(`${prefix}/allocate?expires=${Date.now()+120_000}`,post);
+    const engine=await connectEngine(1,held.proofs[1][0],held.bindings[1],prefix);
+    const first=await open(1,'app',{proof:held.proofs[1][1],prefix});
+    const second=await open(1,'app',{proof:held.proofs[1][2],prefix});
+    const warm=await request(`${prefix}/observe`);
+    const once=async id=>{
+      const frames=engine.frames;
+      engine.stall=80;
+      await expiredRead(first,second,id,async()=>{
+        for (let n=0;n<80 && engine.frames===frames;n++) await sleep(25);
+        assert.equal(engine.frames,frames+1,'the expired read reached the engine');
+        engine.stall=0;
+      });
+      assert.equal(engine.frames,frames+2);
+    };
+    for (const id of [1,2,3]) await once(id);
+    const hot=await request(`${prefix}/observe`);
+    assert.equal(hot.born,warm.born);
+    assert.deepEqual([hot.sql,hot.handlers.map(([leg])=>leg)],[[],[1,2,3].flatMap(()=>['app','app','engine'])]);
+    await sleep(13_000);
+    await once(4);
+    const cold=await request(`${prefix}/observe`);
+    assert.notEqual(cold.born,warm.born);
+    assert.deepEqual(cold.sql,[['SELECT','registration',1,0],['SELECT','tenant',1,0]]);
+    assert.equal(engine.socket.readyState,WebSocket.OPEN);
+    return {expired:4,served:4,hotSql:hot.sql,coldSql:cold.sql};
+  }
   const alarmArmed = await request('/arm',post);
   const closeDeadline = AbortSignal.timeout(25_000);
   // Separate owners share this wait, so the withheld-close idle adds no time.
-  const [withheld,...closed] = await Promise.all([Promise.all(['replaced','oversized'].map(withheldClose)),
+  const [withheld,expiry,...closed] = await Promise.all([Promise.all(['replaced','oversized'].map(withheldClose)),deadline(),
     event(redApp,'close',closeDeadline),event(blueApp,'close',closeDeadline)]);
   assert.deepEqual(closed.map(e=>e.code),[1008,1008]);
   assert.deepEqual([redEngine.socket.readyState,blueEngine.socket.readyState],[WebSocket.OPEN,WebSocket.OPEN]);
@@ -431,10 +477,11 @@ try {
   console.log('native capabilities application bytes and SQL',JSON.stringify({idleAppFrames:0,idleEngineFrames:0,warm:warmTrace,
     firstPostIdle:coldTrace,freshUpgradeSql:freshUpgrades.sql,explicitRebind:rebound}));
   console.log('native withheld Close replies',JSON.stringify(withheld));
+  console.log('native expired reads on a shared leg',JSON.stringify(expiry));
   if (rustPeer !== undefined) {
     const allocation=await request(`/rust/allocate?expires=${Date.now()+40_000}`,post);
     assert.deepEqual(allocation.result,[true,'applied','applied','applied']);
-    const [engineProof,appProof]=allocation.proofs[0];
+    const [engineProof,appProof,secondProof]=allocation.proofs[0];
     rust=await startEnginePeer({binary:rustPeer,scratch,targetPort:port,env,
       install:{...allocation.bindings[0],proof:engineProof}});
     const app=new WebSocket(`ws://${local}/rust/app`,{protocols:['cassist.app.v1'],headers:{authorization:`Bearer ${appProof}`}});
@@ -442,6 +489,10 @@ try {
     assert.equal((await message(app)).type,'hello');
     const upgrades=await request('/rust/observe');
     assert.deepEqual(upgrades.sql,[['UPDATE','registration',2,1],['UPDATE','registration',2,1]]);
+    const second=new WebSocket(`ws://${local}/rust/app`,{protocols:['cassist.app.v1'],headers:{authorization:`Bearer ${secondProof}`}});
+    sockets.add(second);
+    assert.equal((await message(second)).type,'hello');
+    assert.deepEqual((await request('/rust/observe')).sql,[['UPDATE','registration',2,1]]);
     const readRust=async id=>{
       const before=rust.counts();
       const frame=JSON.stringify({type:'request',id,op:'engine.capabilities',timeoutMs:2000,body:{}});
@@ -472,6 +523,10 @@ try {
     assert.equal(wake.fetches,1);
     assert.deepEqual(wake.sql,[['SELECT','registration',1,0],['SELECT','tenant',1,0]]);
     const coldObserved=trace(coldRust,wake);
+    for (const id of [3,4]) {
+      rust.splitNextRead(100);
+      await expiredRead(app,second,id,()=>sleep(300)); // Past the split and the peer's decision.
+    }
     const [closed,retired]=await Promise.all([event(app,'close'),request('/rust/disconnect',post)]);
     assert.equal(closed.code,1008);
     assert.equal(retired.result,'applied');

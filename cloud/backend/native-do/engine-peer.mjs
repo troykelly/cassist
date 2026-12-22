@@ -41,14 +41,19 @@ export async function startEnginePeer({binary,scratch,targetPort,install,env}) {
   permit(((await stat(key)).mode&0o777)===0o600 && ((await stat(caKey)).mode&0o777)===0o600,'nonprivate fixture key');
   const sockets=new Set();
   const wire=[0,0];
-  let attached=0, child, exited, outcome, failure=false, childClosed=false;
+  let attached=0, pause=0, child, exited, outcome, failure=false, childClosed=false;
   const track=socket=>{
     sockets.add(socket);
     socket.once('close',()=>sockets.delete(socket));
   };
   const meter=index=>new Transform({transform(chunk,_encoding,done) {
     wire[index]+=chunk.length;
-    done(null,chunk);
+    if (index!==1 || pause===0) {done(null,chunk);return;}
+    // The peer times a read from its first byte, so this outlasts a short one.
+    const wait=pause;
+    pause=0;
+    this.push(chunk.subarray(0,1));
+    setTimeout(()=>done(null,chunk.subarray(1)),wait);
   }});
   const server=createServer({key:await readFile(key),cert:certificate,ALPNProtocols:['http/1.1'],handshakeTimeout:5000},front=>{
     if (attached++!==0 || front.alpnProtocol!=='http/1.1' || front.servername!=='engine.fixture.invalid') {
@@ -119,7 +124,7 @@ export async function startEnginePeer({binary,scratch,targetPort,install,env}) {
         (stdout.match(/^test result: ok\. 1 passed; 0 failed; 0 ignored;/gm)??[]).length===1 &&
         stdout.includes(witness) && stdout.includes('native Rust capabilities peer completed'),'exact Rust peer test not witnessed');
     };
-    return {finish:outcome,close,counts:()=>[...wire]};
+    return {finish:outcome,close,counts:()=>[...wire],splitNextRead:ms=>{pause=ms;}};
   } catch(error) {
     await close();
     throw error;

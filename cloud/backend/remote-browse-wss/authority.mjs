@@ -195,8 +195,10 @@ export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgra
         const mono = deps.monotonicClock();
         if (!Number.isFinite(mono) || mono < lastMono) return undefined;
         lastMono = mono;
-        if (peer.leg !== 'app' || (stage !== 'error' && op !== 'engine.capabilities') ||
-            !Number.isFinite(deadline) || deadline <= mono) return undefined;
+        // An error carries no engine data, so it needs current authority but
+        // not an unexpired read: it is also how an expired read is reported.
+        if (peer.leg !== 'app' || (stage !== 'error' && (op !== 'engine.capabilities' ||
+            !Number.isFinite(deadline) || deadline <= mono))) return undefined;
       }
       locked = true;
       try {

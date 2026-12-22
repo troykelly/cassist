@@ -97,10 +97,12 @@ export class BrowseRelay {
   // Everything else is retired by the caller, never merely left uncounted.
   // A socket whose clear and close were both lost stays open with a readable
   // attachment, so neither of those alone proves it live. Adoption excludes it
-  // here. The other two are defence in depth for the composed owner: an adopted
-  // app is always bound to the adopted engine, because #forget drops them
-  // together, and every committed authority change runs invalidateAuthority
-  // (or faults the owner) before another admission.
+  // here. The composed owner needs neither other check: every committed
+  // authority change runs invalidateAuthority (or faults the owner) before any
+  // new engine lease can be admitted, which drops the apps of the old engine.
+  // The standalone core has no such step and does need boundApp: an engine
+  // whose transport ended can leave the list before its close event arrives,
+  // so a replacement is admitted while its apps are still adopted.
   #live(socket, engine) {
     const a = this.#sockets.has(socket) && this.#attachment(socket);
     return !!a && this.#open(socket) && (a.leg === 'engine' || (!!engine && boundApp(a, engine))) &&
@@ -128,8 +130,37 @@ export class BrowseRelay {
     }
   }
 
+  // Detach every read past its deadline. Whoever removes a pending entry owns
+  // its one terminal reply, so the caller must pass the result to #expire once
+  // it is outside any authority release.
   #prune(now) {
-    for (const [id, p] of this.#pending) if (now >= p.deadline) this.#remove(id);
+    let late;
+    for (const [id, p] of this.#pending) {
+      if (now < p.deadline) continue;
+      this.#remove(id);
+      (late ??= []).push(p);
+    }
+    return late;
+  }
+
+  // With a synchronous owner every reply is sent before this returns.
+  #expire(late) { return Promise.all(late.map((p) => this.#timeout(p))); }
+
+  async #timeout(p) {
+    const s = this.#sockets.get(p.app);
+    if (p.cancelled || !s) return;
+    let done = false;
+    try {
+      const a = this.#attachment(p.app), b = this.#attachment(p.engine);
+      done = !!a && !!b && boundApp(a, b) && await this.#withAuthority(
+        { stage: 'error', peer: a, engine: b, op: p.op, deadline: p.deadline }, () => {
+          if (this.#sockets.get(p.app) !== s) return true;
+          if (this.#engine !== p.engine) return false;
+          const wall = this.#deps.wallClock();
+          return a.expires > wall && b.expires > wall && this.#sendError(p.app, p.appId, 'deadline_exceeded');
+        });
+    } catch { /* this app alone could not be told */ }
+    if (!done && this.#sockets.get(p.app) === s) this.#close(p.app);
   }
 
   #remove(id) {
@@ -137,11 +168,19 @@ export class BrowseRelay {
     if (!p) return;
     this.#pending.delete(id);
     const s = this.#sockets.get(p.app);
-    if (s?.attachment.pending && ![...this.#pending.values()].some((q) => q.app === p.app)) {
-      const update = { ...s.attachment, pending: false };
-      try { p.app.serializeAttachment(update); s.attachment = update; }
-      catch { this.#close(p.app); }
-    }
+    // A newer request of this app being admitted owns the marker until it ends.
+    if (!s || s.busy) return;
+    try { this.#idle(p.app, s); }
+    catch { this.#close(p.app); }
+  }
+
+  // Clear the recovery marker unless this app still has a read outstanding.
+  #idle(socket, s) {
+    if (!s.attachment.pending) return;
+    for (const p of this.#pending.values()) if (p.app === socket) return;
+    const update = { ...s.attachment, pending: false };
+    socket.serializeAttachment(update);
+    s.attachment = update;
   }
 
   #init() {
@@ -264,9 +303,14 @@ export class BrowseRelay {
   }
 
   async webSocketMessage(socket, message) {
-    const d = this.#deps;
-    const start = d.monotonicClock();
-    this.#prune(start);
+    const start = this.#deps.monotonicClock();
+    const late = this.#prune(start);
+    const told = late && this.#expire(late);
+    await this.#message(socket, message, start);
+    if (told) await told;
+  }
+
+  async #message(socket, message, start) {
     const a = this.#attachment(socket);
     this.#init();
     const s = this.#sockets.get(socket);
@@ -323,20 +367,23 @@ export class BrowseRelay {
     if (!b || !boundApp(a, b)) { this.#close(socket); return; }
     const deadline = start + m.timeoutMs;
     const op = m.op;
-    const outcome = await this.#withAuthority({ stage: m.error && d.recoverAuthority ? 'error' : 'dispatch', peer: a, engine: b, op, deadline }, () => {
+    const expired = () => {
+      this.#idle(socket, s);
+      return s.cancelling === m.id || this.#sendError(socket, m.id, 'deadline_exceeded');
+    };
+    let late, outcome, released = false;
+    const release = () => {
+      released = true;
       const now = d.monotonicClock();
       if (this.#sockets.get(socket) !== s || this.#engine !== engine ||
           a.expires <= d.wallClock() || b.expires <= d.wallClock()) return false;
       const remaining = Math.floor(deadline - now);
-      if (s.cancelling === m.id || remaining <= 0 || m.error) {
-        const idle = { ...s.attachment, pending: false };
-        socket.serializeAttachment(idle);
-        s.attachment = idle;
+      if (s.cancelling === m.id || remaining <= 0) return expired();
+      if (m.error) {
+        this.#idle(socket, s);
+        return this.#sendError(socket, m.id, m.error);
       }
-      if (s.cancelling === m.id) return true;
-      if (remaining <= 0) return this.#sendError(socket, m.id, 'deadline_exceeded');
-      if (m.error) return this.#sendError(socket, m.id, m.error);
-      this.#prune(now);
+      late = this.#prune(now);
       let outstanding = 0;
       let controllerOutstanding = 0;
       for (const p of this.#pending.values()) {
@@ -348,7 +395,8 @@ export class BrowseRelay {
       if (outstanding >= MAX_PENDING || controllerOutstanding >= 8 ||
           this.#pending.size >= MAX_SHARD_PENDING || !u32(id)) return false;
       const wire = encodeEngineRead(b, id, remaining);
-      if (!wire || d.monotonicClock() >= deadline) return false;
+      if (!wire) return false;
+      if (d.monotonicClock() >= deadline) return expired();
       if (!this.#canUseEngine(engine)) return false;
       const engineNext = { ...es.attachment, next: id < 0xffffffff ? id + 1 : 0 };
       engine.serializeAttachment(engineNext);
@@ -365,8 +413,16 @@ export class BrowseRelay {
       // to CLOSING/CLOSED may accompany it without an exception or delivery.
       this.#canUseEngine(engine);
       return true;
-    });
-    if (!outcome) this.#close(socket);
+    };
+    const stage = m.error && d.recoverAuthority ? 'error' : 'dispatch';
+    try { outcome = await this.#withAuthority({ stage, peer: a, engine: b, op, deadline }, release); }
+    finally { if (late) await this.#expire(late); }
+    if (!released && d.monotonicClock() >= deadline && this.#sockets.get(socket) === s) {
+      // The owner refused without saying why, and nothing was sent. The read
+      // is over either way: ask only whether this app may still be told.
+      this.#idle(socket, s);
+      await this.#timeout({ app: socket, appId: m.id, engine, deadline, op, cancelled: s.cancelling === m.id });
+    } else if (!outcome) this.#close(socket);
   }
 
   #sendError(socket, id, code) {
@@ -385,24 +441,32 @@ export class BrowseRelay {
     if (!p || p.engine !== socket || p.settling) return;
     if (p.cancelled) { this.#remove(m.id); return; }
     p.settling = true;
+    let released = false;
     const a = this.#attachment(p.app);
     if (!a || !boundApp(a, b)) { this.#close(p.app); return; }
     const result = await this.#withAuthority({ stage: 'result', peer: a, engine: b, op: p.op, deadline: p.deadline }, () => {
+      released = true;
       if (this.#pending.get(m.id) !== p || this.#engine !== socket || !this.#sockets.has(p.app)) return 'gone';
       this.#remove(m.id);
       if (p.cancelled) return 'gone';
       if (!this.#sockets.has(p.app)) return 'gone';
       if (a.expires <= d.wallClock() || b.expires <= d.wallClock()) return 'denied';
-      if (d.monotonicClock() >= p.deadline) return 'gone';
       if (!this.#canUseEngine(socket)) return 'gone';
       const wire = encodeCapabilities(p.appId, a.instance, m);
       if (!fits(wire, ENGINE_LIMIT)) return 'denied';
-      if (d.monotonicClock() >= p.deadline) return 'gone';
-      try { p.app.send(wire); }
+      try {
+        if (d.monotonicClock() >= p.deadline) this.#sendError(p.app, p.appId, 'deadline_exceeded');
+        else p.app.send(wire);
+      }
       catch { this.#close(p.app); return 'gone'; }
       return 'sent';
     });
-    if (!result || result === 'denied') this.#close(p.app);
+    if (!released && d.monotonicClock() >= p.deadline) {
+      // As in #app, unless another event already pruned and reported it.
+      if (this.#pending.get(m.id) !== p) return;
+      this.#remove(m.id);
+      await this.#timeout(p);
+    } else if (!result || result === 'denied') this.#close(p.app);
   }
 
   webSocketClose(socket) {
