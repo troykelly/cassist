@@ -14,7 +14,7 @@ it needs the owner's exception for one named machine. No exception exists today.
 | `machine` | The one-way value the refusal prints for this machine, not its machine ID |
 | `owner` | Optional: who granted the exception. This repository is public |
 | `decision` | Where the decision and its limits are recorded |
-| `network_control` | Optional: where the owner's separate decision on [network control](#network-control) is recorded. Without it, network control is refused |
+| `network_control` | Optional: where the owner's separate decision on [network control](#network-control) is recorded. Without it, network control is refused. Checkouts from before this field call such a record "not valid" and cannot install |
 
 Only the owner can grant it, and it needs the usual review. The tool reads the
 local copy of `origin/main` and never fetches, so it notices a revoked exception
@@ -144,18 +144,27 @@ this machine. It needs all of these, or it refuses:
 
 If the player does not confirm that network control runs, the earlier settings are
 put back. The tool does not change a firewall. `lan off` stops the player to close the
-port, then starts it again without it, so the music stops. The port stays closed even
-if the player then does not start. `rollback` never opens a port
+port, then starts it again without it, so the music stops. It then really tries to
+connect, every time you run it, and says "closed" only if that is refused. Otherwise it
+names what still answers, if the system says so, or says that it could not test it. If it
+is interrupted, the next `install`, `upgrade` or `rollback` finishes it. `rollback` never opens a port
 that is closed, and turns network control off if the earlier version cannot have it.
 A later `upgrade` does not turn it on again: run `lan on`.
 
+Every command that changes the install also closes the port if network control is not
+allowed: this version does not offer it, the owner's record does not allow it, or that
+record cannot be read, for example without Git. It says so before and afterwards, with
+the reason. Music and `rollback` do not depend on that record. `status` only reports it.
+
 While the player cannot start, for example without a sound card, the port is closed. It
 opens for a moment at each retry, every 15 seconds, and stays open once the player runs.
+If the check before the start hangs, for example on a dead network drive, the port is
+open for about 15 seconds at each retry. Nobody answers there then.
 
 `status` tries the port from this machine and says whether it is open. It names an
 address that this machine no longer has, a port that systemd could not keep open, and
-the player's own reason if network control does not run. None of that makes `status`
-fail, because the music goes on. It cannot see a firewall or other devices.
+the player's own reason if network control does not run. Each of these makes `status`
+fail, although the music goes on. It cannot see a firewall or other devices.
 
 If the address changed, run `lan on --address NEW`. The pairings stay valid. Enter the
 new address on each device; in Home Assistant, choose Reconfigure, which needs a new
@@ -299,7 +308,9 @@ the player. Such a program can
 
 It does **not** protect against
 
-- reading: it can read what you can read, though it has no network to send it;
+- reading: it can read what you can read. Without network control it has no network
+  to send it. **With network control on, that is weaker:** whoever takes over the
+  player itself can send what it reads to a connected device;
 - sockets that a program keeps in your home folder. If such a program starts
   others on request, that is a way out;
 - a sound server, if you allow one: see [Sound](#sound);

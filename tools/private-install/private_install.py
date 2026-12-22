@@ -64,10 +64,12 @@ KEEP = 3  # Active, rollback and one more.
 # RESTART_DUE. A new field, or a new word in either, needs a higher schema: older
 # versions would misread the record, and they write UNINSTALL into 'pending'.
 # Schema 2 added RESTART_DUE, schema 3 'sound' in version entries, and schema 4 'lan':
-# None if network control is off, else its address, port and state folder. Older ones
-# are still read, and become 4 when written.
+# None if network control is off, else its address, port and state folder. 'lan_off' is
+# the port that was open last, and whether it was proven closed; until then, network
+# control must be off, whatever an entry says. 'delete_pairings' is part of an uninstall
+# that has started. Older ones are still read, and become 4 when written.
 EMPTY = {'schema': 4, 'unit': None, 'unit_digest': None, 'command': None, 'active': None, 'previous': None,
-         'pending': None}
+         'pending': None, 'lan_off': None, 'delete_pairings': False}
 UNINSTALL = 'uninstall'
 # In place of the unit's digest until a player started from that unit was healthy.
 RESTART_DUE = 'restart due'
@@ -264,6 +266,10 @@ class Refused(Exception):
         self.problems = problems
 
 
+class NotReadable(Refused):
+    """The owner's exception could not be read, so nothing is known about what it allows."""
+
+
 class NoAnswer(Refused):
     """systemd did not say what is running, so nothing can be concluded."""
 
@@ -374,7 +380,7 @@ def unit_text(binary, entry):
     words = [START, *check_words(binary.parents[1], entry)[1:], str(binary), 'player', 'serve']
     for name in SETTINGS:
         words += ['--' + name, entry[name]]
-    lan = entry['lan']
+    lan = recorded_lan(entry)
     if lan:
         words += ['--state', lan['state'], '--lan-listener', 'systemd']
     # The library is listed too, in case neither ProtectSystem nor ProtectHome covers it;
@@ -496,13 +502,27 @@ def lan_address(text, port):
         private = any(address in ipaddress.ip_network(network) for network in (
             '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8', '169.254.0.0/16'))
     else:
-        private = (address in ipaddress.ip_network('fc00::/7') or address.is_loopback) and not address.scope_id
-    return str(address) if private and type(port) is int and 1024 <= port <= 65535 else None
+        # Not is_loopback: some Python versions also say yes to ::ffff:127.0.0.1.
+        private = ((address in ipaddress.ip_network('fc00::/7') or address == ipaddress.ip_address('::1'))
+                   and not address.scope_id)
+    # Only the usual way to write it, so that one address is never taken for two.
+    return text if private and text == str(address) and type(port) is int and 1024 <= port <= 65535 else None
+
+
+def recorded_lan(entry):
+    """What an entry says of network control. Whether it may be on is for Installer.lan_verdict() to decide."""
+    return entry['lan'] if entry else None
+
+
+def valid_lan_off(port):
+    return port is None or (isinstance(port, dict) and set(port) == {'address', 'port', 'proven'}
+                            and type(port['proven']) is bool and isinstance(port['address'], str)
+                            and lan_address(port['address'], port['port']) == port['address'])
 
 
 def lan_fits(entry):
     """Network control is only for a sound card used directly: a sound server could load code outside the protection."""
-    return not entry['lan'] or entry['sound'] == 'direct'
+    return not recorded_lan(entry) or entry['sound'] == 'direct'
 
 
 def but_for_lan(first, second):
@@ -602,6 +622,7 @@ class Installer:
         self.command = Path(self.home or '/') / '.local/bin' / BINARY
         self.removing = False
         self.explained = ''
+        self.lan_refusal = None  # See lan_verdict().
         self.proven = False  # Whether a service file of ours names this install folder.
         self.newer_command = None  # From the record of a newer version.
         self.allow_sound_server = False
@@ -752,6 +773,8 @@ class Installer:
             state = None
         if isinstance(state, dict):
             state = {'unit_digest': None, 'command': None, **state}  # Older installs did not record these.
+            if state.get('schema') in (1, 2, 3):
+                state = {'lan_off': None, 'delete_pairings': False, **state}
             for entry in (state.get('active'), state.get('previous'), state.get('pending')):
                 if isinstance(entry, dict) and state.get('schema') in (1, 2):
                     entry.setdefault('sound', 'any')
@@ -761,7 +784,8 @@ class Installer:
                 or not (state['unit_digest'] is None or isinstance(state['unit_digest'], str))
                 or not all(state[key] is None or valid_path(state[key]) for key in ('unit', 'command'))
                 or not all(state[key] is None or valid_entry(state[key]) for key in ('active', 'previous'))
-                or not (state['pending'] in (None, UNINSTALL) or valid_entry(state['pending']))):
+                or not (state['pending'] in (None, UNINSTALL) or valid_entry(state['pending']))
+                or not valid_lan_off(state['lan_off']) or type(state['delete_pairings']) is not bool):
             if self.proven:
                 return dict(EMPTY)
             if isinstance(state, dict) and newer(state):
@@ -779,7 +803,7 @@ class Installer:
         self.write(self.state_file, json.dumps(state, indent=1, sort_keys=True).encode() + b'\n')
         return state
 
-    def mark_uninstall(self):
+    def mark_uninstall(self, delete_pairings=False):
         """Record that an uninstall has started. In a newer version's record, change nothing else."""
         try:
             data = self.state_file.read_bytes()
@@ -787,8 +811,11 @@ class Installer:
         except (OSError, ValueError):
             state = None
         if not isinstance(state, dict) or not newer(state):
-            self.save(pending=UNINSTALL)
+            self.save(pending=UNINSTALL, delete_pairings=delete_pairings)
             return
+        if delete_pairings:
+            self.say('A newer version wrote the install record, so it cannot be noted there that the key and the '
+                     'paired devices are to be deleted. If this is interrupted, run uninstall --delete-pairings again.')
         marked = with_uninstall(data)
         if marked is None:
             self.say('The install record was left unchanged, because this version cannot safely add to it that an '
@@ -888,10 +915,11 @@ class Installer:
     def head(self):
         """The commit to check, build and install. It is read once, in case the checkout moves on."""
         if not shutil.which('git', path=self.env.get('PATH', '')):
-            raise Refused('git was not found. Install it: it is needed to install a new version.')
+            raise NotReadable('git was not found. Install it: it is needed to install a new version.')
         code, out, err = self.git('rev-parse', '--verify', 'HEAD^{commit}')
         if code != 0 or not COMMIT.match(out.strip()):
-            raise Refused(f'{shown(self.checkout)} is not a usable git checkout with a commit: {err.strip()[-300:]}')
+            raise NotReadable(f'{shown(self.checkout)} is not a usable git checkout with a commit: '
+                              f'{err.strip()[-300:]}')
         return out.strip()
 
     def require_exception(self, commit, network=False):
@@ -900,7 +928,7 @@ class Installer:
         except OSError:
             identity = b''
         if not identity:
-            raise Refused('This machine has no readable machine ID, so no owner exception can name it.')
+            raise NotReadable('This machine has no readable machine ID, so no owner exception can name it.')
         # A one-way value: the repository is public and a machine ID is private.
         key = hashlib.sha256(b'cassist private install\n' + identity).hexdigest()
         advice = ('docs/releases.md allows deployment only through a GitHub Release. The owner must grant an '
@@ -909,9 +937,14 @@ class Installer:
         if self.namespace_limit():  # Say so before the owner decides anything.
             advice += (f' {self.namespace_limit()}Unless systemd is excepted, the install will be refused. '
                        f'{CHOICES}.')
-        copies = [self.git('show', f'{commit}:{EXCEPTION_FILE}') for commit in ('refs/remotes/origin/main', commit)]
+        places = ('refs/remotes/origin/main', commit)
+        copies = [self.git('show', f'{place}:{EXCEPTION_FILE}') for place in places]
         if any(code != 0 for code, _, _ in copies):
-            raise Refused(f'No owner exception is recorded on both main and this commit. {advice}')
+            # Git answers with nothing if the file is not there, and with an error if it cannot tell.
+            lists = [self.git('ls-tree', '--name-only', '--full-tree', place, EXCEPTION_FILE) for place in places]
+            absent = all(code == 0 for code, _, _ in lists) and not all(out.strip() for _, out, _ in lists)
+            raise (Refused if absent else NotReadable)(
+                f'No owner exception is recorded on both main and this commit. {advice}')
         if copies[0][1] != copies[1][1]:
             raise Refused(f'The owner exception in this commit differs from the one on main. {advice}')
         try:
@@ -922,13 +955,37 @@ class Installer:
                 or type(record['schema']) is not int or record['schema'] != 1
                 or not all(isinstance(record[name], str) and record[name].strip()
                            for name in set(record) - {'schema'})):
-            raise Refused(f'The recorded owner exception is not valid. {advice}')
+            raise NotReadable(f'The recorded owner exception is not valid. {advice}')
         if record['machine'] != key:
             raise Refused(f'The recorded owner exception names another machine. {advice}')
         if network and 'network_control' not in record:
             raise Refused('The recorded owner exception does not allow network control, which opens a port on this '
                           "machine. The owner must decide that separately, and the record must say so in "
                           "'network_control'.")
+
+    def lan_verdict(self, entry):
+        """The one place that decides whether network control may be on: (its settings or None, why not).
+
+        The version must offer it, the owner's record must allow it, and nobody has turned it off.
+        """
+        lan = recorded_lan(entry)
+        if not lan:
+            return None, ''
+        port = self.load()['lan_off']
+        if port and not port['proven']:
+            return None, 'turning it off has started and is not finished'
+        if not LAN_OFFERED:
+            return None, 'this version does not offer it'
+        if self.lan_refusal is None:  # Once for each run.
+            try:
+                self.require_exception(self.head(), network=True)
+                self.lan_refusal = ''
+            except Refused as error:
+                reason = error.problems[0].split('. ')[0].rstrip('.')
+                self.lan_refusal = (
+                    f'it could not be read whether the owner allows it ({reason})' if isinstance(error, NotReadable)
+                    else f'the owner\'s record was read and does not allow it ({reason})')
+        return (None, self.lan_refusal) if self.lan_refusal else (lan, '')
 
     def hidden_problems(self, entry):
         """What the service needs must not be in a folder that is empty for it."""
@@ -1641,7 +1698,8 @@ class Installer:
         # Here systemd takes paths as they are: %t works only in a unit file.
         lines = (*(line.replace('%t', self.run_folder) for line in (*SANDBOX, *SOUND[entry['sound']][0])),
                  *drive_lines(entry, specifiers=False),
-                 *(['ReadWritePaths=' + quote('-' + entry['lan']['state'], specifiers=False)] if entry['lan'] else []),
+                 *(['ReadWritePaths=' + quote('-' + recorded_lan(entry)['state'], specifiers=False)]
+                   if recorded_lan(entry) else []),
                  'ReadOnlyPaths=' + quote('-' + entry['library'], specifiers=False), 'RuntimeMaxSec=60')
         code, _, err = self.run(['systemd-run', '--user', '--wait', '--collect', '--quiet',
                                  *(word for line in lines for word in ('-p', line)), '--',
@@ -1908,20 +1966,23 @@ class Installer:
             self.sleep(self.poll_seconds)
 
     def apply(self, entry, strict=False):
+        lan, why = self.lan_verdict(entry)
+        if why:  # When an interrupted run is repaired. finish_lan_off() then proves that the port is closed.
+            self.say(f'The player starts without network control, because {why}. The key and the paired '
+                     'devices are kept.')
+        entry = {**entry, 'lan': lan}  # Whatever the record says.
         self.guard()
         self.refuse_hand_started()
         self.switch(entry['commit'])
         text = unit_text(self.current / BINARY, entry).encode()
         # First, so that no failure can leave an older process running unnoticed.
         self.save(unit_digest=RESTART_DUE)
-        if entry['lan']:
-            self.write(self.socket, socket_text(self.root, entry['lan']).encode())
+        if recorded_lan(entry):
+            self.write(self.socket, socket_text(self.root, recorded_lan(entry)).encode())
         self.write(self.unit, text)
-        if not entry['lan']:
+        if not recorded_lan(entry):
             self.stop_socket()
-            self.step('remove socket')
-            if self.ours(self.socket) and self.unlink(self.socket):
-                sync_directory(self.socket.parent)
+            self.remove_socket()
         self.manage('daemon-reload')
         self.guard()  # systemd must now have loaded this file, not another one.
         if strict:  # Before a first install, systemd did not say which files change the service.
@@ -1938,6 +1999,11 @@ class Installer:
             raise Failed(f'The service could not start: {failure}.' if failure else str(error)) from error
         self.step('check health')
 
+    def remove_socket(self):
+        self.step('remove socket')
+        if self.ours(self.socket) and self.unlink(self.socket):
+            sync_directory(self.socket.parent)
+
     def units_digest(self):
         """One digest for our unit files. Without a socket it is that of the service file, as ever."""
         port = self.socket.read_bytes() if self.socket.exists() else b''
@@ -1951,7 +2017,8 @@ class Installer:
             root = Path(json.loads(text.split(b'\n')[1].partition(b': ')[2]))
             return (self.intact(entry['commit']) and os.readlink(self.current) == f'versions/{entry["commit"]}'
                     and text == unit_text(root / 'current' / BINARY, entry).encode()
-                    and (self.socket.read_bytes() == socket_text(root, entry['lan']).encode() if entry['lan'] else
+                    and (self.socket.read_bytes() == socket_text(root, recorded_lan(entry)).encode()
+                         if recorded_lan(entry) else
                          not os.path.lexists(self.socket)))
         except (OSError, ValueError, IndexError, TypeError):
             return False
@@ -2088,7 +2155,7 @@ class Installer:
                 and not self.started_before_a_change() and not self.stale_sound(entry)
                 and not self.running_weakness()
                 and self.service().get('NeedDaemonReload') == 'no'
-                and (not entry['lan'] or self.describe(SOCKET).get('ActiveState') == 'active')
+                and (not recorded_lan(entry) or self.describe(SOCKET).get('ActiveState') == 'active')
                 and self.systemctl('is-enabled', UNIT)[0] == 0 and not self.healthy(entry, fresh=False))
 
     def remove_service(self):
@@ -2355,23 +2422,28 @@ class Installer:
     def usable(self, entry):
         return bool(entry) and self.intact(entry['commit'])
 
-    def settle(self):
-        """Repair an interrupted run before checking anything a new version needs."""
-        if not self.load()['pending']:
-            return True
-        problems = self.machine_problems() or self.manager_problems()
-        if problems:
-            raise Refused(*problems)
-        with self.locked():
-            self.guard()
-            return self.recover()
+    def settle(self, lan=True):
+        """Repair an interrupted run before checking anything a new version needs, and close a port that must not be."""
+        worked = True
+        if self.load()['pending']:
+            problems = self.machine_problems() or self.manager_problems()
+            if problems:
+                raise Refused(*problems)
+            with self.locked():
+                self.guard()
+                worked = self.recover()
+        if lan:
+            self.finish_lan_off()
+        return worked
 
     def recover(self):
         """With the lock held, settle what an interrupted run left. Returns whether that worked."""
         state, worked = self.load(), True
         if state['pending'] == UNINSTALL:
             self.say('Finishing an uninstall that was interrupted.')
-            self.remove_files()
+            kept = self.lan_folders()
+            self.remove_files(delete=kept if state['delete_pairings'] else ())
+            self.say_kept(kept)
             return True
         if state['pending'] and state == self.given_up:
             worked = False  # It just failed; do not make the owner wait for the same failure.
@@ -2403,6 +2475,7 @@ class Installer:
             if reason:
                 raise Failed(f'Version {target["commit"][:12]} did not start properly: {reason}.')
             self.save(active=target, pending=None, unit_digest=self.units_digest(),
+                      lan_off=None if recorded_lan(target) else self.load()['lan_off'],
                       previous=before['previous'] if old is None or but_for_lan(old, target) else old)
         except BaseException as error:
             with shielded():
@@ -2426,7 +2499,7 @@ class Installer:
 
     def deploy(self, settings, expected=None):
         self.commit = self.head()
-        self.require_exception(self.commit, network=bool(settings['lan']))
+        self.require_exception(self.commit, network=bool(recorded_lan(settings)))
         self.preflight(settings, source=True)
         entry = {**settings, 'commit': self.commit}
         if not lan_fits(entry):
@@ -2464,7 +2537,7 @@ class Installer:
         try:
             if new:
                 self.build()
-            if entry['lan'] and not self.knows_lan(entry['commit']):
+            if recorded_lan(entry) and not self.knows_lan(entry['commit']):
                 raise Failed('This version has no network control, which is on now. Run lan off first. '
                              'The installed version was not changed.')
             self.activate(entry)
@@ -2519,7 +2592,7 @@ class Installer:
         self.allow_sound_server = allow_sound_server
         active = self.load()['active'] or {}
         self.deploy({'library': library, 'device': device, 'mount': self.drive(library) if library else '',
-                     'sound': active['sound'] if active.get('device') == device else '', 'lan': active.get('lan'),
+                     'sound': active['sound'] if active.get('device') == device else '', 'lan': recorded_lan(active),
                      'ffmpeg': tool('ffmpeg', ffmpeg), 'aplay': tool('aplay', aplay)})
 
     def installed(self):
@@ -2552,6 +2625,8 @@ class Installer:
                 if self.usable(state['active']) or not self.usable(state['previous']):
                     raise Failed(f'The interrupted change could not be undone. {self.advice(self.load())}'.strip())
                 self.say('Going back one version more, because the active one is damaged.')
+        else:
+            self.finish_lan_off()
         state = self.installed()
         target = state['previous']
         if not target:
@@ -2561,19 +2636,19 @@ class Installer:
                           'To use it, check out that commit and run install. A tool older than this one cannot '
                           'manage this install, so run uninstall from this checkout first.')
         # Going back never opens a port that is closed now.
-        lan = state['active']['lan']
-        target = {**target, 'lan': lan if self.knows_lan(target['commit']) and target['sound'] == 'direct' else None}
+        lan = recorded_lan(state['active'])
+        lost = lan and not (self.knows_lan(target['commit']) and target['sound'] == 'direct')
+        target = {**target, 'lan': None if lost else lan}
         self.preflight(target)
         self.refuse_drop_ins('The version was not changed.')
+        if lost:
+            self.close_unasked(state, 'that version, or its sound device, does not allow it')
+            state = self.installed()
         with self.locked():
             self.guard()
             self.unchanged(state)
             self.recover()
             self.activate(target)
-            if lan and not target['lan']:
-                self.say('Network control is not possible with that version or its sound device, so it is off now. '
-                         'The key and the paired devices were kept. After going forward again, run lan on to turn '
-                         'it on.')
             self.say(f'Went back to version {target["commit"][:12]}. '
                      + ('Run rollback again to undo this.' if self.usable(state['active']) else
                         'The version it replaced is damaged, so rollback cannot undo this.')
@@ -2589,7 +2664,7 @@ class Installer:
     def lan(self, action, address=None, port=None):
         self.linux_only()
         if self.load()['pending'] != UNINSTALL:
-            self.settle()
+            self.settle(lan=action != 'off')
         state = self.installed()
         if action == 'off':
             self.lan_off(state)
@@ -2601,6 +2676,12 @@ class Installer:
             raise Refused('Network control is not offered yet: the player cannot yet keep ffmpeg away from its key.')
         active = state['active']
         normal = lan_address(address, port)
+        try:
+            usual = str(ipaddress.ip_address(address))
+        except ValueError:
+            usual = address
+        if not normal and usual != address and lan_address(usual, port):
+            raise Refused(f'Write the address in its usual form: {usual}')
         if not normal:
             raise Refused(f'{shown(str(address))} with port {port} cannot be used. Give one private address of this '
                           'machine, such as 192.168.1.20, and a port from 1024 to 65535. IPv6 addresses that begin '
@@ -2609,6 +2690,10 @@ class Installer:
             if ipaddress.ip_address(normal) in ipaddress.ip_network(network):
                 raise Refused(f'{normal} cannot be used: {reason}. Give the address that other devices use, such as '
                               '192.168.1.20.')
+        last = self.load()['lan_off']
+        if last and not last['proven']:
+            raise Refused('Network control was turned off, but its last port is not known to be closed. '
+                          + self.port_doubt(last))
         self.require_exception(self.head(), network=True)
         if active['sound'] != 'direct':
             raise Refused('Network control needs a sound card that the player uses directly. '
@@ -2619,11 +2704,12 @@ class Installer:
         self.require_protection()
         if not self.knows_lan(active['commit']):
             raise Refused('The installed version has no network control. Run upgrade first.')
-        folder = active['lan']['state'] if active['lan'] else next(iter(self.lan_folders()), None)
+        current = recorded_lan(active)
+        folder = current['state'] if current else next(iter(self.lan_folders()), None)
         entry = {**active, 'lan': {'address': normal, 'port': port,
                                    'state': folder or str(self.base('XDG_STATE_HOME', '.local/state')
                                                           / 'cassist-player')}}
-        problems = self.address_problems(entry['lan'], active['lan']) + self.folder_problems(entry)
+        problems = self.address_problems(recorded_lan(entry), current) + self.folder_problems(entry)
         if problems:
             raise Refused(*problems)
         self.preflight(entry)
@@ -2635,7 +2721,7 @@ class Installer:
             if active == entry and self.applied(entry):
                 self.say('Network control is already on there. Nothing to do.')
                 return
-            self.make_state_folder(Path(entry['lan']['state']))
+            self.make_state_folder(Path(recorded_lan(entry)['state']))
             self.activate(entry, confirm=lambda: self.lan_failure(entry))
         self.say(f'Network control is on at https://{self.host(normal)}:{port}. Keep this address the same, for '
                  'example with a reservation in your router. This tool does not change a firewall. To pair a device, '
@@ -2661,40 +2747,86 @@ class Installer:
         if problems:
             raise Refused(*problems, 'Network control was not turned on.')
 
-    def lan_off(self, state):
-        """Close the port. That comes first and stays done, whatever happens to the player afterwards.
+    def close_port(self, state):
+        """Turn network control off and prove it: ('' or why the port may be open, '' or why the player does not run,
+        whether there was anything to turn off).
 
-        The player must stop for that: it has its own copy of the open port. The music stops for a moment.
+        The player must stop for that: it has its own copy of the open port. The wish is
+        recorded first, so that the next command finishes it if this one is interrupted.
         """
-        active = state['active']
-        entry = {**active, 'lan': None}
+        active, lan = state['active'], recorded_lan(state['active']) or state['lan_off']
+        reason = ''
         with self.locked():
             self.guard()
             self.unchanged(state)
-            # An earlier run may have closed the port and then ended before the player started again.
-            if not active['lan'] and not os.path.lexists(self.socket) and state['unit_digest'] != RESTART_DUE:
-                self.say('Network control is already off.')
-                return
-            self.stop_socket()  # First, or a connection could start the player again.
-            self.systemctl('stop', UNIT, timeout=120)
-            try:
-                self.confirm_stopped()
-            except Failed as error:
-                raise Failed(f'{error} The port for network control may still be open.') from error
-            self.save(active=entry, unit_digest=RESTART_DUE)  # The commit point. No later failure turns it on again.
-            try:
-                self.apply(entry)
-                reason = self.healthy(entry)
-            except (Failed, Refused, OSError) as error:
-                reason = str(error)
-            doubt = self.port_doubt(active['lan']) if active['lan'] else ''
-            if reason:
-                raise Failed(f'Network control is off{f". {doubt} Also," if doubt else " and its port is closed, but"} '
-                             f'the player did not start again properly: {reason} Run status.')
-            self.save(unit_digest=self.units_digest())
-            if doubt:
-                raise Failed(f'Network control is off. {doubt}')
-        self.say('Network control is off and its port is closed. The key and the paired devices were kept.')
+            due = (bool(recorded_lan(active)) or os.path.lexists(self.socket) or state['unit_digest'] == RESTART_DUE
+                   or self.describe(SOCKET).get('ActiveState', 'inactive') not in ('inactive', 'failed'))
+            if due:
+                if lan:
+                    self.save(lan_off={'address': lan['address'], 'port': lan['port'], 'proven': False})
+                self.stop_socket()  # First, or a connection could start the player again.
+                self.systemctl('stop', UNIT, timeout=120)
+                try:
+                    self.confirm_stopped()
+                except Failed as error:
+                    raise Failed(f'{error} The port for network control may still be open.') from error
+                entry = {**active, 'lan': None}
+                self.save(active=entry, unit_digest=RESTART_DUE)
+                try:
+                    if self.intact(active['commit']):
+                        self.apply(entry)
+                        reason = self.healthy(entry)
+                    else:
+                        self.remove_socket()
+                        self.manage('daemon-reload')
+                        reason = self.damaged(self.load())
+                except (Failed, Refused, OSError) as error:
+                    reason = str(error)
+                if not reason:
+                    self.save(unit_digest=self.units_digest())
+            doubt = self.port_doubt(lan) if lan else ''
+            if lan:
+                self.save(lan_off={'address': lan['address'], 'port': lan['port'], 'proven': not doubt})
+        return doubt, reason, due
+
+    def lan_off(self, state):
+        doubt, reason, due = self.close_port(state)
+        if reason:
+            raise Failed(f'Network control is off{f". {doubt} Also," if doubt else " and its port is closed, but"} '
+                         f'the player did not start again properly: {reason} Run status.')
+        if doubt:
+            raise Failed(f'Network control is off. {doubt}')
+        self.say(f'Network control is {"" if due else "already "}off'
+                 + (' and its port is closed: a connection was refused just now. The key and the paired devices were '
+                    'kept.' if self.load()['lan_off'] else '.'))
+
+    def finish_lan_off(self):
+        """Close a port that must not be open, before any command goes on: see lan_verdict()."""
+        state = self.load()
+        if state['pending'] or not state['active']:
+            return
+        port = state['lan_off']
+        if port and not port['proven']:
+            self.close_unasked(state, 'turning it off has started and is not finished')
+        elif recorded_lan(state['active']):
+            why = self.lan_verdict(state['active'])[1]
+            if why:
+                self.close_unasked(state, why)
+
+    def close_unasked(self, state, why):
+        """Close the port because it must not be open, and say so before and after."""
+        problems = self.machine_problems() or self.manager_problems()
+        if problems:
+            raise Refused(*problems)
+        self.say(f'Network control is turned off now, because {why}. The music stops for a moment. The key and the '
+                 'paired devices are kept.')
+        doubt, reason, _ = self.close_port(state)
+        lan = self.load()['lan_off']
+        self.say(f'Network control is off. {doubt or "Its port is closed: a connection was refused just now."} '
+                 f'Only this command turns it on again, once that is possible: lan on --address {lan["address"]} '
+                 f'--port {lan["port"]}')
+        if reason:
+            self.say(f'The player did not start again properly: {reason}')
 
     def port_state(self, lan):
         """Really connects: 'open', 'closed', 'no address' if this machine does not have it now, or what went wrong."""
@@ -2712,23 +2844,58 @@ class Installer:
     def port_doubt(self, lan):
         """'' if nothing answers at the port of network control any more, else what to say about it."""
         where, state = f'{self.host(lan["address"])} port {lan["port"]}', self.port_state(lan)
-        if state in ('closed', 'no address'):
+        if state == 'closed':
             return ''
-        if state != 'open':
-            return f'It could not be confirmed that {where} is closed: {state}.'
-        return (f'Something still answers at {where}. It is not the player of this install, which was stopped. '
-                f'To find it: ss -ltnp "sport = :{lan["port"]}"')
+        users = self.port_users(lan) if state in ('open', 'no address') else None
+        if state == 'no address' and users == []:
+            return ''  # Nobody could connect there, and the system lists nothing that waits for it.
+        if state == 'open' or users:
+            who = ', '.join(name for name in users or () if name)
+            return (f'Something still answers at {where}{who and ": " + who}. It is not the player of this install, '
+                    'which was stopped. '
+                    f'To find it: ss -ltnp "sport = :{lan["port"]}"')
+        return (f'It could not be tested whether {where} is closed: '
+                + ('this machine does not have that address now' if state == 'no address' else state) + '.')
+
+    def port_users(self, lan):
+        """The names of the programs that wait for connections there, '' for one of another user; None if unknown."""
+        address = ipaddress.ip_address(lan['address'])
+        every = ipaddress.ip_address('::')
+        wanted = ({'tcp': {address, ipaddress.ip_address('0.0.0.0')},
+                   'tcp6': {every, ipaddress.ip_address(f'::ffff:{address}')}} if address.version == 4 else
+                  {'tcp6': {address, every}})
+        # The kernel writes each group of four bytes as one number.
+        names = {name: {b''.join(part[::-1] if sys.byteorder == 'little' else part for part in
+                                 (item.packed[at:at + 4] for at in range(0, len(item.packed), 4))).hex().upper()
+                        + f':{lan["port"]:04X}' for item in items} for name, items in wanted.items()}
+        sockets = set()
+        try:
+            for name, places in names.items():
+                for line in (self.processes / 'self/net' / name).read_text().splitlines()[1:]:
+                    words = line.split()
+                    if words[1] in places and words[3] == '0A':
+                        sockets.add(f'socket:[{words[9]}]')
+        except (OSError, IndexError):
+            return None
+        found = {}
+        for link in self.processes.glob('[1-9]*/fd/*') if sockets else ():
+            try:
+                target = os.readlink(link)
+                if target in sockets:
+                    found[target] = shown((link.parents[1] / 'comm').read_text().strip())
+            except OSError:
+                pass
+        return sorted(set(found.values())) + [''] * bool(sockets - set(found))
 
     def lan_report(self, lan, active_state, player):
-        """What status says of network control. Music does not depend on it, so none of this is a failure."""
+        """What is wrong with network control, for status: the owner turned it on, so it should run."""
         port, unit = self.port_state(lan), self.describe(SOCKET)
         where = f'{self.host(lan["address"])} port {lan["port"]}'
         if port == 'no address':
-            self.say(f'Network control cannot be reached: this machine does not have the address {lan["address"]} now. '
+            return [f'Network control cannot be reached: this machine does not have the address {lan["address"]} now. '
                      'If it was given a new one, either give it the old one again, for example with a reservation in '
                      'your router, or run: lan on --address NEW. The pairings stay valid. With a new address, enter it '
-                     'on each device; in Home Assistant, choose Reconfigure, which needs a new code.')
-            return
+                     'on each device; in Home Assistant, choose Reconfigure, which needs a new code.']
         self.say(f'Port of network control, tried just now from this machine: {where} is '
                  + {'open': 'open', 'closed': 'closed'}.get(port, f'in an unknown state: {port}') + '.')
         again = f'systemctl --user reset-failed {SOCKET}; systemctl --user restart {UNIT}'
@@ -2738,24 +2905,23 @@ class Installer:
                      f'ss -ltnp "sport = :{lan["port"]}". Stop it' if port == 'open' else
                      'there were too many attempts in a short time. Wait a minute' if result.endswith('limit-hit') else
                      f'the cause is not known ({shown(result) or "no answer"}). See: journalctl --user -u {SOCKET}')
-            self.say(f'systemd could not keep that port open for the player: {cause}. Then run, which stops the music '
-                     f'for a moment: {again}')
-        elif active_state != 'active':
+            return [f'systemd could not keep that port open for the player: {cause}. Then run, which stops the music '
+                     f'for a moment: {again}']
+        if active_state != 'active':
             self.say('It is closed while the player cannot start, and opens again together with the player.')
-        else:
-            report = player.get('lan')
-            state = report.get('state') if isinstance(report, dict) else None
-            if state == 'running' and port == 'open':
-                self.say('Network control runs. This does not show whether other devices get through a firewall.')
-            elif state == 'running':
-                self.say(f'The player says that network control runs, but it cannot be reached. Try again. If this '
-                         f'stays, run, which stops the music for a moment: {again}')
-            elif state in ('starting', 'failed') and self.explained.strip():
-                for line in self.explained.strip().splitlines():
-                    self.say(shown(line))
-            else:
-                reason = report.get('reason') if isinstance(report, dict) else None
-                self.say(f'The player did not say that network control runs ({shown(str(reason or "no answer"))}).')
+            return []
+        report = player.get('lan')
+        report = report if isinstance(report, dict) else {}
+        if report.get('state') == 'running' and port == 'open':
+            self.say('Network control runs. This does not show whether other devices get through a firewall.')
+            return []
+        if report.get('state') == 'running':
+            return ['The player says that network control runs, but it cannot be reached. Try again. If this stays, '
+                    f'run, which stops the music for a moment: {again}']
+        if report.get('state') in ('starting', 'failed') and self.explained.strip():
+            return [shown(line) for line in self.explained.strip().splitlines()]
+        return ['The player did not say that network control runs '
+                f'({shown(str(report.get("reason") or report.get("state") or "no answer"))}).']
 
     @staticmethod
     def host(address):
@@ -2765,6 +2931,13 @@ class Installer:
         """This machine must have the address, and the port must be free. Nothing listens here, not even briefly."""
         address, port = lan['address'], lan['port']
         family = socket.AF_INET6 if ':' in address else socket.AF_INET
+        with socket.socket(family, socket.SOCK_DGRAM) as test:
+            try:
+                test.connect((address, 9))  # Sends nothing. Only an address for all devices is not allowed here.
+            except PermissionError:
+                return [f'{address} is the address for all devices of a network, not that of this machine.']
+            except OSError:
+                pass
         for number in (0, port):
             if number and current and (current['address'], current['port']) == (address, port):
                 continue  # Our own socket has it now.
@@ -2783,7 +2956,7 @@ class Installer:
 
     def folder_problems(self, entry):
         """The folder for the key and the pairings must be private, ours, and apart from everything else."""
-        folder = Path(entry['lan']['state'])
+        folder = Path(recorded_lan(entry)['state'])
         problems = self.overlap_problems(str(folder), 'The folder for the key of network control')
         try:
             mounts = self.mounts()
@@ -2852,9 +3025,14 @@ class Installer:
             except BlockingIOError:
                 raise Failed(f'{shown(str(folder))} is in use. Stop the program that uses it. '
                              'Nothing was deleted.') from None
-            self.step('delete pairings')
             os.fchmod(fd, 0o700)
-            for name in sorted(LAN_FOLDERS & set(os.listdir(fd))):
+            names = sorted(LAN_FOLDERS & set(os.listdir(fd)))
+            for name in names:
+                if os.path.islink(f'/proc/self/fd/{fd}/{name}'):
+                    raise Failed(f'{shown(str(folder / name))} is a link, which the player never makes. Remove it '
+                                 'yourself if you do not need it. Nothing was deleted.')
+            self.step('delete pairings')
+            for name in names:
                 shutil.rmtree(f'/proc/self/fd/{fd}/{name}')  # Through the open folder. dir_fd= needs Python 3.11.
             os.fsync(fd)
             left = os.listdir(fd)
@@ -2914,12 +3092,13 @@ class Installer:
         self.say('Rollback version: ' + (state['previous']['commit'] if state['previous'] else 'none'))
         for name in SETTINGS:
             self.say(f'{name}: {shown(active[name])}')
-        lan = active['lan']
-        self.say('Network control: ' + (f'on, https://{self.host(lan["address"])}:{lan["port"]}' if lan else 'off'))
-        if not lan and state['previous'] and state['previous']['lan']:
-            self.say(f'It was on with version {state["previous"]["commit"][:12]}. Neither rollback nor upgrade turns '
-                     'it on again.')
-        if not lan and LAN_OFFERED and self.lan_folders():
+        (lan, why), raw, last = self.lan_verdict(active), recorded_lan(active), state['lan_off']
+        self.say('Network control: ' + (f'on, https://{self.host(lan["address"])}:{lan["port"]}' if lan else
+                                        f'not allowed, because {why}' if raw else 'off'))
+        if not raw and last and last['proven']:
+            self.say(f'It was last on at {self.host(last["address"])} port {last["port"]}. Neither rollback nor '
+                     'upgrade turns it on again.')
+        if not raw and LAN_OFFERED and self.lan_folders():
             self.say('The key and the paired devices are kept. To turn it on: lan on --address ADDRESS')
         problems = self.manager_problems()
         if not problems and not self.intact(active['commit']):
@@ -2939,7 +3118,7 @@ class Installer:
                 good, text, player = self.probe(active, max(1, deadline - self.clock()))
             self.say(f'Player: {text}')
             if lan:
-                self.lan_report(lan, active_state, player)
+                problems += self.lan_report(lan, active_state, player)
             changed, doubt = self.drop_ins()
             if doubt == 'removed':
                 problems.append(changed)
@@ -2992,6 +3171,12 @@ class Installer:
                     problems += [self.sound_users(), self.sound_help(active)]
             self.say(self.command_help())
             self.explain_linger()
+        if raw and why or last and not last['proven']:
+            port = self.port_state(raw or last)
+            why = why or 'turning it off has started and is not finished'
+            problems.append(f'Network control must be off, because {why}. Its port is '
+                            f'{port if port in ("open", "closed") else f"in an unknown state ({port})"}. '
+                            'Status changes nothing. Run lan off. The key and the paired devices are kept.')
         for problem in problems:
             self.say(problem)
         return not problems and not state['pending']
@@ -3017,7 +3202,9 @@ class Installer:
         self.removing = True
         problems = self.manager_problems()
         try:
-            recorded = self.load(any_unit=True)['unit']
+            record = self.load(any_unit=True)
+            recorded = record['unit']
+            delete_pairings = delete_pairings or record['delete_pairings']  # Asked for before an interruption.
         except NoRecord as error:
             recorded = self.prove(error, problems) or error.unit
         if recorded:
@@ -3037,7 +3224,7 @@ class Installer:
         try:
             with self.locked():
                 self.guard(removing=True)
-                self.mark_uninstall()
+                self.mark_uninstall(delete_pairings)
                 self.remove_files(delete=kept if delete_pairings else ())
         except OSError as error:
             raise Failed(f'The uninstall is not finished. {self.blocked(error)}\nThen run uninstall again.') from error
@@ -3047,11 +3234,14 @@ class Installer:
         for path in (self.root.iterdir() if self.root.is_dir() else ()):
             if path != self.versions:  # Already reported.
                 self.say(f'Left {shown(str(path))}: this tool did not create it.')
-        for folder in kept:
-            if os.path.lexists(folder) and not delete_pairings:
+        self.say_kept(kept)
+        self.say('The player was removed. Your music folder was not touched.')
+
+    def say_kept(self, folders):
+        for folder in folders:
+            if os.path.lexists(folder):
                 self.say(f'Kept {shown(folder)}: it holds the key and the paired devices of network control. To delete '
                          'them, run uninstall --delete-pairings.')
-        self.say('The player was removed. Your music folder was not touched.')
 
     def prove(self, record, problems):
         """Without a record we can use, prove that this folder is ours, or refuse with steps.
@@ -3103,7 +3293,7 @@ class Installer:
         except NoRecord:
             state = EMPTY
         entries = [state[key] for key in ('active', 'previous', 'pending') if isinstance(state[key], dict)]
-        folders = dict.fromkeys(entry['lan']['state'] for entry in entries if entry['lan'])
+        folders = dict.fromkeys(recorded_lan(entry)['state'] for entry in entries if recorded_lan(entry))
         try:  # Also after network control was turned off and forgotten.
             if usual.is_dir() and not usual.is_symlink() and set(os.listdir(usual)) <= LAN_FOLDERS:
                 folders[str(usual)] = None

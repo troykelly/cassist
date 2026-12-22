@@ -9,6 +9,7 @@ Nothing here covers a real user manager, a sound card, or an install.
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
+import ast
 import ctypes
 import errno
 import fcntl
@@ -110,7 +111,8 @@ if [ "${{busy:-0}}" -gt 0 ]; then
   echo $((busy - 1)) > {active}-busy
   printf 'player_busy\nError: synthetic\n' >&2; exit 1
 fi
-echo '{{"state":"{state}","track":null,"renderedPositionMs":0,"error":null,"presentation":null}}'
+lan=; [ -e {held} ] && lan=',"lan":{{"state":"running"}}'
+echo '{{"state":"{state}","track":null,"renderedPositionMs":0,"error":null,"presentation":null'"$lan"'}}'
 exit {code}
 '''
 
@@ -308,7 +310,8 @@ class PrivateInstallTest(unittest.TestCase):
                                    ('five', 'stopped', 0), ('unhealthy', 'error', 1), ('crashloop', 'stopped', 0),
                                    ('failing', 'failed', 0)):
             (cls.checkout / 'engine.sh').write_text(ENGINE.format(
-                label=label, state=state, code=code, active=shlex.quote(str(cls.state / 'active'))))
+                label=label, state=state, code=code, active=shlex.quote(str(cls.state / 'active')),
+                held=shlex.quote(str(cls.state / 'port-held'))))
             cls.git('add', '.')
             cls.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
                     '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', label)
@@ -953,8 +956,20 @@ class PrivateInstallTest(unittest.TestCase):
             path = self.root / 'versions' / self.commits[label] / 'manifest.json'
             path.write_text(json.dumps({**json.loads(path.read_text()), 'network_control': True}))
 
+    def port_as_held(self, lan):
+        return 'open' if (self.state / 'port-held').exists() else 'closed'
+
+    def offer_lan(self):
+        """As if network control were offered. The port answers while the stub player holds it."""
+        test = self
+        for patch in (unittest.mock.patch.object(private_install, 'LAN_OFFERED', True),
+                      unittest.mock.patch.object(Installer, 'port_state', lambda _, lan: test.port_as_held(lan))):
+            patch.start()
+            self.addCleanup(patch.stop)
+
     def with_lan(self):
-        """An install with network control. Nothing turns it on yet, so the record is edited."""
+        """An install with network control, made by editing the record."""
+        self.offer_lan()
         self.install()
         self.upgrade_to('two')
         self.knows_lan('two')
@@ -1083,7 +1098,7 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertTrue((self.state / 'socket-active').exists())
         self.installer().rollback()  # The earlier version was installed without network control.
         self.assertFalse(self.socket.exists() or (self.state / 'socket-active').exists())
-        self.assertIn(f'It was on with version {self.commits["two"][:12]}. Neither rollback nor upgrade turns it on',
+        self.assertIn('It was last on at 192.168.1.20 port 8443. Neither rollback nor upgrade turns it on again.',
                       '\n'.join(self.healthy_output()))
         self.assertNotIn('--state', self.unit.read_text())
         self.assertEqual((folder / 'identity/key').read_text(), 'key')
@@ -1094,7 +1109,6 @@ class PrivateInstallTest(unittest.TestCase):
         self.upgrade_to('three')
         self.assertIsNone(self.record()['active']['lan'])
         self.assertIn('Network control: off', '\n'.join(self.healthy_output()))
-        self.assertNotIn('It was on with', '\n'.join(self.healthy_output()))  # No longer the version before.
         self.allow_lan()
         self.assertIn('To turn it on: lan on --address', '\n'.join(self.healthy_output()))
         self.assertEqual((folder / 'identity/key').read_text(), 'key')
@@ -1112,10 +1126,10 @@ class PrivateInstallTest(unittest.TestCase):
 
     def allow_lan(self):
         """As if the player were ready for it, the owner had allowed it, and this machine had the address."""
-        for patch in (unittest.mock.patch.object(private_install, 'LAN_OFFERED', True),
-                      unittest.mock.patch.object(Installer, 'address_problems', return_value=[])):
-            patch.start()
-            self.addCleanup(patch.stop)
+        self.offer_lan()
+        patch = unittest.mock.patch.object(Installer, 'address_problems', return_value=[])
+        patch.start()
+        self.addCleanup(patch.stop)
         patch = unittest.mock.patch.object(Installer, 'running_weakness', return_value=[])
         self.weakness = patch.start()
         self.addCleanup(patch.stop)
@@ -1230,7 +1244,7 @@ class PrivateInstallTest(unittest.TestCase):
         tool.rollback()
         self.assertEqual((self.record()['active']['sound'], self.record()['active']['lan']), ('pulse', None))
         self.assertFalse((self.state / 'socket-active').exists())
-        self.assertIn('its sound device, so it is off now', '\n'.join(tool.output))
+        self.assertIn('or its sound device, does not allow it', tool.output[0])
 
     def test_network_control_needs_the_full_protection(self):
         self.install()
@@ -1267,8 +1281,16 @@ class PrivateInstallTest(unittest.TestCase):
         self.permit(network_control='yes')
         self.turn_on()
         self.permit()  # Taken back: a new version with it is refused, turning it off is not.
-        self.refuse('does not allow network control', lambda: self.installer().upgrade())
-        self.installer().lan('off')
+        said = self.status_output()
+        self.assertIn("must be off, because the owner's record was read and does not allow it", said)
+        self.assertIn('Its port is open. Status changes nothing. Run lan off.', said)
+        self.assertTrue((self.state / 'port-held').exists())
+        tool = self.installer()
+        tool.upgrade()
+        self.assertIn("is turned off now, because the owner's record was read and does not allow it", tool.output[0])
+        self.assertIn('lan on --address 192.168.1.20 --port 8443', tool.output[1])
+        self.assertFalse((self.state / 'port-held').exists())
+        self.assertIsNone(self.record()['active']['lan'])
 
     def test_a_version_without_network_control_cannot_get_it(self):
         self.install()
@@ -1331,10 +1353,11 @@ class PrivateInstallTest(unittest.TestCase):
             ours.close()  # What is left of a finished connection is no open port.
             client.close()
         self.assertEqual(tool.port_doubt(lan), '')
+        tool.processes = Path('/proc')
         self.assertEqual(tool.port_doubt({**lan, 'address': '192.0.2.1'}), '')  # Not an address of this machine now.
         self.assertEqual(tool.port_state({**lan, 'address': '192.0.2.1'}), 'no address')
         with unittest.mock.patch('socket.socket.connect', side_effect=TimeoutError('timed out')):
-            self.assertIn('could not be confirmed', tool.port_doubt(lan))
+            self.assertIn('could not be tested whether 127.0.0.1', tool.port_doubt(lan))
         self.with_lan()
         with unittest.mock.patch.object(Installer, 'port_doubt', return_value='Something still answers.'):
             with self.assertRaisesRegex(Failed, 'Network control is off. Something still answers.'):
@@ -1354,10 +1377,11 @@ class PrivateInstallTest(unittest.TestCase):
         self.answer_lan(state='running')
         text = self.lan_said('open')
         self.assertIn('192.168.1.20 port 8443 is open.\nNetwork control runs.', text)
-        text = self.lan_said('closed')
-        self.assertIn('port 8443 is closed.\nThe player says that network control runs, but it cannot be reached', text)
-        self.assertIn('unknown state: timed out.', self.lan_said('timed out'))
-        text = self.lan_said('no address')
+        text = self.lan_said('closed', healthy=False)
+        self.assertIn('port 8443 is closed.\n', text)
+        self.assertIn('The player says that network control runs, but it cannot be reached', text)
+        self.assertIn('unknown state: timed out.', self.lan_said('timed out', healthy=False))
+        text = self.lan_said('no address', healthy=False)
         for part in ('does not have the address 192.168.1.20 now', 'lan on --address NEW', 'pairings stay valid',
                      'Home Assistant, choose Reconfigure'):
             self.assertIn(part, text)
@@ -1369,7 +1393,7 @@ class PrivateInstallTest(unittest.TestCase):
                                    ('resources', 'closed', 'cause is not known (resources)')):
             (self.state / 'socket-result').write_text(result)
             with self.subTest(result, port=port):
-                text = self.lan_said(port)
+                text = self.lan_said(port, healthy=False)
                 self.assertRegex(text, f'could not keep that port open for the player: .*{re.escape(part)}')
                 self.assertIn('reset-failed cassist-player.socket; systemctl --user restart cassist-player.service',
                               text)
@@ -1381,18 +1405,18 @@ class PrivateInstallTest(unittest.TestCase):
     def test_status_passes_on_the_words_of_the_player(self):
         self.with_lan()
         self.answer_lan(state='failed', reason='lan_storage_slow')
-        self.assertIn('did not say that network control runs (lan_storage_slow)', self.lan_said('open'))
+        self.assertIn('did not say that network control runs (lan_storage_slow)', self.lan_said('open', healthy=False))
         engine = self.root / 'current/cassist-engine'
         words = 'Network control of this player is not running.\nThe disk is slow.\x1b[1m\n'
         engine.write_text(engine.read_text() + f'printf %s {shlex.quote(words)} >&2\n')
         manifest = engine.with_name('manifest.json')
         manifest.write_text(json.dumps({**json.loads(manifest.read_text()), 'sha256': private_install.digest(engine)}))
-        text = self.lan_said('open')
-        self.assertIn('is open.\nNetwork control of this player is not running.\n', text)
+        text = self.lan_said('open', healthy=False)
+        self.assertIn('Network control of this player is not running.\n', text)
         self.assertIn('The disk is slow.', text)
         self.assertNotIn('\x1b', text)
         self.answer_lan()
-        self.assertIn('did not say that network control runs (no answer)', self.lan_said('open'))
+        self.assertIn('did not say that network control runs (no answer)', self.lan_said('open', healthy=False))
 
     def test_a_port_can_be_used_again_at_once(self):
         """After lan off, which ends the connections, the system keeps traces of them for a minute."""
@@ -1404,6 +1428,270 @@ class PrivateInstallTest(unittest.TestCase):
                 client.recv(1)
             self.assertIn('Another program uses port', tool.address_problems(lan, None)[0])
         self.assertEqual(tool.address_problems(lan, None), [])
+
+    # What install-adversary found in the first version: each sequence once gave a wrong answer.
+
+    def held_by_another(self):
+        """As if another program had the port."""
+        patch = unittest.mock.patch.object(Installer, 'port_state', return_value='open')
+        patch.start()
+        return patch
+
+    def both_know_lan(self):
+        self.knows_lan('one', 'two')
+        if not (self.top / 'both know').exists():
+            self.save_world('both know')
+
+    def test_every_lan_off_tries_the_port(self):
+        self.with_lan()
+        for hinder in (None, 'fail-restart'):
+            self.load_world('with lan')
+            if hinder:
+                (self.state / hinder).touch()
+            other = self.held_by_another()
+            for _ in range(3):  # Never "closed" or "already off", however often it is repeated.
+                with self.subTest(hinder), self.assertRaisesRegex(Failed, 'Something still answers') as caught:
+                    self.installer().lan('off')
+                self.assertNotIn('closed', str(caught.exception))
+                self.assertFalse(self.record()['lan_off']['proven'])
+            self.assertIn('Its port is open', self.status_output())
+            other.stop()
+            (self.state / 'fail-restart').unlink(missing_ok=True)
+            self.assertIn('a connection was refused just now', self.off_output())
+            self.assertTrue(self.record()['lan_off']['proven'])
+            self.assertIn('already off and its port is closed: a connection was refused', self.off_output())
+            self.healthy_output()
+            other = self.held_by_another()  # Also long afterwards.
+            with self.assertRaisesRegex(Failed, 'Something still answers'):
+                self.installer().lan('off')
+            other.stop()
+
+    def test_a_port_that_cannot_be_tested_is_not_called_closed(self):
+        self.with_lan()
+        with unittest.mock.patch.object(Installer, 'port_state', return_value='timed out'):
+            with self.assertRaisesRegex(Failed, 'could not be tested whether 192.168.1.20 port 8443 is closed: timed'):
+                self.installer().lan('off')
+
+    def test_an_interrupted_lan_off_is_finished_by_any_command(self):
+        folder, _ = self.with_lan()
+        self.both_know_lan()
+        probe = self.installer()
+        probe.lan('off')
+        steps = len(probe.steps)
+        first = probe.steps.index('replace state.json') + 1  # From here on the wish is recorded.
+        for name, command in (('install', self.install), ('upgrade', lambda tool: tool.upgrade()),
+                              ('rollback', lambda tool: tool.rollback()), ('lan off', lambda tool: tool.lan('off'))):
+            for step in range(first, steps):
+                self.load_world('both know')
+                pid = self.forked(lambda: self.installer(step, lambda: os._exit(9)).lan('off'))
+                self.assertEqual(self.finish(pid), 9)
+                with self.subTest(name, step=probe.steps[step]):
+                    self.use('two')
+                    command(self.installer())
+                    self.assertFalse((self.state / 'port-held').exists() or self.socket.exists())
+                    self.assertIsNone(self.record()['active']['lan'])
+                    self.assertTrue(self.record()['lan_off']['proven'])
+                    self.assertTrue((self.state / 'active').exists() and folder.exists())
+                    self.assertEqual(self.record()['active']['commit'],
+                                     self.commits['one' if name == 'rollback' else 'two'])
+
+    def test_what_is_not_offered_is_closed_by_every_command(self):
+        folder, _ = self.with_lan()
+        self.both_know_lan()
+        with unittest.mock.patch.object(private_install, 'LAN_OFFERED', False):
+            for name, command in (('install', self.install), ('upgrade', lambda: self.installer().upgrade()),
+                                  ('rollback', lambda: self.installer().rollback())):
+                for running in (True, False):  # Also if only the record says so.
+                    self.load_world('both know')
+                    if not running:
+                        self.socket.unlink()
+                        for left in ('socket-active', 'socket-loaded', 'port-held'):
+                            (self.state / left).unlink()
+                    calls = len((self.state / 'calls').read_text())
+                    with self.subTest(name, running=running):
+                        self.assertIn('must be off, because this version does not offer it', self.status_output())
+                        self.assertEqual((self.state / 'port-held').exists(), running)  # Status changed nothing.
+                        command()
+                        self.assertFalse(self.socket.exists() or (self.state / 'port-held').exists())
+                        self.assertNotIn(f'start {private_install.SOCKET}', (self.state / 'calls').read_text()[calls:])
+                        self.assertNotIn('--state', self.unit.read_text())
+                        self.assertTrue((self.state / 'active').exists() and (folder / 'identity/key').exists())
+
+    def test_the_reason_says_whether_the_permission_could_be_read(self):
+        folder, _ = self.with_lan()
+        self.both_know_lan()
+        cases = {
+            'no git': (lambda: (self.stubs / 'git').unlink(), 'it could not be read whether'),
+            'damaged': (lambda: (self.exception.write_text('{'), self.commit_all()), 'it could not be read whether'),
+            'no objects': (lambda: shutil.rmtree(self.checkout / '.git/objects'), 'it could not be read whether'),
+            'not granted': (self.permit, "the owner's record was read and does not allow it"),
+            'no record': (lambda: (self.exception.unlink(), self.commit_all()),
+                          "the owner's record was read and does not allow it")}
+        for name, (harm, reason) in cases.items():
+            self.load_world('both know')
+            harm()
+            tool = self.installer()
+            with self.subTest(name):
+                tool.rollback()  # Neither the music nor going back depends on Git.
+                self.assertIn(f'turned off now, because {reason}', tool.output[0])
+                self.assertIn('lan on --address 192.168.1.20', tool.output[1])
+                self.assertEqual(self.record()['active']['commit'], self.commits['one'])
+                self.assertFalse((self.state / 'port-held').exists())
+                self.assertTrue((folder / 'identity/key').exists() and (self.state / 'active').exists())
+
+    def test_repairing_an_interrupted_run_opens_no_port(self):
+        self.with_lan()
+        self.both_know_lan()
+        self.edit_record(pending=self.record()['previous'])
+        with unittest.mock.patch.object(private_install, 'LAN_OFFERED', False):
+            tool = self.installer()
+            self.install(tool)
+            self.assertNotIn(f'write {private_install.SOCKET}', tool.steps)  # Not even for a moment.
+        said = [line for line in tool.output if 'network control' in line.lower()]
+        self.assertIn('starts without network control, because this version does not offer it', said[0])
+        self.assertIn('a connection was refused just now', '\n'.join(said))
+        self.assertFalse(self.socket.exists() or (self.state / 'port-held').exists())
+
+    def test_an_unfinished_lan_off_counts_in_a_repair_too(self):
+        self.with_lan()
+        self.both_know_lan()
+        self.edit_record(pending=self.record()['previous'],
+                         lan_off={'address': '192.168.1.20', 'port': 8443, 'proven': False})
+        tool = self.installer()
+        self.install(tool)
+        self.assertNotIn(f'write {private_install.SOCKET}', tool.steps)
+        self.assertTrue(self.record()['lan_off']['proven'])
+
+    def test_a_record_that_git_lists_but_cannot_read(self):
+        self.install()
+        tool = self.installer()
+        real = tool.git
+        tool.git = lambda *args: (128, '', 'fatal') if args[0] == 'show' else real(*args)
+        with self.assertRaises(private_install.NotReadable):
+            tool.require_exception(tool.head())
+        self.exception.unlink()
+        self.commit_all()
+        tool = self.installer()
+        with self.assertRaises(Refused) as caught:
+            tool.require_exception(tool.head())
+        self.assertNotIsInstance(caught.exception, private_install.NotReadable)
+
+    def test_an_address_that_is_gone_proves_nothing_alone(self):
+        tool, lan = self.installer(), {'address': '192.168.1.20', 'port': 8443}
+        with unittest.mock.patch.object(Installer, 'port_state', return_value='no address'):
+            for users, text in (([], ''), (['other'], 'still answers at 192.168.1.20 port 8443: other.'),
+                                ([''], 'still answers at 192.168.1.20 port 8443. '), (None, 'could not be tested')):
+                with self.subTest(users), unittest.mock.patch.object(Installer, 'port_users', return_value=users):
+                    self.assertIn(text, tool.port_doubt(lan))
+                    self.assertEqual(bool(tool.port_doubt(lan)), users != [])
+
+    def test_no_lan_on_before_the_old_port_is_closed(self):
+        self.install()
+        self.allow_lan()
+        self.answer_lan(state='running')
+        self.turn_on()
+        other = self.held_by_another()
+        with self.assertRaises(Failed):
+            self.installer().lan('off')
+        with self.assertRaisesRegex(Refused, 'its last port is not known to be closed. Something still answers'):
+            self.turn_on()
+        other.stop()
+        self.installer().lan('off')
+        self.turn_on()  # At once.
+        self.assertIsNone(self.record()['lan_off'])
+        self.healthy_output()
+
+    def commit_all(self):
+        self.git('add', '-A', '.')
+        self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+                 'commit', '--quiet', '--allow-empty', '-m', 'record')
+        self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+
+    def test_only_one_place_decides_about_network_control(self):
+        source = Path(private_install.__file__).read_text()
+        readers = {}
+        for function in (node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.FunctionDef)):
+            text = ast.get_source_segment(source, function)
+            for word in ("['lan']", ".get('lan')", 'LAN_OFFERED', 'recorded_lan(', "network=True"):
+                if word in text:
+                    readers.setdefault(word, set()).add(function.name)
+        self.assertEqual(readers["['lan']"], {'recorded_lan', 'valid_entry', 'newer'})
+        self.assertEqual(readers[".get('lan')"], {'newer', 'lan_report', 'lan_failure'})  # The last two: the player's.
+        self.assertEqual(readers['LAN_OFFERED'], {'lan_verdict', 'lan_on', 'status'})
+        self.assertIn('lan, why = self.lan_verdict(entry)', ast.get_source_segment(source, next(
+            node for node in ast.walk(ast.parse(source)) if getattr(node, 'name', '') == 'apply')))
+        # Only apply() writes the socket, and nothing starts it by name.
+        self.assertEqual(source.count('self.write(self.socket'), 1)
+        self.assertNotRegex(source, r"systemctl\('(re)?start', SOCKET|manage\('(re)?start', SOCKET")
+
+    def test_turning_off_does_not_start_a_damaged_version(self):
+        self.with_lan()
+        engine = self.root / 'current/cassist-engine'
+        engine.chmod(0o700)
+        engine.write_text(engine.read_text() + '# changed\n')
+        with self.assertRaisesRegex(Failed, 'its port is closed, but .* missing or damaged.*will not start it'):
+            self.installer().lan('off')
+        self.assertFalse((self.state / 'active').exists() or (self.state / 'port-held').exists())
+        self.assertFalse(self.socket.exists())
+
+    def test_a_wish_to_delete_pairings_survives_an_interruption(self):
+        folder, _ = self.with_lan()
+        probe = self.installer()
+        probe.uninstall(delete_pairings=True)
+        first = probe.steps.index('replace state.json') + 1
+        for name, command in (('install', self.install), ('uninstall', lambda tool: tool.uninstall())):
+            for step in range(first, len(probe.steps)):
+                self.load_world('with lan')
+                pid = self.forked(lambda: self.installer(step, lambda: os._exit(9)).uninstall(delete_pairings=True))
+                self.assertEqual(self.finish(pid), 9)
+                recorded = (self.root / 'state.json').exists()
+                with self.subTest(name, step=probe.steps[step]):
+                    command(self.installer())
+                    if recorded:
+                        self.assertFalse(folder.exists())
+        self.load_world('with lan')
+        pid = self.forked(lambda: self.installer(first, lambda: os._exit(9)).uninstall())
+        self.finish(pid)
+        self.assertIn(f'Kept {folder}', '\n'.join(self.install().output))  # Not asked for: kept, and said.
+
+    def test_a_link_in_the_folder_is_named(self):
+        folder, _ = self.with_lan()
+        shutil.rmtree(folder / 'identity')
+        (folder / 'pairings').mkdir()
+        (folder / 'identity').symlink_to(self.music)
+        with self.assertRaisesRegex(Failed, f'{re.escape(str(folder))}/identity is a link.*Nothing was deleted'):
+            self.installer().uninstall(delete_pairings=True)
+        self.assertTrue((folder / 'pairings').exists())
+        self.assert_music()
+
+    def test_addresses_in_an_unusual_form(self):
+        for address in ('::ffff:127.0.0.1', '::ffff:192.168.1.20', '::ffff:c0a8:114'):
+            self.assertIsNone(private_install.lan_address(address, 8443))
+        self.install()
+        self.allow_lan()
+        self.answer_lan(state='running')
+        self.refuse('Write the address in its usual form: fd12::5', lambda: self.turn_on('FD12:0::5'))
+        tool = self.installer()
+        unittest.mock.patch.stopall()
+        with unittest.mock.patch('socket.socket') as made:
+            made.return_value.__enter__.return_value.connect.side_effect = PermissionError(errno.EACCES, 'x')
+            self.assertIn('address for all devices', Installer.address_problems(tool, {
+                'address': '192.168.1.255', 'port': 8443}, None)[0])
+
+    def test_the_program_that_still_answers_is_named(self):
+        tool = self.installer()
+        tool.processes = Path('/proc')
+        for family, address in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
+            for bound in (address, '0.0.0.0' if family == socket.AF_INET else '::'):
+                try:
+                    server = socket.create_server((bound, 0), family=family)
+                except OSError:
+                    self.skipTest('no IPv6 here')
+                with server, self.subTest(bound):
+                    lan = {'address': address, 'port': server.getsockname()[1]}
+                    self.assertEqual(tool.port_users(lan), [Path('/proc/self/comm').read_text().strip()])
+                    self.assertIn(': python', tool.port_doubt(lan))
+                self.assertEqual(tool.port_users(lan), [])
 
     def test_uninstall_deletes_pairings_only_when_told(self):
         folder, _ = self.with_lan()
@@ -1458,12 +1746,13 @@ class PrivateInstallTest(unittest.TestCase):
         (self.state / 'stuck-socket').touch()
         with self.assertRaisesRegex(Failed, 'port for network control may still be open'):
             self.installer().lan('off')
-        self.assertEqual(self.record(), before)
+        wanted = {**before, 'lan_off': {'address': '192.168.1.20', 'port': 8443, 'proven': False}}
+        self.assertEqual(self.record(), wanted)  # The wish is recorded, so that the next command goes on with it.
         (self.state / 'stuck-socket').unlink()
         (self.state / 'stuck').touch()  # The socket stops, but the player that still answers does not.
         with self.assertRaisesRegex(Failed, 'port for network control may still be open'):
             self.installer().lan('off')
-        self.assertEqual(self.record(), before)
+        self.assertEqual(self.record(), wanted)
         (self.state / 'stuck').unlink()
         self.installer().lan('off')
         self.assertFalse((self.state / 'port-held').exists())
@@ -1499,7 +1788,8 @@ class PrivateInstallTest(unittest.TestCase):
         self.with_lan()
         (self.state / 'fail-socket').touch()
         (self.state / 'socket-active').unlink()
-        self.assertTrue(self.installer().status())
+        (self.state / 'port-held').unlink()
+        self.assertIn('did not say that network control runs', self.status_output())
         self.assertNotIn('Nothing to do', '\n'.join(self.install().output))  # It tries to open the port again.
         self.assertTrue((self.state / 'active').exists())
 
