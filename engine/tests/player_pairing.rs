@@ -6,12 +6,13 @@
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, ErrorKind, Write},
     os::unix::{fs::DirBuilderExt, net::UnixListener},
     path::PathBuf,
     process::{Command, Output, Stdio},
     sync::atomic::{AtomicU32, Ordering},
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 /// Central European time, without any zone file.
@@ -60,9 +61,20 @@ impl Home {
     /// An empty line stands for a player that ends without an answer.
     fn player(&self, answers: Vec<String>) -> JoinHandle<Vec<Value>> {
         let listener = UnixListener::bind(self.0.join("cassist/player.sock")).unwrap();
+        // A command that never asks must fail the test, not hang it.
+        listener.set_nonblocking(true).unwrap();
         std::thread::spawn(move || {
-            let answer = |answer: String| {
-                let (mut stream, _) = listener.accept().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let answer = |answer: String| -> Value {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) => assert_eq!(error.kind(), ErrorKind::WouldBlock),
+                    }
+                    assert!(Instant::now() < deadline, "no request came");
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                stream.set_nonblocking(false).unwrap();
                 let mut line = String::new();
                 BufReader::new(&stream).read_line(&mut line).unwrap();
                 // The command may have ended already.
@@ -206,14 +218,15 @@ Check that first, or pair them all again.
 
 #[test]
 fn requests_say_what_was_asked() {
-    for (args, request) in [
-        (&["pair"][..], json!({"command": "pair", "viewOnly": false})),
+    let cases: [(&[&str], Value); 3] = [
+        (&["pair"], json!({"command": "pair", "viewOnly": false})),
         (
             &["pair", "--view-only"],
             json!({"command": "pair", "viewOnly": true}),
         ),
         (&["paired"], json!({"command": "paired"})),
-    ] {
+    ];
+    for (args, request) in cases {
         let home = Home::new();
         let player = home.player(vec![line(&json!({"error": "lan_off"}))]);
         home.command(args).output().unwrap();
@@ -587,7 +600,7 @@ fn without_a_player_it_claims_no_cause() {
     let home = Home::new();
     for args in [&["pair"][..], &["paired"], &["unpair", "3"]] {
         let output = home.command(args).output().unwrap();
-        assert_eq!(shown(output), failed(NO_PLAYER));
+        assert_eq!(shown(output), failed(NO_PLAYER), "{args:?}");
         let output = home.command(args).env_remove("XDG_RUNTIME_DIR").output();
         assert_eq!(
             shown(output.unwrap()),
@@ -605,9 +618,9 @@ Then run this again.
 #[test]
 fn wrong_arguments_show_the_right_ones() {
     let home = Home::new();
-    for (cases, expected) in [
+    let table: [(&[&[&str]], &str); 3] = [
         (
-            &[&["pair", "--view"][..], &["pair", "--view-only", "x"]][..],
+            &[&["pair", "--view"], &["pair", "--view-only", "x"]],
             "\
 This command takes no other options than --view-only. Run one of these:
 cassist-engine player pair
@@ -637,7 +650,8 @@ To remove the pairing with ID 3, for example, run:
 cassist-engine player unpair 3
 ",
         ),
-    ] {
+    ];
+    for (cases, expected) in table {
         for args in cases {
             let output = home.command(args).output().unwrap();
             assert_eq!(shown(output), failed(expected), "{args:?}");
@@ -675,11 +689,12 @@ fn other_commands_keep_their_short_errors() {
         assert_eq!(run(&["next"], &answer), failed(&format!("{error}\n")));
     }
     let home = Home::new();
-    for (args, error) in [
-        (&["next"][..], "not_running\n"),
+    let cases: [(&[&str], &str); 3] = [
+        (&["next"], "not_running\n"),
         (&["unknown"], "invalid_arguments\n"),
         (&[], "invalid_arguments\n"),
-    ] {
+    ];
+    for (args, error) in cases {
         let output = home.command(args).output().unwrap();
         assert_eq!(shown(output), failed(error));
     }
