@@ -20,6 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+use nix::sys::wait::WaitStatus;
 use nix::{
     errno::Errno,
     fcntl::{fcntl, FcntlArg, OFlag},
@@ -235,6 +237,20 @@ impl Decoder {
 
     pub(super) fn exit_status(&mut self) -> io::Result<Option<ExitStatus>> {
         self.process.exit_status()
+    }
+
+    /// Leaves the exit status to be read. Gives up after ten seconds.
+    #[cfg(test)]
+    pub(super) fn wait_for_exit(&self) {
+        let Some(child) = &self.process.0 else {
+            return;
+        };
+        let id = Pid::from_raw(i32::try_from(child.id()).unwrap());
+        let peek = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while waitid(Id::Pid(id), peek) == Ok(WaitStatus::StillAlive) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 

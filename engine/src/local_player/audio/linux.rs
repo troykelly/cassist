@@ -22,7 +22,8 @@ use nix::{
 
 use super::{
     process::{Decoder, Output, DECODER_TOKEN, OUTPUT_TOKEN},
-    Config, Error, Format, State, Status, Track,
+    queue::Queue,
+    Config, Error, Folder, Format, Opener, QueueStatus, State, Status, Track,
 };
 use crate::{
     session::{Limits, Session},
@@ -53,6 +54,11 @@ const BURST: Duration = Duration::from_secs(1);
 const SEEK_DECODE_SPEED: u32 = 20;
 /// Seven days: longer than any real track.
 const MAX_POSITION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// `previous` later than this into a track goes back to its start.
+const RESTART_FRAMES: u64 = 3 * SAMPLE_RATE as u64;
+/// Threads opening files, counting those given up on while storage hangs. A
+/// stuck folder leaves room for others, but not without limit.
+const MAX_OPENERS: usize = 4;
 /// Only while a child is known to be finishing, never while playing or idle.
 const EXIT_POLL: Duration = Duration::from_millis(5);
 
@@ -62,7 +68,8 @@ pub(super) struct Timing {
     /// Wait for a late decoder before inserting silence. Well below what the
     /// output pipe and ALSA hold.
     pub(super) grace: Duration,
-    /// The decoder delivers nothing although its audio is needed.
+    /// The decoder delivers nothing although its audio is needed, or the
+    /// library does not open the next track.
     pub(super) decoder_stall: Duration,
     /// Added for the first audio after a seek, to find the position.
     pub(super) seek_allowance: Duration,
@@ -73,6 +80,10 @@ pub(super) struct Timing {
     /// Multiple of real time. A sound card is slower; a device that does not
     /// pace at all, such as `null`, must not keep the processor busy.
     pub(super) speed: u32,
+    /// Looks at a decoder only once it has exited. Its end is then always
+    /// noticed by `next_block`, never by an event before `prepare`.
+    #[cfg(test)]
+    pub(super) late_look: bool,
 }
 
 impl Timing {
@@ -83,6 +94,8 @@ impl Timing {
         first_audio_limit: Duration::from_secs(5 * 60),
         output_stall: Duration::from_secs(10),
         speed: 2,
+        #[cfg(test)]
+        late_look: false,
     };
 
     /// How long the first audio may take when starting at `position_ms`.
@@ -100,6 +113,9 @@ impl Timing {
 
 enum Request {
     Play(Track),
+    PlayFolder(Folder),
+    Next,
+    Previous,
     Pause,
     Resume,
     Stop,
@@ -116,6 +132,9 @@ struct Shared {
     track: Option<String>,
     frame: u64,
     error: Option<Error>,
+    queue: Option<QueueStatus>,
+    skipped: usize,
+    last_skipped: Option<(String, Error)>,
 }
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -133,11 +152,15 @@ pub(in crate::local_player) struct Player {
 
 impl Player {
     /// Starts an idle owner. Tools are first looked for by `play`.
-    pub(in crate::local_player) fn start(config: Config) -> Result<Self, Error> {
-        Self::start_with(config, Timing::NORMAL)
+    pub(in crate::local_player) fn start(config: Config, opener: Opener) -> Result<Self, Error> {
+        Self::start_with(config, opener, Timing::NORMAL)
     }
 
-    pub(super) fn start_with(config: Config, timing: Timing) -> Result<Self, Error> {
+    pub(super) fn start_with(
+        config: Config,
+        opener: Opener,
+        timing: Timing,
+    ) -> Result<Self, Error> {
         if config.device == "hw" || config.device.starts_with("hw:") {
             return Err(Error::UnsupportedDevice);
         }
@@ -153,6 +176,9 @@ impl Player {
             track: None,
             frame: 0,
             error: None,
+            queue: None,
+            skipped: 0,
+            last_skipped: None,
         }));
         let now = Instant::now();
         let (commands, receiver) = mpsc::sync_channel(4);
@@ -167,6 +193,12 @@ impl Player {
             commands: receiver,
             shared: Arc::clone(&shared),
             active: None,
+            opener,
+            queue: None,
+            opening: None,
+            openers: Arc::new(()),
+            prepared: None,
+            start_ms: 0,
             decoded: Decoded::new(),
             block: Block::new(),
         };
@@ -192,6 +224,21 @@ impl Player {
         self.request(Request::Play(track))
     }
 
+    /// Accepts the tracks of a folder, to be opened one at a time.
+    pub(in crate::local_player) fn play_folder(&self, folder: Folder) -> Result<(), Error> {
+        self.request(Request::PlayFolder(folder))
+    }
+
+    /// After the last track, or after a single one, this ends playback.
+    pub(in crate::local_player) fn next(&self) -> Result<(), Error> {
+        self.request(Request::Next)
+    }
+
+    /// Restarts a track that is more than three seconds in, or is the first.
+    pub(in crate::local_player) fn previous(&self) -> Result<(), Error> {
+        self.request(Request::Previous)
+    }
+
     pub(in crate::local_player) fn pause(&self) -> Result<(), Error> {
         self.request(Request::Pause)
     }
@@ -215,6 +262,12 @@ impl Player {
             track: shared.track.clone(),
             rendered_position_ms: shared.frame / FRAMES_PER_MS,
             error: shared.error.map(|error| error.category()),
+            queue: shared.queue,
+            skipped: shared.skipped,
+            last_skipped: shared
+                .last_skipped
+                .as_ref()
+                .map(|(track, error)| (track.clone(), error.category())),
         }
     }
 
@@ -388,24 +441,53 @@ struct Starved {
     flushed: bool,
 }
 
+/// The output, kept from one track to the next, and what feeds it.
 struct Active {
-    track: Track,
     paused: bool,
+    output: Output,
+    /// The output has been given something to play.
+    fed: bool,
+    draining: Option<Instant>,
+    blocked: Option<Instant>,
+    /// `None` while a track of a folder is being opened with none before it.
+    source: Option<Source>,
+    /// Since when there has been no track to play from.
+    gap: Option<Instant>,
+}
+
+struct Source {
+    track: Track,
     epoch: ContentEpoch,
     next_frame: u64,
     decoder: Decoder,
     decoder_ended: Option<Instant>,
     decoder_limit: Duration,
     starved: Option<Starved>,
-    output: Output,
-    draining: Option<Instant>,
-    blocked: Option<Instant>,
+    /// All of it was rendered. It stays until the next track replaces it.
+    finished: bool,
+}
+
+/// Dropping this gives the file up: a late answer has nowhere to go.
+struct Opening {
+    index: usize,
+    since: Instant,
+    answer: Receiver<Result<Track, &'static str>>,
+}
+
+/// The next track, its decoder filling only its own pipe until it is needed.
+struct Prepared {
+    index: usize,
+    track: Track,
+    decoder: Decoder,
+    start_ms: u64,
 }
 
 enum Next {
     Ready,
     /// Nothing to write until the decoder acts or this time passes.
     Wait(Duration),
+    /// The next track took over, or playback failed. Nothing was rendered.
+    Changed,
     Finished,
 }
 
@@ -420,6 +502,15 @@ struct Owner {
     commands: Receiver<Command>,
     shared: Arc<Mutex<Shared>>,
     active: Option<Active>,
+    opener: Opener,
+    /// Only while a folder is playing, and then `active` is present too.
+    queue: Option<Queue>,
+    opening: Option<Opening>,
+    /// Shared with every thread that is opening a file, to count them.
+    openers: Arc<()>,
+    prepared: Option<Prepared>,
+    /// Where a track still being opened is to start.
+    start_ms: u64,
     decoded: Decoded,
     block: Block,
 }
@@ -456,7 +547,7 @@ impl Owner {
                     OUTPUT_TOKEN => self.output_event(event.events()),
                     DECODER_TOKEN => {
                         if let Err(error) = self.fill() {
-                            self.fail(error);
+                            self.trouble(error);
                         }
                     }
                     _ => {}
@@ -479,8 +570,9 @@ impl Owner {
             timeout = match self.advance() {
                 Ok(timeout) => timeout,
                 Err(error) => {
-                    self.fail(error);
-                    None
+                    self.trouble(error);
+                    // Go straight on to the next track, if there is one.
+                    self.active.is_some().then_some(Duration::ZERO)
                 }
             };
         }
@@ -492,6 +584,12 @@ impl Owner {
                 self.play(track);
                 Ok(())
             }
+            Request::PlayFolder(folder) => {
+                self.play_folder(folder);
+                Ok(())
+            }
+            Request::Next => self.next(),
+            Request::Previous => self.previous(),
             Request::Pause => self.set_paused(true),
             Request::Resume => self.set_paused(false),
             Request::Stop => {
@@ -503,52 +601,139 @@ impl Owner {
     }
 
     fn play(&mut self, track: Track) {
+        self.forget_queue();
+        self.show(&track.label);
         let output = self.active.take().map(|active| active.output);
+        if let Err(error) = self
+            .begin_output(false, output)
+            .and_then(|()| self.begin(track, 0))
         {
-            let mut shared = lock(&self.shared);
-            shared.state = State::Playing;
-            shared.track = Some(track.label.clone());
-            shared.frame = 0;
-            shared.error = None;
-        }
-        if let Err(error) = self.begin(track, 0, false, output) {
             self.fail(error);
         }
+    }
+
+    fn play_folder(&mut self, folder: Folder) {
+        self.forget_queue();
+        let queue = Queue::new(folder);
+        self.show(&queue.label(0));
+        lock(&self.shared).queue = Some(queue.status());
+        self.queue = Some(queue);
+        let output = self.active.take().map(|active| active.output);
+        if let Err(error) = self.begin_output(false, output) {
+            self.fail(error);
+        }
+    }
+
+    /// Starts `status` afresh for a new file or folder.
+    fn show(&mut self, label: &str) {
+        *lock(&self.shared) = Shared {
+            state: State::Playing,
+            track: Some(label.to_owned()),
+            frame: 0,
+            error: None,
+            queue: None,
+            skipped: 0,
+            last_skipped: None,
+        };
+    }
+
+    fn next(&mut self) -> Result<(), Error> {
+        if self.active.is_none() {
+            return Err(Error::NotActive);
+        }
+        match &self.queue {
+            Some(queue) if queue.current + 1 < queue.len() => {
+                let index = queue.current + 1;
+                self.go_to(index, false);
+            }
+            _ => self.end(),
+        }
+        Ok(())
+    }
+
+    fn previous(&mut self) -> Result<(), Error> {
+        let Some(active) = &mut self.active else {
+            return Err(Error::NotActive);
+        };
+        if let Some(queue) = &self.queue {
+            let restart = lock(&self.shared).frame > RESTART_FRAMES;
+            let index = queue.current.saturating_sub(usize::from(!restart));
+            self.go_to(index, true);
+        } else if let Some(source) = active.source.take() {
+            let Source { track, decoder, .. } = source;
+            drop(decoder);
+            lock(&self.shared).frame = 0;
+            if let Err(error) = self.replace_output().and_then(|()| self.begin(track, 0)) {
+                self.fail(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops everything about the current track and opens another instead.
+    fn go_to(&mut self, index: usize, backwards: bool) {
+        self.cancel_upcoming();
+        self.start_ms = 0;
+        if let Some(queue) = &mut self.queue {
+            queue.request(index, backwards);
+        }
+        if let Some(active) = &mut self.active {
+            active.source = None;
+        }
+        self.show_upcoming();
+        if let Err(error) = self.replace_output() {
+            self.fail(error);
+        }
+    }
+
+    /// Discards audio the old output still holds, which would otherwise be
+    /// heard after the command.
+    fn replace_output(&mut self) -> Result<(), Error> {
+        let paused = self.active.take().is_some_and(|active| active.paused);
+        self.begin_output(paused, None)
     }
 
     fn seek(&mut self, position_ms: u64) -> Result<(), Error> {
         if position_ms > MAX_POSITION_MS {
             return Err(Error::InvalidPosition);
         }
-        let Some(active) = self.active.take() else {
+        let Some(mut active) = self.active.take() else {
             return Err(Error::NotActive);
         };
-        let Active {
-            track,
-            paused,
-            decoder,
-            output,
-            ..
-        } = active;
-        drop(decoder);
         lock(&self.shared).frame = position_ms * FRAMES_PER_MS;
-        if let Err(error) = self.begin(track, position_ms, paused, Some(output)) {
+        let Some(source) = active.source.take() else {
+            // Still being opened: start there once it is.
+            self.active = Some(active);
+            self.start_ms = position_ms;
+            if let Some(prepared) = self.prepared.take() {
+                if let Some(queue) = &mut self.queue {
+                    queue.candidate = Some(prepared.index);
+                }
+            }
+            return Ok(());
+        };
+        let Source { track, decoder, .. } = source;
+        drop(decoder);
+        self.cancel_upcoming();
+        if let Some(queue) = &mut self.queue {
+            // It may have been heard already, which `reached` still tells.
+            queue.go_on();
+        }
+        if let Err(error) = self
+            .begin_output(active.paused, Some(active.output))
+            .and_then(|()| self.begin(track, position_ms))
+        {
             self.fail(error);
         }
         Ok(())
     }
 
-    /// Opens a new content epoch. The programme clock carries on, and so does a
-    /// live output; one already draining to its end must be replaced.
-    fn begin(
-        &mut self,
-        track: Track,
-        position_ms: u64,
-        paused: bool,
-        output: Option<Output>,
-    ) -> Result<(), Error> {
+    /// Keeps a live output; one already draining to its end must be replaced.
+    fn begin_output(&mut self, paused: bool, output: Option<Output>) -> Result<(), Error> {
         self.decoded.clear();
-        let output = match output.filter(|output| !output.is_draining()) {
+        let output = output.filter(|output| !output.is_draining());
+        let fed = output.is_some();
+        let output = match output {
             Some(output) => {
                 self.block.silence_pending();
                 output
@@ -558,33 +743,283 @@ impl Owner {
                 Output::spawn(&self.epoll, &self.config)?
             }
         };
-        let decoder_limit = self.timing.first_audio(track.format, position_ms);
-        let decoder = Decoder::spawn(
+        self.active = Some(Active {
+            paused,
+            output,
+            fed,
+            draining: None,
+            blocked: None,
+            source: None,
+            gap: None,
+        });
+        Ok(())
+    }
+
+    fn begin(&mut self, track: Track, position_ms: u64) -> Result<(), Error> {
+        let decoder = self.decoder(&track, position_ms)?;
+        self.attach(track, decoder, position_ms)
+    }
+
+    fn decoder(&self, track: &Track, position_ms: u64) -> Result<Decoder, Error> {
+        Decoder::spawn(
             &self.epoll,
             &self.config,
             &track.file,
             track.format,
             position_ms,
-        )?;
+        )
+    }
+
+    /// Opens a new content epoch. The programme clock carries on.
+    fn attach(&mut self, track: Track, decoder: Decoder, position_ms: u64) -> Result<(), Error> {
+        // At most part of a frame can be left of the track before.
+        self.decoded.clear();
         let start_frame = position_ms * FRAMES_PER_MS;
         let epoch = self
             .session
             .select(self.session.id(), start_frame)
             .map_err(|_| Error::Internal)?;
-        self.active = Some(Active {
-            track,
-            paused,
-            epoch,
-            next_frame: start_frame,
-            decoder,
-            decoder_ended: None,
-            decoder_limit,
-            starved: None,
-            output,
-            draining: None,
-            blocked: None,
+        if let Some(active) = &mut self.active {
+            active.gap = None;
+            active.source = Some(Source {
+                decoder_limit: self.timing.first_audio(track.format, position_ms),
+                track,
+                epoch,
+                next_frame: start_frame,
+                decoder,
+                decoder_ended: None,
+                starved: None,
+                finished: false,
+            });
+        }
+        Ok(())
+    }
+
+    /// Opens the next track of a folder once the current decoder has ended,
+    /// while what it decoded is still being played. So at most one decoder is
+    /// producing audio, and one more is starting.
+    fn prepare(&mut self) -> Result<(), Error> {
+        if let Some(opening) = &self.opening {
+            let answer = match opening.answer.try_recv() {
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => Err("library_io"),
+                Ok(answer) => answer,
+            };
+            let index = opening.index;
+            self.opening = None;
+            match answer {
+                Ok(track) => {
+                    let start_ms = std::mem::take(&mut self.start_ms);
+                    let decoder = self.decoder(&track, start_ms)?;
+                    self.prepared = Some(Prepared {
+                        index,
+                        track,
+                        decoder,
+                        start_ms,
+                    });
+                }
+                Err(category) => {
+                    self.start_ms = 0;
+                    self.skip(index, Error::Library(category));
+                    if let Some(queue) = &mut self.queue {
+                        queue.step(index);
+                    }
+                    self.show_upcoming();
+                }
+            }
+        }
+        let needed = self.active.as_ref().is_some_and(|active| {
+            let source = active.source.as_ref();
+            source.is_none_or(|source| source.decoder_ended.is_some())
+        });
+        if !needed || self.prepared.is_some() {
+            return Ok(());
+        }
+        let Some(queue) = &mut self.queue else {
+            return Ok(());
+        };
+        if Arc::strong_count(&self.openers) > MAX_OPENERS {
+            // Tried again when one of them answers.
+            return Ok(());
+        }
+        let Some(index) = queue.take() else {
+            return Ok(());
+        };
+        let label = queue.label(index);
+        let (reply, answer) = mpsc::sync_channel(1);
+        let opener = Arc::clone(&self.opener);
+        let wake = Arc::clone(&self.wake);
+        let slot = Arc::clone(&self.openers);
+        thread::Builder::new()
+            .name("local-player-open".into())
+            .spawn(move || {
+                let track = opener(&label);
+                // Free before the answer can ask for the next file.
+                drop(slot);
+                let _ = reply.try_send(track);
+                let _ = wake.write(1);
+            })
+            .map_err(|_| Error::Internal)?;
+        self.opening = Some(Opening {
+            index,
+            since: Instant::now(),
+            answer,
         });
         Ok(())
+    }
+
+    /// The current track is over, or there is none yet. `None` asks for
+    /// silence while the next one is being opened.
+    fn follow(&mut self) -> Result<Option<Next>, Error> {
+        if let Some(prepared) = self.prepared.take() {
+            let Prepared {
+                index,
+                track,
+                decoder,
+                start_ms,
+            } = prepared;
+            if let Some(queue) = &mut self.queue {
+                queue.arrive(index);
+                if start_ms > 0 {
+                    // Starting past the end is no reason to go further back.
+                    queue.go_on();
+                }
+                let mut shared = lock(&self.shared);
+                shared.track = Some(track.label.clone());
+                shared.frame = start_ms * FRAMES_PER_MS;
+                shared.queue = Some(queue.status());
+            }
+            self.attach(track, decoder, start_ms)?;
+            return Ok(Some(Next::Changed));
+        }
+        let waiting = self.opening.is_some()
+            || self
+                .queue
+                .as_ref()
+                .is_some_and(|queue| queue.candidate.is_some());
+        if !waiting {
+            if let Some((index, error)) = self.queue.as_ref().and_then(Queue::all_failed) {
+                self.show_current(index);
+                self.fail(error);
+                return Ok(Some(Next::Changed));
+            }
+            return Ok(Some(Next::Finished));
+        }
+        let Some(active) = &mut self.active else {
+            return Ok(Some(Next::Changed));
+        };
+        let waited = active.gap.get_or_insert_with(Instant::now).elapsed();
+        // Each file has the whole time to itself, however slow others were.
+        let hung = self
+            .opening
+            .as_ref()
+            .map_or(waited, |opening| waited.min(opening.since.elapsed()));
+        if hung >= self.timing.decoder_stall {
+            // Every other track is behind the same storage.
+            return Err(Error::Library("library_io"));
+        }
+        let grace = self.timing.grace.saturating_sub(waited);
+        if grace.is_zero() {
+            return Ok(None);
+        }
+        Ok(Some(Next::Wait(grace.max(EXIT_POLL))))
+    }
+
+    /// A damaged file ends only itself if others follow. Anything else, such
+    /// as a lost device or a missing tool, would affect them all.
+    ///
+    /// A stall can be either: one file that `ffmpeg` cannot get through, or
+    /// storage that hangs. Only the first of them in a row, and only of a track
+    /// not yet heard, is taken for a bad file.
+    fn trouble(&mut self, error: Error) {
+        let stalled = error == Error::DecoderStalled;
+        let index = match &mut self.queue {
+            Some(queue)
+                if error == Error::DecoderFailed || stalled && !queue.reached && !queue.stalled =>
+            {
+                queue.stalled |= stalled;
+                queue.current
+            }
+            _ => {
+                self.fail(error);
+                return;
+            }
+        };
+        self.skip(index, error);
+        self.decoded.clear();
+        if let Some(active) = &mut self.active {
+            active.source = None;
+        }
+        self.show_upcoming();
+    }
+
+    fn skip(&mut self, index: usize, error: Error) {
+        if let Some(queue) = &mut self.queue {
+            queue.set_failed(index, Some(error));
+        }
+        self.show_skipped();
+    }
+
+    fn show_skipped(&mut self) {
+        if let Some(queue) = &self.queue {
+            let last = queue.last_skipped();
+            let mut shared = lock(&self.shared);
+            shared.skipped = queue.skipped();
+            shared.last_skipped = last.map(|(index, error)| (queue.label(index), error));
+        }
+    }
+
+    /// The current track has audio, so it is not, or no longer, a skipped one.
+    fn reach(&mut self) {
+        let Some(queue) = self.queue.as_mut().filter(|queue| !queue.reached) else {
+            return;
+        };
+        queue.reached = true;
+        queue.stalled = false;
+        queue.go_on();
+        queue.set_failed(queue.current, None);
+        self.show_skipped();
+    }
+
+    /// With no track to play from, the one being opened is the current one.
+    fn show_upcoming(&mut self) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.source.is_some())
+        {
+            return;
+        }
+        let opening = self.opening.as_ref().map(|opening| opening.index);
+        let index = opening
+            .or(self.prepared.as_ref().map(|prepared| prepared.index))
+            .or(self.queue.as_ref().and_then(|queue| queue.candidate));
+        if let Some(index) = index {
+            self.show_current(index);
+        }
+    }
+
+    /// Makes `index` the current track before it has a decoder.
+    fn show_current(&mut self, index: usize) {
+        if let Some(queue) = &mut self.queue {
+            queue.current = index;
+            queue.reached = false;
+            let mut shared = lock(&self.shared);
+            shared.track = Some(queue.label(index));
+            shared.frame = self.start_ms * FRAMES_PER_MS;
+            shared.queue = Some(queue.status());
+        }
+    }
+
+    fn cancel_upcoming(&mut self) {
+        self.prepared = None;
+        self.opening = None;
+    }
+
+    fn forget_queue(&mut self) {
+        self.cancel_upcoming();
+        self.queue = None;
+        self.start_ms = 0;
     }
 
     /// Once the last frame is rendered there is nothing left to hold back, so
@@ -593,7 +1028,10 @@ impl Owner {
         let active = self.active.as_mut().ok_or(Error::NotActive)?;
         if active.draining.is_none() {
             active.paused = paused;
-            active.starved = None;
+            active.gap = None;
+            if let Some(source) = &mut active.source {
+                source.starved = None;
+            }
             lock(&self.shared).state = if paused {
                 State::Paused
             } else {
@@ -604,14 +1042,24 @@ impl Owner {
     }
 
     fn release(&mut self) {
+        self.forget_queue();
         self.active = None;
         self.decoded.clear();
         self.block.clear();
     }
 
     fn stop(&mut self) {
+        self.end();
+        let mut shared = lock(&self.shared);
+        shared.skipped = 0;
+        shared.last_skipped = None;
+    }
+
+    /// Stops, but still reports which tracks of a folder were skipped.
+    fn end(&mut self) {
         self.release();
         let mut shared = lock(&self.shared);
+        shared.queue = None;
         shared.state = State::Stopped;
         shared.track = None;
         shared.frame = 0;
@@ -633,25 +1081,32 @@ impl Owner {
     }
 
     fn fill(&mut self) -> Result<(), Error> {
-        let Some(active) = self.active.as_mut() else {
+        let Some(source) = self
+            .active
+            .as_mut()
+            .and_then(|active| active.source.as_mut())
+        else {
             return Ok(());
         };
-        if active.decoder_ended.is_some() {
+        if source.decoder_ended.is_some() {
             return Ok(());
         }
         let free = self.decoded.free();
         let ended = self
             .decoded
-            .fill(&mut active.decoder)
+            .fill(&mut source.decoder)
             .map_err(|_| Error::DecoderFailed)?;
         if self.decoded.free() < free {
-            active.decoder_limit = self.timing.decoder_stall;
-            if let Some(starved) = &mut active.starved {
+            source.decoder_limit = self.timing.decoder_stall;
+            if let Some(starved) = &mut source.starved {
                 starved.silent = Instant::now();
             }
         }
         if ended {
-            active.decoder_ended = Some(Instant::now());
+            source.decoder_ended = Some(Instant::now());
+        }
+        if self.decoded.frames() > 0 {
+            self.reach();
         }
         Ok(())
     }
@@ -659,22 +1114,41 @@ impl Owner {
     /// Does all work that needs no waiting. Returns when to look again if no
     /// event arrives: `None` when idle.
     fn advance(&mut self) -> Result<Option<Duration>, Error> {
-        if let Some(since) = self.active.as_ref().and_then(|active| active.draining) {
-            return self.drain(since);
+        match &self.active {
+            None => return Ok(None),
+            Some(active) => {
+                if let Some(since) = active.draining {
+                    return self.drain(since);
+                }
+            }
         }
+        self.prepare()?;
         for _ in 0..BLOCKS_PER_TURN {
             if self.block.pending().is_empty() {
                 let ahead = self.paced.saturating_duration_since(Instant::now());
                 if !ahead.is_zero() {
-                    return self.watch(false).map(|()| Some(ahead));
+                    return self.wait(false, ahead);
                 }
                 match self.next_block()? {
                     Next::Ready => {}
-                    Next::Wait(time) => return self.watch(false).map(|()| Some(time)),
+                    Next::Wait(time) => return self.wait(false, time),
+                    Next::Changed => {
+                        if self.active.is_none() {
+                            return Ok(None);
+                        }
+                        self.prepare()?;
+                        continue;
+                    }
                     Next::Finished => {
                         if let Some(active) = self.active.as_mut() {
+                            if !active.fed {
+                                self.end();
+                                return Ok(None);
+                            }
                             // Its hang-up would otherwise wake every wait.
-                            active.decoder.watch(false)?;
+                            if let Some(source) = &mut active.source {
+                                source.decoder.watch(false)?;
+                            }
                             active.output.finish_input();
                             active.draining = Some(Instant::now());
                         }
@@ -689,6 +1163,7 @@ impl Owner {
                 Ok(count) => {
                     self.block.written += count;
                     active.blocked = None;
+                    active.fed = true;
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -696,21 +1171,33 @@ impl Owner {
                     let Some(left) = self.timing.output_stall.checked_sub(waited) else {
                         return Err(Error::OutputFailed);
                     };
-                    return self.watch(true).map(|()| Some(left));
+                    return self.wait(true, left);
                 }
                 Err(_) => return Err(Error::OutputFailed),
             }
         }
         // More can be written; let commands and decoder events in first.
         let limit = self.timing.output_stall;
-        self.watch(true).map(|()| Some(limit))
+        self.wait(true, limit)
+    }
+
+    /// Every wait while a track plays or is being opened goes through here.
+    /// This pass may have noticed the end of a decoder only after it called
+    /// `prepare`, so do that again: never wait for a file nobody is opening.
+    /// An answer taken here has yet to wake the owner, so it is not slept on.
+    fn wait(&mut self, output: bool, limit: Duration) -> Result<Option<Duration>, Error> {
+        self.prepare()?;
+        self.watch(output)?;
+        Ok(Some(limit))
     }
 
     fn watch(&mut self, output: bool) -> Result<(), Error> {
         if let Some(active) = self.active.as_mut() {
             active.output.watch(output)?;
-            let wanted = active.decoder_ended.is_none() && self.decoded.free() >= REFILL_BYTES;
-            active.decoder.watch(wanted)?;
+            if let Some(source) = &mut active.source {
+                let wanted = source.decoder_ended.is_none() && self.decoded.free() >= REFILL_BYTES;
+                source.decoder.watch(wanted)?;
+            }
         }
         Ok(())
     }
@@ -721,7 +1208,7 @@ impl Owner {
         };
         match active.output.exit_status() {
             Ok(Some(status)) if status.success() => {
-                self.stop();
+                self.end();
                 Ok(None)
             }
             Ok(None) if since.elapsed() < DRAIN_LIMIT => Ok(Some(EXIT_POLL)),
@@ -733,53 +1220,77 @@ impl Owner {
     /// content position alone (paused, or the decoder is behind).
     fn next_block(&mut self) -> Result<Next, Error> {
         let playing = self.active.as_ref().is_some_and(|active| !active.paused);
+        #[cfg(test)]
+        if let Some(active) = self.active.as_ref().filter(|_| self.timing.late_look) {
+            if let Some(source) = &active.source {
+                source.decoder.wait_for_exit();
+            }
+        }
         if playing && self.decoded.frames() < BLOCK_FRAMES {
             self.fill()?;
         }
-        let Some(active) = self.active.as_mut() else {
-            return Ok(Next::Ready);
-        };
         let mut frames = 0;
         if playing {
             frames = self.decoded.frames().min(BLOCK_FRAMES);
-            if let Some(ended) = active.decoder_ended {
-                active.starved = None;
-                if frames == 0 {
-                    return match active.decoder.exit_status() {
-                        // Seeking to or past the end is a normal way to
-                        // finish; a whole file without audio is not.
-                        Ok(Some(status)) if status.success() && active.next_frame > 0 => {
-                            Ok(Next::Finished)
+            let source = self
+                .active
+                .as_mut()
+                .and_then(|active| active.source.as_mut());
+            let over = match source {
+                None => true,
+                Some(source) => match source.decoder_ended {
+                    Some(ended) => {
+                        source.starved = None;
+                        if frames == 0 && !source.finished {
+                            match source.decoder.exit_status() {
+                                // Seeking to or past the end is a normal way to
+                                // finish; a whole file without audio is not.
+                                Ok(Some(status)) if status.success() && source.next_frame > 0 => {
+                                    source.finished = true;
+                                }
+                                Ok(None) if ended.elapsed() < DECODER_EXIT_LIMIT => {
+                                    return Ok(Next::Wait(EXIT_POLL));
+                                }
+                                _ => return Err(Error::DecoderFailed),
+                            }
                         }
-                        Ok(None) if ended.elapsed() < DECODER_EXIT_LIMIT => {
-                            Ok(Next::Wait(EXIT_POLL))
+                        frames == 0
+                    }
+                    None if frames < BLOCK_FRAMES => {
+                        let now = Instant::now();
+                        let starved = source.starved.get_or_insert(Starved {
+                            since: now,
+                            silent: now,
+                            flushed: false,
+                        });
+                        let silent = now.saturating_duration_since(starved.silent);
+                        let Some(limit) = source.decoder_limit.checked_sub(silent) else {
+                            return Err(Error::DecoderStalled);
+                        };
+                        let late = now.saturating_duration_since(starved.since);
+                        let grace = self.timing.grace.saturating_sub(late);
+                        if !grace.is_zero() {
+                            return Ok(Next::Wait(grace.min(limit).max(EXIT_POLL)));
                         }
-                        _ => Err(Error::DecoderFailed),
-                    };
+                        // Play what is left once. After that, silence lasts
+                        // until a whole block is ready, so that it does not
+                        // chop up a trickle.
+                        if std::mem::replace(&mut starved.flushed, true) {
+                            frames = 0;
+                        }
+                        false
+                    }
+                    None => {
+                        source.starved = None;
+                        false
+                    }
+                },
+            };
+            if over {
+                frames = 0;
+                if let Some(next) = self.follow()? {
+                    return Ok(next);
                 }
-            } else if frames < BLOCK_FRAMES {
-                let now = Instant::now();
-                let starved = active.starved.get_or_insert(Starved {
-                    since: now,
-                    silent: now,
-                    flushed: false,
-                });
-                let silent = now.saturating_duration_since(starved.silent);
-                let Some(limit) = active.decoder_limit.checked_sub(silent) else {
-                    return Err(Error::DecoderFailed);
-                };
-                let late = now.saturating_duration_since(starved.since);
-                let grace = self.timing.grace.saturating_sub(late);
-                if !grace.is_zero() {
-                    return Ok(Next::Wait(grace.min(limit).max(EXIT_POLL)));
-                }
-                // Play what is left once. After that, silence lasts until a
-                // whole block is ready, so that it does not chop up a trickle.
-                if std::mem::replace(&mut starved.flushed, true) {
-                    frames = 0;
-                }
-            } else {
-                active.starved = None;
             }
         }
         let samples = if frames == 0 {
@@ -787,16 +1298,19 @@ impl Owner {
         } else {
             frames * CHANNELS
         };
-        let input = if frames == 0 {
-            None
-        } else {
+        if frames > 0 {
             self.decoded.take(&mut self.block.content[..samples]);
-            Some(Input {
-                epoch: active.epoch,
-                start_frame: active.next_frame,
-                samples: &self.block.content[..samples],
-            })
-        };
+        }
+        let source = self
+            .active
+            .as_mut()
+            .and_then(|active| active.source.as_mut())
+            .filter(|_| frames > 0);
+        let input = source.as_ref().map(|source| Input {
+            epoch: source.epoch,
+            start_frame: source.next_frame,
+            samples: &self.block.content[..samples],
+        });
         let rendered = self
             .session
             .render(
@@ -811,9 +1325,9 @@ impl Owner {
         let length = Duration::from_secs(1) * (samples / CHANNELS) as u32 / SAMPLE_RATE;
         self.paced =
             self.paced.max(now.checked_sub(BURST).unwrap_or(now)) + length / self.timing.speed;
-        if rendered.primary_frames > 0 {
-            active.next_frame += rendered.primary_frames;
-            lock(&self.shared).frame = active.next_frame;
+        if let Some(source) = source.filter(|_| rendered.primary_frames > 0) {
+            source.next_frame += rendered.primary_frames;
+            lock(&self.shared).frame = source.next_frame;
         }
         Ok(Next::Ready)
     }

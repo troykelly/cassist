@@ -18,6 +18,10 @@ Then control it from another shell as the same user:
 cassist-engine player list                  # the library root
 cassist-engine player list albums/first     # one directory
 cassist-engine player play albums/first/01.flac
+cassist-engine player play albums/first     # the files in one folder, in order
+cassist-engine player play .                # the files in the library root
+cassist-engine player next
+cassist-engine player previous
 cassist-engine player pause
 cassist-engine player resume
 cassist-engine player seek 90000            # milliseconds from the start
@@ -39,6 +43,15 @@ non-zero and prints one short error category, such as `not_found`,
 | `renderedPositionMs` | Position in the audio the engine has rendered |
 | `error` | Error category, or null |
 | `presentation` | Always `unknown` |
+| `queuePosition` | Place of `track` in the folder being played, from 1 |
+| `queueLength` | Number of files in that folder's queue |
+| `queueTruncated` | `true` if the folder holds more than the queue |
+| `skippedTracks` | Number of files in the folder that could not be played |
+| `lastSkipped` | Of those, the one tried last: its `track` and `error` |
+
+The last five are absent when they do not apply. The queue fields are absent for a
+single file. After a folder ends, the two skip fields stay until the next `play` or
+`stop`.
 
 `list` prints one sorted entry per line, relative to the library root, with `/`
 after directories. It shows directories and `flac`, `mp3`, `m4a`, `aac` and `wav`
@@ -48,6 +61,63 @@ standard error. When the first limit applies, the entries shown are an arbitrary
 part of the directory. Entries whose names are not UTF-8, or contain control or
 text-direction characters, are not shown or playable. Standard error reports
 their count as `unsupported_names`.
+
+## Folders
+
+`play` with a folder plays its playable files in order and then stops. It does not
+enter folders inside it. Numbers in names sort by value, so `2` comes before `10`,
+and letters sort without regard to case. `list` keeps its plain byte order. Tags and
+disc numbers are not read. `play .` plays the files in the library root itself. A
+queue has the same limits as `list`: 16,384 entries examined and 1,024 files. `play`
+prints `list_truncated` and `unsupported_names` on standard error when they apply. A
+folder without playable files is refused with `nothing_playable`.
+
+The names are read once, by `play`. Each file is opened, with every check repeated,
+only when its turn comes or shortly before, so files may change until then.
+
+- `next` starts the next file. On the last file, or a single file, it ends playback.
+- `previous` restarts the file if more than 3 seconds of it have been rendered.
+  Otherwise it starts the file before. On the first file, or a single file, it
+  always restarts.
+- Both discard audio already queued for the device, by starting the output again.
+  Both keep a paused player paused, at the start of the chosen file.
+- `pause`, `resume` and `seek` act on the current file. A seek past its end moves on
+  to the next file. `stop` clears the queue.
+- With nothing playing, `next` and `previous` are refused with `not_active`.
+
+A file that cannot be opened or decoded is skipped and noted in `status`. If it fails
+part of the way through, the part before is heard. A file that is tried again and
+plays is no longer counted. After `previous`, bad files are passed towards the start;
+if none plays, the search turns round. If no file in the folder can be played, the
+state becomes `failed` with the error of the file tried last.
+
+Some trouble ends the queue as `failed` instead of skipping through it:
+
+- A lost output or a missing program.
+- A decoder stall, as defined under [Failures](#failures), in a file that has
+  produced audio since `play`, `next`, `previous` or the queue started it. A seek
+  does not start it again. `status` keeps the file and position, so it can be played
+  again. So one damaged file that hangs `ffmpeg` after some audio ends the whole
+  album.
+- A second decoder stall with no audio since the first. The first is skipped like any
+  bad file, because one damaged file can stall `ffmpeg`. Two in a row suggest storage
+  that hangs. Files skipped for other reasons, `next` and `previous` do not count as
+  audio.
+- Storage that takes 15 seconds to open one file, reported as `library_io`. Files that
+  are slowly refused each have that time to themselves, so many of them can take long.
+
+An open that hangs cannot be cancelled. The player gives it up and allows four such
+opens at once. While all four hang, no folder can start its next file, and the queue
+ends after 15 seconds with `library_io`. `play` with a single file still works.
+
+One output program runs from file to file. No decoded frame is dropped or repeated
+between files, and the next decoder starts once the current one has finished
+decoding, usually a fraction of a second before its audio is needed. If the next
+file is not ready in time, silence fills the gap. This is **not** a promise of
+gapless playback: MP3 and AAC files can carry encoder padding, and it is heard
+wherever `ffmpeg` does not remove it.
+
+## Formats
 
 The first audio stream in a file is played. Its codec must be listed here for the
 file's extension:
@@ -85,10 +155,12 @@ storage. The other commands still work.
 ## Failures
 
 - **Decoder stall:** If the decoder produces nothing for 15 seconds while audio is
-  needed, playback fails with `decoder_failed`. The first audio after a seek may
-  take 30 seconds, except that a seek to 0 has the ordinary 15 second limit. MP3 is
-  decoded from the start to find the position, so it gets a further twentieth of
-  the position, up to 5 minutes in total. Until then the output is silent.
+  needed, the file fails with `decoder_failed`. In a folder, only a first stall
+  before any audio skips the file; otherwise the queue ends: see
+  [Folders](#folders). The first audio after a seek may take 30 seconds, except that
+  a seek to 0 has the ordinary 15 second limit. MP3 is decoded from the start to
+  find the position, so it gets a further twentieth of the position, up to 5 minutes
+  in total. Until then the output is silent.
 - **Damaged files:** A file with no decodable audio, or an MP4 whose index is
   missing, fails. `ffmpeg` skips damaged parts and reports success for most
   truncated FLAC, MP3, AAC, WAV and MP4 files, so these can end early and look
@@ -129,6 +201,14 @@ the [broadcast architecture](architecture.md).
 The engine gains no codec or ALSA dependency, and neither program is bundled or
 distributed. Decoder faults stay in a separate process. The cost is extra
 processes, and the installed `ffmpeg` must include decoders for the codecs above.
+
+**The folder queue is private to this player.** The [v1 API](../api/v1/README.md)
+has no autonomous queue advance. That rule is unchanged: it governs sessions that
+controllers share over the network, where a queue that moved by itself would race
+with their conditional commands. Here one user on one machine asks one process to
+play a folder. The queue is a list of names in memory, has no entry IDs or revisions,
+is not stored, and is not visible to any v1 session. It must not become a way around
+the v1 contract.
 
 **The CLI is outside the app WSS rule.** The [app transport decision](ws-routing.md)
 governs how apps choose between verified local WSS and the remote path. This CLI is
