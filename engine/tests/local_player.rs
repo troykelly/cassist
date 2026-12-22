@@ -141,6 +141,8 @@ struct Fixture {
     options: Vec<String>,
     /// Passed to the next server as systemd does it, under this name.
     passed: Cell<Option<(TcpListener, &'static str)>>,
+    /// Every write of the server to standard error fails.
+    reports_fail: bool,
     _serial: MutexGuard<'static, ()>,
 }
 
@@ -161,6 +163,7 @@ impl Fixture {
             server: None,
             options: Vec::new(),
             passed: Cell::new(None),
+            reports_fail: false,
             _serial: serial,
         };
         private.create(fixture.path("run")).unwrap();
@@ -217,6 +220,12 @@ impl Fixture {
             Some((listener, name)) => (OwnedFd::from(listener).into(), name),
             None => (Stdio::null(), ""),
         };
+        let stderr = if self.reports_fail {
+            let full = fs::OpenOptions::new().write(true).open("/dev/full");
+            full.unwrap().into()
+        } else {
+            Stdio::piped()
+        };
         Command::new("/usr/bin/python3")
             .args(["-ISB", "-c", LAUNCH])
             .arg(std::process::id().to_string())
@@ -234,7 +243,7 @@ impl Fixture {
             .env("XDG_RUNTIME_DIR", self.path("run"))
             .stdin(stdin)
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(stderr)
             .spawn()
             .unwrap()
     }
@@ -1002,6 +1011,17 @@ fn takes_the_listener_of_systemd_from_every_child_and_plays() {
         assert!(status.success());
         assert_eq!(stderr, said);
     }
+}
+
+#[test]
+fn plays_if_nothing_can_be_reported() {
+    let mut fixture = Fixture::idle();
+    fixture.options = ["--state", "/nonexistent", "--lan-listener", "systemd"]
+        .map(String::from)
+        .into();
+    fixture.reports_fail = true;
+    fixture.start();
+    fixture.play_long_track();
 }
 
 #[test]

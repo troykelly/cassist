@@ -10,6 +10,7 @@ use std::{
     sync::Barrier,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use x509_parser::{extensions::GeneralName, x509::X509Version};
 
 /// Makes one chosen system call of this thread fail, or be the last one.
 pub(super) mod fault {
@@ -168,6 +169,7 @@ fn makes_one_private_key_and_certificate_and_keeps_them() {
     let state = Synthetic::new();
     let first = state.start(NOW).unwrap();
     assert_eq!(first.not_renewed, None);
+    assert!(first.created);
     assert_eq!(validity(&first.leaf), (NOW - BACKDATED, NOW + LIFETIME));
     for (name, mode) in [
         ("identity", 0o700),
@@ -184,6 +186,7 @@ fn makes_one_private_key_and_certificate_and_keeps_them() {
 
     state.pair();
     let second = state.start(NOW + DAY).unwrap();
+    assert!(!second.created);
     assert_eq!(second.leaf, first.leaf);
     assert_eq!(second.key(), first.key());
 }
@@ -294,6 +297,37 @@ fn the_certificate_names_only_the_address() {
 }
 
 #[test]
+fn the_certificate_only_serves_tls_and_is_no_authority() {
+    let state = Synthetic::seeded();
+    let mut serials = Vec::new();
+    for _ in 0..2 {
+        let leaf = state.start(NOW).unwrap().leaf;
+        let (_, certificate) = parse_x509_certificate(&leaf).unwrap();
+        assert_eq!(certificate.version(), X509Version::V3);
+        assert_eq!(validity(&leaf), (NOW - BACKDATED, NOW + LIFETIME));
+        // Only the address and the two uses.
+        assert_eq!(certificate.extensions().len(), 3);
+        let names = certificate.subject_alternative_name().unwrap().unwrap();
+        assert_eq!(
+            names.value.general_names,
+            [GeneralName::IPAddress(&[127, 0, 0, 1])]
+        );
+        // The first bit: digital signatures.
+        assert_eq!(certificate.key_usage().unwrap().unwrap().value.flags, 1);
+        let uses = certificate.extended_key_usage().unwrap().unwrap().value;
+        assert!(uses.server_auth && !uses.any && !uses.client_auth && uses.other.is_empty());
+        assert!(certificate.basic_constraints().unwrap().is_none());
+        assert_eq!(certificate.subject().to_string(), "CN=Cassist player");
+        let serial = certificate.raw_serial();
+        assert_eq!(serial.len(), 16);
+        assert!((0x40..0x80).contains(&serial[0]));
+        serials.push(serial.to_vec());
+        fs::remove_file(state.path("identity/certificate.der")).unwrap();
+    }
+    assert_ne!(serials[0], serials[1]);
+}
+
+#[test]
 fn makes_nothing_with_a_clock_that_was_never_set() {
     let state = Synthetic::new();
     for now in [0, EARLIEST_CLOCK - 1] {
@@ -309,7 +343,7 @@ fn makes_nothing_with_a_clock_that_was_never_set() {
 #[test]
 fn refuses_folders_that_are_not_private() {
     for name in ["", "identity", "pairings"] {
-        for mode in [0o755, 0o750, 0o500, 0o1700, 0o000] {
+        for mode in [0o755, 0o750, 0o701, 0o1700, 0o000] {
             let state = Synthetic::seeded();
             state.mode(name, mode);
             state.fails(Error::UnsafeDirectory);
@@ -324,6 +358,37 @@ fn refuses_folders_that_are_not_private() {
         fs::remove_file(&path).unwrap();
         fs::write(&path, "").unwrap();
         state.fails(Error::UnsafeDirectory);
+    }
+}
+
+#[test]
+fn only_the_owner_of_the_state_directory_sets_its_mode() {
+    let state = Synthetic::seeded();
+    state.mode("", 0o500);
+    state.fails(Error::UnsafeDirectory);
+}
+
+/// A crash can leave this behind if the umask removes bits of the owner.
+#[test]
+fn completes_a_folder_that_lacks_bits_of_its_owner() {
+    for name in ["identity", "pairings"] {
+        for mode in [0o600, 0o500, 0o400] {
+            let state = Synthetic::new();
+            fs::create_dir(state.path(name)).unwrap();
+            state.mode(name, mode);
+            state.start(NOW).unwrap();
+            let found = fs::symlink_metadata(state.path(name)).unwrap();
+            assert_eq!(found.mode() & 0o7777, 0o700, "{name} {mode:o}");
+        }
+    }
+    // Not once it holds something.
+    for name in ["identity", "pairings"] {
+        let state = Synthetic::seeded();
+        state.pair();
+        state.mode(name, 0o600);
+        state.fails(Error::UnsafeDirectory);
+        let found = fs::symlink_metadata(state.path(name)).unwrap();
+        assert_eq!(found.mode() & 0o7777, 0o600, "{name}");
     }
 }
 
@@ -397,24 +462,49 @@ fn steps() -> Vec<Step> {
     fault::finish()
 }
 
+/// One file, durable before anything after it.
+const REPLACE: [Step; 7] = [
+    Step::StatTemporary,
+    Step::CreateTemporary,
+    Step::SetTemporaryMode,
+    Step::WriteTemporary,
+    Step::SyncTemporary,
+    Step::Rename,
+    Step::SyncDirectory,
+];
+
 #[test]
-fn the_key_is_durable_before_it_is_used() {
-    let steps = steps();
-    let place = |step: Step, from: usize| {
-        let found = steps[from..].iter().position(|&found| found == step);
-        from + found.unwrap()
-    };
-    let mut from = 0;
-    // First for the key, and only then for the certificate made from it.
-    for _ in 0..2 {
-        let created = place(Step::CreateTemporary, from);
-        let written = place(Step::WriteTemporary, created);
-        let synced = place(Step::SyncTemporary, written);
-        let renamed = place(Step::Rename, synced);
-        from = place(Step::SyncDirectory, renamed);
-        assert!(!steps[created + 1..from].contains(&Step::CreateTemporary));
-    }
-    assert_eq!(steps.iter().filter(|&&s| s == Step::Rename).count(), 2);
+fn everything_is_durable_before_it_is_used() {
+    let folder = [Step::MakeFolder, Step::SyncState];
+    let none = [Step::OpenFile];
+    let expected = [
+        &folder[..],
+        &[Step::StatTemporary],
+        // Neither a key nor a certificate.
+        &none,
+        &none,
+        &REPLACE,
+        &none,
+        &REPLACE,
+        &folder,
+    ];
+    assert_eq!(steps(), expected.concat());
+}
+
+#[test]
+fn what_an_earlier_player_left_is_durable_before_it_is_used() {
+    let state = Synthetic::seeded();
+    fault::start(None);
+    state.start(NOW).unwrap();
+    let file = [Step::OpenFile, Step::ReadFile, Step::ReadFile];
+    let expected = [
+        &[Step::SyncState, Step::StatTemporary][..],
+        &file,
+        &[Step::SyncDirectory],
+        &file,
+        &[Step::SyncState],
+    ];
+    assert_eq!(fault::finish(), expected.concat());
 }
 
 #[test]
@@ -568,12 +658,13 @@ fn a_new_certificate_keeps_the_pairing_store() {
     for _ in 0..2 {
         let folder = state.open().unwrap();
         let identity = folder.load(ADDRESS, now.as_secs()).unwrap();
+        let pairings = folder.pairings().unwrap();
         let service = LocalService::bind_with_pairings(
             address,
             &format!("https://{address}"),
             identity.leaf.clone(),
-            identity.key(),
-            folder.pairings().unwrap(),
+            identity.key().clone_key(),
+            pairings,
         )
         .unwrap();
         // Only a file that names the key can refuse another one.

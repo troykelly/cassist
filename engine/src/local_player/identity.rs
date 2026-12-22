@@ -144,15 +144,18 @@ fn step<T>(step: Step, mut call: impl FnMut() -> nix::Result<T>) -> nix::Result<
 pub(super) struct Identity {
     pub(super) leaf: CertificateDer<'static>,
     key: Zeroizing<Vec<u8>>,
+    /// Made just now, as nothing here showed an earlier one. Tell the owner: a
+    /// disk that is not mounted can leave an empty directory in its place.
+    pub(super) created: bool,
     /// The certificate should have been renewed, but that failed. It is still
     /// valid, and the next start tries again.
     pub(super) not_renewed: Option<Error>,
 }
 
 impl Identity {
-    /// A copy for `LocalService`, which takes it and wipes it.
-    pub(super) fn key(&self) -> PrivateKeyDer<'static> {
-        PrivatePkcs8KeyDer::from(self.key.to_vec()).into()
+    /// Give `LocalService` a `clone_key` of this: it wipes what it takes.
+    pub(super) fn key(&self) -> Zeroizing<PrivateKeyDer<'static>> {
+        Zeroizing::new(PrivatePkcs8KeyDer::from(self.key.to_vec()).into())
     }
 }
 
@@ -202,7 +205,9 @@ impl Folder {
     /// Unix seconds. Another `address` gets another certificate.
     pub(super) fn load(&self, address: IpAddr, now: u64) -> Result<Identity, Error> {
         let now = i64::try_from(now).map_err(|_| Error::Clock)?;
-        let key = match self.read(KEY)? {
+        let stored = self.read(KEY)?;
+        let created = stored.is_none();
+        let key = match stored {
             Some(bytes) => {
                 let key = Key::parse(bytes)?;
                 // An earlier player may have stopped just before this.
@@ -246,6 +251,7 @@ impl Folder {
         Ok(Identity {
             leaf: leaf.into(),
             key: key.der,
+            created,
             not_renewed,
         })
     }
@@ -261,14 +267,7 @@ impl Folder {
         let Some(folder) = open_folder(&self.state, "pairings", self.owner)? else {
             return Ok(false);
         };
-        let list = || {
-            let path = format!("/proc/self/fd/{}", folder.as_raw_fd());
-            std::fs::read_dir(path)?.next().transpose()
-        };
-        match list() {
-            Ok(entry) => Ok(entry.is_some()),
-            Err(error) => Err(Errno::from_raw(error.raw_os_error().unwrap_or(0)).into()),
-        }
+        Ok(!is_empty(&folder)?)
     }
 
     /// The content of a private file of ours, with at most one byte more than
@@ -389,15 +388,31 @@ fn check_folder(folder: &OwnedFd, owner: u32) -> Result<(), Error> {
     }
 }
 
-fn open_folder(state: &OwnedFd, name: &str, owner: u32) -> Result<Option<OwnedFd>, Error> {
-    match openat(state, name, FOLDER, Mode::empty()) {
-        Ok(folder) => {
-            check_folder(&folder, owner)?;
-            Ok(Some(folder))
-        }
-        Err(Errno::ENOENT) => Ok(None),
-        Err(error) => Err(folder_error(error)),
+fn is_empty(folder: &OwnedFd) -> Result<bool, Error> {
+    let path = format!("/proc/self/fd/{}", folder.as_raw_fd());
+    match std::fs::read_dir(path).and_then(|mut entries| entries.next().transpose()) {
+        Ok(entry) => Ok(entry.is_none()),
+        Err(error) => Err(Errno::from_raw(error.raw_os_error().unwrap_or(0)).into()),
     }
+}
+
+/// Opens a folder in the state directory, if there is one.
+fn open_folder(state: &OwnedFd, name: &str, owner: u32) -> Result<Option<OwnedFd>, Error> {
+    let folder = match openat(state, name, FOLDER, Mode::empty()) {
+        Ok(folder) => folder,
+        Err(Errno::ENOENT) => return Ok(None),
+        Err(error) => return Err(folder_error(error)),
+    };
+    // The umask can remove bits, and a crash can leave a new folder like that.
+    // Nobody else ever had access, so complete it. One that is in use never
+    // looks like this: somebody changed it, and must know why.
+    let stat = fstat(&folder)?;
+    let mode = stat.st_mode & 0o700;
+    if mode != 0o700 && is_private(&stat, SFlag::S_IFDIR, mode, owner) && is_empty(&folder)? {
+        step(Step::SetFolderMode, || fchmod(&folder, Mode::S_IRWXU))?;
+    }
+    check_folder(&folder, owner)?;
+    Ok(Some(folder))
 }
 
 /// Opens a folder in the state directory, and makes it if there is none. Its
@@ -411,11 +426,7 @@ fn make_folder(state: &OwnedFd, name: &str, owner: u32) -> Result<OwnedFd, Error
             Ok(()) | Err(Errno::EEXIST) => {}
             Err(error) => return Err(error.into()),
         }
-        let folder = openat(state, name, FOLDER, Mode::empty()).map_err(folder_error)?;
-        // The umask may have removed bits. A folder of someone else fails here.
-        step(Step::SetFolderMode, || fchmod(&folder, Mode::S_IRWXU))?;
-        check_folder(&folder, owner)?;
-        folder
+        open_folder(state, name, owner)?.ok_or(Error::Unavailable(Errno::ENOENT))?
     };
     // Also if it was there: an earlier player may have stopped before this.
     step(Step::SyncState, || fsync(state))?;
