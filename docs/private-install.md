@@ -1,0 +1,178 @@
+# Private install on one owner machine
+
+**This cannot be used on a real machine yet.** The [release policy](releases.md)
+allows deployment only through a GitHub Release. This tool is not a release, so
+it needs the owner's exception for one named machine. No exception exists today.
+
+`install` and `upgrade` refuse to put a version on a machine unless
+`tools/private-install/owner-exception.json` is committed, is identical on
+`origin/main` and in the commit being installed, and names this machine:
+
+| Field | Value |
+| --- | --- |
+| `schema` | `1` |
+| `machine` | The one-way value the refusal prints for this machine, not its machine ID |
+| `owner` | Optional: who granted the exception. This repository is public |
+| `decision` | Where the decision and its limits are recorded |
+
+Only the owner can grant it, and it needs the usual review. The tool reads the
+local copy of `origin/main` and never fetches, so it notices a revoked exception
+only after `git fetch`. Repairing an interrupted run, `rollback`, `status` and
+`uninstall` need no exception, Git or network. This guards against mistakes. It is not a security
+boundary: anyone who can edit the tool or the local Git data can get past it.
+
+The tool builds the committed engine and runs its local player as a service for
+one ordinary user. It uploads nothing, opens no network listener, and needs no
+account. It never uses `sudo` and never writes to the music folder.
+
+## What the machine needs
+
+- 64-bit Linux on arm64 or x86_64, with systemd and a normal user login.
+- Python 3.10 or newer, git, `busctl` (part of systemd), a C compiler, and the exact Rust version pinned in
+  [the CI workflow](../.github/workflows/scaffold.yml). The tool does not install them.
+- `ffmpeg` and `aplay`, a readable music folder, and a working ALSA device. Use
+  `default` or a `plughw:` name: the player refuses raw `hw:` devices.
+- Permission for this account to create user namespaces, which systemd needs to
+  protect a user service. Some systems, such as Ubuntu with AppArmor limits, may
+  not allow it. The install then fails and says so; it never weakens the service.
+- A clean checkout of the commit to install, with no untracked files.
+
+Each new version downloads the Rust packages named in `Cargo.lock` into a
+temporary folder, then builds offline. Your own Cargo configuration is not used,
+and the build stops if `/.cargo` has any. The exported source must match the
+commit file by file, so local Git attributes cannot change what is built.
+
+## Commands
+
+Run these from the checkout, as the user who will play music:
+
+```sh
+tools/private-install/private_install.py install --library "/path/to/music" --device default
+tools/private-install/private_install.py status
+tools/private-install/private_install.py upgrade
+tools/private-install/private_install.py rollback
+tools/private-install/private_install.py uninstall
+```
+
+- **install** checks everything first and lists all problems together. Nothing
+  changes if anything is wrong. The sound check plays a tenth of a second of
+  silence outside the service. If another program is using the device, the tool
+  says so and does not test it. Run it again with other options to change the settings; use `--ffmpeg`
+  or `--aplay` if those programs are not on `PATH`.
+- **upgrade** installs the commit now checked out and keeps the settings.
+- **rollback** returns to the previous version and its settings. Running it
+  again goes forward again. It does not need the sound device.
+- **status** changes nothing. It exits 0 only when the player is healthy. It
+  explains any interrupted change and which command settles it. It also reports
+  an edited service file and any other file that changes the service. Such a file
+  makes `status` fail only if it clearly removes protection. Settings that the
+  tool does not know are reported as not confirmed.
+- **uninstall** removes the service and files this tool created, and nothing else.
+
+Exit codes: 0 success, 1 failed or unhealthy, 2 refused, 130 interrupted. A
+refusal comes before the requested change, but a run that has already passed its
+checks may first repair what an interrupted run left behind.
+
+## If something goes wrong
+
+A new version has about 45 seconds to prove itself: one process must answer as
+healthy for 10 seconds without restarting. A busy answer counts neither way and
+is asked again. A player that reports `failed` right after starting is not
+healthy. If the version does not pass, the previous version and settings are put
+back, and the new build is removed. A failed first install removes the service.
+
+Before a long build, a short-lived service with the same protection runs the
+check below, so a machine that blocks it is refused early. Where systemd cannot
+run that test, the check waits until the player starts. The tool also warns if
+less than 2 GB of disk space or 1 GB of memory and swap is free. Those limits
+are guesses: no build on a small machine has been measured.
+
+Before each start, the service checks its own protection and runs `ffmpeg` and
+`aplay` once to print their versions. It plays nothing. **Sound from the service
+is not tested**, including through PipeWire or PulseAudio: play a track to check.
+If there is no sound, run `status`. `output_unavailable` or `output_failed` means
+that `aplay` could not use the device from the service. If the same device works
+with `aplay` in a terminal, the service's protection probably blocks what the
+device needs. Run `install` again with a `plughw:` device from `aplay -L`.
+
+If a run is interrupted, run `status` first. It says which command continues or
+undoes the change. Repeating a finished `rollback` would undo it. The next
+`install`, `upgrade` or `rollback` settles the unfinished work before anything
+else. After an interrupted install or upgrade, `rollback` only undoes that
+change. Only one run can work at a time.
+
+If the player, or a program it started, does not stop, `uninstall` fails and
+says so. It reports success only after systemd confirms that the service has
+stopped and nothing is left to start it. It finds the service where the install
+put it, even if `XDG_CONFIG_HOME` has changed since. If systemd cannot be reached,
+it only removes the links that start the service, says whether it found any,
+lists what is left and says how to finish.
+
+If the active version is missing or damaged, the tool does not start it. If the
+earlier version is intact, `rollback` uses it, without an exception. Otherwise
+check out that commit or a newer one and run `install`, which builds it again
+and needs the owner's exception, or run `uninstall`.
+
+If the install record is damaged or missing, run `uninstall`. If the service file
+proves that the data folder is its own, it removes the install as usual. If not,
+it changes nothing and prints the exact commands to finish by hand.
+
+Changing version restarts the player, so the music stops. The player's own log is
+in `journalctl --user -u cassist-player.service`.
+
+## Playing after a restart without logging in
+
+User services normally start at login and stop at logout. If the account is set
+up that way, the tool says so and mentions `loginctl enable-linger`. It does not
+change this, because it affects all of that user's services.
+
+If the music folder or its drive is missing at startup, the service tries again
+every 15 seconds without giving up, and starts once it appears. The tool records
+the drive at install time, so an empty mount point does not count as music. Run
+`install` again after moving the music to another drive. A drive removed while
+the player runs needs a service restart after it returns.
+
+## Where things are
+
+| What | Where |
+| --- | --- |
+| Versions, settings and lock | `~/.local/share/cassist-private-player/` |
+| Service | `~/.config/systemd/user/cassist-player.service` |
+
+`XDG_DATA_HOME` and `XDG_CONFIG_HOME` are respected. The service file names the
+data folder that owns it. A run with another data folder is refused, as is any
+service that this tool did not create, on disk or loaded in systemd. The install
+also records its service file, and systemd must look for services in that same
+folder. If either does not match, nothing is changed, except that `uninstall`
+still removes what it can prove is its own.
+
+The music folder must not overlap any folder where files are removed: the two
+above and all of `$XDG_RUNTIME_DIR`, which the system empties at logout. Links
+and bind mounts are resolved first. The tool also refuses to work while anything
+is mounted inside a folder it manages.
+
+`$XDG_RUNTIME_DIR/cassist` is shared with a player started by hand, so neither
+systemd nor this tool ever removes it. The tool refuses to install while such a
+player is running. Each version is stored by commit with its SHA-256 digest. At
+most three are kept, always including the active and rollback versions.
+
+Every folder mounted when the service starts is read-only to it, including the
+music, apart from `$XDG_RUNTIME_DIR/cassist` and `/tmp`, which ALSA needs to
+share a sound card. This does not cover a drive mounted later, even inside the
+music folder: systemd does not protect it until the service restarts. The player
+itself only reads music. It may use the sound card, local sockets and child
+processes, but not the network. Names with spaces, `%`, quotes or
+backslashes work for the music folder and tools. Names that are not UTF-8 are
+refused. So are line breaks and control characters in the music folder's name,
+and those, quotes or backslashes in the data folder's name, because systemd
+cannot handle them there.
+
+## Tests and limits
+
+```sh
+python3 -B -m unittest discover -s tools/private-install -v
+```
+
+The tests are offline and use a temporary home with a stub player, build and
+systemd. They do not prove a real build, service, sandbox, sound device, late
+drive, reboot or target machine. Check those on the named machine once its exception is recorded.
