@@ -8,6 +8,8 @@ mod accept;
 mod http;
 mod identity;
 mod library;
+#[cfg(target_os = "linux")]
+mod pairing;
 mod sessions;
 mod ws;
 mod ws_library;
@@ -22,6 +24,8 @@ use crate::lan::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 pub use library::{LibraryAccount, LibraryAdapter, LibraryCatalog};
+#[cfg(target_os = "linux")]
+pub use pairing::PairingStartError;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Serialize;
 pub use sessions::SessionCatalog;
@@ -132,6 +136,9 @@ struct State {
     app: ws::Registry,
     library: Option<library::Library>,
     local_wave: Option<([u8; 16], LocalWaveMetadata)>,
+    /// Set if player controllers are stored. Otherwise all state is in memory.
+    #[cfg(target_os = "linux")]
+    pairings: Option<pairing::Pairings>,
 }
 
 impl State {
@@ -144,12 +151,24 @@ impl State {
         let mut instance = [0; 16];
         getrandom::fill(&mut instance)
             .map_err(|_| io::Error::other("local entropy unavailable"))?;
-        let output_wake = Arc::new(Notify::new());
-        let mut authority = ClockSample::now()
+        let authority = ClockSample::now()
             .and_then(LanAuthority::start)
             .map_err(|_| io::Error::other("local authority initialization failed"))?;
+        Self::with_authority(identity, instance, authority, catalog, library, local_wave)
+            .map(Arc::new)
+    }
+
+    fn with_authority(
+        identity: Identity,
+        instance: [u8; 16],
+        mut authority: LanAuthority,
+        catalog: Option<SessionCatalog>,
+        library: Option<LibraryCatalog>,
+        local_wave: Option<LocalWaveMetadata>,
+    ) -> io::Result<Self> {
+        let output_wake = Arc::new(Notify::new());
         authority.set_output_notify(Arc::clone(&output_wake));
-        Ok(Arc::new(Self {
+        Ok(Self {
             identity,
             instance: URL_SAFE_NO_PAD.encode(instance),
             sessions: catalog
@@ -160,7 +179,9 @@ impl State {
             authority: Mutex::new(authority),
             output_wake,
             app: ws::Registry::default(),
-        }))
+            #[cfg(target_os = "linux")]
+            pairings: None,
+        })
     }
 
     /// Same authority, identity and sessions, without a listener or its
@@ -376,6 +397,15 @@ impl LocalService {
     ) -> io::Result<Self> {
         let address = listener.local_addr()?;
         let state = State::new(identity, catalog, library, local_wave)?;
+        Self::listen(listener, address, state, tls)
+    }
+
+    fn listen(
+        listener: TcpListener,
+        address: SocketAddr,
+        state: Arc<State>,
+        tls: TlsAcceptor,
+    ) -> io::Result<Self> {
         listener.set_nonblocking(true)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()

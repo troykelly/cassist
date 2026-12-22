@@ -129,6 +129,8 @@ fn stopped_run_closes_its_queued_listener_connection() {
         authority: Mutex::new(authority),
         output_wake,
         app: ws::Registry::default(),
+        #[cfg(target_os = "linux")]
+        pairings: None,
     });
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
