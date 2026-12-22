@@ -238,16 +238,13 @@ class LocalClientTest(unittest.IsolatedAsyncioTestCase):
                 await expect_mismatch(self.envelope(origin, pin))
         self.assertIsNone(self.store.record)
 
-    async def test_lost_receipt_replays_exact_nonce_once_and_saves_handle(self):
-        async def handler(reader, writer):
-            await self.exchange(reader, writer, 201 if self.received else None)
-
-        origin = await self.serve(handler)
+    async def test_success_sends_once_and_saves_handle(self):
+        origin = await self.serve(self.exchange)
         self.assertEqual(await client.pair(self.envelope(origin), self.store), "opaque-fixture-handle")
-        self.assertEqual(len(self.received), 2)
-        self.assertEqual(self.received[0], self.received[1])
+        self.assertEqual(len(self.received), 1)
         self.assertEqual(self.received[0]["grant"], GRANT)
         self.assertEqual(len(client._b64(self.received[0]["retryNonce"], 32)), 32)
+        self.assertIsNotNone(self.store.record)
         self.assertNotIn(TOKEN, repr(self.store.record))
 
     async def test_signed_alternate_spki_uses_original_der_on_verified_socket(self):
@@ -268,6 +265,27 @@ class LocalClientTest(unittest.IsolatedAsyncioTestCase):
             await client.pair(self.envelope(origin), self.store)
         self.assertEqual(len(self.received), 1)
 
+    async def test_403_with_malformed_problem_is_uncertain(self):
+        kind = "/problems/invalid_pairing_grant"
+        title = "Invalid pairing grant"
+        for problem in (
+            {"type": kind, "title": title, "status": 503},
+            {"type": kind, "status": 403},
+            {"type": kind, "title": "Wrong title", "status": 403},
+            {"type": kind, "title": title, "status": 403, "detail": "unexpected"},
+        ):
+            with self.subTest(problem=problem):
+                self.received.clear()
+
+                async def handler(reader, writer, problem=problem):
+                    await self.exchange(reader, writer, 403, raw_payload=client._encode(problem))
+
+                origin = await self.serve(handler)
+                with self.assertRaises(client.PairingUncertain):
+                    await client.pair(self.envelope(origin), self.store)
+                self.assertEqual(len(self.received), 1)
+                self.assertIsNone(self.store.record)
+
     async def test_pre_send_failure_is_unavailable_not_uncertain(self):
         with (
             patch.object(client, "open_pinned", side_effect=ConnectionError) as dial,
@@ -276,56 +294,53 @@ class LocalClientTest(unittest.IsolatedAsyncioTestCase):
             await client.pair(self.envelope("https://engine.invalid"), self.store)
         self.assertEqual(dial.await_count, 1)
 
-    async def test_403_after_lost_receipt_is_still_uncertain(self):
-        async def handler(reader, writer):
-            await self.exchange(reader, writer, 403 if self.received else None)
-
-        origin = await self.serve(handler)
-        with self.assertRaises(client.PairingUncertain):
-            await client.pair(self.envelope(origin), self.store)
-        self.assertEqual(len(self.received), 2)
-        self.assertEqual(self.received[0], self.received[1])
-
-    async def test_429_and_503_recover_under_same_window(self):
-        for status in (429, 503):
-            with self.subTest(status=status):
-                self.received.clear()
-                async def handler(reader, writer, retry_status=status):
-                    await self.exchange(reader, writer, 201 if self.received else retry_status)
-
-                origin = await self.serve(handler)
-                with patch.object(asyncio, "sleep", autospec=True) as delay:
-                    self.assertEqual(await client.pair(self.envelope(origin), self.store), "opaque-fixture-handle")
-                delay.assert_awaited_once_with(1)
-                self.assertEqual(len(self.received), 2)
-                self.assertEqual(self.received[0], self.received[1])
-
-    async def test_retry_after_crossing_window_never_sends_again(self):
-        async def handler(reader, writer):
-            await self.exchange(reader, writer, 503, retry_after=60)
-
-        origin = await self.serve(handler)
-        with patch.object(asyncio, "sleep", autospec=True) as delay, self.assertRaises(client.PairingUncertain):
-            await client.pair(self.envelope(origin), self.store)
-        delay.assert_not_awaited()
-        self.assertEqual(len(self.received), 1)
-
-    async def test_tls_identity_loss_after_possible_commit_is_uncertain(self):
+    async def test_transport_loss_after_request_is_uncertain_without_replay(self):
         async def handler(reader, writer):
             await self.exchange(reader, writer, None)
 
         origin = await self.serve(handler)
-        actual = client.open_pinned
-
-        async def dial(*args):
-            if self.received:
-                raise client.IdentityMismatch
-            return await actual(*args)
-
-        with patch.object(client, "open_pinned", side_effect=dial) as attempts, self.assertRaises(client.PairingUncertain):
+        with self.assertRaises(client.PairingUncertain) as failure:
             await client.pair(self.envelope(origin), self.store)
-        self.assertEqual(attempts.await_count, 2)
+        self.assert_redacted(failure.exception)
         self.assertEqual(len(self.received), 1)
+        self.assertIsNone(self.store.record)
+
+    async def test_429_and_503_with_retry_after_never_replay(self):
+        for status in (429, 503):
+            with self.subTest(status=status):
+                self.received.clear()
+
+                async def handler(reader, writer, response_status=status):
+                    await self.exchange(reader, writer, response_status)
+
+                origin = await self.serve(handler)
+                with patch.object(asyncio, "sleep", autospec=True) as delay, self.assertRaises(client.PairingUncertain):
+                    await client.pair(self.envelope(origin), self.store)
+                delay.assert_not_awaited()
+                self.assertEqual(len(self.received), 1)
+                self.assertIsNone(self.store.record)
+
+    async def test_cancellation_after_request_closes_stream_without_replay(self):
+        received = asyncio.Event()
+        closed = asyncio.Event()
+
+        async def handler(reader, writer):
+            await self.exchange(reader, writer, None)
+            received.set()
+            self.assertEqual(await reader.read(1), b"")
+            closed.set()
+
+        origin = await self.serve(handler)
+        task = asyncio.create_task(client.pair(self.envelope(origin), self.store))
+        try:
+            await asyncio.wait_for(received.wait(), 2)
+        finally:
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        await asyncio.wait_for(closed.wait(), 2)
+        self.assertEqual(len(self.received), 1)
+        self.assertIsNone(self.store.record)
 
     async def test_storage_failure_never_returns_handle_or_replays_grant(self):
         origin = await self.serve(self.exchange)
