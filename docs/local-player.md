@@ -83,8 +83,9 @@ take over `ffmpeg` could therefore:
 - read or change the key and the pairings, and so pretend to be your player;
 - pair a device of its own.
 
-Even with network control off, such a file could do anything that your user may do.
-Network control adds the key and the pairings to what it can reach.
+Even with network control off, such a file could do anything that your user may do. The
+installer's service narrows that, a player started by hand does not. Network control
+adds the key and the pairings to what it can reach.
 
 The player does not prevent this yet. So use network control only on a computer where
 you accept that risk. The installer does not offer it for this reason. This warning goes
