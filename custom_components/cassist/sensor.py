@@ -29,6 +29,7 @@ STATUSES = [
     "pair_again",
     "not_confirmed",
     "update_needed",
+    "no_answer",
     "failed_missing",
     "failed_no_permission",
     "failed_not_playable",
@@ -44,6 +45,7 @@ _ENDED = {
     Access.REMOVED: "pair_again",
     Access.NOT_CONFIRMED: "not_confirmed",
     Access.UPDATE_NEEDED: "update_needed",
+    Access.NO_ANSWER: "no_answer",
 }
 
 

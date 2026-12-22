@@ -39,6 +39,7 @@ class SensorTest(PlayerCase):
             ({"access": Access.REMOVED}, "pair_again"),
             ({"access": Access.NOT_CONFIRMED}, "not_confirmed"),
             ({"access": Access.UPDATE_NEEDED}, "update_needed"),
+            ({"access": Access.NO_ANSWER}, "no_answer"),
             ({"access": Access.WAITING}, "reconnecting"),
             ({"access": Access.CONNECTING}, "reconnecting"),
             ({"access": Access.LIVE}, "reconnecting"),

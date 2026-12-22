@@ -205,6 +205,7 @@
           "pair_again": "No access. Pair again",
           "not_confirmed": "Not connected. See Repairs",
           "update_needed": "Too old. Update Cassist on the music computer",
+          "no_answer": "No answer. Start the player, then reload Cassist",
           "failed_missing": "File is gone. Choose another",
           "failed_no_permission": "File may not be read. Change its permissions",
           "failed_not_playable": "Not a playable file. Choose another",

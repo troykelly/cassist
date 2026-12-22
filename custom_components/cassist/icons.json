@@ -14,7 +14,8 @@
           "reconnecting": "mdi:lan-disconnect",
           "pair_again": "mdi:key-alert",
           "not_confirmed": "mdi:shield-alert-outline",
-          "update_needed": "mdi:update"
+          "update_needed": "mdi:update",
+          "no_answer": "mdi:lan-disconnect"
         }
       }
     }
