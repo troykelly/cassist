@@ -134,7 +134,9 @@ memory of the player.
 
 Until the helpers can reach neither the state directory nor the private socket, the owner
 must be told to turn this on only with files from trusted sources, and the installer must
-not offer it. After a suspicion, only a new key helps, and every client must drop the old
+not offer it. Indirect ways count too: a helper that is shut out of both could still ask
+the user's systemd or D-Bus to start a process outside its isolation (not tested), or
+change a file that this user runs later, such as the engine or a shell profile. After a suspicion, only a new key helps, and every client must drop the old
 pin: the [owner's guide](../docs/local-player.md#if-the-key-may-be-known-to-others) has
 the steps. Remove this section and the owner's warning together with the change that
 isolates the helpers.

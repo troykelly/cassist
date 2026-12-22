@@ -81,11 +81,15 @@ from.** The player keeps a private key and the list of pairings in its state fol
 take over `ffmpeg` could therefore:
 
 - read or change the key and the pairings, and so pretend to be your player;
-- pair a device of its own, or do anything else that this user may do.
+- pair a device of its own.
+
+Even with network control off, such a file could do anything that your user may do.
+Network control adds the key and the pairings to what it can reach.
 
 The player does not prevent this yet. So use network control only on a computer where you
 accept that risk. The installer does not offer it for this reason. This warning goes away
-once `ffmpeg` and `aplay` can reach neither the state folder nor the player's commands.
+once `ffmpeg` and `aplay` can reach neither the state folder nor the player's commands,
+directly or through another program of your user.
 If you suspect such a file, [make a new key](#if-the-key-may-be-known-to-others).
 
 To turn network control on, make a private folder once, and add two options to the
@@ -286,14 +290,17 @@ copied the state folder:
    ```
 
    If `cassist-state-old` already exists, use another unused name.
-3. Start the player. It makes a new key, and no device is paired.
-4. On each device, remove the player first, then pair it as a new one. This matters:
+3. Could such a file have left a program behind that still runs as your user? It could
+   read the new key too. If you cannot rule that out, leave network control off and stop
+   here.
+4. Start the player. It makes a new key, and no device is paired.
+5. On each device, remove the player first, then pair it as a new one. This matters:
    until you remove it, the device still trusts the old key. In Home Assistant, check your
    automations and dashboards afterwards.
 
-Never use the old folder again. These steps only replace the key and the pairings. They do
-not undo anything else that such a file did as your user. A program that it left behind
-could read the new key too. If you cannot rule that out, leave network control off.
+Never use the old folder or a backup of it again: they hold the old key. These steps only
+replace the key and the pairings. They do not undo anything else that such a file did as
+your user.
 
 ### Different versions
 
@@ -482,10 +489,11 @@ and the device is not measured, so `presentation` is `unknown`. No timing or
 synchronisation accuracy is claimed. Synchronised listening remains the job of
 the [broadcast architecture](architecture.md).
 
-**`ffmpeg` and `aplay` are external programs.** The owner supplies both paths.
-The engine gains no codec or ALSA dependency, and neither program is bundled or
-distributed. Decoder faults stay in a separate process. The cost is extra
-processes, and the installed `ffmpeg` must include decoders for the codecs above.
+**`ffmpeg` and `aplay` are external programs.** The owner supplies both paths. The
+engine gains no codec or ALSA dependency, and neither program is bundled or distributed.
+Decoder faults stay in a separate process, but that process has the rights of the same
+user, so it is [no protection](#pairing-devices) against a hostile file. The cost is
+extra processes, and the installed `ffmpeg` must include decoders for the codecs above.
 
 **The folder queue is private to this player.** The [v1 API](../api/v1/README.md)
 has no autonomous queue advance. That rule is unchanged: it governs sessions that
