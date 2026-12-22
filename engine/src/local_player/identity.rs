@@ -144,8 +144,10 @@ fn step<T>(step: Step, mut call: impl FnMut() -> nix::Result<T>) -> nix::Result<
 pub(super) struct Identity {
     pub(super) leaf: CertificateDer<'static>,
     key: Zeroizing<Vec<u8>>,
-    /// Made just now, as nothing here showed an earlier one. Tell the owner: a
-    /// disk that is not mounted can leave an empty directory in its place.
+    /// The key is new, as nothing here showed an earlier one. Tell the owner: a
+    /// disk that is not mounted can leave an empty directory in its place. Also
+    /// set if the key is there without a certificate or any pairing: the start
+    /// that made it may have failed before it could tell.
     pub(super) created: bool,
     /// The certificate should have been renewed, but that failed. It is still
     /// valid, and the next start tries again.
@@ -206,7 +208,7 @@ impl Folder {
     pub(super) fn load(&self, address: IpAddr, now: u64) -> Result<Identity, Error> {
         let now = i64::try_from(now).map_err(|_| Error::Clock)?;
         let stored = self.read(KEY)?;
-        let created = stored.is_none();
+        let made = stored.is_none();
         let key = match stored {
             Some(bytes) => {
                 let key = Key::parse(bytes)?;
@@ -226,7 +228,9 @@ impl Folder {
             }
         };
 
-        let current = self.read(CERTIFICATE)?.and_then(|der| {
+        let certificate = self.read(CERTIFICATE)?;
+        let created = made || (certificate.is_none() && !self.has_pairings()?);
+        let current = certificate.and_then(|der| {
             let until = usable_until(&der, &key, address, now)?;
             Some((der, until))
         });

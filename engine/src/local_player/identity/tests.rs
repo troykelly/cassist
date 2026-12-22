@@ -192,6 +192,28 @@ fn makes_one_private_key_and_certificate_and_keeps_them() {
 }
 
 #[test]
+fn a_new_key_is_reported_again_if_its_first_start_failed() {
+    let steps = steps();
+    let written = steps.iter().rposition(|&s| s == Step::WriteTemporary);
+    let state = Synthetic::new();
+    // The key is there, but the disk is full for the certificate.
+    fault::start(Some((written.unwrap(), Fault::Fail(Errno::ENOSPC))));
+    let failed = state.start(NOW);
+    fault::finish();
+    assert_eq!(failed.unwrap_err(), Error::NoSpace);
+    let key = state.key().unwrap();
+    let second = state.start(NOW).unwrap();
+    assert!(second.created);
+    assert_eq!(second.key().secret_der(), key);
+    assert!(!state.start(NOW).unwrap().created);
+
+    // Pairings show that the key was in use.
+    state.pair();
+    fs::remove_file(state.path("identity/certificate.der")).unwrap();
+    assert!(!state.start(NOW).unwrap().created);
+}
+
+#[test]
 fn every_player_makes_its_own_key() {
     let [first, second] = [(); 2].map(|()| Synthetic::new().start(NOW).unwrap());
     assert_ne!(first.key(), second.key());
@@ -366,6 +388,7 @@ fn only_the_owner_of_the_state_directory_sets_its_mode() {
     let state = Synthetic::seeded();
     state.mode("", 0o500);
     state.fails(Error::UnsafeDirectory);
+    state.mode("", 0o700); // Or it could not be removed.
 }
 
 /// A crash can leave this behind if the umask removes bits of the owner.
@@ -389,6 +412,7 @@ fn completes_a_folder_that_lacks_bits_of_its_owner() {
         state.fails(Error::UnsafeDirectory);
         let found = fs::symlink_metadata(state.path(name)).unwrap();
         assert_eq!(found.mode() & 0o7777, 0o600, "{name}");
+        state.mode(name, 0o700); // Or it could not be removed.
     }
 }
 
