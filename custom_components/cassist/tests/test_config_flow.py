@@ -388,7 +388,11 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
             (client.ProtocolFailure(), "update_needed"), (IdentityMismatch(), "pairing_uncertain"),
             (StorageFailed(), "pairing_uncertain"), (RuntimeError("synthetic"), "pairing_uncertain"),
         ):
-            with self.subTest(error=error), patch.object(config_flow, "open_link", side_effect=error):
+            expected = self.assertLogs if type(error) is RuntimeError else self.assertNoLogs
+            with (
+                self.subTest(error=error), patch.object(config_flow, "open_link", side_effect=error),
+                expected(config_flow._LOGGER, "ERROR"),
+            ):
                 self.assert_abort(await self.pair(), reason)
                 self.assertEqual(self.disk()["pairings"], {})
         self.assertEqual(self.issues.leftover.call_count, 4)
@@ -633,6 +637,85 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         await self.file.tidy({entry.data[CONF_PAIRING]})
         self.assertEqual(self.disk()["pairings"].keys(), {entry.data[CONF_PAIRING]})
         self.assertEqual(len(self.disk()["attempts"]), 1)  # of the closed window
+
+    async def other_player(self):
+        entry = ConfigEntry(
+            data={CONF_PAIRING: await self.file.save(self.engine.credentials())}, domain=DOMAIN, title="Other",
+            discovery_keys=MappingProxyType({}), minor_version=1, options={}, source=SOURCE_USER,
+            subentries_data=None, unique_id="Z" * 42 + "U", version=1,
+        )
+        await self.hass.config_entries.async_add(entry)
+        return entry
+
+    async def test_windows_of_other_players_stay_open(self):
+        entry = await self.added()
+        other, adding = await self.start(await self.other_player()), await self.start()
+        same = await self.start(entry)
+        self.assert_abort(await self.pair(entry), "reconfigure_successful")
+        self.assertEqual(
+            {flow["flow_id"] for flow in self.flows.async_progress()}, {other["flow_id"], adding["flow_id"]},
+        )
+        self.assertNotIn(same["flow_id"], self.flows._progress)
+        self.issues.leftover.assert_not_called()
+
+    def after_adopt(self, action):
+        """Do something at the one moment between the last write and the change."""
+        adopt = PairingFile.adopt
+
+        async def adopting(file, *args):
+            await adopt(file, *args)
+            await action()
+
+        return patch.object(PairingFile, "adopt", adopting)
+
+    async def test_window_closed_during_the_last_write(self):
+        entry = await self.added()
+        old = entry.data[CONF_PAIRING]
+        flow = await self.start(entry)
+
+        async def close():
+            self.flows.async_abort(flow["flow_id"])
+
+        with self.after_adopt(close), self.assertRaises(UnknownFlow):
+            await self.submit(flow)
+        await self.hass.async_block_till_done()
+        self.assertEqual((entry.data[CONF_PAIRING], self.disk()["pairings"].keys()), (old, {old}))
+        self.assert_leftover(TITLE)
+        self.assertEqual(len(self.setups), 1)
+
+    async def test_entry_removed_during_the_last_write(self):
+        entry = await self.added()
+
+        async def remove():
+            await self.hass.config_entries.async_remove(entry.entry_id)
+
+        with self.after_adopt(remove):
+            self.assert_abort(await self.pair(entry), "pairing_uncertain")
+        self.assertEqual((self.disk()["pairings"], self.flows.async_progress()), ({}, []))
+        self.assert_leftover()
+
+    async def test_request_cancelled_during_the_last_write_can_be_repeated(self):
+        entry = await self.added()
+        self.engine.upgrade = "503"
+        flow = await self.start(entry)
+        self.assert_form(await self.submit(flow), "connect", {})
+        self.engine.upgrade = "accept"
+        reached = asyncio.Event()
+
+        async def hang():
+            reached.set()
+            await asyncio.Event().wait()
+
+        with self.after_adopt(hang):
+            request = asyncio.create_task(self.flows.async_configure(flow["flow_id"], {}))
+            await reached.wait()
+            request.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await request
+        self.assert_abort(await self.flows.async_configure(flow["flow_id"], {}), "reconfigure_successful")
+        await self.hass.async_block_till_done()
+        self.assertIsNotNone(await self.file.pairing(entry.data[CONF_PAIRING]))
+        self.issues.leftover.assert_not_called()
 
     async def test_token_follows_the_one_the_entry_has_at_the_end(self):
         entry = await self.added()
