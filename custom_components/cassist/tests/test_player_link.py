@@ -700,6 +700,31 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
         await self.events.until(lambda: self.events.losses)
         self.assertEqual(len(self.events.snapshots), module._MAX_UNASKED)
 
+    async def test_a_flood_of_late_replies_ends(self):
+        link = await self.link()
+        await link.command(Command("pause"))
+        late = {"type": "error", "id": link._first_id, "code": "cancelled"}
+        for _ in range(module._MAX_UNASKED):
+            await self.engine.send_raw(late)
+        self.assertEqual(await link.command(Command("next")), ACCEPTED)
+        self.assertEqual(self.events.losses, 0)
+        await self.engine.send_raw(late)
+        await self.events.until(lambda: self.events.losses)
+
+    async def test_more_bytes_do_not_extend_the_deadline(self):
+        with patch.object(module, "REQUEST_SECONDS", 0.3):
+            await self.link()
+            connection = self.engine._connection()
+            started = time.monotonic()
+            # A frame of 100 bytes that arrives byte by byte, for up to 2 s.
+            for byte in b"\x81\x64" + b"x" * 98:
+                if self.events.losses:
+                    break
+                connection.writer.write(bytes([byte]))
+                await asyncio.sleep(0.02)
+            self.assertEqual(self.events.losses, 1)
+            self.assertLess(time.monotonic() - started, 1.5)
+
     async def test_replies_to_requests_are_not_counted(self):
         link = await self.link()
         for _ in range(module._MAX_UNASKED * 2):
