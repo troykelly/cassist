@@ -10,25 +10,58 @@ use super::{
         Refusal,
     },
     watch::{self, Changes},
-    Entry,
+    Entry, Linked,
 };
+use crate::lan_service::ws::LocalPlayer;
 use crate::local_player::remote::{
     self, FolderList, Handed, LibraryError, RemoteChanges, RemotePlayer, RemoteState,
 };
-use tokio::sync::oneshot;
+use tokio::{runtime::Handle, sync::oneshot};
 
 #[cfg(test)]
 mod tests;
 
-impl Player for RemotePlayer {
+/// The player with the runtime of its own process side. Tasks that wait for an
+/// answer run there, because the runtime of the local service can end before.
+struct Connected {
+    player: RemotePlayer,
+    runtime: Handle,
+}
+
+/// What connects the local service to the player. It remembers the commands that the
+/// player has not answered, so it must outlive the service: make one with the player,
+/// and lend it to every service that is started in this process. With a second one, a
+/// controller's next command could be taken too early.
+///
+/// The service cannot make one, since it never sees a `RemotePlayer`. This is not
+/// `Clone`, so that its owner does not take a copy for a new one either.
+pub(crate) struct PlayerLink(Linked);
+
+impl PlayerLink {
+    /// `runtime` must run for as long as the player.
+    pub(crate) fn new(player: RemotePlayer, runtime: Handle) -> Self {
+        Self(Linked::new(Connected { player, runtime }))
+    }
+
+    pub(in crate::lan_service) fn lend(&self) -> LocalPlayer {
+        LocalPlayer::On(Some(self.0.clone()))
+    }
+
+    #[cfg(test)]
+    pub(in crate::lan_service) fn linked(&self) -> &Linked {
+        &self.0
+    }
+}
+
+impl Player for Connected {
     fn root(&self) -> Entry {
         Entry::Player(remote::Entry::root())
     }
 
     fn browse(&self, folder: &Entry, call: Call) -> Browsing {
-        let (player, folder) = (self.clone(), own(folder));
+        let (player, folder) = (self.player.clone(), own(folder));
         Box::pin(async move {
-            match RemotePlayer::browse(&player, &folder, call).await {
+            match player.browse(&folder, call).await {
                 Ok(list) => Ok(Box::new(list) as Box<dyn Listing>),
                 Err(error) => Err(browse_code(error)),
             }
@@ -36,12 +69,15 @@ impl Player for RemotePlayer {
     }
 
     fn prepare(&self, entry: &Entry, call: Call) -> Preparing {
-        let (player, entry) = (self.clone(), own(entry));
+        let (player, entry) = (self.player.clone(), own(entry));
+        let runtime = self.runtime.clone();
         Box::pin(async move {
-            match RemotePlayer::prepare(&player, &entry, call).await {
-                Ok(prepared) => {
-                    Ok(Box::new(Prepared { player, prepared }) as Box<dyn flight::Prepared>)
-                }
+            match player.prepare(&entry, call).await {
+                Ok(prepared) => Ok(Box::new(Prepared {
+                    player,
+                    runtime,
+                    prepared,
+                }) as Box<dyn flight::Prepared>),
                 Err(error) => Err(play_refusal(error)),
             }
         })
@@ -62,15 +98,15 @@ impl Player for RemotePlayer {
                 instance,
             },
         };
-        given(RemotePlayer::hand_over(self, command), call)
+        given(&self.runtime, self.player.hand_over(command), call)
     }
 
     fn snapshot(&self) -> Option<watch::Snapshot> {
-        RemotePlayer::snapshot(self).ok().map(shown)
+        self.player.snapshot().ok().map(shown)
     }
 
     fn changes(&self) -> Option<Box<dyn Changes>> {
-        let changes = RemotePlayer::changes(self).ok()?;
+        let changes = self.player.changes().ok()?;
         Some(Box::new(changes))
     }
 }
@@ -174,6 +210,7 @@ impl Listing for FolderList {
 
 struct Prepared {
     player: RemotePlayer,
+    runtime: Handle,
     prepared: remote::Prepared<Call>,
 }
 
@@ -181,24 +218,26 @@ impl flight::Prepared for Prepared {
     /// If the player refuses, it closes the file on a thread of its own.
     fn play(self: Box<Self>, call: Call) -> (Handover, Option<Call>) {
         let (result, kept) = self.player.play(self.prepared);
-        (given(result, call), Some(kept))
+        (given(&self.runtime, result, call), Some(kept))
     }
 }
 
 /// The connection may stop waiting long before the player answers. The `Call`
 /// must stay until then, or the next command could overtake this one. So a task
-/// of its own has it, and keeps nothing else of the service alive.
+/// of its own has it, and keeps nothing else of the service alive. It runs on the
+/// player's runtime, so it also outlives the service.
 ///
-/// The authority is locked. Starting a task does not wait, and cannot fail inside
-/// the runtime that polls the connection.
-fn given(result: Result<Handed, remote::NotTaken>, call: Call) -> Handover {
+/// The authority is locked. Starting a task does not wait. If the runtime has
+/// ended, so has the player: the task is dropped at once, and with it the `Call`,
+/// which may be done under this lock.
+fn given(runtime: &Handle, result: Result<Handed, remote::NotTaken>, call: Call) -> Handover {
     let mut handed = match result {
         Ok(handed) => handed,
         Err(remote::NotTaken::Full) => return Err((flight::NotTaken::Full, call)),
         Err(remote::NotTaken::Gone) => return Err((flight::NotTaken::Gone, call)),
     };
     let (tell, told) = oneshot::channel();
-    tokio::spawn(async move {
+    runtime.spawn(async move {
         let result = outcome(handed.finished().await);
         // First, because the client may send its next command after the reply.
         drop(call);

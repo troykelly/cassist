@@ -52,7 +52,12 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
 
-const MAX_CONNECTIONS: usize = 8;
+/// Requests that are not an app socket, or not yet. Each ends within
+/// `CONNECTION_DEADLINE`.
+const SHORT_CONNECTIONS: usize = 8;
+/// App sockets can stay for days. They must not use up the places that a pairing
+/// needs, so they come on top.
+const MAX_CONNECTIONS: usize = ws::MAX_SOCKETS + SHORT_CONNECTIONS;
 const CONNECTION_DEADLINE: Duration = Duration::from_secs(5);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -201,10 +206,10 @@ impl State {
                 .transpose()?,
             library: library.map(LibraryCatalog::into_inner),
             local_wave: local_wave.map(|metadata| (instance, metadata)),
+            app: local_player.registry(),
             local_player,
             authority: Mutex::new(authority),
             output_wake,
-            app: ws::Registry::default(),
             #[cfg(target_os = "linux")]
             pairings: None,
             #[cfg(test)]

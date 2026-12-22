@@ -171,7 +171,8 @@ service stays off. Local playback does not need it.
 ## Bounds and interoperability
 
 One control thread and one current-thread reactor run off the render path. At
-most eight accepted connections can have application work concurrently, and at
+most 17 accepted connections can have application work concurrently: nine app
+sockets, and eight shorter ones, so that sockets never keep a pairing out. At
 most 32 accept attempts are made in any rolling second. Excess demand waits in the bounded
 OS listen backlog; transport errors/timeouts are possible without an HTTP
 reply. There is no unbounded application accept queue. A five-second monotonic
@@ -192,7 +193,7 @@ classification is in `src/lan_service/accept.rs`. Unknown OS errors are treated
 as belonging to one connection.
 
 The limits are shared by all peers, not kept per peer. One host can still delay
-others by using all 32 attempts each second or by holding all eight connections
+others by using all 32 attempts each second or by holding all free connections
 until their deadlines. While a resource shortage or an unrecognised error lasts,
 the service stays alive but may accept nobody; the owner is not notified.
 
@@ -204,7 +205,7 @@ The parser limits a header to 8 KiB, 32 fields, and a 1 KiB target. It requires
 CRLF, origin-form target, exactly one matching Host, and unambiguous lengths.
 The implemented pairing request is closed UTF-8 JSON, limited to 4 KiB. Two
 bounded wiped byte buffers can coexist briefly when a pairing body starts in the
-header buffer (12 KiB per connection or 96 KiB over eight, excluding worker,
+header buffer (12 KiB per connection or 204 KiB over 17, excluding worker,
 request structs, TLS and OS buffers). Responses are fixed small JSON or closed
 RFC 9457 problems, never cached, and never echo input. Unimplemented paths do
 not parse or commit control writes. The capabilities response has no visible
@@ -242,8 +243,15 @@ await or start detached work. WSS duplicate keys (including cross-transport
 reuse) never replay a receipt. If an accepted edit loses its receipt to an
 expiry, revocation, disconnect or backpressure, treat the outcome as unknown.
 
-Two sockets globally and one per controller can be upgraded, with one active
-request per socket. No requests wait for capacity. Sockets without active
+Nine sockets globally and one per controller can be upgraded, with one active
+request per socket. That is enough for four player devices that each pair again,
+which makes each a new controller while its old one can still be connected, and one
+more. At most eight sockets can have a watch, of sessions or of the player, because
+only a socket with a watch may stay silent. So a silent client cannot hold the last
+place for more than a minute. This limit of the service is below the 64 watches of the
+protocol. A further `session.watch` or `localplayer.watch` gets `rate_limited`. A
+controller whose watch ends keeps its seat for 5 seconds. Sockets start no threads. With the player extension, nine take at most
+4.5 MiB for payloads, without TLS and kernel buffers. No requests wait for capacity. Sockets without active
 watches close after 60 seconds without application traffic. This is not a reconnect trigger: clients
 must not add background reconnects, polling, or keepalive workarounds. The only
 exception is for a client that negotiated `Cassist-Local-Player: 1` and had a live
@@ -281,10 +289,12 @@ TLS record storage or kernel socket buffers.
 ### Player controllers
 
 Internal, and not negotiated yet. The engine keeps opaque identifiers for each
-player controller in memory: at most 4,096 and 2 MiB of names for each of four
-controllers. They survive a reconnect, and end with a revocation, an expiry, a
-changed binding or this process. At a limit the longest unused goes first. A
-controller with a connection never loses its identifiers to another one.
+player controller in memory: at most 4,096 and 2 MiB of names for each of nine
+controllers, and 12 MiB for all, with an allowance of 400 bytes for each identifier.
+Four controllers with full tables need about that much. If it is not enough,
+controllers without a connection lose theirs first. Then the longest unused go, but no
+controller goes below 1 MiB this way, and the longest folder list needs less. They survive a reconnect, and end with a revocation, an expiry, a
+changed binding or this process. At a limit the longest unused goes first.
 
 A socket whose upgrade offers exactly `Cassist-Local-Player: 1` gets TCP keepalive:
 a probe after 15 seconds without traffic, then every 5 seconds, and a failure
