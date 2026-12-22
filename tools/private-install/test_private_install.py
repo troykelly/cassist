@@ -14,6 +14,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -37,13 +38,13 @@ pid=$(cat "$S/pid")
 case $verb in
   is-system-running) cat "$S/manager" ;;
   daemon-reload) rm -f "$S/loaded"; if [ -e "$unit" ]; then cp "$unit" "$S/loaded"; fi ;;
-  enable) [ -e "$unit" ] && : > "$S/enabled" && mkdir -p "$wants" && ln -sf "$unit" "$wants/cassist-player.service" ;;
+  enable) [ -e "$unit" ] && mkdir -p "$wants" && ln -sf "$unit" "$wants/cassist-player.service" ;;
   disable)
     [ -e "$unit" ] || { echo "unit file does not exist" >&2; exit 1; }
-    rm -f "$S/enabled" "$wants/cassist-player.service"; [ -e "$S/stuck" ] || rm -f "$S/active" ;;
+    rm -f "$wants/cassist-player.service"; [ -e "$S/stuck" ] || rm -f "$S/active" ;;
   stop) [ -e "$S/stuck" ] || rm -f "$S/active" ;;
   reset-failed) ;;
-  is-enabled) [ -e "$S/enabled" ] ;;
+  is-enabled) [ -L "$wants/cassist-player.service" ] ;;
   restart)
     [ -e "$S/loaded" ] || exit 5
     echo $((pid + 1)) > "$S/pid"
@@ -63,6 +64,7 @@ case $verb in
       fi
       exit
     fi
+    echo "DropInPaths=$(cat "$S/drop-ins" 2>/dev/null)"
     if [ -e "$S/cgroup" ]; then echo ControlGroup=/unit; else echo ControlGroup=; fi
     if [ -e "$S/fragment" ]; then echo LoadState=loaded; echo "FragmentPath=$(cat "$S/fragment")"
     elif [ -e "$S/loaded" ]; then echo LoadState=loaded; echo "FragmentPath=$unit"
@@ -75,6 +77,9 @@ case $verb in
     then echo NeedDaemonReload=yes; else echo NeedDaemonReload=no; fi ;;
   *) echo "unexpected $verb" >&2; exit 64 ;;
 esac''',
+    'systemd-run': r'''
+for word; do printf '%s\0' "$word"; done >> "$S/rehearsal"
+exit "$(cat "$S/rehearsal-exit" 2>/dev/null || echo 0)"''',
     'busctl': 'cat "$S/unit-path"',
     'cargo': r'''
 if [ "$1" = --version ]; then echo "cargo 1.2.3 (stub)"; exit; fi
@@ -128,6 +133,8 @@ class PrivateInstallTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         """Commit a synthetic checkout once; each test copies the whole world."""
+        if not (sys.platform == 'linux' and hasattr(os, 'pidfd_open') and Path('/proc/self/environ').exists()):
+            raise unittest.SkipTest('the private installer and its tests need Linux with pidfd and /proc')
         temporary = tempfile.TemporaryDirectory(prefix='cassist-private-install-')
         cls.addClassCleanup(temporary.cleanup)
         cls.top = Path(temporary.name)
@@ -144,6 +151,7 @@ class PrivateInstallTest(unittest.TestCase):
         cls.data = cls.home / '.local/share'
         cls.root = cls.data / 'cassist-private-player'
         cls.unit = cls.home / '.config/systemd/user' / UNIT
+        cls.link = cls.unit.parent / 'default.target.wants' / UNIT
         cls.env = {'HOME': str(cls.home), 'PATH': str(cls.stubs), 'XDG_RUNTIME_DIR': str(cls.world / 'run'),
                    'XDG_CONFIG_HOME': str(cls.home / '.config'), 'RUSTFLAGS': '--bad', 'GIT_DIR': '/nonexistent'}
         for tool in TOOLS:
@@ -155,6 +163,7 @@ class PrivateInstallTest(unittest.TestCase):
             path.chmod(0o755)
         for name, text in {'pid': '100', 'manager': 'running', 'linger': 'yes', 'rust': '1.2.3',
                            'machine-id': 'synthetic-machine', 'mountinfo': '1 0 0:1 / / rw - synthetic none rw',
+                           'meminfo': 'MemAvailable: 8000000 kB\nSwapFree: 0 kB',
                            'unit-path': json.dumps({'type': 'as', 'data': ['/etc/systemd/user', str(cls.unit.parent)]}),
                            }.items():
             (cls.state / name).write_text(text + '\n')
@@ -225,6 +234,7 @@ class PrivateInstallTest(unittest.TestCase):
 
     def setUp(self):
         self.load_world('fresh')
+        self.children = {}
         self.addCleanup(self.end_processes)
 
     def installer(self, at=None, action=None, **options):
@@ -238,6 +248,7 @@ class PrivateInstallTest(unittest.TestCase):
         tool.build_seconds = LIMIT * 2
         tool.cgroups, tool.cargo_config = self.state / 'cgroup', self.state / 'cargo-config'
         tool.machine_id, tool.mountinfo = self.state / 'machine-id', self.state / 'mountinfo'
+        tool.meminfo, tool.build_disk = self.state / 'meminfo', 0  # Ignore this machine's own room.
         tool.output, tool.steps = [], []
 
         def step(name):
@@ -287,13 +298,13 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertEqual(self.unit.read_text(),
                          unit_text(self.root / 'current/cassist-engine', state['active']))
         self.assertEqual((self.state / 'loaded').read_text(), self.unit.read_text())
-        self.assertTrue((self.state / 'active').exists() and (self.state / 'enabled').exists())
+        self.assertTrue((self.state / 'active').exists() and self.link.is_symlink())
         self.assertTrue(self.installer().status())
         self.assert_music()
 
     def assert_removed(self):
         self.assertFalse(self.root.exists() or self.unit.exists())
-        self.assertFalse((self.state / 'active').exists() or (self.state / 'enabled').exists())
+        self.assertFalse((self.state / 'active').exists() or self.link.is_symlink())
         self.assertEqual([path for path in self.tree() if 'cassist' in path], [])
         self.assert_music()
 
@@ -396,7 +407,7 @@ class PrivateInstallTest(unittest.TestCase):
         with self.assertRaisesRegex(Failed, 'no earlier version'):
             self.install()
         self.assertFalse(self.unit.exists() or (self.root / 'current').is_symlink())
-        self.assertFalse((self.state / 'active').exists() or (self.state / 'enabled').exists())
+        self.assertFalse((self.state / 'active').exists() or self.link.is_symlink())
         self.use('one')
         self.install()
         self.assert_running('one')
@@ -649,7 +660,6 @@ class PrivateInstallTest(unittest.TestCase):
         (self.state / 'loaded').unlink()
         self.installer().uninstall()
         self.assertFalse(link.is_symlink())
-        (self.state / 'enabled').unlink()  # The stub's own note; the link is what counts.
         self.assert_removed()
         link.symlink_to(self.unit)  # Left alone after everything else has gone.
         self.installer().uninstall()
@@ -718,7 +728,7 @@ class PrivateInstallTest(unittest.TestCase):
         for pattern, settings in (('cannot be read', {'library': str(plain)}), ('cannot be read', {'library': ''}),
                                   ('overlaps', {'library': str(self.home)}), ('overlaps', {'library': '/'}),
                                   ('could not be opened', {'device': 'missing'}), ('device name', {'device': '-x'}),
-                                  ('could not be opened', {'device': 'busy'}), ('raw audio', {'device': 'hw'}),
+                                  ('raw audio', {'device': 'hw'}),
                                   ('raw audio', {'device': 'hw:0,0'}), ('cannot be run', {'ffmpeg': str(plain)}),
                                   ('cannot be run', {'aplay': '/nonexistent/aplay'})):
             with self.subTest(settings):
@@ -742,12 +752,25 @@ class PrivateInstallTest(unittest.TestCase):
         self.assert_running('one')
         self.refuse('no earlier version', lambda: self.installer().rollback())
 
-    def test_upgrade_accepts_a_device_held_by_our_own_player(self):
-        self.install(device='default')
+    def test_a_device_in_use_is_not_waited_for(self):
+        self.install()
         aplay = self.stubs / 'aplay'
-        aplay.write_text('#!/bin/sh\necho "Device or resource busy" >&2\nexit 1\n')
-        self.upgrade_to('two')
+        # Like the real one, it waits for the device unless told not to.
+        aplay.write_text('#!/bin/sh\ncase "$*" in *--nonblock*) echo "Device or resource busy" >&2; exit 1 ;; esac\n'
+                         'exec sleep 60\n')
+        self.assertIn('in use, so it was not tested', '\n'.join(self.install(device='plughw:0').output))
+        self.assertIn('in use, so it was not tested', '\n'.join(self.upgrade_to('two').output))
         self.assert_running('two', 'one')
+
+    def test_an_unplugged_device_does_not_block_going_back(self):
+        self.stopped_during_upgrade()
+        aplay = self.stubs / 'aplay'
+        aplay.write_text('#!/bin/sh\necho "No such device" >&2\nexit 1\n')
+        self.installer().rollback()  # Undoes the interrupted upgrade.
+        self.assert_running('two', 'one')
+        self.installer().rollback()
+        self.assert_running('one', 'two')
+        self.refuse('could not be opened', lambda: self.installer().upgrade())
 
     def test_files_from_someone_else_are_refused(self):
         self.unit.parent.mkdir(parents=True)
@@ -813,14 +836,86 @@ class PrivateInstallTest(unittest.TestCase):
         self.install()
         self.upgrade_to('two')
         for name, call in self.commands(env=env).items():
-            with self.subTest(name):
-                self.refuse('XDG_CONFIG_HOME used to install', call)
+            if name != 'uninstall':
+                with self.subTest(name):
+                    self.refuse('XDG_CONFIG_HOME used to install', call)
         self.assert_running('two', 'one')
         (self.state / 'unit-path').write_text('not JSON')
-        self.refuse('did not say', lambda: self.installer().uninstall())
-        (self.state / 'unit-path').write_text(json.dumps({'data': [str(self.unit.parent)]}))
+        self.refuse('did not say', self.install)
+        self.installer(env=env).uninstall()  # The record says where the service is.
+        self.assert_removed()
+        self.assertFalse((self.world / 'other config').exists())
+
+    def test_uninstall_works_when_systemd_looks_elsewhere(self):
+        self.install()
+        self.save_world('installed')
+        for answer in ('not JSON', '{"data": ["/elsewhere"]}'):
+            for loaded in (True, False):
+                self.load_world('installed')
+                (self.state / 'unit-path').write_text(answer)
+                if not loaded:  # systemd has forgotten the service; its files remain.
+                    (self.state / 'loaded').unlink()
+                    (self.state / 'active').unlink()
+                with self.subTest(answer=answer, loaded=loaded):
+                    self.installer().uninstall()
+                    self.assert_removed()
+
+    def test_uninstall_finds_a_moved_service_file(self):
+        self.install()
+        moved = self.world / 'moved'
+        (self.home / '.config').rename(moved)
+        (self.state / 'fragment').write_text(str(moved / 'systemd/user' / UNIT))
+        self.installer().uninstall()
+        self.assertEqual([path for path in moved.rglob('*') if UNIT in path.name], [])
+        self.assertFalse(self.root.exists() or (self.state / 'active').exists())
+        self.assertFalse((self.home / '.config').exists())
+        self.assert_music()
+
+    def test_uninstall_without_systemd_only_prevents_the_next_start(self):
+        self.install()
+        (self.state / 'manager').write_text('offline\n')
+        tool = self.installer()
+        with self.assertRaisesRegex(Failed, 'not finished.*not stopped.*Still there: .*run uninstall again') as caught:
+            tool.uninstall()
+        for path in (self.unit, self.root):
+            self.assertTrue(path.exists() and str(path) in str(caught.exception))
+        self.assertFalse((self.unit.parent / 'default.target.wants' / UNIT).is_symlink())
+        self.assertTrue((self.state / 'active').exists())
+        self.assertNotIn('was removed', '\n'.join(tool.output))
+        self.assertIn('An uninstall was interrupted. Run uninstall to finish it.', self.status_output())
+        (self.state / 'manager').write_text('running\n')
         self.installer().uninstall()
         self.assert_removed()
+
+    def status_output(self):
+        tool = self.installer()
+        self.assertFalse(tool.status())
+        return '\n'.join(tool.output)
+
+    def test_files_that_change_the_service_are_reported(self):
+        self.install()
+        drop_ins = self.state / 'drop-ins'
+        drop_ins.write_text('/home/x/.config/systemd/user/cassist-player.service.d/weak.conf')
+        self.assertIn('protection it describes cannot be confirmed', self.status_output())
+        repeat = '\n'.join(self.install().output)
+        self.assertIn('weak.conf', repeat)
+        self.assertNotIn('Nothing to do', repeat)
+        self.assertIn('weak.conf', '\n'.join(self.upgrade_to('two').output))
+        tool = self.installer()
+        tool.uninstall()
+        self.assertIn('Left /home/x', '\n'.join(tool.output))
+        self.install()
+        drop_ins.write_text('/usr/lib/systemd/user/service.d/10-timeout.conf')
+        tool = self.installer()
+        self.assertTrue(tool.status())  # The system's own; reported, but not a fault.
+        self.assertIn('They came with the system.', '\n'.join(tool.output))
+
+    def test_status_reports_an_edited_service_file(self):
+        self.install()
+        self.unit.write_text(self.unit.read_text().replace('ProtectSystem=strict', 'ProtectSystem=no'))
+        self.assertIn('was changed since it was installed', self.status_output())
+        self.install()
+        self.assert_running('one')
 
     def test_library_may_not_overlap_anything_that_is_removed(self):
         runtime = self.world / 'run'
@@ -844,6 +939,17 @@ class PrivateInstallTest(unittest.TestCase):
                 escaped = [str(path).replace(' ', '\\040') for path in (source, self.music)]
                 table.write_text(f'{base}2 1 0:1 {escaped[0]} {escaped[1]} rw - synthetic none rw\n')
                 self.refuse('overlaps', self.install)
+        ours = str(self.root / 'versions').replace(' ', '\\040')
+        for number, parent in ((3, 2), (3, 1)):  # Stacked on the same folder: only the last one shows.
+            table.write_text(f'{base}2 1 0:2 / {escaped[1]} rw - synthetic none rw\n'
+                             f'{number} {parent} 0:1 {ours} {escaped[1]} rw - synthetic none rw\n')
+            self.refuse('overlaps', self.install)
+        # A mount below one that was later covered is not visible either.
+        above = str(self.world).replace(' ', '\\040')
+        table.write_text(f'{base}2 1 0:2 / {escaped[1]} rw - synthetic none rw\n'
+                         f'3 1 0:3 / {above} rw - synthetic none rw\n')
+        tool = self.installer()
+        self.assertEqual(tool.visible(self.music, tool.mounts()).device, b'0:3')
         table.write_text(f'{base}2 1 0:2 / {escaped[1]} rw - synthetic none rw\n')
         self.install()
         table.write_text('')
@@ -907,12 +1013,141 @@ class PrivateInstallTest(unittest.TestCase):
                          'commit.gpgsign=false', 'commit', '--quiet', '--allow-empty', '-m', 'record')
                 if ref != 'HEAD':
                     self.git('update-ref', ref, 'HEAD')
-            for name in ('install', 'upgrade', 'rollback'):
+            for name in ('install', 'upgrade'):
                 with self.subTest(pattern=pattern, merged=merged, name=name):
                     self.refuse(pattern, self.commands()[name])
             self.assertTrue(self.installer().status())
+            self.installer().rollback()  # Already installed: no permission needed.
+            self.assert_running('one', 'two')
             self.installer().uninstall()
             self.assert_removed()
+
+    def test_recovery_and_rollback_need_no_record_or_git(self):
+        self.stopped_during_upgrade()
+        self.git('update-ref', '-d', 'refs/remotes/origin/main')
+        self.save_world('no record')
+        for name in ('install', 'upgrade'):  # The new version is refused, but the old one is repaired first.
+            self.load_world('no record')
+            with self.subTest(name):
+                self.refuse('No owner exception', self.commands()[name], untouched=False)
+                self.assert_running('two', 'one')
+        self.load_world('no record')
+        shutil.rmtree(self.checkout)
+        (self.stubs / 'git').unlink()
+        self.installer().rollback()
+        self.assert_running('two', 'one')
+        self.installer().rollback()
+        self.assert_running('one', 'two')
+        self.refuse('git was not found', lambda: self.installer().upgrade())
+
+    def test_the_owner_name_is_optional(self):
+        record = json.loads(self.exception.read_text())
+        del record['owner']
+        self.exception.write_text(json.dumps(record))
+        self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+                 'commit', '--quiet', '-am', 'record')
+        self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        self.install()
+
+    def test_only_the_commit_that_was_checked_is_built(self):
+        tool = self.installer()
+        check = tool.require_exception
+
+        def move_on(commit):
+            check(commit)
+            self.use('two')
+        tool.require_exception = move_on
+        self.install(tool)
+        self.assertEqual(self.record()['active']['commit'], self.commits['one'])
+        self.assertIn('# one', (self.root / 'current/cassist-engine').read_text())
+
+    def test_overlap_is_checked_again_just_before_starting(self):
+        table = self.state / 'mountinfo'
+        base = table.read_text()
+        tool = self.installer()
+
+        def step(name):
+            if name == 'systemctl enable':
+                ours, music = (str(path).replace(' ', '\\040') for path in (self.root / 'versions', self.music))
+                table.write_text(f'{base}2 1 0:1 {ours} {music} rw - synthetic none rw\n')
+        tool.step = step
+        with self.assertRaisesRegex(Failed, 'overlaps'):
+            self.install(tool)
+        self.assertFalse((self.state / 'active').exists())
+        self.assertNotIn('--user restart', (self.state / 'calls').read_text())
+
+    # Before and after a long build
+
+    def test_blocked_protection_is_found_before_the_build(self):
+        self.install()
+        words = (self.state / 'rehearsal').read_bytes().decode().split('\0')
+        for line in private_install.SANDBOX:
+            self.assertIn(line, words)
+            self.assertIn(line, self.unit.read_text().splitlines())
+        self.assertEqual([word.replace('$$', '$') for word in words[words.index('--') + 3:-1]],
+                         private_install.check_words(self.root, self.record()['active']))
+        (self.state / 'cargo').unlink()
+        for status, reason in ((217, 'AppArmor'), (226, 'not weakened'), (73, 'ffmpeg cannot run')):
+            (self.state / 'rehearsal-exit').write_text(str(status))
+            with self.subTest(status):
+                self.refuse(f'(?s)so it was not built.*{reason}', lambda: self.upgrade_to('two'))
+        self.assertFalse((self.state / 'cargo').exists())
+        self.assert_running('one')
+        (self.state / 'rehearsal-exit').write_text('1')  # For example, too old for one of the options.
+        self.assertIn('could not be tested before the build', '\n'.join(self.upgrade_to('two').output))
+
+    def test_a_blocked_first_install_leaves_nothing(self):
+        (self.state / 'rehearsal-exit').write_text('217')
+        with self.assertRaisesRegex(Refused, 'not built'):
+            self.install()
+        self.assert_removed()
+
+    def test_a_build_that_does_not_start_is_not_kept(self):
+        self.install()
+        with self.assertRaises(Failed):
+            self.upgrade_to('unhealthy')
+        self.assertEqual([path.name for path in (self.root / 'versions').iterdir()], [self.commits['one']])
+        # A failed rebuild of the active version keeps its folder.
+        binary = self.root / 'versions' / self.commits['one'] / 'cassist-engine'
+        binary.chmod(0o700)
+        binary.write_text('damaged')
+        (self.state / 'fail-restart').touch()
+        self.use('one')
+        with self.assertRaises(Failed):
+            self.install()
+        self.assertTrue(binary.exists())
+
+    def test_a_small_machine_is_warned_before_the_build(self):
+        (self.state / 'meminfo').write_text('MemAvailable: 200000 kB\nSwapFree: 100000 kB\n')
+        tool = self.installer()
+        tool.build_disk = 1 << 60
+        text = '\n'.join(self.install(tool).output)
+        self.assertLess(text.index('of disk space is free'), text.index('Building'))
+        self.assertLess(text.index('0.3 GB of memory and swap'), text.index('Building'))
+        self.assertNotIn('Warning', '\n'.join(self.upgrade_with_room('two').output))
+
+    def upgrade_with_room(self, label):
+        (self.state / 'meminfo').write_text('MemAvailable: 8000000 kB\nSwapFree: 0 kB\n')
+        return self.upgrade_to(label)
+
+    def test_failed_sound_is_explained(self):
+        self.install()
+        engine = self.root / 'versions' / self.commits['one'] / 'cassist-engine'
+        engine.chmod(0o700)
+        engine.write_text(engine.read_text().replace('"stopped"', '"failed"').replace(
+            '"error":null', '"error":"output_failed"'))
+        manifest = engine.with_name('manifest.json')
+        manifest.write_text(json.dumps({**json.loads(manifest.read_text()), 'sha256': private_install.digest(engine)}))
+        text = self.status_output()
+        self.assertIn('last playback failed', text)
+        self.assertIn('works with aplay in a terminal', text)
+
+    def test_a_reaped_child_is_never_signalled_again(self):
+        pid = self.forked(lambda: None)
+        self.assertEqual(self.finish(pid), 0)
+        with unittest.mock.patch('os.pidfd_open', side_effect=AssertionError), \
+                unittest.mock.patch('signal.pidfd_send_signal', side_effect=AssertionError):
+            self.assertIsNone(self.finish(pid, 0))
 
     # Awkward paths
 
@@ -960,24 +1195,22 @@ class PrivateInstallTest(unittest.TestCase):
                 code = 0
             finally:
                 os._exit(code)
+        # Opened before anything can reap the child, so it can never name another process.
+        self.children[pid] = os.pidfd_open(pid)
         self.addCleanup(self.finish, pid, 0)
         return pid
 
     def finish(self, pid, limit=LIMIT):
         """Reap a forked child, ending it at the limit; returns its exit code, or None if already reaped."""
-        try:
-            fd = os.pidfd_open(pid)
-        except ProcessLookupError:
+        fd = self.children.pop(pid, None)
+        if fd is None:
             return None
         try:
             waiting = select.poll()
             waiting.register(fd, select.POLLIN)
             if not waiting.poll(limit * 1000):
                 signal.pidfd_send_signal(fd, signal.SIGKILL)
-            try:
-                return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
-            except ChildProcessError:
-                return None  # The number now belongs to someone else's process.
+            return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
         finally:
             os.close(fd)
 

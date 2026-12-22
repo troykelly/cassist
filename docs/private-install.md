@@ -4,7 +4,7 @@
 allows deployment only through a GitHub Release. This tool is not a release, so
 it needs the owner's exception for one named machine. No exception exists today.
 
-`install`, `upgrade` and `rollback` refuse to run unless
+`install` and `upgrade` refuse to put a version on a machine unless
 `tools/private-install/owner-exception.json` is committed, is identical on
 `origin/main` and in the commit being installed, and names this machine:
 
@@ -12,11 +12,13 @@ it needs the owner's exception for one named machine. No exception exists today.
 | --- | --- |
 | `schema` | `1` |
 | `machine` | The one-way value the refusal prints for this machine, not its machine ID |
-| `owner` | Who granted the exception |
+| `owner` | Optional: who granted the exception. This repository is public |
 | `decision` | Where the decision and its limits are recorded |
 
-Only the owner can grant it, and it needs the usual review. `status` and
-`uninstall` work without it. This guards against mistakes. It is not a security
+Only the owner can grant it, and it needs the usual review. The tool reads the
+local copy of `origin/main` and never fetches, so it notices a revoked exception
+only after `git fetch`. Repairing an interrupted run, `rollback`, `status` and
+`uninstall` need no exception, Git or network. This guards against mistakes. It is not a security
 boundary: anyone who can edit the tool or the local Git data can get past it.
 
 The tool builds the committed engine and runs its local player as a service for
@@ -54,13 +56,15 @@ tools/private-install/private_install.py uninstall
 
 - **install** checks everything first and lists all problems together. Nothing
   changes if anything is wrong. The sound check plays a tenth of a second of
-  silence outside the service. Run it again with other options to change the settings; use `--ffmpeg`
+  silence outside the service. If another program is using the device, the tool
+  says so and does not test it. Run it again with other options to change the settings; use `--ffmpeg`
   or `--aplay` if those programs are not on `PATH`.
 - **upgrade** installs the commit now checked out and keeps the settings.
 - **rollback** returns to the previous version and its settings. Running it
-  again goes forward again.
+  again goes forward again. It does not need the sound device.
 - **status** changes nothing. It exits 0 only when the player is healthy. It
-  explains any interrupted change and which command settles it.
+  explains any interrupted change and which command settles it. It also reports
+  an edited service file and any other file that changes the service.
 - **uninstall** removes the service and files this tool created, and nothing else.
 
 Exit codes: 0 success, 1 failed or unhealthy, 2 refused, 130 interrupted. A
@@ -73,11 +77,21 @@ A new version has about 45 seconds to prove itself: one process must answer as
 healthy for 10 seconds without restarting. A busy answer counts neither way and
 is asked again. A player that reports `failed` right after starting is not
 healthy. If the version does not pass, the previous version and settings are put
-back. A failed first install removes the service.
+back, and the new build is removed. A failed first install removes the service.
+
+Before a long build, a short-lived service with the same protection runs the
+check below, so a machine that blocks it is refused early. Where systemd cannot
+run that test, the check waits until the player starts. The tool also warns if
+less than 2 GB of disk space or 1 GB of memory and swap is free. Those limits
+are guesses: no build on a small machine has been measured.
 
 Before each start, the service checks its own protection and runs `ffmpeg` and
 `aplay` once to print their versions. It plays nothing. **Sound from the service
 is not tested**, including through PipeWire or PulseAudio: play a track to check.
+If there is no sound, run `status`. `output_unavailable` or `output_failed` means
+that `aplay` could not use the device from the service. If the same device works
+with `aplay` in a terminal, the service's protection probably blocks what the
+device needs. Run `install` again with a `plughw:` device from `aplay -L`.
 
 If a run is interrupted, run `status` first. It says which command continues or
 undoes the change. Repeating a finished `rollback` would undo it. The next
@@ -87,7 +101,9 @@ change. Only one run can work at a time.
 
 If the player, or a program it started, does not stop, `uninstall` fails and
 says so. It reports success only after systemd confirms that the service has
-stopped and nothing is left to start it.
+stopped and nothing is left to start it. It finds the service where the install
+put it, even if `XDG_CONFIG_HOME` has changed since. If systemd cannot be reached,
+it only prevents the next start, lists what is left and says how to finish.
 
 Changing version restarts the player, so the music stops. The player's own log is
 in `journalctl --user -u cassist-player.service`.
@@ -115,7 +131,8 @@ the player runs needs a service restart after it returns.
 data folder that owns it. A run with another data folder is refused, as is any
 service that this tool did not create, on disk or loaded in systemd. The install
 also records its service file, and systemd must look for services in that same
-folder. If either does not match, nothing is changed.
+folder. If either does not match, nothing is changed, except that `uninstall`
+still removes what it can prove is its own.
 
 The music folder must not overlap any folder where files are removed: the two
 above and all of `$XDG_RUNTIME_DIR`, which the system empties at logout. Links
