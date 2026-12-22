@@ -688,16 +688,11 @@ fn status_keeps_its_line_and_explains_network_control() {
         "state": "stopped", "track": null, "renderedPositionMs": 0,
         "error": null, "presentation": "unknown",
     });
-    let line_of = |lan: Option<&Value>| {
-        let lan = lan.map_or_else(String::new, |lan| format!(",\"lan\":{lan}"));
-        format!(
-            "{{\"state\":\"stopped\",\"track\":null,\"renderedPositionMs\":0,\
-             \"error\":null,\"presentation\":\"unknown\"{lan}}}\n"
-        )
-    };
+    // Byte for byte as before network control existed.
+    let unchanged = r#"{"state":"stopped","track":null,"renderedPositionMs":0,"error":null,"presentation":"unknown"}"#;
     assert_eq!(
         run(&["status"], &json!({ "status": plain })),
-        (Some(0), line_of(None), String::new())
+        (Some(0), format!("{unchanged}\n"), String::new())
     );
     let cases = [
         (
