@@ -62,10 +62,13 @@ fi''',
     'cc': 'exit 0',
     'ffmpeg': 'exit 0',
     'aplay': r'''
+if [ "$1" = -L ]; then cat "$S/devices" 2>/dev/null; exit; fi
 echo "$*" >> "$S/aplay"
 cat > "$S/aplay-input"
 [ "$3" != missing ] || { echo "Unknown PCM missing" >&2; exit 1; }
-[ "$3" != busy ] || { echo "Device or resource busy" >&2; exit 1; }''',
+[ "$3" != busy ] || { echo "Device or resource busy" >&2; exit 1; }
+case $3 in plughw:*) echo "Hardware PCM card 0 'Synthetic' device 0" >&2 ;;
+*) cat "$S/sound" >&2 2>/dev/null || echo "Hardware PCM card 0 'Synthetic' device 0" >&2 ;; esac''',
 }
 # Every error name in the player's source must be in one of these or in the tool's
 # BUSY. For a new one, decide: could a healthy player answer "status" with it?
@@ -116,7 +119,9 @@ class Manager:
         except FileNotFoundError:
             return default
 
-    def systemctl(self, user, verb, *args):
+    def systemctl(self, user, verb='', *args):
+        if user == '--version':
+            return 0, self.text('systemd', 'systemd 257 (257.13-1)\n+PAM\n'), ''
         if user != '--user':
             return 64, '', 'not the user manager'
         with (self.state / 'calls').open('a') as stream:
@@ -191,6 +196,7 @@ class Manager:
             'DropInPaths': self.text('drop-ins'),
             'ControlGroup': '/unit' if (self.state / 'cgroup').exists() else '',
             'LoadState': 'loaded' if fragment else 'not-found', 'FragmentPath': fragment,
+            'ExecMainCode': '1' if self.text('ended') else '0', 'ExecMainStatus': self.text('ended') or '0',
             'ActiveState': 'active' if active else 'inactive', 'MainPID': pid if active else '0',
             'NeedDaemonReload': 'yes' if self.unit.exists() and self.unit.read_text() != loaded else 'no',
         }.items()), ''
@@ -1377,21 +1383,37 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertTrue(os.access(self.home, os.W_OK))  # So a refusal below comes from the check.
 
         def check(root='/proc', library='/proc', mount='/proc', ffmpeg=good, aplay=good, home='/proc',
-                  run=str(self.world / 'run')):
+                  run=str(self.world / 'run'), sound='pulse pipewire-0'):
             script = private_install.CHECK
-            for real, stand_in, times in (('/proc/self/status', status, 1), ('/proc/self/net/unix', sockets, 2),
-                                          ('ls -A /tmp /var/tmp', None, 1), ('-w /tmp', None, 1)):
-                self.assertEqual(script.count(real), times)
-                script = script.replace(real, shlex.quote(str(stand_in)) if stand_in else
-                                        real.replace('/var/tmp', str(empty[1])).replace('/tmp', str(empty[0]), 1))
-            return subprocess.run(['/bin/sh', '-c', script, 'x', root, library, mount, ffmpeg, aplay],
-                                  env={'HOME': home, 'MARK': str(self.top), 'XDG_RUNTIME_DIR': run},
+            for real, stand_in, times in (
+                    ('/proc/self/status', status, 2), ('/proc/self/net/unix', sockets, 2),
+                    ('/proc/self/mountinfo', mounts, 1), ('/proc/self/uid_map', users, 1),
+                    ('/tmp /var/tmp /dev/shm', ' '.join(map(str, empty)), 1), ('-w /tmp', f'-w {empty[0]}', 1),
+                    ('/run/* /run/.[!.]*', f'{system}/* {system}/.[!.]*', 1), (' /run/user)', f' {system}/user)', 1),
+                    ('/dev/*', f'{devices}/*', 1), ('/dev/snd', f'{devices}/snd', 1),
+                    ('PATH=/usr/bin:/bin', f'PATH={shlex.quote(str(tools))}:/usr/bin:/bin', 1)):
+                self.assertEqual(script.count(real), times, real)
+                script = script.replace(real, str(stand_in))
+            return subprocess.run(['/bin/sh', '-c', script, 'x', root, library, mount, ffmpeg, aplay,
+                                   f'cassist {sound}'.strip(), ''],
+                                  env={'HOME': home, 'MARK': str(self.top), 'XDG_RUNTIME_DIR': run, 'PATH': '/bin'},
                                   timeout=LIMIT).returncode
-        sockets, empty = self.state / 'sockets', (self.state / 'tmp', self.state / 'var-tmp')
-        for folder in empty:
+        sockets, mounts, users, tools, system, devices = (self.state / name for name in (
+            'sockets', 'mounts', 'users', 'tools', 'system', 'devices'))
+        empty = tuple(self.state / name for name in ('tmp', 'var-tmp', 'shm'))
+        for folder in (*empty, tools, system, system / 'user', devices, devices / 'snd'):
             folder.mkdir()
+        (devices / 'null').touch()
+        python = tools / 'python3'
+
+        def answers(code):
+            python.write_text(f'#!/bin/sh\nexit {code}\n')
+            python.chmod(0o755)
+        answers(0)
+        mounts.write_text('31 1 8:1 /@rootfs / ro,relatime shared:1 - btrfs /dev/sda1 rw\n')
+        users.write_text('      1000       1000          1\n')
         sockets.write_text('Num RefCount Protocol Flags Type St Inode Path\n0: 2 0 0 1 1 5\n')
-        status.write_text('Seccomp:\t2\n')
+        status.write_text('NoNewPrivs:\t1\nSeccomp:\t2\n')
         self.assertEqual(check(), 0)
         self.assertEqual(check(mount=''), 0)
         self.assertEqual(check(library=str(self.world / 'gone')), 72)
@@ -1422,8 +1444,43 @@ class PrivateInstallTest(unittest.TestCase):
         sockets.write_text('Num RefCount Protocol Flags Type St Inode Path\n')
         self.assertEqual(check(ffmpeg=bad), 73)
         self.assertEqual(check(aplay=bad), 74)
-        status.write_text('Seccomp:\t0\n')
-        self.assertEqual(check(), 71)
+        self.assertEqual(check(sound='pulse'), 77)  # What this device does not need must not be there.
+        for name in ('pulse', 'pipewire-0'):
+            (self.world / 'run' / name).rmdir()
+        self.assertEqual(check(sound=''), 0)
+        (devices / 'snd').rmdir()
+        self.assertEqual((check(sound=''), check()), (80, 0))
+        (devices / 'pts').mkdir()
+        self.assertEqual(check(), 81)
+        (devices / 'pts').rmdir()
+        for name in ('docker.sock', '.hidden'):
+            (system / name).touch()
+            self.assertEqual(check(), 82)
+            (system / name).unlink()
+        (system / 'media/drive').mkdir(parents=True)  # The drive with the music is expected there.
+        self.assertEqual((check(), check(mount=str(system / 'media/drive'))), (82, 72))  # 72: not a real drive here.
+        shutil.rmtree(system / 'media')
+        for path, wrong, code in (
+                (mounts, '31 1 8:1 / / rw,relatime - ext4 /dev/sda1 ro\n32 31 8:1 / /home ro - ext4 x rw\n', 83),
+                (users, '         0          0 4294967295\n', 84), (status, 'NoNewPrivs:\t0\nSeccomp:\t2\n', 85),
+                (status, 'NoNewPrivs:\t1\nSeccomp:\t0\n', 71)):
+            text = path.read_text()
+            path.write_text(wrong)
+            self.assertEqual(check(), code)
+            path.write_text(text)
+        for answer in (71, 75, 86, 87, 88):
+            answers(answer)
+            self.assertEqual(check(), answer)
+        for answer in (0, 1, 79, 127):  # Python itself failed, or it cannot know: other lines test that.
+            answers(answer)
+            self.assertEqual(check(), 0)
+
+    def test_every_answer_of_the_probe_counts(self):
+        codes = set(re.findall(r'sys\.exit\((\d+)\)', private_install.PROBE))
+        self.assertEqual(codes, {'71', '75', '79', '86', '87', '88'})
+        self.assertLessEqual(set(map(int, codes)), set(private_install.CHECK_FAILURES))
+        exits = set(map(int, re.findall(r'exit (\d+)', private_install.CHECK)))
+        self.assertEqual(exits | set(map(int, codes)), {code for code in private_install.CHECK_FAILURES if code < 100})
 
     def test_the_service_waits_for_a_late_drive_without_giving_up(self):
         tool = self.installer()
@@ -1575,15 +1632,108 @@ class PrivateInstallTest(unittest.TestCase):
         self.assert_running('one')
         self.refuse('no earlier version', lambda: self.installer().rollback())
 
+    def sounds(self, text):
+        (self.state / 'sound').write_text(text + '\n')
+
+    def test_a_sound_server_needs_the_owners_permission(self):
+        (self.state / 'devices').write_text('null\n    Discard\nplughw:CARD=DAC,DEV=0\n    A DAC\nhw:CARD=DAC\n')
+        for name, text, kind in (('PulseAudio', 'ALSA <-> PulseAudio PCM I/O Plugin', 'pulse'),
+                                 ('PipeWire', 'ALSA <-> PipeWire PCM I/O Plugin', 'pipewire')):
+            self.load_world('fresh')
+            (self.state / 'devices').write_text('plughw:CARD=DAC,DEV=0\n')
+            self.sounds(text)
+            problem, = self.refuse(f'plays through a sound server, {name}', self.install)
+            self.assertIn('run programs as you', problem)
+            self.assertIn('These work now: plughw:CARD=DAC,DEV=0.', problem)
+            self.assertIn('--allow-sound-server', problem)
+            self.install(allow_sound_server=True)
+            self.assertEqual(self.record()['active']['sound'], kind)
+            text = self.unit.read_text().splitlines()
+            others = {line for other, (lines, _) in private_install.SOUND.items() if other not in (kind, 'any')
+                      for line in lines}
+            self.assertTrue(set(private_install.SOUND[kind][0]) <= set(text))
+            self.assertFalse(others & set(text))
+            self.assertIn('can reach a sound server. That is a risk', '\n'.join(self.healthy_output()))
+            self.upgrade_to('two')  # The owner has already decided.
+            self.assertEqual(self.record()['active']['sound'], kind)
+            self.install(device='plughw:CARD=DAC,DEV=0')
+            self.assertEqual(self.record()['active']['sound'], 'direct')
+            self.assertNotIn('sound server', '\n'.join(self.healthy_output()))
+        guide = (Path(private_install.__file__).parents[2] / 'docs/private-install.md').read_text()
+        self.assertIn('### Sound\n', guide)
+
+    def test_a_device_that_changed_to_a_sound_server_is_asked_about(self):
+        self.install()
+        self.sounds('ALSA <-> PulseAudio PCM I/O Plugin')
+        self.refuse('plays through a sound server', lambda: self.upgrade_to('two'))
+        self.assert_running('one')
+
+    def test_shared_or_unknown_devices_are_refused(self):
+        self.sounds('Plug PCM: x\nDirect Stream Mixing PCM')
+        self.refuse('dmix.*Recommended.*None was found', self.install)
+        self.refuse('dmix', lambda: self.install(allow_sound_server=True))
+        self.sounds('Null PCM')
+        self.refuse('could not be told how', self.install)
+
+    def test_an_install_from_before_sound_was_recorded_keeps_what_it_has(self):
+        self.install()
+        self.upgrade_to('two')
+        record = self.record()
+        for name in ('active', 'previous'):
+            del record[name]['sound']
+        (self.root / 'state.json').write_text(json.dumps({**record, 'schema': 1}))
+        self.installer().rollback()
+        self.assertEqual(self.record()['active']['sound'], 'any')
+        self.assertTrue(set(private_install.SOUND['any'][0]) <= set(self.unit.read_text().splitlines()))
+        self.assertIn('can reach a sound server', '\n'.join(self.healthy_output()))
+        self.sounds('ALSA <-> PulseAudio PCM I/O Plugin')
+        self.refuse('--allow-sound-server', self.install)  # Asked at the next change, not switched silently.
+
     def test_a_device_in_use_is_not_waited_for(self):
         self.install()
         aplay = self.stubs / 'aplay'
         # Like the real one, it waits for the device unless told not to.
         aplay.write_text('#!/bin/sh\ncase "$*" in *--nonblock*) echo "Device or resource busy" >&2; exit 1 ;; esac\n'
                          'exec sleep 60\n')
-        self.assertIn('in use, so it was not tested', '\n'.join(self.install(device='plughw:0').output))
         self.assertIn('in use, so it was not tested', '\n'.join(self.upgrade_to('two').output))
-        self.assert_running('two', 'one')
+        self.assertIn('in use, so it was not tested', '\n'.join(self.install(device='plughw:0').output))
+        self.refuse('cannot be told whether it plays directly', lambda: self.install(device='other'))
+        self.assertEqual(self.record()['active']['device'], 'plughw:0')
+
+    def test_old_systemd_is_refused(self):
+        for text in ('systemd 251 (251.4)\n', 'systemd 247 (247.3-7)\n', 'something else\n'):
+            (self.state / 'systemd').write_text(text)
+            self.refuse('needs systemd 252 or newer', self.install)
+        (self.state / 'systemd').write_text('systemd 252 (252.39-1~deb12u1)\n')
+        self.install()
+        (self.state / 'rehearsal-exit').write_text('77')
+        self.refuse(r'cause is not known. This machine has systemd 252 \(252.39.*only shown to work with systemd 257',
+                    lambda: self.upgrade_to('two'))
+
+    def test_a_full_runtime_folder_is_named(self):
+        (self.state / 'rehearsal-exit').write_text('1')
+        with unittest.mock.patch.object(Installer, 'runtime_full', return_value=True):
+            self.refuse('is full, so systemd cannot start', self.install)
+        self.assertFalse(self.installer().runtime_full())
+
+    def test_a_player_that_ends_by_itself_is_explained(self):
+        self.install()
+        entry = self.record()['active']
+        tool = self.installer()
+        tool.service = lambda: {'ActiveState': 'activating', 'MainPID': '0', 'ExecMainCode': '1', 'ExecMainStatus': '1'}
+        self.assertIn('ended by itself with exit 1', tool.healthy(entry))
+
+    def test_music_on_a_drive_below_run_is_shown_to_the_service(self):
+        entry = {'library': '/run/media/u/my %h "drive"/Music', 'mount': '/run/media/u/my %h "drive"', 'device': 'x',
+                 'ffmpeg': '/f', 'aplay': '/a', 'commit': 'a' * 40, 'sound': 'direct'}
+        self.assertIn(r'BindReadOnlyPaths="-/run/media/u/my %%h \"drive\""',
+                      unit_text(self.root / 'current/cassist-engine', entry).splitlines())
+        tool = self.installer()
+        tool.hidden_folders = Installer.hidden_folders
+        self.assertFalse([text for text in tool.hidden_problems(entry) if 'music folder' in text])
+        for mount in ('', '/run/media/u/a:b'):
+            self.assertTrue([text for text in tool.hidden_problems({**entry, 'mount': mount})
+                             if 'music folder' in text])
 
     def test_a_program_that_holds_the_sound_card_is_named(self):
         status = self.state / 'cards/card0/pcm0p/sub0/status'
@@ -1600,10 +1750,10 @@ class PrivateInstallTest(unittest.TestCase):
         self.replace_answer({'state': 'failed', 'error': 'output_failed'})
         text = self.status_output()
         self.assertIn(f'A sound output is in use by {name}. Usually only one program', text)
-        self.assertIn('PipeWire or PulseAudio, which share it', text)
+        self.assertIn('use PipeWire or PulseAudio, which share it, if you accept the risk', text)
 
     def test_nothing_the_service_needs_may_be_in_its_empty_folders(self):
-        self.assertEqual(Installer.hidden_folders, (Path('/tmp'), Path('/var/tmp')))
+        self.assertEqual(Installer.hidden_folders, tuple(map(Path, ('/tmp', '/var/tmp', '/run', '/dev', '/dev/shm'))))
         hidden, link = self.world / 'hidden', self.world / 'link to hidden'
         (hidden / 'music').mkdir(parents=True)
         shutil.copy2(self.stubs / 'ffmpeg', hidden / 'ffmpeg')
@@ -2008,8 +2158,8 @@ class PrivateInstallTest(unittest.TestCase):
         (self.state / 'in-force').write_text(''.join(
             f'{name}={value}\n' for name, value in
             {**{name: values[0] for name, values in private_install.RELIED_ON.items() if values},
-             'TemporaryFileSystem': f'/tmp:mode=0700 /var/tmp {self.world}/run:mode=0700,ro',
-             'InaccessiblePaths': '-/run/docker.sock -/run/podman', 'SystemCallFilter': 'accept4 read write',
+             'TemporaryFileSystem': ' '.join((*private_install.HIDDEN, f'{self.world}/run:mode=0700,ro')),
+             'SystemCallFilter': 'accept4 read write',
              **changes}.items()))
 
     def test_files_that_remove_protection_fail_status(self):
@@ -2017,14 +2167,14 @@ class PrivateInstallTest(unittest.TestCase):
         self.in_force(ProtectSystem='no')
         self.drop_in('ProtectSystem=no')
         self.assertIn('remove protection that this service needs (ProtectSystem)', self.status_output())
-        repeat = '\n'.join(self.install().output)
-        self.assertIn('extra.conf', repeat)
-        self.assertNotIn('Nothing to do', repeat)
-        self.assertIn('extra.conf', '\n'.join(self.upgrade_to('two').output))
+        for call in (self.install, lambda: self.upgrade_to('two')):
+            self.refuse('extra.conf.*(ProtectSystem).*The new version was not installed', call, untouched=False)
+            self.assertEqual(len((self.state / 'cargo').read_text().splitlines()), 2)  # Only the first install.
+        self.use('one')
         self.in_force()
-        for line in ('ReadOnlyPaths=', 'ReadOnlyDirectories=', 'ExecStart=', 'SystemCallFilter=', 'ReadWritePaths=/',
+        for line in ('ReadOnlyPaths=', 'ReadOnlyDirectories=', 'ExecStart=', 'ExecStartPre=/x', 'ExecCondition=/x', 'SystemCallFilter=', 'ReadWritePaths=/',
                      'BindPaths=%t/bus', 'BindReadOnlyPaths=-%t',
-                     'BindPaths=/tmp', 'BindPaths=/run/podman/x', 'BindReadOnlyPaths=/srv:/var/tmp /tmp/.X11-unix',
+                     'BindPaths=/tmp', 'BindPaths=/run/docker.sock', 'BindPaths=/dev/pts', 'BindReadOnlyPaths=/srv:/var/tmp /tmp/.X11-unix',
                      f'BindPaths="{self.world}/run/systemd:/x"', f'BindPaths={self.world}',
                      'SystemCallArchitectures=', 'ExecStart=-+/bin/true', f'ReadWritePaths=/srv "{self.music}"',
                      f'ReadWriteDirectories="{self.music}/new"', f'ReadWritePaths={self.world}',
@@ -2039,15 +2189,15 @@ class PrivateInstallTest(unittest.TestCase):
         self.install()
         self.drop_in('TimeoutStopSec=30')
         run = f'{self.world}/run'
-        for value in (f'/tmp /var/tmp {run}2', f'/tmp /var/tmp {self.world}', f'/tmp {run}', f'/var/tmp {run}'):
-            self.in_force(TemporaryFileSystem=value)
-            self.assertIn('needs (TemporaryFileSystem)', self.status_output())
-        for value in ('/run/docker.sock', '-/run/podman /srv'):
-            self.in_force(InaccessiblePaths=value)
-            self.assertIn('needs (InaccessiblePaths)', self.status_output())
+        every = [*private_install.HIDDEN, run]
+        for place in every:
+            others = ' '.join(word for word in every if word != place)
+            for value in (others, f'{others} {place}2'):
+                self.in_force(TemporaryFileSystem=value)
+                self.assertIn('needs (TemporaryFileSystem)', self.status_output())
         self.in_force(PrivateNetwork='no')
         self.assertIn('needs (PrivateNetwork)', self.status_output())
-        self.in_force(TemporaryFileSystem=f'/var:ro /tmp {run}:mode=0700,ro /var/tmp')
+        self.in_force(TemporaryFileSystem=' '.join(f'{place}:ro' for place in (*reversed(every), '/var')))
         self.assertIn('known not to weaken', '\n'.join(self.healthy_output()))
 
     def test_unknown_changes_are_never_called_safe(self):
@@ -2150,16 +2300,27 @@ class PrivateInstallTest(unittest.TestCase):
         later = (self.state / 'active').stat().st_mtime + 100
         extra = self.unit.with_name(f'{UNIT}.d')
         extra.mkdir()
-        for place in (extra, self.unit.parent):
-            os.utime(self.unit.parent, (1, 1))
-            os.utime(extra, (1, 1))
-            self.assertIn('Nothing to do', '\n'.join(self.install().output))
-            os.utime(place, (later, later))
-            with self.subTest(place):
-                self.assertIn('after the player started', '\n'.join(self.healthy_output()))
-                self.assertNotIn('Nothing to do', '\n'.join(self.install().output))
-                self.assertNotEqual((self.state / 'pid').read_text(), pid)
-                pid = (self.state / 'pid').read_text()
+        os.utime(extra, (1, 1))
+        os.utime(self.unit.parent, (later, later))  # Another service was added: not about the player.
+        (self.unit.parent / 'other.service').touch()
+        self.assertNotIn('after the player started', '\n'.join(self.healthy_output()))
+        self.assertIn('Nothing to do', '\n'.join(self.install().output))
+        os.utime(extra, (later, later))
+        self.assertIn('after the player started', '\n'.join(self.healthy_output()))
+        self.assertNotIn('Nothing to do', '\n'.join(self.install().output))
+        self.assertNotEqual((self.state / 'pid').read_text(), pid)
+
+    def test_a_player_is_restarted_after_a_harmful_file_is_gone(self):
+        self.install()
+        self.in_force(PrivateNetwork='no')
+        self.drop_in('PrivateNetwork=no')
+        pid = (self.state / 'pid').read_text()
+        self.refuse('The new version was not installed', self.install, untouched=False)
+        (self.state / 'drop-ins').unlink()
+        self.assertIn('Run install again', self.status_output())
+        self.install()
+        self.assertNotEqual((self.state / 'pid').read_text(), pid)
+        self.assert_running('one')
 
     def test_the_start_of_a_process_is_on_the_clock_of_files(self):
         marker = self.world / 'marker'
@@ -2185,9 +2346,10 @@ class PrivateInstallTest(unittest.TestCase):
         self.install()
         lines = [line for line in self.unit.read_text().splitlines() if line.startswith('SystemCallFilter')]
         self.assertEqual(lines, ['SystemCallFilter=@system-service',
-                                 'SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register'])
-        for words in (self.state / 'rehearsal').read_text().splitlines():
-            self.assertEqual([word for word in words.split('\0') if word.startswith('SystemCallFilter')], lines)
+                                 'SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register',
+                                 'SystemCallFilter=~' + ' '.join(private_install.IPC)])
+        words = (self.state / 'rehearsal').read_text().split('\0')
+        self.assertEqual([word for word in words if word.startswith('SystemCallFilter')], lines)
 
     def test_known_harmless_changes_are_reported(self):
         self.install()
@@ -2445,7 +2607,7 @@ class PrivateInstallTest(unittest.TestCase):
         self.save_world('separate check')
         for name, active, previous in (('install', 'two', 'one'), ('rollback', 'one', 'two')):
             self.load_world('separate check')
-            self.healthy_output()
+            self.assertIn('gets no separate network', '\n'.join(self.healthy_output()))
             self.commands()[name]()
             self.assert_running(active, previous)
         self.load_world('separate check')
@@ -2553,7 +2715,8 @@ class PrivateInstallTest(unittest.TestCase):
             self.skipTest('this kernel or container already blocks io_uring')
         self.assertEqual(probe(private_install.PROBE), 75)
         for error in (errno.EPERM, errno.ENOSYS):
-            self.assertEqual(probe(filtered, str(error), *private_install.IO_URING), 0)
+            # 86: here, outside the service, the next attempt is what succeeds.
+            self.assertEqual(probe(filtered, str(error), *private_install.IO_URING), 86)
 
     def test_a_build_that_does_not_start_is_not_kept(self):
         self.install()
@@ -2884,17 +3047,13 @@ for path in (root, home + "/Music", run + "/pulse"):
 os.chmod(run, 0o700)
 os.chmod(run + "/pulse", 0o755)
 others = []
-nodes = run + "/systemd/inaccessible/"  # A user manager makes these; it mounts them over what is blocked.
-os.makedirs(nodes + "dir")
-open(nodes + "reg", "x").close()
-os.mkfifo(nodes + "fifo")
 os.mkdir("/run/podman")
+os.mkdir(run + "/systemd")
 for path in ("/run/docker.sock", "/run/podman/podman.sock", "/run/system-bus", "/tmp/tmux", "/var/tmp/other",
-             "\\0cassist-test", nodes + "sock"):
+             "/dev/shm/other", "\\0cassist-test"):
     others.append(socket.socket(socket.AF_UNIX))
     others[-1].bind(path)
-    if not path.startswith(nodes):  # Nothing ever answers there.
-        others[-1].listen()
+    others[-1].listen()
 for path in (run + "/pulse/native", run + "/pipewire-0", run + "/bus", run + "/systemd/private"):
     others.append(socket.socket(socket.AF_UNIX))
     others[-1].bind(path)
@@ -2905,16 +3064,18 @@ with open(here + "/settings", "r+") as stream:
     text = stream.read().replace("@NETWORK@", "%d %d" % tuple(passed))
     stream.seek(0)
     stream.write(text)
+import threading
+threading.Timer(0.5, lambda: open("/dev/snd/pcmC1D0p", "x").close()).start()  # A sound card that is plugged in later.
 for _ in range(int(sys.argv[3])):  # On the same network store, as for the commands of one unit.
     open(here + "/output", "w").close()
     settings = os.open(here + "/settings", os.O_RDONLY)
     code = subprocess.run([sys.argv[2], "--deserialize", str(settings), "--log-target=console"],
                           pass_fds=[settings, *passed], stdin=subprocess.DEVNULL).returncode
-sys.exit(code)
+os._exit(code)
 '''
 # Runs as the service: reports what it can do there.
 INSIDE = '''
-import errno, json, os, socket
+import ctypes, errno, json, os, socket, time
 home, run = os.environ["HOME"], os.environ["XDG_RUNTIME_DIR"]
 def attempt(call):
     try:
@@ -2931,6 +3092,15 @@ def listen():
     server.bind(run + "/cassist/player.sock")
     server.listen()
     socket.socket(socket.AF_UNIX).connect(run + "/cassist/player.sock")
+def shared():
+    library = ctypes.CDLL(None, use_errno=True)
+    if library.shmget(0, 1, 0o600) < 0:
+        raise OSError(ctypes.get_errno(), "")
+def later():
+    until = time.monotonic() + 20
+    while not os.path.exists("/dev/snd/pcmC1D0p") and time.monotonic() < until:
+        time.sleep(0.02)
+    return os.path.exists("/dev/snd/pcmC1D0p")
 print(json.dumps({
     "write": {name: create(path) for name, path in {
         "home": home, "install": home + "/.local/share/cassist-private-player", "music": home + "/Music",
@@ -2940,6 +3110,10 @@ print(json.dumps({
     "bus": connect(run + "/bus"), "systemd": connect(run + "/systemd/private"),
     "docker": connect("/run/docker.sock"), "podman": connect("/run/podman/podman.sock"),
     "system bus": connect("/run/system-bus"), "tmux": connect("/tmp/tmux"), "no file": connect("\\0cassist-test"),
+    "shared memory folder": connect("/dev/shm/other"), "devices": sorted(os.listdir("/dev")),
+    "shared memory": attempt(shared), "run": os.listdir("/run"), "random": len(open("/dev/urandom", "rb").read(4)),
+    "null": attempt(lambda: open("/dev/null", "w").write("x")), "card": sorted(os.listdir("/dev/snd")),
+    "card opens": attempt(lambda: open("/dev/snd/pcmC0D0p", "r+b", 0).write(b"x")), "later card": later(),
     "temporary files": sorted(os.listdir("/var/tmp")),
     "in the runtime folder": sorted(os.listdir(run)),
     "runtime folder accepted by the player": os.stat(run).st_uid == os.getuid() and not os.stat(run).st_mode & 0o022,
@@ -3002,15 +3176,13 @@ class RealProtectionTest(unittest.TestCase):
         for name, value in settings:
             if name in same:
                 lines.append(f'{same[name]}={value}')
-            elif name in ('ReadOnlyPaths', 'InaccessiblePaths'):
-                kind = 'read-only-paths' if name == 'ReadOnlyPaths' else 'inaccessible-paths'
-                value = value.replace('%t', f'/run/user/{os.getuid()}').replace('%%', '%')
-                lines += [f'{kind}={word}' for word in shlex.split(value)]
+            elif name == 'ReadOnlyPaths':
+                lines += [f'read-only-paths={word}' for word in shlex.split(value.replace('%%', '%'))]
             elif name in ('TemporaryFileSystem', 'BindPaths', 'BindReadOnlyPaths'):
                 value = value.replace('%t', f'/run/user/{os.getuid()}')
-                lines.append(f'temporary-filesystems={value}' if name == 'TemporaryFileSystem' else
-                             f'{"bind-path" if name == "BindPaths" else "bind-read-only-path"}='
-                             f'{value}:{value.lstrip("-")}:rbind')
+                kind = {'BindPaths': 'bind-path', 'BindReadOnlyPaths': 'bind-read-only-path'}.get(name)
+                lines += [f'{kind}={word}:{word.lstrip("-")}:rbind' if kind else f'temporary-filesystems={word}'
+                          for word in shlex.split(value)]
             elif name == 'SystemCallFilter':
                 if value.startswith('~'):
                     allowed -= self.calls(value[1:].split())  # Fails if it comes first.
@@ -3021,12 +3193,12 @@ class RealProtectionTest(unittest.TestCase):
         numbers = {self.seccomp.seccomp_syscall_resolve_name(call.encode()) for call in allowed} - {-1}
         return [*lines, 'syscall-allow-list=yes', *(f'syscall-filter={number} -1' for number in sorted(numbers))]
 
-    def start(self, *words, change=lambda settings: settings, network=True, times=1):
+    def start(self, *words, change=lambda settings: settings, network=True, times=1, sound='any'):
         """Run the unit's own command with other words in place of the player. Returns the last exit code and output."""
         home, run = '/home/player', f'/run/user/{os.getuid()}'
         root = Path(home, '.local/share/cassist-private-player')
         entry = {'commit': 'a' * 40, 'library': f'{home}/Music', 'mount': '', 'device': 'default',
-                 'ffmpeg': '/bin/true', 'aplay': '/bin/true'}
+                 'sound': sound, 'ffmpeg': '/bin/true', 'aplay': '/bin/true'}
         engine = root / 'current/cassist-engine'
         text = unit_text(engine, entry)
         settings = [item[1:] for item in private_install.unit_settings(text) if item[0] == '[Service]']
@@ -3053,7 +3225,7 @@ class RealProtectionTest(unittest.TestCase):
             code = subprocess.run(
                 ['bwrap', '--ro-bind', '/', '/', '--tmpfs', '/home', '--tmpfs', '/run', '--dir', '/run/systemd',
                  '--tmpfs', '/tmp', '--tmpfs', '/var/tmp', '--bind', here, here, '--dev', '/dev',
-                 '--bind', '/proc', '/proc',
+                 '--dev-bind', '/dev/zero', '/dev/snd/pcmC0D0p', '--bind', '/proc', '/proc',
                  '--unshare-user', '--die-with-parent', '--clearenv',
                  *(word for name, value in env.items() for word in ('--setenv', name, value)),
                  sys.executable, '-I', '-S', '-c', START, here, str(EXECUTOR), str(times)],
@@ -3068,10 +3240,20 @@ class RealProtectionTest(unittest.TestCase):
             return lambda settings: [item for item in settings if item[0] not in names]
         self.assertEqual(self.start(change=without('ProtectHome'))[0], 70)  # As it was once released for review.
         self.assertEqual(self.start(change=without('ProtectHome', 'ProtectSystem', 'ReadOnlyPaths'))[0], 70)
-        self.assertEqual(self.start(change=without('TemporaryFileSystem'))[0], 77)
-        for folder in ('/tmp', '/var/tmp'):
-            self.assertEqual(self.start(change=lambda settings: [
-                item for item in settings if item != ('TemporaryFileSystem', f'{folder}:mode=0700')])[0], 78)
+        def without_line(name, start):
+            return lambda settings: [item for item in settings if item[0] != name or not item[1].startswith(start)]
+        for name, start, code in (
+                ('TemporaryFileSystem', '/tmp', 78), ('TemporaryFileSystem', '/var/tmp', 78),
+                ('TemporaryFileSystem', '/run', 82), ('TemporaryFileSystem', '/dev:', 81),
+                ('RestrictAddressFamilies', '', 86), ('RestrictNamespaces', '', 87),
+                ('SystemCallFilter', '~io_uring', 75), ('SystemCallFilter', '~shmget', 88)):
+            with self.subTest(name=name, start=start):
+                self.assertEqual(self.start(change=without_line(name, start))[0], code)
+        for sound, code in (('any', 0), ('direct', 0), ('pulse', 0), ('pipewire', 0)):
+            self.assertEqual(self.start(sound=sound)[0], code)
+        self.assertEqual(self.start(sound='direct', change=lambda settings: [
+            *settings, ('BindPaths', '-%t/pulse')])[0], 77)
+        self.assertEqual(self.start(sound='direct', change=without_line('BindPaths', '-/dev/snd'))[0], 80)
         self.assertEqual(self.start(change=without('PrivateNetwork'))[0], 79)
         self.assertEqual(self.start(network=False)[0], 79)  # The setting is there, but could not be followed.
 
@@ -3098,9 +3280,11 @@ class RealProtectionTest(unittest.TestCase):
             'write': {'home': 'EROFS', 'install': 'EROFS', 'music': 'EROFS', 'run': 'EROFS', 'own': 'ok', 'tmp': 'ok',
                       'usr': 'EROFS'},
             'pulse mode': 'ok', 'pulse': 'ok', 'pipewire': 'ok', 'own socket': 'ok',
-            'bus': 'ENOENT', 'systemd': 'ENOENT', 'docker': 'ECONNREFUSED', 'podman': 'ENOENT', 'tmux': 'ENOENT',
+            'bus': 'ENOENT', 'systemd': 'ENOENT', 'docker': 'ENOENT', 'podman': 'ENOENT', 'tmux': 'ENOENT',
             'no file': 'ECONNREFUSED', 'temporary files': [],
-            'system bus': 'ok',  # A known limit: see docs/private-install.md.
+            'system bus': 'ENOENT', 'shared memory folder': 'ENOENT', 'shared memory': 'EPERM', 'run': ['user'],
+            'devices': ['full', 'null', 'random', 'shm', 'snd', 'urandom', 'zero'], 'random': 4, 'null': 'ok',
+            'card': ['pcmC0D0p'], 'card opens': 'ok', 'later card': True,
             'in the runtime folder': ['cassist', 'pipewire-0', 'pulse'],
             'runtime folder accepted by the player': True, 'network': 'EAFNOSUPPORT',
             'read': 'ok'})

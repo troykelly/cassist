@@ -27,11 +27,12 @@ account. It never uses `sudo` and never writes to the music folder.
 
 ## What the machine needs
 
-- 64-bit Linux on arm64 or x86_64, with systemd and a normal user login.
+- 64-bit Linux on arm64 or x86_64, with systemd 252 or newer and a normal user
+  login. Debian 11 and Ubuntu 22.04 have older ones and are refused.
 - Python 3.10 or newer, git, `busctl` (part of systemd), a C compiler, and the exact Rust version pinned in
   [the CI workflow](../.github/workflows/scaffold.yml). The tool does not install them.
-- `ffmpeg` and `aplay`, a readable music folder, and a working ALSA device. Use
-  `default` or a `plughw:` name: the player refuses raw `hw:` devices.
+- `ffmpeg` and `aplay`, a readable music folder, and a sound card that ALSA can use.
+  Use a `plughw:` device: see [Sound](#sound). The player refuses raw `hw:` devices.
 - Permission for this account to create user namespaces, which systemd needs to
   protect a user service. Ubuntu 24.04 and 26.04 do not allow it by default: see
   [Where the install is not possible](#where-the-install-is-not-possible).
@@ -64,7 +65,7 @@ commit file by file, so local Git attributes cannot change what is built.
 Run these from the checkout, as the user who will play music:
 
 ```sh
-tools/private-install/private_install.py install --library "/path/to/music" --device default
+tools/private-install/private_install.py install --library "/path/to/music" --device plughw:CARD=Device
 tools/private-install/private_install.py status
 tools/private-install/private_install.py upgrade
 tools/private-install/private_install.py rollback
@@ -131,7 +132,7 @@ less than 2 GB of disk space or 1 GB of memory and swap is free. Those limits
 are guesses: no build on a small machine has been measured.
 
 Before each start, the service's one command checks its own protection, then becomes
-the player. It also and runs `ffmpeg` and
+the player. It also runs `ffmpeg` and
 `aplay` once to print their versions. It plays nothing. **Sound from the service
 is not tested**, including through PipeWire or PulseAudio: play a track to check.
 If there is no sound, run `status`. `output_unavailable` or `output_failed` means
@@ -223,30 +224,31 @@ the player. Such a program can
 
 - read your files, but not change them: everything mounted when the service
   starts is read-only to it, including your home folder and the music. It can
-  write only to `$XDG_RUNTIME_DIR/cassist`, to `$XDG_RUNTIME_DIR/pulse`, and to
-  its own empty `/tmp` and `/var/tmp`;
+  write only to `$XDG_RUNTIME_DIR/cassist` and to its own empty `/tmp`,
+  `/var/tmp` and `/dev/shm`;
 - not open network connections. It has a network of its own with nothing in it,
   and io_uring, which gets around the older limit, is blocked;
-- not ask your D-Bus, systemd, Docker, Podman or tmux to start programs outside.
-  In `$XDG_RUNTIME_DIR` it sees only its own folder and the PulseAudio and
-  PipeWire sockets.
+- not reach other programs through `/run`, `$XDG_RUNTIME_DIR`, `/tmp`, `/dev/shm`,
+  shared memory or your terminals. So it cannot ask D-Bus, systemd, Docker, Podman
+  or tmux to start programs outside. Of the devices it sees only the sound cards
+  and a few harmless ones.
 
 It does **not** protect against
 
 - reading: it can read what you can read, though it has no network to send it;
 - sockets that a program keeps in your home folder. If such a program starts
   others on request, that is a way out;
-- the sound server. The service must talk to it. PulseAudio loads its own modules
-  on request, and some of them use the network;
-- the system D-Bus in `/run/dbus`. PipeWire uses it to ask for steady playback. A
-  program there can ask system services for things. Those that matter normally ask
-  for a password first; what each one on your machine allows was not checked;
+- a sound server, if you allow one: see [Sound](#sound);
+- signals: it can stop, slow down or disturb your other programs;
+- recording: a sound card that can record is within its reach;
 - a drive mounted later, even inside the music folder: it stays writable to the
   service until the service restarts;
-- stopping or disturbing your other programs, or faults in Linux or systemd.
+- faults in Linux or systemd.
 
-If the sound server itself is restarted, restart the player too: it still sees the
-old socket.
+What this rests on: the settings and the check were run with systemd 257, on a test
+system without control groups, a sound card or a sound server. Systemd 252, as in
+Debian 12, should behave the same according to its source, but nobody has run it.
+Older versions are refused.
 
 An install from before a protection was added gets it at the next `install`,
 `upgrade` or `rollback` with the current tool, and `status` says so until then. An
@@ -256,20 +258,40 @@ the current tool has changed the install, older tools refuse to.
 
 If a restart fails, an older player may still be running without newer protection.
 The tool records that a restart is due before it changes the service, and `status`
-fails until a new start has proved healthy. `status` also says when service files
-changed after the player started, and `install` then restarts it.
+fails until a new start has proved healthy. `status` also says when files that
+change this service were added or removed after the player started, and `install`
+then restarts it. A file that takes protection away keeps the player from starting,
+so `install`, `upgrade` and `rollback` name it and refuse before changing anything.
 
-### Sharing the sound card
+### Sound
 
-With PipeWire or PulseAudio, use `--device default`; they share the sound card.
-Without them, usually only one program at a time can use it directly. If another
-one holds it, playback fails with `output_failed`. `install` and `status` then name
-that program if the system says which it is. ALSA's own sharing (`dmix`) needs a
-socket in `/tmp` only on Linux kernels with a sound interface older than 2.0.8, and
-there the service cannot take part.
+Use the sound card directly, with a `plughw:` device from the list that `aplay -L`
+prints. That needs no other program. Usually only one program can then use the card
+at a time; if another one holds it, playback fails with `output_failed`, and
+`install` and `status` name that program if the system says which it is. A card
+that is plugged in later is seen without a restart, unless there was none at all
+when the service started: then the service waits and tries again.
 
-Nothing the service needs may be in `/tmp` or `/var/tmp`: `install` refuses a music
-folder, `ffmpeg`, `aplay` or data folder there.
+`default` often leads to PulseAudio or PipeWire. These sound servers let several
+programs play at once, but they are a risk here. They take requests to load program
+code from every program that may play sound. According to their source, a hostile
+music file could use that to run programs as you, outside all protection above. The
+whole attack was not tried, and PipeWire's own connection was not shown to be safer
+than PulseAudio's. So `install` refuses such a device unless you add
+`--allow-sound-server`. The service then sees that one server and no other.
+
+An install from before this was recorded keeps its device, and `status` mentions the
+risk. The next `install` or `upgrade` asks for the decision.
+
+With a sound server, the service sees it as it was at the start. If the server starts
+or restarts later, the player may have no sound until it restarts too.
+
+ALSA's own mixing (`dmix`) shares memory between programs, which this service may not
+do, so such devices are refused.
+
+Nothing the service needs may be in `/tmp`, `/var/tmp`, `/run` or `/dev`: `install`
+refuses a music folder, `ffmpeg`, `aplay` or data folder there. A drive that the
+desktop mounted below `/run/media` works, if its name has no colon.
 
 ### Names
 
