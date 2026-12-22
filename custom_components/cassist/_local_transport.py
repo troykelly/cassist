@@ -89,7 +89,8 @@ def _peer_gave_up(error: ssl.SSLError) -> bool:
 
     Our own checks run after the handshake, or fail with another reason, such
     as a bad signature. OpenSSL reports the alert N of a peer as reason 1000 + N,
-    and Python shows only that number if the alert has no name.
+    and Python shows only that number if the alert has no name. Python before
+    3.14 does not even show it: such an alert then stays a wrong identity.
     """
     if isinstance(error, (ssl.SSLEOFError, ssl.SSLZeroReturnError)):
         return True

@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import socket
+import sys
 import time
 import traceback
 import unittest
@@ -246,11 +247,13 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_alert_before_a_certificate_is_a_lost_connection(self):
         # close_notify, unexpected_message, handshake_failure, internal_error,
-        # user_canceled, the oddly named ones, and one that has no name.
+        # user_canceled, the oddly named ones, and two that have no name.
         for level, code in ((1, 0), (2, 0), (2, 10), (2, 40), (2, 80), (2, 90), (2, 110), (2, 112), (2, 113),
                             (2, 116), (2, 120), (2, 255)):
+            nameless = level == 2 and code in (0, 255)
+            expected = IdentityMismatch if nameless and sys.version_info < (3, 14) else client.Unavailable
             with self.subTest(level=level, code=code):
-                await self.refused(client.Unavailable, await self.alerting(level, code))
+                await self.refused(expected, await self.alerting(level, code))
 
     async def test_our_own_tls_failures_stay_a_wrong_identity(self):
         import ssl
