@@ -102,8 +102,8 @@ class CrashTest(InterruptedCase):
         await self.call("media_stop")
         await self.shows(self.after_stop)
         self.assertEqual(self.sent(), ["next", "stop"])
-        await self.call("media_stop", person=False)
-        self.assertEqual(self.sent(), ["next", "stop", "stop"])
+        await self.call(f"media_{self.allowed_again}", person=False)
+        self.assertEqual(self.sent(), ["next", "stop", self.allowed_again])
         self.assertEqual((self.engine.pairings, self.tokens()), (1, self.engine._tokens))
 
     async def test_while_a_command_is_open(self):
