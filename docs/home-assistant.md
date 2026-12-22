@@ -122,10 +122,13 @@ Home Assistant, in writing and for one exact commit. There are no automatic upda
   `--lan-address`. If the music computer has a firewall, allow that TCP port from your
   home network only. **Never forward the port in your router**, and never open it to the
   internet.
-- The service of the [private installer](private-install.md) cannot be reached over the
-  network yet. For now, start the player as the
-  [player's guide](local-player.md#pairing-devices) shows. It then runs without the
-  protection of that service, and only while its terminal is open.
+- **Better wait until the [private installer](private-install.md) offers network control.**
+  Its service cannot be reached over the network yet. Starting the player in a terminal
+  with network control, as the [player's guide](local-player.md#pairing-devices) shows, is
+  possible but **not recommended**. It then runs without the protection of that service: a
+  fault in the player, or in the program that decodes your music, could reach everything
+  that your user can, also your files and the network. The player's own secret key lies in
+  a folder that your other programs can read. And the music ends with the terminal.
 - Home Assistant needs the internet at the first start with Cassist, because it downloads
   the Python packages that Cassist needs.
 
@@ -148,8 +151,8 @@ rm -r cassist-new && echo "Installed $COMMIT"
 ```
 
 It replaces the old files only after the new ones have arrived. If it does not end with
-`Installed`, nothing may have changed: delete the folder `cassist-new` and try again.
-Then restart Home Assistant completely. An update keeps your pairing.
+`Installed`, delete the folder `cassist-new` and run it again before you restart anything.
+After `Installed`, restart Home Assistant completely. An update keeps your pairing.
 
 To see which commit is installed, run `cat custom_components/cassist/installed-commit.txt`
 in the same folder. Home Assistant shows version 0.0.0 for every commit.
