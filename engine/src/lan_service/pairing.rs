@@ -2,7 +2,7 @@
 
 use super::{
     http::{PairingRequest, Problem},
-    Identity, LocalService, State, CONNECTION_DEADLINE,
+    ws, Identity, LocalService, State, CONNECTION_DEADLINE,
 };
 use crate::lan::{
     ClockSample, ControllerId, GrantId, LanAuthority, PairedController, PairingError, PairingStore,

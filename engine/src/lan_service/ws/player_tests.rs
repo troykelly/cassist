@@ -1689,7 +1689,7 @@ fn too_many_player_watches_are_refused() {
     rig.connect(async |peer| {
         peer.request(1, "localplayer.watch", "{}").await;
         peer.code(1, "rate_limited").await;
-        open.pop();
+        drop(open.pop());
         peer.watch(2).await;
     });
 }
