@@ -6,8 +6,8 @@ use super::{
         flight::{self, Control, Done, Flight, Job, Outcome, Place, Refusal, Stage},
         orders::{Controllers, Denied, Slot},
         pages::Pages,
-        watch::{Event, Shown, Watch, Watches},
-        Entry as PlayerEntry, Identifier, Identifiers,
+        watch::{Event, Place as WatchPlace, Shown, Watch, Watches},
+        Entry as PlayerEntry, Identifier, Identifiers, Linked,
     },
     sessions::watch::{self, ReleaseFence, Subscription, WatchScope},
     ws_library, State,
@@ -57,8 +57,18 @@ const MAX_RESULT_BODY: usize = 64 * 1024;
 const FRAME_TIME: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(60);
 const SEND_TIME: Duration = Duration::from_secs(2);
-const MAX_SOCKETS: usize = 2;
+/// Four player devices, each with a second connection while it pairs again: that
+/// makes it a new controller, and the old one can still be connected. One more
+/// is kept free of watches, see `player::watch`.
+pub(super) const MAX_SOCKETS: usize = 9;
 const ACK_TIME: Duration = Duration::from_secs(10);
+/// Messages in one second, more of which end the connection.
+const MAX_MESSAGES: u32 = 32;
+/// Browse requests among them that a player connection may make. More are refused,
+/// so that a client that loads many folders a little too fast is told so before it
+/// loses its connection. The refused ones count as messages too. A whole folder has
+/// 16 pages.
+const MAX_BROWSES: u32 = 24;
 
 fn detail_deadline(request: Instant, now: Instant) -> Instant {
     request.min(now + library::PROVIDER_DEADLINE)
@@ -131,8 +141,7 @@ impl Handshake {
     pub(super) fn local_wave_offered(&self) -> bool {
         self.4
     }
-    /// Exactly one header with exactly this value. Not echoed yet, so nothing is
-    /// negotiated and no client may use the extension.
+    /// Exactly one header with exactly this value.
     pub(super) fn local_player_offered(&self) -> bool {
         self.5
     }
@@ -201,6 +210,7 @@ impl Handshake {
         watch: bool,
         commands: bool,
         detail: bool,
+        local_player: bool,
     ) -> io::Result<()> {
         let mut input = [0; 60];
         input[..24].copy_from_slice(&self.0);
@@ -229,7 +239,13 @@ impl Handshake {
         } else {
             ""
         };
-        let reply = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {value}\r\nSec-WebSocket-Protocol: {SUBPROTOCOL}\r\n{watch}{commands}{detail}{local_wave}\r\n");
+        // The same for every controller, and whether or not there is a player.
+        let local_player = if local_player {
+            "Cassist-Local-Player: 1\r\n"
+        } else {
+            ""
+        };
+        let reply = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {value}\r\nSec-WebSocket-Protocol: {SUBPROTOCOL}\r\n{watch}{commands}{detail}{local_wave}{local_player}\r\n");
         stream.write_all(reply.as_bytes()).await?;
         stream.flush().await
     }
@@ -239,8 +255,8 @@ impl Handshake {
 pub(super) struct Registry(
     Mutex<[Option<Entry>; MAX_SOCKETS]>,
     Identifiers<PlayerEntry>,
-    Controllers,
-    Watches,
+    std::sync::Arc<Controllers>,
+    std::sync::Arc<Watches>,
     #[cfg(test)] std::sync::atomic::AtomicUsize,
 );
 struct Entry {
@@ -266,12 +282,13 @@ impl Registry {
     }
 
     /// What player controllers have open. A command that the player already has
-    /// outlives the connection and the binding.
+    /// outlives the connection, the binding and this service.
     pub(super) fn controllers(&self) -> &Controllers {
         &self.2
     }
 
-    pub(super) fn player_watches(&self) -> &Watches {
+    /// The connections with a watch of either kind.
+    pub(super) fn watches(&self) -> &std::sync::Arc<Watches> {
         &self.3
     }
 
@@ -279,6 +296,7 @@ impl Registry {
     /// `identifiers().sweep()` once the authority is no longer locked.
     pub(super) fn invalidate(&self, mut affected: impl FnMut(ControllerId, u64) -> bool) -> bool {
         self.1.retain(|id, revision| !affected(id, revision));
+        self.3.end(&mut affected);
         let Ok(entries) = self.0.lock() else {
             return false;
         };
@@ -310,7 +328,7 @@ pub(super) struct Admission<'a> {
     pub(super) detail: bool,
     local_wave: bool,
     /// The client offered the player extension and the kernel probes this
-    /// connection. Not negotiated yet: until the echo, `serve` ignores it.
+    /// connection. `Extension::negotiated` then decides.
     pub(super) local_player: bool,
     /// Fixed for this binding revision, like every right.
     only_player: bool,
@@ -497,6 +515,7 @@ struct ActiveWatch {
     digest: [u8; 32],
     due: Option<Instant>,
     last_release: Instant,
+    place: WatchPlace,
 }
 impl ActiveWatch {
     fn encode_id(&self) -> String {
@@ -512,6 +531,10 @@ impl ActiveWatch {
     ) -> Result<(Self, Value), Problem> {
         let mut id = [0; 16];
         getrandom::fill(&mut id).map_err(|_| Problem::Unavailable)?;
+        let watches = state.app.watches();
+        let place = watches
+            .open(admission.controller, admission.revision)
+            .ok_or(Problem::RateLimited)?;
         let (subscription, snapshot) = admission.authorized(state, |user| {
             watch::register(state, user, admission.controller, scope)
         })?;
@@ -523,6 +546,7 @@ impl ActiveWatch {
                 digest: snapshot_digest(&snapshot),
                 due: None,
                 last_release: Instant::now(),
+                place,
             },
             snapshot,
         ))
@@ -612,11 +636,13 @@ async fn watch_changed(watches: &[Option<ActiveWatch>; 2]) -> usize {
 }
 impl Drop for Admission<'_> {
     fn drop(&mut self) {
-        if let Ok(mut entries) = self.registry.0.lock() {
-            entries[self.slot] = None;
-        }
+        // First, so that never more controllers count as connected than there are
+        // connections.
         if self.only_player {
             self.registry.identifiers().disconnect(self.controller);
+        }
+        if let Ok(mut entries) = self.registry.0.lock() {
+            entries[self.slot] = None;
         }
     }
 }
@@ -1409,30 +1435,65 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
 /// Whether this engine negotiates the player extension with those who offer it,
 /// and its player. `State` has the only one.
 pub(super) enum LocalPlayer {
+    /// The player cannot run on this system, so nothing is echoed.
+    #[cfg(any(test, not(target_os = "linux")))]
     Off,
     /// `None` if the engine has no player. The client cannot tell.
-    #[cfg_attr(not(test), allow(dead_code, reason = "comes with the echo"))]
-    On(Option<std::sync::Arc<dyn flight::Player>>),
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    On(Option<Linked>),
 }
 
 impl LocalPlayer {
+    /// For a service that gets no player.
+    #[cfg(target_os = "linux")]
+    pub(super) fn none() -> Self {
+        Self::On(None)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn none() -> Self {
+        Self::Off
+    }
+
+    /// An empty registry, but with what the controllers still have open.
+    pub(super) fn registry(&self) -> Registry {
+        let mut registry = Registry::default();
+        if let Self::On(Some(linked)) = self {
+            registry.2 = std::sync::Arc::clone(linked.controllers());
+        }
+        registry
+    }
+
+    /// Whether the reply to this upgrade echoes the offer.
+    pub(super) fn echoes(&self, admission: &Admission<'_>) -> bool {
+        self.extension().negotiated(admission).is_some()
+    }
+
+    /// Whether a paired device can use a player here.
+    #[cfg(target_os = "linux")]
+    pub(super) fn has_player(&self) -> bool {
+        matches!(self, Self::On(Some(_)))
+    }
+
     fn extension(&self) -> Extension<'_> {
         match self {
+            #[cfg(any(test, not(target_os = "linux")))]
             Self::Off => Extension::Off,
-            Self::On(player) => Extension::On(player.as_deref()),
+            Self::On(linked) => Extension::On(linked.as_ref().map(Linked::player)),
         }
     }
 }
 
 /// The same for one connection.
 pub(super) enum Extension<'a> {
+    #[cfg(any(test, not(target_os = "linux")))]
     Off,
     On(Option<&'a dyn flight::Player>),
 }
 
 impl<'a> Extension<'a> {
-    /// `None` if this connection has the base protocol only. The echo has to ask
-    /// this too, so that it always agrees with the loop.
+    /// `None` if this connection has the base protocol only. The echo asks this
+    /// too, so it always agrees with the loop.
     fn negotiated(self, admission: &Admission<'_>) -> Option<Option<&'a dyn flight::Player>> {
         match self {
             Self::On(player) if admission.local_player => Some(player),
@@ -1526,7 +1587,7 @@ pub(super) async fn serve_with<S: AsyncRead + AsyncWrite + Unpin>(
                 let now=Instant::now();
                 if now-second>=Duration::from_secs(1) {second=now;per_second=0;}
                 per_second+=1;
-                if per_second>32 || admission.check(state).is_err() {break;}
+                if per_second>MAX_MESSAGES || admission.check(state).is_err() {break;}
                 let code=match message {
                     Some(Ok(Message::Text(text)))=>{
                         let first=ws.get_mut().finish(); base.idle.activity(now);
@@ -1837,6 +1898,7 @@ impl<'a> Base<'a> {
                 return false;
             }
             ws.get_mut().watch_fence = None;
+            watch.place.start();
             watch.last_release = Instant::now();
             watch.due = Some(watch.last_release + ACK_TIME);
             self.watches[index] = Some(watch);
@@ -1942,6 +2004,7 @@ async fn serve_player<'a, S: AsyncRead + AsyncWrite + Unpin>(
         base: Base::new(state, admission, idle),
         pages: None,
         watch: None,
+        browses: (Instant::now(), 0),
     }
     .run()
     .await;
@@ -1968,7 +2031,9 @@ struct PlayerSocket<'s, 'a, S> {
     base: Base<'a>,
     /// The list whose pages the client can still ask for.
     pages: Option<Pages>,
-    watch: Option<Watch<'a>>,
+    watch: Option<Watch>,
+    /// How many browse requests came since this second began.
+    browses: (Instant, u32),
 }
 
 impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
@@ -2005,7 +2070,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
                         per_second = 0;
                     }
                     per_second += 1;
-                    if per_second > 32 || self.admission.check(self.state).is_err() {
+                    if per_second > MAX_MESSAGES || self.admission.check(self.state).is_err() {
                         return End::Silent;
                     }
                     self.message(message, &mut last, now).await
@@ -2148,6 +2213,10 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
         if let Err(problem) = allowed {
             return self.fail(id, problem_code(problem)).await;
         }
+        if matches!(operation, Asked::Browse(_) | Asked::Page(..)) && self.browses_too_often() {
+            // Before anything ends the held list, so its cursors stay valid.
+            return self.fail(id, "rate_limited").await;
+        }
         match operation {
             // It never waits, so it needs no place.
             Asked::Watch => self.admit_watch(id, deadline, player).await,
@@ -2157,6 +2226,16 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
             Asked::Control(Control::Stop) => self.admit_stop(id, deadline).await,
             Asked::Control(control) => self.admit_control(id, deadline, control).await,
         }
+    }
+
+    fn browses_too_often(&mut self) -> bool {
+        let now = Instant::now();
+        let (since, count) = &mut self.browses;
+        if now - *since >= Duration::from_secs(1) {
+            (*since, *count) = (now, 0);
+        }
+        *count += 1;
+        *count > MAX_BROWSES
     }
 
     /// A snapshot that is young enough to send, with its right checked in the same
@@ -2193,8 +2272,12 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
         if self.watch.is_some() {
             return self.fail(id, "rate_limited").await;
         }
-        let watches = self.state.app.player_watches();
-        let Some(place) = watches.open(self.admission.controller) else {
+        let Admission {
+            controller,
+            revision,
+            ..
+        } = *self.admission;
+        let Some(place) = self.state.app.watches().open(controller, revision) else {
             return self.fail(id, "rate_limited").await;
         };
         let mut watch_id = [0; 16];
@@ -2619,7 +2702,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
     }
 }
 
-async fn player_changed(watch: &mut Option<Watch<'_>>) {
+async fn player_changed(watch: &mut Option<Watch>) {
     match watch {
         Some(watch) => watch.ready().await,
         None => std::future::pending().await,

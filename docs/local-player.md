@@ -1,7 +1,8 @@
 # Local music player
 
 A private command-line player for one Linux user. It plays files from one local
-directory through one ALSA device. It needs no account, app or network.
+directory through one ALSA device. It needs no account, app or network. Other devices
+can control it only if you turn that on and [pair them](#pairing-devices).
 
 ## Use
 
@@ -50,8 +51,9 @@ non-zero and prints one short error category, such as `not_found`,
 | `queueTruncated` | `true` if the folder holds more than the queue |
 | `skippedTracks` | Number of files in the folder that could not be played |
 | `lastSkipped` | Of those, the one tried last: its `track` and `error` |
+| `lan` | [Network control](#pairing-devices), if it is on: its `state` (`starting`, `running` or `failed`), and the `reason` and `address` if known |
 
-The last seven are absent when they do not apply. The queue fields are absent for a
+The last eight are absent when they do not apply. The queue fields are absent for a
 single file. `trackInstance` changes whenever a file starts, even the same one again.
 Pause, resume and seek keep it. After a folder ends, the two skip fields stay until the next `play` or
 `stop`.
@@ -67,11 +69,251 @@ allow names over 255 bytes, for example 90 Chinese characters. If any entry is l
 out, standard error says how many and why, in a line that begins with
 `unsupported_names`.
 
+### Pairing devices
+
+With network control on, the player's `serve` command has the options `--state` and
+`--lan-address`. You can then pair a device, such as Home Assistant, that may control
+the player or only view it.
+
+**Known security limit: turn this on only if you trust where your music files come
+from.** The player keeps a private key and the list of pairings in its state folder.
+`ffmpeg` and `aplay` run as the same user as the player. A music file that is made to
+take over `ffmpeg` could therefore:
+
+- read or change the key and the pairings, and so pretend to be your player;
+- pair a device of its own.
+
+Even with network control off, such a file could do anything that your user may do. The
+installer's service narrows that. A player started by hand does not. Network control
+adds the key and the pairings to what it can reach.
+
+The player does not prevent this yet. So use network control only on a computer where
+you accept that risk. The installer does not offer it for this reason. This warning goes
+away once `ffmpeg` and `aplay` can reach neither the state folder nor the player's
+commands, directly or through another program of your user. If you suspect such a file,
+[make a new key](#if-the-key-may-be-known-to-others).
+
+To turn network control on, make a private folder once, and add two options to the
+`serve` command:
+
+```sh
+mkdir -m 700 -p "$HOME/cassist-state"
+cassist-engine player serve --library /srv/music --device default \
+  --ffmpeg /usr/bin/ffmpeg --aplay /usr/bin/aplay \
+  --state "$HOME/cassist-state" --lan-address 192.168.1.20:8443
+```
+
+Use this computer's own private address, and a port from 1024 up. `ip -4 address` lists
+its addresses.
+
+Run these as the user who started the player:
+
+```sh
+cassist-engine player pair                  # a code for a device that may control
+cassist-engine player pair --view-only      # a code for a device that may only view
+cassist-engine player paired                # the list of pairings
+cassist-engine player unpair 3              # remove the pairing with ID 3
+```
+
+They print sentences instead of short error categories. The answer goes to standard
+output, and anything that went wrong to standard error with a non-zero exit status. A
+closed standard output, as with `>&-` in a shell, is not noticed: nothing is shown.
+
+`pair` prints the address and one code. All values here are made up:
+
+```text
+A device that you pair sees the names of your music folders and files.
+It can also control the player.
+A pairing usually lasts 30 days.
+
+Enter this address on the device:
+
+https://192.168.1.20:8443
+
+Then enter this code. It is one code, even if it fills several lines:
+
+EXAMPLE-ONLY-a-real-code-has-about-220-characters
+
+The code works once, within 5 minutes. Do not share it with anyone else.
+```
+
+With `--view-only`, the second line is `It cannot control the player.` The code is
+shown once and cannot be shown again. Run `pair` again for another one. It is kept out
+of errors and of the player's messages, but your terminal may keep what it showed.
+
+`pair` makes no code if this computer's clock seems to be wrong. Before the code, it also
+says if the player has no record of an earlier pairing. That is normal the first time.
+Later, it can mean that the state folder is missing or empty.
+
+`paired` lists the pairings, newest first:
+
+```text
+Pairings, newest first:
+
+ID  Access     Paired                           Ends
+12  control    5 minutes ago (2026-12-22 UTC)   in 29 days (2027-01-21 UTC)
+3   view only  21 days ago (2026-12-01 UTC)     in 9 days (2026-12-31 UTC)
+
+ID 12 was paired with the newest code.
+To remove a pairing, use its ID. For ID 12, run:
+cassist-engine player unpair 12
+```
+
+Below the list it names problems, such as a full disk, a wrong clock or a removal that
+is not saved. The dates are in UTC, so near midnight they can differ from yours by one
+day. Ages and remaining times are rounded down. If this computer's clock was wrong when
+a device was paired, they are wrong too: `in the future` means that the clock was ahead
+then, or is behind now. A pairing that has ended leaves the list.
+
+If the player says that the clock is wrong although it is right, the clock was far ahead
+before, and the saved pairings hold that time. This does not end by itself while the
+player runs, and a short stop does not help. Begin a new list of pairings, as described
+below. Pairings made after such a clock was corrected can also end earlier than the list
+says, by up to 23 days.
+
+A pairing keeps its ID, and no other pairing gets it while the saved pairings exist.
+IDs start again after the state folder is emptied or an older copy of it is restored.
+
+`unpair` removes one pairing at once:
+
+```text
+Pairing 3 (view only, paired 21 days ago, 2026-12-01 UTC) is removed.
+This is saved.
+```
+
+It exits 0 only if the removal is saved. Otherwise the device is removed for now, but
+may be paired again after the player restarts:
+
+```text
+Pairing 3 (view only, paired 21 days ago, 2026-12-01 UTC) is removed.
+But this is not saved. If the player restarts, the device may be paired again.
+Run this again:
+cassist-engine player unpair 3
+If that does not help, this shows more: cassist-engine player paired
+```
+
+Repeating it is safe. It then says `No device is paired with ID 3.` and saves again.
+An ID that was never used gives:
+
+```text
+There is no pairing with this ID. Nothing was removed.
+To see the pairings, run: cassist-engine player paired
+```
+
+If the commands cannot work, they say why and what to do. The most common answers:
+
+```text
+No player is running for this user.
+Start the player, or run this as the user who started it.
+```
+
+```text
+Network control of this player is off, so it cannot be used from other devices.
+To turn it on, start the player with the options --state FOLDER and
+--lan-address ADDRESS:PORT.
+```
+
+```text
+Network control of this player is still starting.
+Wait a few seconds. Then run this again.
+```
+
+```text
+Network control of this player is not running.
+Another program uses the player's port.
+Stop that program.
+The player tries again by itself. To check, run: cassist-engine player status
+```
+
+```text
+There is no free place for another device: 32 are paired.
+Remove one first. To see them, run: cassist-engine player paired
+```
+
+Keep this computer's address the same, for example with a reservation in your router. If
+it changes, start the player with the new one. All pairings stay valid, because they
+belong to the player's key and not to its address. But no device follows by itself.
+Enter the new address on each one that lets you change it, and pair the others again. In
+Home Assistant, that is **Reconfigure** with a new code. Each new code makes another
+pairing, so remove the old one with `unpair` afterwards.
+
+After an address change, `paired` shows a note about it until the player stops. No later
+start repeats it, and it can be missing if a start was interrupted or failed.
+
+Never run two players with copies of the same state folder. They have the same key, so a
+device cannot tell them apart, and a device that you remove from one stays paired with the
+other.
+
+Some messages ask you to begin a new list of pairings. Every device must then be paired
+again, and IDs start at 1 again. Stop the player itself, which `player stop` does not
+do: press Ctrl+C where `serve` runs, or use `systemctl --user stop cassist-player` for
+the installer's service. Rename the folder `pairings` in its state folder, and start the
+player, for that service with `systemctl --user start cassist-player`. With the state
+folder from the example above:
+
+```sh
+mv -T "$HOME/cassist-state/pairings" "$HOME/cassist-state/pairings-old"
+```
+
+If `pairings-old` already exists, use another unused name. Change nothing else in the
+state folder. Its folder `identity` holds the player's key.
+
+An older version of the player, for example after a rollback, accepts the pairings only
+at the address that was saved last. At any other one, its network control does not
+start, and it says `pairing_store_other_identity` or that the pairings belong to another
+address.
+
+Network control never holds up the music. If it fails, the player plays on, says why in
+`status` and in its log, and tries again by itself if waiting can help. With network
+control on, core dumps of the player and debugging it as the same user are off, because
+its memory holds the private key.
+
+With network control on, `status` prints its JSON line as always, and then on standard
+error the state of network control in words, for example:
+
+```text
+Network control of this player is on.
+Its address is:
+https://192.168.1.20:8443
+```
+
+#### If the key may be known to others
+
+Do this if you suspect that a music file has taken over `ffmpeg`, or that somebody has
+copied the state folder:
+
+1. Stop the player itself: press Ctrl+C in the terminal where `serve` runs. If the
+   installer's service runs it, use `systemctl --user stop cassist-player`. The command
+   `cassist-engine player stop` only ends the music and is not enough. Remove the
+   suspicious file from your music.
+2. Rename the state folder and make a new, empty one. With the example above:
+
+   ```sh
+   mv -T "$HOME/cassist-state" "$HOME/cassist-state-old"
+   mkdir -m 700 "$HOME/cassist-state"
+   ```
+
+   If `cassist-state-old` already exists, use another unused name.
+3. Could such a file have left a program behind that runs as your user, now or later? It
+   could read the new key too. If you cannot rule that out, start the player without
+   network control (without `--state` and `--lan-address`), only remove the player on each
+   device, and stop here: skip steps 4 and 5.
+4. Start the player, for the installer's service with
+   `systemctl --user start cassist-player`. It makes a new key, and no device is paired.
+5. On each device, remove the player first, then pair it as a new one. This matters:
+   until you remove it, the device still trusts the old key. In Home Assistant, check your
+   automations and dashboards afterwards.
+
+Never use the old folder or a backup of it again: they hold the old key. These steps only
+replace the key and the pairings. They do not undo anything else that such a file did as
+your user.
+
 ### Different versions
 
 Use the client of the same version as the running server. An older client refuses
 fields it does not know, so its `status` fails with `invalid_response` while a track
-is shown, although the player is fine. Its other commands still work.
+is shown, although the player is fine. With network control on, it always fails. Its
+other commands still work.
 
 The [private installer](private-install.md) can meet this after an interrupted
 upgrade: it asks with the old client while the new server may already run, and then
@@ -235,7 +477,8 @@ or that the system has no thread to spare. The other commands still work.
   filesystems mounted inside the library are readable.
 - The control socket is `$XDG_RUNTIME_DIR/cassist/player.sock`. Its directory is
   mode 0700 and the socket is mode 0600. The server and client each check that
-  the other has the same UID. There is no network listener.
+  the other has the same UID. There is no network listener unless you turn on network
+  control.
 - A request is one JSON line of at most 4 KiB, answered by one JSON line. Eight
   connections are served at once. Reads, writes and commands have deadlines.
 - A lock on the socket directory allows one server per user. The kernel releases
@@ -252,10 +495,11 @@ and the device is not measured, so `presentation` is `unknown`. No timing or
 synchronisation accuracy is claimed. Synchronised listening remains the job of
 the [broadcast architecture](architecture.md).
 
-**`ffmpeg` and `aplay` are external programs.** The owner supplies both paths.
-The engine gains no codec or ALSA dependency, and neither program is bundled or
-distributed. Decoder faults stay in a separate process. The cost is extra
-processes, and the installed `ffmpeg` must include decoders for the codecs above.
+**`ffmpeg` and `aplay` are external programs.** The owner supplies both paths. The
+engine gains no codec or ALSA dependency, and neither program is bundled or distributed.
+Decoder faults stay in a separate process, but that process has the rights of the same
+user, so it is [no protection](#pairing-devices) against a hostile file. The cost is
+extra processes, and the installed `ffmpeg` must include decoders for the codecs above.
 
 **The folder queue is private to this player.** The [v1 API](../api/v1/README.md)
 has no autonomous queue advance. That rule is unchanged: it governs sessions that

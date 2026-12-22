@@ -85,6 +85,8 @@ pub(super) struct Loaded {
     pub(super) wall_high_water: u64,
     /// The number for the next controller, from 1.
     pub(super) next_number: u32,
+    /// The file names another origin. The next save replaces that.
+    pub(super) moved: bool,
 }
 
 impl fmt::Debug for Identity {
@@ -249,6 +251,8 @@ impl fmt::Debug for Store {
 }
 
 impl Store {
+    /// Another origin than the stored one is accepted, and stored by the next
+    /// save. A crash before that leaves the old one. Another pin is refused.
     pub(super) fn open(dir: OwnedFd, identity: &Identity) -> Result<(Self, Loaded), Error> {
         let mut store = Self::claim(dir, identity)?;
         let loaded = match read_file(&store.directory, store.owner)? {
@@ -257,6 +261,7 @@ impl Store {
                 records: Vec::new(),
                 wall_high_water: 0,
                 next_number: 1,
+                moved: false,
             },
         };
         store.wall_high_water = loaded.wall_high_water;
@@ -733,6 +738,7 @@ fn decode(bytes: &[u8], identity: &Identity) -> Result<Loaded, Error> {
             .collect(),
         wall_high_water: body.wall_high_water,
         next_number: body.next_number,
+        moved: found.origin != identity.origin,
     };
     // Content has exactly one encoding. Comparing with it checks the values,
     // the checksum, and every byte that a JSON parser would let pass.
@@ -749,7 +755,9 @@ fn decode(bytes: &[u8], identity: &Identity) -> Result<Loaded, Error> {
     if expected.as_slice() != bytes {
         return Err(Error::Damaged);
     }
-    if found != *identity {
+    // Clients pin the key, so it alone says whose records these are. The origin
+    // is only where they find it. Whether to follow that is for them to decide.
+    if found.pin != identity.pin {
         return Err(Error::OtherIdentity);
     }
     Ok(loaded)

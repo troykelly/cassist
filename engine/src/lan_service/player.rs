@@ -18,14 +18,30 @@ pub(super) mod flight;
 pub(super) mod orders;
 pub(super) mod pages;
 #[cfg(target_os = "linux")]
-mod remote;
+pub(super) mod remote;
 #[cfg(test)]
 pub(super) mod tests;
 pub(super) mod watch;
 
-const MAX_CONTROLLERS: usize = 4;
+/// One for each connection, so that nobody who is connected is refused.
+const MAX_CONTROLLERS: usize = super::ws::MAX_SOCKETS;
 const MAX_IDENTIFIERS: usize = 4096;
+/// The names of one controller.
 const MAX_BYTES: usize = 2 * 1024 * 1024;
+/// What an identifier costs apart from its name: its places in four tables, which
+/// can be half empty or a little more, and its allocations. Calculated, not measured.
+const FIXED_COST: usize = 400;
+/// All identifiers of the engine, with their fixed cost. Four controllers with
+/// full tables need about as much.
+const MAX_TOTAL: usize = 12 * 1024 * 1024;
+/// A controller does not lose its newest identifiers to others as long as it has
+/// no more than this. The longest list needs less, with its folder and their paths.
+const KEPT: usize = 1024 * 1024;
+const LONGEST_LIST: usize = (1024 + 1) * (64 + 255 + FIXED_COST) + 2 * (4096 + 16);
+const _: () = assert!(LONGEST_LIST <= KEPT);
+// So there is always room for one full controller beside all others.
+const _: () =
+    assert!((MAX_CONTROLLERS - 1) * KEPT + MAX_BYTES + MAX_IDENTIFIERS * FIXED_COST <= MAX_TOTAL);
 
 /// A name in the library of the player. The player exists only on Linux, but the
 /// service on other systems too.
@@ -83,6 +99,37 @@ impl Named for Entry {
             #[cfg(not(any(target_os = "linux", test)))]
             Self::Absent => true,
         }
+    }
+}
+
+/// The player, and what its controllers have open. A clone shares both. The service
+/// can only get a clone of the one in `remote::PlayerLink`, which outlives it: the
+/// fields and `new` are private to this module.
+#[derive(Clone)]
+pub(super) struct Linked {
+    player: Arc<dyn flight::Player>,
+    controllers: Arc<orders::Controllers>,
+}
+
+impl Linked {
+    fn new(player: impl flight::Player + 'static) -> Self {
+        Self {
+            player: Arc::new(player),
+            controllers: Arc::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(player: impl flight::Player + 'static) -> Self {
+        Self::new(player)
+    }
+
+    pub(super) fn player(&self) -> &dyn flight::Player {
+        &*self.player
+    }
+
+    pub(super) fn controllers(&self) -> &Arc<orders::Controllers> {
+        &self.controllers
     }
 }
 
@@ -153,7 +200,8 @@ impl Serialize for Identifier {
 pub(super) enum Refused {
     /// These values alone exceed what one controller may keep.
     TooLarge,
-    /// Every place belongs to a controller that is connected.
+    /// Every place belongs to another controller that is connected. The service
+    /// has no more connections than places, so it never sees this.
     Full,
     /// No randomness.
     Unavailable,
@@ -164,7 +212,7 @@ pub(super) enum Refused {
 #[must_use]
 pub(super) struct Discarded<V> {
     _values: Vec<Arc<V>>,
-    _set: Option<Set<V>>,
+    _sets: Vec<Set<V>>,
 }
 
 struct Slot<V> {
@@ -273,15 +321,85 @@ impl<V: Stored> Set<V> {
     }
 
     fn trim(&mut self, discarded: &mut Vec<Arc<V>>) {
+        let before = self.slots.len();
         while self.slots.len() > MAX_IDENTIFIERS || self.bytes > MAX_BYTES {
-            let Some((_, id)) = self.order.pop_first() else {
-                return;
-            };
-            if let Some(old) = self.slots.remove(&id) {
-                self.names.remove::<V>(&old.value);
-                self.uncount(old.memory);
-                discarded.push(old.value);
+            if !self.forget_oldest(discarded) {
+                break;
             }
+        }
+        if self.slots.len() < before {
+            self.shrink();
+        }
+    }
+
+    fn forget_oldest(&mut self, discarded: &mut Vec<Arc<V>>) -> bool {
+        let Some((_, id)) = self.order.pop_first() else {
+            return false;
+        };
+        if let Some(old) = self.slots.remove(&id) {
+            self.names.remove::<V>(&old.value);
+            self.uncount(old.memory);
+            discarded.push(old.value);
+        }
+        true
+    }
+
+    fn cost(&self) -> usize {
+        self.bytes + self.slots.len() * FIXED_COST
+    }
+
+    /// Tables do not shrink by themselves. They keep room for the next page and for
+    /// the marks that removed entries leave, or each page could make them grow and
+    /// shrink again. So one can have up to about 2.5 times the places it needs.
+    fn shrink(&mut self) {
+        let count = self.slots.len();
+        if count * 2 < self.slots.capacity() {
+            let room = count + count / 4 + pages::ITEMS + 1;
+            self.slots.shrink_to(room);
+            self.names.shrink_to(room);
+        }
+    }
+}
+
+impl<V: Stored> Table<V> {
+    /// Makes room for what `controller` has just received: first at the cost of
+    /// those without a connection, then of whatever is the longest unused beyond
+    /// what each may keep.
+    fn trim(
+        &mut self,
+        controller: ControllerId,
+        discarded: &mut Vec<Arc<V>>,
+        ended: &mut Vec<Set<V>>,
+    ) {
+        let mut trimmed = false;
+        while self.sets.iter().map(Set::cost).sum::<usize>() > MAX_TOTAL {
+            let connected = &self.connected;
+            let idle = self
+                .sets
+                .iter()
+                .enumerate()
+                .filter(|(_, set)| {
+                    set.controller != controller && !connected.contains(&set.controller)
+                })
+                .min_by_key(|(_, set)| set.used)
+                .map(|(at, _)| at);
+            if let Some(at) = idle {
+                ended.push(self.sets.swap_remove(at));
+                continue;
+            }
+            let oldest = self
+                .sets
+                .iter_mut()
+                .filter(|set| set.cost() > KEPT)
+                .min_by_key(|set| set.order.first_key_value().map(|(used, _)| *used));
+            // There is one, as all together may keep less than the limit.
+            if !oldest.is_some_and(|set| set.forget_oldest(discarded)) {
+                break;
+            }
+            trimmed = true;
+        }
+        if trimmed {
+            self.sets.iter_mut().for_each(Set::shrink);
         }
     }
 }
@@ -317,7 +435,7 @@ impl<V: Stored> Identifiers<V> {
         })
     }
 
-    /// While connected, a controller does not lose its identifiers to another.
+    /// While connected, a controller keeps its newest identifiers, see `KEPT`.
     pub(super) fn connect(&self, controller: ControllerId) {
         self.lock().connected.push(controller);
     }
@@ -350,7 +468,7 @@ impl<V: Stored> Identifiers<V> {
         let refuse = |reason, values: Vec<(Arc<V>, Memory)>| {
             let discarded = Discarded {
                 _values: values.into_iter().map(|(value, _)| value).collect(),
-                _set: None,
+                _sets: Vec::new(),
             };
             (Err(reason), discarded)
         };
@@ -375,7 +493,7 @@ impl<V: Stored> Identifiers<V> {
             // Never in practice. It must not replace what another one means.
             return refuse(Refused::Unavailable, values);
         }
-        let mut replaced = None;
+        let mut ended = Vec::new();
         let at = match current {
             Some(at) => at,
             None => {
@@ -396,7 +514,7 @@ impl<V: Stored> Identifiers<V> {
                     }
                     known => known,
                 };
-                replaced = leaving.map(|at| table.sets.swap_remove(at));
+                ended.extend(leaving.map(|at| table.sets.swap_remove(at)));
                 table.sets.push(Set::new(controller, revision));
                 table.sets.len() - 1
             }
@@ -409,12 +527,13 @@ impl<V: Stored> Identifiers<V> {
             identifiers.push(set.put(value, fresh, table.clock, &mut discarded));
         }
         set.used = table.clock;
-        // These values fit, so only older ones have to go.
+        // These values fit, so only older ones have to go, here and below.
         set.trim(&mut discarded);
+        table.trim(controller, &mut discarded, &mut ended);
         drop(guard);
         let discarded = Discarded {
             _values: discarded,
-            _set: replaced,
+            _sets: ended,
         };
         (Ok(identifiers), discarded)
     }

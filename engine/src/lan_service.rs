@@ -11,7 +11,7 @@ mod keepalive;
 mod library;
 #[cfg(target_os = "linux")]
 mod pairing;
-#[cfg_attr(not(test), allow(dead_code))] // Until the player can be browsed.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // The player needs Linux.
 mod player;
 mod sessions;
 mod ws;
@@ -33,6 +33,8 @@ pub use pairing::{
     PairingHealth, PairingRevocation, PairingShutdownError, PairingStartError, RevocationSave,
     ShutdownSaveError,
 };
+#[cfg(target_os = "linux")]
+pub use player::remote::PlayerLink;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Serialize;
 pub use sessions::SessionCatalog;
@@ -52,7 +54,12 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
 
-const MAX_CONNECTIONS: usize = 8;
+/// Requests that are not an app socket, or not yet. Each ends within
+/// `CONNECTION_DEADLINE`.
+const SHORT_CONNECTIONS: usize = 8;
+/// App sockets can stay for days. They must not use up the places that a pairing
+/// needs, so they come on top.
+const MAX_CONNECTIONS: usize = ws::MAX_SOCKETS + SHORT_CONNECTIONS;
 const CONNECTION_DEADLINE: Duration = Duration::from_secs(5);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -156,6 +163,9 @@ struct State {
     /// Set if player controllers are stored. Otherwise all state is in memory.
     #[cfg(target_os = "linux")]
     pairings: Option<pairing::Pairings>,
+    /// Tests set this to end the worker with an error.
+    #[cfg(test)]
+    fails: std::sync::atomic::AtomicBool,
 }
 
 impl State {
@@ -172,7 +182,7 @@ impl State {
             .and_then(LanAuthority::start)
             .map_err(|_| io::Error::other("local authority initialization failed"))?;
         // Player controllers need stored pairings, so there is no player here.
-        let player = ws::LocalPlayer::Off;
+        let player = ws::LocalPlayer::none();
         Self::with_authority(
             identity, instance, authority, catalog, library, local_wave, player,
         )
@@ -198,12 +208,14 @@ impl State {
                 .transpose()?,
             library: library.map(LibraryCatalog::into_inner),
             local_wave: local_wave.map(|metadata| (instance, metadata)),
+            app: local_player.registry(),
             local_player,
             authority: Mutex::new(authority),
             output_wake,
-            app: ws::Registry::default(),
             #[cfg(target_os = "linux")]
             pairings: None,
+            #[cfg(test)]
+            fails: false.into(),
         })
     }
 
@@ -244,6 +256,8 @@ impl State {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let refresh = self.maintain_locked(&mut authority, output_alarm, ClockSample::now());
         drop(authority);
+        #[cfg(target_os = "linux")]
+        pairing::check_certificate(self);
         // Also frees what a stored revocation has removed since the last time.
         self.app.identifiers().sweep();
         refresh
@@ -735,6 +749,10 @@ async fn run(
             biased;
             _ = &mut stop => break,
             _ = maintenance.tick() => {
+                #[cfg(test)]
+                if state.fails.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(io::Error::other("synthetic failure"));
+                }
                 if state.maintain_authority(false) {
                     expiry = state.output_deadline();
                 }

@@ -6,8 +6,12 @@ python=$(command -v python)
 [[ $python = /* && $("$python" -I -B -c 'import sys; print(sys.version.split()[0])') = 3.14.10 ]]
 "$python" -I -B -c 'import platform, sys, sysconfig; assert sys.implementation.name == "cpython" and sys.platform == "linux" and platform.machine() == "x86_64" and not sysconfig.get_config_var("Py_GIL_DISABLED")'
 case ${1-} in
-  core) requirements=(homeassistant==2026.12.2 ruff==0.17.5); expected=2026.12.2; aws=1.43.117 ;;
-  plugin) requirements=(pytest-homeassistant-custom-component==0.13.375); expected=2026.10.4; aws=1.42.97 ;;
+  core) requirements=(homeassistant==2026.12.2 ruff==0.17.5); expected=2026.12.2; aws=1.43.117
+    core_commit=9bb855bb1b7c3ac0427c71e3f6a77af9b6a27dcd
+    constraints=127210b1234afbaef8fb64bdc70950b55c31e4cf2320957eb3d7164d242569ce ;;
+  plugin) requirements=(pytest-homeassistant-custom-component==0.13.375); expected=2026.10.4; aws=1.42.97
+    core_commit=357cae5c598dfcd7a0ea7dc5b1facccd4ec6037b
+    constraints=7260404c34adcc5aac1fb4e7384f989292cfce0e30e3a7a46e18383f34a8059f ;;
   *) printf 'expected profile core or plugin\n' >&2; exit 2 ;;
 esac
 [[ $# = 1 && -f $repo/custom_components/cassist/requirements-client.txt ]]
@@ -46,6 +50,13 @@ official=(--index-url https://pypi.org/simple --only-binary=:all:)
 # Match the boto3/botocore pair from each release's upstream package_constraints.txt.
 # Constraints only: this does not add AWS packages to the requested roots.
 printf 'boto3==%s\nbotocore==%s\n' "$aws" "$aws" > "$scratch/aws.txt"
+# Home Assistant installs with the constraints that its release ships. Resolve
+# with the same file, from the tagged commit, so that the tests meet the same
+# versions. After installation it must equal the copy inside the Core wheel.
+"${clean[@]}" /usr/bin/curl -q --fail --silent --show-error --proto =https --max-filesize 65536 --max-time 40 \
+  --output "$scratch/core.txt" \
+  "https://raw.githubusercontent.com/home-assistant/core/$core_commit/homeassistant/package_constraints.txt"
+printf '%s  %s\n' "$constraints" "$scratch/core.txt" | sha256sum --check --strict --quiet
 local_wheel=
 local_hash=
 pyric_uri=$("${clean[@]}" "$python" -I -B "$repo/tools/ha-client/prepare_pyric.py" "$scratch")
@@ -70,12 +81,12 @@ printf '%s\n' "${requirements[@]}" >> "$scratch/client.txt"
   timeout --kill-after=5s 150s "$uv" --no-config --no-cache --no-managed-python --no-python-downloads --no-progress \
   pip compile --python "$py" --only-binary :all: --default-index https://pypi.org/simple \
   --no-header --no-annotate --generate-hashes --no-emit-index-url --no-emit-find-links \
-  -c "$scratch/aws.txt" -o "$scratch/uv.txt" "$scratch/client.txt"
+  -c "$scratch/aws.txt" -c "$scratch/core.txt" -o "$scratch/uv.txt" "$scratch/client.txt"
 # Normalize rather than pass arbitrary compiled requirements syntax to pip.
 "${clean[@]}" "$py" -I -B "$repo/tools/ha-client/normalize_selection.py" \
   "$scratch/uv.txt" "$scratch/selected.txt" "$scratch/selected.json" "$pyric_wheel" "$local_wheel" "$local_hash"
 "${pip[@]}" install "${official[@]}" --dry-run --report "$scratch/resolution.json" --require-hashes \
-  -c "$scratch/aws.txt" -r "$scratch/selected.txt"
+  -c "$scratch/aws.txt" -c "$scratch/core.txt" -r "$scratch/selected.txt"
 # Freeze this run's binary closure. This is not a committed transitive lock;
 # a later run can select newer versions of unpinned upstream dependencies.
 "${clean[@]}" "$py" -I -B - "$scratch/resolution.json" "$scratch/resolution.txt" "$scratch/selected.json" "$expected" "$pyric_uri" "$local_wheel" "$local_hash" <<'PY'
@@ -155,10 +166,39 @@ PY
 # interpreter. All integration metadata in these tests is private and synthetic.
 cd -- "$repo"
 "${clean[@]}" "$py" -B -c 'from homeassistant.core import HomeAssistant; assert HomeAssistant'
+"${clean[@]}" "$py" -I -B - "$scratch/core.txt" <<'PY'
+import sys
+from pathlib import Path
+
+import homeassistant
+
+shipped = Path(homeassistant.__file__).with_name("package_constraints.txt")
+if shipped.read_bytes() != Path(sys.argv[1]).read_bytes():
+    raise SystemExit("constraints differ from the installed Core")
+PY
 "${clean[@]}" "$py" -B - <<'PY'
 import unittest
+from pathlib import Path
 
-for pattern, minimum in (("test_local_client.py", 27), ("test_core_lifecycle.py", 8)):
+# Each test file and the smallest number of its tests. Raise a number when tests
+# are added; never lower one. Both profiles run all of these.
+SUITES = (
+    ("test_local_client.py", 27), ("test_core_lifecycle.py", 8),
+    ("test_player_wire.py", 9), ("test_player_link.py", 74),
+    ("test_texts.py", 8), ("test_media_player.py", 26), ("test_sensor.py", 8),
+    ("test_guard.py", 13), ("test_runtime.py", 71), ("test_repairs.py", 38),
+    ("test_storage.py", 61), ("test_config_flow.py", 55), ("test_end_to_end.py", 10),
+    ("test_interruptions.py", 17), ("test_pairing_again.py", 9),
+    ("test_unreadable_file.py", 4),
+)
+# Run further down, each in its own way.
+SEPARATE = {"test_core_manager.py", "test_plugin_setup.py"}
+tests = Path("custom_components/cassist/tests")
+# With their folders: a file in a folder, or named *_test.py, would never run.
+found = {path.relative_to(tests).as_posix() for name in ("test*.py", "*_test.py") for path in tests.rglob(name)}
+if found != SEPARATE | {pattern for pattern, _ in SUITES}:
+    raise SystemExit("each HA test file must be listed here with its minimum count")
+for pattern, minimum in SUITES:
     suite = unittest.defaultTestLoader.discover("custom_components/cassist/tests", pattern)
     if suite.countTestCases() < minimum:
         raise SystemExit("expected HA test suite missing")
@@ -171,10 +211,38 @@ PY
 manager_test=$repo/custom_components/cassist/tests/test_core_manager.py
 "${clean[@]}" "$py" -I -B "$manager_test" CoreManagerTest.test_cold_add_failed_publication_reload_and_remove_across_restart
 "${clean[@]}" "$py" -I -B "$manager_test" CoreManagerTest.test_warm_approved_tls_load_and_unload
+if [[ $1 = plugin ]]; then
+  "${clean[@]}" "$py" -B - <<'PY'
+import pytest
+
+MINIMUM = 1
+
+
+class Witness:
+    passed = other = 0
+
+    def pytest_runtest_logreport(self, report):
+        if report.when == "call" and report.passed and not hasattr(report, "wasxfail"):
+            self.passed += 1
+        elif not report.passed or hasattr(report, "wasxfail"):
+            self.other += 1
+
+
+witness = Witness()
+status = pytest.main([
+    "-c", "/dev/null", "--rootdir", ".", "-p", "no:cacheprovider", "-o", "asyncio_mode=auto",
+    "--strict-markers", "-q", "custom_components/cassist/tests/test_plugin_setup.py",
+], plugins=[witness])
+if status != 0 or witness.other or witness.passed < MINIMUM:
+    raise SystemExit("expected HA plugin tests to pass")
+PY
+fi
 if [[ $1 = core ]]; then
-  "${clean[@]}" "$scratch/venv/bin/ruff" check --no-cache --isolated \
-    custom_components/cassist/__init__.py custom_components/cassist/_entry.py \
-    custom_components/cassist/_local_transport.py custom_components/cassist/client.py \
-    custom_components/cassist/tests/test_local_client.py custom_components/cassist/tests/test_core_lifecycle.py \
-    custom_components/cassist/tests/test_core_manager.py custom_components/cassist/tests/loopback_fixture.py
+  # The whole integration, so that no new file can be forgotten.
+  "${clean[@]}" "$scratch/venv/bin/ruff" check --no-cache --isolated custom_components/cassist
+  # Home Assistant's own validator for this Core release. The digest names the
+  # official x86-64 image; it runs without network and cannot change the checkout.
+  "${clean[@]}" timeout --kill-after=5s 120s docker run --rm --pull always --network none --cap-drop ALL \
+    --volume "$repo/custom_components:/github/workspace/custom_components:ro" \
+    ghcr.io/home-assistant/hassfest@sha256:64b49931106a5012aff1e03d71538719be496eec2805356a1153b876634b273c
 fi

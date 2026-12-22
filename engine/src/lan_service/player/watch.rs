@@ -4,11 +4,11 @@
 //! limits for the acknowledgement and for one event per second.
 
 use super::flight::Work;
-use crate::lan::ControllerId;
+use crate::{lan::ControllerId, lan_service::ws::MAX_SOCKETS};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde_json::{json, Value};
 use std::{
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 use tokio::time::{self, Instant};
@@ -16,8 +16,14 @@ use tokio::time::{self, Instant};
 #[cfg(test)]
 mod tests;
 
-const MAX_WATCHES: usize = 64;
+/// A connection with a watch of any kind may be silent for days, and every other one
+/// closes after a minute of silence. So one place is never taken for long, and
+/// somebody new can always connect soon, for example to send a `stop`.
+const MAX_WATCHING: usize = MAX_SOCKETS - 1;
 const MAX_PER_CONTROLLER: usize = 4;
+/// So that a client can end its watch and start a new one, also after a lost
+/// connection, before somebody else takes the seat.
+const KEEP_SEAT: Duration = Duration::from_secs(5);
 const EVENT_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_AGE_MS: u128 = 5_000;
 
@@ -121,45 +127,108 @@ pub(in crate::lan_service) trait Changes: Send {
     fn wait(&mut self) -> Work<'_, bool>;
 }
 
-/// The open player watches of the engine. The count of the session watches is in
-/// the sessions, which an engine with a player need not have. No controller has
-/// both kinds, since the player right excludes all others.
+/// The connections of the engine that have a watch, of the player or of sessions. A
+/// controller has one connection, so each seat belongs to one controller.
 #[derive(Default)]
-pub(in crate::lan_service) struct Watches(Mutex<Vec<ControllerId>>);
+pub(in crate::lan_service) struct Watches(Mutex<Vec<Seat>>);
+
+struct Seat {
+    controller: ControllerId,
+    revision: u64,
+    /// The open watches of this connection.
+    watches: usize,
+    /// Until when the seat is kept without a watch.
+    until: Option<Instant>,
+    /// The binding has ended, so nothing is kept for it.
+    ended: bool,
+}
 
 impl Watches {
-    /// Locked alone, and only for a moment.
-    fn lock(&self) -> MutexGuard<'_, Vec<ControllerId>> {
+    /// May be called with the authority locked. Nothing else is locked under it.
+    fn lock(&self) -> MutexGuard<'_, Vec<Seat>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `None` if the controller or the engine has too many.
-    pub(in crate::lan_service) fn open(&self, controller: ControllerId) -> Option<Place<'_>> {
-        let mut open = self.lock();
-        let own = open.iter().filter(|id| **id == controller).count();
-        if own >= MAX_PER_CONTROLLER || open.len() >= MAX_WATCHES {
-            return None;
-        }
-        open.push(controller);
+    /// `None` if the controller has too many watches, or too many connections have
+    /// one. A further watch of the same connection needs no other seat.
+    pub(in crate::lan_service) fn open(
+        self: &Arc<Self>,
+        controller: ControllerId,
+        revision: u64,
+    ) -> Option<Place> {
+        let now = Instant::now();
+        let mut seats = self.lock();
+        seats.retain(|seat| seat.watches > 0 || seat.until.is_some_and(|until| now < until));
+        let own = seats
+            .iter()
+            .position(|seat| (seat.controller, seat.revision) == (controller, revision));
+        let at = match own {
+            Some(at) if seats[at].watches >= MAX_PER_CONTROLLER => return None,
+            Some(at) => at,
+            None if seats.len() >= MAX_WATCHING => return None,
+            None => {
+                seats.push(Seat {
+                    controller,
+                    revision,
+                    watches: 0,
+                    until: None,
+                    ended: false,
+                });
+                seats.len() - 1
+            }
+        };
+        seats[at].watches += 1;
+        drop(seats);
         Some(Place {
-            watches: self,
+            watches: Arc::clone(self),
             controller,
+            revision,
+            started: false,
         })
+    }
+
+    /// Nothing is kept for a binding that has ended.
+    pub(in crate::lan_service) fn end(&self, mut ended: impl FnMut(ControllerId, u64) -> bool) {
+        self.lock().retain_mut(|seat| {
+            seat.ended |= ended(seat.controller, seat.revision);
+            seat.watches > 0 || !seat.ended
+        });
     }
 }
 
 /// Counts as one watch until it is dropped.
 #[must_use]
-pub(in crate::lan_service) struct Place<'a> {
-    watches: &'a Watches,
+pub(in crate::lan_service) struct Place {
+    watches: Arc<Watches>,
     controller: ControllerId,
+    revision: u64,
+    started: bool,
 }
 
-impl Drop for Place<'_> {
+impl Place {
+    /// The first snapshot was written. Without that, no seat is kept.
+    pub(in crate::lan_service) fn start(&mut self) {
+        self.started = true;
+    }
+}
+
+impl Drop for Place {
     fn drop(&mut self) {
-        let mut open = self.watches.lock();
-        if let Some(at) = open.iter().position(|id| *id == self.controller) {
-            open.swap_remove(at);
+        let mut seats = self.watches.lock();
+        let own = (self.controller, self.revision);
+        let found = seats
+            .iter()
+            .position(|seat| (seat.controller, seat.revision) == own);
+        let Some(at) = found else { return };
+        let now = Instant::now();
+        let seat = &mut seats[at];
+        seat.watches -= 1;
+        if self.started {
+            seat.until = Some(now + KEEP_SEAT);
+        }
+        let kept = !seat.ended && seat.until.is_some_and(|until| now < until);
+        if seat.watches == 0 && !kept {
+            seats.swap_remove(at);
         }
     }
 }
@@ -167,7 +236,7 @@ impl Drop for Place<'_> {
 /// What a client was last shown: the event, and whether it may command.
 pub(in crate::lan_service) type Shown = (Event, bool);
 
-pub(in crate::lan_service) struct Watch<'a> {
+pub(in crate::lan_service) struct Watch {
     pub(in crate::lan_service) id: [u8; 16],
     changes: Box<dyn Changes>,
     pub(in crate::lan_service) shown: Shown,
@@ -180,16 +249,16 @@ pub(in crate::lan_service) struct Watch<'a> {
     changed: bool,
     /// The player is gone. It does not come back.
     pub(in crate::lan_service) gone: bool,
-    _place: Place<'a>,
+    place: Place,
 }
 
-impl<'a> Watch<'a> {
+impl Watch {
     /// `changes` must be older than the snapshot of `shown`.
     pub(in crate::lan_service) fn new(
         id: [u8; 16],
         changes: Box<dyn Changes>,
         shown: Shown,
-        place: Place<'a>,
+        place: Place,
     ) -> Self {
         Self {
             id,
@@ -200,7 +269,7 @@ impl<'a> Watch<'a> {
             released: Instant::now(),
             changed: false,
             gone: false,
-            _place: place,
+            place,
         }
     }
 
@@ -214,6 +283,7 @@ impl<'a> Watch<'a> {
 
     /// The message with the current `shown` and `sequence` was written.
     pub(in crate::lan_service) fn release(&mut self, limit: Duration) {
+        self.place.start();
         self.released = Instant::now();
         self.due = Some(self.released + limit);
     }

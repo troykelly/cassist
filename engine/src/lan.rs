@@ -32,7 +32,8 @@ pub const MAX_CONTROLLERS: usize = 256;
 const MAX_CONSUMED: usize = 256;
 const MAX_ACL_IDS: usize = 64;
 const MAX_ID_LEN: usize = 64;
-const GRANT_SECS: u64 = 300;
+/// How long a grant can be redeemed.
+pub const GRANT_SECS: u64 = 300;
 const RECOVERY_SECS: u64 = 60;
 const CREDENTIAL_SECS: u64 = 30 * 24 * 60 * 60;
 /// A stored authority refuses a new pairing that would live for less than this.
@@ -1126,6 +1127,9 @@ mod durable {
         sync::{Mutex, MutexGuard},
     };
 
+    /// Player controllers that can be stored at once.
+    pub const MAX_PAIRINGS: usize = MAX_RECORDS;
+
     const YEAR_SECS: u64 = 366 * 24 * 60 * 60;
     /// No player was off for longer than this: its clock is wrong.
     const MAX_CLOCK_AHEAD_SECS: u64 = 10 * YEAR_SECS;
@@ -1167,6 +1171,15 @@ mod durable {
                 Failure::StoredClockAhead => "pairing_stored_clock_ahead",
                 Failure::OtherRight => "pairing_right_not_storable",
             }
+        }
+
+        /// What a save on a full disk reports.
+        #[cfg(test)]
+        pub(crate) fn synthetic_no_space() -> Self {
+            Self(Failure::Store(persist::Error::Save {
+                cause: persist::Cause::NoSpace,
+                durable: persist::Durable::Old,
+            }))
         }
 
         /// Whether freeing disk space may help. The category cannot say so
@@ -1391,6 +1404,8 @@ mod durable {
     /// not report whether that was saved.
     pub struct PairingStore {
         instance: [u8; 16],
+        /// See `moved_with`.
+        moved_with: Option<u32>,
         disk: Mutex<Box<dyn Disk>>,
     }
 
@@ -1398,6 +1413,10 @@ mod durable {
         /// Restores the controllers stored in `dir`, a private directory. The
         /// content is saved once before this returns, as only that proves that
         /// it is durable.
+        ///
+        /// They belong to `pin`: with another one this fails. Another `origin`
+        /// is taken over with that first save, so a crash leaves the old or the
+        /// new one. No client learns the new one from this.
         pub fn open(
             dir: OwnedFd,
             origin: &str,
@@ -1426,8 +1445,17 @@ mod durable {
                 records: Vec::new(),
                 wall_high_water: 0,
                 next_number: 1,
+                moved: false,
             };
             LanAuthority::start_persistent(now, store, empty)
+        }
+
+        /// If this start changed the stored origin while there were controllers:
+        /// the highest number given out by then. The clients of those up to it
+        /// may look for another origin. This is a hint, not a record: no later
+        /// start repeats it, not even if this one fails after its first save.
+        pub fn moved_with(&self) -> Option<u32> {
+            self.moved_with
         }
 
         /// Random per start, so clients can tell a restart.
@@ -1717,6 +1745,35 @@ mod durable {
             self.disk().unwrap()
         }
 
+        /// From now on, each save stops before it writes, with its number and
+        /// its snapshot taken, until the result is dropped.
+        #[cfg(test)]
+        pub(crate) fn pause_saves(&self) -> std::sync::mpsc::Sender<()> {
+            type Real = std::sync::Arc<Mutex<Option<Box<dyn Disk>>>>;
+            struct Paused(Real, std::sync::mpsc::Receiver<()>);
+            impl Disk for Paused {
+                fn save(
+                    &mut self,
+                    records: &[Record],
+                    wall: u64,
+                    next_number: u32,
+                ) -> Result<(), persist::Error> {
+                    let _ = self.1.recv();
+                    let mut real = self.0.lock().unwrap();
+                    real.as_mut().unwrap().save(records, wall, next_number)
+                }
+                fn is_directory(&self, dir: &OwnedFd) -> Result<bool, persist::Error> {
+                    self.0.lock().unwrap().as_ref().unwrap().is_directory(dir)
+                }
+            }
+            let (go_on, paused) = std::sync::mpsc::channel();
+            let real = Real::default();
+            let paused = Box::new(Paused(real.clone(), paused));
+            let before = std::mem::replace(&mut *self.disk().unwrap(), paused);
+            *real.lock().unwrap() = Some(before);
+            go_on
+        }
+
         /// A panic during a save leaves the content unknown: save no more.
         fn disk(&self) -> Result<MutexGuard<'_, Box<dyn Disk>>, StoreError> {
             self.disk.lock().map_err(|_| StoreError(Failure::Authority))
@@ -1839,6 +1896,12 @@ mod durable {
             self.saving_since = Some(Instant::now());
         }
 
+        /// The highest number that a pairing was ever given, or 0. Counts one
+        /// whose save failed or still runs, until a restart forgets it.
+        pub fn last_pairing_number(&self) -> u32 {
+            self.next_number.saturating_sub(1)
+        }
+
         /// The stored controllers, newest first. From memory, not the disk.
         pub fn paired_controllers(&self) -> Vec<PairedController> {
             let controllers = self.controllers.iter();
@@ -1915,6 +1978,8 @@ mod durable {
             authority.saved_wall = now.unix_seconds;
             let store = PairingStore {
                 instance,
+                moved_with: (loaded.moved && !authority.controllers.is_empty())
+                    .then(|| authority.last_pairing_number()),
                 disk: Mutex::new(disk),
             };
             Ok((authority, store))
@@ -1922,7 +1987,9 @@ mod durable {
     }
 }
 #[cfg(target_os = "linux")]
-pub use durable::{PairedController, PairingStore, RedeemError, Revocation, StoreError};
+pub use durable::{
+    PairedController, PairingStore, RedeemError, Revocation, StoreError, MAX_PAIRINGS,
+};
 
 /// Valid only under the same authority lock and clock sample as authentication.
 pub(crate) struct Authenticated<'a>(&'a Controller, &'a RefCell<OutputIndex>);

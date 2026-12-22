@@ -9,6 +9,9 @@ on:
       - 'tools/ha-client/**'
       - 'bin/ha-setup'
       - 'custom_components/cassist/**'
+      - 'api/app-wire/local-player.md'
+      - 'api/app-wire/local-player.schema.json'
+      - 'api/app-wire/local-player.examples.json'
   push:
     branches: [main]
     paths:
@@ -18,6 +21,9 @@ on:
       - 'tools/ha-client/**'
       - 'bin/ha-setup'
       - 'custom_components/cassist/**'
+      - 'api/app-wire/local-player.md'
+      - 'api/app-wire/local-player.schema.json'
+      - 'api/app-wire/local-player.examples.json'
 
 permissions:
   contents: read

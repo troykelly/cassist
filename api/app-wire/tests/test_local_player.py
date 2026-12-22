@@ -57,10 +57,22 @@ OUTCOMES = {
         'lan_address_invalid', 'lan_address_not_private', 'lan_port_refused',
         'lan_listener_ambiguous', 'lan_listener_missing', 'lan_listener_unknown', 'lan_unavailable',
         'lan_listener_invalid', 'lan_listener_not_passed',
+        'lan_player_not_offered',
+        'lan_no_thread', 'pairing_authority_unavailable', 'pairing_right_not_storable',
         'state_directory_missing', 'state_directory_refused', 'state_option_missing',
         'identity_clock_wrong', 'identity_failed', 'identity_in_use', 'identity_no_space',
         'identity_unavailable', 'identity_key_damaged', 'identity_key_missing',
-        'identity_unsafe_directory', 'identity_unsafe_file'), NEVER),
+        'identity_unsafe_directory', 'identity_unsafe_file',
+        'lan_address_missing', 'lan_storage_slow', 'lan_listener_failed', 'lan_port_in_use', 'lan_process_not_protected', 'lan_service_ended',
+        'lan_failed', 'lan_off', 'lan_starting',
+        'pairing_store_damaged', 'pairing_store_in_use', 'pairing_store_invalid_identity', 'pairing_store_other_identity', 'pairing_store_too_large',
+        'pairing_store_unavailable', 'pairing_store_unsafe_directory', 'pairing_store_unsafe_file', 'pairing_store_unsupported_version', 'pairing_stored_clock_ahead',
+        'pairing_capacity', 'pairing_clock_ahead', 'pairing_failed', 'pairing_no_place', 'pairing_save_failed',
+        'pairing_save_invalid', 'pairing_save_no_space', 'pairing_save_too_large', 'pairing_save_unknown',
+        'clock_behind', 'clock_not_set', 'restart_needed', 'save_failed', 'storage_full',
+        'storage_slow', 'unsaved_removal',
+        'address_changed', 'identity_key_created', 'lan_service_failed', 'pairing_directory_in_use', 'pairing_save_unconfirmed',
+        ), NEVER),
 }
 
 
@@ -301,6 +313,7 @@ class LocalPlayer(unittest.TestCase):
             if path.name != 'tests.rs':
                 source = path.read_text().split('mod tests {')[0]
                 used |= set(re.findall(r'"([a-z]+(?:_[a-z]+)+|busy|internal)"', source))
+        used.remove('snake_case')  # An instruction to serde.
         stated = {}
         for names, *outcome in table('### Player error names'):
             for name in re.findall(r'`(\w+)`', names):
@@ -361,9 +374,8 @@ class LocalPlayer(unittest.TestCase):
         for path, sentence in (
             ('engine/lan-service.md', 'on every connection that negotiated that header, from the first '
              'one on and with or without a watch.'),
-            ('engine/lan-service.md', 'This service does not echo that header yet, so no client may '
-             'reconnect under this exception today. The service may turn on kernel keepalive for a '
-             'socket as soon as its upgrade offers the header, even if it does not echo it.'),
+            ('engine/lan-service.md', 'If all of this could be set, an engine on Linux echoes the offer, '
+             'also without a player and for a controller without the right.'),
             ('api/app-wire/README.md', 'while it is loading them or cannot read them, it answers the '
              '`503` below instead, never this `401`.'),
             ('docs/ws-routing.md', 'has ended: one whose trigger is unknown, and one triggered by the '

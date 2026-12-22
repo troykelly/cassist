@@ -1,7 +1,11 @@
 use super::*;
 use crate::{
     lan::{AccessList, Permission, Secret},
-    lan_service::{http, ws, PairingHandoff},
+    lan_service::{
+        http, keepalive,
+        player::{orders::Slot, remote::PlayerLink},
+        ws, PairingHandoff,
+    },
 };
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use serde_json::Value;
@@ -56,15 +60,11 @@ impl Fixture {
     /// Hands over a copy of the bound listener. Binding the port again could
     /// fail while a process that another test starts still holds a copy.
     fn start(&self) -> Result<LocalService, PairingStartError> {
-        self.start_with(ws::LocalPlayer::Off)
-    }
-
-    fn start_with(&self, player: ws::LocalPlayer) -> Result<LocalService, PairingStartError> {
         let address = self.address();
         let origin = format!("https://{address}");
         let (identity, tls) =
             Identity::configure(address, &origin, self.leaf.clone(), &self.key()).unwrap();
-        let state = open(identity, self.directory(), player)?;
+        let state = open(identity, self.directory(), given(None))?;
         LocalService::listen_with_pairings(self.listener.try_clone().unwrap(), state, tls)
     }
 }
@@ -126,6 +126,7 @@ fn a_store_failure_keeps_its_category_and_leaves_no_lock() {
         fixture.leaf.clone(),
         fixture.key(),
         fixture.directory(),
+        None,
     );
     assert_eq!(category(result), "pairing_store_unsafe_directory");
     fs::set_permissions(&fixture.path, Permissions::from_mode(0o700)).unwrap();
@@ -226,14 +227,17 @@ fn get(service: &LocalService, path: &str, token: &str) -> u16 {
     status(&exchange(service, &request))
 }
 
-fn upgrade(service: &LocalService, token: &str) -> u16 {
-    let request = format!(
+fn upgrade_request(service: &LocalService, token: &str) -> String {
+    format!(
         "GET /v1/app HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
          Sec-WebSocket-Protocol: cassist.app.v1\r\nAuthorization: Bearer {token}\r\n\r\n",
         service.address
-    );
-    status(&exchange(service, &request))
+    )
+}
+
+fn upgrade(service: &LocalService, token: &str) -> u16 {
+    status(&exchange(service, &upgrade_request(service, token)))
 }
 
 fn pairings(service: &LocalService) -> &Pairings {
@@ -427,7 +431,7 @@ fn a_revocation_closes_sockets_while_the_disk_hangs() {
         .unwrap();
     assert!(open.is_invalidated());
     assert_eq!(slots.available_permits(), 0);
-    drop(open); // Only two sockets fit.
+    drop(open);
     assert!(!player_socket.is_invalidated());
 
     // No slot is left. Only the save is missing.
@@ -747,7 +751,6 @@ fn a_revoked_controller_loses_its_socket_while_the_disk_hangs() {
 /// A `Held` is all that the player keeps of this service for a call.
 #[test]
 fn a_command_that_the_player_still_has_does_not_keep_the_directory() {
-    use crate::lan_service::player::orders::Slot;
     let fixture = Fixture::new();
     let service = fixture.start().unwrap();
     pair(&service, &player(&service));
@@ -766,6 +769,13 @@ type Socket =
 
 /// An app socket over real TLS that offers the player extension.
 async fn player_socket(service: &LocalService, fixture: &Fixture, token: &str) -> Socket {
+    player_socket_at(service.address, service, fixture, token).await
+}
+
+async fn connect_tls(
+    address: SocketAddr,
+    fixture: &Fixture,
+) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(fixture.leaf.clone()).unwrap();
     let mut config =
@@ -775,12 +785,20 @@ async fn player_socket(service: &LocalService, fixture: &Fixture, token: &str) -
             .with_root_certificates(roots)
             .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let socket = tokio::net::TcpStream::connect(service.address)
-        .await
-        .unwrap();
+    let socket = tokio::net::TcpStream::connect(address).await.unwrap();
     let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-    let mut tls = connector.connect(name, socket).await.unwrap();
+    connector.connect(name, socket).await.unwrap()
+}
+
+/// `address` can be that of a listener in the test itself.
+async fn player_socket_at(
+    address: SocketAddr,
+    service: &LocalService,
+    fixture: &Fixture,
+    token: &str,
+) -> Socket {
+    let mut tls = connect_tls(address, fixture).await;
     let request = format!(
         "GET /v1/app HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
@@ -793,17 +811,39 @@ async fn player_socket(service: &LocalService, fixture: &Fixture, token: &str) -
     while !head.ends_with(b"\r\n\r\n") {
         head.push(tls.read_u8().await.unwrap());
     }
-    assert!(head.starts_with(b"HTTP/1.1 101 "));
+    let head = String::from_utf8(head).unwrap();
+    assert!(head.starts_with("HTTP/1.1 101 "));
+    assert_eq!(head.matches("\r\nCassist-Local-Player: 1\r\n").count(), 1);
     let role = tokio_tungstenite::tungstenite::protocol::Role::Client;
-    Socket::from_raw_socket(tls, role, None).await
+    let mut socket = Socket::from_raw_socket(tls, role, None).await;
+    assert_eq!(answer(&mut socket).await["maxInFlight"], 4);
+    socket
+}
+
+async fn upgrade_status(service: &LocalService, fixture: &Fixture, token: &str) -> u16 {
+    let mut tls = connect_tls(service.address, fixture).await;
+    let request = upgrade_request(service, token);
+    tls.write_all(request.as_bytes()).await.unwrap();
+    let mut line = [0; 12];
+    tls.read_exact(&mut line).await.unwrap();
+    status(std::str::from_utf8(&line).unwrap())
+}
+
+async fn say(socket: &mut Socket, message: Value) {
+    use futures_util::SinkExt as _;
+    let message = tokio_tungstenite::tungstenite::Message::Text(message.to_string().into());
+    socket.send(message).await.unwrap();
 }
 
 async fn ask(socket: &mut Socket, id: u32, op: &str, body: Value) {
-    use futures_util::SinkExt as _;
     let request =
         serde_json::json!({"type":"request","id":id,"op":op,"timeoutMs":5000,"body":body});
-    let message = tokio_tungstenite::tungstenite::Message::Text(request.to_string().into());
-    socket.send(message).await.unwrap();
+    say(socket, request).await;
+}
+
+async fn command(socket: &mut Socket, id: u32, kind: &str) {
+    let body = serde_json::json!({"kind":kind});
+    ask(socket, id, "localplayer.command", body).await;
 }
 
 async fn answer(socket: &mut Socket) -> Value {
@@ -812,47 +852,411 @@ async fn answer(socket: &mut Socket) -> Value {
     serde_json::from_str(message.to_text().unwrap()).unwrap()
 }
 
-/// The whole way with the real player, up to a shutdown in which neither the
-/// storage nor the player answers.
+/// Registers a watch, acknowledges it and gives its first snapshot.
+async fn start_watch(socket: &mut Socket, id: u32) -> Value {
+    ask(socket, id, "localplayer.watch", serde_json::json!({})).await;
+    let mut reply = answer(socket).await;
+    assert_eq!(reply["id"], id);
+    let watch = &reply["body"]["watchId"];
+    let ack = serde_json::json!({"type":"watchAck","watchId":watch,"sequence":0});
+    say(socket, ack).await;
+    reply["body"]["snapshot"].take()
+}
+
+/// Reads and acknowledges until all of these have come: the outcome of a command,
+/// and an event with a state. They may come in either order.
+async fn outcome_and_state(socket: &mut Socket, id: u32, state: &str) -> Value {
+    let (mut accepted, mut shown) = (false, None);
+    loop {
+        let message = answer(socket).await;
+        if message["type"] == "watchEvent" {
+            let (watch, sequence) = (&message["watchId"], &message["sequence"]);
+            let ack = serde_json::json!({"type":"watchAck","watchId":watch,"sequence":sequence});
+            say(socket, ack).await;
+            if message["snapshot"]["state"] == state {
+                shown = Some(message["snapshot"].clone());
+            }
+        } else {
+            let outcome = serde_json::json!({"outcome":"accepted"});
+            let expected = serde_json::json!({"type":"result","id":id,"body":outcome});
+            assert_eq!(message, expected);
+            accepted = true;
+        }
+        if accepted {
+            if let Some(shown) = shown.take() {
+                return shown;
+            }
+        }
+    }
+}
+
+/// A real player with one file, and the runtime that belongs to it.
+struct RealPlayer {
+    fixture: crate::local_player::fixture::Fixture,
+    runtime: tokio::runtime::Runtime,
+    link: PlayerLink,
+}
+
+impl RealPlayer {
+    fn new() -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let fixture = crate::local_player::fixture::Fixture::new();
+        fixture.file("synthetic.flac");
+        let link = PlayerLink::new(fixture.player(), runtime.handle().clone());
+        Self {
+            fixture,
+            runtime,
+            link,
+        }
+    }
+
+    /// As the process with the player does it.
+    fn start(&self, fixture: &Fixture) -> Result<LocalService, PairingStartError> {
+        LocalService::start_with_pairings(
+            fixture.listener.try_clone().unwrap(),
+            &format!("https://{}", fixture.address()),
+            fixture.leaf.clone(),
+            fixture.key(),
+            fixture.directory(),
+            Some(&self.link),
+        )
+    }
+
+    fn run<T>(&self, steps: impl std::future::Future<Output = T>) -> T {
+        self.runtime
+            .block_on(async { timeout(LONG, steps).await.unwrap() })
+    }
+}
+
+#[test]
+fn only_a_service_with_a_player_offers_it() {
+    let real = RealPlayer::new();
+    let fixture = Fixture::new();
+    let without = fixture.start().unwrap();
+    assert!(!without.offers_player());
+    without.shutdown().unwrap();
+    let with = real.start(&fixture).unwrap();
+    assert!(with.offers_player());
+    with.shutdown().unwrap();
+}
+
+/// Its tools do not exist, so the play is carried out and then fails.
+#[test]
+fn a_device_plays_stops_and_sees_the_end_of_the_real_player() {
+    let real = RealPlayer::new();
+    let fixture = Fixture::new();
+    let service = real.start(&fixture).unwrap();
+    let token = pair(&service, &player(&service));
+    real.run(async {
+        let mut socket = player_socket(&service, &fixture, &token).await;
+        assert_eq!(start_watch(&mut socket, 1).await["state"], "stopped");
+        ask(&mut socket, 2, "localplayer.browse", serde_json::json!({})).await;
+        let list = answer(&mut socket).await;
+        let item = &list["body"]["items"][0];
+        assert_eq!(item["title"], "synthetic");
+
+        let play = serde_json::json!({"kind":"play","id":item["id"]});
+        ask(&mut socket, 3, "localplayer.command", play).await;
+        let failed = outcome_and_state(&mut socket, 3, "failed").await;
+        assert_eq!(failed["track"]["title"], "synthetic");
+        assert!(failed["error"].is_string());
+
+        command(&mut socket, 4, "stop").await;
+        let stopped = outcome_and_state(&mut socket, 4, "stopped").await;
+        assert_eq!(stopped["track"], Value::Null);
+
+        // Every other command also reaches the player, which plays nothing now.
+        for (id, kind) in (5..).zip(["pause", "resume", "next", "previous"]) {
+            command(&mut socket, id, kind).await;
+            assert_eq!(answer(&mut socket).await["body"]["reason"], "not_active");
+        }
+        let seek = serde_json::json!({"kind":"seek","positionMs":0,"trackInstance":1});
+        ask(&mut socket, 9, "localplayer.command", seek).await;
+        assert_eq!(answer(&mut socket).await["body"]["reason"], "not_active");
+
+        real.fixture.end();
+        let end = answer(&mut socket).await;
+        assert_eq!(end["type"], "watchEnd");
+        assert_eq!(end["code"], "unavailable");
+        command(&mut socket, 10, "stop").await;
+        assert_eq!(answer(&mut socket).await["code"], "unavailable");
+    });
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn a_service_that_starts_again_still_knows_the_command_without_an_answer() {
+    let real = RealPlayer::new();
+    let fixture = Fixture::new();
+    let service = real.start(&fixture).unwrap();
+    let token = pair(&service, &player(&service));
+    let id = service.paired_controllers().unwrap()[0].controller_id;
+    let hold = real.fixture.hold();
+    real.run(async {
+        let mut socket = player_socket(&service, &fixture, &token).await;
+        command(&mut socket, 1, "pause").await;
+        // Its answer comes after the pause was handed over.
+        ask(&mut socket, 2, "engine.capabilities", serde_json::json!({})).await;
+        assert_eq!(answer(&mut socket).await["id"], 2);
+    });
+    service.shutdown().unwrap();
+
+    let service = real.start(&fixture).unwrap();
+    real.run(async {
+        let mut socket = player_socket(&service, &fixture, &token).await;
+        command(&mut socket, 1, "resume").await;
+        assert_eq!(answer(&mut socket).await["code"], "rate_limited");
+        drop(hold);
+        let orders = real.link.linked().controllers().get(id);
+        while orders.is_open(Slot::Command) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        command(&mut socket, 2, "resume").await;
+        assert_eq!(answer(&mut socket).await["body"]["reason"], "not_active");
+    });
+    service.shutdown().unwrap();
+}
+
+/// Whoever drops such a future may hold the authority: that takes only the order
+/// book, which comes after it in the lock order.
+#[test]
+fn a_call_that_never_began_may_be_dropped_with_the_authority_locked() {
+    let real = RealPlayer::new();
+    let fixture = Fixture::new();
+    let service = real.start(&fixture).unwrap();
+    pair(&service, &player(&service));
+    let id = service.paired_controllers().unwrap()[0].controller_id;
+    let orders = real.link.linked().controllers().get(id);
+    let call = |slot| orders.open(slot, orders.number()).ok().unwrap().into();
+    let root = real.link.linked().player().root();
+    let browsing = real
+        .link
+        .linked()
+        .player()
+        .browse(&root, call(Slot::Browse));
+    let preparing = real.link.linked().player().prepare(&root, call(Slot::Play));
+    let authority = service.state.authority().unwrap();
+    drop(browsing);
+    drop(preparing);
+    drop(authority);
+    assert!(!orders.is_open(Slot::Browse) && !orders.is_open(Slot::Play));
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn a_device_can_pair_while_every_app_socket_is_taken() {
+    let real = RealPlayer::new();
+    let fixture = Fixture::new();
+    let service = real.start(&fixture).unwrap();
+    let mut tokens: Vec<_> = (0..=ws::MAX_SOCKETS)
+        .map(|_| pair(&service, &player(&service)))
+        .collect();
+    let refused = tokens.pop().unwrap();
+    let grant = player(&service);
+    real.run(async {
+        let mut sockets = Vec::new();
+        for token in &tokens {
+            sockets.push(player_socket(&service, &fixture, token).await);
+        }
+        assert_eq!(upgrade_status(&service, &fixture, &refused).await, 429);
+        let mut tls = connect_tls(service.address, &fixture).await;
+        let request = redeem_request(&service, &secret(&grant), 1);
+        tls.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        tls.read_to_string(&mut response).await.unwrap();
+        assert_eq!(status(&response), 201);
+    });
+    service.shutdown().unwrap();
+}
+
+/// The kernel's timer of the service's own socket: its kind, and hundredths of a
+/// second until it ends. Kind 2 is that of keepalive.
+fn kernel_timer(service: &LocalService, client: SocketAddr) -> (u8, u32) {
+    let table = fs::read_to_string("/proc/net/tcp").unwrap();
+    let port = |address: &str| u16::from_str_radix(address.rsplit(':').next().unwrap(), 16);
+    let found = table.lines().skip(1).find_map(|line| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let ours =
+            port(fields[1]) == Ok(service.address.port()) && port(fields[2]) == Ok(client.port());
+        ours.then(|| {
+            let (kind, left) = fields[5].split_once(':').unwrap();
+            let number = |text| u32::from_str_radix(text, 16).unwrap();
+            (number(kind) as u8, number(left))
+        })
+    });
+    found.expect("the service's end of the connection")
+}
+
+/// On the very socket that the service accepted, with the real times.
+#[test]
+fn the_kernel_probes_a_connection_before_its_watch_can_be_silent() {
+    let real = RealPlayer::new();
+    let fixture = Fixture::new();
+    let service = real.start(&fixture).unwrap();
+    let token = pair(&service, &player(&service));
+    let other = pair(&service, &player(&service));
+    real.run(async {
+        let mut socket = player_socket(&service, &fixture, &token).await;
+        let client = socket.get_ref().get_ref().0.local_addr().unwrap();
+        // Before any watch. Data on its way has a timer of another kind.
+        let (kind, left) = loop {
+            let timer = kernel_timer(&service, client);
+            if timer.0 != 1 {
+                break timer;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert_eq!(kind, 2);
+        assert!((1..=1_500).contains(&left), "{left}");
+        assert_eq!(start_watch(&mut socket, 1).await["state"], "stopped");
+
+        // Without the offer there are neither probes nor a player watch.
+        let mut tls = connect_tls(service.address, &fixture).await;
+        let request = upgrade_request(&service, &other);
+        tls.write_all(request.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(tls.read_u8().await.unwrap());
+        }
+        let role = tokio_tungstenite::tungstenite::protocol::Role::Client;
+        let mut plain = Socket::from_raw_socket(tls, role, None).await;
+        assert_eq!(answer(&mut plain).await["maxInFlight"], 1);
+        ask(&mut plain, 1, "localplayer.watch", serde_json::json!({})).await;
+        assert_eq!(answer(&mut plain).await["code"], "capability_unsupported");
+        let client = plain.get_ref().get_ref().0.local_addr().unwrap();
+        while kernel_timer(&service, client).0 == 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(kernel_timer(&service, client).0, 0);
+    });
+    service.shutdown().unwrap();
+}
+
+/// From now on nothing from this end of a loopback connection arrives, and no
+/// answer returns, as if the other host had lost its power. Needs no privilege.
+/// Devices that are down come first, so that nothing leaves this host if possible.
+fn cut_off(socket: &socket2::Socket) {
+    let mut devices: Vec<_> = fs::read_dir("/sys/class/net")
+        .unwrap()
+        .map(|device| device.unwrap())
+        .filter(|device| device.file_name() != "lo")
+        .collect();
+    devices.sort_by_key(|device| {
+        let state = fs::read_to_string(device.path().join("operstate"));
+        state.is_ok_and(|state| state.trim() != "down")
+    });
+    let cut = devices.iter().any(|device| {
+        let name = device.file_name();
+        let name = std::os::unix::ffi::OsStrExt::as_bytes(name.as_os_str());
+        socket.bind_device(Some(name)).is_ok()
+    });
+    assert!(cut, "this test needs a network device other than loopback");
+}
+
+/// Only the times are shorter than the real ones, which the test before this
+/// checks: probes after 1 second and an end after 3, not 15 and 30.
+#[test]
+fn a_client_that_vanished_loses_its_connection_despite_its_watch() {
+    let real = RealPlayer::new();
+    let fixture = Fixture::new();
+    let service = real.start(&fixture).unwrap();
+    let token = pair(&service, &player(&service));
+    let id = service.paired_controllers().unwrap()[0].controller_id;
+    let origin = format!("https://{}", service.address);
+    let (_, tls) = Identity::configure(
+        service.address,
+        &origin,
+        fixture.leaf.clone(),
+        &fixture.key(),
+    )
+    .unwrap();
+    real.run(async {
+        // Accepted here and not by the service, to set the shorter times.
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        // The same without probes, to show that only they notice.
+        let _unprobed_client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (unprobed, _) = listener.accept().await.unwrap();
+        let (give, engine_end) = tokio::sync::oneshot::channel();
+        let serve = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = tls.accept(socket).await.unwrap();
+            let admission = http::serve(&mut stream, &service.state).await.unwrap();
+            let socket = stream.get_ref().0;
+            assert_eq!(keepalive::configured(socket), Some(true));
+            let short = Duration::from_secs(1);
+            let socket = socket2::SockRef::from(socket);
+            socket.set_tcp_user_timeout(Some(3 * short)).unwrap();
+            let probes = socket2::TcpKeepalive::new()
+                .with_time(short)
+                .with_interval(short);
+            socket.set_tcp_keepalive(&probes).unwrap();
+            give.send(socket.try_clone().unwrap()).unwrap();
+            ws::serve(stream, &service.state, admission.unwrap()).await;
+            Instant::now()
+        };
+        let vanish = async {
+            let mut socket = player_socket_at(address, &service, &fixture, &token).await;
+            start_watch(&mut socket, 1).await;
+            // The answer shows that the acknowledgement has arrived.
+            ask(&mut socket, 2, "engine.capabilities", serde_json::json!({})).await;
+            assert_eq!(answer(&mut socket).await["id"], 2);
+            // Probes keep a client that is there, for longer than the limit.
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            ask(&mut socket, 3, "engine.capabilities", serde_json::json!({})).await;
+            assert_eq!(answer(&mut socket).await["id"], 3);
+            // Let the kernel acknowledge that. Only probes are left then.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            cut_off(&engine_end.await.unwrap());
+            let unprobed = socket2::SockRef::from(&unprobed);
+            unprobed
+                .set_tcp_user_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            cut_off(&unprobed.try_clone().unwrap());
+            (Instant::now(), socket)
+        };
+        let (ended, (vanished, _socket)) = tokio::join!(serve, vanish);
+        let took = ended.duration_since(vanished);
+        // Neither at once nor by the idle limit, which is 60 seconds.
+        assert!(took > Duration::from_secs(1), "{took:?}");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        // The other one has had the same time, and some more.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(unprobed.take_error().unwrap().is_none());
+    });
+    // The device can connect again, and have a watch.
+    let bearer = Secret::parse(&token).unwrap();
+    assert!(ws::Admission::new(&service.state, bearer, false, false, false).is_ok());
+    let watches = service.state.app.watches();
+    let all: Vec<_> = std::iter::from_fn(|| watches.open(id, 0)).collect();
+    assert_eq!(all.len(), 4);
+    drop(all);
+    service.shutdown().unwrap();
+}
+
+/// Neither the storage nor the player answers.
 #[test]
 fn a_shutdown_does_not_wait_for_the_real_player_or_its_storage() {
-    let player_fixture = crate::local_player::fixture::Fixture::new();
-    player_fixture.file("synthetic.flac");
+    let real = RealPlayer::new();
     let fixture = Fixture::new();
-    let given = ws::LocalPlayer::On(Some(Arc::new(player_fixture.player())));
-    let service = fixture.start_with(given).unwrap();
+    let service = real.start(&fixture).unwrap();
     let token = pair(&service, &player(&service));
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let hang = std::cell::OnceCell::new();
-    let hold = std::cell::OnceCell::new();
-    let socket = runtime.block_on(async {
-        let steps = async {
-            let mut socket = player_socket(&service, &fixture, &token).await;
-            assert_eq!(answer(&mut socket).await["maxInFlight"], 4);
-            let empty = || serde_json::json!({});
-            ask(&mut socket, 1, "localplayer.browse", empty()).await;
-            let list = answer(&mut socket).await;
-            assert_eq!(list["body"]["items"][0]["title"], "synthetic");
-            ask(&mut socket, 2, "localplayer.watch", empty()).await;
-            let watch = answer(&mut socket).await;
-            assert_eq!(watch["body"]["snapshot"]["state"], "stopped");
-
-            assert!(hang.set(player_fixture.hang_storage()).is_ok());
-            assert!(hold.set(player_fixture.hold()).is_ok());
-            ask(&mut socket, 3, "localplayer.browse", empty()).await;
-            let pause = serde_json::json!({"kind":"pause"});
-            ask(&mut socket, 4, "localplayer.command", pause).await;
-            // Its answer comes after both have begun.
-            ask(&mut socket, 5, "engine.capabilities", empty()).await;
-            let reply = answer(&mut socket).await;
-            assert_eq!(reply["type"], "result");
-            assert_eq!(reply["id"], 5);
-            socket
-        };
-        timeout(LONG, steps).await.unwrap()
+    let hang = real.fixture.hang_storage();
+    let hold = real.fixture.hold();
+    let socket = real.run(async {
+        let mut socket = player_socket(&service, &fixture, &token).await;
+        assert_eq!(start_watch(&mut socket, 1).await["state"], "stopped");
+        ask(&mut socket, 2, "localplayer.browse", serde_json::json!({})).await;
+        command(&mut socket, 3, "pause").await;
+        // Its answer comes after both have begun.
+        ask(&mut socket, 4, "engine.capabilities", serde_json::json!({})).await;
+        assert_eq!(answer(&mut socket).await["id"], 4);
+        socket
     });
     let begin = Instant::now();
     service.shutdown().unwrap();
@@ -1027,13 +1431,7 @@ fn the_owner_sees_why_the_last_pairing_failed() {
 fn the_owner_sees_that_the_clock_stops_pairings() {
     let fixture = Fixture::new();
     let service = fixture.start().unwrap();
-    // As if the clock had been 24 days ahead until now.
-    // Sampled under the lock, or the service might read a later time first.
-    let mut authority = service.state.authority().unwrap();
-    let mut ahead = ClockSample::now().unwrap();
-    ahead.unix_seconds += 24 * 24 * 60 * 60;
-    authority.maintain(ahead).unwrap();
-    drop(authority);
+    service.pretend_clock_was_ahead(Duration::from_secs(24 * 24 * 60 * 60));
     assert!(service.pairing_health().unwrap().clock_behind);
     let grant = player(&service);
     assert_eq!(status(&redeem_grant(&service, &grant, 1)), 503);
@@ -1229,6 +1627,7 @@ fn a_passed_listener_serves_again_after_a_shutdown() {
             fixture.leaf.clone(),
             fixture.key(),
             fixture.directory(),
+            None,
         )
     };
     let origin = format!("https://{}", fixture.address());

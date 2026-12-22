@@ -35,7 +35,12 @@ class Unavailable(ClientError):
     """No usable stored record, connection or live response is available.
 
     This includes a temporary engine refusal. The caller decides when to retry.
+    ``retry_after`` holds the seconds that a refused upgrade asked to wait.
     """
+
+    def __init__(self, retry_after: int | None = None) -> None:
+        super().__init__()
+        self.retry_after = retry_after
 
 
 class ProtocolFailure(ClientError):
@@ -98,6 +103,7 @@ _KNOWN_FEATURES = _REQUIRED_FEATURES | {"providerLibrary", "libraryFacets", "lib
 _STATES = {"unsupported", "unavailable", "available"}
 _ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _PROTOCOL = "cassist.app.v1"
+_PLAYER_HEADER = b"cassist-local-player"
 _IO_TIMEOUT = 5
 _UPGRADE_LIMIT = 8192
 _REFUSAL_LIMIT = 1024
@@ -350,11 +356,22 @@ async def pair(handoff: bytes, store: CredentialStore) -> str:
 
 
 def _hello(raw: bytes, credentials: Credentials) -> None:
+    _read_hello(raw, credentials._instance)
+
+
+def _read_hello(raw: bytes, instance: str | None = None) -> tuple[str, int]:
+    """Return the instance and maxInFlight; None accepts any valid instance.
+
+    Only the local-player rules allow None: there the pin and the accepted
+    bearer prove the engine, and a restarted engine has a new instance.
+    """
     body = _json(raw)
     if not _fields(body, {"type", "version", "engineInstance", "connectionId", "binding", "maxInFlight"}):
         raise ProtocolFailure
     _b64(body["connectionId"], 16)
-    if body["engineInstance"] != credentials._instance:
+    if instance is None:
+        _b64(body["engineInstance"], 16)
+    elif body["engineInstance"] != instance:
         raise IdentityMismatch
     if (
         body["type"] != "hello" or type(body["version"]) is not int
@@ -362,6 +379,7 @@ def _hello(raw: bytes, credentials: Credentials) -> None:
         or type(body["maxInFlight"]) is not int or not 1 <= body["maxInFlight"] <= 4
     ):
         raise ProtocolFailure
+    return body["engineInstance"], body["maxInFlight"]
 
 
 def _unique_ids(ids, maximum: int) -> int:
@@ -453,7 +471,7 @@ async def _ws_text(reader, writer, wire, pending, limit: int) -> bytes:
     raise ProtocolFailure
 
 
-async def _upgrade_refusal(reader, check, head, data):
+async def _upgrade_refusal(reader, check, head, data, *, player=False):
     kind, title, error = _REFUSALS[head.status_code]
     expected = {
         b"connection": b"close", b"cache-control": b"no-store",
@@ -477,12 +495,14 @@ async def _upgrade_refusal(reader, check, head, data):
             raise ProtocolFailure
         raw_headers.append((name, value.strip(b" \t")))
     headers = _headers(raw_headers, expected.keys() | varying)
+    retry_after = None
     length = headers.pop(b"content-length", b"")
     if b"retry-after" in varying:
         # Check the v1 form and range only. This client never waits or retries.
         delay = headers.pop(b"retry-after", b"")
         if not re.fullmatch(rb"[1-9][0-9]{0,4}", delay) or int(delay) > 86400:
             raise ProtocolFailure
+        retry_after = int(delay)
     if (
         head.http_version != b"1.1" or headers != expected
         or not re.fullmatch(rb"[1-9][0-9]{0,3}", length) or int(length) > _REFUSAL_LIMIT
@@ -499,7 +519,9 @@ async def _upgrade_refusal(reader, check, head, data):
                 raise ProtocolFailure
             chunk = await reader.read(min(2048, remaining))
             if not chunk:
-                raise ProtocolFailure
+                # A long-lived player connection can meet an engine that is
+                # restarting: a reply that was cut off is a lost connection.
+                raise ConnectionError if player else ProtocolFailure
             remaining -= len(chunk)
             check.receive_data(chunk)
         elif isinstance(event, h11.Data):
@@ -513,17 +535,26 @@ async def _upgrade_refusal(reader, check, head, data):
                 and problem["type"] == kind and problem["title"] == title
                 and type(problem["status"]) is int and problem["status"] == head.status_code
             ):
-                raise error
+                raise error if retry_after is None else error(retry_after)
             raise ProtocolFailure
         else:
             raise ProtocolFailure
 
 
 async def _upgrade(reader, writer, credentials: Credentials):
+    wire, pending, _, _ = await _negotiate(reader, writer, credentials)
+    return wire, pending
+
+
+async def _negotiate(reader, writer, credentials: Credentials, *, player=False):
+    """Upgrade once; also return whether the engine echoed the player offer,
+    and the bytes after its reply, which the WebSocket parser already has.
+    """
     wire = WSConnection(ConnectionType.CLIENT)
+    offer = [(_PLAYER_HEADER, b"1")] if player else []
     packet = wire.send(events.Request(
         host=credentials._origin.authority, target="/v1/app", subprotocols=[_PROTOCOL],
-        extra_headers=[(b"authorization", b"Bearer " + credentials._token.encode("ascii"))],
+        extra_headers=[(b"authorization", b"Bearer " + credentials._token.encode("ascii")), *offer],
     ))
     # h11 validates singleton headers before wsproto consumes/normalizes the
     # negotiation. Its synthetic request only primes local parser state; the
@@ -547,10 +578,16 @@ async def _upgrade(reader, writer, credentials: Credentials):
         if head is h11.NEED_DATA:
             continue
         if isinstance(head, h11.Response) and head.status_code in _REFUSALS:
-            await _upgrade_refusal(reader, check, head, bytes(data))
+            await _upgrade_refusal(reader, check, head, bytes(data), player=player)
         if not isinstance(head, h11.InformationalResponse) or head.status_code != 101 or head.http_version != b"1.1":
             raise ProtocolFailure
-        headers = _headers(head.headers, {b"connection", b"upgrade", b"sec-websocket-accept", b"sec-websocket-protocol"})
+        # Only an offered echo may appear. If it is missing, doubled or has
+        # another value, the upgrade is still valid, but without the player.
+        fields = list(head.headers)
+        echo = [value for name, value in fields if player and name.lower() == _PLAYER_HEADER]
+        if player:
+            fields = [field for field in fields if field[0].lower() != _PLAYER_HEADER]
+        headers = _headers(fields, {b"connection", b"upgrade", b"sec-websocket-accept", b"sec-websocket-protocol"})
         if (
             headers.keys() != {b"connection", b"upgrade", b"sec-websocket-accept", b"sec-websocket-protocol"}
             or headers[b"connection"].lower() != b"upgrade"
@@ -563,8 +600,11 @@ async def _upgrade(reader, writer, credentials: Credentials):
         reply = next(queued, None)
         if not isinstance(reply, events.AcceptConnection) or reply.subprotocol != _PROTOCOL or reply.extensions:
             raise ProtocolFailure
-        _headers(reply.extra_headers, set())
-        return wire, [queued]
+        _headers([
+            field for field in reply.extra_headers
+            if not (player and field[0].lower() == _PLAYER_HEADER)
+        ], set())
+        return wire, [queued], echo == [b"1"], check.trailing_data[0]
     raise ProtocolFailure
 
 

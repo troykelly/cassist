@@ -4,7 +4,7 @@
 
 ## Handoff, receipt, and expiry
 
-Run exactly one `LanAuthority` for the process's local engine identity and bind it to exactly one configured origin/key; replacing the engine identity, origin, or key must invalidate the authority. Only trusted local administration may issue a grant, see its administration identifier, alter controller ACLs, share a session, or revoke a grant/controller. The trusted handoff must independently authenticate the grant, origin and TLS SPKI fingerprint as one envelope. Discovery provides none of that trust. Only the TLS-verified local pairing route may hand the two canonical secrets to `redeem`; there is no public mint/revoke path and no plaintext or anonymous fallback.
+Run exactly one `LanAuthority` for the process's local engine identity and bind it to exactly one configured origin/key; replacing the engine identity, origin, or key must invalidate the authority. One exception: stored player controllers belong to the key alone, so a start with another origin and exactly the same key keeps them. A client still sends its bearer only where that key and the origin that its user entered both verify, so nobody without that key can receive it. Only trusted local administration may issue a grant, see its administration identifier, alter controller ACLs, share a session, or revoke a grant/controller. The trusted handoff must independently authenticate the grant, origin and TLS SPKI fingerprint as one envelope. Discovery provides none of that trust. Only the TLS-verified local pairing route may hand the two canonical secrets to `redeem`; there is no public mint/revoke path and no plaintext or anonymous fallback.
 
 The OS CSPRNG produces a 256-bit grant and a separate 256-bit per-receipt derivation key. On the first redemption, the engine reserves capacity and prepares all fallible inputs before consuming the grant and creating one controller. HMAC-SHA-256 binds a versioned domain to the fixed-length tuple (grant, retry nonce, controller ID). The authority retains digests, not plaintext grants, nonces or bearer tokens. The same grant and nonce recover the same credential within the half-open window `[0, 60 s)` measured from first commit, even if the original grant's five-minute lifetime has expired. Recovery can succeed at 59.999 seconds but not at 60 seconds. Revocation, controller expiry or any permission/ACL replacement invalidates recovery; restoring an old ACL never re-enables it. The administration grant ID can revoke a controller with a lost response even after the receipt has expired. Without the store, a process restart discards all state, including bearer credentials, and fails closed without allowing a second redemption of an old grant.
 
@@ -20,7 +20,7 @@ The [local transport](lan-service.md) provides an explicitly configured HTTPS li
 
 ## Stored controller records
 
-On Linux, `PairingStore::open` starts an authority whose player controllers survive a restart. Every other constructor stays memory-only. `LocalService::bind_with_pairings` and `start_with_pairings` use it: see [Stored player pairings](lan-service.md#stored-player-pairings). The player process does not start that service yet.
+On Linux, `PairingStore::open` starts an authority whose player controllers survive a restart. Every other constructor stays memory-only. `LocalService::bind_with_pairings` and `start_with_pairings` use it: see [Stored player pairings](lan-service.md#stored-player-pairings). The [local player](../docs/local-player.md#pairing-devices) starts that service if its owner turns network control on.
 
 Only grants with exactly the `local_player` right are stored. That right allows `ReadLocalPlayer` and, with `control`, `ControlLocalPlayer`, and nothing else, not even `ReadEngine`. No other right allows those two. A stored record names no right, so each restored controller gets exactly this one, to read or to control. A stored controller's rights cannot be replaced: revoke it and pair again.
 
@@ -28,8 +28,8 @@ A start drops expired records, keeps the original expiry of the others, and save
 
 | Category | Meaning | Way out |
 | --- | --- | --- |
-| `pairing_clock_ahead` | The clock is over ten years after the stored time, or beyond what the API can express | Correct the clock. If it is right, reset. |
-| `pairing_stored_clock_ahead` | The stored time is over a year after the clock | Correct the clock. If it is right, reset. |
+| `pairing_clock_ahead` | The clock is over ten years after the stored time, or beyond what the API can express | Correct the clock. If it is right, start with a new, empty directory. For the player, the owner [renames `pairings`](../docs/local-player.md#pairing-devices). |
+| `pairing_stored_clock_ahead` | The stored time is over a year after the clock | Correct the clock. If it is right, start with a new, empty directory. For the player, the owner [renames `pairings`](../docs/local-player.md#pairing-devices). |
 
 To reset, drop the running store and its authority, correct the clock, then call `PairingStore::reset`. If that fails, call it again, never `open`: the old content may still be there.
 
@@ -37,7 +37,7 @@ To reset, drop the running store and its authority, correct the clock, then call
 
 With a store, time never goes back, and is the largest value, over all accepted wall readings, of the reading plus the running time since that reading. A start counts from the higher of the stored time and the clock. So a pairing's remaining life shrinks while the player runs, even if the clock is behind. Memory-only authorities do not do this.
 
-A new pairing expires 30 days after the wall clock at that moment, in the store and on the wire, so a client whose clock is right accepts it. The authority's own time ends it at that expiry too. If the clock is behind that time, the pairing lives shorter by the gap. New pairings are refused as `pairing_clock_behind` only if less than 7 days would remain, which is a gap of over 23 days. `PairingStore::clock_behind` says so beforehand. Correct the clock. If it is right, reset.
+A new pairing expires 30 days after the wall clock at that moment, in the store and on the wire, so a client whose clock is right accepts it. The authority's own time ends it at that expiry too. If the clock is behind that time, the pairing lives shorter by the gap. New pairings are refused as `pairing_clock_behind` only if less than 7 days would remain, which is a gap of over 23 days. `PairingStore::clock_behind` says so beforehand. Correct the clock. If it is right, start with a new, empty directory, as above.
 
 The time is saved with every save, at least daily, and hourly while the clock is over an hour behind and a controller is stored. Call `maintain` about once a minute, and `stop` last in a clean shutdown.
 
@@ -92,6 +92,8 @@ A controller whose token nobody received cannot be used. It takes one of 32 plac
 These limits also apply:
 
 - The file's checksum detects damage, not tampering. Whoever can write the file can also write a matching checksum.
+- A start with another origin saves it with its first save, in the same way, so a crash leaves the old or the new one. `PairingStore::moved_with` tells that start which clients may look for another origin. It is a hint: no later start repeats it, even if this one fails after its first save.
+- The store cannot tell that it was copied to another computer together with the key. Two players then have the same identity, and a revocation reaches only one of them. This is a mistake of the owner, which the store does not detect.
 - The store cannot tell that an older copy was restored. Restoring one can bring back a revoked controller until its original expiry.
 - Stop the player before restoring a copy. A running player does not read the file again, and its next save overwrites it.
 - Do not replace the directory while the player runs. Saves then go to the old directory, not to the one that the path names now. The store can check whether a newly opened directory is still the one it holds, but the caller must ask.
