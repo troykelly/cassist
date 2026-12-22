@@ -56,9 +56,10 @@ _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS = (Platform.MEDIA_PLAYER, Platform.SENSOR)
 IDLE_SECONDS = 60  # the engine closes a connection without a watch after this
-STOP_SECONDS = 10  # at most, before a removal goes on without it
+STOP_SECONDS = 10  # at most, before a removal or a failed setup goes on
 DAY = 86400
 LAST_DATE = 253402300799  # the end of the year 9999
+SILENT_SAVE_SECONDS = 3600  # shorter outages are not written to disk
 BROWSE_SECONDS = 20
 BROWSE_PAGES = 16
 BROWSE_WAITING = 4
@@ -143,6 +144,9 @@ class PlayerRuntime:
         self._credentials = stored.credentials
         self._ends = stored.expires
         self._watched = stored.watched
+        # Wall time, because an outage goes on while Home Assistant restarts.
+        self._silent_since = stored.silent_since
+        self._silent_saved = stored.silent_since  # what the file says
         self._around = around or Surroundings(hass.loop.time, hass.loop.call_later)
         self._guard = Guard(self._around.now, blocked=not stored.settled)
         self._subscribers: list[Callable[[], None]] = []
@@ -289,7 +293,9 @@ class PlayerRuntime:
 
     def remove_issues(self) -> None:
         """The repairs speak of a loaded entry; a reload raises them again."""
-        for kind in (issues.APPROVAL_ENDING, issues.NOT_CONFIRMED, issues.UPDATE_NEEDED):
+        for kind in (
+            issues.APPROVAL_ENDING, issues.NOT_CONFIRMED, issues.UPDATE_NEEDED, issues.NO_CONNECTION,
+        ):
             issues.set_entry_issue(self._hass, self._entry, kind, False)
 
     # Connection
@@ -363,13 +369,17 @@ class PlayerRuntime:
                 if not isinstance(error, client.Unavailable):
                     # Only the type: a text could hold something private.
                     _LOGGER.error("Unexpected %s while connecting to the player", type(error).__name__)
+                retry_after = getattr(error, "retry_after", None)
                 self._drop_link()
-                if repair:
-                    # The repair stays until a connection works, and only a
-                    # person may try again.
+                if repair and (retry_after is None or not self._watched):
+                    # The repair stays, and only a person may try again.
                     self._end(Access.NOT_CONFIRMED)
                     return "no_answer"
-                self._wait(getattr(error, "retry_after", None))
+                if retry_after is not None:
+                    # A refusal for now comes after the check of the pin, so
+                    # the player has proven itself.
+                    self._set_issue(issues.NOT_CONFIRMED, False)
+                self._wait(retry_after)
         return "ok"
 
     def _live(self, snapshot: Snapshot) -> None:
@@ -382,6 +392,10 @@ class PlayerRuntime:
         if not self._watched:
             self._watched = True
             self._spawn(self._set_flags(watched=True), "save flag")
+        self._silent_since = None
+        self._set_issue(issues.NO_CONNECTION, False)
+        if self._silent_saved is not None:
+            self._spawn(self._save_silence(0), "save flag")
         self._drop_stale_reauth()
         self._check_reminder()
         self._notify()
@@ -406,6 +420,7 @@ class PlayerRuntime:
             if delay >= IDLE_SECONDS:
                 self._drop_link()
             self._set_timer("retry", delay, self._start_attempt)
+            self._check_silence()
         else:
             # The contract forbids another attempt; a reload makes one.
             self._drop_link()
@@ -420,6 +435,7 @@ class PlayerRuntime:
         self.access = access
         self._set_issue(issues.NOT_CONFIRMED, access is Access.NOT_CONFIRMED)
         self._set_issue(issues.UPDATE_NEEDED, access is Access.UPDATE_NEEDED)
+        self._set_issue(issues.NO_CONNECTION, False)  # it says "keeps trying"
         self._check_reminder()
         if access in (Access.EXPIRED, Access.REMOVED):
             self._entry.async_start_reauth(self._hass)
@@ -578,6 +594,30 @@ class PlayerRuntime:
         wait = left - REMINDER_SECONDS if left > REMINDER_SECONDS else left
         self._set_timer("reminder", min(wait, DAY) if wait > 0 else DAY, self._check_reminder)
 
+    def _check_silence(self) -> None:
+        """Say so if trying again has not helped for a day.
+
+        Runs after each attempt that failed, so it needs no timer. The dates
+        count, also over a restart or while the computer was suspended.
+        """
+        now = int(self._around.wall())
+        if self._silent_since is None or self._silent_since > now:
+            # The outage begins, or the clock was ahead when it did.
+            self._silent_since = now
+        silent = now - self._silent_since
+        # A date of an earlier outage that could not be cleared is replaced at
+        # once, or it would count after a restart.
+        wrong = self._silent_saved is not None and self._silent_saved != self._silent_since
+        if wrong or (silent >= SILENT_SAVE_SECONDS and self._silent_saved is None):
+            self._silent_saved = self._silent_since
+            self._spawn(self._save_silence(self._silent_since), "save flag")
+        self._set_issue(issues.NO_CONNECTION, silent >= DAY)
+
+    async def _save_silence(self, since: int) -> None:
+        # If clearing fails, the next live watch tries it again.
+        if await self._set_flags(silent_since=since) and not since:
+            self._silent_saved = None
+
     def _set_issue(self, kind: str, present: bool) -> None:
         issues.set_entry_issue(self._hass, self._entry, kind, present)
 
@@ -590,12 +630,14 @@ class PlayerRuntime:
 
     # Helpers
 
-    async def _set_flags(self, **flags: bool) -> None:
+    async def _set_flags(self, **flags: int) -> bool:
         try:
             await self._pairings.set_flags(self._handle, **flags)
         except StorageFailed:
-            # Both flags then keep the careful value.
+            # `watched` and `settled` then keep the careful value.
             _LOGGER.warning("Could not save the state of %s", self._entry.title)
+            return False
+        return True
 
     async def _clean_up(self) -> None:
         try:
@@ -666,17 +708,51 @@ async def async_setup_player(
         except StorageFailed:
             _LOGGER.warning("Could not save the state of %s", entry.title)
     runtime = entry.runtime_data = PlayerRuntime(hass, entry, pairings, stored, around)
+    # If the browser goes away, Core cancels the setup of a new entry. Loading
+    # must not be cut off then: Core remembers a component whose own loading
+    # was cancelled as broken, for all integrations, until it restarts. So both
+    # the loading and the way back have a task of their own.
+    loading = hass.async_create_task(
+        hass.config_entries.async_forward_entry_setups(entry, PLATFORMS), "cassist load entities",
+    )
     try:
-        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        await asyncio.shield(loading)
     except BaseException:
-        await runtime.stop()
+        await asyncio.shield(hass.async_create_task(_undo(hass, entry, runtime, loading), "cassist undo setup"))
         raise
     runtime.start()
     return ENTRY_SUCCESS
 
 
+async def _undo(
+    hass: HomeAssistant, entry: ConfigEntry, runtime: PlayerRuntime, loading: asyncio.Task[None],
+) -> None:
+    """Take back a setup that failed half way.
+
+    Core keeps a platform that has loaded or was loading. The next setup would
+    fail on it, or leave the entities with this runtime.
+    """
+    await asyncio.wait([loading], timeout=STOP_SECONDS)
+    if not loading.done():
+        loading.cancel()
+        await asyncio.wait([loading])
+    if not loading.cancelled():
+        loading.exception()  # seen; the setup shows it, if it was the cause
+    try:
+        await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    except Exception as error:  # noqa: BLE001 - the first error is the one to show
+        _LOGGER.error("Unexpected %s while unloading the player", type(error).__name__)
+    finally:
+        await runtime.stop()
+
+
 async def async_unload_player(hass: HomeAssistant, entry: ConfigEntry) -> bool | None:
-    """Unload the entities, then end everything that runs."""
+    """Unload the entities, then end everything that runs.
+
+    The last step writes to the pairing file and has no time limit: a disk that
+    never answers holds the unload. A limit would report an end that is not
+    one, and the next setup would read the file while this one still writes.
+    """
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
     await entry.runtime_data.stop()
@@ -698,9 +774,20 @@ async def async_remove_player(hass: HomeAssistant, entry: ConfigEntry) -> None:
             _LOGGER.error("Unexpected %s while stopping the player", type(error).__name__)
         runtime.remove_issues()
     handle = entry.data.get(CONF_PAIRING)
-    if isinstance(handle, str):
-        try:
-            # Core has taken this entry out of its list already.
-            await PairingFile.get(hass).remove(handle, issues.used_handles(hass))
-        except StorageFailed:
-            _LOGGER.warning("Could not delete the saved pairing of %s", entry.title)
+    if not isinstance(handle, str):
+        return
+    # Core has taken this entry out of its list already.
+    deleting = hass.async_create_task(
+        PairingFile.get(hass).remove(handle, issues.used_handles(hass)), "cassist delete pairing",
+    )
+
+    def settled(task: asyncio.Task[None]) -> None:
+        issues.set_not_deleted(hass, entry, task.cancelled() or task.exception() is not None)
+
+    if (await asyncio.wait([deleting], timeout=STOP_SECONDS))[0]:
+        settled(deleting)
+    else:
+        # A disk can hang. Say that the token may still be there, and take
+        # that back if it goes after all.
+        issues.set_not_deleted(hass, entry, True)
+        deleting.add_done_callback(settled)

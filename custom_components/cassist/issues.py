@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -17,9 +18,12 @@ from .storage import PairingFile, StorageFailed
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
 
+_LOGGER = logging.getLogger(__name__)
+
 APPROVAL_ENDING = "approval_ending"
 NOT_CONFIRMED = "not_confirmed"
 UPDATE_NEEDED = "update_needed"
+NO_CONNECTION = "no_connection"
 # Core saves entries and repairs with a delay of seconds. Until then the
 # pairing file stays the only mark that survives a crash.
 SAVED_SECONDS = 60
@@ -51,7 +55,7 @@ async def tidy(hass: HomeAssistant) -> None:
 
 @callback
 def set_entry_issue(hass: HomeAssistant, entry: ConfigEntry, kind: str, present: bool) -> None:
-    """Create or remove one of the three repairs of an entry."""
+    """Create or remove one of the repairs of an entry."""
     issue_id = f"{kind}_{entry.entry_id}"
     if not present:
         ir.async_delete_issue(hass, DOMAIN, issue_id)
@@ -59,10 +63,34 @@ def set_entry_issue(hass: HomeAssistant, entry: ConfigEntry, kind: str, present:
     ir.async_create_issue(
         hass, DOMAIN, issue_id,
         data={"kind": kind, "entry_id": entry.entry_id},
-        is_fixable=kind != UPDATE_NEEDED,
+        is_fixable=kind not in (UPDATE_NEEDED, NO_CONNECTION),
         severity=ir.IssueSeverity.WARNING,
         translation_key=kind,
         translation_placeholders={"name": entry.title},
+    )
+
+
+@callback
+def set_not_deleted(hass: HomeAssistant, entry: ConfigEntry, present: bool) -> None:
+    """Say that the token of a removed entry may still be in the file.
+
+    Removing the pairing on the player makes it useless. Persistent, because
+    after a restart nothing of Cassist may be loaded; Core's plain confirm step
+    is enough for "Done".
+    """
+    issue_id = f"not_deleted_{entry.entry_id}"
+    if not present:
+        ir.async_delete_issue(hass, DOMAIN, issue_id)
+        return
+    _LOGGER.warning("Could not delete the saved pairing of %s", entry.title)
+    ir.async_create_issue(
+        hass, DOMAIN, issue_id,
+        data={"kind": "done"},
+        is_fixable=True,
+        is_persistent=True,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key="pairing_not_deleted",
+        translation_placeholders={**COMMANDS, "name": entry.title},
     )
 
 

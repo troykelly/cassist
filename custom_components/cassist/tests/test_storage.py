@@ -38,6 +38,20 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
     def disk(self):
         return json.loads(self.path.read_text(encoding="utf-8"))["data"]
 
+    def core_saves(self, *handles):
+        """Write the entries as Core does, with one of another integration."""
+        entries = [{"domain": "other", "data": {"pairing": 1}}, {"domain": "cassist", "data": {}}]
+        entries += [{"domain": "cassist", "data": {"pairing": handle}} for handle in handles]
+        self.path.parent.mkdir(exist_ok=True)
+        self.path.with_name("core.config_entries").write_text(json.dumps({
+            "version": 1, "minor_version": 5, "key": "core.config_entries", "data": {"entries": entries},
+        }), encoding="utf-8")
+
+    async def tidy(self, used):
+        """Tidy with every used entry saved, as it is a minute after setup."""
+        self.core_saves(*used)
+        await self.file.tidy(used)
+
     def restarted(self):
         """What a new process would know: only the file."""
         return PairingFile(self.hass)
@@ -153,7 +167,7 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await self.file.pairing(new)).settled)
         await self.file.set_flags(old, settled=True)
         self.assertTrue((await self.file.pairing(new)).settled)
-        await self.file.tidy({new})
+        await self.tidy({new})
         # The old one is gone: what it said at the change counts.
         self.assertFalse((await self.file.pairing(new)).settled)
         await self.file.set_flags(new, settled=True)
@@ -261,7 +275,7 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
         held = await self.file.save(credentials(), attempt=running)
         failed = await self.file.begin_attempt(None)
         await self.file.release(failed)
-        await self.file.tidy({used})
+        await self.tidy({used})
         self.assertEqual(self.disk()["pairings"].keys(), {used, held})
         self.assertEqual(self.disk()["attempts"].keys(), {running, failed})
 
@@ -271,15 +285,79 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
         attempt = await self.file.begin_attempt("Player")
         new = await self.file.save(credentials(), attempt=attempt)
         await self.file.adopt(attempt, new, old)
-        await self.file.tidy(used)  # the entry has moved to the new token by now
+        await self.tidy(used)  # the entry has moved to the new token by now
         self.assertEqual(self.disk()["pairings"].keys(), {old, new})
-        await self.file.tidy({new})
+        await self.tidy({new})
         self.assertEqual(self.disk(), {"pairings": {new: self.disk()["pairings"][new]}, "attempts": {}, "sent": {}})
+
+    async def test_attempt_stays_until_core_has_saved_the_entry(self):
+        attempt = await self.file.begin_attempt(None)
+        handle = await self.file.save(credentials(), attempt=attempt)
+        self.core_saves()
+        await self.file.tidy({handle})
+        self.assertEqual((self.disk()["pairings"].keys(), self.disk()["attempts"].keys()), ({handle}, {attempt}))
+        self.assertEqual(await self.file.leftovers({handle}), [])
+        # Core has lost the entry: the repair is true, and takes the token along.
+        (left,) = await self.restarted().leftovers(set())
+        self.assertEqual(left.attempt, attempt)
+        await self.restarted().end_attempt(left.attempt)
+        self.assertEqual((self.disk()["pairings"], self.disk()["attempts"]), ({}, {}))
+
+    async def test_replaced_token_stays_until_core_has_saved_the_new_one(self):
+        first = await self.file.begin_attempt(None)
+        old = await self.file.save(credentials(), attempt=first)
+        second = await self.file.begin_attempt("Player")
+        new = await self.file.save(credentials(), attempt=second)
+        await self.file.adopt(second, new, old)
+        self.assertEqual(await self.restarted().leftovers({new}), [])
+        for saved in ((), (old,)):
+            with self.subTest(saved=len(saved)):
+                self.core_saves(*saved)
+                await self.restarted().tidy({new})  # so that no flow is open
+                self.assertEqual(self.disk()["pairings"].keys(), {old, new})
+                self.assertEqual(self.disk()["attempts"].keys(), {first, second})
+                self.assertEqual(await self.restarted().leftovers({new}), [])
+        # A crash now brings the old token back. Only the new one is unused.
+        after = await self.restarted().leftovers({old})
+        self.assertEqual([left.attempt for left in after], [second])
+        await self.tidy({new})
+        self.assertEqual((self.disk()["pairings"].keys(), self.disk()["attempts"]), ({new}, {}))
+
+    async def test_tidy_ends_nothing_if_cores_file_is_unclear(self):
+        attempt = await self.file.begin_attempt(None)
+        handle = await self.file.save(credentials(), attempt=attempt)
+        stray = await self.file.save(credentials())
+        self.core_saves(handle)
+        core = self.path.with_name("core.config_entries")
+        good = core.read_text(encoding="utf-8")
+        before = self.path.read_bytes()
+        for bad in ("", "{", "[]", '{"data": {}}', '{"data": {"entries": [1]}}', good.replace(f'"{handle}"', "5"),
+                    '{"data": {"entries": [{"domain": "cassist", "data": null}]}}'):
+            core.write_text(bad, encoding="utf-8")
+            with self.subTest(bad=bad[:40]), self.assertRaises(StorageFailed):
+                await self.file.tidy({handle})
+        core.write_text(good, encoding="utf-8")
+        failure = OSError(errno.EIO, "synthetic")
+        for results in ([failure, None], [None, failure]):  # the file, then its folder
+            with patch.object(storage.os, "fsync", side_effect=results), self.assertRaises(StorageFailed):
+                await self.file.tidy({handle})
+        self.assertEqual(self.path.read_bytes(), before)
+        await self.file.tidy({handle})
+        self.assertEqual(self.disk()["attempts"], {})
+        self.assertNotIn(stray, self.disk()["pairings"])
+
+    async def test_remove_takes_only_its_own_if_cores_file_is_unclear(self):
+        stray = await self.file.save(credentials())
+        new = await self.replaced(await self.file.save(credentials()))
+        self.core_saves(new)
+        self.path.with_name("core.config_entries").write_text("{", encoding="utf-8")
+        await self.file.remove(new, set())
+        self.assertEqual((self.disk()["pairings"].keys(), self.disk()["attempts"]), ({stray}, {}))
 
     async def test_tidy_waits_for_a_save_under_way(self):
         attempt = await self.file.begin_attempt(None)
         handle, _ = await asyncio.gather(
-            self.file.save(credentials(), attempt=attempt), self.file.tidy(set())
+            self.file.save(credentials(), attempt=attempt), self.tidy(set())
         )
         self.assertEqual(self.disk()["pairings"].keys(), {handle})
 
@@ -294,14 +372,14 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
         await self.file.save(credentials())
         before = self.path.read_bytes()
         with patch("homeassistant.util.json.load_json", side_effect=OSError), self.assertRaises(StorageFailed):
-            await self.file.tidy(set())
+            await self.tidy(set())
         self.assertEqual(self.path.read_bytes(), before)
 
     async def test_tidy_after_core_set_a_corrupt_file_aside(self):
         self.path.parent.mkdir(exist_ok=True)
         self.path.write_bytes(b"{synthetic")
         with patch("homeassistant.helpers.issue_registry.async_create_issue"), self.assertLogs(level="ERROR"):
-            await self.file.tidy(set())
+            await self.tidy(set())
         self.assertFalse(self.path.exists())
         kept = [path.read_bytes() for path in self.path.parent.glob("cassist.pairings.corrupt.*")]
         self.assertEqual(kept, [b"{synthetic"])
@@ -318,7 +396,7 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
                 old = await self.file.save(credentials())
                 await self.file.set_flags(old, settled=settled)
                 new = await self.replaced(old)
-                await self.file.tidy({new})
+                await self.tidy({new})
                 self.assertNotIn(old, self.disk()["pairings"])
                 self.assertIs((await self.restarted().pairing(new)).settled, settled)
 
@@ -340,7 +418,7 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
         await self.file.set_flags(first, settled=False)
         third = await self.replaced(await self.replaced(first))
         self.assertFalse((await self.file.pairing(third)).settled)
-        await self.file.tidy({third})
+        await self.tidy({third})
         self.assertFalse((await self.file.pairing(third)).settled)
         self.assertEqual(self.disk()["attempts"], {})
 

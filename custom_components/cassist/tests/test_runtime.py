@@ -1,17 +1,21 @@
 """The runtime with the real link and a fake engine; not the real engine."""
 
 import asyncio
+import shutil
+import tempfile
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from homeassistant.config_entries import (
+    ConfigEntries,
     ConfigEntry,
     ConfigEntryDisabler,
     ConfigEntryState,
 )
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
-from homeassistant.core import CoreState
+from homeassistant.core import CoreState, HomeAssistant
 
 from custom_components.cassist import _player_link, client, issues, runtime
 from custom_components.cassist._local_transport import IdentityMismatch
@@ -473,16 +477,18 @@ class ConnectionTest(RuntimeCase):
         self.assertEqual(await self.flags(), (True, True))
 
     async def test_a_setup_that_meets_the_end_of_home_assistant_changes_nothing(self):
-        self.entry = await self.add_entry()
-
         async def stopping(_hass):
             self.hass.set_state(CoreState.stopping)
 
-        with patch.object(issues, "raise_leftovers", stopping):
-            await self.set_up(self.entry)
-        await self.idle()
-        self.assertEqual((self.links, self.time.timers), (0, []))
-        self.assertEqual(await self.flags(), (True, True))
+        for settled in (True, False):
+            with self.subTest(settled=settled):
+                self.hass.set_state(CoreState.running)
+                self.entry = await self.add_entry(settled=settled)
+                with patch.object(issues, "raise_leftovers", stopping):
+                    await self.set_up(self.entry)
+                await self.idle()
+                self.assertEqual((self.links, self.time.timers), (0, []))
+                self.assertEqual(await self.flags(), (True, settled))
 
     async def test_platforms_that_fail_to_load_leave_nothing_behind(self):
         self.forward.side_effect = ValueError("synthetic")
@@ -490,20 +496,108 @@ class ConnectionTest(RuntimeCase):
         with self.assertLogs(level="ERROR"):
             await self.set_up(self.entry)
         self.assertIs(self.entry.state, ConfigEntryState.SETUP_ERROR)
+        self.hass.config_entries.async_unload_platforms.assert_awaited_once_with(self.entry, runtime.PLATFORMS)
         self.assertEqual((self.links, self.time.timers), (0, []))
         self.assertNotIn(EVENT_HOMEASSISTANT_STOP, self.hass.bus.async_listeners())
         self.assertEqual(await self.flags(), (True, True))
 
-    async def failed_unload(self):
-        player = await self.live()
+    async def entries_on_disk(self):
+        """What Core would load if it started now."""
+        with tempfile.TemporaryDirectory() as copy:
+            shutil.copytree(self.hass.config.path(".storage"), Path(copy, ".storage"))
+            other = HomeAssistant(copy)
+            try:
+                other.config_entries = ConfigEntries(other, {})
+                await other.config_entries.async_initialize()
+                return {entry.entry_id: dict(entry.data) for entry in other.config_entries.async_entries()}
+            finally:
+                await other.async_stop(force=True)
+
+    async def test_an_entry_whose_first_setup_was_cancelled_survives_a_restart(self):
+        # For the first player of all, Core loads Cassist itself on the way.
+        for crash, first in ((True, False), (False, False), (True, True)):
+            with self.subTest(crash=crash, first=first):
+                if not crash or first:
+                    await self.asyncSetUp()  # another Core and engine
+                if not first:
+                    self.hass.config.components.add(DOMAIN)
+                self.entry = await self.add_entry()
+                manager = self.hass.config_entries
+                manager._entries.clear()  # Core adds it, as after the flow
+                gate, loaded = asyncio.Event(), []
+
+                async def load(*_, gate=gate, loaded=loaded):
+                    await gate.wait()
+                    loaded.append(True)
+
+                self.forward.side_effect = load
+                with (
+                    patch("homeassistant.config_entries.SAVE_DELAY", 0 if crash else 1),
+                    self.assertLogs(level="ERROR"),
+                ):
+                    adding = asyncio.create_task(manager.async_add(self.entry))
+                    await self.until(lambda: self.forward.called)
+                    adding.cancel()  # the browser has gone
+                    await self.idle()
+                    self.assertFalse(adding.done())  # loading is not cut off
+                    gate.set()
+                    await asyncio.wait([adding])
+                    self.assertEqual((loaded, adding.cancelled()), ([True], True))
+                    self.hass.config_entries.async_unload_platforms.assert_awaited()
+                    self.forward.side_effect = None
+                    self.assertTrue(await manager.async_reload(self.entry.entry_id))
+                    self.player = self.entry.runtime_data
+                    await self.until(lambda: self.player.access is Access.LIVE)
+                    self.time.advance(60)
+                    await self.until(lambda: not self.player._tasks)
+                    if crash:
+                        await self.hass.async_block_till_done()
+                    else:
+                        await self.hass.async_stop(force=True)
+                self.assertEqual(await self.entries_on_disk(), {self.entry.entry_id: dict(self.entry.data)})
+
+    async def test_core_is_asked_to_save_an_entry_only_once(self):
+        await self.live()
+        with patch.object(self.hass.config_entries, "_async_schedule_save") as save:
+            for _ in range(2):
+                await self.unload(self.entry)
+                self.player = await self.set_up(self.entry)
+        save.assert_not_called()
+
+    async def test_loading_that_never_ends_is_cut_off_after_a_while(self):
+        cut_off = []
+
+        async def load(*_):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cut_off.append(True)
+                raise
+
+        self.forward.side_effect = load
+        self.entry = await self.add_entry()
+        with patch.object(runtime, "STOP_SECONDS", 0.01), self.assertLogs(level="ERROR"):
+            setup = asyncio.create_task(self.set_up(self.entry))
+            await self.until(lambda: self.forward.called)
+            setup.cancel()
+            done, _ = await asyncio.wait([setup], timeout=5)
+        self.assertEqual((len(done), cut_off), (1, [True]))
+        self.assertTrue(setup.cancelled())
+        self.assertEqual((self.links, self.time.timers), (0, []))
+        self.assertEqual(await self.flags(), (True, True))
+
+    async def failed_unload(self, **options):
+        player = await self.live(**options)
         with patch.object(self.hass.config_entries, "async_unload_platforms", AsyncMock(return_value=False)):
             self.assertFalse(await self.unload(self.entry))
         self.assertIs(player.access, Access.LIVE)
         return player
 
     async def test_removal_after_a_failed_unload_still_ends_everything(self):
-        player = await self.failed_unload()
+        player = await self.failed_unload(days=6)
+        self.assertEqual(self.issues(), {"approval_ending"})
         await self.remove()
+        self.assertEqual(self.issues(), set())
         self.assertEqual((player._tasks, self.time.timers, player._link), (set(), [], None))
         await self.until(lambda: self.engine.connections == 0)
         self.assertIsNone(await self.pairings.pairing(self.entry.data["pairing"]))
