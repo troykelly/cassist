@@ -787,8 +787,8 @@ class LeftoverTest(RuntimeCase):
         damaged.write_text(self.entry.data["pairing"], encoding="utf-8")
         await self.orphan()
         await issues.recover(self.hass)
-        # Its key stays, because Core lost its list then. So does its message.
-        self.assertEqual(self.issues(), {"pairing_not_deleted", "pairing_orphaned"})
+        # Core lost its list once, so no key goes, and the message stays true.
+        self.assertEqual(self.issues(), {"pairing_not_deleted"})
         damaged.unlink()
         await self.restarted_file()
         await self.registry_saved()

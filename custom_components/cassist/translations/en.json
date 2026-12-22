@@ -151,12 +151,12 @@
       }
     },
     "pairing_orphaned": {
-      "title": "An old Cassist pairing may still be on the player",
+      "title": "Old Cassist pairings may still be on your players",
       "fix_flow": {
         "step": {
           "confirm": {
-            "title": "Check for an old pairing",
-            "description": "Home Assistant found a saved key for a Cassist player that is no longer set up here, and deleted it. The pairing that belongs to it may still be on the player. Backups of Home Assistant may still contain the key. It stops working when its pairing is removed on the player.\n\nOn each music computer that was paired:\n\n1. Run this to see the pairings, newest first:\n   `{paired_command}`\n2. If there is an old pairing of this Home Assistant, remove it. The list shows no device names, only when each pairing was made and when it ends. Use the ID from the list. For ID 3, run:\n   `{unpair_command} 3`\n   Keep a pairing that you made since, or that something else uses. If you remove one by mistake, you can pair again.\n3. When it is removed, or if there is none, select **Done**.",
+            "title": "Check for old pairings",
+            "description": "Home Assistant found saved keys for Cassist players that are no longer set up here, and deleted them. Their pairings may still be on the players. Backups of Home Assistant may still contain the keys. A key stops working when its pairing is removed on the player.\n\nOn each music computer that was paired:\n\n1. Run this to see the pairings, newest first:\n   `{paired_command}`\n2. Remove each old pairing of this Home Assistant with its ID from the list. The list shows no device names, only when each pairing was made and when it ends. For ID 3, run:\n   `{unpair_command} 3`\n   Keep a pairing that you made since, or that something else uses. If you remove one by mistake, you can pair again.\n3. When this is done, or if there is none, select **Done**.",
             "submit": "Done"
           }
         }
