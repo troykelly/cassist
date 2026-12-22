@@ -48,9 +48,9 @@ KEEP = 3  # Active, rollback and one more.
 # 'pending' is None, a version entry or UNINSTALL. 'unit_digest' is None, a digest or
 # RESTART_DUE. A new field, or a new word in either, needs a higher schema: older
 # versions would misread the record, and they write UNINSTALL into 'pending'.
-# Schema 2 added RESTART_DUE and 'sound' in version entries. Schema 1 is still read,
-# and becomes 2 when written.
-EMPTY = {'schema': 2, 'unit': None, 'unit_digest': None, 'command': None, 'active': None, 'previous': None,
+# Schema 2 added RESTART_DUE, and schema 3 'sound' in version entries. Older ones are
+# still read, and become 3 when written.
+EMPTY = {'schema': 3, 'unit': None, 'unit_digest': None, 'command': None, 'active': None, 'previous': None,
          'pending': None}
 UNINSTALL = 'uninstall'
 # In place of the unit's digest until a player started from that unit was healthy.
@@ -131,7 +131,12 @@ else: sys.exit(86)
 i = c.shmget(0, 1, 0o600)
 if i >= 0: c.shmctl(i, 0, None); sys.exit(88)
 if c.unshare(0x10000000) == 0: sys.exit(87)
-if c.ptrace(0, 0, None, None) == 0: sys.exit(71)'''
+if c.ptrace(0, 0, None, None) == 0: sys.exit(71)
+if c.personality(0x40000) >= 0: sys.exit(71)
+m = os.memfd_create("x")
+try: os.fchmod(m, 0o4700)
+except OSError: pass
+else: sys.exit(85)'''
 # Runs in the service's own sandbox before every start. systemd can skip file
 # protection without an error when it lacks permission, so prove it is there. The
 # user can normally write to the first two folders tested, so a failed write test
@@ -139,13 +144,19 @@ if c.ptrace(0, 0, None, None) == 0: sys.exit(71)'''
 # If systemd cannot make a separate network, it only logs that and goes on. The list
 # of sockets belongs to a network: a shared one always shows those of the systemd that
 # started the service, and a new one shows none that have a name.
+# This tests effects, not lines. Where two lines give the same protection, the loss of
+# one is not noticed: systemd implies NoNewPrivileges and PrivateUsers, and hiding /run
+# and /dev also hides %t and /dev/shm. Nothing here tests SystemCallArchitectures and
+# SystemCallErrorNumber; for them there are only drop_ins() and the unit's digest.
 # $1 install folder, $2 music, $3 its drive, $4 ffmpeg, $5 aplay, $6 what may be in %t,
-# $7 the probe above. It needs Python, which may have been removed since the install.
+# $7 the probe above. If it cannot run, that is no answer, so the player does not start.
 CHECK = '; '.join((
     'PATH=/usr/bin:/bin',
-    '[ -d "$2" ] || exit 72',
+    '[ -d "$(timeout -k 1 15 stat -c /proc/self "$2" 2>/dev/null)" ] && [ -d "$2" ] || exit 72',  # Or it hangs.
     '[ -z "$3" ] || [ "$(stat -c %d "$3")" != "$(stat -c %d "$3/..")" ] || exit 72',
     '[ -n "$HOME" ] && [ ! -w "$HOME" ] && [ ! -w "$1" ] || exit 70',
+    # Shown below /run is whatever folder has the drive's name, perhaps an empty leftover.
+    'case "$3" in /run/*) [ "$(stat -f -c %T "$3")" != tmpfs ] || exit 72 ;; esac',
     '[ ! -w "$2" ] || exit 76',
     'for f in /run/* /run/.[!.]*; do case "$3/" in "$f"/*) continue ;; esac; '
     'case "$f" in /run/user) ;; *) [ ! -e "$f" ] || exit 82 ;; esac; done',
@@ -153,6 +164,7 @@ CHECK = '; '.join((
     'for f in "$XDG_RUNTIME_DIR"/* "$XDG_RUNTIME_DIR"/.[!.]*; do case " $6 " in '
     '*" ${f##*/} "*) ;; *) [ ! -e "$f" ] || exit 77 ;; esac; done',
     '[ -w /tmp ] && [ -z "$(ls -A /tmp /var/tmp /dev/shm | grep -v "^/.*:$")" ] || exit 78',
+    '[ -c /dev/null ] && [ -c /dev/urandom ] || exit 90',
     'for f in /dev/*; do case "${f##*/}" in null|zero|full|random|urandom|shm|snd) ;; *) exit 81 ;; esac; done',
     'case " $6 " in *" pulse "*|*" pipewire-0 "*) ;; *) [ -d /dev/snd ] || exit 80 ;; esac',
     'grep -q "^Num" /proc/self/net/unix && ! grep -q " [/@]" /proc/self/net/unix || exit 79',
@@ -160,8 +172,8 @@ CHECK = '; '.join((
     'read -r a b c < /proc/self/uid_map && [ "$c" = 1 ] || exit 84',
     'grep -q "^NoNewPrivs:.*1$" /proc/self/status || exit 85',
     'grep -q "^Seccomp:.*2$" /proc/self/status || exit 71',
-    'if command -v python3 >/dev/null; then timeout -k 1 15 python3 -I -S -c "$7" >/dev/null 2>&1; c=$?; '
-    'case $c in 71|75|8[678]) exit $c ;; esac; fi',
+    'timeout -k 1 15 python3 -I -S -c "$7" >/dev/null 2>&1; c=$?; '
+    'case $c in 0) ;; 71|75|8[5678]) exit $c ;; *) exit 89 ;; esac',
     'timeout -k 1 15 "$4" -version </dev/null >/dev/null 2>&1 || exit 73',
     'timeout -k 1 15 "$5" --version </dev/null >/dev/null 2>&1 || exit 74'))
 CHECK_NAME = 'cassist-check'
@@ -194,6 +206,8 @@ CHECK_FAILURES = {
     86: 'the service could open network connections',
     87: 'the service could create namespaces, which weakens its other protections',
     88: 'the service could reach other programs through shared memory',
+    89: 'its protection could not be tested, because python3 is missing or does not work there',
+    90: 'the service lacks devices that every program needs, such as /dev/null',
     126: 'the player or another program of the service cannot be run (exit {})',
     127: 'the player or another program of the service is missing (exit {})',
     203: 'the service could not run its program (exit {})',
@@ -205,7 +219,7 @@ CHECK_FAILURES = {
     230: 'systemd could not lock the execution domain of the service (exit {})',
     232: 'systemd could not limit the network access of the service (exit {})',
     233: 'systemd could not prepare the runtime folder (exit {})'}
-NOT_PROTECTED = {70, 71, 75, 76, 77, 78, 79, *range(81, 89), 217, 225, 226, 227, 228, 230, 232}
+NOT_PROTECTED = {70, 71, 75, 76, 77, 78, 79, *range(81, 91), 217, 225, 226, 227, 228, 230, 232}
 NEED_NAMESPACES = {70, 76, 77, 78, 79, 81, 82, 83, 84, 217, 225, 226}  # Perhaps user namespaces are not allowed.
 # The player's answers that prove neither health nor failure.
 BUSY = {'player_busy', 'library_busy', 'busy', 'timed_out', 'request_timed_out'}
@@ -452,6 +466,8 @@ class Installer:
     build_seconds = 6 * 3600
     machine_id = Path('/etc/machine-id')
     kernel = Path('/proc/sys')
+    processes = Path('/proc')
+    card_folder = Path('/dev/snd')
     cards = Path('/proc/asound')
     hidden_folders = tuple(map(Path, HIDDEN))
     mountinfo = Path('/proc/self/mountinfo')
@@ -628,11 +644,11 @@ class Installer:
             state = None
         if isinstance(state, dict):
             state = {'unit_digest': None, 'command': None, **state}  # Older installs did not record these.
-            if state.get('schema') == 1:
+            if state.get('schema') in (1, 2):
                 for entry in (state.get('active'), state.get('previous'), state.get('pending')):
                     if isinstance(entry, dict):
                         entry.setdefault('sound', 'any')
-        if (not isinstance(state, dict) or set(state) != set(EMPTY) or state['schema'] not in (1, 2)
+        if (not isinstance(state, dict) or set(state) != set(EMPTY) or state['schema'] not in (1, 2, 3)
                 or not (state['unit_digest'] is None or isinstance(state['unit_digest'], str))
                 or not all(state[key] is None or valid_path(state[key]) for key in ('unit', 'command'))
                 or not all(state[key] is None or valid_entry(state[key]) for key in ('active', 'previous'))
@@ -1017,11 +1033,18 @@ class Installer:
             text += 'All of their settings are known not to weaken its protection.'
         return text.strip(), 'removed' if removed else 'unsure' if unsure else ''
 
-    def refuse_drop_ins(self, failure=Refused):
+    def refuse_drop_ins(self, outcome):
         """Files that take protection away also keep the player from starting, so stop before any change."""
         changed, doubt = self.drop_ins()
-        if doubt == 'removed':
-            raise failure(f'{changed} The version was not changed.')
+        if doubt != 'removed':
+            return
+        if self.lock_fd is not None:
+            raise Failed(f'{changed} {outcome}')
+        if self.load()['active']:
+            with self.locked():  # Once the file is gone, the player must not go on as it was started.
+                self.guard()
+                self.save(unit_digest=RESTART_DUE)
+        raise Refused(f'{changed} {outcome}')
 
     def effect(self, section, name, value, in_force, library):
         """'' if this setting is known not to weaken the protection, else 'unsure' or 'removed'."""
@@ -1212,7 +1235,8 @@ class Installer:
         if code != 0:
             return ('busy' if 'busy' in err.lower() else ''), ' '.join(err.split())[-300:] or f'aplay exit {code}'
         for kind, text in (('pulse', 'ALSA <-> PulseAudio PCM'), ('pipewire', 'ALSA <-> PipeWire PCM'),
-                           ('dmix', 'Direct Stream Mixing PCM'), ('direct', 'Hardware PCM card')):
+                           ('dmix', 'Direct Stream Mixing PCM'), ('dmix', 'Direct Share PCM'),
+                           ('dmix', 'Direct Snoop'), ('direct', 'Hardware PCM card')):
             if text in err:
                 return kind, ''
         return '', ''
@@ -1222,7 +1246,8 @@ class Installer:
         device, before = entry['device'], entry['sound']
         kind, error = self.try_device(entry['aplay'], device)
         if kind == 'busy':
-            self.say(f'The audio device {shown(device)} is in use, so it was not tested. {self.sound_users()}')
+            self.say(f'The audio device {shown(device)} is in use, so it was not tested. As long as another program '
+                     f'holds it, the player will have no sound. {self.sound_users()}')
             if device.startswith('plughw:'):
                 kind = 'direct'
             elif before in SOUND and before != 'any':
@@ -1242,8 +1267,9 @@ class Installer:
                     'a hostile music file might use it to run programs as you. ' + self.direct_devices(entry)
                     + ' If you accept that risk, run install again with --allow-sound-server.']
         if kind == 'dmix':
-            return [f'The audio device {shown(device)} mixes sound from several programs through shared memory (dmix), '
-                    'which this service is not allowed to use. ' + self.direct_devices(entry)]
+            return [f'The audio device {shown(device)} shares the sound card with other programs through shared memory '
+                    '(ALSA calls this dmix or dshare), which this service is not allowed to use. '
+                    + self.direct_devices(entry)]
         return [f'It could not be told how the audio device {shown(device)} plays. ' + self.direct_devices(entry)]
 
     def direct_devices(self, entry):
@@ -1693,7 +1719,7 @@ class Installer:
         self.manage('daemon-reload')
         self.guard()  # systemd must now have loaded this file, not another one.
         if strict:  # Before a first install, systemd did not say which files change the service.
-            self.refuse_drop_ins(Failed)
+            self.refuse_drop_ins('The version was not changed.')
         self.manage('enable', UNIT)
         self.systemctl('reset-failed', UNIT)
         overlap = self.overlap_problems(entry['library'])  # Mounts and links may have changed since the first check.
@@ -1751,6 +1777,66 @@ class Installer:
                     pass
         return False
 
+    def running_weakness(self):
+        """Protection that the running player visibly lacks; None if that cannot be told.
+
+        A file that weakened it may be gone by now, while the player goes on as it was
+        started. What cannot be seen from outside, such as single system calls, the
+        check at the start has tested from within.
+        """
+        pid = self.service().get('MainPID', '0')
+        if pid == '0':
+            return None
+        process = self.processes / pid
+        try:
+            status = dict(line.split(':', 1) for line in (process / 'status').read_text().splitlines() if ':' in line)
+            users = (process / 'uid_map').read_text().split()
+            network = os.stat(process / 'ns/net').st_ino == os.stat('/proc/self/ns/net').st_ino
+            rows = [line.split(' ') for line in (process / 'mountinfo').read_text().splitlines()]
+            mounts = {row[4]: (row[5].split(','), row[row.index('-') + 1]) for row in rows}  # The last one shows.
+        except (OSError, ValueError, IndexError):
+            return None
+        run = re.sub(r'[ \t\n\\]', lambda match: f'\\{ord(match[0]):03o}', str(real(self.run_folder)))
+        weak = [name for name, missing in (
+            ('NoNewPrivileges', status.get('NoNewPrivs', '').strip() != '1'),
+            ('SystemCallFilter', status.get('Seccomp', '').strip() != '2'),
+            ('PrivateUsers', users[2:3] != ['1']), ('PrivateNetwork', network),
+            ('ProtectSystem', 'ro' not in mounts.get('/', ([], ''))[0]),
+            ('TemporaryFileSystem', any(mounts.get(path, ([], ''))[1] != 'tmpfs' for path in (*HIDDEN, run))))
+                if missing]
+        return weak
+
+    def stale_sound(self, entry):
+        """What the player's sound needs and it does not see as it is now; None if that cannot be told.
+
+        It keeps what was there when it started. A sound server that made its socket
+        anew, or a folder of sound cards that was removed with the last card and made
+        anew, is out of its reach until the player restarts.
+        """
+        pid = self.service().get('MainPID', '0')
+        paths = [real(self.run_folder) / name for name in SOUND[entry['sound']][1]]
+        paths += [self.card_folder] if entry['sound'] in ('direct', 'any') else []
+        stale = []
+        for path in paths:
+            try:
+                now = os.stat(path)
+            except OSError:
+                continue  # It is not there now, so a restart would not help.
+            if pid == '0':
+                return None
+            seen = self.processes / pid / 'root'
+            try:
+                os.stat(seen)
+                if not os.path.samestat(os.stat(seen / path.relative_to('/')), now):
+                    stale.append(str(path))
+            except (FileNotFoundError, NotADirectoryError):
+                if not os.path.lexists(seen):
+                    return None  # The player has just ended.
+                stale.append(str(path))
+            except OSError:
+                return None
+        return stale
+
     def process_start(self, pid):
         """When a process started, on the clock that files use, or None."""
         try:
@@ -1773,7 +1859,9 @@ class Installer:
     def applied(self, entry):
         """Whether everything already matches, so a repeat need not stop the music."""
         return (self.as_written(entry) and self.load()['unit_digest'] != RESTART_DUE
-                and not self.started_before_a_change() and self.service().get('NeedDaemonReload') == 'no'
+                and not self.started_before_a_change() and not self.stale_sound(entry)
+                and not self.running_weakness()
+                and self.service().get('NeedDaemonReload') == 'no'
                 and self.systemctl('is-enabled', UNIT)[0] == 0 and not self.healthy(entry, fresh=False))
 
     def remove_service(self):
@@ -2059,7 +2147,6 @@ class Installer:
         """Switch to target, or put the active version back. The state write is the commit point."""
         if not self.intact(target['commit']):
             raise Failed(f'The stored version {target["commit"][:12]} is missing or damaged.')
-        self.refuse_drop_ins()
         before = self.load()
         old = before['active']
         try:
@@ -2095,13 +2182,7 @@ class Installer:
         self.require_exception(self.commit)
         self.preflight(settings, source=True)
         entry = {**settings, 'commit': self.commit}
-        changed, doubt = self.drop_ins()
-        if doubt == 'removed':
-            if self.load()['active']:
-                with self.locked():  # Once the file is gone, the player must not go on as it was started.
-                    self.guard()
-                    self.save(unit_digest=RESTART_DUE)
-            raise Refused(f'{changed} The new version was not installed.')
+        self.refuse_drop_ins('The new version was not installed.')
         self.rehearse(entry)
         version = f'Version {self.commit[:12]}'
         with self.locked():
@@ -2227,6 +2308,7 @@ class Installer:
                           'To use it, check out that commit and run install. A tool older than this one cannot '
                           'manage this install, so run uninstall from this checkout first.')
         self.preflight(target)
+        self.refuse_drop_ins('The version was not changed.')
         with self.locked():
             self.guard()
             self.unchanged(state)
@@ -2328,6 +2410,18 @@ class Installer:
             if active['sound'] != 'direct':
                 self.say('The player can reach a sound server. That is a risk: see "Sound" in docs/private-install.md. '
                          'A plughw: device avoids it.')
+            weak = self.running_weakness() if active_state == 'active' and not self.missing_protection() else []
+            if weak:
+                problems.append(f'The player that runs now was started without all of its protection ({", ".join(weak)}'
+                                '). Run install again to restart it.')
+            stale = self.stale_sound(active) if active_state == 'active' else []
+            if stale:
+                self.say(f'The sound card or sound server came back after the player started ({", ".join(stale)}'
+                         '), and the player cannot see it, so it may have no sound. To restart the player: '
+                         f'systemctl --user restart {UNIT}')
+            elif stale is None:
+                self.say('It could not be told whether the player still reaches its sound output. If there is no '
+                         f'sound, restart the player: systemctl --user restart {UNIT}')
             missing = self.missing_protection()
             if missing:
                 self.say(f'This service was installed without some protection that this version of the tool adds '

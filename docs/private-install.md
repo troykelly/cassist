@@ -269,8 +269,11 @@ Use the sound card directly, with a `plughw:` device from the list that `aplay -
 prints. That needs no other program. Usually only one program can then use the card
 at a time; if another one holds it, playback fails with `output_failed`, and
 `install` and `status` name that program if the system says which it is. A card
-that is plugged in later is seen without a restart, unless there was none at all
-when the service started: then the service waits and tries again.
+that is plugged in later is seen without a restart. If the machine had none at all when
+the service started, the service waits and tries again. If the system removes the
+folder `/dev/snd` with the last card and makes it anew later, the running player
+cannot see the card: `status` says so and gives the command to restart the player,
+and `install` restarts it.
 
 `default` often leads to PulseAudio or PipeWire. These sound servers let several
 programs play at once, but they are a risk here. They take requests to load program
@@ -284,7 +287,8 @@ An install from before this was recorded keeps its device, and `status` mentions
 risk. The next `install` or `upgrade` asks for the decision.
 
 With a sound server, the service sees it as it was at the start. If the server starts
-or restarts later, the player may have no sound until it restarts too.
+or restarts later, the player may have no sound until it restarts too. `status` and
+`install` treat that in the same way.
 
 ALSA's own mixing (`dmix`) shares memory between programs, which this service may not
 do, so such devices are refused.
