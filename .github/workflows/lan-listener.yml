@@ -21,7 +21,7 @@ concurrency:
 jobs:
   listener:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 8
+    timeout-minutes: 15 # More than all limits below together, so that a step can say what went wrong.
     strategy:
       fail-fast: false
       matrix:
@@ -44,11 +44,20 @@ jobs:
       # A failure ends the job, so the test never runs without them here.
       - name: Install ffmpeg and aplay
         run: |
-          sudo timeout --kill-after=10s 2m bash -euc '
-            export DEBIAN_FRONTEND=noninteractive
-            ubuntu="-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-"
-            apt-get $ubuntu -o APT::Update::Error-Mode=any update
-            apt-get $ubuntu install --yes --no-install-recommends ffmpeg alsa-utils'
+          list=/etc/apt/sources.list.d/ubuntu.sources
+          own=(-o "Dir::Etc::sourcelist=$list" -o Dir::Etc::sourceparts=-)
+          source_failed() {
+            echo "::error title=Package source of the runner::Not caused by our code: $1 The listener was not tested."
+            exit 1
+          }
+          [ -s "$list" ] || source_failed "$list is missing or empty."
+          sudo timeout --kill-after=10s 2m apt-get "${own[@]}" -o APT::Update::Error-Mode=any update ||
+            source_failed "Ubuntu's package list could not be fetched (limit: 2 minutes)."
+          sudo timeout --kill-after=10s 4m apt-get "${own[@]}" install --yes --no-install-recommends \
+            --download-only ffmpeg alsa-utils ||
+            source_failed "ffmpeg and alsa-utils could not be fetched (limit: 4 minutes)."
+          sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=10s 1m apt-get "${own[@]}" install --yes \
+            --no-install-recommends --no-download ffmpeg alsa-utils
           test -x /usr/bin/ffmpeg && test -x /usr/bin/aplay
       - name: Test the passed listener
         run: timeout --kill-after=10s 3m /usr/bin/python3 tools/private-install/lan-listener/test_listener.py Listener
