@@ -4,6 +4,7 @@
 //! keypair, and the canonical origin. Only the caller receives the administration
 //! handle. Authenticate the operator and out-of-band handoff before calling it.
 
+mod accept;
 mod http;
 mod identity;
 mod library;
@@ -11,7 +12,11 @@ mod sessions;
 mod ws;
 mod ws_library;
 
-use self::{http::Problem, identity::Identity};
+use self::{
+    accept::{Accept, Admissions, Failure},
+    http::Problem,
+    identity::Identity,
+};
 use crate::lan::{
     AccessList, ClockSample, ControllerId, GrantId, LanAuthority, PairingError, Permission,
 };
@@ -22,7 +27,6 @@ use serde::Serialize;
 pub use sessions::SessionCatalog;
 pub(crate) use sessions::SourceRef;
 use std::{
-    collections::VecDeque,
     io,
     net::{SocketAddr, TcpListener},
     sync::{Arc, Mutex, MutexGuard},
@@ -38,7 +42,6 @@ use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
 
 const MAX_CONNECTIONS: usize = 8;
-const ADMISSIONS_PER_SECOND: usize = 32;
 const CONNECTION_DEADLINE: Duration = Duration::from_secs(5);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -382,6 +385,16 @@ impl LocalService {
             let _entered = runtime.enter();
             tokio::net::TcpListener::from_std(listener)?
         };
+        Self::spawn(runtime, listener, address, state, tls)
+    }
+
+    fn spawn(
+        runtime: tokio::runtime::Runtime,
+        listener: impl Accept + Send + 'static,
+        address: SocketAddr,
+        state: Arc<State>,
+        tls: TlsAcceptor,
+    ) -> io::Result<Self> {
         let (stop, signal) = oneshot::channel();
         let (terminal, terminated) = watch::channel(());
         let owner_release = Arc::new(Mutex::new(true));
@@ -611,7 +624,7 @@ fn worker_main(
 }
 
 async fn run(
-    listener: tokio::net::TcpListener,
+    listener: impl Accept,
     tls: TlsAcceptor,
     state: Arc<State>,
     mut stop: oneshot::Receiver<()>,
@@ -630,22 +643,15 @@ async fn run(
     // are destroyed. Keep the guard armed during setup, then move its drop
     // position in front of the constructed JoinSet and output fence guard.
     let release = release;
-    let mut admissions = VecDeque::with_capacity(ADMISSIONS_PER_SECOND);
+    let mut admissions = Admissions::new();
     let mut maintenance = time::interval(MAINTENANCE_INTERVAL);
     maintenance.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut expiry = state.output_deadline();
     loop {
         let now = Instant::now();
-        while admissions
-            .front()
-            .is_some_and(|start| now - *start >= Duration::from_secs(1))
-        {
-            admissions.pop_front();
-        }
-        let rate_limited = admissions.len() >= ADMISSIONS_PER_SECOND;
-        let next_admission = admissions
-            .front()
-            .map_or(now, |t| *t + Duration::from_secs(1));
+        // Wait inside the select so a stop, expiry or existing connection is
+        // never held up. The timer exists only while an attempt is deferred.
+        let deferred = admissions.wait_until(now);
         tokio::select! {
             biased;
             _ = &mut stop => break,
@@ -665,11 +671,23 @@ async fn run(
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
                 result.map_err(|_| io::Error::other("local connection task failed"))?;
             }
-            _ = time::sleep_until(next_admission), if rate_limited => {},
-            incoming = listener.accept(), if !rate_limited && tasks.len() < MAX_CONNECTIONS => {
-                let (socket, _) = incoming?;
+            _ = time::sleep_until(deferred.unwrap_or(now)), if deferred.is_some() => {},
+            incoming = listener.next_socket(), if deferred.is_none() && tasks.len() < MAX_CONNECTIONS => {
                 let accepted = Instant::now();
-                admissions.push_back(accepted);
+                admissions.record(accepted);
+                let socket = match incoming {
+                    Ok(socket) => socket,
+                    // Accept can fail for one connection. Ending the worker
+                    // would discard every grant and bearer.
+                    Err(error) => match Failure::of(&error) {
+                        Failure::Connection => continue,
+                        Failure::Resources => {
+                            admissions.pause(accepted);
+                            continue;
+                        }
+                        Failure::Listener => return Err(error),
+                    },
+                };
                 // The TLS/HTTP response consists of small records; do not make
                 // an interactive control request wait for delayed TCP ACKs.
                 if socket.set_nodelay(true).is_err() {

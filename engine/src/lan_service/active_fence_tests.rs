@@ -160,7 +160,7 @@ fn acl() -> AccessList {
     AccessList::new(&["target"], &["source"], &["graph"], &[]).unwrap()
 }
 
-fn pair(service: &LocalService, nonce: u8) -> (GrantId, PairingReceipt) {
+pub(super) fn pair(service: &LocalService, nonce: u8) -> (GrantId, PairingReceipt) {
     let grant = service.issue_grant(Permission::Control, acl()).unwrap();
     let json: serde_json::Value = serde_json::from_slice(&grant.envelope).unwrap();
     let secret = Secret::parse(json["grant"].as_str().unwrap()).unwrap();
@@ -172,7 +172,7 @@ fn pair(service: &LocalService, nonce: u8) -> (GrantId, PairingReceipt) {
     (grant.id, pair)
 }
 
-fn register(
+pub(super) fn register(
     service: &LocalService,
     pair: &PairingReceipt,
     d: Duration,

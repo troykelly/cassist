@@ -95,6 +95,12 @@ this is not a guarantee against kernel stalls. The external manager remains
 responsible for bounded containment and for signaling the supervisor, rather
 than just exiting after the one-shot credential handoff.
 
+A service manager must send the stop signal to the supervisor process only.
+Under systemd that means `KillMode=mixed`, with a stop timeout longer than the
+two-second graceful bound. The default, `KillMode=control-group`, also signals
+the child. The child has no signal handler, so it dies before the supervisor
+can stop it and a clean stop can be reported as a failure.
+
 ## Proposed opt-in local Read custody boundary
 
 **Decision pending independent security, process-lifetime and release-policy
