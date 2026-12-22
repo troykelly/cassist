@@ -126,6 +126,7 @@ fn stopped_run_closes_its_queued_listener_connection() {
         sessions: None,
         library: None,
         local_wave: None,
+        local_player: ws::LocalPlayer::Off,
         authority: Mutex::new(authority),
         output_wake,
         app: ws::Registry::default(),
