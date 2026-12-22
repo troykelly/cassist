@@ -123,6 +123,8 @@ static NEXT: AtomicU32 = AtomicU32::new(0);
 struct Fixture {
     root: PathBuf,
     server: Option<Child>,
+    /// Further options for the server.
+    options: Vec<String>,
     _serial: MutexGuard<'static, ()>,
 }
 
@@ -141,6 +143,7 @@ impl Fixture {
         let fixture = Self {
             root,
             server: None,
+            options: Vec::new(),
             _serial: serial,
         };
         private.create(fixture.path("run")).unwrap();
@@ -205,6 +208,7 @@ impl Fixture {
             .arg(self.path("ffmpeg"))
             .arg("--aplay")
             .arg(self.path("aplay"))
+            .args(&self.options)
             .env("XDG_RUNTIME_DIR", self.path("run"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -930,6 +934,23 @@ fn refuses_bad_requests_without_disturbing_playback() {
         fixture.refuse(args, "invalid_arguments");
     }
     fixture.assert_undisturbed();
+}
+
+#[test]
+fn plays_and_says_that_network_control_is_not_there_yet() {
+    let mut fixture = Fixture::idle();
+    let state = fixture.path("state");
+    fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+    fixture.options = ["--lan-listener", "systemd", "--state"]
+        .map(String::from)
+        .into();
+    fixture.options.push(state.to_str().unwrap().into());
+    fixture.start();
+    fixture.play_long_track();
+    let (status, stderr) = fixture.signal_server(Signal::SIGTERM);
+    assert!(status.success());
+    assert_eq!(stderr, "lan_unavailable\n");
+    assert_eq!(fs::read_dir(state).unwrap().count(), 0);
 }
 
 #[test]

@@ -10,7 +10,13 @@ mod protocol;
 pub(crate) mod remote;
 mod server;
 
-use std::{borrow::Cow, ffi::OsString, io, path::PathBuf};
+use std::{
+    borrow::Cow,
+    ffi::{OsStr, OsString},
+    io,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+};
 
 const USAGE: &str = "invalid_arguments";
 
@@ -28,7 +34,12 @@ fn dispatch(mut args: impl Iterator<Item = OsString>) -> Result<(), Cow<'static,
     let command = args.next().ok_or(USAGE)?;
     let command = command.to_str().ok_or(USAGE)?;
     if command == "serve" {
-        server::run(serve_options(args)?)?;
+        let options = serve_options(args)?;
+        if options.lan.is_some() {
+            // Playback goes on without it. The owner must not believe it is on.
+            eprintln!("lan_unavailable");
+        }
+        server::run(options)?;
         return Ok(());
     }
     let argument = args
@@ -58,16 +69,38 @@ fn dispatch(mut args: impl Iterator<Item = OsString>) -> Result<(), Cow<'static,
 struct ServeOptions {
     library: PathBuf,
     audio: audio::Config,
+    /// Network control. Off without its options.
+    lan: Option<LanOptions>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[allow(dead_code, reason = "for the LAN service to come")]
+struct LanOptions {
+    /// Where the key, the certificate and the pairings are kept.
+    state: PathBuf,
+    listener: LanListener,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[allow(dead_code, reason = "for the LAN service to come")]
+enum LanListener {
+    Address(SocketAddr),
+    /// Already open, and passed by systemd. It decides the address.
+    Systemd,
 }
 
 fn serve_options(mut args: impl Iterator<Item = OsString>) -> Result<ServeOptions, &'static str> {
     let (mut library, mut device, mut ffmpeg, mut aplay) = (None, None, None, None);
+    let (mut state, mut lan_address, mut lan_listener) = (None, None, None);
     while let Some(name) = args.next() {
         let slot = match name.to_str() {
             Some("--library") => &mut library,
             Some("--device") => &mut device,
             Some("--ffmpeg") => &mut ffmpeg,
             Some("--aplay") => &mut aplay,
+            Some("--state") => &mut state,
+            Some("--lan-address") => &mut lan_address,
+            Some("--lan-listener") => &mut lan_listener,
             _ => return Err(USAGE),
         };
         let value = args.next().ok_or(USAGE)?;
@@ -96,7 +129,160 @@ fn serve_options(mut args: impl Iterator<Item = OsString>) -> Result<ServeOption
             aplay: absolute(aplay)?,
             device,
         },
+        lan: lan_options(state, lan_address, lan_listener)?,
     })
+}
+
+fn lan_options(
+    state: Option<OsString>,
+    address: Option<OsString>,
+    listener: Option<OsString>,
+) -> Result<Option<LanOptions>, &'static str> {
+    let listener = match (address, listener) {
+        (None, None) if state.is_none() => return Ok(None),
+        (None, None) => return Err("lan_listener_missing"),
+        (Some(_), Some(_)) => return Err("lan_listener_ambiguous"),
+        (Some(address), None) => LanListener::Address(lan_address(&address)?),
+        (None, Some(source)) if source == "systemd" => LanListener::Systemd,
+        (None, Some(_)) => return Err("lan_listener_unknown"),
+    };
+    let state = PathBuf::from(state.ok_or("state_option_missing")?);
+    if !state.is_absolute() {
+        return Err("state_directory_refused");
+    }
+    Ok(Some(LanOptions { state, listener }))
+}
+
+/// One address that the LAN service can listen on, and that a certificate can
+/// name. It accepts the same ones, and refuses all others later.
+fn lan_address(value: &OsStr) -> Result<SocketAddr, &'static str> {
+    let address: SocketAddr = value
+        .to_str()
+        .and_then(|value| value.parse().ok())
+        .ok_or("lan_address_invalid")?;
+    let private = match address.ip() {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        // A link-local one means nothing without the name of an interface.
+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_loopback(),
+    };
+    let scoped = matches!(address, SocketAddr::V6(v6) if v6.scope_id() != 0);
+    if !private || scoped {
+        return Err("lan_address_not_private");
+    }
+    if address.port() < 1024 {
+        return Err("lan_port_refused");
+    }
+    Ok(address)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLAYER: [&str; 8] = [
+        "--library",
+        "/music",
+        "--device",
+        "default",
+        "--ffmpeg",
+        "/bin/ffmpeg",
+        "--aplay",
+        "/bin/aplay",
+    ];
+
+    fn lan(extra: &[&str]) -> Result<Option<LanOptions>, &'static str> {
+        let args = PLAYER.iter().chain(extra).map(OsString::from);
+        serve_options(args).map(|options| options.lan)
+    }
+
+    #[test]
+    fn network_control_is_off_without_its_options() {
+        assert_eq!(lan(&[]), Ok(None));
+    }
+
+    #[test]
+    fn takes_one_private_address_or_the_listener_of_systemd() {
+        for address in [
+            "192.168.1.20:8443",
+            "10.0.0.2:1024",
+            "172.16.0.1:65535",
+            "169.254.3.4:8443",
+            "127.0.0.1:8443",
+            "[fd00::1]:8443",
+            "[::1]:8443",
+        ] {
+            assert_eq!(
+                lan(&["--state", "/state", "--lan-address", address]),
+                Ok(Some(LanOptions {
+                    state: "/state".into(),
+                    listener: LanListener::Address(address.parse().unwrap()),
+                })),
+                "{address}"
+            );
+        }
+        assert_eq!(
+            lan(&["--lan-listener", "systemd", "--state", "/state"]),
+            Ok(Some(LanOptions {
+                state: "/state".into(),
+                listener: LanListener::Systemd,
+            }))
+        );
+    }
+
+    #[test]
+    fn refuses_other_addresses() {
+        for (address, category) in [
+            ("", "lan_address_invalid"),
+            ("192.168.1.20", "lan_address_invalid"),
+            ("192.168.1.20:", "lan_address_invalid"),
+            ("192.168.1.20:65536", "lan_address_invalid"),
+            ("192.168.001.20:8443", "lan_address_invalid"),
+            ("player.invalid:8443", "lan_address_invalid"),
+            ("fd00::1:8443", "lan_address_invalid"),
+            ("0.0.0.0:8443", "lan_address_not_private"),
+            ("[::]:8443", "lan_address_not_private"),
+            ("192.0.2.1:8443", "lan_address_not_private"),
+            ("224.0.0.1:8443", "lan_address_not_private"),
+            ("255.255.255.255:8443", "lan_address_not_private"),
+            ("[2001:db8::1]:8443", "lan_address_not_private"),
+            ("[::ffff:192.168.1.20]:8443", "lan_address_not_private"),
+            ("[fe80::1]:8443", "lan_address_not_private"),
+            ("[fe80::1%2]:8443", "lan_address_not_private"),
+            ("[fd00::1%2]:8443", "lan_address_not_private"),
+            ("192.168.1.20:0", "lan_port_refused"),
+            ("192.168.1.20:1023", "lan_port_refused"),
+        ] {
+            let result = lan(&["--state", "/state", "--lan-address", address]);
+            assert_eq!(result, Err(category), "{address}");
+        }
+    }
+
+    #[test]
+    fn refuses_incomplete_or_contradictory_network_options() {
+        const ADDRESS: [&str; 2] = ["--lan-address", "192.168.1.20:8443"];
+        let cases: [(&[&str], &str); 8] = [
+            (&["--state", "/state"], "lan_listener_missing"),
+            (&ADDRESS, "state_option_missing"),
+            (&["--lan-listener", "systemd"], "state_option_missing"),
+            (
+                &["--state", "/state", "--lan-listener", "other"],
+                "lan_listener_unknown",
+            ),
+            (
+                &[ADDRESS[0], ADDRESS[1], "--lan-listener", "systemd"],
+                "lan_listener_ambiguous",
+            ),
+            (
+                &["--state", "state", ADDRESS[0], ADDRESS[1]],
+                "state_directory_refused",
+            ),
+            (&["--state", "/a", "--state", "/b"], USAGE),
+            (&["--state"], USAGE),
+        ];
+        for (extra, category) in cases {
+            assert_eq!(lan(extra), Err(category), "{extra:?}");
+        }
+    }
 }
 
 /// A private directory for one unit test.

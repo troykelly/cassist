@@ -64,10 +64,12 @@ cat > "$S/aplay-input"
 # Yes: add it to BUSY. No: add it to ERRORS.
 ERRORS = set('''
 already_running client_io decoder_failed decoder_unavailable internal invalid_arguments invalid_position
-invalid_response library_io library_unavailable malformed_request not_a_regular_file not_active not_found not_running
-nothing_playable output_failed output_unavailable path_refused permission_denied player_unavailable request_too_large
-runtime_directory_missing runtime_directory_refused server_io shutdown_incomplete shutting_down socket_refused
-socket_unavailable track_changed unsupported_device unsupported_kernel unsupported_type user_unavailable wrong_user
+invalid_response lan_address_invalid lan_address_not_private lan_listener_ambiguous lan_listener_missing
+lan_listener_unknown lan_port_refused lan_unavailable library_io library_unavailable malformed_request
+not_a_regular_file not_active not_found not_running nothing_playable output_failed output_unavailable path_refused
+permission_denied player_unavailable request_too_large runtime_directory_missing runtime_directory_refused server_io
+shutdown_incomplete shutting_down socket_refused socket_unavailable state_directory_refused state_option_missing
+track_changed unsupported_device unsupported_kernel unsupported_type user_unavailable wrong_user
 '''.split())
 # Found by the same search, but not error names: states, and a warning from "list".
 NOT_ERRORS = {'stopped', 'playing', 'paused', 'failed', 'list_truncated'}
