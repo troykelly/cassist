@@ -7,6 +7,7 @@
 mod accept;
 mod http;
 mod identity;
+mod keepalive;
 mod library;
 #[cfg(target_os = "linux")]
 mod pairing;

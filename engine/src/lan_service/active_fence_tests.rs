@@ -588,3 +588,73 @@ fn player_identifiers_end_when_the_controller_expires() {
     state.app.identifiers().sweep();
     fixture.wait_for_drop();
 }
+
+fn upgrade_request(service: &LocalService, pair: &PairingReceipt, offer: &str) -> String {
+    format!(
+        "GET /v1/app HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Protocol: cassist.app.v1\r\nAuthorization: Bearer {}\r\n{offer}\r\n",
+        service.address,
+        pair.access_token.expose()
+    )
+}
+
+#[test]
+fn only_an_exact_player_offer_turns_on_keepalive() {
+    use tokio::io::AsyncWriteExt;
+
+    let service = service();
+    let (_, pair) = pair_with(&service, 61, AccessList::for_local_player());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        for (offer, expected) in [
+            ("Cassist-Local-Player: 1\r\n", Some(true)),
+            ("", None),
+            ("Cassist-Local-Player: 2\r\n", None),
+            (
+                "Cassist-Local-Player: 1\r\nCassist-Local-Player: 1\r\n",
+                None,
+            ),
+        ] {
+            let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut server, _) = listener.accept().await.unwrap();
+            assert_eq!(keepalive::configured(&server), None);
+            let request = upgrade_request(&service, &pair, offer);
+            client.write_all(request.as_bytes()).await.unwrap();
+            let admission = http::serve(&mut server, &service.state).await.unwrap();
+            assert_eq!(admission.unwrap().local_player, expected.is_some());
+            assert_eq!(keepalive::configured(&server), expected, "{offer:?}");
+        }
+    });
+}
+
+#[test]
+fn a_connection_that_cannot_be_probed_upgrades_without_the_player() {
+    use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+
+    let service = service();
+    let (_, pair) = pair_with(&service, 62, AccessList::for_local_player());
+    let request = upgrade_request(&service, &pair, "Cassist-Local-Player: 1\r\n");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (mut client, mut server) = duplex(2048);
+        client.write_all(request.as_bytes()).await.unwrap();
+        let admission = http::serve(&mut server, &service.state).await.unwrap();
+        assert!(!admission.unwrap().local_player);
+        drop(server);
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 101 "));
+        assert!(!response.contains("Cassist-"));
+    });
+}

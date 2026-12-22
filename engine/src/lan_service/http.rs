@@ -1,4 +1,4 @@
-use super::{library, sessions, ws, State};
+use super::{keepalive::Connection, library, sessions, ws, State};
 use crate::lan::{AccessError, ClockSample, PairingError, Permission, Secret};
 use serde::{Deserialize, Serialize};
 use std::{io, sync::Arc};
@@ -465,7 +465,7 @@ fn parse_bearer(value: &[u8]) -> Option<Secret> {
     Secret::parse(credential.trim_start_matches(' ')).ok()
 }
 
-pub(super) async fn serve<'a, S: AsyncRead + AsyncWrite + Unpin>(
+pub(super) async fn serve<'a, S: Connection>(
     stream: &mut S,
     state: &'a Arc<State>,
 ) -> io::Result<Option<ws::Admission<'a>>> {
@@ -519,6 +519,10 @@ pub(super) async fn serve<'a, S: AsyncRead + AsyncWrite + Unpin>(
             .map(|admission| admission.with_local_wave(handshake.local_wave_offered()));
         return match admission {
             Ok(admission) => {
+                // Before the reply, because without probes the engine must not
+                // negotiate. Other sockets stay as they are.
+                let probed = handshake.local_player_offered() && stream.keep_alive().is_ok();
+                let admission = admission.with_local_player(probed);
                 handshake
                     .accept(stream, watch, commands, admission.detail)
                     .await?;

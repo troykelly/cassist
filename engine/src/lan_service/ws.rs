@@ -124,7 +124,6 @@ impl Handshake {
     }
     /// Exactly one header with exactly this value. Not echoed yet, so nothing is
     /// negotiated and no client may use the extension.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn local_player_offered(&self) -> bool {
         self.5
     }
@@ -289,6 +288,10 @@ pub(super) struct Admission<'a> {
     commands: bool,
     pub(super) detail: bool,
     local_wave: bool,
+    /// The client offered the player extension and the kernel probes this
+    /// connection. Not negotiated yet: nothing may depend on it before the echo.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) local_player: bool,
     /// Fixed for this binding revision, like every right.
     only_player: bool,
 }
@@ -356,12 +359,17 @@ impl<'a> Admission<'a> {
             commands,
             detail,
             local_wave: false,
+            local_player: false,
             only_player,
         })
     }
 
     pub(super) fn with_local_wave(mut self, offered: bool) -> Self {
         self.local_wave = offered;
+        self
+    }
+    pub(super) fn with_local_player(mut self, ready: bool) -> Self {
+        self.local_player = ready;
         self
     }
     fn check(&self, state: &State) -> Result<(), Problem> {

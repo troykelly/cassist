@@ -251,6 +251,11 @@ controllers. They survive a reconnect, and end with a revocation, an expiry, a
 changed binding or this process. At a limit the longest unused goes first. A
 controller with a connection never loses its identifiers to another one.
 
+A socket whose upgrade offers exactly `Cassist-Local-Player: 1` gets TCP keepalive:
+a probe after 15 seconds without traffic, then every 5 seconds, and a failure
+after three. Linux also limits unacknowledged data to 30 seconds. The offer is not
+echoed, so a client must not use the extension. Other sockets are unchanged.
+
 ## Opt-in provider reads (internal increment)
 
 `start_with_catalogs` can take a process-local `LibraryCatalog` of at most 16
