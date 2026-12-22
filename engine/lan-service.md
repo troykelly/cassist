@@ -273,6 +273,23 @@ The engine does not echo its offers of session watches or commands, because that
 would reveal whether sessions exist. The `localplayer` operations are known, but
 not negotiated yet, so every controller gets the same answer to them.
 
+The engine can already hold several requests at once for a connection with an exact
+offer, the `local_player` right and a player. No player is connected to the service
+yet, so every socket still has one request at a time. With a player:
+
+- There are four places: one browse, one command, one `stop`, and one other request,
+  which can be a second `stop`. More gets `rate_limited`.
+- A `stop` drops every earlier `play` of its controller that the player does not have
+  yet, also one of an earlier connection. It never waits for storage. It waits only
+  for the answer to an earlier `stop`.
+- Unfinished storage calls and unanswered commands count until they really end, also
+  after a reconnect. Nothing else is kept after the connection.
+- Every command gets one final reply while the connection and the authority last.
+- Payloads have a budget of 512 KiB for each connection, reserved before the work
+  starts. Room for two `stop` commands is always kept.
+- The right, the time left and a newer `stop` are checked in the same step that gives
+  a command to the player, with the authority locked.
+
 ## Opt-in provider reads (internal increment)
 
 `start_with_catalogs` can take a process-local `LibraryCatalog` of at most 16
