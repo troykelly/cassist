@@ -95,6 +95,10 @@ class PairingFile:
                 data["attempts"][attempt]["handle"] = handle
                 self._open[attempt] = handle
             data["pairings"][handle] = record
+            if replaces is not None:
+                # An entry uses that token, so the attempt it came from worked.
+                for done in _bound(data, {replaces}):
+                    self._forget(data, done)
             return True
 
         await self._change(change)
