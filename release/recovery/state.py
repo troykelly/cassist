@@ -579,9 +579,15 @@ class _Delivery:
             db.execute("UPDATE releases SET decision = 'running' WHERE seq = ?", (seq,))
             _audit(db, seq, 'resume-forward', digest=_digest(evidence_sha256))
 
-    def finish_rollback(self, version: Version):
-        """Close a failed release only after every exposed reversible target is restored."""
+    def finish_rollback(self, version: Version, *, selections: Sequence = ()):
+        """Close a failed release only after every exposed reversible target is restored.
+
+        Pass every provisioned native selection so that one still naming the
+        failed release is refused here, while its ordinary rollback can run.
+        """
         self._live()
+        for selected in selections:
+            selected.require_rolled_back(self, version)
         with self._store._transaction() as db:
             _require_no_admission(db)
             seq, _, decision, forward = _release(db, version)
