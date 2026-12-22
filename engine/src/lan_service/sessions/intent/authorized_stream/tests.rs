@@ -1238,6 +1238,10 @@ fn composed_service_worker(case: Composed) {
     let url_attempt = false;
     #[cfg(target_os = "linux")]
     let url_attempt = url_case.is_some();
+    // Queue for the shared body slot before any grant or lease starts to age.
+    #[cfg(target_os = "linux")]
+    let _serial_retention =
+        url_attempt.then(|| crate::url_source::URL_WAVE_TEST_LOCK.blocking_lock());
     #[cfg(target_os = "linux")]
     let url_accepted = matches!(url_case, Some(UrlCase::Accept | UrlCase::ExpireAfterAccept));
     #[cfg(target_os = "linux")]

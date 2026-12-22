@@ -420,9 +420,9 @@ impl<'a, SendPacket: FnMut(Datagram<'_>) -> io::Result<()>> Running<'a, '_, Send
         let route = self.route;
         let expires = self.expires;
         let fence = std::sync::Arc::clone(&self.published.fence);
-        let intent = match &change {
-            Change::Seek(intent) => intent,
-            Change::Url(intent) => &intent.at,
+        let (intent, gate) = match &change {
+            Change::Seek(intent) => (intent, None),
+            Change::Url(url) => (&url.at, Some(std::sync::Arc::clone(&url.gate))),
         };
         let SeekIntent {
             expected_revision,
@@ -571,6 +571,11 @@ impl<'a, SendPacket: FnMut(Datagram<'_>) -> io::Result<()>> Running<'a, '_, Send
                 },
             })
         })();
+        // Nothing is pending after a denial, so a later cancel must not
+        // report that it stopped something.
+        if let (Err(_), Some(gate)) = (&seek, &gate) {
+            gate.cancel();
+        }
         #[cfg(test)]
         schedule.seek_prepared(seek.as_ref().map(|_| ()));
         worker::run_owner(

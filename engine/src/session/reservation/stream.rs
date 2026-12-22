@@ -215,6 +215,11 @@ impl SwitchGate {
         self.transition(Self::INSTALLED)
     }
 
+    #[cfg(test)]
+    pub(crate) fn claim_in_fixture(&self) -> bool {
+        self.claim()
+    }
+
     fn transition(&self, next: u8) -> bool {
         self.state
             .compare_exchange(Self::PENDING, next, Ordering::AcqRel, Ordering::Acquire)

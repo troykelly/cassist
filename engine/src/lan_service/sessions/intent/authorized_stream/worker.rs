@@ -830,15 +830,10 @@ where
                             #[cfg(test)]
                             drop(release_publisher.take());
                             cancel_seek.store(true, Ordering::Release);
-                            let candidate: Option<SeekReady<'a>> = staged.and_then(Result::ok);
-                            if let Some(candidate) = candidate.filter(|_| programme == wanted) {
-                                Some((candidate, commit))
-                            } else {
-                                if let Some(gate) = &switch_gate {
-                                    gate.cancel();
-                                }
-                                None
-                            }
+                            // A refusal is signalled after this poll, so the
+                            // helper is not woken inside A's send window.
+                            let candidate: SeekReady<'a> = staged?.ok()?;
+                            (programme == wanted).then_some((candidate, commit))
                         },
                     )
                 } else {
@@ -912,33 +907,43 @@ fn staged_body_is_reclaimed_unless_the_owner_already_took_it() {
         assert!(!gate.pending());
         assert!(slot.lock().unwrap().is_none() && escrow.lock().unwrap().is_none());
     }
-    // Taken by the owner: retain the escrow until its poll has settled.
-    let gate = SwitchGate::default();
-    assert!(gate.cancel());
-    let (settle, settled) = tokio::sync::oneshot::channel();
-    let (slot, escrow) = (Mutex::new(None::<()>), Mutex::new(Some(())));
-    let (owner_took, observed) = std::sync::mpsc::channel();
-    std::thread::scope(|scope| {
-        let helper = scope.spawn(|| {
-            let runtime = runtime();
-            reclaim_staged(
-                &runtime,
-                &gate,
-                settled,
-                far,
-                &slot,
-                &escrow,
-                Some(&owner_took),
-            );
+    // Taken by the owner: retain the escrow until its poll has settled, and
+    // past it if that poll installed the body, even when the deadline fires.
+    for installed in [false, true] {
+        let gate = SwitchGate::default();
+        let deadline = if installed {
+            assert!(gate.claim_in_fixture());
+            Instant::now()
+        } else {
+            assert!(gate.cancel());
+            far
+        };
+        let (settle, settled) = tokio::sync::oneshot::channel();
+        let (slot, escrow) = (Mutex::new(None::<()>), Mutex::new(Some(())));
+        let (owner_took, observed) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let helper = scope.spawn(|| {
+                let runtime = runtime();
+                reclaim_staged(
+                    &runtime,
+                    &gate,
+                    settled,
+                    deadline,
+                    &slot,
+                    &escrow,
+                    Some(&owner_took),
+                );
+            });
+            observed
+                .recv_timeout(Duration::from_secs(5))
+                .expect("helper must wait for the owner to settle");
+            assert!(escrow.lock().unwrap().is_some());
+            drop(settle);
+            helper.join().unwrap();
         });
-        observed
-            .recv_timeout(Duration::from_secs(5))
-            .expect("helper must wait for the owner to settle");
-        assert!(escrow.lock().unwrap().is_some());
-        drop(settle);
-        helper.join().unwrap();
-    });
-    assert!(escrow.lock().unwrap().is_none());
+        assert_eq!(gate.installed(), installed);
+        assert_eq!(escrow.lock().unwrap().is_some(), installed);
+    }
 }
 
 #[cfg(test)]

@@ -7,9 +7,7 @@ use crate::{
         ws,
     },
     session::reservation::{Decoded, HandoffFence, SwitchGate},
-    url_source::{
-        url_wave_slot, FixedHttpsWave, HttpsTrust, Limits as UrlLimits, URL_WAVE_TEST_LOCK,
-    },
+    url_source::{url_wave_slot, FixedHttpsWave, HttpsTrust, Limits as UrlLimits},
 };
 use std::{
     net::{Ipv4Addr, TcpListener, UdpSocket},
@@ -421,6 +419,9 @@ impl worker::Schedule for ObserveUrl<'_> {
 
     fn seek_prepared(&self, result: Result<(), &Problem>) {
         assert!(!self.prepared.replace(true));
+        let denied = self.case.pre_io_denial();
+        assert_eq!(self.gate.pending(), !denied, "{:?}", self.case);
+        assert!(!denied || !self.gate.cancel(), "{:?}", self.case);
         match self.case {
             UrlCase::Stale => assert!(matches!(result, Err(Problem::StaleRevision)), "{result:?}"),
             UrlCase::WrongEntry | UrlCase::Unsealed => {
@@ -466,7 +467,7 @@ impl worker::Schedule for ObserveUrl<'_> {
             }
             self.check_mapping(false);
             // The owner took this candidate, so even a cancelled helper must
-            // keep its escrow: the paced thread never performs the final free.
+            // keep its escrow: this paced poll never frees the retained body.
             assert_eq!(url_wave_slot().available_permits(), 0);
             assert!(!self.rejected.replace(true));
             return;
@@ -546,7 +547,6 @@ pub(super) fn drive(
     rx: &UdpSocket,
     raw: &[i16],
 ) -> (worker::End, worker::Cost) {
-    let _serial_retention = runtime.block_on(URL_WAVE_TEST_LOCK.lock());
     let (fixture, policy) = PausedHttps::new();
     let mut fixture = Some(fixture);
     let gate = Arc::new(SwitchGate::default());

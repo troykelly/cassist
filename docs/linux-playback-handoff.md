@@ -111,7 +111,7 @@ continues during open and stall. Pending cancellation wakes the helper and
 competes with the exact cutover claim. It never closes an otherwise valid old
 output. Resource retirement closes the existing fence, then cancels and joins
 the helper and decoder. The paced path does not await I/O, retry, or free the
-last body reference. Cancellation or expiry before the boundary wakes the helper
+retained body. Cancellation or expiry before the boundary wakes the helper
 to free a staged body and its slot at once. If the owner has already taken the
 candidate, the helper waits for that poll to settle first. An installed body is
 pinned through scoped teardown. The URL slot permits one retained payload of up
@@ -119,8 +119,7 @@ to 4 MiB process-wide, in addition to the existing Emby slot and sealed
 descriptor extent, plus transport/parser storage, scoped thread/runtime overhead
 and 768 bytes of preroll samples. These are static bounds, not a measurement of
 total memory, CPU, latency or audible continuity. The helper's idle runtime and
-its descriptors, but no rejected body, stay until scoped teardown so that the
-paced thread never closes them.
+its descriptors, but no rejected body, stay until teardown, after pacing ends.
 
 The worker keeps its clock, cadence, RTP identity and exact physical fence.
 Only a due full old block and a ready, authorized candidate in a valid send
