@@ -175,6 +175,29 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
         await self.file.set_flags(new, settled=True)
         self.assertTrue((await self.file.pairing(new)).settled)
 
+    async def test_replaced_tokens_say_how_the_last_run_ended(self):
+        """After a crash Core may still name the token before the last one."""
+        first = await self.file.save(credentials())
+        await self.file.set_flags(first, watched=True, settled=True, silent_since=5)
+        other = await self.file.save(credentials())
+        second = await self.replaced(first)
+        third = await self.replaced(second)
+        for settled in (False, True):  # a run begins, and ends without an open command
+            with patch(WRITE, side_effect=write_utf8_file_atomic) as write:
+                await self.file.set_flags(third, settled=settled)
+            self.assertEqual(write.call_count, 1)
+            after = self.restarted()
+            for handle in (first, second, third):
+                self.assertIs((await after.pairing(handle)).settled, settled)
+            self.assertTrue((await after.pairing(other)).settled)
+        self.assertEqual((await after.pairing(first)).silent_since, 5)
+        with patch(WRITE) as write:
+            await self.file.set_flags(third, settled=True)
+        write.assert_not_called()
+        # What an older token says does not change a newer one that has run.
+        await self.file.set_flags(first, settled=False)
+        self.assertTrue((await self.file.pairing(third)).settled)
+
     async def test_attempt_is_a_leftover_only_without_flow_and_entry(self):
         attempt = await self.file.begin_attempt("Player")
         self.assertEqual(await self.file.leftovers(set()), [])

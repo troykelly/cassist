@@ -159,16 +159,24 @@ class PairingFile:
             if not isinstance(record, dict):
                 return False
             before = dict(record)
+            changed = False
             if watched is not None:
                 record["watched"] = watched
             if settled is not None:
                 record["settled"] = settled
                 record["inherits"] = False
+                # If Core is killed before it has saved the entry, the next
+                # start uses the token before this one. The last run is the
+                # same for both, so both must say how it ended.
+                for old in _lineage(data["pairings"], handle)[1:]:
+                    if data["pairings"][old].get("settled") is not settled:
+                        data["pairings"][old]["settled"] = settled
+                        changed = True
             if silent_since:
                 record["silent_since"] = silent_since
             elif silent_since is not None:
                 record.pop("silent_since", None)
-            return record != before
+            return changed or record != before
 
         await self._change(change, may_wait=True)
 
