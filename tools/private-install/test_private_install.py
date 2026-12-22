@@ -8,19 +8,22 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import shlex
 import shutil
 import signal
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 import unittest.mock
 
 import private_install
 from private_install import EXCEPTION_FILE, Failed, Installer, Refused, UNIT, quote, unit_text
 
-TOOLS = ('git', 'sh', 'cat', 'cp', 'rm', 'mkdir', 'grep', 'chmod', 'sleep', 'sed', 'ln')
+TOOLS = ('git', 'sh', 'cat', 'cp', 'rm', 'mkdir', 'grep', 'chmod', 'sleep', 'sed', 'ln', 'timeout')
+LIMIT = 60  # Seconds. Bounds a broken test; no passing test depends on it.
 STUBS = {
     # A user manager reduced to files: loaded unit, enabled, active, pid.
     'systemctl': r'''
@@ -78,7 +81,12 @@ if [ "$1" = --version ]; then echo "cargo 1.2.3 (stub)"; exit; fi
 echo "$* toolchain=$RUSTUP_TOOLCHAIN flags=${RUSTFLAGS-unset} home=$CARGO_HOME in=$(pwd)" >> "$S/cargo"
 if [ -e "$S/leave-process" ]; then sleep 60 & echo $! > "$S/left"; fi
 if [ -e "$S/fail-cargo-$1" ]; then echo "synthetic cargo failure" >&2; exit 101; fi
-if [ -e "$S/slow-cargo" ]; then echo > "$S/started"; read -r _ < "$S/gate"; fi
+if [ -e "$S/slow-cargo" ]; then
+  # Bounded here too, in case the test run itself is killed. --foreground keeps
+  # these in cargo's process group.
+  timeout --foreground 60 sh -c 'echo > "$1"' sh "$S/started" || exit 1
+  timeout --foreground 60 cat "$S/gate" > /dev/null || exit 1
+fi
 if [ "$1" = build ]; then
   while [ $# -gt 0 ]; do
     case $1 in --manifest-path) m=${2%/*} ;; --target) t=$2 ;; --target-dir) d=$2 ;; esac
@@ -123,6 +131,7 @@ class PrivateInstallTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix='cassist-private-install-')
         cls.addClassCleanup(temporary.cleanup)
         cls.top = Path(temporary.name)
+        cls.addClassCleanup(cls.end_processes)
         cls.world = cls.top / 'world'
         cls.home = cls.world / 'home $x %h'
         cls.checkout = cls.world / 'checkout'
@@ -173,9 +182,37 @@ class PrivateInstallTest(unittest.TestCase):
         cls.save_world('fresh')
 
     @classmethod
+    def end_processes(cls):
+        """Kill whatever still runs with this run's unique folder in its environment."""
+        mark, deadline = os.fsencode(cls.top), time.monotonic() + LIMIT
+        while time.monotonic() < deadline:
+            found = False
+            for entry in Path('/proc').iterdir():
+                if not entry.name.isdigit() or int(entry.name) == os.getpid():
+                    continue
+                try:
+                    fd = os.pidfd_open(int(entry.name))  # First, so that its number cannot be reused.
+                except OSError:
+                    continue
+                try:
+                    if mark in (entry / 'environ').read_bytes():
+                        signal.pidfd_send_signal(fd, signal.SIGKILL)
+                        found = True
+                except OSError:
+                    pass
+                finally:
+                    os.close(fd)
+            if not found:
+                return
+            time.sleep(0.01)
+        raise AssertionError('A process started by these tests could not be ended.')
+
+    @classmethod
     def git(cls, *args):
         env = {'PATH': os.environ['PATH'], 'HOME': str(cls.top), 'GIT_CONFIG_NOSYSTEM': '1'}
-        return subprocess.check_output(['git', '-C', str(cls.checkout), *args], env=env, text=True)
+        # Automatic maintenance would detach and outlive the command.
+        return subprocess.check_output(['git', '-c', 'maintenance.auto=false', '-c', 'gc.auto=0',
+                                        '-C', str(cls.checkout), *args], env=env, text=True, timeout=LIMIT)
 
     @classmethod
     def save_world(cls, name):
@@ -188,6 +225,7 @@ class PrivateInstallTest(unittest.TestCase):
 
     def setUp(self):
         self.load_world('fresh')
+        self.addCleanup(self.end_processes)
 
     def installer(self, at=None, action=None, **options):
         tool = Installer(self.checkout, **{'env': self.env, 'system': 'Linux', 'machine': 'aarch64',
@@ -197,6 +235,7 @@ class PrivateInstallTest(unittest.TestCase):
         tool.now, tool.clock = now, lambda: now[0]
         tool.sleep = lambda seconds: now.__setitem__(0, now[0] + seconds)
         tool.stable_seconds, tool.health_seconds = 2, 5
+        tool.build_seconds = LIMIT * 2
         tool.cgroups, tool.cargo_config = self.state / 'cgroup', self.state / 'cargo-config'
         tool.machine_id, tool.mountinfo = self.state / 'machine-id', self.state / 'mountinfo'
         tool.output, tool.steps = [], []
@@ -455,7 +494,7 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertIn('Run rollback to put version ' + self.commits['two'][:12], text)
         fd = os.open(self.root / 'lock', os.O_RDWR)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             tool = self.installer()
             self.assertFalse(tool.status())
             self.assertIn('Another run is changing the install now.', tool.output)
@@ -549,7 +588,8 @@ class PrivateInstallTest(unittest.TestCase):
 
         def check(root='/proc', library='/proc', mount='/proc', ffmpeg=good, aplay=good):
             script = private_install.CHECK.replace('/proc/self/status', shlex.quote(str(status)))
-            return subprocess.run(['/bin/sh', '-c', script, 'x', root, library, mount, ffmpeg, aplay]).returncode
+            return subprocess.run(['/bin/sh', '-c', script, 'x', root, library, mount, ffmpeg, aplay],
+                                  env={'HOME': str(self.top)}, timeout=LIMIT).returncode
         status.write_text('Seccomp:\t2\n')
         self.assertEqual(check(), 0)
         self.assertEqual(check(mount=''), 0)
@@ -633,6 +673,21 @@ class PrivateInstallTest(unittest.TestCase):
             with self.subTest(attribute), self.assertRaisesRegex(Failed, r'differs from the commit .*engine\.sh'):
                 self.install()
             self.assertFalse((self.state / 'cargo').exists() or self.unit.exists())
+
+    def test_git_leaves_no_maintenance_behind_in_a_partial_clone(self):
+        trace, clone = self.state / 'trace', self.world / 'partial'
+        self.git('config', 'uploadpack.allowFilter', 'true')
+        self.git('clone', '--quiet', '--filter=blob:none', '--no-checkout', f'file://{self.checkout}', str(clone))
+        git = self.stubs / 'git'
+        real = os.readlink(git)
+        git.unlink()
+        git.write_text(f'#!/bin/sh\nexport GIT_TRACE={shlex.quote(str(trace))}\nexec {shlex.quote(real)} "$@"\n')
+        git.chmod(0o755)
+        tool = self.installer()
+        tool.checkout = str(clone)
+        self.assertIn('# one', tool.git('show', self.commits['one'] + ':engine.sh')[1])
+        self.assertIn('fetch', trace.read_text())  # The case that starts maintenance.
+        self.assertNotIn('maintenance run', trace.read_text())
 
     def test_outside_cargo_configuration_is_refused(self):
         (self.state / 'cargo-config').mkdir()
@@ -746,7 +801,7 @@ class PrivateInstallTest(unittest.TestCase):
         self.unit.parent.mkdir(parents=True)
         fd = os.open(self.unit.parent, os.O_RDONLY)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.data.mkdir(parents=True)
             self.refuse('another data folder', self.install)
         finally:
@@ -820,7 +875,7 @@ class PrivateInstallTest(unittest.TestCase):
         (folder / 'player.sock').touch()
         fd = os.open(folder, os.O_RDONLY)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.refuse('did not start is running', self.install)
         finally:
             os.close(fd)
@@ -905,10 +960,32 @@ class PrivateInstallTest(unittest.TestCase):
                 code = 0
             finally:
                 os._exit(code)
+        self.addCleanup(self.finish, pid, 0)
         return pid
 
-    def finish(self, pid):
-        return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    def finish(self, pid, limit=LIMIT):
+        """Reap a forked child, ending it at the limit; returns its exit code, or None if already reaped."""
+        try:
+            fd = os.pidfd_open(pid)
+        except ProcessLookupError:
+            return None
+        try:
+            waiting = select.poll()
+            waiting.register(fd, select.POLLIN)
+            if not waiting.poll(limit * 1000):
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            try:
+                return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+            except ChildProcessError:
+                return None  # The number now belongs to someone else's process.
+        finally:
+            os.close(fd)
+
+    def read_within(self, fd):
+        waiting = select.poll()
+        waiting.register(fd, select.POLLIN)
+        self.assertTrue(waiting.poll(LIMIT * 1000), 'nothing arrived in time')
+        return os.read(fd, 100)
 
     def each_step(self, before, command, check, settled):
         """Interrupt command at each step, by signal and by sudden death, then repeat it."""
@@ -998,7 +1075,7 @@ class PrivateInstallTest(unittest.TestCase):
         pid = self.forked(lambda: self.install(self.installer(3, hold)))
         try:
             os.close(waiting[1])
-            self.assertEqual(os.read(waiting[0], 1), b'x')
+            self.assertEqual(self.read_within(waiting[0]), b'x')
             for call in (self.install, lambda: self.installer().uninstall()):
                 self.refuse('Another run', call)
         finally:
@@ -1024,16 +1101,25 @@ class PrivateInstallTest(unittest.TestCase):
 
     def test_orphaned_build_keeps_the_lock(self):
         (self.state / 'slow-cargo').touch()
+        ends = {}
         for name in ('started', 'gate'):
             os.mkfifo(self.state / name)
-        pid = self.forked(self.install)
-        (self.state / 'started').read_bytes()  # Waits for the build to start.
-        os.kill(pid, signal.SIGKILL)
-        self.assertEqual(self.finish(pid), -signal.SIGKILL)
-        (self.state / 'slow-cargo').unlink()
-        self.refuse('Another run', self.install)
-        (self.state / 'gate').write_text('go\n')
-        self.wait_for_lock()
+            # Both ways, so that neither opening nor writing can block here.
+            ends[name] = os.open(self.state / name, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            pid = self.forked(self.install)
+            self.assertEqual(self.read_within(ends['started']), b'\n')
+            os.kill(pid, signal.SIGKILL)
+            self.assertEqual(self.finish(pid), -signal.SIGKILL)
+            (self.state / 'slow-cargo').unlink()
+            self.refuse('Another run', self.install)
+            os.write(ends['gate'], b'go\n')
+            os.close(ends.pop('gate'))  # Ends the stub's input.
+            self.wait_for_lock()
+        finally:
+            for fd in ends.values():
+                os.close(fd)
+            self.end_processes()
         for name in ('started', 'gate'):
             (self.state / name).unlink()
         self.install()
@@ -1041,8 +1127,14 @@ class PrivateInstallTest(unittest.TestCase):
 
     def wait_for_lock(self):
         fd = os.open(self.root / 'lock', os.O_RDWR)
+        deadline = time.monotonic() + LIMIT / 2
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            while True:
+                try:
+                    return fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    self.assertLess(time.monotonic(), deadline, 'the lock is still held')
+                    time.sleep(0.01)
         finally:
             os.close(fd)
 
@@ -1050,7 +1142,7 @@ class PrivateInstallTest(unittest.TestCase):
         (self.state / 'leave-process').touch()
         self.install()
         left = Path('/proc') / (self.state / 'left').read_text().strip() / 'stat'
-        self.wait_for_lock()  # Freed by its death, not by the sixty seconds it would sleep.
+        self.wait_for_lock()  # Gives up long before the process would end by itself.
         try:
             self.assertEqual(left.read_text().rsplit(')', 1)[1].split()[0], 'Z')
         except FileNotFoundError:

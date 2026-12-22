@@ -296,7 +296,10 @@ class Installer:
         return dict(line.split('=', 1) for line in out.splitlines() if '=' in line) if code == 0 else {}
 
     def git(self, *args):
-        return self.run(['git', '--no-optional-locks', '--no-replace-objects', '-c', 'core.fsmonitor=false',
+        # In a partial clone, reading an object can fetch it and then start detached
+        # maintenance, which would outlive this run.
+        return self.run(['git', '--no-optional-locks', '--no-replace-objects',
+                         '-c', 'maintenance.auto=false', '-c', 'gc.auto=0', '-c', 'core.fsmonitor=false',
                          '-C', self.checkout, *args], 60)
 
     # Durable files. All temporary names are fixed; the lock makes that safe.
