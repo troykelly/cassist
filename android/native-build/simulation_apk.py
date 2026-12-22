@@ -18,10 +18,10 @@ VERSION = '0.0-simulation'
 ACTIVITY = 'app.cassist.android.SimulationActivity'
 MANIFEST = 'android/app/src/main/AndroidManifest.xml'
 JAVA = 'android/app/src/main/java/app/cassist/android/'
-# Public, reviewed UI source bytes at 0d478c5c; changes require renewed review.
+# Exact public reviewed simulation inputs; UI source changes require renewed review.
 INPUTS = {
     MANIFEST: '4a0c19a1a716e1f081b9534f4a2f0e467654f505efadcb976ccf77bde87a0b45',
-    JAVA + 'SimulationActivity.java': 'aedb211b056482559f872cb2d9fa3d79b8cdc4d5af0d32f1c79611a975184a6f',
+    JAVA + 'SimulationActivity.java': 'b09d4a0571158f4737e0d9280913b7cf5d472b7e58008ddcd36d7656b219ccba',
     JAVA + 'SimulatedWorkspace.java': '889cfcf1914188782d59585cf147f670cbde35e3b05acc8115c65a4e9c18ea0d',
 }
 OWNERS = {d.NAMESPACE + 'SimulationActivity', d.NAMESPACE + 'SimulatedWorkspace'}

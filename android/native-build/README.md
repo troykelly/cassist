@@ -1,8 +1,10 @@
 # Diagnostic APK packaging probe
 
 This is not an application or a Play artifact. It has no launcher, components,
-permissions or live routes. It packages the committed Java controller sources
-as a single DEX and signs an API 36-only debug APK with a fresh ephemeral key.
+permissions or live routes. It stages only the explicit committed diagnostic
+Java units, excluding the simulation launcher, then packages a single DEX and
+signs an API 36-only debug APK with a fresh ephemeral key. Unexpected source
+units or compiled owners refuse; a component-free manifest alone is not enough.
 It does not install or run the APK. It does not replace the first reviewed app
 manifest, verified Gradle wrapper, dependency inventory or on-device testing.
 
@@ -26,7 +28,7 @@ No class files, manifest, DEX, APK, signer, identity stdin, permission changes,
 downloads or published artifacts are involved. This proves compilation against
 public SDK stubs, not on-device routing, permission behavior, or launchability.
 
-## Separate simulation-only checker (dormant until UI inputs land)
+## Separate offline simulation package check
 
 `android/check-simulation-debug --sdk <approved-sdk> --jdk <approved-jdk>
 --output <private-empty-directory>` is an explicit internal-test lane. It
@@ -39,9 +41,10 @@ into private scratch with an isolated source path, never compiled alongside the
 live controller closure. The manifest derives from the reviewed source, adding
 only fixed package `example.synthetic.cassist.simulation`, versionCode 1,
 versionName `0.0-simulation`, min/target 36 and debuggable=true. No identity
-argument or protected stdin is accepted. No SDK invocation is added to CI by
-this verifier change; the existing Python discovery in `bin/check` covers
-SDK-free tests even while the UI inputs are absent.
+argument or protected stdin is accepted. Hosted Linux CI uses the same preinstalled
+SDK and JDK as the diagnostic, with separate private output. It checks the event
+source bytes, receipt, launcher manifest, DEX definitions, alignment and debug
+signature without uploading an APK. `bin/check` covers SDK-free cases separately.
 
 The signed APK must contain exactly the captured single D8 output and the
 permitted manifest/empty resource-table entries. Its binary manifest must
@@ -57,8 +60,9 @@ after all verification succeeds, in the operator-supplied private directory.
 This is not the component-free diagnostic or a Play/release candidate. No
 installation, launch, device or emulator render, upload, release, provider
 access, or runtime/privacy certification is performed. The simulation path's
-real SDK assembly/readback remains unqualified until a separately authorized
-exact integrated hosted run succeeds; offline fixtures are not that evidence.
+real SDK assembly/readback is qualified only when the exact integrated hosted
+run succeeds; offline fixtures are not that evidence. A build and receipt do
+not qualify runtime behavior or imply byte identity with another build.
 
 ## Preconditions
 
