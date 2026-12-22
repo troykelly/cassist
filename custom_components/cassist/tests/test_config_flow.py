@@ -318,9 +318,11 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
     async def test_nothing_is_sent_if_the_mark_cannot_be_saved(self):
         flow = await self.start()
         code = self.engine.code()
-        with patch(WRITE, side_effect=WriteError("synthetic")), self.assertLogs(level="ERROR"):
-            with self.assertRaises(StorageFailed):
-                await self.submit(flow, code)
+        with (
+            patch(WRITE, side_effect=WriteError("synthetic")), self.assertLogs(level="ERROR"),
+            self.assertRaises(StorageFailed),
+        ):
+            await self.submit(flow, code)
         self.assertEqual(self.engine.pairings, 0)
         self.assertIs((await self.submit(flow, code))["type"], CREATED)
 
