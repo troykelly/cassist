@@ -20,7 +20,19 @@ Set these at any time; they apply from the next request:
 - ``snapshot``: what the next watch starts with; ``publish()`` replaces it.
 - ``folders``: result bodies per folder ID, and None for the root. A cursor
   works as in the contract. ``{"code": ...}`` instead of a body is an error,
-  and None is silence.
+  and None is storage that hangs until ``release_browse()``.
+
+As in the contract, a command counts for its controller until the player has
+answered it, also on a new connection. Until then only a ``stop`` is taken:
+
+- ``HOLD``: the player has not answered; ``release()`` lets it. A ``play`` waits
+  for storage instead, so a ``stop`` or a lost connection drops it. Its storage
+  call stays, and refuses another ``play``, until ``release()``.
+- ``{"outcome": "unknown"}``: the same, but this reply is sent at once.
+- None: the player has answered, but the reply is lost.
+- A ``stop`` behind an unanswered command is answered after ``release()``.
+
+There are no deadlines: nothing is dropped only because time passes.
 
 Read these: ``commands`` (the body of every command that arrived, also of a
 refused one), ``upgrades`` (attempts), ``connections`` (open now), ``pairings``
@@ -61,7 +73,7 @@ from .loopback_fixture import (
 EXAMPLES = json.loads(
     (Path(__file__).resolve().parents[3] / "api/app-wire/local-player.examples.json").read_text(encoding="utf-8"),
 )
-HOLD = object()  # answer(HOLD): the command waits until release()
+HOLD = object()  # answer(HOLD): the player does not answer until release()
 
 _ID = re.compile(r"[A-Za-z0-9_-]{21}[AQgw]")
 _RANGES = {
@@ -98,12 +110,18 @@ class _Fault(Exception):
     """The client broke the contract."""
 
 
+class _Held:
+    """A command that counts for its controller; no connection: nobody waits."""
+
+    def __init__(self, connection, number: int, kind: str, reply) -> None:
+        self.connection, self.number, self.kind, self.reply = connection, number, kind, reply
+
+
 class _Connection:
     def __init__(self, writer, wire, token) -> None:
         self.writer, self.wire, self.token = writer, wire, token
         self.player = False
         self.last_id = 0
-        self.held: dict[int, str] = {}
         self.watch: str | None = None
         self.old_watches: set[str] = set()
         self.sequence = 0
@@ -150,6 +168,10 @@ class FakeEngine:
         self.faults: list[str] = []
         self.upgrades = self.pairings = 0
         self._answers: list = []
+        # Per bearer, so that they outlive a connection.
+        self._player: dict[str, list[_Held]] = {}
+        self._storage: dict[str, _Held] = {}
+        self._browsing: set[str] = set()
         self._grants: set[str] = set()
         self._tokens: set[str] = set()
         self._open: list[_Connection] = []
@@ -209,17 +231,24 @@ class FakeEngine:
     def answer(self, *replies) -> None:
         """Set the replies to the next commands; after them, ``accepted`` again.
 
-        A result body, ``{"code": ...}`` for a base error, None for a reply that
-        is lost, or ``HOLD``.
+        A result body, ``{"code": ...}`` for a base error, None or ``HOLD``: see
+        the module text.
         """
         self._answers.extend(replies)
 
     async def release(self, reply: dict | None = None) -> None:
-        """Answer the oldest command that ``HOLD`` keeps waiting."""
-        connection = self._connection()
-        number = next(iter(connection.held))
-        del connection.held[number]
-        await self._respond(connection, number, reply or {"outcome": "accepted"})
+        """Let the player, or storage, finish the one command that it works on."""
+        waiting = [(token, None) for token in self._storage] + [(t, q) for t, q in self._player.items() if q]
+        if len(waiting) != 1:
+            raise AssertionError(f"expected one waiting command, not {len(waiting)}")
+        token, queue = waiting[0]
+        held = queue.pop(0) if queue else self._storage.pop(token)
+        await self._give(held, reply or {"outcome": "accepted"})
+        await self._work(token)
+
+    def release_browse(self) -> None:
+        """Let hanging storage finish; its late listing is dropped."""
+        self._browsing.clear()
 
     async def publish(self, snapshot: dict) -> None:
         """Set the snapshot, and send it once the client has acknowledged the last."""
@@ -247,6 +276,9 @@ class FakeEngine:
         """Cut all connections and come back as a new instance at the same address."""
         await self.drop()
         self.instance = b64(secrets.token_bytes(16))
+        self._player.clear()
+        self._storage.clear()
+        self._browsing.clear()
         if not keep_pairings:
             self._tokens.clear()
 
@@ -389,6 +421,9 @@ class FakeEngine:
         finally:
             connection.stop_timer()
             self._open.remove(connection)
+            play = self._storage.get(token)
+            if play is not None and play.connection is connection:
+                play.connection = None
 
     async def _read(self, reader, connection: _Connection) -> None:
         text = ""
@@ -499,22 +534,49 @@ class FakeEngine:
         if self.right != "control":
             await self._respond(connection, number, {"code": "not_found" if self.right == "none" else "forbidden"})
             return
-        if stop:  # A waiting play is dropped; its reply is `cancelled`.
-            for waiting in [n for n, kind in connection.held.items() if kind == "play"]:
-                del connection.held[waiting]
-                await self._respond(connection, waiting, {"code": "cancelled"})
-        elif connection.held:
+        queue = self._player.setdefault(connection.token, [])
+        play = self._storage.get(connection.token)
+        waiting = play is not None and play.connection is not None
+        if stop:
+            if waiting:  # The drop comes first and stands on its own.
+                await self._give(play, {"code": "cancelled"})
+                play.connection = None
+            refused = sum(held.kind == "stop" and held.connection is connection for held in queue) >= 2
+        else:
+            refused = bool(queue) or waiting or (play is not None and body["kind"] == "play")
+        if refused:
             await self._respond(connection, number, {"code": "rate_limited"})
             return
         reply = self._answers.pop(0) if self._answers else {"outcome": "accepted"}
-        if reply is HOLD:
-            connection.held[number] = body["kind"]
-        elif reply is not None:
-            await self._respond(connection, number, reply)
+        held = _Held(connection, number, body["kind"], reply)
+        if reply is HOLD and held.kind == "play":
+            self._storage[connection.token] = held
+        else:
+            queue.append(held)
+            await self._work(connection.token)
+
+    async def _work(self, token: str) -> None:
+        """The player takes one command after the other, up to one it is stuck on."""
+        queue = self._player.get(token, [])
+        while queue and queue[0].reply is not HOLD:
+            held = queue[0]
+            reply, held.reply = held.reply, HOLD
+            await self._give(held, reply)
+            if reply == {"outcome": "unknown"}:
+                held.connection = None
+                return
+            queue.pop(0)
+
+    async def _give(self, held: _Held, reply: dict | None) -> None:
+        if reply is not None and held.connection in self._open:
+            await self._respond(held.connection, held.number, reply)
 
     async def _browse(self, connection: _Connection, number: int, body: dict) -> None:
         if self.right == "none":
             await self._respond(connection, number, {"code": "not_found"})
+            return
+        if connection.token in self._browsing:
+            await self._respond(connection, number, {"code": "rate_limited"})
             return
         asked = body.get("id")
         root = self.folders.get(None)
@@ -530,7 +592,9 @@ class FakeEngine:
             index = 0
         pages = self.folders.get(folder)
         reply = pages[index] if pages else {"code": "not_found"}
-        if reply is not None:
+        if reply is None:
+            self._browsing.add(connection.token)
+        else:
             if reply.get("nextCursor"):
                 connection.cursors[reply["nextCursor"]] = (folder, index + 1)
             await self._respond(connection, number, reply)
