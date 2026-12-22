@@ -115,6 +115,22 @@ revocation:
 - **Shutdown.** `shutdown` saves a last time and waits up to three seconds until
   the directory is free. Dropping the service does neither.
 
+### What the owner should see
+
+`pairing_health` never waits for the disk, and holds no secret or client data:
+
+| Field | Tell the owner |
+| --- | --- |
+| `unsaved_removal` | A revocation is in effect, but a restart may bring the controller back |
+| `save_error` | Why the last save failed. It is tried again if something is still unsaved |
+| `restart_needed` | Nothing is saved any more. No retry helps: start the player again, then check the list and revoke again |
+| `waiting` | If it stays above zero, the disk hangs |
+| `clock_behind` | Correct the clock. New pairings are refused until then |
+| `failed_pairing` | Why the last pairing failed: for example `pairing_save_no_space`, `pairing_clock_behind`, or `pairing_no_place` if all 32 places are taken |
+
+Until the first complete save, a full disk shows as `pairing_save_unknown`. Use
+`StoreError::no_space` to recognise it.
+
 ### A pairing without an answer
 
 After a `503` or a lost reply, a pairing may still complete. The same grant and

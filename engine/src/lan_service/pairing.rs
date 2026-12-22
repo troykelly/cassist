@@ -186,6 +186,20 @@ pub(super) struct Pairings {
     revokes: Arc<Semaphore>,
     /// The pairings that are being saved: at most one for each grant.
     saves: Mutex<Vec<Weak<Save>>>,
+    failed_pairing: Mutex<Option<RedeemError>>,
+}
+
+impl Pairings {
+    fn note_pairing(&self, result: Result<(), RedeemError>) {
+        // This one is about the request, not about the player.
+        if result == Err(PairingError::InvalidGrant.into()) {
+            return;
+        }
+        *self
+            .failed_pairing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = result.err();
+    }
 }
 
 /// Runs `work` on its own thread. Not on the runtime: that waits for its
@@ -270,7 +284,9 @@ fn start_or_join(
             &save.request.grant,
             &save.request.retry_nonce,
         );
-        save.result.send_replace(Some(redeemed.map(drop)));
+        let redeemed = redeemed.map(drop);
+        pairings.note_pairing(redeemed);
+        save.result.send_replace(Some(redeemed));
     })?;
     saves.push(entry);
     Ok(result)
@@ -280,19 +296,46 @@ impl From<RedeemError> for Problem {
     fn from(error: RedeemError) -> Self {
         match error {
             RedeemError::Pairing(error) => error.into(),
+            RedeemError::NoPlace => Self::RateLimited,
             // Never 401 or 403: the grant is still good.
             RedeemError::NotSaved(_) | RedeemError::ClockBehind => Self::Unavailable,
         }
     }
 }
 
+/// What the owner should know about the stored pairings. Holds no secret, and
+/// nothing about any client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PairingHealth {
+    /// A revocation is in effect, but not saved: a restart may bring the
+    /// controller back. Also set while its save still runs. After a failed
+    /// pairing it can stand for a controller whose token nobody received.
+    pub unsaved_removal: bool,
+    /// Why the last save failed, until one succeeds. `None` while the disk
+    /// hangs: see `waiting`.
+    pub save_error: Option<StoreError>,
+    /// A save panicked. Pairings and revocations are no longer saved, and no
+    /// retry helps: start the player again.
+    pub restart_needed: bool,
+    /// Pairings and revocations that wait for the disk now, or are being
+    /// saved. If this stays above zero, the disk hangs.
+    pub waiting: usize,
+    /// New pairings are refused until the clock is corrected.
+    pub clock_behind: bool,
+    /// Why the last pairing failed on this side, until one succeeds, for
+    /// example a full disk, a wrong clock or no free place.
+    pub failed_pairing: Option<RedeemError>,
+}
+
 /// Whether a revocation will survive a restart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RevocationSave {
     Saved,
-    /// A restart may bring the controller back. It is saved again later, and
-    /// repeating the revocation does so at once. `None` means that no save was
-    /// tried, because too many revocations already wait for the disk.
+    /// A restart may bring the controller back. The save is tried again within
+    /// a minute, and at once if the revocation is repeated. Neither helps if
+    /// `PairingHealth::restart_needed` is set. `None` means that no save was
+    /// tried, because too many revocations already wait for the disk, or that
+    /// its thread failed.
     NotSaved(Option<StoreError>),
     /// Saved, but the path does not lead to the directory that holds the save,
     /// or that could not be checked. A restart may bring the controller back.
@@ -387,6 +430,31 @@ impl LocalService {
     /// for the disk. A pairing that is still being saved is not in it yet.
     pub fn paired_controllers(&self) -> Result<Vec<PairedController>, PairingError> {
         Ok(self.state.authority()?.paired_controllers())
+    }
+
+    /// The state of the stored pairings, for the owner. Never waits for the
+    /// disk. An error means that pairings are not stored, that the clock cannot
+    /// be read, or that the service failed and must be started again.
+    pub fn pairing_health(&self) -> Result<PairingHealth, PairingError> {
+        let pairings = self.pairings()?;
+        let clock_behind = pairings
+            .store
+            .clock_behind(&self.state.authority, ClockSample::now)
+            .map_err(|_| PairingError::Unavailable)?;
+        let failed_pairing = *pairings
+            .failed_pairing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let free = pairings.redeems.available_permits() + pairings.revokes.available_permits();
+        let authority = self.state.authority()?;
+        Ok(PairingHealth {
+            unsaved_removal: authority.removal_unsaved(),
+            save_error: authority.save_error(),
+            restart_needed: pairings.store.is_broken(),
+            waiting: (REDEEM_SLOTS + REVOKE_SLOTS).saturating_sub(free),
+            clock_behind,
+            failed_pairing,
+        })
     }
 
     /// Trusted process owner only. Revokes a grant, and the controller from it,
@@ -497,6 +565,7 @@ fn open(identity: Identity, directory: OwnedFd) -> Result<Arc<State>, PairingSta
         redeems: Arc::new(Semaphore::new(REDEEM_SLOTS)),
         revokes: Arc::new(Semaphore::new(REVOKE_SLOTS)),
         saves: Mutex::default(),
+        failed_pairing: Mutex::default(),
     });
     Ok(Arc::new(state))
 }

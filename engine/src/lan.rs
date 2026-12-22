@@ -456,6 +456,12 @@ pub struct LanAuthority {
     /// The stored content may lack a removal made here.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     unsaved: bool,
+    /// The save that runs now is to make up for that.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    saving_removal: bool,
+    /// Why the last save failed. A complete save clears it.
+    #[cfg(target_os = "linux")]
+    save_error: Option<StoreError>,
     /// The wall time in the last complete save.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     saved_wall: u64,
@@ -571,6 +577,9 @@ impl LanAuthority {
             outputs: RefCell::default(),
             store: None,
             unsaved: false,
+            saving_removal: false,
+            #[cfg(target_os = "linux")]
+            save_error: None,
             saved_wall: 0,
         })
     }
@@ -1189,13 +1198,15 @@ mod durable {
     ///
     /// Only `InvalidGrant` is about the request. For `NotSaved`, `ClockBehind`
     /// and `Unavailable`, answer 503, never 401: the client should try again.
-    /// Answer `Capacity` like a rate limit, with 429 and `Retry-After`. If all
-    /// 32 stored places are taken, only an expiry or a revocation helps.
+    /// Answer `Capacity` like a rate limit, with 429 and `Retry-After`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum RedeemError {
         Pairing(PairingError),
         /// Unavailable, because the new controller could not be saved.
         NotSaved(StoreError),
+        /// All 32 stored places are taken. Only an expiry or a revocation
+        /// helps. Answer it like `Capacity`.
+        NoPlace,
         /// The clock is over 23 days behind our time, so that a new pairing
         /// would last less than 7 days. Correct the clock. If it is right,
         /// reset. In 1970, after a start without a clock battery, a reset does
@@ -1211,6 +1222,7 @@ mod durable {
                 Self::Pairing(PairingError::Capacity) => "pairing_capacity",
                 Self::Pairing(PairingError::Unavailable) => "pairing_authority_unavailable",
                 Self::NotSaved(error) => error.category(),
+                Self::NoPlace => "pairing_no_place",
                 Self::ClockBehind => "pairing_clock_behind",
             }
         }
@@ -1259,11 +1271,14 @@ mod durable {
     impl Snapshot {
         /// Only with the store lock held, or an older one could be saved last.
         fn take(authority: &mut LanAuthority) -> Result<Self, StoreError> {
+            let records = records(authority)?;
+            // From here, a removal during the save sets it again.
+            let unsaved = std::mem::take(&mut authority.unsaved);
+            authority.saving_removal = unsaved;
             Ok(Self {
-                records: records(authority)?,
+                records,
                 wall: authority.last.unix_seconds,
-                // From here, a removal during the save sets it again.
-                unsaved: std::mem::take(&mut authority.unsaved),
+                unsaved,
             })
         }
 
@@ -1272,6 +1287,8 @@ mod durable {
         }
 
         fn settle(&self, authority: &mut LanAuthority, result: Result<(), persist::Error>) {
+            authority.saving_removal = false;
+            authority.save_error = result.err().map(StoreError::from);
             match result {
                 Ok(()) => authority.saved_wall = self.wall,
                 Err(error) => authority.unsaved |= self.unsaved || !is_old(error),
@@ -1300,7 +1317,7 @@ mod durable {
     /// The stored side of one authority. Dropping it releases the directory;
     /// the authority then keeps working from memory, and saves nothing.
     ///
-    /// Every method except `instance` and `clock_behind` may block on the disk,
+    /// Every method except `instance`, `is_broken` and `clock_behind` may block on the disk,
     /// without holding the authority lock.
     /// Never call one from an async, render or output thread, or while holding
     /// the authority lock. Limit the redemptions that may wait, and keep
@@ -1404,7 +1421,7 @@ mod durable {
                     return Err(RedeemError::ClockBehind);
                 }
                 if authority.controllers.iter().filter(|c| c.stored).count() >= MAX_RECORDS {
-                    return Err(PairingError::Capacity.into());
+                    return Err(RedeemError::NoPlace);
                 }
                 let prepared = authority.prepare(now, digest, grant, nonce)?;
                 let record = new_record(&authority.pending[index], &prepared)?;
@@ -1593,6 +1610,12 @@ mod durable {
             Ok(authority)
         }
 
+        /// Whether a save panicked. Then nothing is saved any more until the
+        /// process starts again. Never waits for the disk.
+        pub fn is_broken(&self) -> bool {
+            self.disk.is_poisoned()
+        }
+
         /// Until the result is dropped, the disk seems to hang.
         #[cfg(test)]
         pub(crate) fn hold_disk(&self) -> impl Sized + '_ {
@@ -1684,6 +1707,17 @@ mod durable {
     }
 
     impl LanAuthority {
+        /// Whether the disk may still hold a controller that was removed here,
+        /// also while a save that is to change that still runs.
+        pub fn removal_unsaved(&self) -> bool {
+            self.unsaved || self.saving_removal
+        }
+
+        /// Why the last save failed, until one succeeds.
+        pub fn save_error(&self) -> Option<StoreError> {
+            self.save_error
+        }
+
         /// The stored controllers, newest first. From memory, not the disk.
         pub fn paired_controllers(&self) -> Vec<PairedController> {
             let stored = self.controllers.iter().rev().filter(|c| c.stored);

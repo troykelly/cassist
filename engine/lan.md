@@ -66,7 +66,7 @@ Lock order: the store lock, then the authority lock. Each snapshot is taken with
 - Keep capacity for revocations apart from redemptions. Otherwise redemptions that wait for a slow disk can keep a revocation from starting.
 - The callback of a revocation runs with the authority locked. Close the sockets of revoked controllers there. Do not lock the authority, call the store, wait or panic.
 - Answer `NotSaved`, `ClockBehind` and `Unavailable` with `503`, never `401`. Otherwise a client gives up a valid grant or credential.
-- Answer `Capacity` like a rate limit, with `429` and `Retry-After`. If all 32 stored places are taken, only an expiry or a revocation helps.
+- Answer `Capacity` and `NoPlace` like a rate limit, with `429` and `Retry-After`. `NoPlace` means that all 32 stored places are taken: only an expiry or a revocation helps.
 - `stop` can wait forever, for a disk that hangs or for redemptions that wait before it. Stop new work first, and limit how long the shutdown waits for it. `clock_behind` never waits for the disk.
 - After a revocation was saved, open the directory path again and check it with `is_directory` before reporting it as saved.
 

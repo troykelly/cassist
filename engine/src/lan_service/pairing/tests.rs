@@ -817,3 +817,112 @@ fn a_copied_descriptor_keeps_no_directory_lock() {
     drop(lock().unwrap());
     drop(copy);
 }
+
+const HEALTHY: PairingHealth = PairingHealth {
+    unsaved_removal: false,
+    save_error: None,
+    restart_needed: false,
+    waiting: 0,
+    clock_behind: false,
+    failed_pairing: None,
+};
+
+/// The health once no save runs any more.
+fn settled(service: &LocalService) -> PairingHealth {
+    wait_for("all saves", || {
+        service.pairing_health().unwrap().waiting == 0
+    });
+    service.pairing_health().unwrap()
+}
+
+#[test]
+fn the_owner_sees_an_unsaved_revocation_until_it_is_saved() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    assert_eq!(service.pairing_health().unwrap(), HEALTHY);
+    let id = unsaved_revocation(&service, &fixture);
+    let health = settled(&service);
+    assert!(health.unsaved_removal);
+    let error = health.save_error.unwrap();
+    assert_eq!(error.category(), "pairing_save_failed");
+
+    // Also while the save that should end this still runs.
+    let held = pairings(&service).store.hold_disk();
+    let repeated = service.revoke_grant_saved(id, reopen(&fixture)).unwrap();
+    let health = service.pairing_health().unwrap();
+    assert!(health.unsaved_removal);
+    assert_eq!(health.waiting, 1);
+    drop(held);
+    assert_eq!(repeated.wait(LONG).unwrap(), RevocationSave::Saved);
+    assert_eq!(settled(&service), HEALTHY);
+}
+
+#[test]
+fn the_owner_sees_why_the_last_pairing_failed() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let failure = || {
+        let health = settled(&service);
+        health.failed_pairing.map(|error| error.category())
+    };
+    let grant = player(&service);
+    let blocker = fixture.path.join("controllers.json.tmp");
+    fs::create_dir(&blocker).unwrap();
+    assert_eq!(status(&redeem_grant(&service, &grant, 1)), 503);
+    fs::remove_dir(&blocker).unwrap();
+    assert_eq!(failure(), Some("pairing_save_failed"));
+    pair(&service, &grant);
+    assert_eq!(settled(&service), HEALTHY);
+
+    for _ in 1..32 {
+        pair(&service, &player(&service));
+        settled(&service);
+    }
+    let one_more = player(&service);
+    assert_eq!(status(&redeem_grant(&service, &one_more, 1)), 429);
+    assert_eq!(failure(), Some("pairing_no_place"));
+    let revoked = revoke(&service, &fixture, grant.id);
+    assert_eq!(revoked, (true, RevocationSave::Saved));
+    pair(&service, &one_more);
+    assert_eq!(failure(), None);
+}
+
+#[test]
+fn the_owner_sees_that_the_clock_stops_pairings() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    // As if the clock had been 24 days ahead until now.
+    // Sampled under the lock, or the service might read a later time first.
+    let mut authority = service.state.authority().unwrap();
+    let mut ahead = ClockSample::now().unwrap();
+    ahead.unix_seconds += 24 * 24 * 60 * 60;
+    authority.maintain(ahead).unwrap();
+    drop(authority);
+    assert!(service.pairing_health().unwrap().clock_behind);
+    let grant = player(&service);
+    assert_eq!(status(&redeem_grant(&service, &grant, 1)), 503);
+    let failed = settled(&service).failed_pairing;
+    assert_eq!(failed, Some(RedeemError::ClockBehind));
+}
+
+#[test]
+fn the_owner_sees_that_only_a_restart_helps() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    pair(&service, &grant);
+    settled(&service);
+    panic_holding(|| pairings(&service).store.hold_disk());
+    assert!(service.pairing_health().unwrap().restart_needed);
+    let (found, save) = revoke(&service, &fixture, grant.id);
+    assert!(found && matches!(save, RevocationSave::NotSaved(Some(_))));
+    let health = settled(&service);
+    assert!(health.restart_needed && health.unsaved_removal);
+    let error = service.shutdown().unwrap_err();
+    assert!(!parts(&error).directory_in_use);
+    // The restart brings the controller back. The owner can revoke it again.
+    let service = fixture.start().unwrap();
+    assert_eq!(service.pairing_health().unwrap(), HEALTHY);
+    let revoked = revoke(&service, &fixture, grant.id);
+    assert_eq!(revoked, (true, RevocationSave::Saved));
+}

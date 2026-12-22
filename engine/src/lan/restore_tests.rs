@@ -717,10 +717,7 @@ fn the_stored_limit_keeps_the_grant_and_expiry_makes_room() {
     player.advance(CREDENTIAL_SECS - DAY - 1);
     let grant = player.issue(Permission::Control);
     let saves = disk.saves();
-    assert_eq!(
-        player.redeem(&grant, 1).err(),
-        Some(RedeemError::Pairing(PairingError::Capacity))
-    );
+    assert_eq!(player.redeem(&grant, 1).err(), Some(RedeemError::NoPlace));
     assert_eq!(disk.saves(), saves);
     player.advance(1);
     player.redeem(&grant, 1).unwrap();

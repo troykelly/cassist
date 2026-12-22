@@ -26,7 +26,8 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 pub use library::{LibraryAccount, LibraryAdapter, LibraryCatalog};
 #[cfg(target_os = "linux")]
 pub use pairing::{
-    PairingRevocation, PairingShutdownError, PairingStartError, RevocationSave, ShutdownSaveError,
+    PairingHealth, PairingRevocation, PairingShutdownError, PairingStartError, RevocationSave,
+    ShutdownSaveError,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Serialize;
