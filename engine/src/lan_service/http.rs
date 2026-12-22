@@ -524,7 +524,12 @@ pub(super) async fn serve<'a, S: Connection>(
                 let probed = handshake.local_player_offered() && stream.keep_alive().is_ok();
                 let admission = admission.with_local_player(probed);
                 handshake
-                    .accept(stream, watch, commands, admission.detail)
+                    .accept(
+                        stream,
+                        admission.watch,
+                        admission.commands,
+                        admission.detail,
+                    )
                     .await?;
                 Ok(Some(admission))
             }

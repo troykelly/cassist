@@ -658,3 +658,88 @@ fn a_connection_that_cannot_be_probed_upgrades_without_the_player() {
         assert!(!response.contains("Cassist-"));
     });
 }
+
+#[test]
+fn a_player_offer_turns_on_keepalive_below_tls() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let leaf = certificate.cert.der().clone();
+    let key = PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()).into();
+    let origin = format!("https://{address}");
+    let (identity, tls) = Identity::configure(address, &origin, leaf.clone(), &key).unwrap();
+    let service =
+        LocalService::start_configured(listener, identity, tls.clone(), None, None, None).unwrap();
+    let (_, pair) = pair_with(&service, 63, AccessList::for_local_player());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(leaf).unwrap();
+    let client = rustls::ClientConfig::builder_with_provider(tls_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // Accepted here and not by the service, to look at the socket itself.
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        for (offer, expected) in [("Cassist-Local-Player: 1\r\n", Some(true)), ("", None)] {
+            let socket = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (accepted, _) = listener.accept().await.unwrap();
+            let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+            let (client, server) =
+                tokio::join!(connector.connect(name, socket), tls.accept(accepted));
+            let (mut client, mut server) = (client.unwrap(), server.unwrap());
+            assert_eq!(keepalive::configured(server.get_ref().0), None);
+            let request = upgrade_request(&service, &pair, offer);
+            client.write_all(request.as_bytes()).await.unwrap();
+            client.flush().await.unwrap();
+            let admission = http::serve(&mut server, &service.state).await.unwrap();
+            assert_eq!(admission.unwrap().local_player, expected.is_some());
+            assert_eq!(keepalive::configured(server.get_ref().0), expected);
+        }
+    });
+}
+
+#[test]
+fn a_socket_protects_the_identifiers_of_its_controller_until_it_closes() {
+    let service = service();
+    let state = &service.state;
+    let identifiers = state.app.identifiers();
+    let pairs = [64, 65, 66, 67, 68]
+        .map(|nonce| pair_with(&service, nonce, AccessList::for_local_player()).1);
+    let issue = |n: usize| {
+        let item = player::Entry::new("synthetic", None);
+        let (issued, _discarded) = identifiers.issue(pairs[n].controller_id, FIRST, vec![item]);
+        issued.unwrap()[0]
+    };
+    // This also makes the controller the last one used.
+    let known = |n: usize, id| {
+        identifiers
+            .resolve(pairs[n].controller_id, FIRST, id)
+            .is_some()
+    };
+    let ids = [0, 1, 2, 3].map(issue);
+    let bearer = Secret::parse(pairs[0].access_token.expose()).unwrap();
+    let socket = ws::Admission::new(state, bearer, false, false, false).unwrap();
+
+    // The first is the longest unused, but connected. So the second has to go.
+    let fifth = issue(4);
+    assert!(known(0, ids[0]));
+    assert!(!known(1, ids[1]));
+
+    drop(socket);
+    assert!(known(2, ids[2]) && known(3, ids[3]) && known(4, fifth));
+    issue(1);
+    assert!(!known(0, ids[0]));
+    assert!(known(2, ids[2]));
+}

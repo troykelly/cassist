@@ -284,8 +284,8 @@ pub(super) struct Admission<'a> {
     deadline: Instant,
     wake: std::sync::Arc<Revocation>,
     connection_id: [u8; 16],
-    watch: bool,
-    commands: bool,
+    pub(super) watch: bool,
+    pub(super) commands: bool,
     pub(super) detail: bool,
     local_wave: bool,
     /// The client offered the player extension and the kernel probes this
@@ -355,8 +355,9 @@ impl<'a> Admission<'a> {
             deadline,
             wake,
             connection_id: nonce,
-            watch,
-            commands,
+            // An echo would tell a player controller that sessions exist.
+            watch: watch && !only_player,
+            commands: commands && !only_player,
             detail,
             local_wave: false,
             local_player: false,
