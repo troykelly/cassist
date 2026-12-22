@@ -565,13 +565,23 @@ class ConnectionTest(RuntimeCase):
         save.assert_not_called()
 
     async def test_loading_that_never_ends_is_cut_off_after_a_while(self):
-        self.forward.side_effect = AsyncMock(side_effect=asyncio.Event().wait)
+        cut_off = []
+
+        async def load(*_):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cut_off.append(True)
+                raise
+
+        self.forward.side_effect = load
         self.entry = await self.add_entry()
-        with patch.object(runtime, "STOP_SECONDS", 0), self.assertLogs(level="ERROR"):
+        with patch.object(runtime, "STOP_SECONDS", 0.01), self.assertLogs(level="ERROR"):
             setup = asyncio.create_task(self.set_up(self.entry))
             await self.until(lambda: self.forward.called)
             setup.cancel()
-            await asyncio.wait([setup])
+            done, _ = await asyncio.wait([setup], timeout=5)
+        self.assertEqual((len(done), cut_off), (1, [True]))
         self.assertTrue(setup.cancelled())
         self.assertEqual((self.links, self.time.timers), (0, []))
         self.assertEqual(await self.flags(), (True, True))
