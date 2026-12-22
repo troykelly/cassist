@@ -9,9 +9,10 @@ a player that can be paired. This page describes what it does once both exist.
 Install it only from a published release, or earlier if the owner of this project has
 explicitly allowed it for your Home Assistant.
 
-**Do not try the commands `player pair`, `player paired` and `player unpair` yet.** Today's
-player does not have them; they come with the version that can be paired. `player stop`
-exists today.
+**Pairing needs a player version that supports network control, with network control
+switched on.** If `cassist-engine player pair` gives no code, check first that the player
+is running and that you are the user who runs it. If so, the player is probably too old,
+or network control is off.
 
 ## Pair your player
 
