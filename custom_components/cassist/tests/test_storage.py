@@ -179,13 +179,22 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(CodeUsed):
                 await file.begin_attempt(None, "mark")
         await self.file.end_attempt(attempt)
-        with self.assertRaises(CodeUsed):
-            await self.file.begin_attempt(None, "mark")
         self.assertEqual(self.disk()["attempts"], {})
+        for file in (self.file, self.restarted()):
+            with self.assertRaises(CodeUsed):
+                await file.begin_attempt(None, "mark")
+
+    async def test_used_codes_are_forgotten_after_a_day(self):
+        with patch.object(storage, "time") as clock:
+            for now, mark in ((1_000_000, "old"), (1_000_000 + 86401, "new")):
+                clock.time.return_value = now
+                await self.file.end_attempt(await self.file.begin_attempt(None, mark))
+        self.assertEqual(self.disk()["sent"].keys(), {"new"})
 
     async def test_unsent_code_can_be_used_again(self):
         attempt = await self.file.begin_attempt(None, "mark")
         await self.file.end_attempt(attempt, unsent=True)
+        self.assertEqual(self.disk()["sent"], {})
         await self.file.begin_attempt(None, "mark")
 
     async def test_same_code_in_two_windows(self):
@@ -214,7 +223,7 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
         await self.file.tidy(used)  # the entry has moved to the new token by now
         self.assertEqual(self.disk()["pairings"].keys(), {old, new})
         await self.file.tidy({new})
-        self.assertEqual(self.disk(), {"pairings": {new: self.disk()["pairings"][new]}, "attempts": {}})
+        self.assertEqual(self.disk(), {"pairings": {new: self.disk()["pairings"][new]}, "attempts": {}, "sent": {}})
 
     async def test_tidy_waits_for_a_save_under_way(self):
         attempt = await self.file.begin_attempt(None)
@@ -250,7 +259,7 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
         attempt = await self.file.begin_attempt(None)
         handle = await self.file.save(credentials(), attempt=attempt)
         await self.file.delete(handle)
-        self.assertEqual(self.disk(), {"pairings": {}, "attempts": {}})
+        self.assertEqual(self.disk(), {"pairings": {}, "attempts": {}, "sent": {}})
 
     async def test_changes_at_once_do_not_overwrite_each_other(self):
         handles = await asyncio.gather(*(self.file.save(credentials()) for _ in range(5)))
@@ -270,7 +279,8 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_foreign_shape_is_refused(self):
         self.path.parent.mkdir(exist_ok=True)
-        for data in ([], {"pairings": {}}, {"pairings": {}, "attempts": {"a": 1}}):
+        for data in ([], {"pairings": {}}, {"pairings": {}, "attempts": {}},
+                     {"pairings": {}, "attempts": {"a": 1}, "sent": {}}, {"pairings": {}, "attempts": {}, "sent": {"a": "b"}}):
             with self.subTest(data=data):
                 self.path.write_text(json.dumps({
                     "version": 1, "minor_version": 1, "key": storage._KEY, "data": data,

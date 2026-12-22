@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -21,6 +22,9 @@ from . import client
 
 _KEY = "cassist.pairings"
 _VERSION = 1
+# The engine forgets an unused code after 5 minutes. A day also covers a clock
+# that was corrected in between.
+_SENT_SECONDS = 86400
 
 
 class StorageFailed(Exception):
@@ -155,7 +159,7 @@ class PairingFile:
         def change(data: dict[str, Any]) -> bool:
             nonlocal marked
             if mark is not None:
-                if mark in self._sent or any(
+                if mark in self._sent or mark in data["sent"] or any(
                     other.get("mark") == mark for other in data["attempts"].values()
                 ):
                     raise CodeUsed
@@ -191,6 +195,7 @@ class PairingFile:
             mark = self._forget(data, attempt)
             if unsent:
                 self._sent.discard(mark)
+                data["sent"].pop(mark, None)
             return True
 
         self._open.pop(attempt, None)
@@ -240,11 +245,15 @@ class PairingFile:
         await self._change(change, may_wait=True)
 
     def _forget(self, data: dict[str, Any], attempt: str) -> str | None:
-        """Drop an attempt, but remember in memory that its code was sent."""
+        """Drop an attempt, but remember that its code was sent."""
         self._open.pop(attempt, None)
         mark = data["attempts"].pop(attempt).get("mark")
         if mark is not None:
-            self._sent.add(mark)
+            now = int(time.time())
+            for old in [old for old, sent in data["sent"].items() if abs(now - sent) > _SENT_SECONDS]:
+                del data["sent"][old]
+            data["sent"][mark] = now
+            self._sent.add(mark)  # also if the write fails
         return mark
 
     # The file
@@ -259,12 +268,14 @@ class PairingFile:
         except Exception:  # noqa: BLE001 - no detail of this file may escape
             raise StorageFailed from None
         if data is None:
-            return {"pairings": {}, "attempts": {}}
+            return {"pairings": {}, "attempts": {}, "sent": {}}
         if (
             not isinstance(data, dict)
             or not isinstance(data.get("pairings"), dict)
             or not isinstance(data.get("attempts"), dict)
+            or not isinstance(data.get("sent"), dict)
             or not all(isinstance(record, dict) for record in data["attempts"].values())
+            or not all(type(sent) is int for sent in data["sent"].values())
         ):
             raise StorageFailed
         return data

@@ -200,7 +200,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
 
     def assert_clean(self):
         self.issues.leftover.assert_not_called()
-        self.assertEqual(self.disk(), {"pairings": {}, "attempts": {}})
+        self.assertEqual((self.disk()["pairings"], self.disk()["attempts"]), ({}, {}))
 
     # Adding
 
