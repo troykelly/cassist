@@ -144,6 +144,12 @@ class PairingFile:
             data = await self._read(self._store)
         return _pairing(data["pairings"], handle)
 
+    async def has(self, handle: str) -> bool:
+        """Whether there is a record, usable or not: it can still hold a token."""
+        async with self._lock:
+            data = await self._read(self._store)
+        return handle in data["pairings"]
+
     async def set_flags(
         self,
         handle: str,

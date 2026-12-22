@@ -94,6 +94,20 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
             ):
                 self.assertIsNone(await self.restarted().pairing(handle))
 
+    async def test_damaged_record_is_still_there(self):
+        handle = await self.file.save(credentials())
+        self.assertTrue(await self.file.has(handle))
+        self.assertFalse(await self.file.has("missing"))
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        for damaged in ({**data["data"]["pairings"][handle], "expires": None}, {"token": TOKEN}, TOKEN, None):
+            data["data"]["pairings"][handle] = damaged
+            self.path.write_text(json.dumps(data), encoding="utf-8")
+            with self.subTest(kind=type(damaged).__name__):
+                self.assertIsNone(await self.restarted().pairing(handle))
+                self.assertTrue(await self.restarted().has(handle))
+        with patch("homeassistant.util.json.load_json", side_effect=OSError), self.assertRaises(StorageFailed):
+            await self.restarted().has(handle)
+
     async def test_failed_write_is_noticed_and_leaves_the_old_file(self):
         first = await self.file.save(credentials())
         before = self.path.read_bytes()
