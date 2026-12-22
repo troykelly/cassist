@@ -170,6 +170,15 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         others = {one.data[CONF_PAIRING] for one in hass.config_entries.async_entries(DOMAIN)}
         await self.file.remove(entry.data[CONF_PAIRING], others)
 
+    async def core_saves(self):
+        """Do now what Core does within about a second."""
+        entries = self.hass.config_entries
+        await entries._store.async_save(entries._data_to_save())
+
+    async def tidy(self, used):
+        await self.core_saves()
+        await self.file.tidy(used)
+
     # Steps
 
     async def start(self, entry=None, source=SOURCE_RECONFIGURE):
@@ -225,7 +234,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
 
     def assert_leftover(self, name=None):
         """A repair, the mark in the file, and no token."""
-        (attempt,) = self.disk()["attempts"]
+        (attempt,) = (one for one, record in self.disk()["attempts"].items() if record["handle"] is None)
         self.issues.leftover.assert_called_once_with(self.hass, attempt, name)
 
     def assert_clean(self):
@@ -533,6 +542,43 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         self.issues.leftover.assert_not_called()
         self.assertIsNotNone(self.setups[-1][1])
 
+    async def test_browser_disconnects_while_core_sets_up_the_entry(self):
+        """If Core never saves the entry, its loss is not silent."""
+        self.delay = 3600
+        flow = await self.start()
+        await self.flows.async_configure(flow["flow_id"], {
+            "address": self.engine.origin, "code": self.engine.code(),
+        })
+        await self.hass.async_block_till_done()
+        entries = self.hass.config_entries
+        with patch.object(entries, "_async_schedule_save"):
+            request = asyncio.create_task(self.flows.async_configure(flow["flow_id"]))
+            async with asyncio.timeout(2):
+                while not entries.async_entries(DOMAIN):
+                    await asyncio.sleep(0)
+                await asyncio.sleep(0.01)
+            request.cancel()
+            with self.assertRaises(asyncio.CancelledError), self.assertLogs(level="ERROR"):
+                await request
+            (entry,) = entries.async_entries(DOMAIN)
+            self.assertIs(entry.state, ConfigEntryState.SETUP_ERROR)
+            self.delay = 0
+            self.assertTrue(await entries.async_reload(entry.entry_id))
+        handle = entry.data[CONF_PAIRING]
+        await self.file.tidy({handle})  # as after a live minute
+        self.assertEqual(await self.file.leftovers({handle}), [])
+        # A crash: another Core on the same files.
+        again = HomeAssistant(self.hass.config.config_dir)
+        self.addAsyncCleanup(again.async_stop, force=True)
+        loader.async_setup(again)
+        again.config_entries = ConfigEntries(again, {})
+        await again.config_entries.async_initialize()
+        self.assertEqual(again.config_entries.async_entries(DOMAIN), [])
+        (left,) = await PairingFile.get(again).leftovers(set())
+        self.assertIsNone(left.name)
+        await PairingFile.get(again).end_attempt(left.attempt)
+        self.assertEqual((self.disk()["pairings"], self.disk()["attempts"]), ({}, {}))
+
     # Closing the window
 
     async def test_close_the_form(self):
@@ -627,7 +673,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.setups[1][2], 0)
         # The old token goes once the entry is surely saved.
         self.assertEqual(self.disk()["pairings"].keys(), {old, new})
-        await self.file.tidy({new})
+        await self.tidy({new})
         self.assertEqual(self.disk()["pairings"].keys(), {new})
         self.assertEqual(self.disk()["attempts"], {})
         self.issues.leftover.assert_not_called()
@@ -648,7 +694,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.flows.async_progress(), [])
         self.issues.leftover.assert_called_once()  # only one of the two had paired
         self.assertNotIn(unused["flow_id"], self.flows._progress)
-        await self.file.tidy({entry.data[CONF_PAIRING]})
+        await self.tidy({entry.data[CONF_PAIRING]})
         self.assertEqual(self.disk()["pairings"].keys(), {entry.data[CONF_PAIRING]})
         self.assertEqual(len(self.disk()["attempts"]), 1)  # of the closed window
 
@@ -747,8 +793,8 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         await self.hass.async_block_till_done()
         new = entry.data[CONF_PAIRING]
         self.assertFalse((await self.file.pairing(new)).settled)
-        self.assertNotIn(attempt, self.disk()["attempts"])
-        await self.file.tidy({new})
+        self.assertEqual(await PairingFile(self.hass).leftovers({new}), [])
+        await self.tidy({new})
         self.assertEqual((self.disk()["pairings"].keys(), self.disk()["attempts"]), ({new}, {}))
 
     async def test_last_write_fails(self):
