@@ -32,6 +32,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "local_player/network.rs"]
+mod network;
+
 const LIMIT: Duration = Duration::from_secs(20);
 const DEVICE: &str = "stub-device";
 /// 100 minutes at 48 kHz: ten minutes even at the stub output's speed.
