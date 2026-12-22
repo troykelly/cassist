@@ -14,7 +14,7 @@ mod server;
 use std::{
     borrow::Cow,
     ffi::{OsStr, OsString},
-    io,
+    io::{self, Write},
     net::{IpAddr, SocketAddr},
     path::PathBuf,
 };
@@ -38,7 +38,8 @@ fn dispatch(mut args: impl Iterator<Item = OsString>) -> Result<(), Cow<'static,
         let options = serve_options(args)?;
         if options.lan.is_some() {
             // Playback goes on without it. The owner must not believe it is on.
-            eprintln!("lan_unavailable");
+            // Nor may a full disk or a closed pipe behind this stop playback.
+            let _ = writeln!(io::stderr(), "lan_unavailable");
         }
         server::run(options)?;
         return Ok(());
