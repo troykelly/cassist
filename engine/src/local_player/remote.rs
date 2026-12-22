@@ -12,7 +12,7 @@ use super::{
     server::{lock_player, Shared},
 };
 use std::{fmt, sync::Arc, time::Instant};
-use tokio::{runtime::Handle, sync::OwnedSemaphorePermit};
+use tokio::sync::OwnedSemaphorePermit;
 
 /// The one player of this process. Clones share it. None of them keeps the
 /// player alive, so shutdown need not wait for them. Its futures can be awaited
@@ -20,9 +20,6 @@ use tokio::{runtime::Handle, sync::OwnedSemaphorePermit};
 #[derive(Clone)]
 pub(crate) struct RemotePlayer {
     shared: Arc<Shared>,
-    /// Storage calls start here, not where they are awaited. Dropping a runtime
-    /// waits for them, and one that hangs would hold up its shutdown.
-    storage: Handle,
 }
 
 /// The player is shutting down, or its thread has ended. It does not come back
@@ -31,10 +28,8 @@ pub(crate) struct RemotePlayer {
 pub(crate) struct Gone;
 
 impl RemotePlayer {
-    /// Takes the player's own runtime, which must end without waiting for calls
-    /// that still run, as `shutdown_background` does.
-    pub(super) fn new(shared: Arc<Shared>, storage: Handle) -> Self {
-        Self { shared, storage }
+    pub(super) fn new(shared: Arc<Shared>) -> Self {
+        Self { shared }
     }
 
     /// All of it from one step. Only a short lock.
@@ -198,15 +193,13 @@ impl RemotePlayer {
         if self.is_gone() {
             return Err(LibraryError::Gone);
         }
-        let call = self
+        let answered = self
             .shared
-            .call_storage(&self.storage, move |shared, slot| read(shared, slot, held))
+            .call_storage(move |shared, slot| read(shared, slot, held))
             .ok_or(LibraryError::Busy)?;
-        match call.await {
-            Ok(Some(answer)) => answer.map_err(LibraryError::from_name),
-            // It never ran, because the player's runtime has ended.
-            Err(error) if error.is_cancelled() => Err(LibraryError::Gone),
-            Ok(None) | Err(_) => Err(LibraryError::Io),
+        match answered.await {
+            Ok(answer) => answer.map_err(LibraryError::from_name),
+            Err(_) => Err(LibraryError::Io),
         }
     }
 }
@@ -617,10 +610,7 @@ impl LibraryError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_player::{
-        server::{IMPOSSIBLE_STACK, NO_THREADS},
-        Scratch,
-    };
+    use crate::local_player::{server::NO_THREADS, Scratch};
     use nix::{sys::stat::Mode, unistd::mkfifo};
     use std::{
         fs,
@@ -645,12 +635,12 @@ mod tests {
         ///
         /// Not to be called inside a runtime: finding the current user makes and
         /// drops one, which Tokio refuses there.
-        fn new(storage: Handle) -> Self {
+        fn new() -> Self {
             let scratch = Scratch::new();
             let library = scratch.0.join("library");
             fs::create_dir(&library).unwrap();
             Self {
-                remote: RemotePlayer::new(Shared::idle(&library), storage),
+                remote: RemotePlayer::new(Shared::idle(&library)),
                 library,
                 _scratch: scratch,
             }
@@ -713,10 +703,8 @@ mod tests {
 
     /// The rig is made first, outside the runtime that the test runs in.
     fn run<T: Future<Output = ()>>(test: impl FnOnce(Rig) -> T) {
-        let runtime = runtime();
-        let rig = Rig::new(runtime.handle().clone());
-        let test = test(rig);
-        runtime.block_on(async { timeout(LIMIT, test).await.unwrap() });
+        let test = test(Rig::new());
+        runtime().block_on(async { timeout(LIMIT, test).await.unwrap() });
     }
 
     async fn until(what: &str, ready: impl Fn() -> bool) {
@@ -1010,7 +998,40 @@ mod tests {
         });
     }
 
-    /// As on the network side, whose runtime waits for its own calls to end.
+    /// Shutdown neither waits for storage nor is undone by its late answer.
+    #[test]
+    fn a_hung_call_does_not_hold_up_the_end_of_the_player() {
+        run(|rig| async move {
+            rig.file("1.flac");
+            let root = Entry::root();
+            let track = rig.entry(&root, "1").await;
+            let held = Arc::new(());
+            let hang = rig.remote.shared.library.hang.write().await;
+            let short = Duration::from_millis(20);
+            let browse = rig.remote.browse(&root, Arc::clone(&held));
+            assert!(timeout(short, browse).await.is_err());
+            let prepare = rig.remote.prepare(&track, Arc::clone(&held));
+            assert!(timeout(short, prepare).await.is_err());
+
+            let player = lock_player(&rig.remote.shared).take();
+            let (ended, has_ended) = mpsc::channel();
+            std::thread::spawn(move || {
+                drop(player);
+                let _ = ended.send(());
+            });
+            assert_eq!(has_ended.recv_timeout(LIMIT / 2), Ok(()));
+            assert_eq!((Arc::strong_count(&held), rig.free_slots()), (3, 2));
+            drop(hang);
+            until("still counted", || {
+                (Arc::strong_count(&held), rig.free_slots()) == (1, 4)
+            })
+            .await;
+            assert_eq!(rig.remote.snapshot().err(), Some(Gone));
+            until("still open", || rig.count_open("1.flac") == 0).await;
+        });
+    }
+
+    /// As on the network side, which drops its runtime at shutdown.
     #[test]
     fn a_hung_call_does_not_hold_up_the_runtime_that_awaited_it() {
         run(|rig| async move {
@@ -1050,23 +1071,6 @@ mod tests {
                 waiting.join().unwrap();
             }
         });
-    }
-
-    #[test]
-    fn without_its_runtime_the_player_is_gone() {
-        let ended = runtime();
-        let rig = Rig::new(ended.handle().clone());
-        ended.shutdown_background();
-        rig.file("1.flac");
-        let held = Arc::new(());
-        runtime().block_on(async {
-            let root = Entry::root();
-            let browsed = rig.remote.browse(&root, Arc::clone(&held)).await.err();
-            assert_eq!(browsed, Some(LibraryError::Gone));
-            let prepared = rig.remote.prepare(&root, Arc::clone(&held)).await.err();
-            assert_eq!(prepared, Some(LibraryError::Gone));
-        });
-        assert_eq!((Arc::strong_count(&held), rig.free_slots()), (1, 4));
     }
 
     #[test]
@@ -1169,7 +1173,7 @@ mod tests {
             for (threads, refused) in [(true, false), (true, true), (false, false), (false, true)] {
                 let prepared = rig.remote.prepare(&track, ()).await.unwrap();
                 let before = rig.free_slots();
-                let hang = rig.remote.shared.library.hang.write().await;
+                let hang = rig.remote.shared.hang_closing.write().await;
                 NO_THREADS.set(!threads);
                 if refused {
                     let busy = rig.hold();
@@ -1218,26 +1222,113 @@ mod tests {
         });
     }
 
+    /// One call hangs already, which must not matter to those after it.
     #[test]
     fn without_a_thread_for_storage_nothing_is_kept() {
-        let storage = tokio::runtime::Builder::new_current_thread()
-            .thread_stack_size(IMPOSSIBLE_STACK)
-            .build()
-            .unwrap();
-        let rig = Rig::new(storage.handle().clone());
-        let held = Arc::new(());
-        runtime().block_on(async {
+        run(|rig| async move {
             let root = Entry::root();
-            // More often than there are slots. Tokio prints a panic each time.
+            let hang = rig.remote.shared.library.hang.write().await;
+            let hung = rig.remote.browse(&root, ());
+            assert!(timeout(Duration::from_millis(20), hung).await.is_err());
+            assert_eq!(rig.free_slots(), 3);
+            let held = Arc::new(());
+            NO_THREADS.set(true);
+            // More often than there are slots.
             for _ in 0..3 {
                 let browsed = rig.remote.browse(&root, Arc::clone(&held)).await.err();
                 assert_eq!(browsed, Some(LibraryError::Busy));
                 let prepared = rig.remote.prepare(&root, Arc::clone(&held)).await.err();
                 assert_eq!(prepared, Some(LibraryError::Busy));
-                assert_eq!((Arc::strong_count(&held), rig.free_slots()), (1, 4));
+                assert_eq!((Arc::strong_count(&held), rig.free_slots()), (1, 3));
             }
+            NO_THREADS.set(false);
+            assert!(rig.remote.snapshot().is_ok());
+            drop(hang);
+            // Threads can be had again, so everything works as before.
+            assert!(rig.remote.browse(&root, Arc::clone(&held)).await.is_ok());
+            until("still counted", || {
+                (Arc::strong_count(&held), rig.free_slots()) == (1, 4)
+            })
+            .await;
         });
-        assert!(rig.remote.snapshot().is_ok());
+    }
+
+    #[test]
+    fn files_left_open_that_hang_cost_one_call() {
+        run(|rig| async move {
+            rig.file("1.flac");
+            let root = Entry::root();
+            let track = rig.entry(&root, "1").await;
+            let mut prepared = Vec::new();
+            for _ in 0..4 {
+                prepared.push(rig.remote.prepare(&track, ()).await.unwrap());
+            }
+            NO_THREADS.set(true);
+            drop(prepared);
+            NO_THREADS.set(false);
+            let shared = &rig.remote.shared;
+            assert_eq!((shared.count_left_open(), rig.free_slots()), (4, 4));
+
+            let hang = shared.hang_closing.write().await;
+            let closes = rig.remote.browse(&root, ());
+            assert!(timeout(Duration::from_millis(20), closes).await.is_err());
+            until("not begun", || shared.count_left_open() == 3).await;
+            // More often than there are slots, and none of them is lost.
+            for _ in 0..5 {
+                rig.browse(&root).await;
+                drop(rig.remote.prepare(&root, ()).await.unwrap());
+            }
+            until("still counted", || rig.free_slots() == 3).await;
+            assert_eq!(shared.count_left_open(), 3);
+            assert_eq!(rig.count_open("1.flac"), 4);
+            drop(hang);
+            until("still open", || {
+                (rig.count_open("1.flac"), rig.free_slots()) == (0, 4)
+            })
+            .await;
+            assert_eq!(shared.count_left_open(), 0);
+        });
+    }
+
+    /// While closing hangs, refused plays may go on finding no thread.
+    #[test]
+    fn files_left_open_are_limited() {
+        run(|rig| async move {
+            rig.file("1.flac");
+            let root = Entry::root();
+            let track = rig.entry(&root, "1").await;
+            let leave_open = async || {
+                let prepared = rig.remote.prepare(&track, ()).await.unwrap();
+                NO_THREADS.set(true);
+                drop(prepared);
+                NO_THREADS.set(false);
+            };
+            let shared = &rig.remote.shared;
+            leave_open().await;
+            let hang = shared.hang_closing.write().await;
+            let closes = rig.remote.browse(&root, ());
+            assert!(timeout(Duration::from_millis(20), closes).await.is_err());
+            until("not begun", || shared.count_left_open() == 0).await;
+            // Twelve give their slot back. The next ones keep it.
+            for (left_open, free) in
+                (1..=12)
+                    .map(|count| (count, 3))
+                    .chain([(13, 2), (14, 1), (15, 0)])
+            {
+                leave_open().await;
+                assert_eq!(
+                    (shared.count_left_open(), rig.free_slots()),
+                    (left_open, free)
+                );
+            }
+            let refused = rig.remote.prepare(&track, ()).await.err();
+            assert_eq!(refused, Some(LibraryError::Busy));
+            drop(hang);
+            until("still open", || {
+                (rig.count_open("1.flac"), rig.free_slots()) == (0, 4)
+            })
+            .await;
+        });
     }
 
     #[test]

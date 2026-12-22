@@ -15,7 +15,7 @@ mod server;
 use std::{
     borrow::Cow,
     ffi::{OsStr, OsString},
-    io,
+    io::{self, Write},
     net::{IpAddr, SocketAddr},
     path::PathBuf,
 };
@@ -46,7 +46,8 @@ fn dispatch(mut args: impl Iterator<Item = OsString>) -> Result<(), Cow<'static,
                 (LanListener::Systemd, Ok(None)) => "lan_listener_not_passed",
                 _ => "lan_unavailable",
             };
-            eprintln!("{reason}");
+            // Nor may a full disk or a closed pipe behind this stop playback.
+            let _ = writeln!(io::stderr(), "{reason}");
         }
         drop(passed);
         server::run(options)?;
