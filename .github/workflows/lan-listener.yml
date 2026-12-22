@@ -40,5 +40,15 @@ jobs:
           if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
+      # The service runs both. Only from Ubuntu's own packages: the runner also lists other sources.
+      # A failure ends the job, so the test never runs without them here.
+      - name: Install ffmpeg and aplay
+        run: |
+          sudo timeout --kill-after=10s 2m bash -euc '
+            export DEBIAN_FRONTEND=noninteractive
+            ubuntu="-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-"
+            apt-get $ubuntu -o APT::Update::Error-Mode=any update
+            apt-get $ubuntu install --yes --no-install-recommends ffmpeg alsa-utils'
+          test -x /usr/bin/ffmpeg && test -x /usr/bin/aplay
       - name: Test the passed listener
-        run: timeout --kill-after=10s 4m /usr/bin/python3 tools/private-install/lan-listener/test_listener.py Listener
+        run: timeout --kill-after=10s 3m /usr/bin/python3 tools/private-install/lan-listener/test_listener.py Listener
