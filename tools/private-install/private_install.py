@@ -55,12 +55,18 @@ SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 BUILD_ENV = {'HOME', 'PATH', 'LANG', 'TMPDIR', 'USER', 'LOGNAME', 'RUSTUP_HOME',
              'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy',
              'all_proxy', 'no_proxy', 'SSL_CERT_FILE', 'SSL_CERT_DIR'}
-# The service's protection, except the music folder's own line.
+# io_uring can open network connections that RestrictAddressFamilies does not see,
+# and @system-service allows it. Nothing here needs it.
+IO_URING = ('io_uring_setup', 'io_uring_enter', 'io_uring_register')
+# The service's protection, except the music folder's own line. The order matters:
+# the first SystemCallFilter line decides that only listed calls are allowed, and
+# the second takes some away. The other way round, everything else would be allowed.
 SANDBOX = ('NoNewPrivileges=yes', 'PrivateUsers=yes', 'ProtectSystem=strict', 'ReadWritePaths=/tmp',
            'LockPersonality=yes', 'RestrictSUIDSGID=yes', 'RestrictNamespaces=yes', 'RestrictAddressFamilies=AF_UNIX',
            'SystemCallArchitectures=native', 'SystemCallFilter=@system-service',
-           'SystemCallErrorNumber=EPERM')
-# Values that systemd must report as in force, whatever other files say.
+           'SystemCallFilter=~' + ' '.join(IO_URING), 'SystemCallErrorNumber=EPERM')
+# Values that systemd must report as in force, whatever other files say. in_place()
+# also checks SystemCallFilter, which systemd reports as a long list.
 RELIED_ON = {**{name: ('yes',) for name in ('NoNewPrivileges', 'PrivateUsers', 'LockPersonality', 'RestrictSUIDSGID',
                                             'RestrictNamespaces', 'RuntimeDirectoryPreserve')},
              'ProtectSystem': ('strict',), 'RestrictAddressFamilies': ('AF_UNIX',),
@@ -73,6 +79,12 @@ HARMLESS = {'Description', 'Documentation', 'StartLimitIntervalSec', 'StartLimit
             'MemoryLimit', 'TasksMax', 'LimitCORE', 'LimitNOFILE', 'SyslogIdentifier'}
 OLD_NAMES = {'ReadWriteDirectories': 'ReadWritePaths', 'ReadOnlyDirectories': 'ReadOnlyPaths'}
 CLEARING_REMOVES = {'ReadOnlyPaths', 'ExecStartPre', 'SystemCallFilter', 'SystemCallArchitectures'}
+# Groups that bring io_uring back when another file allows them again.
+WITH_IO_URING = {'@aio', '@system-service', '@known', *IO_URING}
+# Tries io_uring in the sandbox. Without a filter this harmless call fails with
+# EFAULT, so any other error means that it was blocked or does not exist.
+PROBE = ('import ctypes, errno, sys; call = ctypes.CDLL(None, use_errno=True).syscall; '
+         'sys.exit(75 if call(425, 1, None) >= 0 or ctypes.get_errno() == errno.EFAULT else 0)')
 # Runs in the service's own sandbox before every start. systemd can skip file
 # protection without an error when it lacks permission, so prove it is there.
 CHECK = '; '.join((
@@ -84,7 +96,11 @@ CHECK = '; '.join((
     '"$4" -version </dev/null >/dev/null 2>&1 || exit 73',
     '"$5" --version </dev/null >/dev/null 2>&1 || exit 74'))
 WEAK = ('systemd could not apply the protections this service needs (exit {}). This account may not be allowed to '
-        'create user namespaces, for example because of AppArmor on Ubuntu. The protections were not weakened')
+        'create user namespaces, for example because of AppArmor on Ubuntu 24.04 and 26.04. The protections were not '
+        'weakened')
+CHOICES = ('The install is not possible on this machine as it is. The owner can choose a machine that allows it, such '
+           'as one with Debian or Raspberry Pi OS, or have an administrator allow user namespaces here, which this '
+           'tool never does. See "Where the install is not possible" in docs/private-install.md')
 CHECK_FAILURES = {
     **dict.fromkeys((70, 71, 217, 226, 227, 228, 230, 232), WEAK),
     72: 'the music folder or its drive is not there',
@@ -161,6 +177,15 @@ def quote(value, specifiers=True):
 def unit_header(root):
     """Names the install folder that owns the unit, so no other one can claim it."""
     return f'{UNIT_HEADER}# Install folder: {json.dumps(str(root))}\n'
+
+
+def in_place(name, value):
+    """Whether the value that systemd reports keeps the protection; None if it reports none."""
+    if not value:
+        return None
+    if name == 'SystemCallFilter':  # '~' starts a list of what is denied, with everything else allowed.
+        return not value.startswith('~') and not set(IO_URING) & set(value.split())
+    return value in RELIED_ON[name]
 
 
 def check_words(root, entry):
@@ -318,6 +343,7 @@ class Installer:
     status_seconds = 20.0  # The player's own client gives up after 18.
     build_seconds = 6 * 3600
     machine_id = Path('/etc/machine-id')
+    userns_limit = Path('/proc/sys/kernel/apparmor_restrict_unprivileged_userns')
     mountinfo = Path('/proc/self/mountinfo')
     cgroups = Path('/sys/fs/cgroup')
     meminfo = Path('/proc/meminfo')
@@ -637,6 +663,8 @@ class Installer:
         advice = ('docs/releases.md allows deployment only through a GitHub Release. The owner must grant an '
                   f'exception, recorded in {EXCEPTION_FILE} and merged to main after review. '
                   f'This machine is {key}.')
+        if self.userns_note():  # Say so before the owner decides anything.
+            advice += f' {self.userns_note()}Unless it allows them for systemd, the install will be refused. {CHOICES}.'
         copies = [self.git('show', f'{commit}:{EXCEPTION_FILE}') for commit in ('refs/remotes/origin/main', commit)]
         if any(code != 0 for code, _, _ in copies):
             raise Refused(f'No owner exception is recorded on both main and this commit. {advice}')
@@ -783,10 +811,13 @@ class Installer:
         if not paths:
             return '', ''
         text = f'Other files change this service: {shown(" ".join(paths))}. '
-        code, out, _ = self.systemctl('show', *(word for name in RELIED_ON for word in ('-p', name)), UNIT, '--all',
+        relied_on = (*RELIED_ON, 'SystemCallFilter')
+        code, out, _ = self.systemctl('show', *(word for name in relied_on for word in ('-p', name)), UNIT, '--all',
                                       timeout=10)
         in_force = dict(line.split('=', 1) for line in out.splitlines() if '=' in line) if code == 0 else {}
-        removed = {name for name in RELIED_ON if in_force.get(name) and in_force[name] not in RELIED_ON[name]}
+        removed = {name for name in relied_on if in_place(name, in_force.get(name)) is False}
+        if any('io_uring' in line for line in self.missing_protection()):
+            removed.discard('SystemCallFilter')  # Our own older service file allows it; status says so.
         unsure = set()
         try:
             library = self.load(any_unit=True)['active']['library']
@@ -820,9 +851,11 @@ class Installer:
         if section != '[Service]':
             return 'unsure'
         if name in RELIED_ON:  # drop_ins() already compared what is in force.
-            return '' if in_force.get(name) in RELIED_ON[name] else 'unsure'
+            return '' if in_place(name, in_force.get(name)) else 'unsure'
         if name in CLEARING_REMOVES and not value or name == 'ExecStart' and re.match(r'[-@:!|]*\+', value):
             return 'removed'
+        if name == 'SystemCallFilter' and not value.startswith('~') and WITH_IO_URING & set(value.split()):
+            return 'unsure' if in_place(name, in_force.get(name)) else 'removed'  # Unless a later line denies it.
         if (name == 'ReadOnlyPaths' or name == 'SystemCallFilter' and value.startswith('~')
                 or (name, value) == ('SystemCallArchitectures', 'native')):
             return ''
@@ -1110,18 +1143,41 @@ class Installer:
         return text
 
     def rehearse(self, entry):
-        """Before a long build, run the service's own check in a short-lived service with the same protection."""
+        """Before any change, run the service's own check in short-lived services with the same protection."""
         self.step('check protection')
-        lines = (*SANDBOX, 'ReadOnlyPaths=' + quote('-' + entry['library'], specifiers=False), 'RuntimeMaxSec=60')
-        words = [word.replace('$', '$$') for word in ('/bin/sh', '-c', *check_words(self.root, entry))]
-        code, _, err = self.run(['systemd-run', '--user', '--wait', '--collect', '--quiet',
-                                 *(word for line in lines for word in ('-p', line)), '--', *words], 90)
+        # The install folder may not exist yet. Its nearest folder must be read-only too.
+        place = next(path for path in (self.root, *self.root.parents) if path.is_dir())
+        code, err = self.sandboxed(entry, '/bin/sh', '-c', *check_words(place, entry))
         if code in CHECK_FAILURES:
-            raise Refused(f'The player could not run as a service here, so it was not built: '
-                          f'{CHECK_FAILURES[code].format(code)}.')
+            raise Refused(f'The player could not run as a service here, so nothing was changed: {self.explain(code)}.')
+        if code == 0:
+            code, err = self.sandboxed(entry, sys.executable, '-I', '-S', '-c', PROBE)
+            if code == 75:
+                raise Refused('systemd did not block io_uring for the service, so the player and ffmpeg could reach '
+                              'the network. Nothing was changed.')
         if code != 0:
-            self.say(f'The service could not be tested before the build ({shown(err.strip()[:200]) or code}). '
-                     'It is tested when it starts.')
+            self.say(f'The service\'s protection could not be fully tested first ({shown(err.strip()[:200]) or code}). '
+                     'Most of it is tested when it starts.')
+
+    def sandboxed(self, entry, *words):
+        lines = (*SANDBOX, 'ReadOnlyPaths=' + quote('-' + entry['library'], specifiers=False), 'RuntimeMaxSec=60')
+        code, _, err = self.run(['systemd-run', '--user', '--wait', '--collect', '--quiet',
+                                 *(word for line in lines for word in ('-p', line)), '--',
+                                 *(word.replace('$', '$$') for word in words)], 90)
+        return code, err
+
+    def explain(self, code):
+        """What an exit code of the service or its check means, and what the owner can do."""
+        text = CHECK_FAILURES[code].format(code)
+        return f'{text}. {self.userns_note()}{CHOICES}' if CHECK_FAILURES[code] == WEAK else text
+
+    def userns_note(self):
+        try:
+            limited = self.userns_limit.read_text().strip() == '1'
+        except OSError:
+            limited = False
+        return ('AppArmor limits user namespaces on this machine (kernel.apparmor_restrict_unprivileged_userns is 1), '
+                'as Ubuntu 24.04 and 26.04 do by default. ' if limited else '')
 
     def warn_if_small(self):
         free = shutil.disk_usage(self.root).free
@@ -1305,7 +1361,7 @@ class Installer:
         code, out, _ = self.systemctl('show', '-p', 'ExecStartPre', '-p', 'ExecStart', UNIT, timeout=10)
         for status in re.findall(r'code=exited ; status=(\d+)', out) if code == 0 else ():
             if int(status) in CHECK_FAILURES:
-                return CHECK_FAILURES[int(status)].format(status)
+                return self.explain(int(status))
         return ''
 
     def healthy(self, entry, fresh=True):
@@ -1386,6 +1442,14 @@ class Installer:
         except OSError:
             return True
         return False if self.as_written(state['active']) else None
+
+    def missing_protection(self):
+        """The protection lines that the installed service file does not have, from before they were added."""
+        try:
+            lines = self.unit.read_text().splitlines()
+        except (OSError, ValueError):
+            return []
+        return [line for line in SANDBOX if line not in lines]
 
     def applied(self, entry):
         """Whether everything already matches, so a repeat need not stop the music."""
@@ -1709,6 +1773,7 @@ class Installer:
         self.require_exception(self.commit)
         self.preflight(settings, source=True)
         entry = {**settings, 'commit': self.commit}
+        self.rehearse(entry)
         version = f'Version {self.commit[:12]}'
         with self.locked():
             self.guard()
@@ -1732,7 +1797,6 @@ class Installer:
         """Build entry if needed and switch to it. A build that then does not work is not kept."""
         new = not self.intact(self.commit)
         if new:
-            self.rehearse(entry)
             self.warn_if_small()
         else:
             self.say(f'Version {self.commit[:12]} is already built and its digest matches.')
@@ -1906,6 +1970,10 @@ class Installer:
                                 'Run install again to repair it.')
             elif self.service().get('NeedDaemonReload') == 'yes':
                 problems.append('The service files changed after systemd read them. Run install again to apply them.')
+            missing = self.missing_protection()
+            if missing:
+                self.say(f'This service was installed without some protection that this version of the tool adds '
+                         f'({", ".join(missing)}). Run upgrade to add it.')
             if changed is None and not state['pending']:
                 self.say('This install did not record its service file, and the file differs from what this version '
                          'of the tool writes. The tool may have changed, or the file. Run install again to renew it.')

@@ -2,6 +2,8 @@
 """Offline tests with a stub engine, stub system commands and a temporary home."""
 
 from contextlib import redirect_stderr, redirect_stdout
+import ctypes
+import errno
 import fcntl
 import hashlib
 import io
@@ -28,8 +30,13 @@ TOOLS = ('git', 'sh', 'cat', 'cp', 'rm', 'mkdir', 'grep', 'chmod', 'sleep', 'tim
 LIMIT = 60  # Seconds. Bounds a broken test; no passing test depends on it.
 STUBS = {
     'systemd-run': r'''
-for word; do printf '%s\0' "$word"; done >> "$S/rehearsal"
-exit "$(cat "$S/rehearsal-exit" 2>/dev/null || echo 0)"''',
+exit=rehearsal-exit
+for word; do
+  printf '%s\0' "$word"
+  case $word in *ctypes*) exit=probe-exit ;; esac
+done >> "$S/rehearsal"
+echo >> "$S/rehearsal"
+exit "$(cat "$S/$exit" 2>/dev/null || echo 0)"''',
     'cargo': r'''
 if [ "$1" = --version ]; then echo "cargo 1.2.3 (stub)"; exit; fi
 echo "$* toolchain=$RUSTUP_TOOLCHAIN flags=${RUSTFLAGS-unset} home=$CARGO_HOME in=$(pwd)" >> "$S/cargo"
@@ -306,6 +313,7 @@ class PrivateInstallTest(unittest.TestCase):
         tool.build_seconds = LIMIT * 2
         tool.cgroups, tool.cargo_config = self.state / 'cgroup', self.state / 'cargo-config'
         tool.machine_id, tool.mountinfo = self.state / 'machine-id', self.state / 'mountinfo'
+        tool.userns_limit = self.state / 'userns-limit'
         tool.meminfo, tool.build_disk = self.state / 'meminfo', 0  # Ignore this machine's own room.
         tool.output, tool.steps = [], []
         manager, start = Manager(self), tool.run
@@ -1871,7 +1879,8 @@ class PrivateInstallTest(unittest.TestCase):
     def in_force(self, **changes):
         (self.state / 'in-force').write_text(''.join(
             f'{name}={value}\n' for name, value in
-            {**{name: values[0] for name, values in private_install.RELIED_ON.items()}, **changes}.items()))
+            {**{name: values[0] for name, values in private_install.RELIED_ON.items()},
+             'SystemCallFilter': 'accept4 read write', **changes}.items()))
 
     def test_files_that_remove_protection_fail_status(self):
         self.install()
@@ -1912,6 +1921,70 @@ class PrivateInstallTest(unittest.TestCase):
         (self.state / 'drop-ins').write_text('/nonexistent/x.conf')
         self.assertIn('could not be confirmed (/nonexistent/x.conf)', '\n'.join(self.healthy_output()))
         self.assertIn('Left /nonexistent/x.conf', self.uninstall_output())
+
+    def test_allowing_io_uring_again_removes_protection(self):
+        self.install()
+        allowed = 'accept4 io_uring_enter io_uring_register io_uring_setup read write'
+        lines = ('SystemCallFilter=@system-service', 'SystemCallFilter=@aio', 'SystemCallFilter=io_uring_setup read')
+        for line in lines:
+            self.drop_in(line)
+            self.in_force(SystemCallFilter=allowed)
+            with self.subTest(line):
+                self.assertIn('remove protection that this service needs (SystemCallFilter)', self.status_output())
+                (self.state / 'in-force').write_text('')  # systemd does not say, so the file decides.
+                self.assertIn('remove protection', self.status_output())
+                self.in_force()  # Denied again by a later line.
+                self.assertIn('could not be confirmed (SystemCallFilter)', '\n'.join(self.healthy_output()))
+        self.drop_in('TimeoutStopSec=30')  # What is in force counts, wherever it comes from.
+        for value in (allowed, 'io_uring_enter', '~', '~io_uring_setup io_uring_enter io_uring_register'):
+            self.in_force(SystemCallFilter=value)
+            with self.subTest(value):
+                self.assertIn('(SystemCallFilter)', self.status_output())
+        self.in_force(SystemCallFilter='io_uring_setup:EPERM read')  # Denied with its own error.
+        self.assertIn('known not to weaken', '\n'.join(self.healthy_output()))
+
+    def without_io_uring_line(self):
+        """The service as the tool wrote it before it denied io_uring."""
+        before = tuple(line for line in private_install.SANDBOX if 'io_uring' not in line)
+        self.assertEqual(len(before), len(private_install.SANDBOX) - 1)
+        return unittest.mock.patch.object(private_install, 'SANDBOX', before)
+
+    def test_an_older_install_gets_new_protection(self):
+        line = 'SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register'
+        with self.without_io_uring_line():
+            self.install()
+            self.upgrade_to('two')
+        self.assertNotIn(line, self.unit.read_text())
+        self.save_world('older protection')
+        text = '\n'.join(self.healthy_output())
+        self.assertIn(f'without some protection that this version of the tool adds ({line}). Run upgrade', text)
+        self.drop_in('TimeoutStopSec=30')  # Not to blame for what the older service file allows.
+        self.in_force(SystemCallFilter='io_uring_enter io_uring_register io_uring_setup read')
+        self.assertIn('known not to weaken', '\n'.join(self.healthy_output()))
+        self.use('two')
+        for name, active, previous in (('install', 'two', 'one'), ('upgrade', 'two', 'one'),
+                                       ('rollback', 'one', 'two')):
+            self.load_world('older protection')
+            self.use('two')
+            self.commands()[name]()
+            with self.subTest(name):
+                self.assertIn(line, self.unit.read_text().splitlines())
+                self.assertNotIn('without some protection', '\n'.join(self.healthy_output()))
+                self.assert_running(active, previous)
+        # If the new version fails, the old one comes back, with the protection.
+        self.load_world('older protection')
+        with self.assertRaisesRegex(Failed, 'was put back and is healthy'):
+            self.upgrade_to('unhealthy')
+        self.assertIn(line, self.unit.read_text().splitlines())
+        self.assert_running('two', 'one')
+
+    def test_the_filter_lines_are_in_the_order_that_denies(self):
+        self.install()
+        lines = [line for line in self.unit.read_text().splitlines() if line.startswith('SystemCallFilter')]
+        self.assertEqual(lines, ['SystemCallFilter=@system-service',
+                                 'SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register'])
+        for words in (self.state / 'rehearsal').read_text().splitlines():
+            self.assertEqual([word for word in words.split('\0') if word.startswith('SystemCallFilter')], lines)
 
     def test_known_harmless_changes_are_reported(self):
         self.install()
@@ -2122,27 +2195,81 @@ class PrivateInstallTest(unittest.TestCase):
 
     def test_blocked_protection_is_found_before_the_build(self):
         self.install()
-        words = (self.state / 'rehearsal').read_bytes().decode().split('\0')
+        check, probe = ([word.replace('$$', '$') for word in run.split('\0')[:-1]]
+                        for run in (self.state / 'rehearsal').read_text().splitlines())
         for line in private_install.SANDBOX:
-            self.assertIn(line, words)
+            self.assertIn(line, check)
+            self.assertIn(line, probe)
             self.assertIn(line, self.unit.read_text().splitlines())
-        self.assertEqual([word.replace('$$', '$') for word in words[words.index('--') + 3:-1]],
-                         private_install.check_words(self.root, self.record()['active']))
+        # The install folder did not exist yet, so the nearest one above it was checked.
+        self.assertEqual(check[check.index('--') + 1:],
+                         ['/bin/sh', '-c', *private_install.check_words(self.home, self.record()['active'])])
+        self.assertEqual(probe[probe.index('--') + 1:], [sys.executable, '-I', '-S', '-c', private_install.PROBE])
         (self.state / 'cargo').unlink()
-        for status, reason in ((217, 'AppArmor'), (226, 'not weakened'), (73, 'ffmpeg cannot run')):
-            (self.state / 'rehearsal-exit').write_text(str(status))
+        for name, status, reason in (('rehearsal', 217, 'AppArmor'), ('rehearsal', 226, 'not weakened'),
+                                     ('rehearsal', 73, 'ffmpeg cannot run'), ('probe', 75, 'did not block io_uring')):
+            (self.state / f'{name}-exit').write_text(str(status))
             with self.subTest(status):
-                self.refuse(f'(?s)so it was not built.*{reason}', lambda: self.upgrade_to('two'))
+                self.refuse(f'(?si){reason}', lambda: self.upgrade_to('two'))
+            (self.state / f'{name}-exit').unlink()
         self.assertFalse((self.state / 'cargo').exists())
         self.assert_running('one')
-        (self.state / 'rehearsal-exit').write_text('1')  # For example, too old for one of the options.
-        self.assertIn('could not be tested before the build', '\n'.join(self.upgrade_to('two').output))
+        for name in ('rehearsal', 'probe'):
+            (self.state / f'{name}-exit').write_text('1')  # For example, too old for one of the options.
+            self.assertIn('could not be fully tested first', '\n'.join(self.install().output))
+            (self.state / f'{name}-exit').unlink()
 
     def test_a_blocked_first_install_leaves_nothing(self):
         (self.state / 'rehearsal-exit').write_text('217')
-        with self.assertRaisesRegex(Refused, 'not built'):
-            self.install()
+        self.refuse('nothing was changed', self.install)
         self.assert_removed()
+
+    def test_the_owner_is_told_what_to_choose_where_it_is_not_possible(self):
+        limit = self.state / 'userns-limit'
+        choices = 'not possible on this machine as it is. The owner can choose .* administrator'
+        for value, noted in ((None, False), ('0\n', False), ('1\n', True)):
+            if value:
+                limit.write_text(value)
+            (self.state / 'rehearsal-exit').write_text('226')
+            problem, = self.refuse(choices, self.install)
+            self.assertEqual('AppArmor limits user namespaces on this machine' in problem, noted)
+        guide = (Path(private_install.__file__).parents[2] / 'docs/private-install.md').read_text()
+        self.assertIn('## Where the install is not possible', guide)  # Named in the message.
+        # An administrator allowed it for systemd: only the test decides.
+        (self.state / 'rehearsal-exit').unlink()
+        self.install()
+        self.assert_running('one')
+        # Said even before an exception is asked for, and if a system upgrade brings the limit later.
+        self.git('update-ref', '-d', 'refs/remotes/origin/main')
+        self.refuse(f'(?s)No owner exception.*AppArmor limits.*{choices}', self.install)
+        (self.state / 'active').unlink()
+        (self.state / 'check-exit').write_text('226')
+        self.assertRegex(self.status_output(), f'not running: .*AppArmor limits.*{choices}')
+
+    def test_the_io_uring_probe(self):
+        """Runs the probe for real, alone and with a filter like the service's."""
+        try:
+            seccomp = ctypes.CDLL('libseccomp.so.2')
+        except OSError:
+            self.skipTest('needs libseccomp')
+        filtered = (
+            'import ctypes, sys; s = ctypes.CDLL("libseccomp.so.2"); s.seccomp_init.restype = ctypes.c_void_p; '
+            'c = ctypes.c_void_p(s.seccomp_init(ctypes.c_uint32(0x7fff0000))); '
+            '[s.seccomp_rule_add_exact(c, ctypes.c_uint32(0x00050000 + int(sys.argv[1])), '
+            's.seccomp_syscall_resolve_name(n.encode()), 0) for n in sys.argv[2:]]; '
+            'assert s.seccomp_load(c) == 0; exec(' + repr(private_install.PROBE) + ')')
+
+        def probe(*words):
+            return subprocess.run([sys.executable, '-I', '-S', '-c', *words], env={}, timeout=LIMIT).returncode
+        if seccomp.seccomp_syscall_resolve_name(b'io_uring_setup') < 0:
+            self.skipTest('libseccomp does not know io_uring')
+        # Asked separately, so that a broken probe fails here instead of skipping its own test.
+        call = ctypes.CDLL(None, use_errno=True).syscall
+        if call(425, 1, None) < 0 and ctypes.get_errno() in (errno.EPERM, errno.EACCES, errno.ENOSYS):
+            self.skipTest('this kernel or container already blocks io_uring')
+        self.assertEqual(probe(private_install.PROBE), 75)
+        for error in (errno.EPERM, errno.ENOSYS):
+            self.assertEqual(probe(filtered, str(error), *private_install.IO_URING), 0)
 
     def test_a_build_that_does_not_start_is_not_kept(self):
         self.install()

@@ -33,9 +33,26 @@ account. It never uses `sudo` and never writes to the music folder.
 - `ffmpeg` and `aplay`, a readable music folder, and a working ALSA device. Use
   `default` or a `plughw:` name: the player refuses raw `hw:` devices.
 - Permission for this account to create user namespaces, which systemd needs to
-  protect a user service. Some systems, such as Ubuntu with AppArmor limits, may
-  not allow it. The install then fails and says so; it never weakens the service.
+  protect a user service. Ubuntu 24.04 and 26.04 do not allow it by default: see
+  [Where the install is not possible](#where-the-install-is-not-possible).
 - A clean checkout of the commit to install, with no untracked files.
+
+### Where the install is not possible
+
+On Ubuntu 24.04 and 26.04, AppArmor stops ordinary accounts from using the user
+namespaces that the service's protection needs. The install is not possible there
+as the system comes. The tool tests this before it changes anything and refuses.
+It never weakens the service, changes system settings or uses `sudo`.
+
+The owner can choose:
+
+- **Another machine**, for example with Debian or Raspberry Pi OS. This is the
+  safe choice.
+- **Let an administrator allow it.** Setting
+  `kernel.apparmor_restrict_unprivileged_userns` to `0` does, but it removes that
+  protection from every program on the machine. An AppArmor profile for systemd
+  alone would be narrower. Neither has been tested with this tool.
+- **Not to install it there.**
 
 Each new version downloads the Rust packages named in `Cargo.lock` into a
 temporary folder, then builds offline. Your own Cargo configuration is not used,
@@ -106,9 +123,10 @@ is asked again. A player that reports `failed` right after starting is not
 healthy. If the version does not pass, the previous version and settings are put
 back, and the new build is removed. A failed first install removes the service.
 
-Before a long build, a short-lived service with the same protection runs the
-check below, so a machine that blocks it is refused early. Where systemd cannot
-run that test, the check waits until the player starts. The tool also warns if
+Before `install` or `upgrade` changes anything, short-lived services with the same
+protection run the check below and try io_uring, which must be blocked. A machine
+that fails is refused. Where systemd cannot run that test, the tool says so, and
+the check waits until the player starts. The tool also warns if
 less than 2 GB of disk space or 1 GB of memory and swap is free. Those limits
 are guesses: no build on a small machine has been measured.
 
@@ -199,7 +217,10 @@ music, apart from `$XDG_RUNTIME_DIR/cassist` and `/tmp`, which ALSA needs to
 share a sound card. This does not cover a drive mounted later, even inside the
 music folder: systemd does not protect it until the service restarts. The player
 itself only reads music. It may use the sound card, local sockets and child
-processes, but not the network. Names with spaces, `%`, quotes or
+processes, but not open network connections. io_uring is blocked, because it
+gets around that limit; the player, `ffmpeg` and `aplay` do not need it. An
+install from before this was added gets it at the next `install`, `upgrade` or
+`rollback` with the current tool, and `status` says so until then. Names with spaces, `%`, quotes or
 backslashes work for the music folder and tools. Names that are not UTF-8 are
 refused. So are line breaks and control characters in the music folder's name,
 and those, quotes or backslashes in the data folder's name, because systemd
