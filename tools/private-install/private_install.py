@@ -2722,6 +2722,8 @@ class Installer:
             if number and current and (current['address'], current['port']) == (address, port):
                 continue  # Our own socket has it now.
             with socket.socket(family, socket.SOCK_STREAM) as test:
+                # As systemd does: what is left of a finished connection does not take the port.
+                test.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 try:
                     test.bind((address, number))
                 except OSError as error:

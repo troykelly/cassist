@@ -1334,6 +1334,17 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertIsNone(self.record()['active']['lan'])
         self.assertTrue((self.state / 'active').exists())
 
+    def test_a_port_can_be_used_again_at_once(self):
+        """After lan off, which ends the connections, the system keeps traces of them for a minute."""
+        tool = self.installer()
+        with socket.create_server(('127.0.0.1', 0)) as server:
+            lan = {'address': '127.0.0.1', 'port': server.getsockname()[1]}
+            with socket.create_connection(server.getsockname()) as client:
+                server.accept()[0].close()
+                client.recv(1)
+            self.assertIn('Another program uses port', tool.address_problems(lan, None)[0])
+        self.assertEqual(tool.address_problems(lan, None), [])
+
     def test_uninstall_deletes_pairings_only_when_told(self):
         folder, _ = self.with_lan()
         folder.chmod(0o400)  # Closed by the player.
