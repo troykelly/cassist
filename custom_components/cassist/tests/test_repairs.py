@@ -167,6 +167,117 @@ class RepairsTest(RuntimeCase):
         self.assertIs((await flow.async_step_confirm({}))["type"], FlowResultType.CREATE_ENTRY)
         self.assertEqual(self.issues(), set())
 
+    async def silent(self):
+        """A live player that then stops answering."""
+        await self.live()
+        self.engine.upgrade = "503"
+        await self.engine.drop()
+        await self.attempt_failed()
+
+    async def attempt_failed(self):
+        await self.until(lambda: "retry" in self.player._timers and not self.player._trying)
+        await self.until(lambda: not self.player._tasks)
+
+    async def try_after(self, seconds):
+        """Pass time, also on the date, and let one planned attempt fail."""
+        self.time.wall += seconds
+        self.time.advance(self.player._timers["retry"].when - self.time.now)
+        await self.attempt_failed()
+
+    async def silent_since(self):
+        return (await self.pairings.pairing(self.entry.data["pairing"])).silent_since
+
+    async def test_a_day_without_a_connection_is_a_repair_until_it_works(self):
+        await self.silent()
+        began = int(self.time.wall)
+        await self.try_after(DAY - 60)
+        self.assertEqual(self.issues(), set())
+        links = self.links
+        await self.try_after(60)
+        self.assertEqual(self.issues(), {"no_connection"})
+        self.assertEqual(self.links, links + 1)  # no attempt but the planned one
+        issue, = ir.async_get(self.hass).issues.values()
+        self.assertEqual((issue.is_fixable, issue.translation_placeholders), (False, {"name": NAME}))
+        self.assertEqual(await self.silent_since(), began)
+        self.engine.upgrade = "accept"
+        self.time.advance(60)
+        await self.until(lambda: self.player.access is Access.LIVE and not self.player._tasks)
+        self.assertEqual(self.issues(), set())
+        self.assertIsNone(await self.silent_since())
+
+    async def test_a_restart_does_not_start_the_day_again(self):
+        await self.silent()
+        await self.try_after(3600)
+        await self.unload(self.entry)
+        self.time.wall += DAY
+        self.player = await self.set_up(self.entry)
+        self.assertEqual(self.issues(), set())  # not before an attempt has failed
+        await self.attempt_failed()
+        self.assertEqual(self.issues(), {"no_connection"})
+        await self.unload(self.entry)
+        self.assertEqual(self.issues(), set())
+
+    async def test_a_short_outage_writes_nothing(self):
+        with patch.object(PairingFile, "set_flags", wraps=self.pairings.set_flags) as write:
+            await self.silent()
+            await self.try_after(3500)
+            self.engine.upgrade = "accept"
+            self.time.advance(60)
+            await self.until(lambda: self.player.access is Access.LIVE and not self.player._tasks)
+        self.assertFalse(any("silent_since" in call.kwargs for call in write.call_args_list))
+        await self.engine.drop()  # and the next outage counts for itself
+        await self.attempt_failed()
+        self.assertAlmostEqual(self.player._silent_since, self.time.wall, delta=1)
+
+    async def test_a_long_outage_is_written_once(self):
+        await self.silent()
+        with patch.object(PairingFile, "set_flags", wraps=self.pairings.set_flags) as write:
+            for _ in range(4):
+                await self.try_after(3600)
+        self.assertEqual(write.call_count, 1)
+
+    async def test_a_clock_that_was_ahead_does_not_hide_the_outage(self):
+        await self.silent()
+        await self.try_after(3600)
+        await self.try_after(-30 * DAY)
+        await self.try_after(DAY)
+        self.assertEqual(self.issues(), {"no_connection"})
+        self.assertLess(await self.silent_since(), self.time.wall)
+
+    async def test_a_date_that_cannot_be_cleared_is_cleared_later(self):
+        await self.silent()
+        await self.try_after(3600)
+        self.engine.upgrade = "accept"
+        with (
+            patch.object(PairingFile, "set_flags", side_effect=StorageFailed),
+            self.assertLogs("custom_components.cassist", "WARNING"),
+        ):
+            self.time.advance(60)
+            await self.until(lambda: self.player.access is Access.LIVE and not self.player._tasks)
+        old = await self.silent_since()
+        self.time.wall += DAY
+        await self.engine.drop()
+        await self.attempt_failed()
+        self.assertGreater(await self.silent_since(), old)  # or a restart would count from there
+        self.assertEqual(self.issues(), set())
+        self.time.advance(60)
+        await self.until(lambda: self.player.access is Access.LIVE and not self.player._tasks)
+        self.assertIsNone(await self.silent_since())
+
+    async def test_the_repair_goes_when_nothing_tries_again(self):
+        cases = (("401", Access.REMOVED, set()), ("no_echo", Access.UPDATE_NEEDED, {"update_needed"}))
+        for upgrade, access, repairs_left in cases:
+            with self.subTest(access=access):
+                await self.silent()
+                await self.try_after(DAY)
+                self.assertEqual(self.issues(), {"no_connection"})
+                self.engine.upgrade = upgrade
+                self.time.advance(90)
+                await self.until(lambda access=access: self.player.access is access)
+                self.assertEqual(self.issues(), repairs_left)
+                self.engine.upgrade = "accept"
+                await self.unload(self.entry)
+
 
 class LeftoverTest(RuntimeCase):
     async def asyncSetUp(self):

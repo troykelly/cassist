@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 APPROVAL_ENDING = "approval_ending"
 NOT_CONFIRMED = "not_confirmed"
 UPDATE_NEEDED = "update_needed"
+NO_CONNECTION = "no_connection"
 # Core saves entries and repairs with a delay of seconds. Until then the
 # pairing file stays the only mark that survives a crash.
 SAVED_SECONDS = 60
@@ -51,7 +52,7 @@ async def tidy(hass: HomeAssistant) -> None:
 
 @callback
 def set_entry_issue(hass: HomeAssistant, entry: ConfigEntry, kind: str, present: bool) -> None:
-    """Create or remove one of the three repairs of an entry."""
+    """Create or remove one of the repairs of an entry."""
     issue_id = f"{kind}_{entry.entry_id}"
     if not present:
         ir.async_delete_issue(hass, DOMAIN, issue_id)
@@ -59,7 +60,7 @@ def set_entry_issue(hass: HomeAssistant, entry: ConfigEntry, kind: str, present:
     ir.async_create_issue(
         hass, DOMAIN, issue_id,
         data={"kind": kind, "entry_id": entry.entry_id},
-        is_fixable=kind != UPDATE_NEEDED,
+        is_fixable=kind not in (UPDATE_NEEDED, NO_CONNECTION),
         severity=ir.IssueSeverity.WARNING,
         translation_key=kind,
         translation_placeholders={"name": entry.title},

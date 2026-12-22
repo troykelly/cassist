@@ -59,6 +59,7 @@ IDLE_SECONDS = 60  # the engine closes a connection without a watch after this
 STOP_SECONDS = 10  # at most, before a removal goes on without it
 DAY = 86400
 LAST_DATE = 253402300799  # the end of the year 9999
+SILENT_SAVE_SECONDS = 3600  # shorter outages are not written to disk
 BROWSE_SECONDS = 20
 BROWSE_PAGES = 16
 BROWSE_WAITING = 4
@@ -143,6 +144,9 @@ class PlayerRuntime:
         self._credentials = stored.credentials
         self._ends = stored.expires
         self._watched = stored.watched
+        # Wall time, because an outage goes on while Home Assistant restarts.
+        self._silent_since = stored.silent_since
+        self._silent_saved = stored.silent_since  # what the file says
         self._around = around or Surroundings(hass.loop.time, hass.loop.call_later)
         self._guard = Guard(self._around.now, blocked=not stored.settled)
         self._subscribers: list[Callable[[], None]] = []
@@ -289,7 +293,9 @@ class PlayerRuntime:
 
     def remove_issues(self) -> None:
         """The repairs speak of a loaded entry; a reload raises them again."""
-        for kind in (issues.APPROVAL_ENDING, issues.NOT_CONFIRMED, issues.UPDATE_NEEDED):
+        for kind in (
+            issues.APPROVAL_ENDING, issues.NOT_CONFIRMED, issues.UPDATE_NEEDED, issues.NO_CONNECTION,
+        ):
             issues.set_entry_issue(self._hass, self._entry, kind, False)
 
     # Connection
@@ -382,6 +388,10 @@ class PlayerRuntime:
         if not self._watched:
             self._watched = True
             self._spawn(self._set_flags(watched=True), "save flag")
+        self._silent_since = None
+        self._set_issue(issues.NO_CONNECTION, False)
+        if self._silent_saved is not None:
+            self._spawn(self._save_silence(0), "save flag")
         self._drop_stale_reauth()
         self._check_reminder()
         self._notify()
@@ -406,10 +416,12 @@ class PlayerRuntime:
             if delay >= IDLE_SECONDS:
                 self._drop_link()
             self._set_timer("retry", delay, self._start_attempt)
+            self._check_silence()
         else:
             # The contract forbids another attempt; a reload makes one.
             self._drop_link()
             self.access = Access.NO_ANSWER
+            self._set_issue(issues.NO_CONNECTION, False)
         self._notify()
 
     def _end(self, access: Access) -> None:
@@ -420,6 +432,7 @@ class PlayerRuntime:
         self.access = access
         self._set_issue(issues.NOT_CONFIRMED, access is Access.NOT_CONFIRMED)
         self._set_issue(issues.UPDATE_NEEDED, access is Access.UPDATE_NEEDED)
+        self._set_issue(issues.NO_CONNECTION, False)  # it says "keeps trying"
         self._check_reminder()
         if access in (Access.EXPIRED, Access.REMOVED):
             self._entry.async_start_reauth(self._hass)
@@ -578,6 +591,30 @@ class PlayerRuntime:
         wait = left - REMINDER_SECONDS if left > REMINDER_SECONDS else left
         self._set_timer("reminder", min(wait, DAY) if wait > 0 else DAY, self._check_reminder)
 
+    def _check_silence(self) -> None:
+        """Say so if trying again has not helped for a day.
+
+        Runs after each attempt that failed, so it needs no timer. The dates
+        count, also over a restart or while the computer was suspended.
+        """
+        now = int(self._around.wall())
+        if self._silent_since is None or self._silent_since > now:
+            # The outage begins, or the clock was ahead when it did.
+            self._silent_since = now
+        silent = now - self._silent_since
+        # A date of an earlier outage that could not be cleared is replaced at
+        # once, or it would count after a restart.
+        wrong = self._silent_saved is not None and self._silent_saved != self._silent_since
+        if wrong or (silent >= SILENT_SAVE_SECONDS and self._silent_saved is None):
+            self._silent_saved = self._silent_since
+            self._spawn(self._save_silence(self._silent_since), "save flag")
+        self._set_issue(issues.NO_CONNECTION, silent >= DAY)
+
+    async def _save_silence(self, since: int) -> None:
+        # If clearing fails, the next live watch tries it again.
+        if await self._set_flags(silent_since=since) and not since:
+            self._silent_saved = None
+
     def _set_issue(self, kind: str, present: bool) -> None:
         issues.set_entry_issue(self._hass, self._entry, kind, present)
 
@@ -590,12 +627,14 @@ class PlayerRuntime:
 
     # Helpers
 
-    async def _set_flags(self, **flags: bool) -> None:
+    async def _set_flags(self, **flags: int) -> bool:
         try:
             await self._pairings.set_flags(self._handle, **flags)
         except StorageFailed:
-            # Both flags then keep the careful value.
+            # `watched` and `settled` then keep the careful value.
             _LOGGER.warning("Could not save the state of %s", self._entry.title)
+            return False
+        return True
 
     async def _clean_up(self) -> None:
         try:
