@@ -268,9 +268,11 @@ class Listener(unittest.TestCase):
             claim(f'own {name} namespace', number, number != os.stat(f'/proc/self/ns/{name}').st_ino)
         for place, paths in sockets.items():
             results = {path: report['connect'][path] for path in paths}
-            claim(f'no socket {place}', results, 'ok' not in results.values())
-        claim('no terminals', report['open'], 'ok' not in report['open'].values())
-        claim('no shared memory of others', report['memory'], report['memory'] != 'ok')
+            # Any other error, such as a busy program, proves nothing.
+            refusal = 'ECONNREFUSED' if place == 'without a file' else 'ENOENT'
+            claim(f'no socket {place}', results, set(results.values()) == {refusal})
+        claim('no terminals', report['open'], set(report['open'].values()) == {'ENOENT'})
+        claim('no shared memory of others', report['memory'], report['memory'] == 'EPERM')
         claim('read-only home, install, music and runtime folders', report['write'],
               report['write'] == {**dict.fromkeys(read_only, 'EROFS'), str(OWN): 'ok'})
         names = set(report['runtime_folder'])
