@@ -53,6 +53,7 @@ case $verb in
     [ -x "$ROOT/current/cassist-engine" ] || { echo "cannot execute" >&2; exit 1; }
     : > "$S/active" ;;
   show)
+    if [ "$3" = NoNewPrivileges ]; then cat "$S/in-force"; exit; fi
     if [ "$3" = ExecStartPre ]; then
       [ ! -e "$S/check-exit" ] || echo "ExecStartPre={ path=/bin/sh ; code=exited ; status=$(cat "$S/check-exit") }"
       exit
@@ -496,6 +497,23 @@ class PrivateInstallTest(unittest.TestCase):
         tool.step = step
         return tool
 
+    def test_a_damaged_version_is_never_called_healthy(self):
+        self.stopped_during_upgrade()
+        binary = self.root / 'versions' / self.commits['two'] / 'cassist-engine'
+        binary.chmod(0o700)
+        binary.write_text(binary.read_text() + '# damaged, but it still answers\n')
+        restarts = (self.state / 'calls').read_text().count('--user restart')
+        self.assertIn('run install, or run uninstall', self.status_output())
+        tool = self.installer()
+        with self.assertRaisesRegex(Failed, 'could not be undone.*missing or damaged, so it was not started'):
+            tool.rollback()
+        self.assertNotIn('healthy', '\n'.join(tool.output))
+        self.assertEqual((self.state / 'calls').read_text().count('--user restart'), restarts)
+        self.assertEqual(self.record()['pending']['commit'], self.commits['three'])
+        self.use('two')  # What the message says to do.
+        self.install()
+        self.assert_running('two', 'one')
+
     def test_status_reports_an_interrupted_change(self):
         self.stopped_during_upgrade()
         tool = self.installer()
@@ -871,6 +889,58 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertFalse((self.home / '.config').exists())
         self.assert_music()
 
+    def test_uninstall_without_systemd_or_a_start_link(self):
+        self.install()
+        self.link.unlink()
+        (self.state / 'manager').write_text('offline\n')
+        with self.assertRaisesRegex(Failed, 'No link that starts the player by itself was found') as caught:
+            self.installer().uninstall()
+        self.assertNotIn('will not start by itself', str(caught.exception))
+
+    def test_uninstall_checks_again_just_before_removing(self):
+        self.install()
+        self.save_world('before removal')
+        foreign = '[Service]\nExecStart=/bin/true\n'
+        with self.assertRaisesRegex(Refused, 'not created by this tool'):
+            self.at('remove unit', lambda: self.unit.write_text(foreign)).uninstall()
+        self.assertEqual(self.unit.read_text(), foreign)
+        self.assertEqual(self.record()['pending'], 'uninstall')
+
+        def relink():
+            self.link.unlink()
+            self.link.symlink_to('/etc/systemd/user/other.service')
+        self.load_world('before removal')
+        with self.assertRaisesRegex(Refused, 'enables another'):
+            self.at('remove link', relink).uninstall()
+        self.assertEqual(os.readlink(self.link), '/etc/systemd/user/other.service')
+
+    def test_uninstall_locks_a_folder_that_appears_later(self):
+        self.install()
+        text = self.unit.read_text()
+        shutil.rmtree(self.home / '.config')
+        held = []
+
+        def appear():
+            self.unit.parent.mkdir(parents=True)
+            self.unit.write_text(text)
+            held.append(os.open(self.unit.parent, os.O_RDONLY))
+            fcntl.flock(held[0], fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with self.assertRaisesRegex(Refused, 'another data folder'):
+                self.at('systemctl stop', appear).uninstall()
+            self.assertEqual(self.unit.read_text(), text)
+        finally:
+            os.close(held[0])
+        self.installer().uninstall()
+        self.assert_removed()
+
+    def test_an_unfinished_foreign_file_is_left(self):
+        self.install()
+        temporary = self.unit.with_name(f'.{UNIT}.tmp')
+        temporary.write_text('mine')
+        self.assertIn('Left ', self.uninstall_output())
+        self.assertEqual(temporary.read_text(), 'mine')
+
     def test_uninstall_without_systemd_only_prevents_the_next_start(self):
         self.install()
         (self.state / 'manager').write_text('offline\n')
@@ -892,23 +962,79 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertFalse(tool.status())
         return '\n'.join(tool.output)
 
-    def test_files_that_change_the_service_are_reported(self):
+    def drop_in(self, *lines, name='extra.conf'):
+        path = self.state / name
+        path.write_text('\n'.join(('[Service]', *lines, '')))
+        (self.state / 'drop-ins').write_text(str(path))
+
+    def in_force(self, **changes):
+        (self.state / 'in-force').write_text(''.join(
+            f'{name}={value}\n' for name, value in {**private_install.RELIED_ON, **changes}.items()))
+
+    def test_files_that_weaken_the_service_are_reported(self):
         self.install()
-        drop_ins = self.state / 'drop-ins'
-        drop_ins.write_text('/home/x/.config/systemd/user/cassist-player.service.d/weak.conf')
-        self.assertIn('protection it describes cannot be confirmed', self.status_output())
+        self.in_force(ProtectSystem='no')
+        self.drop_in('ProtectSystem=no')
+        self.assertIn('weaken its protection, or could not be checked (ProtectSystem)', self.status_output())
         repeat = '\n'.join(self.install().output)
-        self.assertIn('weak.conf', repeat)
+        self.assertIn('extra.conf', repeat)
         self.assertNotIn('Nothing to do', repeat)
-        self.assertIn('weak.conf', '\n'.join(self.upgrade_to('two').output))
-        tool = self.installer()
-        tool.uninstall()
-        self.assertIn('Left /home/x', '\n'.join(tool.output))
+        self.assertIn('extra.conf', '\n'.join(self.upgrade_to('two').output))
+        self.in_force()
+        for line in ('ReadWritePaths=/srv', 'BindPaths=/srv', 'ReadOnlyPaths=', 'ExecStartPre=', 'SystemCallFilter=',
+                     'SystemCallFilter=@mount', 'SystemCallArchitectures=x86', 'StateDirectory=x',
+                     'ReadWritePaths=\\\n# comment\n/srv'):
+            with self.subTest(line):
+                self.drop_in(line)
+                self.assertIn(line.split('=')[0], self.status_output())
+        self.drop_in('KillMode=none')
+        (self.state / 'in-force').write_text('')  # systemd does not say.
+        self.assertIn('(KillMode)', self.status_output())
+        (self.state / 'drop-ins').write_text('/nonexistent/x.conf')
+        self.assertIn('could not be checked (/nonexistent/x.conf)', self.status_output())
+        self.assertIn('Left /nonexistent/x.conf', self.uninstall_output())
+
+    def test_harmless_changes_are_reported_but_healthy(self):
         self.install()
-        drop_ins.write_text('/usr/lib/systemd/user/service.d/10-timeout.conf')
+        self.in_force()
+        for line in ('TimeoutStopSec=30', 'Environment=X=ProtectSystem=no', 'ReadOnlyPaths=/srv',
+                     'ProtectSystem=strict',
+                     '# ProtectSystem=no', 'SystemCallFilter=~@chown', 'ExecStartPre=/bin/true',
+                     'ProtectSystem=no\nProtectSystem=strict', '[Unit]\nExecStart=x'):
+            with self.subTest(line):
+                self.drop_in(line)
+                tool = self.installer()
+                self.assertTrue(tool.status(), tool.output)
+                self.assertIn('They do not weaken the protection', '\n'.join(tool.output))
+        self.assertIn('Nothing to do', '\n'.join(self.install().output))
+
+    def test_a_new_template_is_not_mistaken_for_an_edit(self):
+        self.install()
+        old = private_install.unit_text
+        state = self.root / 'state.json'
+        with unittest.mock.patch.object(private_install, 'unit_text', lambda *args: old(*args) + '# new template\n'):
+            tool = self.installer()
+            self.assertTrue(tool.status(), tool.output)
+            self.unit.write_text(self.unit.read_text() + '# edited\n')
+            self.assertIn('was changed since it was installed', self.status_output())
+            self.install()  # Writes the new template and records it.
+            self.assertTrue(self.installer().status())
+            self.assertTrue(self.unit.read_text().endswith('# new template\n'))
+            record = self.record()
+            del record['unit_digest']  # As an earlier version of the tool left it.
+            state.write_text(json.dumps(record))
+            self.assertNotIn('did not record', '\n'.join(self.healthy_output()))
+        text = '\n'.join(self.healthy_output())
+        self.assertIn('did not record its service file', text)
+        self.assertNotIn('was changed since', text)
+        self.install()
+        self.assertTrue(self.record()['unit_digest'])
+        self.assert_running('one')
+
+    def healthy_output(self):
         tool = self.installer()
-        self.assertTrue(tool.status())  # The system's own; reported, but not a fault.
-        self.assertIn('They came with the system.', '\n'.join(tool.output))
+        self.assertTrue(tool.status(), tool.output)
+        return tool.output
 
     def test_status_reports_an_edited_service_file(self):
         self.install()

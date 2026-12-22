@@ -41,7 +41,7 @@ EXCEPTION_KEYS = {'schema', 'machine', 'decision'}  # 'owner' is optional: the r
 SETTINGS = ('library', 'device', 'ffmpeg', 'aplay')
 COMMIT = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})\Z')
 KEEP = 3  # Active, rollback and one more.
-EMPTY = {'schema': 1, 'unit': None, 'active': None, 'previous': None, 'pending': None}
+EMPTY = {'schema': 1, 'unit': None, 'unit_digest': None, 'active': None, 'previous': None, 'pending': None}
 UNINSTALL = 'uninstall'
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 # A build must not pick up compiler flags or wrappers from the caller's shell.
@@ -53,6 +53,15 @@ SANDBOX = ('NoNewPrivileges=yes', 'PrivateUsers=yes', 'ProtectSystem=strict', 'R
            'LockPersonality=yes', 'RestrictSUIDSGID=yes', 'RestrictNamespaces=yes', 'RestrictAddressFamilies=AF_UNIX',
            'SystemCallArchitectures=native', 'SystemCallFilter=@system-service',
            'SystemCallErrorNumber=EPERM')
+# How another file can weaken what we rely on. First, settings whose value in
+# force systemd reports; then lists, where only adding or only clearing weakens.
+RELIED_ON = {**{name: 'yes' for name in ('NoNewPrivileges', 'PrivateUsers', 'LockPersonality', 'RestrictSUIDSGID',
+                                         'RestrictNamespaces', 'RuntimeDirectoryPreserve')},
+             'ProtectSystem': 'strict', 'RestrictAddressFamilies': 'AF_UNIX', 'KillMode': 'control-group'}
+ADDING_WEAKENS = {'ReadWritePaths', 'BindPaths', 'StateDirectory', 'CacheDirectory', 'LogsDirectory',
+                  'ConfigurationDirectory', 'RootDirectory', 'RootImage', 'ExecStart', 'PermissionsStartOnly',
+                  'SystemCallFilter', 'SystemCallArchitectures'}
+CLEARING_WEAKENS = {'ReadOnlyPaths', 'ExecStart', 'ExecStartPre', 'SystemCallFilter', 'SystemCallArchitectures'}
 # Runs in the service's own sandbox before every start. systemd can skip file
 # protection without an error when it lacks permission, so prove it is there.
 CHECK = '; '.join((
@@ -164,6 +173,27 @@ WantedBy=default.target
 '''
 
 
+def service_settings(text):
+    """[(name, value)] from the [Service] section of a systemd file, in order."""
+    found, section, held = [], '', ''
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith(('#', ';')) or not line and not held:
+            continue
+        line = held + line
+        held = line[:-1] + ' ' if line.endswith('\\') else ''
+        if held:
+            continue
+        if line.startswith('['):
+            section = line
+        elif section == '[Service]' and '=' in line:
+            name, _, value = line.partition('=')
+            found.append((name.strip(), value.strip()))
+    if held:
+        raise ValueError('unfinished line')
+    return found
+
+
 def digest(path):
     result = hashlib.sha256()
     with open(path, 'rb') as stream:
@@ -235,6 +265,7 @@ class Installer:
         self.default_unit = self.unit
         self.removing = False
         self.lock_fd = None
+        self.held = {}
         self.given_up = None
 
     def base(self, variable, fallback):
@@ -371,7 +402,10 @@ class Installer:
             return dict(EMPTY)
         except (OSError, ValueError):
             state = None
+        if isinstance(state, dict):
+            state = {'unit_digest': None, **state}  # Installs from before it was recorded lack it.
         if (not isinstance(state, dict) or set(state) != set(EMPTY) or state['schema'] != 1
+                or not (state['unit_digest'] is None or isinstance(state['unit_digest'], str))
                 or not (state['unit'] is None or isinstance(state['unit'], str))
                 or not all(state[key] is None or valid_entry(state[key]) for key in ('active', 'previous'))
                 or not (state['pending'] in (None, UNINSTALL) or valid_entry(state['pending']))):
@@ -426,20 +460,32 @@ class Installer:
     @contextmanager
     def unit_folder_locked(self):
         """Runs with different data folders share one unit file, so they need one lock."""
-        if self.removing and not self.unit.parent.is_dir():
-            yield  # Nothing there to protect, and an uninstall should not create it.
-            return
-        self.unit.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.unit.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        if not self.removing:  # An uninstall should not create it.
+            self.unit.parent.mkdir(parents=True, exist_ok=True)
         try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise Refused('Another run of this tool, with another data folder, is still working. '
-                              'Wait for it to finish.') from None
+            self.hold(self.unit.parent)
             yield
         finally:
+            while self.held:
+                os.close(self.held.popitem()[1])
+
+    def hold(self, folder):
+        """Lock a service folder until this run ends, unless it is absent or already held."""
+        try:
+            fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) in self.held:
             os.close(fd)
+            return
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            raise Refused('Another run of this tool, with another data folder, is still working. '
+                          'Wait for it to finish.') from None
+        self.held[info.st_dev, info.st_ino] = fd
 
     def leave_no_empty_root(self):
         """With the lock held: without an install record, the folder has no purpose."""
@@ -621,15 +667,40 @@ class Installer:
                           'Its XDG_CONFIG_HOME is different; use the same value here.')
 
     def drop_ins(self, service=None):
-        """(What to say about other files that change our unit, or ''; whether they are not part of the system)."""
-        paths = (self.service() if service is None else service).get('DropInPaths', '').strip()
+        """(What to say about other files that change our unit, or ''; whether they weaken its protection)."""
+        paths = (self.service() if service is None else service).get('DropInPaths', '').split()
         if not paths:
             return '', False
-        text = f'Other files change this service: {shown(paths)}. '
-        if all(path.startswith(('/usr/lib/', '/usr/share/')) for path in paths.split()):
-            return text + 'They came with the system.', False
-        return text + ('This tool did not create them, so the protection it describes cannot be confirmed. '
+        text = f'Other files change this service: {shown(" ".join(paths))}. '
+        weak = self.weakened(paths)
+        if not weak:
+            return text + 'They do not weaken the protection it relies on.', False
+        return text + (f'They weaken its protection, or could not be checked ({", ".join(weak)}). '
                        'Move them away and run install again, unless you want them.'), True
+
+    def weakened(self, paths):
+        """The relied-on settings that these files weaken, and the files that cannot be read."""
+        weak, reported = set(), {}
+        for path in paths:
+            try:
+                settings = service_settings(Path(path).read_text())
+            except (OSError, ValueError):
+                weak.add(shown(path))
+                continue
+            for name, value in settings:
+                if name in RELIED_ON and value != RELIED_ON[name]:
+                    # Another file may have the last word, so ask what is in force.
+                    if not reported:
+                        code, out, _ = self.systemctl(
+                            'show', *(word for name in RELIED_ON for word in ('-p', name)), UNIT, timeout=10)
+                        reported = dict(line.split('=', 1) for line in out.splitlines() if '=' in line)
+                    if reported.get(name) != RELIED_ON[name]:
+                        weak.add(name)
+                elif (name in CLEARING_WEAKENS and not value or name in ADDING_WEAKENS and value
+                      and not (name == 'SystemCallFilter' and value.startswith('~'))  # Allows less.
+                      and (name, value) != ('SystemCallArchitectures', 'native')):
+                    weak.add(name)
+        return sorted(weak)
 
     def mounts(self):
         """Every mount, in the kernel's order."""
@@ -1063,7 +1134,9 @@ class Installer:
         self.guard()
         self.refuse_hand_started()
         self.switch(entry['commit'])
-        self.write(self.unit, unit_text(self.current / BINARY, entry).encode())
+        text = unit_text(self.current / BINARY, entry).encode()
+        self.write(self.unit, text)
+        self.save(unit_digest=hashlib.sha256(text).hexdigest())
         self.manage('daemon-reload')
         self.guard()  # systemd must now have loaded this file, not another one.
         self.manage('enable', UNIT)
@@ -1089,6 +1162,20 @@ class Installer:
         except (OSError, ValueError, IndexError, TypeError):
             return False
 
+    def changed(self, state):
+        """Whether the installed files were altered; None if there is no record to tell.
+
+        Compared with what was installed, not with this version's template.
+        """
+        try:
+            if os.readlink(self.current) != f'versions/{state["active"]["commit"]}':
+                return True
+            if state['unit_digest']:
+                return digest(self.unit) != state['unit_digest']
+        except OSError:
+            return True
+        return False if self.as_written(state['active']) else None
+
     def applied(self, entry):
         """Whether everything already matches, so a repeat need not stop the music."""
         return (self.as_written(entry) and self.service().get('NeedDaemonReload') == 'no'
@@ -1104,8 +1191,10 @@ class Installer:
         self.remove_links(units)
         self.step('remove unit')
         for unit in {real(path): path for path in (self.unit, self.default_unit, *units)}.values():
-            self.unlink(unit.with_name(f'.{UNIT}.tmp'))
-            if self.unlink(unit):
+            # The folder may be new, or its files replaced, since the first check.
+            self.hold(unit.parent)
+            self.remove_unfinished(unit.with_name(f'.{UNIT}.tmp'))
+            if self.ours(unit) and self.unlink(unit):
                 sync_directory(unit.parent)
         self.manage('daemon-reload')
         self.confirm_stopped()
@@ -1115,12 +1204,28 @@ class Installer:
         if self.current.is_symlink():
             self.unlink(self.current)
 
+    def remove_unfinished(self, path):
+        """Remove a unit file whose writing was interrupted, if it can be ours."""
+        try:
+            start = path.read_bytes()[:len(UNIT_HEADER)]
+        except FileNotFoundError:
+            return
+        if path.is_symlink() or not UNIT_HEADER.encode().startswith(start):
+            self.say(f'Left {shown(str(path))}: this tool did not create it.')
+        else:
+            self.unlink(path)
+
     def remove_links(self, units):
+        """Returns how many were removed."""
+        count = 0
         for unit in (self.unit, self.default_unit, *units):
+            self.hold(unit.parent)
             for link in self.links(unit):
                 self.step('remove link')
-                self.unlink(link)
-                sync_directory(link.parent)
+                if link in self.links(unit) and self.unlink(link):  # Still there, and still ours.
+                    sync_directory(link.parent)
+                    count += 1
+        return count
 
     def links(self, unit):
         """The links that make systemd start our unit, even dangling; refuse any that are not ours."""
@@ -1151,14 +1256,20 @@ class Installer:
         active = state['active']
         if active is None:
             self.remove_service()
-            self.save(active=None, previous=state['previous'], pending=None)
+            self.save(active=None, previous=state['previous'], pending=None, unit_digest=None)
             return True, 'There was no earlier version, so the service was removed.'
+        if not self.intact(active['commit']):
+            raise Failed(self.damaged(active))
         self.apply(active)
         reason = self.healthy(active)
         self.save(active=active, previous=state['previous'], pending=None)
         if reason:
             return False, f'Version {active["commit"][:12]} was put back, but {reason}.'
         return True, f'Version {active["commit"][:12]} was put back and is healthy.'
+
+    def damaged(self, entry):
+        return (f'The stored version {entry["commit"][:12]} is missing or damaged, so it was not started. To repair '
+                'it, check out that commit or a newer one and run install, or run uninstall to remove the player.')
 
     def settle(self):
         """Repair an interrupted run before checking anything a new version needs."""
@@ -1212,7 +1323,7 @@ class Installer:
                 self.say('The change did not finish. Putting things back.')
                 try:
                     if old == target and isinstance(error, Failed):
-                        self.save(**before)
+                        self.save(pending=before['pending'])  # Keep the digest of the file written since.
                         outcome = 'It was already the active version, so there was nothing to put back.'
                     else:
                         outcome = self.restore(before)[1]
@@ -1351,6 +1462,8 @@ class Installer:
         change = f'A change to version {state["pending"]["commit"][:12]} was interrupted. '
         if not state['active']:
             return change + 'Run install to try again, or uninstall to remove what is left.'
+        if not self.intact(state['active']['commit']):
+            return change + self.damaged(state['active'])
         if state['pending'] == state['previous']:
             return change + 'Run rollback to finish going back, or upgrade to install the current checkout.'
         return change + (f'Run rollback to put version {state["active"]["commit"][:12]} back, '
@@ -1389,7 +1502,7 @@ class Installer:
             self.say(f'{name}: {shown(active[name])}')
         problems = self.manager_problems()
         if not problems and not self.intact(active['commit']):
-            problems.append('The installed player file is missing or damaged.')
+            problems.append('The installed player file is missing or damaged. Run install again to rebuild it.')
         if not problems:
             try:
                 self.guard()
@@ -1409,11 +1522,15 @@ class Installer:
                 problems.append(changed)
             elif changed:
                 self.say(changed)
-            if not state['pending'] and not self.as_written(active):
+            changed = None if state['pending'] else self.changed(state)
+            if changed:
                 problems.append('The service file or version link was changed since it was installed. '
                                 'Run install again to repair it.')
             elif self.service().get('NeedDaemonReload') == 'yes':
                 problems.append('The service files changed after systemd read them. Run install again to apply them.')
+            if changed is None and not state['pending']:
+                self.say('This install did not record its service file, and the file differs from what this version '
+                         'of the tool writes. The tool may have changed, or the file. Run install again to renew it.')
             if active_state != 'active':
                 problems.append(f'The player is not running: {self.start_failure() or "see its log"}.')
             elif good is None:
@@ -1466,8 +1583,9 @@ class Installer:
             self.guard(removing=True)
             self.save(pending=UNINSTALL)
             self.remove_files()
-        if self.drop_ins(service)[1]:
-            self.say(f'Left {shown(service["DropInPaths"])}: this tool did not create it.')
+        others = [path for path in service.get('DropInPaths', '').split() if not path.startswith('/usr/')]
+        if others:
+            self.say(f'Left {shown(" ".join(others))}: this tool did not create it.')
         self.say('The player was removed. Your music folder was not touched.')
 
     def disable_only(self, problems):
@@ -1477,10 +1595,12 @@ class Installer:
             raise Refused(*problems)
         with self.locked():
             self.save(pending=UNINSTALL)
-            self.remove_links(units)
+            removed = self.remove_links(units)
+        start = ('Its start link was removed, so the player will not start by itself again.' if removed else
+                 'No link that starts the player by itself was found.')
         left = ', '.join(shown(str(path)) for path in (*units, self.root))
-        raise Failed(f'The uninstall is not finished. {" ".join(problems)} The player will not start by itself again, '
-                     f'but one that is running was not stopped. Still there: {left}. To finish, log in normally '
+        raise Failed(f'The uninstall is not finished. {" ".join(problems)} {start} '
+                     f'A player that is running was not stopped. Still there: {left}. To finish, log in normally '
                      'as this user and run uninstall again.')
 
     def explain_linger(self):
