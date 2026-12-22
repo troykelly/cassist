@@ -821,6 +821,7 @@ fn a_copied_descriptor_keeps_no_directory_lock() {
 const HEALTHY: PairingHealth = PairingHealth {
     unsaved_removal: false,
     save_error: None,
+    saving_for: None,
     restart_needed: false,
     waiting: 0,
     clock_behind: false,
@@ -925,4 +926,82 @@ fn the_owner_sees_that_only_a_restart_helps() {
     assert_eq!(service.pairing_health().unwrap(), HEALTHY);
     let revoked = revoke(&service, &fixture, grant.id);
     assert_eq!(revoked, (true, RevocationSave::Saved));
+}
+
+#[test]
+fn a_grant_revoked_during_its_save_is_no_failed_pairing() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    let held = pairings(&service).store.hold_disk();
+    let save = start_save(&service.state, &grant, 1).unwrap();
+    let revocation = service.revoke_grant_saved(grant.id, reopen(&fixture));
+    drop(held);
+    let revocation = revocation.unwrap();
+    assert!(revocation.found);
+    assert_eq!(revocation.wait(LONG).unwrap(), RevocationSave::Saved);
+    // The owner did this, so there is nothing to report.
+    assert_eq!(settled(&service), HEALTHY);
+    let refused = Err(PairingError::InvalidGrant.into());
+    assert_eq!(*save.borrow(), Some(refused));
+}
+
+/// Shuts down while a revocation, already saved, opens its directory again.
+/// `release` gets the sender that lets it go on.
+fn shutdown_while_reopening(
+    fixture: &Fixture,
+    release: impl FnOnce(mpsc::Sender<()>),
+) -> io::Result<()> {
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    pair(&service, &grant);
+    let open = reopen(fixture);
+    let (tell, reopening) = mpsc::channel();
+    let (go_on, wait) = mpsc::channel::<()>();
+    let revocation = service.revoke_grant_saved(grant.id, move || {
+        tell.send(()).unwrap();
+        let _ = wait.recv();
+        open()
+    });
+    assert!(revocation.unwrap().found);
+    reopening.recv_timeout(LONG).unwrap();
+    // A pairing that is being saved at the same time is not lost.
+    drop(start_save(&service.state, &player(&service), 1).unwrap());
+    release(go_on);
+    service.shutdown()
+}
+
+#[test]
+fn a_shutdown_waits_until_a_revocation_has_checked_its_directory() {
+    let fixture = Fixture::new();
+    let mut slow = None;
+    let ended = shutdown_while_reopening(&fixture, |go_on| {
+        slow = Some(thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            drop(go_on);
+        }));
+    });
+    ended.unwrap();
+    // Free at once, without any wait here.
+    let service = fixture.start().unwrap();
+    assert_eq!(service.paired_controllers().unwrap().len(), 1);
+    slow.unwrap().join().unwrap();
+}
+
+#[test]
+fn a_shutdown_can_save_and_still_leave_the_directory_in_use() {
+    let fixture = Fixture::new();
+    let mut held = None;
+    let error = shutdown_while_reopening(&fixture, |go_on| held = Some(go_on)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    let parts = parts(&error);
+    assert!(parts.service.is_none());
+    assert_eq!(parts.save, None);
+    assert!(parts.directory_in_use);
+    assert_eq!(category(fixture.start()), "pairing_store_in_use");
+    drop(held);
+    wait_for("a free directory", || {
+        let service = fixture.start().ok();
+        service.is_some_and(|s| s.paired_controllers().unwrap().len() == 1)
+    });
 }

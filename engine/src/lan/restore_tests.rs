@@ -1214,3 +1214,49 @@ fn a_poisoned_store_is_reported_but_revocation_still_takes_effect() {
     assert!(player.accepts(&other.access_token));
     assert!(!output.revoked());
 }
+
+#[test]
+fn a_revocation_stays_unsaved_until_its_save_has_ended() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let (grant, _) = player.pair(Permission::Read);
+    let unsaved = |player: &Player| {
+        let authority = player.authority.lock().unwrap();
+        (
+            authority.removal_unsaved(),
+            authority.saving_since().is_some(),
+        )
+    };
+    assert_eq!(unsaved(&player), (false, false));
+    let busy = player.clone();
+    disk.during(move || assert_eq!(unsaved(&busy), (true, true)));
+    disk.plan(&[FAILURES[0]]);
+    assert!(player.revoke(grant.id).saved.is_err());
+    assert_eq!(unsaved(&player), (true, false));
+    let busy = player.clone();
+    disk.during(move || assert_eq!(unsaved(&busy), (true, true)));
+    assert_eq!(player.maintain(), Ok(true));
+    assert_eq!(unsaved(&player), (false, false));
+}
+
+#[test]
+fn an_expiry_is_saved_but_is_no_unsaved_revocation() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    player.pair(Permission::Read);
+    player.advance(CREDENTIAL_SECS);
+    player.time();
+    assert_eq!(player.controllers(), 0);
+    let unsaved = |player: &Player| {
+        let authority = player.authority.lock().unwrap();
+        (authority.unsaved, authority.removal_unsaved())
+    };
+    assert_eq!(unsaved(&player), (true, false));
+    let busy = player.clone();
+    disk.during(move || assert_eq!(unsaved(&busy), (false, false)));
+    disk.plan(&[FAILURES[0]]);
+    assert!(player.maintain().is_err());
+    assert_eq!(unsaved(&player), (true, false));
+    assert_eq!(player.maintain(), Ok(true));
+    assert_eq!((unsaved(&player), disk.count()), ((false, false), 0));
+}

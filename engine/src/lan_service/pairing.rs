@@ -311,14 +311,17 @@ pub struct PairingHealth {
     /// controller back. Also set while its save still runs. After a failed
     /// pairing it can stand for a controller whose token nobody received.
     pub unsaved_removal: bool,
-    /// Why the last save failed, until one succeeds. `None` while the disk
-    /// hangs: see `waiting`.
+    /// Why the save that ended last failed, until one succeeds. Says nothing
+    /// about a save that still runs: see `saving_for`.
     pub save_error: Option<StoreError>,
+    /// How long the save that runs now has been running, also one that the
+    /// service makes by itself. More than a few seconds mean a hanging disk.
+    pub saving_for: Option<Duration>,
     /// A save panicked. Pairings and revocations are no longer saved, and no
     /// retry helps: start the player again.
     pub restart_needed: bool,
     /// Pairings and revocations that wait for the disk now, or are being
-    /// saved. If this stays above zero, the disk hangs.
+    /// saved. Does not count what the service saves by itself.
     pub waiting: usize,
     /// New pairings are refused until the clock is corrected.
     pub clock_behind: bool,
@@ -446,11 +449,14 @@ impl LocalService {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let free = pairings.redeems.available_permits() + pairings.revokes.available_permits();
+        let restart_needed = pairings.store.is_broken();
         let authority = self.state.authority()?;
+        let saving_since = authority.saving_since().filter(|_| !restart_needed);
         Ok(PairingHealth {
             unsaved_removal: authority.removal_unsaved(),
             save_error: authority.save_error(),
-            restart_needed: pairings.store.is_broken(),
+            saving_for: saving_since.map(|since| since.elapsed()),
+            restart_needed,
             waiting: (REDEEM_SLOTS + REVOKE_SLOTS).saturating_sub(free),
             clock_behind,
             failed_pairing,

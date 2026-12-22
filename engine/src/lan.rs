@@ -453,12 +453,19 @@ pub struct LanAuthority {
     outputs: RefCell<OutputIndex>,
     /// The store that this authority belongs to, if any.
     store: Option<[u8; 16]>,
-    /// The stored content may lack a removal made here.
+    /// The stored content may differ, for whatever reason. A save is due.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     unsaved: bool,
+    /// The stored content may hold a controller that was removed here before
+    /// its expiry. An expired one does not count: it cannot be used again.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    unsaved_removal: bool,
     /// The save that runs now is to make up for that.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     saving_removal: bool,
+    /// When the save that runs now began.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    saving_since: Option<Instant>,
     /// Why the last save failed. A complete save clears it.
     #[cfg(target_os = "linux")]
     save_error: Option<StoreError>,
@@ -577,7 +584,9 @@ impl LanAuthority {
             outputs: RefCell::default(),
             store: None,
             unsaved: false,
+            unsaved_removal: false,
             saving_removal: false,
+            saving_since: None,
             #[cfg(target_os = "linux")]
             save_error: None,
             saved_wall: 0,
@@ -1015,7 +1024,9 @@ impl LanAuthority {
         let before = self.controllers.len();
         self.controllers.retain(|controller| {
             let keep = controller.id != id;
-            self.unsaved |= !keep && controller.stored;
+            let removed = !keep && controller.stored;
+            self.unsaved |= removed;
+            self.unsaved_removal |= removed;
             keep
         });
         before != self.controllers.len()
@@ -1266,6 +1277,8 @@ mod durable {
         wall: u64,
         /// `LanAuthority::unsaved` before this snapshot.
         unsaved: bool,
+        /// `LanAuthority::unsaved_removal` before this snapshot.
+        unsaved_removal: bool,
     }
 
     impl Snapshot {
@@ -1274,11 +1287,14 @@ mod durable {
             let records = records(authority)?;
             // From here, a removal during the save sets it again.
             let unsaved = std::mem::take(&mut authority.unsaved);
-            authority.saving_removal = unsaved;
+            let unsaved_removal = std::mem::take(&mut authority.unsaved_removal);
+            authority.saving_removal = unsaved_removal;
+            authority.saving_since = Some(Instant::now());
             Ok(Self {
                 records,
                 wall: authority.last.unix_seconds,
                 unsaved,
+                unsaved_removal,
             })
         }
 
@@ -1288,10 +1304,14 @@ mod durable {
 
         fn settle(&self, authority: &mut LanAuthority, result: Result<(), persist::Error>) {
             authority.saving_removal = false;
+            authority.saving_since = None;
             authority.save_error = result.err().map(StoreError::from);
             match result {
                 Ok(()) => authority.saved_wall = self.wall,
-                Err(error) => authority.unsaved |= self.unsaved || !is_old(error),
+                Err(error) => {
+                    authority.unsaved |= self.unsaved || !is_old(error);
+                    authority.unsaved_removal |= self.unsaved_removal;
+                }
             }
         }
     }
@@ -1450,6 +1470,7 @@ mod durable {
                 // The disk may hold a controller that does not exist. Remove it
                 // now, or else at the next save, which `unsaved` makes due.
                 locked.unsaved = true;
+                locked.unsaved_removal = true;
                 drop(locked);
                 let _ = self.save(disk.as_mut(), authority);
             }
@@ -1707,10 +1728,15 @@ mod durable {
     }
 
     impl LanAuthority {
-        /// Whether the disk may still hold a controller that was removed here,
-        /// also while a save that is to change that still runs.
+        /// Whether the disk may still hold a controller that was removed here
+        /// before its expiry, also while the save that is to change that runs.
         pub fn removal_unsaved(&self) -> bool {
-            self.unsaved || self.saving_removal
+            self.unsaved_removal || self.saving_removal
+        }
+
+        /// When the save that runs now began. Stays set if that save panicked.
+        pub fn saving_since(&self) -> Option<Instant> {
+            self.saving_since
         }
 
         /// Why the last save failed, until one succeeds.

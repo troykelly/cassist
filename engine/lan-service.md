@@ -122,9 +122,10 @@ revocation:
 | Field | Tell the owner |
 | --- | --- |
 | `unsaved_removal` | A revocation is in effect, but a restart may bring the controller back |
-| `save_error` | Why the last save failed. It is tried again if something is still unsaved |
+| `save_error` | Why the save that ended last failed. It is tried again if something is still unsaved |
+| `saving_for` | More than a few seconds: the disk hangs. Includes saves that the service makes by itself |
 | `restart_needed` | Nothing is saved any more. No retry helps: start the player again, then check the list and revoke again |
-| `waiting` | If it stays above zero, the disk hangs |
+| `waiting` | How many pairings and revocations wait for the disk |
 | `clock_behind` | Correct the clock. New pairings are refused until then |
 | `failed_pairing` | Why the last pairing failed: for example `pairing_save_no_space`, `pairing_clock_behind`, or `pairing_no_place` if all 32 places are taken |
 
