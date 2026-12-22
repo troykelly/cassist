@@ -219,6 +219,9 @@ be undone:
   while waiting for storage gets `deadline_exceeded` or `cancelled` and is dropped. It
   never plays late. If the engine cannot tell whether handover happened, it sends
   `unknown`.
+- If the player's queue is full, the player refuses the command in the handover step and
+  never runs it. That is no handover: the reply is the error `rate_limited`. It cannot
+  happen to a `stop`, which has a place of its own.
 - After handover, the engine sends `accepted`, `rejected` or `unknown`, and never an
   `error`. If the player has not answered 250 ms before the deadline, the engine sends
   `unknown`. `cancel` has no effect.
@@ -255,14 +258,22 @@ every `play` that has not been handed over and that
 
 A dropped `play` never reaches the player. Its reply is the error `cancelled`, even
 though the client did not cancel it. The replies to the `stop` and the `play` can arrive
-in either order. A `play` with a higher request ID was sent after the `stop` and is not
-dropped by it. If a `play` was already handed over, the player takes the `stop` after it.
+in either order. If a `play` was already handed over, the player takes the `stop` after it.
 
 The drop comes first and stands on its own. It is not undone if the `stop` itself is
-then cancelled, runs out of time or finds no free place for a request. A second `stop`
-drops waiting plays in the same way, even while the first is unanswered. It is handed
-over once the player has answered the first, or gets `deadline_exceeded` if that takes
-too long.
+then cancelled, runs out of time or exceeds the four requests in progress that a
+connection may have. That limit is the only one that can refuse a `stop`.
+
+A second `stop` drops waiting plays in the same way, even while the first is unanswered.
+It is handed over once the player has answered the first, or gets `deadline_exceeded` if
+that takes too long.
+
+**A `stop` never ends a newer command of the same controller.** Any command other than
+`stop` gets `rate_limited` while an earlier command of that controller, including a
+`stop`, is still waiting or has not been answered by the player. So no `play` can get
+ahead of a waiting `stop`, and the commands of one controller reach the player in the
+order they were sent. The engine needs no queue for this. A client that wants to play
+something after a `stop` waits for the reply to the `stop` first.
 
 **One controller's `stop` does not drop another controller's waiting `play`.** That
 `play` can still start after the `stop`, and so can one from the command line. A user
@@ -294,10 +305,11 @@ in any state.
   client refuses it. It must not keep a refused call to send it later.
 
 **The block ends by itself**, so that an unattended home does not stay blocked. It ends
-as soon as one of these is true:
+once the client **has received the fresh snapshot** and one of these is true:
 
-- A command that was allowed during the block, and sent after the unknown one, gets
-  `accepted`. No other reply ends it, because a rejection or an error can come from the
+- A command that was allowed during the block, and sent after the unknown one, has got
+  `accepted`. If that was a user's `stop` sent before the snapshot arrived, the block
+  ends when the snapshot does. No other reply ends it, because a rejection or an error can come from the
   engine without reaching the player.
 - **60 seconds** have passed since the client received the fresh snapshot, its watch has
   stayed live, and it has sent no command in that time. A new snapshot after a lost
@@ -309,26 +321,33 @@ reply, starts blocked.
 
 Why this is safe:
 
-- **No double effect.** The engine hands over no further command, except a `stop`, until
-  the player itself has answered the earlier one. This holds after the engine has sent
-  `unknown`, and across reconnects. If the player hangs for longer than 60 seconds, a new
-  command gets `rate_limited` and is not added behind the old one.
+- **No double effect.** The engine hands over no further command of this controller,
+  except one `stop`, until the player itself has answered every earlier one, including an
+  earlier `stop`. This holds after the engine has sent `unknown`, and across reconnects.
+  If the player hangs for longer than 60 seconds, a new command gets `rate_limited` and
+  is not added behind the old one.
 - **`accepted` proves the order.** The player takes commands one at a time in the order
   of handover. So the unknown command has run by then, or never will: a `stop` drops a
   `play` that is still waiting, and a lost connection drops anything not handed over.
 - **60 seconds outlast the effects of the unknown command.** The engine read that command
   before it sent the fresh snapshot, or lost it with the old connection. From then on it
-  takes at most 5 seconds until handover. The player may first have to finish its current
-  work and the 4 commands its queue can hold. With the unknown command that makes 6
-  steps, each up to 3 seconds if all three helper programs have to be killed. The event
+  takes at most 5 seconds until handover. The player then needs at most 6 steps: its
+  current work, the 4 places of its queue, and the separate place for a `stop`. The
+  unknown command is in one of these places. Each step takes up to 3 seconds, if all
+  three helper programs have to be killed. The event
   can then wait 1 second for coalescing and 10 seconds for an acknowledgement. That is 34
-  seconds, and the rest is margin. So an automation triggered by the late effect still
-  meets the block.
+  seconds, and the rest is margin. So an automation triggered by the command taking
+  effect still meets the block.
 
-One case remains. If storage blocks the player's own thread for longer, the effect and
-its event can come after the block has ended, and can then trigger an automation. That
-automation reacts to a real change, as it would without the unknown outcome. The unknown
-command still takes effect at most once.
+Two kinds of event can still come after the block has ended, and can then trigger an
+automation:
+
+- the effect itself, if storage blocks the player's own thread for longer; and
+- later consequences of the command, at any time. For example, a `play` that was taken
+  can change to `failed` or skip a file long afterwards, when a slow file gives no audio.
+
+Such an automation reacts to a real change, as it would without the unknown outcome. The
+unknown command still takes effect at most once.
 
 The rule is the same for all commands. `pause` or `stop` could safely be allowed earlier,
 but repeating `play` starts a track again and a late `resume` can undo a pause.
@@ -419,7 +438,8 @@ abandons the call, drops its late answer, and keeps counting it until it returns
   path, nor to answer a watch, a cursor or any command other than `play`.
 - So [`stop`](#stop) never waits for storage. It waits only for an earlier `stop` of the
   same controller, and for the player to take it. The other commands do not wait for
-  storage either, but get `rate_limited` while the client's own `play` is unanswered.
+  storage either, but get `rate_limited` while an earlier command of the same controller
+  is unanswered.
 - A browse that was abandoned keeps no list and issues no identifiers.
 - If storage blocks the player's own thread, commands become `unknown`.
 
@@ -438,7 +458,7 @@ The [base bounds](README.md#bounds-and-lifecycle) apply. In addition:
 | Snapshot message | 4 KiB |
 | Request deadline | `timeoutMs`, 1 to 5,000 ms; clients should use 5,000 for `play` and browse |
 | Requests in progress per connection | One browse, one command, one `stop` and one other, which can be a second `stop`; excess gets `rate_limited` |
-| Commands handed over and unanswered per controller | One, and one `stop`, until the player itself answers, also after `unknown` and across reconnects; another command gets `rate_limited`, another `stop` waits |
+| Commands handed over and unanswered per controller | One command and, after it, one `stop`. They count until the player itself answers, also after `unknown` and across reconnects. Meanwhile a further `stop` waits, and any other command gets `rate_limited` |
 | Block after an unknown outcome | Ends after 60 seconds at the latest if the watch stays live and no command is sent |
 | Time left at handover | 500 ms or more |
 | Identifiers | 4,096 per controller, for four controllers |
@@ -668,6 +688,7 @@ The contract asks for these. They must exist before an engine may echo the heade
   inside the engine process that serves the paired connection.
 - **Change notification**, as [set out below](#what-the-player-must-signal).
 - **Track instance**, and a seek that compares it in the player's own thread.
+- **Taking commands** [as set out below](#how-the-player-must-take-commands).
 - **Identifiers, pages and held lists.** `list` takes paths, returns all entries at
   once, and sorts by bytes rather than in playing order.
 - **The local-player right**, its grant, and a choice for the operator to give it.
@@ -721,11 +742,23 @@ device, can cause an event each second, which is the coalescing limit.
 
 Player work in progress signals the first two rows, but not yet the last two.
 
-The player must also report **when it has really finished a command**, however late.
-Today it stops waiting for its own answer after 4 seconds and reports `player_busy`,
-while the command can still run. The engine needs the late answer to know when it may
-hand over the next one. Handover itself must not wait: the command enters the player's
-queue in that step or not at all.
+### How the player must take commands
+
+- **Handover does not wait.** The player takes a command into its queue at once, or
+  refuses it at once and never runs it. A refusal is distinct from a late answer. A
+  `stop` is never refused because the queue is full.
+- **Commands run in the order of handover**, one at a time, `stop` included.
+- **The engine can still wait for the end of a command after it has given up on the
+  reply.** It needs this to know when it may hand over the next one. Finished means that
+  the player's thread has carried the command out and that the status shows it. It does
+  not mean that a file opened or that sound came out.
+- If the player's thread ends first, the wait ends with an error. The command is then
+  unknown. Nothing that was handed over runs any more, and further commands get
+  `unavailable`.
+
+The player's author has confirmed this design, but it is not written yet. Today the
+player stops waiting after 4 seconds and reports `player_busy`, which it also reports for
+a full queue.
 
 ## Verification
 

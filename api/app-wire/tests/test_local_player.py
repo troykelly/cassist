@@ -324,8 +324,10 @@ class LocalPlayer(unittest.TestCase):
         handover = TEXT.split('**Handover** is')[1].split('\n\n')[0]
         self.assertEqual(re.findall(r'\d+', handover), ['500', '500', '500'])
         self.assertIn('answered 250 ms before the deadline', TEXT)
-        # Deadline, six steps of the player, coalescing and acknowledgement.
-        self.assertEqual(5 + 6 * 3 + 1 + 10, 34)
+        # Deadline; current work, queue of four and place for a stop, 3 s each;
+        # coalescing and acknowledgement.
+        self.assertEqual(5 + (1 + 4 + 1) * 3 + 1 + 10, 34)
+        self.assertIn('needs at most 6 steps', TEXT)
         self.assertRegex(TEXT, r'That is 34\s+seconds')
         self.assertIn('- **60 seconds** have passed since the client received the fresh snapshot', TEXT)
         self.assertIn('after 60 seconds at the latest', limits['Block after an unknown outcome'])
