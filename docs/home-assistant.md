@@ -12,6 +12,8 @@ explicitly allowed it for your Home Assistant.
 **Pairing needs a player version that supports network control, with network control
 switched on.** If `cassist-engine player pair` gives no code, it says why: follow what it
 says. A player that does not know the command is too old.
+Once the player supports it, the [player's guide](local-player.md) says how to switch
+network control on.
 
 ## Pair your player
 
@@ -27,7 +29,7 @@ To let Home Assistant look but not control, run `cassist-engine player pair --vi
 
 Approval usually lasts 30 days. Home Assistant reminds you 7 days before it ends. To renew it, or to change between view only and control, run `cassist-engine player pair` again (with `--view-only` for view only). Then go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reconfigure**. If Home Assistant already asks you to pair again, answer that request.
 
-Keep the address of the music computer the same, for example with a reservation in your router. The player keeps its pairings for one address. If the address has changed, the easiest way is to give the computer its old address again: the pairing then works as before. If you cannot do that, `cassist-engine player pair` says what to do on the music computer. Then select **Reconfigure** and enter the new address and code.
+Give the music computer a fixed address, for example with a reservation in your router. If the address changes anyway, see the [player's guide](local-player.md) first. To go on with the new address, run `cassist-engine player pair` again, select **Reconfigure** as above, and enter the new address and code.
 
 ## What you see
 
