@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    lan::{AccessList, Permission},
-    lan_service::{http, PairingHandoff},
+    lan::{AccessList, Permission, Secret},
+    lan_service::{http, ws, PairingHandoff},
 };
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use serde_json::Value;
@@ -69,6 +69,27 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+/// Longer than any save here takes.
+const LONG: Duration = Duration::from_secs(20);
+
+/// Opens the pairing directory again, as the owner does after a revocation.
+fn reopen(fixture: &Fixture) -> impl FnOnce() -> io::Result<OwnedFd> + Send + 'static {
+    let path = fixture.path.clone();
+    move || File::open(path).map(OwnedFd::from)
+}
+
+fn revoke(service: &LocalService, fixture: &Fixture, id: GrantId) -> (bool, RevocationSave) {
+    let revocation = service.revoke_grant_saved(id, reopen(fixture)).unwrap();
+    (revocation.found, revocation.wait(LONG).unwrap())
+}
+
+/// Whether the stored file names this grant.
+fn stores(fixture: &Fixture, id: GrantId) -> bool {
+    fs::read_to_string(fixture.path.join("controllers.json"))
+        .unwrap()
+        .contains(&id.wire())
 }
 
 fn category(result: Result<LocalService, PairingStartError>) -> &'static str {
@@ -300,4 +321,172 @@ fn a_pairing_that_is_not_saved_is_unavailable_and_keeps_the_grant() {
         problem(PairingError::InvalidGrant.into()),
         Problem::InvalidGrant
     ));
+}
+
+#[test]
+fn a_revocation_reports_whether_it_was_saved_and_where() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    let token = pair(&service, &grant);
+    let blocker = fixture.path.join("controllers.json.tmp");
+    fs::create_dir(&blocker).unwrap();
+    let (found, save) = revoke(&service, &fixture, grant.id);
+    let RevocationSave::NotSaved(Some(error)) = save else {
+        panic!("{save:?}");
+    };
+    assert!(found);
+    assert_eq!(error.category(), "pairing_save_failed");
+    assert_eq!(get(&service, "/v1/capabilities", &token), 401);
+    assert!(stores(&fixture, grant.id));
+    fs::remove_dir(&blocker).unwrap();
+    let repeated = revoke(&service, &fixture, grant.id);
+    assert_eq!(repeated, (false, RevocationSave::Saved));
+    assert!(!stores(&fixture, grant.id));
+
+    let elsewhere = Fixture::new();
+    let replaced = (false, RevocationSave::DirectoryReplaced);
+    assert_eq!(revoke(&service, &elsewhere, grant.id), replaced);
+    let missing = service.revoke_grant_saved(grant.id, || Err(io::ErrorKind::NotFound.into()));
+    let save = missing.unwrap().wait(LONG).unwrap();
+    assert_eq!(save, RevocationSave::DirectoryReplaced);
+}
+
+#[test]
+fn a_revocation_closes_sockets_while_the_disk_hangs() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    // A player token cannot open a socket yet.
+    let [first, second, last] = [(); 3].map(|()| narrow(&service));
+    let stored = player(&service);
+    let tokens = [&first, &second, &last].map(|grant| pair(&service, grant));
+    let stored_token = pair(&service, &stored);
+    let socket = |token: &str| {
+        let bearer = Secret::parse(token).unwrap();
+        ws::Admission::new(&service.state, bearer, false, false, false).unwrap()
+    };
+    let slots = &pairings(&service).revokes;
+    wait_for("the redemption", || {
+        pairings(&service).redeems.available_permits() == REDEEM_SLOTS
+    });
+    let held = pairings(&service).store.hold_disk();
+    let waiting = service
+        .revoke_grant_saved(first.id, reopen(&fixture))
+        .unwrap();
+    let open = socket(&tokens[1]);
+    let also_waiting = service
+        .revoke_grant_saved(second.id, reopen(&fixture))
+        .unwrap();
+    assert!(open.is_invalidated());
+    assert_eq!(slots.available_permits(), 0);
+
+    // No slot is left. Only the save is missing.
+    let open = socket(&tokens[2]);
+    for (id, token) in [(last.id, &tokens[2]), (stored.id, &stored_token)] {
+        let not_saved = (true, RevocationSave::NotSaved(None));
+        assert_eq!(revoke(&service, &fixture, id), not_saved);
+        assert_eq!(get(&service, "/v1/capabilities", token), 401);
+    }
+    assert!(open.is_invalidated());
+    assert!(service.paired_controllers().unwrap().is_empty());
+    let waiting = waiting.wait(Duration::ZERO).unwrap_err();
+    assert!(waiting.found);
+
+    drop(held);
+    for waiting in [waiting, also_waiting] {
+        assert_eq!(waiting.wait(LONG).unwrap(), RevocationSave::Saved);
+    }
+    wait_for("a free slot", || slots.available_permits() > 0);
+    let repeated = revoke(&service, &fixture, stored.id);
+    assert_eq!(repeated, (false, RevocationSave::Saved));
+    assert!(!stores(&fixture, stored.id));
+}
+
+#[test]
+fn a_late_pairing_is_listed_recoverable_and_revocable() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    let held = pairings(&service).store.hold_disk();
+    assert_eq!(status(&redeem_grant(&service, &grant, 1)), 503);
+    assert!(service.paired_controllers().unwrap().is_empty());
+    drop(held);
+    wait_for("the late pairing", || {
+        !service.paired_controllers().unwrap().is_empty()
+    });
+    let list = service.paired_controllers().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].grant_id, grant.id);
+    let token = pair(&service, &grant);
+    assert_eq!(get(&service, "/v1/capabilities", &token), 404);
+    let revoked = revoke(&service, &fixture, grant.id);
+    assert_eq!(revoked, (true, RevocationSave::Saved));
+    assert!(service.paired_controllers().unwrap().is_empty());
+    assert_eq!(get(&service, "/v1/capabilities", &token), 401);
+}
+
+#[test]
+fn a_grant_revoked_while_its_pairing_waits_leaves_no_controller() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    let held = pairings(&service).store.hold_disk();
+    thread::scope(|scope| {
+        let redeeming = scope.spawn(|| redeem_grant(&service, &grant, 1));
+        wait_for("the redemption", || {
+            pairings(&service).redeems.available_permits() < REDEEM_SLOTS
+        });
+        let revocation = service
+            .revoke_grant_saved(grant.id, reopen(&fixture))
+            .unwrap();
+        assert!(revocation.found);
+        drop(held);
+        assert_eq!(revocation.wait(LONG).unwrap(), RevocationSave::Saved);
+        // 503 only if this machine is so slow that the client's wait ended.
+        assert!(matches!(status(&redeeming.join().unwrap()), 403 | 503));
+    });
+    wait_for("the redemption", || {
+        pairings(&service).redeems.available_permits() == REDEEM_SLOTS
+    });
+    assert!(service.paired_controllers().unwrap().is_empty());
+    assert!(!stores(&fixture, grant.id));
+    assert_eq!(status(&redeem_grant(&service, &grant, 1)), 403);
+}
+
+#[test]
+fn the_list_shows_when_and_how_each_controller_was_paired() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let before = ClockSample::now().unwrap().unix_seconds;
+    let control = player(&service);
+    pair(&service, &control);
+    let read = service
+        .issue_grant(Permission::Read, AccessList::for_local_player())
+        .unwrap();
+    pair(&service, &read);
+    pair(&service, &narrow(&service)); // Not stored, so not listed.
+    let after = ClockSample::now().unwrap().unix_seconds;
+    let list = service.paired_controllers().unwrap();
+    let shown: Vec<_> = list.iter().map(|c| (c.grant_id, c.permission)).collect();
+    let expected = [
+        (read.id, Permission::Read),
+        (control.id, Permission::Control),
+    ];
+    assert_eq!(shown, expected, "newest first");
+    for controller in &list {
+        assert!((before..=after).contains(&controller.paired_at_unix_seconds));
+        assert!(controller.expires_at_unix_seconds > after);
+    }
+    wait_for("slots", || {
+        pairings(&service).redeems.available_permits() == REDEEM_SLOTS
+    });
+    drop(service);
+    let service = fixture.start().unwrap();
+    assert_eq!(service.paired_controllers().unwrap(), list);
+
+    let id = list[1].controller_id;
+    let revocation = service.revoke_controller_saved(id, reopen(&fixture));
+    let save = revocation.unwrap().wait(LONG).unwrap();
+    assert_eq!(save, RevocationSave::Saved);
+    assert_eq!(service.paired_controllers().unwrap(), list[..1]);
 }

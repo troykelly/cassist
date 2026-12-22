@@ -4,14 +4,20 @@ use super::{
     http::{PairingRequest, Problem},
     Identity, LocalService, State,
 };
-use crate::lan::{ClockSample, PairingError, PairingStore, RedeemError, StoreError};
+use crate::lan::{
+    ClockSample, ControllerId, GrantId, LanAuthority, PairedController, PairingError, PairingStore,
+    RedeemError, Revocation, StoreError,
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::{
     fmt, io,
     net::{SocketAddr, TcpListener},
     os::fd::OwnedFd,
-    sync::Arc,
+    sync::{
+        mpsc::{self, RecvTimeoutError},
+        Arc,
+    },
     thread,
     time::Duration,
 };
@@ -32,9 +38,14 @@ const REDEEM_SLOTS: usize = 2;
 /// connection deadline, so that it still gets an answer. The save goes on.
 const REDEEM_WAIT: Duration = Duration::from_secs(3);
 
+/// Revocations that may wait for the disk at once. Kept apart, so that waiting
+/// redemptions cannot stop one from being saved.
+const REVOKE_SLOTS: usize = 2;
+
 pub(super) struct Pairings {
     store: PairingStore,
     redeems: Arc<Semaphore>,
+    revokes: Arc<Semaphore>,
 }
 
 /// Runs `work` on its own thread. Not on the runtime: that waits for its
@@ -101,6 +112,42 @@ impl From<RedeemError> for Problem {
     }
 }
 
+/// Whether a revocation will survive a restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevocationSave {
+    Saved,
+    /// A restart may bring the controller back. It is saved again later, and
+    /// repeating the revocation does so at once. `None` means that no save was
+    /// tried, because too many revocations already wait for the disk.
+    NotSaved(Option<StoreError>),
+    /// Saved, but the path does not lead to the directory that holds the save,
+    /// or that could not be checked. A restart may bring the controller back.
+    DirectoryReplaced,
+}
+
+/// A revocation that is in effect: the token is refused and its sockets are
+/// closed. Only the save may still be running.
+#[must_use]
+#[derive(Debug)]
+pub struct PairingRevocation {
+    /// Whether there was a grant or controller to revoke.
+    pub found: bool,
+    save: mpsc::Receiver<RevocationSave>,
+}
+
+impl PairingRevocation {
+    /// Blocks for at most `limit`. Gives itself back if the save still runs.
+    /// Until it has ended, tell the owner that it is revoked, but not saved.
+    pub fn wait(self, limit: Duration) -> Result<RevocationSave, Self> {
+        match self.save.recv_timeout(limit) {
+            Ok(save) => Ok(save),
+            // The save never started, or its thread failed.
+            Err(RecvTimeoutError::Disconnected) => Ok(RevocationSave::NotSaved(None)),
+            Err(RecvTimeoutError::Timeout) => Err(self),
+        }
+    }
+}
+
 /// Why a service that stores its pairings did not start.
 #[derive(Debug)]
 pub enum PairingStartError {
@@ -161,6 +208,83 @@ impl LocalService {
         Self::listen_with_pairings(listener, state, tls)
     }
 
+    /// The stored controllers, newest first, without any secret. Never waits
+    /// for the disk. A pairing that is still being saved is not in it yet.
+    pub fn paired_controllers(&self) -> Result<Vec<PairedController>, PairingError> {
+        Ok(self.state.authority()?.paired_controllers())
+    }
+
+    /// Trusted process owner only. Revokes a grant, and the controller from it,
+    /// at once, and then saves that. It never waits for the disk itself.
+    ///
+    /// `reopen` opens the path of the pairing directory again. It runs after
+    /// the save, to check that a restart will find it. An error here means that
+    /// nothing was revoked, as pairings are not stored or the service failed.
+    pub fn revoke_grant_saved(
+        &self,
+        id: GrantId,
+        reopen: impl FnOnce() -> io::Result<OwnedFd> + Send + 'static,
+    ) -> Result<PairingRevocation, PairingError> {
+        let pairings = self.pairings()?;
+        let found = self.revoke_grant(id)?;
+        Ok(
+            self.save_revocation(pairings, found, reopen, move |state, store| {
+                store.revoke_grant(&state.authority, ClockSample::now, id, |authority| {
+                    close_sockets(state, authority);
+                })
+            }),
+        )
+    }
+
+    /// Like `revoke_grant_saved`, for one controller.
+    pub fn revoke_controller_saved(
+        &self,
+        id: ControllerId,
+        reopen: impl FnOnce() -> io::Result<OwnedFd> + Send + 'static,
+    ) -> Result<PairingRevocation, PairingError> {
+        let pairings = self.pairings()?;
+        let found = self.revoke_controller(id)?;
+        Ok(
+            self.save_revocation(pairings, found, reopen, move |state, store| {
+                store.revoke_controller(&state.authority, ClockSample::now, id, |authority| {
+                    close_sockets(state, authority);
+                })
+            }),
+        )
+    }
+
+    fn pairings(&self) -> Result<&Pairings, PairingError> {
+        self.state
+            .pairings
+            .as_ref()
+            .ok_or(PairingError::Unavailable)
+    }
+
+    /// Repeats the revocation through the store, which always saves in full.
+    fn save_revocation(
+        &self,
+        pairings: &Pairings,
+        found: bool,
+        reopen: impl FnOnce() -> io::Result<OwnedFd> + Send + 'static,
+        revoke: impl FnOnce(&State, &PairingStore) -> Result<Revocation, StoreError> + Send + 'static,
+    ) -> PairingRevocation {
+        let (result, save) = mpsc::channel();
+        // If this does not start, it drops `result`, and `wait` reports that.
+        let _ = run(&self.state, &pairings.revokes, move |state, pairings| {
+            let saved = revoke(state, &pairings.store).and_then(|revocation| revocation.saved);
+            let _ = result.send(match saved {
+                Err(error) => RevocationSave::NotSaved(Some(error)),
+                Ok(()) => match reopen() {
+                    Ok(directory) if pairings.store.is_directory(&directory) == Ok(true) => {
+                        RevocationSave::Saved
+                    }
+                    _ => RevocationSave::DirectoryReplaced,
+                },
+            });
+        });
+        PairingRevocation { found, save }
+    }
+
     fn listen_with_pairings(
         listener: TcpListener,
         state: Arc<State>,
@@ -169,6 +293,12 @@ impl LocalService {
         let address = listener.local_addr()?;
         Ok(Self::listen(listener, address, state, tls)?)
     }
+}
+
+fn close_sockets(state: &State, authority: &LanAuthority) {
+    state
+        .app
+        .invalidate(|id, revision| !authority.has_binding(id, revision));
 }
 
 fn open(identity: Identity, directory: OwnedFd) -> Result<Arc<State>, PairingStartError> {
@@ -185,6 +315,7 @@ fn open(identity: Identity, directory: OwnedFd) -> Result<Arc<State>, PairingSta
     state.pairings = Some(Pairings {
         store,
         redeems: Arc::new(Semaphore::new(REDEEM_SLOTS)),
+        revokes: Arc::new(Semaphore::new(REVOKE_SLOTS)),
     });
     Ok(Arc::new(state))
 }

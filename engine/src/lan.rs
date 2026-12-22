@@ -34,6 +34,8 @@ const MAX_ACL_IDS: usize = 64;
 const MAX_ID_LEN: usize = 64;
 const GRANT_SECS: u64 = 300;
 const RECOVERY_SECS: u64 = 60;
+/// `PairedController` derives the time of pairing from this. To change it, first
+/// store that time, which needs a new version of the store.
 const CREDENTIAL_SECS: u64 = 30 * 24 * 60 * 60;
 /// A stored authority refuses a new pairing that would live for less than this.
 /// Its time never goes back, so a clock behind it shortens new pairings.
@@ -1235,6 +1237,18 @@ mod durable {
         pub saved: Result<(), StoreError>,
     }
 
+    /// One stored controller, for the owner's list. Holds no secret.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PairedController {
+        pub controller_id: ControllerId,
+        /// Revokes this controller, also after a restart.
+        pub grant_id: GrantId,
+        pub permission: Permission,
+        /// The wall clock when it was paired, so wrong if that clock was.
+        pub paired_at_unix_seconds: u64,
+        pub expires_at_unix_seconds: u64,
+    }
+
     struct Snapshot {
         records: Vec<Record>,
         wall: u64,
@@ -1670,6 +1684,24 @@ mod durable {
     }
 
     impl LanAuthority {
+        /// The stored controllers, newest first. From memory, not the disk.
+        pub fn paired_controllers(&self) -> Vec<PairedController> {
+            let stored = self.controllers.iter().rev().filter(|c| c.stored);
+            let mut list: Vec<_> = stored
+                .map(|c| PairedController {
+                    controller_id: c.id,
+                    grant_id: c.grant,
+                    permission: c.permission,
+                    paired_at_unix_seconds: c
+                        .expires_at_unix_seconds
+                        .saturating_sub(CREDENTIAL_SECS),
+                    expires_at_unix_seconds: c.expires_at_unix_seconds,
+                })
+                .collect();
+            list.sort_by_key(|c| std::cmp::Reverse(c.paired_at_unix_seconds));
+            list
+        }
+
         /// Takes a clock sample, expires what is due, and returns the sample.
         fn observe(
             &mut self,
@@ -1726,7 +1758,7 @@ mod durable {
     }
 }
 #[cfg(target_os = "linux")]
-pub use durable::{PairingStore, RedeemError, Revocation, StoreError};
+pub use durable::{PairedController, PairingStore, RedeemError, Revocation, StoreError};
 
 /// Valid only under the same authority lock and clock sample as authentication.
 pub(crate) struct Authenticated<'a>(&'a Controller, &'a RefCell<OutputIndex>);

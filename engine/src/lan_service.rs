@@ -25,7 +25,7 @@ use crate::lan::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 pub use library::{LibraryAccount, LibraryAdapter, LibraryCatalog};
 #[cfg(target_os = "linux")]
-pub use pairing::PairingStartError;
+pub use pairing::{PairingRevocation, PairingStartError, RevocationSave};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Serialize;
 pub use sessions::SessionCatalog;
@@ -535,6 +535,7 @@ impl LocalService {
     }
 
     /// Trusted process owner only. Also revokes a controller whose reply was lost.
+    /// If pairings are stored, use `revoke_grant_saved`.
     pub fn revoke_grant(&self, id: GrantId) -> Result<bool, PairingError> {
         let mut authority = self.state.authority()?;
         let revoked = authority.revoke_grant_immediately(id);
@@ -544,7 +545,8 @@ impl LocalService {
         Ok(revoked)
     }
 
-    /// Trusted process owner only. Does not stop playback.
+    /// Trusted process owner only. Does not stop playback. If pairings are
+    /// stored, use `revoke_controller_saved`.
     pub fn revoke_controller(&self, id: ControllerId) -> Result<bool, PairingError> {
         let mut authority = self.state.authority()?;
         let revoked = authority.revoke_controller_immediately(id);
