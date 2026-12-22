@@ -5,6 +5,8 @@ import unittest
 from datetime import timedelta
 from pathlib import Path
 
+from homeassistant.const import EntityCategory
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.json import ExtendedJSONEncoder
 from homeassistant.util import dt as dt_util
 
@@ -49,6 +51,17 @@ class SensorTest(PlayerCase):
             with self.subTest(expected=expected, changes=list(changes)):
                 self.runtime.publish(**changes)
                 self.assertEqual(self.state(STATUS).state, expected)
+
+    async def test_an_old_snapshot_does_not_hide_a_lost_connection(self):
+        await self.add_sensors()
+        self.runtime.publish(access=Access.WAITING)  # the snapshot is still there
+        self.assertEqual(self.state(STATUS).state, "reconnecting")
+
+    async def test_both_are_diagnostic(self):
+        await self.add_sensors()
+        registry = er.async_get(self.hass)
+        for entity_id in (STATUS, APPROVAL):
+            self.assertIs(registry.async_get(entity_id).entity_category, EntityCategory.DIAGNOSTIC)
 
     async def test_status_options_and_icons_match_the_texts(self):
         strings = json.loads((HERE / "strings.json").read_text(encoding="utf-8"))

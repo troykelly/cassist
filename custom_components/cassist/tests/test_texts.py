@@ -106,6 +106,13 @@ class TextsTest(unittest.TestCase):
         english = json.loads((HERE / "translations/en.json").read_text(encoding="utf-8"))
         self.assertEqual(english, resolve(STRINGS))
 
+    def test_manifest_promises(self):
+        manifest = json.loads((HERE / "manifest.json").read_text(encoding="utf-8"))
+        # Local, and pushed: the integration never polls and needs no cloud.
+        self.assertEqual(manifest["iot_class"], "local_push")
+        self.assertEqual(manifest["integration_type"], "device")
+        self.assertEqual((manifest["domain"], manifest["config_flow"]), ("cassist", True))
+
     def test_manifest_accepts_the_tested_dependencies(self):
         manifest = json.loads((HERE / "manifest.json").read_text(encoding="utf-8"))
         allowed = {item.name: item.specifier for item in map(Requirement, manifest["requirements"])}

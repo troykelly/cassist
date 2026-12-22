@@ -17,7 +17,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 from homeassistant.util.ulid import ulid_at_time
 
-from custom_components.cassist import media_player
+from custom_components.cassist import browse, media_player
 from custom_components.cassist._player_types import (
     Command,
     PlayerState,
@@ -30,6 +30,7 @@ from custom_components.cassist.entity import is_person
 from custom_components.cassist.tests.player_fixture import (
     DOMAIN,
     FOLDER_ID,
+    FORMER,
     INSTANCE,
     MACHINE,
     PERSON,
@@ -110,6 +111,19 @@ class MediaPlayerTest(PlayerCase):
         self.assertEqual(self.state().state, "unavailable")
         self.assertNotIn("media_title", self.state().attributes)
 
+    async def test_an_old_snapshot_is_never_shown_without_a_connection(self):
+        await self.add_player()
+        self.runtime.publish(access=Access.WAITING)  # the snapshot is still there
+        self.assertEqual(self.state().state, "unavailable")
+
+    async def test_a_jump_back_to_the_same_position_is_written(self):
+        first = snapshot()
+        self.runtime.snapshot = first
+        before = (await self.add_player()).attributes["media_position_updated_at"]
+        self.runtime.publish(snapshot=snapshot(received=first.received + 30))
+        after = self.state().attributes["media_position_updated_at"]
+        self.assertAlmostEqual((after - before).total_seconds(), 30, delta=1)
+
     async def test_position_never_exceeds_the_length(self):
         self.runtime.snapshot = snapshot(track=track(position_ms=245_800))
         self.assertEqual((await self.add_player()).attributes["media_position"], 245)
@@ -187,9 +201,12 @@ class MediaPlayerTest(PlayerCase):
     async def test_person(self):
         person = Context(user_id=PERSON)
         self.assertTrue(await is_person(self.hass, person))
+        recent = Context(user_id=PERSON, id=ulid_at_time(time.time() - 4))
+        self.assertTrue(await is_person(self.hass, recent))
         for context in (
             None, Context(user_id="synthetic-unknown"),
-            Context(user_id=PERSON, id="not a ulid"),
+            Context(user_id=PERSON, id="not a ulid"), Context(user_id=FORMER),
+            Context(user_id=PERSON, id=ulid_at_time(time.time() - 5.2)),
             Context(user_id=PERSON, id=ulid_at_time(time.time() + 60)),
         ):
             self.assertFalse(await is_person(self.hass, context))
@@ -304,6 +321,20 @@ class MediaPlayerTest(PlayerCase):
         self.assertTrue(extras["can_expand"] and not extras["can_play"])
         self.assertEqual((song["media_class"], song["media_content_id"]), ("music", TRACK))
         self.assertTrue(song["can_play"] and not song["can_expand"])
+
+    async def test_browse_texts_are_in_the_language_of_the_server(self):
+        await self.add_player()
+        self.hass.config.language = "de"
+        asked = []
+
+        async def translations(_hass, language, category, integrations):
+            asked.append((language, category, integrations))
+            return {f"component.{DOMAIN}.common.library_root": "Synthetische Musik"}
+
+        with patch.object(browse, "async_get_translations", translations):
+            shown = await self.entity().async_browse_media()
+        self.assertEqual(asked, [("de", "common", {DOMAIN})])
+        self.assertEqual(shown.title, "Synthetische Musik")
 
     async def test_empty_folder(self):
         await self.add_player()

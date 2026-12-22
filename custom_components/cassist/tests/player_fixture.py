@@ -46,6 +46,7 @@ TITLE = "Synthetic title"
 SKIPPED_TITLE = "Synthetic skipped title"
 PERSON = "synthetic-person"
 MACHINE = "synthetic-machine"
+FORMER = "synthetic-former-person"
 
 
 def track(**changes):
@@ -130,10 +131,10 @@ class PlayerCase(unittest.IsolatedAsyncioTestCase):
         self.hass.config_entries = Mock(async_wait_initialized=AsyncMock())
         users = {
             id: User(
-                name=id, perm_lookup=None, id=id, is_owner=True, is_active=True,
+                name=id, perm_lookup=None, id=id, is_owner=True, is_active=id != FORMER,
                 system_generated=id == MACHINE,
             )
-            for id in (PERSON, MACHINE)
+            for id in (PERSON, MACHINE, FORMER)
         }
 
         async def get_user(user_id):
