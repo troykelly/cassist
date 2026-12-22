@@ -14,6 +14,7 @@ it needs the owner's exception for one named machine. No exception exists today.
 | `machine` | The one-way value the refusal prints for this machine, not its machine ID |
 | `owner` | Optional: who granted the exception. This repository is public |
 | `decision` | Where the decision and its limits are recorded |
+| `network_control` | Optional: where the owner's separate decision on [network control](#network-control) is recorded. Without it, network control is refused |
 
 Only the owner can grant it, and it needs the usual review. The tool reads the
 local copy of `origin/main` and never fetches, so it notices a revoked exception
@@ -118,6 +119,56 @@ If `~/.local/bin` is not on your `PATH`, or another program with that name comes
 first, the tool says so and prints the full path. It never edits shell profiles.
 `status` repeats this advice.
 
+## Network control
+
+**Off, and not offered yet.** `lan on` refuses. The player cannot yet keep a
+taken-over `ffmpeg` or `aplay` away from the key that protects this connection.
+The rest of this section says how it will work. No real device has used it.
+
+```sh
+tools/private-install/private_install.py lan on --address 192.168.1.20
+tools/private-install/private_install.py lan off
+```
+
+`lan on` opens one port, 8443 unless you give `--port`, at one private address of
+this machine. It needs all of these, or it refuses:
+
+- the owner's own decision for it, in `network_control` of the exception record;
+- a sound card used directly. With a sound server, a hostile music file could get
+  outside the protection and reach the key;
+- an installed service whose full protection is confirmed, before and after;
+- a port that is free, and an address that this machine has and other devices can
+  use. So 127.0.0.1 is refused, and so are addresses that change by themselves
+  (169.254.x.x, fe80::). Keep the address the same, for example with a reservation in
+  your router.
+
+If the player does not confirm that network control runs, the earlier settings are
+put back. The tool does not change a firewall. `lan off` stops the player to close the
+port, then starts it again without it, so the music stops. The port stays closed even
+if the player then does not start. `rollback` never opens a port
+that is closed, and turns network control off if the earlier version cannot have it.
+A later `upgrade` does not turn it on again: run `lan on`.
+
+While the player cannot start, for example without a sound card, the port is closed. It
+opens for a moment at each retry, every 15 seconds, and stays open once the player runs.
+
+Music does not depend on any of this. The player also starts without the folder below
+or without the port. The programs of the check before each start never get the open
+port. Other systemd files for the port that start programs or open another port are
+outside the player's protection: `status` reports them, and `install`, `upgrade` and
+`rollback` refuse.
+
+**The key and the paired devices** are in `~/.local/state/cassist-player`, or below
+`XDG_STATE_HOME`. `lan off` and `uninstall` keep them and `uninstall` names the
+folder. `uninstall --delete-pairings` deletes them: every device must then be paired
+again. If the tool cannot remove the install and prints steps to do by hand, that
+folder is yours to keep or delete after the player has stopped.
+
+**Before a backup of that folder, stop the player:**
+`systemctl --user stop cassist-player.socket cassist-player.service`. While it runs,
+and after a crash, the folder is closed even to you (mode 0400), so a backup would
+miss it. Whoever has a copy of the key can pretend to be this player.
+
 ## If something goes wrong
 
 A new version has about 45 seconds to prove itself: one process must answer as
@@ -193,6 +244,8 @@ the player runs needs a service restart after it returns.
 | --- | --- |
 | Versions, settings and lock | `~/.local/share/cassist-private-player/` |
 | Service | `~/.config/systemd/user/cassist-player.service` |
+| Port for network control, only while it is on | `~/.config/systemd/user/cassist-player.socket` |
+| Key and paired devices, only if network control was ever on | `~/.local/state/cassist-player/` |
 | Command | `~/.local/bin/cassist-engine`, a link to `current/cassist-engine` in the data folder |
 
 `XDG_DATA_HOME` and `XDG_CONFIG_HOME` are respected. The service file names the
