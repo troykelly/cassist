@@ -61,30 +61,56 @@ export class BrowseRelay {
     }
   }
 
-  #close(socket) {
-    this.#forget(socket);
-    try { socket.close(1008); } catch { /* already closed */ }
+  // The only way this relay ends a leg. The runtime keeps listing a socket
+  // whose peer withholds its Close reply, so clear the recovery metadata of
+  // this exact socket before trying the close. If an engine's metadata cannot
+  // be cleared, the authority row denies recovery of its spent lease instead;
+  // that is a no-op for any lease other than the current one, so a late event
+  // from an old socket cannot reach its replacement.
+  #close(socket, binding = this.#sockets.get(socket)?.attachment) {
+    try {
+      // A socket still listed after an earlier pass is already null: nothing
+      // to recover, so nothing to write. A failed read never skips the clear.
+      if (this.#sockets.has(socket) || !this.#cleared(socket)) socket.serializeAttachment(null);
+    }
+    catch {
+      binding ??= this.#attachment(socket);
+      if (binding?.leg === 'engine') this.#deps.retireEngineLease?.(binding);
+    }
+    finally {
+      this.#forget(socket);
+      try { socket.close(1008); } catch { /* already closed */ }
+    }
   }
 
-  #retireEngine(socket) {
-    if (this.#engine !== socket) return;
-    this.#retireAttachment(socket,this.#sockets.get(socket).attachment);
+  #cleared(socket) {
+    try { return socket.deserializeAttachment() === null; }
+    catch { return false; }
   }
 
-  #retireAttachment(socket,binding) {
-    // Invalidate recovery before trying the close; some runtimes can still
-    // enumerate closing sockets. If the metadata write fails, the existing
-    // authority row can deny recovery of this exact spent lease instead.
-    try { socket.serializeAttachment(null); }
-    catch { this.#deps.retireEngineLease?.(binding); }
-    finally { this.#close(socket); }
+  #open(socket) {
+    try { return socket.readyState === 1; }
+    catch { return false; /* unable to establish a usable native leg */ }
+  }
+
+  // Admission counts only legs this instance adopted and could still use.
+  // Everything else is retired by the caller, never merely left uncounted.
+  // A socket whose clear and close were both lost stays open with a readable
+  // attachment, so neither of those alone proves it live. Adoption excludes it
+  // here. The other two are defence in depth for the composed owner: an adopted
+  // app is always bound to the adopted engine, because #forget drops them
+  // together, and every committed authority change runs invalidateAuthority
+  // (or faults the owner) before another admission.
+  #live(socket, engine) {
+    const a = this.#sockets.has(socket) && this.#attachment(socket);
+    return !!a && this.#open(socket) && (a.leg === 'engine' || (!!engine && boundApp(a, engine))) &&
+      (!this.#deps.recoverAuthority || this.#deps.recoverAuthority(a, engine) === true);
   }
 
   #canUseEngine(socket) {
     if (this.#engine !== socket) return false;
-    try { if (socket.readyState === 1) return true; }
-    catch { /* unable to establish a usable native leg */ }
-    this.#retireEngine(socket);
+    if (this.#open(socket)) return true;
+    this.#close(socket);
     return false;
   }
 
@@ -126,7 +152,7 @@ export class BrowseRelay {
     for (const socket of engines) {
       const candidate = this.#attachment(socket);
       if (candidate?.leg !== 'engine' || (this.#deps.recoverAuthority && this.#deps.recoverAuthority(candidate) !== true)) {
-        this.#close(socket);
+        this.#close(socket, candidate);
         continue;
       }
       if (e) {
@@ -139,14 +165,9 @@ export class BrowseRelay {
         // Other enumerated sockets may be unreadable and survive close.
         this.#deps.retireEngineLease?.(e);
         if (candidate.lease !== e.lease) this.#deps.retireEngineLease?.(candidate);
-        this.#retireAttachment(first,e);
-        this.#retireAttachment(socket,candidate);
-        for (const peer of engines) {
-          if (peer === first || peer === socket) continue;
-          const binding = this.#attachment(peer);
-          if (binding?.leg === 'engine') this.#retireAttachment(peer,binding);
-          else this.#close(peer);
-        }
+        this.#close(first,e);
+        this.#close(socket,candidate);
+        for (const peer of engines) if (peer !== first && peer !== socket) this.#close(peer);
         break;
       }
       e = candidate;
@@ -158,7 +179,7 @@ export class BrowseRelay {
     const leases = new Set();
     for (const socket of this.#ctx.getWebSockets('app')) {
       const a = this.#attachment(socket);
-      if (!this.#engine || !a || a.leg !== 'app' || a.pending || !boundApp(a, e) ||
+      if (!this.#engine || !a || a.leg !== 'app' || a.pending || !this.#open(socket) || !boundApp(a, e) ||
           recovered >= MAX_CLIENTS || (a.lease && leases.has(a.lease)) ||
           (this.#deps.recoverAuthority && this.#deps.recoverAuthority(a, e) !== true)) this.#close(socket);
       else {
@@ -212,11 +233,13 @@ export class BrowseRelay {
         const rolePeers = this.#ctx.getWebSockets(a.leg);
         let livePeers = 0;
         for (const incumbent of rolePeers) {
-          if (this.#attachment(incumbent)) livePeers++;
+          if (this.#live(incumbent, b)) livePeers++;
           else this.#close(incumbent);
         }
         if (a.leg === 'engine' ? livePeers !== 0 : livePeers >= MAX_CLIENTS) return denied;
         if (a.leg === 'app' && (this.#engine !== engine || b.expires <= d.wallClock())) return denied;
+        // Every refusal above is side-effect free for the presented lease.
+        // The owner spends it here, immediately before native allocation.
         if (accept !== undefined && accept() !== true) return denied;
         const pair = d.webSocketPair();
         const [client, server] = [pair[0], pair[1]];
@@ -232,7 +255,7 @@ export class BrowseRelay {
           }
           return d.upgradeResponse(client, a.leg);
         } catch {
-          this.#close(server);
+          this.#close(server, a);
           return denied;
         }
       }) ?? denied;
@@ -335,7 +358,7 @@ export class BrowseRelay {
       catch {
         // This call only sees a bounded, canonical string (never invalid
         // app input). A throw leaves delivery uncertain; never retry it.
-        this.#retireEngine(engine);
+        this.#close(engine);
         return true;
       }
       // A successful return only submits bytes to the runtime. A transition
@@ -384,8 +407,7 @@ export class BrowseRelay {
 
   webSocketClose(socket) {
     this.#init();
-    if (this.#engine === socket) this.#retireEngine(socket);
-    else this.#close(socket);
+    this.#close(socket);
   }
   webSocketError(socket) { this.webSocketClose(socket); }
 }

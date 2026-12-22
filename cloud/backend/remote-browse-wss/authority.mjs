@@ -201,19 +201,19 @@ export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgra
       locked = true;
       try {
         if (upgrading) {
-          // Burn the exact one-connection lease before any upgrade side
-          // effect. A failed upgrade requires a newly verified lease too.
-          const next = new Set(consumed).add(peer.lease);
-          const rows = storage.transactionSync(() => sql(`UPDATE browse_authority SET consumed = ?, observed_at = ?
-             WHERE singleton = ? AND revision = ? AND consumed = ? RETURNING revision`,
-           JSON.stringify([...next]),now,slot,revision,JSON.stringify([...consumed])));
-          if (rows.length !== 1) throw Error('authority owner changed');
-          consumed = next; observedAt = now;
-          // The relay calls this directly before native allocation, after
-          // inventory. An expiry after the write never undoes the burn.
-          if (proofDeadlines) return release(() => {
+          // The relay calls this once, synchronously, after its inventory
+          // and directly before native allocation: a harmless refusal keeps
+          // the lease, while no socket can exist before the durable burn.
+          // Nothing refunds a burn, including expiry or allocation failure.
+          return release(() => {
+            const next = new Set(consumed).add(peer.lease);
+            const rows = storage.transactionSync(() => sql(`UPDATE browse_authority SET consumed = ?, observed_at = ?
+               WHERE singleton = ? AND revision = ? AND consumed = ? RETURNING revision`,
+             JSON.stringify([...next]),now,slot,revision,JSON.stringify([...consumed])));
+            if (rows.length !== 1) throw Error('authority owner changed');
+            consumed = next; observedAt = now;
             const acceptAt = clock();
-            return acceptAt !== null && acceptAt < cutoff && matches(peer,acceptAt) &&
+            return acceptAt !== null && (!proofDeadlines || acceptAt < cutoff) && matches(peer,acceptAt) &&
               (peer.leg !== 'app' || matches(engine,acceptAt));
           });
         }

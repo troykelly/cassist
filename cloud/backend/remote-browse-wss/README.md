@@ -44,8 +44,14 @@ complete per-registration snapshots. Sequence gaps are allowed only because
 each snapshot is complete. Old or conflicting snapshots cannot revive grants.
 New grants use fresh nonsecret aliases with the snapshot sequence prefix;
 unchanged grants retain their alias and spent bit. Engine replacement mandates
-new app aliases. Upgrade burns the alias durably before allocating a pair
-(even a failed upgrade may spend it); reconnect requires a new verified lease.
+new app aliases. Upgrade inventories the leg first, then burns the alias
+durably immediately before allocating a pair, all in one synchronous owner
+turn. A refusal by the inventory leaves the lease unspent; once the burn
+commits nothing refunds it, including cutoff, allocation or hello failure. A
+burn that fails or matches no row allocates nothing and faults the live owner.
+No socket can exist before the burn, so eviction or a concurrent replay finds
+either an unspent lease with no socket or a spent one. Reconnect requires a new
+verified lease.
 The alias is not a bearer token. Only trusted runtime-owned attachments may
 recover already-admitted sockets, after current durable grant checks. Pending
 reads are dropped, not replayed. Updates commit before closing affected sockets
@@ -128,6 +134,7 @@ The cutoff does not extend or shorten the durable grant, session, engine, or
 paid generation lifetime. Resolve the digest against the already installed
 owner state, then recheck live authority and cutoff before the existing
 conditional lease burn and again immediately before native pair allocation.
+The burn follows the socket inventory and directly precedes that last check.
 The same owner orders revocation and consumption: a revocation that commits
 first denies allocation; a burn that commits first cannot be refunded if
 cutoff passes or native allocation fails. Once accepted, later dispatch, result
@@ -193,10 +200,34 @@ ASCII string; a native send exception is therefore ambiguous transport
 delivery, never a client-format error or grounds to retry. A successful
 return only submits bytes; if the engine is no longer open immediately after
 it, retire without replay or claiming delivery. A non-open native engine at
-authorized admission/release also retires that exact leg. Clear its
-runtime attachment before close and detach all bound pending reads and apps.
+authorized admission/release also retires that exact leg. Every relay close,
+for either leg and any reason, first clears that exact socket's
+runtime attachment, then detaches bound pending reads and apps, then closes.
+[`getWebSockets`](https://developers.cloudflare.com/durable-objects/api/state/#getwebsockets)
+can still return a socket after `close()` while its peer withholds the Close
+reply, so listing is not evidence of a live leg. Admission counts a listed
+socket only if this owner adopted it, it is open, its attachment is unexpired
+and it matches current authority (an app also the exact engine lease); any
+other is retired again, not just skipped. Recovery likewise refuses a non-open
+app. A retired peer can therefore hold a transport open, but not an engine
+place, an app slot or a fresh lease. This owner cannot
+force such a transport to end, and sets no bound on how many accumulate: each
+needs its own verified, burned lease, but a peer that withholds Close across
+many leases adds one listed socket per lease. Every inventory, recovery and
+invalidation of that registration and role is linear in them, and all
+registrations of a tenant share the platform limit of
+[32,768 sockets per Durable Object](https://developers.cloudflare.com/durable-objects/api/state/#acceptwebsocket).
+Before activation, the trusted lease issuer or ingress must bound unfinished
+closes per registration (by rate-limiting fresh leases or ending the transport
+within a fixed time after Close), and the hosted lifetime of an unanswered
+Close must be measured. An app has no durable retirement: if both
+its attachment clear and its close fail to take effect and the owner is then
+evicted, a still-open app with a current grant can be recovered.
 An app response send failure is app-local. No new SQL on the successful path;
-only constant-time ready-state and lease checks. If runtime retirement metadata
+only ready-state, grant and lease checks, over at most 16 listed live apps at an
+app admission. Closing a leg costs one attachment write. While that socket
+stays listed, each later pass costs one attachment read and one close retry,
+with no further write unless the clear itself keeps failing. If runtime retirement metadata
 cannot be written, or recovery finds multiple valid incumbent sockets, the
 same owner persists one typed retirement marker in
 the bounded use set for the exact spent engine lease. This is one conditional

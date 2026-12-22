@@ -77,7 +77,7 @@ export class NativeRelay extends DurableObject {
       bindings = grants.map((grant,i)=>describe(scope.registrations[i],grant));
     } else if (url.pathname === '/replace' && request.method === 'POST') {
       // Test-only ordered change. Uses new synthetic grants, not bearer replay.
-      const r = scope.registrations[1], until = Date.now()+10_000;
+      const r = scope.registrations[1], until = Date.now()+(url.searchParams.has('idle')?30_000:10_000);
       const pair = await Promise.all(['engine','app'].map(leg=>syntheticProof({environment,tenant,...r},leg,2,until)));
       const grant = engine(expires,pair[0].lease,2);
       result = [this.owner.applyEntitlement({environment,tenant,revision:3,paid:true,expires}),
@@ -101,6 +101,8 @@ export class NativeRelay extends DurableObject {
       const r = scope.registrations[0];
       result = this.owner.applyRegistration({environment,tenant,...r,revision:2,engine:null,apps:[]});
     }
+    else if (url.pathname === '/legs') result = Object.fromEntries(['engine','app'].map(leg=>
+      [leg,this.ctx.getWebSockets(`r2:${leg}`).map(s=>[s.readyState,s.deserializeAttachment()?.lease ?? null])]));
     else if (url.pathname === '/observe') result = 'observed';
     else return new Response(null,{status:404});
     const sql = this.sql.splice(0), handlers = this.handlers.splice(0);
@@ -172,6 +174,12 @@ export default {fetch(request,env) {
     const child=new URL(request.url);
     child.pathname=path.slice('/rust'.length);
     return env.RELAY.getByName('native-rust-relay').fetch(new Request(child,request));
+  }
+  const held=/^\/withheld\/(replaced|oversized)(\/(?:allocate|replace|upgrade|legs))$/.exec(path);
+  if (held) {
+    const child=new URL(request.url);
+    child.pathname=held[2];
+    return env.RELAY.getByName(`native-withheld-${held[1]}`).fetch(new Request(child,request));
   }
   if (['/rust/engine','/rust/app','/rust/disconnect'].includes(path))
     return env.RELAY.getByName('native-rust-relay').fetch(request);
