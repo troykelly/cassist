@@ -100,11 +100,21 @@ class DoneFlow(_Flow):
         return self.async_create_entry(data={})
 
 
+class UnreadableFlow(_Flow):
+    """The owner has checked the pairings that were in an unusable file."""
+
+    async def _confirmed(self) -> RepairsFlowResult:
+        if isinstance(name := (self.data or {}).get("file"), str):
+            await issues.finish_unreadable(self.hass, name)
+        return self.async_create_entry(data={})
+
+
 _FLOWS: dict[object, type[_Flow]] = {
     issues.APPROVAL_ENDING: ApprovalEndingFlow,
     issues.NOT_CONFIRMED: NotConfirmedFlow,
     "leftover": LeftoverFlow,
     "done": DoneFlow,
+    "unreadable": UnreadableFlow,
 }
 
 

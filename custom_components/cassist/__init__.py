@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Coroutine
+
     from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
 
@@ -14,6 +17,23 @@ def _entry_module():
     from . import _entry
 
     return _entry
+
+
+async def finish(hass: HomeAssistant, work: Coroutine[None, None, None], name: str) -> bool:
+    """Do work that must not stop half way; return whether a cancel came.
+
+    Core cancels what it does for a browser that goes away. The caller passes
+    that on once the work is done.
+    """
+    task = hass.async_create_task(work, name)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.wait([task])
+        except asyncio.CancelledError:
+            cancelled = True
+    task.result()
+    return cancelled
 
 
 def _have_core_save(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -60,7 +80,19 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool | 
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Delete the credential of a removed player."""
-    if entry.data:
+    """Delete the credential of a removed player.
+
+    Core plans to save the removal only after this. If a cancel came through
+    here, the entry would be back after a restart, without its credential. So
+    pass the cancel on in a way that reaches Core at its next real wait.
+    """
+    if not entry.data:
+        return
+
+    async def remove() -> None:
         player = await hass.async_add_import_executor_job(_player_module)
         await player.async_remove_player(hass, entry)
+
+    if await finish(hass, remove(), "cassist remove player") and (task := asyncio.current_task()):
+        task.uncancel()
+        task.cancel()

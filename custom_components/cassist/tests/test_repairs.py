@@ -1,20 +1,33 @@
 """Repairs exist exactly while they are true, and their windows act once."""
 
 import asyncio
+import json
+import logging
 import unittest
+from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from homeassistant.components.repairs import issue_handler
-from homeassistant.config_entries import ConfigEntry, ConfigEntryDisabler
+from homeassistant.config_entries import (
+    HANDLERS,
+    ConfigEntry,
+    ConfigEntryDisabler,
+)
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir
 
-from custom_components.cassist import _player_link, issues, repairs, runtime
+from custom_components.cassist import (
+    _player_link,
+    config_flow,
+    issues,
+    repairs,
+    runtime,
+)
 from custom_components.cassist._local_transport import IdentityMismatch
 from custom_components.cassist.const import COMMANDS, DOMAIN
 from custom_components.cassist.runtime import Access
-from custom_components.cassist.storage import PairingFile, StorageFailed
+from custom_components.cassist.storage import PairingFile, Recovery, StorageFailed
 from custom_components.cassist.tests.runtime_fixture import (
     DAY,
     NAME,
@@ -309,6 +322,77 @@ class RepairsTest(RuntimeCase):
         await self.until(lambda: self.player.access is Access.LIVE and not self.player._tasks)
         self.assertIsNone(await self.silent_since())
 
+    async def test_a_drop_while_the_date_is_being_cleared(self):
+        await self.silent()
+        await self.try_after(3600)
+        gate, real = asyncio.Event(), self.pairings.set_flags
+
+        async def slow(handle, **flags):
+            await gate.wait()
+            await real(handle, **flags)
+
+        self.engine.upgrade = "accept"
+        with patch.object(self.pairings, "set_flags", slow):
+            self.time.advance(60)
+            await self.until(lambda: self.player.access is Access.LIVE)
+            self.engine.upgrade = "503"
+            await self.engine.drop()
+            await self.until(lambda: self.player.access is Access.WAITING)
+            gate.set()
+            await self.attempt_failed()
+        self.engine.upgrade = "accept"
+        self.time.advance(90)
+        await self.until(lambda: self.player.access is Access.LIVE and not self.player._tasks)
+        self.assertIsNone(await self.silent_since())
+
+    async def test_a_player_that_is_back_while_the_date_is_being_saved(self):
+        await self.silent()
+        gate, begun, real = asyncio.Event(), asyncio.Event(), self.pairings.set_flags
+
+        async def slow(handle, **flags):
+            begun.set()
+            await gate.wait()
+            await real(handle, **flags)
+
+        with patch.object(self.pairings, "set_flags", slow):
+            self.time.wall += 3600
+            self.time.advance(self.player._timers["retry"].when - self.time.now)
+            await begun.wait()
+            self.engine.upgrade = "accept"
+            await self.until(lambda: "retry" in self.player._timers and not self.player._trying)
+            self.time.advance(60)
+            await self.until(lambda: self.player.access is Access.LIVE)
+            gate.set()
+            await self.until(lambda: not self.player._tasks)
+        self.assertIsNone(await self.silent_since())  # or a restart would count from there
+
+    async def test_a_date_that_could_not_be_saved_is_tried_again(self):
+        await self.silent()
+        began = int(self.time.wall)
+        with (
+            patch.object(PairingFile, "set_flags", side_effect=StorageFailed),
+            self.assertLogs("custom_components.cassist", "WARNING"),
+        ):
+            await self.try_after(3600)
+        self.assertIsNone(await self.silent_since())
+        await self.try_after(60)
+        self.assertEqual(await self.silent_since(), began)
+
+    async def test_a_token_that_goes_later_takes_its_repair_along(self):
+        await self.live()
+        await self.unload(self.entry)
+        with (
+            patch.object(self.pairings, "remove", side_effect=StorageFailed),
+            self.assertLogs("custom_components.cassist", "WARNING"),
+        ):
+            await self.remove()
+        self.assertEqual(self.issues(), {"pairing_not_deleted"})
+        with patch.object(self.pairings, "tidy", AsyncMock()):
+            await issues.tidy(self.hass)
+        self.assertEqual(self.issues(), {"pairing_not_deleted"})  # it is still there
+        await issues.tidy(self.hass)
+        self.assertEqual(self.issues(), set())
+
     async def test_the_repair_goes_when_nothing_tries_again(self):
         cases = (("401", Access.REMOVED, set()), ("no_echo", Access.UPDATE_NEEDED, {"update_needed"}))
         for upgrade, access, repairs_left in cases:
@@ -327,10 +411,12 @@ class RepairsTest(RuntimeCase):
 class LeftoverTest(RuntimeCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
-        self.later = []
+        self.later, self.names, self.delays = [], {}, {}
 
-        def call_later(_hass, _delay, job):
+        def call_later(_hass, delay, job):
             self.later.append(job.target)
+            self.names[job.target] = job.name
+            self.delays[job.target] = delay
             return lambda: self.later.remove(job.target)
 
         self.enterContext(patch.object(issues, "async_call_later", call_later))
@@ -380,6 +466,140 @@ class LeftoverTest(RuntimeCase):
         await self.later[-1](None)
         self.assertEqual(await self.left(), [])
         self.assertEqual(self.issues(), {"pairing_uncertain"})
+
+    def put_unusable(self, version=1):
+        """A file that parses but cannot be used, and no saved entry."""
+        path = Path(self.pairings._store.path)
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({
+            "version": version, "minor_version": 1, "key": path.name, "data": ["synthetic"],
+        }), encoding="utf-8")
+        (path.parent / "core.config_entries").write_text(json.dumps({
+            "version": 1, "minor_version": 5, "key": "core.config_entries", "data": {"entries": []},
+        }), encoding="utf-8")
+        return path
+
+    async def test_an_unusable_file_makes_way_and_the_owner_hears_of_it(self):
+        path = self.put_unusable()
+        await issues.recover(self.hass)
+        issue, = ir.async_get(self.hass).issues.values()
+        name = issue.translation_placeholders["file"]
+        self.assertEqual(issue.translation_placeholders, {**COMMANDS, "file": name})
+        self.assertEqual((issue.translation_key, issue.is_persistent), ("pairings_unreadable", True))
+        self.assertFalse((path.parent / name).exists())  # no entry needs it: deleted
+        self.assertNotIn("/", name)
+
+        for _ in range(2):  # repeated calls add no repair and no timer
+            await issues.recover(self.hass)
+        self.assertEqual((len(ir.async_get(self.hass).issues), len(self.later)), (1, 1))
+        await self.told()
+        self.assertEqual((await self.pairings.recover()).untold, [name])  # no proof yet
+        registry = ir.async_get(self.hass)
+        await registry._store.async_save(registry._data_to_save())
+        await issues.recover(self.hass)
+        await self.told()
+        self.assertEqual((await self.pairings.recover()).untold, [])
+
+        flow = await self.open_fix("pairings_unreadable")
+        self.assertIs((await flow.async_step_confirm({}))["type"], FlowResultType.CREATE_ENTRY)
+
+    async def told(self):
+        """Run the timer that looks for the repair on disk."""
+        job = next(job for job in self.later if "unreadable" in self.names[job])
+        self.later.remove(job)
+        await job(None)
+
+    async def test_done_before_the_look_at_the_disk_counts(self):
+        self.put_unusable()
+        await issues.recover(self.hass)
+        issue, = ir.async_get(self.hass).issues.values()
+        ir.async_delete_issue(self.hass, DOMAIN, issue.issue_id)
+        await issues.recover(self.hass)
+        self.assertEqual(self.issues(), set())  # does not come back
+        await self.told()
+        self.assertEqual((await self.pairings.recover()).untold, [])
+
+    async def test_a_file_that_an_entry_needs_stays_where_it_is(self):
+        entry = await self.add_entry()
+        path = self.put_unusable()
+        before = path.read_bytes()
+        self.hass.data.pop("cassist.pairings")  # as after a restart
+        with self.assertLogs(level="ERROR"):
+            await self.set_up(entry)
+        self.assertEqual(entry.error_reason_translation_key, "pairing_unreadable")
+        self.assertEqual(path.read_bytes(), before)
+        self.assertNotIn("pairings_unreadable", self.issues())
+
+    async def test_done_is_remembered_at_once(self):
+        self.put_unusable()
+        await issues.recover(self.hass)
+        flow = await self.open_fix("pairings_unreadable")
+        await flow.async_step_confirm({})
+        self.assertFalse([job for job in self.later if "unreadable" in self.names[job]])
+        self.assertEqual((await PairingFile(self.hass).recover()).untold, [])  # as after a restart
+
+    async def test_one_unusable_file_is_one_repair(self):
+        await self.live()
+        await self.unload(self.entry)
+        path = self.put_unusable()
+        self.hass.data.pop("cassist.pairings")
+        with self.assertLogs("custom_components.cassist", "WARNING"):
+            await self.remove()
+        self.assertEqual(self.issues(), {"pairing_not_deleted"})
+        await issues.recover(self.hass)
+        self.assertEqual(self.issues(), {"pairings_unreadable"})
+        self.assertTrue(path.exists())  # a new, usable one
+        # A later failure is about the new file and stays.
+        with self.assertLogs("custom_components.cassist", "WARNING"):
+            issues.set_not_deleted(self.hass, self.entry, True)
+        self.hass.data.pop(issues._RECOVERY)
+        await issues.recover(self.hass)
+        self.assertEqual(self.issues(), {"pairings_unreadable", "pairing_not_deleted"})
+
+    async def test_a_newer_file_is_looked_at_again_with_one_timer(self):
+        self.put_unusable(version=2)
+        for _ in range(2):
+            await issues.recover(self.hass)
+        again, = (job for job in self.later if "recover" in self.names[job])
+        self.assertGreater(self.delays[again], 0)
+        with patch.object(PairingFile, "recover", side_effect=StorageFailed), self.assertLogs(level="WARNING"):
+            await again(None)  # a failure is no error of the timer
+
+    async def test_a_failed_recovery_never_stops_a_pairing(self):
+        for error in (StorageFailed(), ValueError("synthetic-sensitive-detail")):
+            with (
+                self.subTest(error=type(error)), patch.dict(HANDLERS, {DOMAIN: config_flow.CassistConfigFlow}),
+                patch.object(PairingFile, "recover", side_effect=error) as recover,
+                self.assertLogs(level="WARNING") as logs,
+            ):
+                logging.getLogger("custom_components.cassist").warning("synthetic")  # there may be no other
+                flows, pairings = self.hass.config_entries.flow, self.engine.pairings
+                window = await flows.async_init(DOMAIN, context={"source": "user"})
+                self.assertEqual((window["type"], window["errors"] or {}), (FlowResultType.FORM, {}))
+                result = await flows.async_configure(
+                    window["flow_id"], {"address": self.engine.origin, "code": self.engine.code()})
+                while result["type"] in (FlowResultType.SHOW_PROGRESS, FlowResultType.SHOW_PROGRESS_DONE):
+                    await self.hass.async_block_till_done()
+                    result = await flows.async_configure(window["flow_id"])
+                self.assertIs(result["type"], FlowResultType.CREATE_ENTRY)
+                self.assertEqual(self.engine.pairings, pairings + 1)
+                self.assertGreaterEqual(recover.await_count, 3)  # window, before sending, setup
+                self.entry = result["result"]
+                self.player = self.entry.runtime_data
+                await self.until(lambda: self.player.access is Access.LIVE)
+                await self.unload(self.entry)
+                await self.remove()
+            self.assertNotIn("synthetic-sensitive-detail", "".join(logs.output))
+
+    async def test_recovery_runs_again_after_a_removal(self):
+        await self.live()
+        await self.unload(self.entry)
+        with patch.object(PairingFile, "recover", return_value=Recovery([], None)) as recover:
+            await self.remove()
+            recover.assert_not_awaited()  # Core's file still names the entry
+            job, = self.later
+            await job(None)
+        recover.assert_awaited_once()
 
     async def test_clear_removes_the_repair_and_its_timer(self):
         attempt = await self.attempt()

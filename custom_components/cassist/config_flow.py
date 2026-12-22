@@ -127,6 +127,7 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
                 # The same form was sent twice; the first one counts.
                 return await self.async_step_pairing()
         if self._address is None:
+            await self._async_recover()
             with suppress(StorageFailed):
                 await issues.raise_leftovers(self.hass)
             pairing = await self._async_saved()
@@ -178,6 +179,7 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
 
         # A failure to save raises here: nothing is sent, and Core shows its
         # own error.
+        await self._async_recover()
         file = PairingFile.get(self.hass)
         try:
             attempt = await file.begin_attempt(entry.title if entry else None, handoff.mark)
@@ -384,6 +386,14 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         if (entry_id := self.context.get("entry_id")) is None:
             return None
         return self.hass.config_entries.async_get_entry(entry_id)
+
+    async def _async_recover(self) -> None:
+        """Set aside a pairing file that nothing can use; often there is none.
+
+        If that is not possible, saving the attempt fails and nothing is sent.
+        """
+        with suppress(StorageFailed):
+            await issues.recover(self.hass)
 
     async def _async_saved(self):
         entry = self._entry()

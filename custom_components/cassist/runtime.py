@@ -21,7 +21,7 @@ from homeassistant.config_entries import SOURCE_REAUTH
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError
 
-from . import _player_link, client, issues
+from . import _player_link, client, finish, issues
 from ._entry import ENTRY_SUCCESS
 from ._guard import Guard
 from ._local_transport import IdentityMismatch
@@ -59,6 +59,7 @@ IDLE_SECONDS = 60  # the engine closes a connection without a watch after this
 STOP_SECONDS = 10  # at most, before a removal or a failed setup goes on
 DAY = 86400
 LAST_DATE = 253402300799  # the end of the year 9999
+_UNSURE = -1
 SILENT_SAVE_SECONDS = 3600  # shorter outages are not written to disk
 BROWSE_SECONDS = 20
 BROWSE_PAGES = 16
@@ -146,7 +147,9 @@ class PlayerRuntime:
         self._watched = stored.watched
         # Wall time, because an outage goes on while Home Assistant restarts.
         self._silent_since = stored.silent_since
-        self._silent_saved = stored.silent_since  # what the file says
+        self._silent_saved = stored.silent_since  # what the file says; _UNSURE after a failure
+        self._silent_wanted = stored.silent_since  # what it should say
+        self._silent_writer: asyncio.Task[None] | None = None
         self._around = around or Surroundings(hass.loop.time, hass.loop.call_later)
         self._guard = Guard(self._around.now, blocked=not stored.settled)
         self._subscribers: list[Callable[[], None]] = []
@@ -394,8 +397,7 @@ class PlayerRuntime:
             self._spawn(self._set_flags(watched=True), "save flag")
         self._silent_since = None
         self._set_issue(issues.NO_CONNECTION, False)
-        if self._silent_saved is not None:
-            self._spawn(self._save_silence(0), "save flag")
+        self._save_silence(None)
         self._drop_stale_reauth()
         self._check_reminder()
         self._notify()
@@ -607,16 +609,23 @@ class PlayerRuntime:
         silent = now - self._silent_since
         # A date of an earlier outage that could not be cleared is replaced at
         # once, or it would count after a restart.
-        wrong = self._silent_saved is not None and self._silent_saved != self._silent_since
-        if wrong or (silent >= SILENT_SAVE_SECONDS and self._silent_saved is None):
-            self._silent_saved = self._silent_since
-            self._spawn(self._save_silence(self._silent_since), "save flag")
+        if silent >= SILENT_SAVE_SECONDS or self._silent_saved is not None:
+            self._save_silence(self._silent_since)
         self._set_issue(issues.NO_CONNECTION, silent >= DAY)
 
-    async def _save_silence(self, since: int) -> None:
-        # If clearing fails, the next live watch tries it again.
-        if await self._set_flags(silent_since=since) and not since:
-            self._silent_saved = None
+    def _save_silence(self, since: int | None) -> None:
+        """Bring the file to this date, or to none, with one write at a time."""
+        self._silent_wanted = since
+        if self._silent_writer is None or self._silent_writer.done():
+            self._silent_writer = self._spawn(self._write_silence(), "save outage")
+
+    async def _write_silence(self) -> None:
+        while (since := self._silent_wanted) != self._silent_saved:
+            if not await self._set_flags(silent_since=since or 0):
+                # The next failed attempt or live watch tries again.
+                self._silent_saved = _UNSURE
+                return
+            self._silent_saved = since
 
     def _set_issue(self, kind: str, present: bool) -> None:
         issues.set_entry_issue(self._hass, self._entry, kind, present)
@@ -685,6 +694,10 @@ async def async_setup_player(
     pairings = PairingFile.get(hass)
     handle = entry.data.get(CONF_PAIRING)
     try:
+        await issues.recover(hass)
+    except StorageFailed:
+        pass  # the next step meets the same file, and says so
+    try:
         stored = await pairings.pairing(handle) if isinstance(handle, str) else None
         if stored is not None:
             # Until a clean end, a restart must assume an open command. If this
@@ -718,7 +731,10 @@ async def async_setup_player(
     try:
         await asyncio.shield(loading)
     except BaseException:
-        await asyncio.shield(hass.async_create_task(_undo(hass, entry, runtime, loading), "cassist undo setup"))
+        # Core must not see the end of this setup before it is undone, or the
+        # next one would lose its entities to this one.
+        if await finish(hass, _undo(hass, entry, runtime, loading), "cassist undo setup"):
+            raise asyncio.CancelledError from None
         raise
     runtime.start()
     return ENTRY_SUCCESS
@@ -784,10 +800,11 @@ async def async_remove_player(hass: HomeAssistant, entry: ConfigEntry) -> None:
     def settled(task: asyncio.Task[None]) -> None:
         issues.set_not_deleted(hass, entry, task.cancelled() or task.exception() is not None)
 
-    if (await asyncio.wait([deleting], timeout=STOP_SECONDS))[0]:
-        settled(deleting)
-    else:
-        # A disk can hang. Say that the token may still be there, and take
-        # that back if it goes after all.
+    deleting.add_done_callback(settled)
+    await asyncio.wait([deleting], timeout=STOP_SECONDS)
+    if not deleting.done():
+        # A disk can hang. Say that the token may still be there; settled()
+        # takes that back if it goes after all.
         issues.set_not_deleted(hass, entry, True)
-        deleting.add_done_callback(settled)
+    # An unusable file can make way once Core has saved that no entry is left.
+    issues.recover_later(hass, issues.REMOVED_SECONDS)
