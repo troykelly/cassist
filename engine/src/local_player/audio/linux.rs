@@ -98,6 +98,9 @@ pub(super) struct Timing {
     /// Lengths are not read while this is set.
     #[cfg(test)]
     pub(super) hold_lengths: Option<&'static std::sync::atomic::AtomicBool>,
+    /// Seconds by which the position is compared with a later time.
+    #[cfg(test)]
+    pub(super) clock_ahead: Option<&'static std::sync::atomic::AtomicU64>,
 }
 
 impl Timing {
@@ -113,7 +116,16 @@ impl Timing {
         late_look: false,
         #[cfg(test)]
         hold_lengths: None,
+        #[cfg(test)]
+        clock_ahead: None,
     };
+
+    #[cfg(test)]
+    fn moved_forward(self, now: Instant) -> Instant {
+        self.clock_ahead.map_or(now, |seconds| {
+            now + Duration::from_secs(seconds.load(std::sync::atomic::Ordering::SeqCst))
+        })
+    }
 
     /// How long the first audio may take when starting at `position_ms`.
     pub(super) fn first_audio(self, format: Format, position_ms: u64) -> Duration {
@@ -625,10 +637,10 @@ impl Owner {
     }
 
     fn set_anchor(&mut self, frame: u64) {
-        self.anchor = Anchor {
-            at: Instant::now(),
-            frame,
-        };
+        let at = Instant::now();
+        #[cfg(test)]
+        let at = self.timing.moved_forward(at);
+        self.anchor = Anchor { at, frame };
     }
 
     fn next(&mut self) -> Result<(), Error> {
@@ -1422,6 +1434,8 @@ impl Owner {
         if let Some(source) = source.filter(|_| rendered.primary_frames > 0) {
             source.next_frame += rendered.primary_frames;
             let frame = source.next_frame;
+            #[cfg(test)]
+            let now = self.timing.moved_forward(now);
             if self.anchor.is_off(now, frame, self.timing.clock_break) {
                 self.anchor = Anchor { at: now, frame };
                 self.board.update(|shown| {
