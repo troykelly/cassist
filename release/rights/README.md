@@ -105,6 +105,8 @@ of silence, and notices a restart and a removal. The test requires every step in
 and the checker requires its fixed line. So this run cannot be skipped unnoticed. If the
 client stops early, the refusal adds only its last step, the type of its error, and file
 names with line numbers, never a message, code, token or title.
+`no report from the client` does not mean that the client failed: the test or the player
+can have failed first, for example while restarting the player.
 `runtime_player_client_waited` counts how often the engine asked the client to come
 again later, which is allowed. The run takes about a minute and a half, with a limit of
 200 seconds. This proves neither Home Assistant itself, a real device, a real decoder
