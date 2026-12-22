@@ -534,6 +534,7 @@ class LocalClientTest(unittest.IsolatedAsyncioTestCase):
             _, other_body = self.split_denial(other)
             length = b"Content-Length: " + str(len(body)).encode("ascii")
             retry = b"Retry-After: 1\r\n"
+            problem = json.loads(body)
             longest = head.replace(retry, b"Retry-After: 86400\r\n")
             for name, steps in (
                 ("exact", [refusal]),
@@ -555,10 +556,13 @@ class LocalClientTest(unittest.IsolatedAsyncioTestCase):
                 ("HTTP/1.0", head.replace(b"HTTP/1.1", b"HTTP/1.0") + body),
                 ("ambiguous framing", head.replace(length, b"Transfer-Encoding: chunked\r\n" + length) + body),
                 ("trailing bytes", refusal + b"x"),
-                ("wrong title", head + body.replace(b'"title":"', b'"title":"X')),
                 *(
                     (name, head.replace(length, b"Content-Length: " + str(len(wrong)).encode("ascii")) + wrong)
                     for name, wrong in (
+                        # Correctly framed, with exactly one wrong member each.
+                        ("wrong type", client._encode({**problem, "type": "/problems/replay_capacity"})),
+                        ("wrong title", client._encode({**problem, "title": "Synthetic"})),
+                        ("wrong status", client._encode({**problem, "status": 500})),
                         ("other refusal", other_body),
                         ("credential denial", unauthenticated),
                         ("extra member", body[:-1] + b',"detail":"synthetic"}'),
