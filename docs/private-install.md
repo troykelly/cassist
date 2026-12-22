@@ -29,6 +29,8 @@ account. It never uses `sudo` and never writes to the music folder.
 
 - 64-bit Linux on arm64 or x86_64, with systemd 252 or newer and a normal user
   login. Debian 11 and Ubuntu 22.04 have older ones and are refused.
+- The D-Bus of a user session. On Debian, Raspberry Pi OS and Ubuntu it comes with
+  the package `dbus-user-session`, which a minimal system may lack.
 - Python 3.10 or newer, git, `busctl` (part of systemd), a C compiler, and the exact Rust version pinned in
   [the CI workflow](../.github/workflows/scaffold.yml). The tool does not install them.
 - `ffmpeg` and `aplay`, a readable music folder, and a sound card that ALSA can use.
