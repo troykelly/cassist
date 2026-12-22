@@ -88,6 +88,12 @@ pub struct LocalService {
     pairing_keeper: Option<pairing::Keeper>,
 }
 
+// Owners share the service between threads.
+const _: () = {
+    const fn shared<T: Send + Sync>() {}
+    shared::<LocalService>();
+};
+
 /// Closed technical projection of one independently verified immutable PCM16
 /// WAV. This type validates only the scalar bounds, not descriptor provenance.
 #[derive(Clone, Copy, Serialize)]

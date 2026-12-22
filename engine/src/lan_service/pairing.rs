@@ -16,7 +16,7 @@ use std::{
     os::fd::OwnedFd,
     sync::{
         mpsc::{self, RecvTimeoutError},
-        Arc,
+        Arc, Mutex, PoisonError,
     },
     thread,
     time::{Duration, Instant},
@@ -53,7 +53,9 @@ const STOP_WAIT: Duration = Duration::from_secs(3);
 /// Dropping this ends the thread without a save.
 pub(super) struct Keeper {
     stop: mpsc::Sender<()>,
-    stopped: mpsc::Receiver<Result<(), StoreError>>,
+    /// Never locked. A bare receiver would keep `LocalService` from being
+    /// shared between threads.
+    stopped: Mutex<mpsc::Receiver<Result<(), StoreError>>>,
 }
 
 impl Keeper {
@@ -80,7 +82,10 @@ impl Keeper {
                 }
                 let _ = result.send(store.stop(&state.authority, ClockSample::now));
             })?;
-        Ok(Self { stop, stopped })
+        Ok(Self {
+            stop,
+            stopped: Mutex::new(stopped),
+        })
     }
 
     /// Makes the last save, and waits until nothing else uses the directory.
@@ -94,7 +99,9 @@ impl Keeper {
             )
         };
         let _ = self.stop.send(());
-        let saved = match self.stopped.recv_timeout(STOP_WAIT) {
+        let stopped = self.stopped.into_inner();
+        let stopped = stopped.unwrap_or_else(PoisonError::into_inner);
+        let saved = match stopped.recv_timeout(STOP_WAIT) {
             Ok(saved) => saved.map_err(io::Error::other),
             Err(RecvTimeoutError::Timeout) => return Err(timed_out()),
             Err(RecvTimeoutError::Disconnected) => {
