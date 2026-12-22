@@ -73,7 +73,8 @@ redemption/recovery, live bearer checks and preparation of the corresponding
 results. Bytes already authorized and handed to the transport cannot be recalled
 by revocation; any later check sees the revocation. Restart, rebind, identity
 change and shutdown discard all credentials and issue a new instance ID; no
-state persists or recovers across restart. No body, token, pin, client address or
+state persists or recovers across restart, except for
+[stored player pairings](#stored-player-pairings). No body, token, pin, client address or
 request target is logged by the service. Wiping adapter buffers is best-effort;
 TLS and JSON libraries may have internal copies.
 
@@ -87,6 +88,80 @@ output. Shutdown closes all such registrations immediately. Closing send
 admission is synchronous; the single owning worker must await the drain event
 outside the authority lock before acknowledging a terminal transition. No
 worker activation or new LAN command is installed by this integration.
+
+## Stored player pairings
+
+On Linux, `bind_with_pairings` keeps `local_player` controllers in a private
+directory, so their tokens survive a restart. Every other constructor keeps all
+state in memory. Grants, receipts and controllers with other rights are never
+stored. No route serves a player token yet: it gets `404`, where an invalid one
+gets `401`. The [authority notes](lan.md#stored-controller-records) describe the
+store, its clock rules and its failures.
+
+Nothing waits for the disk on the control thread. Each of these uses threads of
+its own, so a disk that hangs delays no other request, no expiry and no
+revocation:
+
+- **Pairing.** At most two wait for the disk. A third gets `429`. Invalid
+  grants, replays and grants that are not stored need no place. A retry waits for
+  the save of its own grant that already runs, and takes no place either. After three
+  seconds the client gets `503` with `Retry-After`, and the save goes on.
+- **Revocation.** `revoke_grant_saved` and `revoke_controller_saved` refuse the
+  token and close its sockets before they return. At most two saves wait, apart
+  from the pairings. The result is saved, not saved, or saved in a directory that
+  the path no longer leads to. Limit the wait for it, and until then show
+  "revoked, not saved". Repeating a revocation saves again. If the list no longer
+  names the controller, `save_pairings` does so instead. Offer that only then: it
+  revokes nothing, so a controller that is listed again must be revoked again.
+- **Retries.** Once a minute, one thread retries what is not saved.
+- **Shutdown.** `shutdown` saves a last time and waits up to three seconds until
+  the directory is free. Dropping the service does neither.
+
+### What the owner should see
+
+`pairing_health` never waits for the disk, and holds no secret or client data:
+
+| Field | Tell the owner |
+| --- | --- |
+| `unsaved_removal` | A revocation is in effect, but a restart may bring the controller back |
+| `save_error` | Why the save that ended last failed. It is tried again if something is still unsaved |
+| `saving_for` | More than a few seconds: the disk hangs. Includes saves that the service makes by itself |
+| `restart_needed` | Nothing is saved any more. No retry helps: start the player again, then check the list and revoke again |
+| `waiting` | How many pairings and revocations wait for the disk. If it stays above zero without `saving_for`, opening the directory again after a save hangs: a storage fault too |
+| `clock_behind` | Correct the clock. New pairings are refused until then |
+| `failed_pairing` | Why the last pairing failed: for example `pairing_save_no_space`, `pairing_clock_behind`, or `pairing_no_place` if all 32 places are taken |
+
+Until the first complete save, a full disk shows as `pairing_save_unknown`. Use
+`StoreError::no_space` to recognise it.
+
+### A pairing without an answer
+
+After a `503` or a lost reply, a pairing may still complete. The same grant and
+nonce recover the token within 60 seconds of its completion. A client that does
+not retry, such as Home Assistant, should say: "Pairing was not confirmed and may
+still complete. Remove this pairing on the player, then pair again with a new
+code."
+
+The owner finds it in `paired_controllers`, newest first, and can compare its
+grant ID with the code just issued. It appears only once it is saved, so an empty
+list does not prove that the pairing failed. Revoke the old grant ID before
+issuing a new grant. That works at any time, also while the save still runs.
+
+### Directory still locked
+
+The error of `shutdown` holds a `PairingShutdownError`. It says separately whether
+the service failed, whether the last save failed or is not confirmed, and whether
+the directory is still in use. If the disk hangs, the old process may keep the
+directory locked until it ends. The next start then fails with `pairing_store_in_use`. Either another
+player uses the directory, or the old process has not fully ended. The local
+service stays off. Local playback does not need it.
+
+- Check for a second player, and check the storage. Once the old process has
+  ended, start again. If it cannot end because the disk is stuck, the disk must
+  recover, or the machine must be restarted.
+- Do not replace or delete the directory. The pairings would be lost, and the old
+  process would still use the old directory. A reset does not help either: it
+  fails in the same way.
 
 ## Bounds and interoperability
 
