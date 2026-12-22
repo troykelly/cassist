@@ -38,6 +38,9 @@ PLAYER_TEST = "network::home_assistants_client_controls_the_running_player"
 # It contains more than a minute of silence on purpose.
 PLAYER_TIMEOUT = 200
 PLAYER_WITNESS = rb"CASSIST_PLAYER_LINK_HA_OK waited=([0-9]{1,2})\n"
+PLAYER_STOPPED = re.compile(rb"CASSIST_PLAYER_LINK_HA_STOPPED after=([a-z-]{1,20}) "
+                            rb"(?:ended|failed ([A-Za-z]{1,40})((?: [^ \n]{1,80}){0,40}))\n")
+PLAYER_FRAME = re.compile(rb" ([A-Za-z_]{1,40}\.py:[0-9]{1,5})(?= |$)")
 ARM64_LINUX = "aarch64-unknown-linux-gnu"
 
 
@@ -51,6 +54,10 @@ class CleanupUnconfirmed(Refused):
 
 class ActivationReceiptRefused(Refused):
     pass
+
+
+class PlayerClientRefused(Refused):
+    """Its text has only fixed words, an error type, and names of files with lines."""
 
 
 @contextmanager
@@ -314,8 +321,21 @@ def player_pass(output):
     match = re.fullmatch(rb"\s*running 1 test\n" + PLAYER_WITNESS +
                          rb"\.\n+test result: ok\. 1 passed; 0 failed; 0 ignored; "
                          rb"0 measured; [0-9]+ filtered out; finished in [0-9]+\.[0-9]+s\s*", output)
-    require(match is not None)
+    if match is None:
+        raise PlayerClientRefused(player_stopped(output))
     return int(match.group(1))
+
+
+def player_stopped(output):
+    """Where the client stopped. Whatever else the output holds is never repeated."""
+    match = PLAYER_STOPPED.search(output)
+    if match is None:
+        return "no report from the client"
+    after, error, frames = match.groups()
+    if error is None:
+        return f"client ended after {after.decode()}"
+    lines = [frame.decode() for frame in PLAYER_FRAME.findall(frames)]
+    return " ".join([f"client failed after {after.decode()}: {error.decode()}", *lines[-6:]])
 
 
 def run_player(harness, private, ha_python):
@@ -708,7 +728,7 @@ def main():
         parser.exit(1, f"Post-link evidence refused for {target}: synthetic activation cleanup unconfirmed; runner disposal required\n")
     except ActivationReceiptRefused as exc:
         parser.exit(1, f"Post-link evidence refused for {target}: {exc}\n")
-    except ClientPreparationRefused as exc:
+    except (ClientPreparationRefused, PlayerClientRefused) as exc:
         parser.exit(1, f"Post-link evidence refused for {target}: {stage}: {exc}\n")
     except (AttributeError, KeyError, TypeError, ValueError, OSError, struct.error, subprocess.SubprocessError):
         parser.exit(1, f"Post-link evidence refused for {target}: {stage}\n")

@@ -507,6 +507,21 @@ fn home_assistants_client_controls_the_running_player() {
     // The engine may ask a device to come again later just after it has left.
     let waited = said.extract_if(.., |line| line == "waited").count();
     let expected = [STEPS, &[DONE]].concat();
+    if said != expected {
+        // Not captured either. The client says only fixed words, and on a failure
+        // the kind of the error and its lines.
+        let after = said.iter().rfind(|line| STEPS.contains(&line.as_str()));
+        let after = after.map_or("none", String::as_str);
+        let failed = said.iter().find(|line| line.starts_with("failed "));
+        let failed = failed.map_or("ended", String::as_str);
+        let mut output = io::stdout().lock();
+        writeln!(
+            output,
+            "CASSIST_PLAYER_LINK_HA_STOPPED after={after} {failed}"
+        )
+        .unwrap();
+        output.flush().unwrap();
+    }
     assert_eq!(said, expected);
     assert!(status.success());
     fixture.wait("tools to end", Fixture::children_gone);

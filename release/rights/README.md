@@ -102,7 +102,9 @@ decoder and the sound output. It gives two codes from `player pair` to
 own client modules in the Python environment prepared above. It pairs, browses folders
 of many pages without a pause, controls the player, watches it for more than a minute
 of silence, and notices a restart and a removal. The test requires every step in order,
-and the checker requires its fixed line. So this run cannot be skipped unnoticed.
+and the checker requires its fixed line. So this run cannot be skipped unnoticed. If the
+client stops early, the refusal adds only its last step, the type of its error, and file
+names with line numbers, never a message, code, token or title.
 `runtime_player_client_waited` counts how often the engine asked the client to come
 again later, which is allowed. The run takes about a minute and a half, with a limit of
 200 seconds. This proves neither Home Assistant itself, a real device, a real decoder

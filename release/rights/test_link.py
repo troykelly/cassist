@@ -14,7 +14,7 @@ import tempfile
 import traceback
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from release.rights import _arm64_archive as arm_archive
 from release.rights import ha_client
@@ -22,7 +22,7 @@ from release.rights import link
 from release.rights.link import (ACTIVATION_WITNESS, CORE, RING, SOURCE, ActivationReceiptRefused, CleanupUnconfirmed,
                                  Refused, activation_harness, archive, cleanup_activation, collect_activation,
                                  eligible_exec_pass, executable_snapshot, gnu_build_id, native, native_inputs, open_executable, outputs,
-                                 player_pass, private_build_directory, read_arm64_executable, run_runtime, runtime_pass)
+                                 player_pass, player_stopped, private_build_directory, read_arm64_executable, run_runtime, runtime_pass)
 
 GNU = "aarch64-unknown-linux-gnu"
 DARWIN = "x86_64-apple-darwin"
@@ -453,6 +453,27 @@ class ReceiptTests(unittest.TestCase):
         with self.assertRaises(Refused):
             runtime_pass(output)
 
+    def test_a_stopped_player_client_says_where_and_nothing_else(self):
+        line = b"CASSIST_PLAYER_LINK_HA_STOPPED after=many-pages failed TimeoutError "
+        around = b"\nrunning 1 test\n%bF\nfailures:\n\nleft: [\"synthetic-secret-marker\"]\n"
+        for said, expected in (
+            (line + b"player_link_driver.py:210 _player_link.py:320\n",
+             "client failed after many-pages: TimeoutError player_link_driver.py:210 _player_link.py:320"),
+            (line + b"a.py:1 b.py:2 c.py:3 d.py:4 e.py:5 f.py:6 g.py:7\n",
+             "client failed after many-pages: TimeoutError b.py:2 c.py:3 d.py:4 e.py:5 f.py:6 g.py:7"),
+            (line + b"<frozen importlib._bootstrap>:9 synthetic-secret-marker x.py:7\n",
+             "client failed after many-pages: TimeoutError x.py:7"),
+            (b"CASSIST_PLAYER_LINK_HA_STOPPED after=none ended\n", "client ended after none"),
+            (b"CASSIST_PLAYER_LINK_HA_STOPPED after=Secret-1 ended\n", "no report from the client"),
+            (b"", "no report from the client"),
+        ):
+            with self.subTest(expected=expected):
+                output = around % said
+                self.assertEqual(player_stopped(output), expected)
+                with self.assertRaises(link.PlayerClientRefused) as caught:
+                    player_pass(output)
+                self.assertEqual(str(caught.exception), expected)
+
     def test_selected_exec_witness_is_separate_and_exact(self):
         witness = b"CASSIST_POST_LINK_ELIGIBLE_EXEC_OK\n"
         eligible_exec_pass(witness)
@@ -547,7 +568,7 @@ class ClientPreparationTests(unittest.TestCase):
             next(word for word in command if word in ("venv", "install", "check"))]
 
     def refuse(self, fail=None, *, failing=None, payloads=PAYLOADS, executable=sys.executable, version=(3, 13, 5),
-               clock=None, cleanup_fails=False, options=()):
+               clock=None, cleanup_fails=False, options=(), run_player=lambda *args: (33, 1)):
         """Run the real checker entry with only its build and runtime stages replaced."""
         real_run, self.commands, self.lock = subprocess.run, [], None
 
@@ -582,7 +603,7 @@ class ClientPreparationTests(unittest.TestCase):
                                  executable_snapshot=lambda *args: identity, native=lambda *args: (3, "b" * 64),
                                  archive=lambda *args: (2, "c" * 64), ring_symbols=lambda *args: 4,
                                  activation_harness=lambda *args: Path("harness"),
-                                 run_activation=lambda *args: (11, 22), run_player=lambda *args: (33, 1)),
+                                 run_activation=lambda *args: (11, 22), run_player=run_player),
                   patch.object(subprocess, "check_output",
                                side_effect=lambda command, **kwargs: self.PIN.encode() if "rev-parse" in command else b""),
                   patch.object(subprocess, "run", side_effect=run),
@@ -656,6 +677,13 @@ class ClientPreparationTests(unittest.TestCase):
         status, out, err = self.refuse(options=("--native-player-client",))
         self.assertEqual((status, err), (0, ""))
         self.assertEqual(json.loads(out), {**json.loads(plain), **added})
+
+    def test_a_refused_player_client_reports_its_step(self):
+        detail = "client failed after viewer: ValueError player_link_driver.py:7"
+        result = self.refuse(options=("--native-player-client",),
+                             run_player=Mock(side_effect=link.PlayerClientRefused(detail)))
+        self.assertEqual(result, (1, "", f"Post-link evidence refused for {self.TARGET}: "
+                                         f"bounded synthetic player client: {detail}\n"))
 
     def test_the_player_client_needs_the_prepared_python(self):
         argv = ["link", "--target", self.TARGET, "--native-activation", "--native-player-client", "--commit", self.PIN]
