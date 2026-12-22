@@ -426,7 +426,8 @@ impl LocalService {
     ) -> Result<Self, PairingStartError> {
         let key = Zeroizing::new(key);
         let (identity, tls) = Identity::configure(address, origin, leaf, &key)?;
-        let state = open(identity, directory)?;
+        // The process that has the player gives it here, with the echo.
+        let state = open(identity, directory, ws::LocalPlayer::Off)?;
         let listener = TcpListener::bind(address)?;
         Self::listen_with_pairings(listener, state, tls)
     }
@@ -576,7 +577,11 @@ fn close_sockets(state: &State, authority: &LanAuthority) {
         .invalidate(|id, revision| !authority.has_binding(id, revision));
 }
 
-fn open(identity: Identity, directory: OwnedFd) -> Result<Arc<State>, PairingStartError> {
+fn open(
+    identity: Identity,
+    directory: OwnedFd,
+    player: ws::LocalPlayer,
+) -> Result<Arc<State>, PairingStartError> {
     let mut pin = [0; 32];
     let decoded = URL_SAFE_NO_PAD.decode_slice(&identity.pin, &mut pin);
     if decoded.ok() != Some(pin.len()) {
@@ -586,7 +591,7 @@ fn open(identity: Identity, directory: OwnedFd) -> Result<Arc<State>, PairingSta
     let (authority, store) = PairingStore::open(directory, &identity.origin, pin, now)?;
     // One instance for the store, sessions and clients alike.
     let instance = store.instance();
-    let mut state = State::with_authority(identity, instance, authority, None, None, None)?;
+    let mut state = State::with_authority(identity, instance, authority, None, None, None, player)?;
     state.pairings = Some(Pairings {
         store,
         redeems: Arc::new(Semaphore::new(REDEEM_SLOTS)),

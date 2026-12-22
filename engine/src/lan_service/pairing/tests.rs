@@ -56,11 +56,15 @@ impl Fixture {
     /// Hands over a copy of the bound listener. Binding the port again could
     /// fail while a process that another test starts still holds a copy.
     fn start(&self) -> Result<LocalService, PairingStartError> {
+        self.start_with(ws::LocalPlayer::Off)
+    }
+
+    fn start_with(&self, player: ws::LocalPlayer) -> Result<LocalService, PairingStartError> {
         let address = self.address();
         let origin = format!("https://{address}");
         let (identity, tls) =
             Identity::configure(address, &origin, self.leaf.clone(), &self.key()).unwrap();
-        let state = open(identity, self.directory())?;
+        let state = open(identity, self.directory(), player)?;
         LocalService::listen_with_pairings(self.listener.try_clone().unwrap(), state, tls)
     }
 }

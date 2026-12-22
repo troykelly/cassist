@@ -1382,16 +1382,43 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     state: &State,
     admission: Admission<'_>,
 ) {
-    // The echo of the offer turns the extension on, and comes last.
-    serve_with(stream, state, admission, Extension::Off).await;
+    let extension = state.local_player.extension();
+    serve_with(stream, state, admission, extension).await;
 }
 
-/// Whether this engine negotiates the player extension with those who offer it.
-pub(super) enum Extension<'a> {
+/// Whether this engine negotiates the player extension with those who offer it,
+/// and its player. `State` has the only one.
+pub(super) enum LocalPlayer {
     Off,
     /// `None` if the engine has no player. The client cannot tell.
     #[cfg_attr(not(test), allow(dead_code, reason = "comes with the echo"))]
+    On(Option<std::sync::Arc<dyn flight::Player>>),
+}
+
+impl LocalPlayer {
+    fn extension(&self) -> Extension<'_> {
+        match self {
+            Self::Off => Extension::Off,
+            Self::On(player) => Extension::On(player.as_deref()),
+        }
+    }
+}
+
+/// The same for one connection.
+pub(super) enum Extension<'a> {
+    Off,
     On(Option<&'a dyn flight::Player>),
+}
+
+impl<'a> Extension<'a> {
+    /// `None` if this connection has the base protocol only. The echo has to ask
+    /// this too, so that it always agrees with the loop.
+    fn negotiated(self, admission: &Admission<'_>) -> Option<Option<&'a dyn flight::Player>> {
+        match self {
+            Self::On(player) if admission.local_player => Some(player),
+            _ => None,
+        }
+    }
 }
 
 /// A connection that negotiated the extension has up to four requests at once,
@@ -1402,10 +1429,7 @@ pub(super) async fn serve_with<S: AsyncRead + AsyncWrite + Unpin>(
     admission: Admission<'_>,
     extension: Extension<'_>,
 ) {
-    let player = match extension {
-        Extension::On(player) if admission.local_player => Some(player),
-        _ => None,
-    };
+    let player = extension.negotiated(&admission);
     let config = WebSocketConfig::default()
         .read_buffer_size(512)
         .write_buffer_size(0)
