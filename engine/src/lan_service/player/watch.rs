@@ -4,7 +4,7 @@
 //! limits for the acknowledgement and for one event per second.
 
 use super::flight::Work;
-use crate::lan::ControllerId;
+use crate::{lan::ControllerId, lan_service::ws::MAX_SOCKETS};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde_json::{json, Value};
 use std::{
@@ -16,7 +16,12 @@ use tokio::time::{self, Instant};
 #[cfg(test)]
 mod tests;
 
-const MAX_WATCHES: usize = 64;
+/// A connection with a watch may be silent for days, and every other one closes
+/// after a minute of silence. So one place is never taken for long, and somebody
+/// new can always connect soon, for example to send a `stop`.
+const MAX_WATCHES: usize = MAX_SOCKETS - 1;
+// The limit of the contract for one engine.
+const _: () = assert!(MAX_WATCHES <= 64);
 const MAX_PER_CONTROLLER: usize = 4;
 const EVENT_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_AGE_MS: u128 = 5_000;

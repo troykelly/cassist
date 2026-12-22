@@ -1828,3 +1828,32 @@ fn only_a_message_about_the_player_asks_for_its_right() {
         }
     });
 }
+
+#[test]
+fn one_connection_stays_free_of_watches() {
+    use crate::lan_service::active_fence_tests::pair_with;
+    let (rig, mut events) = Rig::new();
+    let state: &State = &rig.service.state;
+    let connect = |nonce: u8| {
+        let (_, pair) = pair_with(&rig.service, nonce, AccessList::for_local_player());
+        Admission::new(state, pair.access_token, false, false, false)
+    };
+    let mut watching: Vec<_> = (100..108)
+        .map(|nonce| {
+            let admission = connect(nonce).ok().unwrap();
+            let place = state.app.player_watches().open(admission.controller);
+            (place.unwrap(), admission)
+        })
+        .collect();
+    rig.connect(async |peer| {
+        assert!(matches!(connect(108), Err(Problem::RateLimited)));
+        peer.request(1, "localplayer.watch", "{}").await;
+        peer.code(1, "rate_limited").await;
+        peer.command(2, "stop").await;
+        events.recv().await.unwrap().answer(STOP, Outcome::Accepted);
+        peer.outcome(2, "accepted").await;
+        // It need not connect again to get a place that becomes free.
+        drop(watching.pop());
+        peer.watch(3).await;
+    });
+}

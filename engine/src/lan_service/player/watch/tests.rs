@@ -109,17 +109,18 @@ fn watches_are_limited_for_a_controller_and_for_the_engine() {
     let controller = |n: u8| ControllerId::parse(&URL_SAFE_NO_PAD.encode([n; 16])).unwrap();
     let watches = Watches::default();
     let mut open = Vec::new();
-    for n in 0..16 {
+    for n in 0..2 {
         for _ in 0..4 {
             open.push(watches.open(controller(n)).unwrap());
         }
         assert!(watches.open(controller(n)).is_none());
     }
-    assert!(watches.open(controller(16)).is_none(), "64 in all");
+    assert_eq!(open.len(), MAX_WATCHES);
+    assert!(watches.open(controller(2)).is_none());
     // The first one, which belongs to controller 0.
     drop(open.swap_remove(0));
     assert!(watches.open(controller(1)).is_none());
-    let other = watches.open(controller(16)).unwrap();
+    let other = watches.open(controller(2)).unwrap();
     assert!(watches.open(controller(0)).is_none());
     drop(other);
     assert!(watches.open(controller(0)).is_some());

@@ -57,7 +57,10 @@ const MAX_RESULT_BODY: usize = 64 * 1024;
 const FRAME_TIME: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(60);
 const SEND_TIME: Duration = Duration::from_secs(2);
-const MAX_SOCKETS: usize = 2;
+/// Four player devices, each with a second connection while it pairs again: that
+/// makes it a new controller, and the old one can still be connected. One more
+/// is kept free of watches, see `player::watch`.
+pub(super) const MAX_SOCKETS: usize = 9;
 const ACK_TIME: Duration = Duration::from_secs(10);
 
 fn detail_deadline(request: Instant, now: Instant) -> Instant {

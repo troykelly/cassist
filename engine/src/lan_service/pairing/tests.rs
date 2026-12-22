@@ -230,14 +230,17 @@ fn get(service: &LocalService, path: &str, token: &str) -> u16 {
     status(&exchange(service, &request))
 }
 
-fn upgrade(service: &LocalService, token: &str) -> u16 {
-    let request = format!(
+fn upgrade_request(service: &LocalService, token: &str) -> String {
+    format!(
         "GET /v1/app HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
          Sec-WebSocket-Protocol: cassist.app.v1\r\nAuthorization: Bearer {token}\r\n\r\n",
         service.address
-    );
-    status(&exchange(service, &request))
+    )
+}
+
+fn upgrade(service: &LocalService, token: &str) -> u16 {
+    status(&exchange(service, &upgrade_request(service, token)))
 }
 
 fn pairings(service: &LocalService) -> &Pairings {
@@ -772,12 +775,10 @@ async fn player_socket(service: &LocalService, fixture: &Fixture, token: &str) -
     player_socket_at(service.address, service, fixture, token).await
 }
 
-async fn player_socket_at(
+async fn connect_tls(
     address: SocketAddr,
-    service: &LocalService,
     fixture: &Fixture,
-    token: &str,
-) -> Socket {
+) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(fixture.leaf.clone()).unwrap();
     let mut config =
@@ -790,7 +791,17 @@ async fn player_socket_at(
     let socket = tokio::net::TcpStream::connect(address).await.unwrap();
     let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-    let mut tls = connector.connect(name, socket).await.unwrap();
+    connector.connect(name, socket).await.unwrap()
+}
+
+/// `address` can be that of a listener in the test itself.
+async fn player_socket_at(
+    address: SocketAddr,
+    service: &LocalService,
+    fixture: &Fixture,
+    token: &str,
+) -> Socket {
+    let mut tls = connect_tls(address, fixture).await;
     let request = format!(
         "GET /v1/app HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
@@ -808,6 +819,15 @@ async fn player_socket_at(
     let mut socket = Socket::from_raw_socket(tls, role, None).await;
     assert_eq!(answer(&mut socket).await["maxInFlight"], 4);
     socket
+}
+
+async fn upgrade_status(service: &LocalService, fixture: &Fixture, token: &str) -> u16 {
+    let mut tls = connect_tls(service.address, fixture).await;
+    let request = upgrade_request(service, token);
+    tls.write_all(request.as_bytes()).await.unwrap();
+    let mut line = [0; 12];
+    tls.read_exact(&mut line).await.unwrap();
+    status(std::str::from_utf8(&line).unwrap())
 }
 
 async fn say(socket: &mut Socket, message: Value) {
@@ -991,6 +1011,32 @@ fn a_call_that_never_began_may_be_dropped_with_the_authority_locked() {
     drop(preparing);
     drop(authority);
     assert!(!orders.is_open(Slot::Browse) && !orders.is_open(Slot::Play));
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn a_device_can_pair_while_every_app_socket_is_taken() {
+    let real = RealPlayer::new();
+    let fixture = Fixture::new();
+    let service = fixture.start_with(real.given()).unwrap();
+    let mut tokens: Vec<_> = (0..=ws::MAX_SOCKETS)
+        .map(|_| pair(&service, &player(&service)))
+        .collect();
+    let refused = tokens.pop().unwrap();
+    let grant = player(&service);
+    real.run(async {
+        let mut sockets = Vec::new();
+        for token in &tokens {
+            sockets.push(player_socket(&service, &fixture, token).await);
+        }
+        assert_eq!(upgrade_status(&service, &fixture, &refused).await, 429);
+        let mut tls = connect_tls(service.address, &fixture).await;
+        let request = redeem_request(&service, &secret(&grant), 1);
+        tls.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        tls.read_to_string(&mut response).await.unwrap();
+        assert_eq!(status(&response), 201);
+    });
     service.shutdown().unwrap();
 }
 

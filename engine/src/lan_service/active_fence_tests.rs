@@ -167,7 +167,11 @@ pub(super) fn pair(service: &LocalService, nonce: u8) -> (GrantId, PairingReceip
     pair_with(service, nonce, acl())
 }
 
-fn pair_with(service: &LocalService, nonce: u8, acl: AccessList) -> (GrantId, PairingReceipt) {
+pub(super) fn pair_with(
+    service: &LocalService,
+    nonce: u8,
+    acl: AccessList,
+) -> (GrantId, PairingReceipt) {
     let grant = service.issue_grant(Permission::Control, acl).unwrap();
     let json: serde_json::Value = serde_json::from_slice(&grant.envelope).unwrap();
     let secret = Secret::parse(json["grant"].as_str().unwrap()).unwrap();

@@ -689,8 +689,9 @@ These gaps do not block the contract, but clients should know them:
   must follow the `503` rule [above](#reconnection), and keep the local-player right
   too: a restored pairing without it gets `not_found`, which also stops the client. Only
   then does reconnection survive an engine restart.
-- An engine accepts two app connections in total, and a client that watches all day
-  keeps one. More are needed before general use, as a separate change.
+- An engine accepts nine app connections in total, and at most eight of them can have a
+  player watch. A further watch gets `rate_limited`. This keeps one connection free for
+  somebody new, who can still browse and send commands.
 
 ### What the player must signal
 
