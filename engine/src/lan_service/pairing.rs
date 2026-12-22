@@ -459,6 +459,12 @@ impl LocalService {
         Self::listen_with_pairings(listener()?, state, tls)
     }
 
+    /// Whether paired devices can use the player. Until then, give nobody a
+    /// code: the device would be paired, and could do nothing.
+    pub(crate) fn offers_player(&self) -> bool {
+        self.state.local_player.has_player()
+    }
+
     /// The highest number that a pairing was ever given, or 0. Lower ones that
     /// are not listed are gone, or were never saved. Never waits for the disk.
     pub fn last_pairing_number(&self) -> Result<u32, PairingError> {
