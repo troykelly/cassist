@@ -132,6 +132,11 @@ jobs:
           done
       - name: Check repository and run synthetic tests
         run: bin/check
+      - name: Run the RTP arrival test in a loopback-only network namespace
+        # Reuses the release test binary from bin/check, which cannot do this
+        # itself. Replace the step shell so that cancellation reaches the script.
+        timeout-minutes: 3
+        run: exec bin/check-multicast
       - name: Qualify native Durable Objects and offline portal OIDC
         timeout-minutes: 5
         shell: bash

@@ -61,6 +61,15 @@ in the checkout.
 CI also runs ShellCheck. Missing checks are errors; merge prerequisite features
 before enabling their checks on `main`.
 
+`bin/check-multicast` runs the ignored RTP test `joined_ipv4_loopback_arrival`
+in Linux CI, using the release test binary that `bin/check` built. It needs
+passwordless sudo, util-linux and iproute2 to create private network, PID and
+mount namespaces with only `lo` and one multicast route. The test runs as the
+normal user without capabilities. The script fails if the namespace is not
+isolated or the test does not run. `bin/check` does not call it because the
+offline build container cannot create namespaces. This is loopback evidence,
+not LAN, timing or audible playback evidence.
+
 For focused checks from the repository root:
 
 ```sh
