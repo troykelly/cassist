@@ -50,6 +50,9 @@ pub(super) struct Shared {
     /// Tests hold this for writing to make closing a refused file hang.
     #[cfg(test)]
     pub(super) hang_closing: tokio::sync::RwLock<()>,
+    /// Left open just after a call found nothing more to close, once.
+    #[cfg(test)]
+    late: Mutex<Vec<(Command, OwnedSemaphorePermit)>>,
 }
 
 /// Files of refused plays that found no thread to close them. A later call to
@@ -100,6 +103,8 @@ impl Shared {
             user,
             #[cfg(test)]
             hang_closing: tokio::sync::RwLock::new(()),
+            #[cfg(test)]
+            late: Mutex::new(Vec::new()),
         })
     }
 
@@ -178,16 +183,39 @@ impl Shared {
 
     /// Only one call does this at a time, and the others go on without it. So if
     /// closing hangs, it costs that call, however many files there are.
+    ///
+    /// Whoever skips this relies on the call that does it. A file can be added
+    /// after that call saw the list empty, but before others can take over. So
+    /// it looks again afterwards. Each further round closes a file, or another
+    /// call has taken over and looks again itself.
     fn close_left_open(&self) {
-        let _closing = match self.closing.try_lock() {
-            Ok(closing) => closing,
-            // One that panicked does it no more.
-            Err(TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(TryLockError::WouldBlock) => return,
-        };
-        while let Some(file) = self.next_left_open() {
-            self.close_here(file.command);
-            drop(file.kept);
+        loop {
+            {
+                let _closing = match self.closing.try_lock() {
+                    Ok(closing) => closing,
+                    // One that panicked does it no more.
+                    Err(TryLockError::Poisoned(error)) => error.into_inner(),
+                    Err(TryLockError::WouldBlock) => return,
+                };
+                while let Some(file) = self.next_left_open() {
+                    self.close_here(file.command);
+                    drop(file.kept);
+                }
+                #[cfg(test)]
+                self.leave_late_files_open();
+            }
+            let done = self.lock_left_open().is_empty();
+            if done {
+                return;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn leave_late_files_open(&self) {
+        let late = std::mem::take(&mut *self.late.lock().unwrap());
+        for (command, permit) in late {
+            self.leave_open(command, permit);
         }
     }
 
@@ -898,5 +926,91 @@ mod tests {
         let list = library_call(&shared, |library| library.list(None));
         assert!(runtime().block_on(list).is_ok());
         assert_eq!(shared.count_left_open(), 0);
+    }
+
+    /// Opened outside a runtime, where a test may wait for the library.
+    fn tracks(shared: &Shared, count: usize) -> Vec<Command> {
+        let open = |_| Command::Play(shared.library.track("1.flac").ok().unwrap());
+        (0..count).map(open).collect()
+    }
+
+    /// Nobody else closes them: the only call has already seen the list empty.
+    #[test]
+    fn files_added_while_a_call_stops_closing_are_not_forgotten() {
+        let scratch = Scratch::new();
+        std::fs::write(scratch.0.join("1.flac"), "").unwrap();
+        let shared = Shared::idle(&scratch.0);
+        let count = MAX_LEFT_OPEN + 1;
+        // The last one is beyond the limit, so it keeps its permit.
+        let permits = Arc::new(Semaphore::new(count));
+        let take = || Arc::clone(&permits).try_acquire_owned().unwrap();
+        let late = tracks(&shared, count)
+            .into_iter()
+            .map(|track| (track, take()));
+        shared.late.lock().unwrap().extend(late);
+        assert_eq!(permits.available_permits(), 0);
+
+        let list = library_call(&shared, |library| library.list(None));
+        assert!(runtime().block_on(list).is_ok());
+        assert_eq!(shared.count_left_open(), 0);
+        assert_eq!(permits.available_permits(), count);
+    }
+
+    #[test]
+    fn a_file_beyond_the_limit_keeps_its_connection_until_it_is_closed() {
+        let scratch = Scratch::new();
+        std::fs::write(scratch.0.join("1.flac"), "").unwrap();
+        let shared = Shared::idle(&scratch.0);
+        let mut tracks = tracks(&shared, MAX_LEFT_OPEN + 2);
+        let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        runtime().block_on(async {
+            // The player is busy and its queue full, so it refuses every play.
+            let (running, is_running) = std::sync::mpsc::channel();
+            let (busy, release) = std::sync::mpsc::channel::<()>();
+            let hand_over = |command| {
+                let player = lock_player(&shared);
+                assert!(player.as_ref().unwrap().hand_over(command).is_ok());
+            };
+            hand_over(Command::Hold { running, release });
+            is_running.recv_timeout(Duration::from_secs(20)).unwrap();
+            for _ in 0..4 {
+                hand_over(Command::Pause);
+            }
+            // As for a client that is refused and then leaves.
+            let refuse = async |track| {
+                let permit = Arc::clone(&connections).try_acquire_owned().unwrap();
+                let permit = Arc::new(permit);
+                NO_THREADS.set(true);
+                let result = carry_out(&shared, &permit, track).await;
+                NO_THREADS.set(false);
+                assert_eq!(result, Err(Error::Busy));
+            };
+
+            // One call hangs closing the first file, so the others pile up.
+            let hang = shared.hang_closing.write().await;
+            refuse(tracks.pop().unwrap()).await;
+            let list = library_call(&shared, |library| library.list(None));
+            assert!(timeout(Duration::from_millis(20), list).await.is_err());
+            let begun = async {
+                while shared.count_left_open() > 0 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            };
+            timeout(Duration::from_secs(20), begun).await.unwrap();
+            for count in 1..=MAX_LEFT_OPEN {
+                refuse(tracks.pop().unwrap()).await;
+                assert_eq!(shared.count_left_open(), count);
+                assert_eq!(connections.available_permits(), MAX_CONNECTIONS);
+            }
+            refuse(tracks.pop().unwrap()).await;
+            assert_eq!(shared.count_left_open(), MAX_LEFT_OPEN + 1);
+            assert_eq!(connections.available_permits(), MAX_CONNECTIONS - 1);
+
+            drop(hang);
+            until_free(&shared, LIBRARY_CALLS).await;
+            assert_eq!(shared.count_left_open(), 0);
+            assert_eq!(connections.available_permits(), MAX_CONNECTIONS);
+            drop(busy);
+        });
     }
 }
