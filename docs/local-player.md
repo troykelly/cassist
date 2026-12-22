@@ -73,7 +73,20 @@ out, standard error says how many and why, in a line that begins with
 
 With network control on, the player's `serve` command has the options `--state` and
 `--lan-address`. You can then pair a device, such as Home Assistant, that may control
-the player or only view it. The installer does not turn network control on.
+the player or only view it.
+
+**Known security limit: turn this on only if you trust where your music files come
+from.** The player keeps a private key and the list of pairings in its state folder.
+`ffmpeg` and `aplay` run as the same user as the player. A music file that is made to
+take over `ffmpeg` could therefore:
+
+- read or change the key and the pairings, and so pretend to be your player;
+- pair a device of its own, or do anything else that this user may do.
+
+The player does not prevent this yet. So use network control only on a computer where you
+accept that risk. The installer does not offer it for this reason. This warning goes away
+once `ffmpeg` and `aplay` can reach neither the state folder nor the player's commands.
+If you suspect such a file, [make a new key](#if-the-key-may-be-known-to-others).
 
 To turn network control on, make a private folder once, and add two options to the
 `serve` command:
@@ -221,6 +234,29 @@ pairing, so remove the old one with `unpair` afterwards.
 
 After an address change, `paired` shows a note about it until the player stops. No later
 start repeats it, and it can be missing if a start was interrupted or failed.
+
+#### If the key may be known to others
+
+Do this if you suspect that a music file has taken over `ffmpeg`, or that somebody has
+copied the state folder:
+
+1. Stop the player. Remove the suspicious file from your music.
+2. Rename the state folder and make a new, empty one. With the example above:
+
+   ```sh
+   mv -T "$HOME/cassist-state" "$HOME/cassist-state-old"
+   mkdir -m 700 "$HOME/cassist-state"
+   ```
+
+   If `cassist-state-old` already exists, use another unused name.
+3. Start the player. It makes a new key, and no device is paired.
+4. On each device, remove the player and pair it as a new one. This matters: until then,
+   the device still trusts the old key.
+
+Never use the old folder again. These steps only replace the key and the pairings. They do
+not undo anything else that such a file did as your user.
+
+#### Copies and new lists
 
 Never run two players with copies of the same state folder. They have the same key, so a
 device cannot tell them apart, and a device that you remove from one stays paired with the
