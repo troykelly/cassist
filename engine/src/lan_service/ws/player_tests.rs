@@ -13,7 +13,7 @@ use crate::{
     },
 };
 use rustls::pki_types::PrivatePkcs8KeyDer;
-use std::sync::{Arc, TryLockError, Weak};
+use std::sync::{atomic::AtomicUsize, Arc, TryLockError, Weak};
 use tokio::{
     io::DuplexStream,
     sync::{mpsc, oneshot},
@@ -48,6 +48,35 @@ struct Fake {
     events: mpsc::UnboundedSender<Event>,
     refuse: Arc<Mutex<Option<NotTaken>>>,
     show: Arc<Mutex<Show>>,
+    /// How many calls to storage were dropped before they began.
+    unpolled: Arc<AtomicUsize>,
+}
+
+/// The real player can drop the call when this is polled or dropped. So the
+/// authority must not be locked then.
+struct Unlocked<T> {
+    state: Weak<State>,
+    work: flight::Work<'static, T>,
+    /// Counts the drop, until this is polled.
+    unpolled: Option<Arc<AtomicUsize>>,
+}
+
+impl<T> Future for Unlocked<T> {
+    type Output = T;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        assert_unlocked(&self.state);
+        self.unpolled = None;
+        self.work.as_mut().poll(cx)
+    }
+}
+
+impl<T> Drop for Unlocked<T> {
+    fn drop(&mut self) {
+        assert_unlocked(&self.state);
+        if let Some(unpolled) = &self.unpolled {
+            unpolled.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// What the player shows. Without `changed` it is gone.
@@ -142,6 +171,17 @@ impl Fake {
         assert!(self.events.send(event).is_ok());
     }
 
+    fn unlocked<T: 'static>(
+        &self,
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> flight::Work<'static, T> {
+        Box::pin(Unlocked {
+            state: self.state.clone(),
+            work: Box::pin(work),
+            unpolled: Some(Arc::clone(&self.unpolled)),
+        })
+    }
+
     fn assert_locked(&self) {
         let state = self.state.upgrade().unwrap();
         assert!(matches!(
@@ -183,20 +223,13 @@ impl Player for Fake {
         let (done, result) = oneshot::channel();
         let title = folder.title().map(str::to_owned);
         self.tell(Event::Browse(title, done, call));
-        let state = self.state.clone();
-        Box::pin(async move {
-            // The real player can drop the call when this is polled.
-            assert_unlocked(&state);
-            result.await.unwrap_or(Err("unavailable"))
-        })
+        self.unlocked(async { result.await.unwrap_or(Err("unavailable")) })
     }
 
     fn prepare(&self, _: &PlayerEntry, call: Call) -> Preparing {
         let (done, result) = oneshot::channel();
         self.tell(Event::Prepare(done, call, self.clone()));
-        let state = self.state.clone();
-        Box::pin(async move {
-            assert_unlocked(&state);
+        self.unlocked(async {
             let gone = Err(Refusal::Error("unavailable"));
             result.await.unwrap_or(gone)
         })
@@ -315,6 +348,7 @@ impl Rig {
             events,
             refuse: Arc::default(),
             show: Arc::default(),
+            unpolled: Arc::default(),
         };
         let rig = Self {
             service,
@@ -1636,8 +1670,8 @@ fn a_revocation_ends_a_player_watch_without_another_event() {
         peer.gone().await;
     });
     // The count of open watches is right again.
-    let watches = rig.service.state.app.player_watches();
-    let all: Vec<_> = std::iter::from_fn(|| watches.open(rig.pair.controller_id)).collect();
+    let watches = rig.service.state.app.watches();
+    let all: Vec<_> = std::iter::from_fn(|| watches.open(rig.pair.controller_id, 0)).collect();
     assert_eq!(all.len(), 4);
 }
 
@@ -1684,8 +1718,8 @@ fn a_message_about_the_player_needs_the_right_when_it_is_written() {
 #[test]
 fn too_many_player_watches_are_refused() {
     let (rig, _events) = Rig::new();
-    let watches = rig.service.state.app.player_watches();
-    let mut open: Vec<_> = std::iter::from_fn(|| watches.open(rig.pair.controller_id)).collect();
+    let watches = rig.service.state.app.watches();
+    let mut open: Vec<_> = std::iter::from_fn(|| watches.open(rig.pair.controller_id, 0)).collect();
     rig.connect(async |peer| {
         peer.request(1, "localplayer.watch", "{}").await;
         peer.code(1, "rate_limited").await;
@@ -1698,7 +1732,7 @@ fn too_many_player_watches_are_refused() {
 #[test]
 fn one_value_of_the_service_decides_whether_the_extension_is_negotiated() {
     let (rig, _events) = Rig::new();
-    let on = LocalPlayer::On(Some(Arc::new(rig.player.clone())));
+    let on = LocalPlayer::On(Some(Linked::for_test(rig.player.clone())));
     for (player, offered, negotiated) in [
         (&on, true, true),
         (&on, false, false),
@@ -1734,4 +1768,154 @@ fn a_player_controller_gets_no_other_operation() {
         }
         peer.quiet(5).await;
     });
+}
+
+/// The fake player checks each drop.
+#[test]
+fn a_storage_call_that_never_began_is_dropped_without_the_authority_lock() {
+    use flight::Operation as Asked;
+    let (rig, mut events) = Rig::new();
+    let admission = rig.admission(true);
+    let state: &State = &rig.service.state;
+    let track = Identifier::parse(&rig.track()).unwrap();
+    block_on(async {
+        let (client, server) = tokio::io::duplex(WIDE);
+        let mut ws = server_socket(server, state, &admission).await;
+        let mut peer = Peer::new(client, String::new()).await;
+        let mut socket = rig.socket(&mut ws, &admission);
+        let later = Instant::now() + LIMIT;
+        let unpolled = || rig.player.unpolled.load(Ordering::Relaxed);
+
+        // By a cancel.
+        assert!(socket.admit(1, later, Asked::Browse(None)).await.is_ok());
+        assert!(socket.flight.cancel(1));
+        assert_eq!(unpolled(), 1);
+        drop(events.recv().await);
+        // By a `stop`, which then goes to the player with the authority locked.
+        assert!(socket.admit(2, later, Asked::Play(track)).await.is_ok());
+        let play = events.recv().await;
+        let stop = Asked::Control(Control::Stop);
+        assert!(socket.admit(3, later, stop).await.is_ok());
+        assert_eq!(unpolled(), 2);
+        peer.code(2, "cancelled").await;
+        assert!(events.recv().await.unwrap().is_handed(STOP));
+        drop(play);
+        // By a revocation and the end of the connection.
+        assert!(socket.admit(4, later, Asked::Browse(None)).await.is_ok());
+        rig.revoke();
+        assert_eq!(unpolled(), 2);
+        drop(socket);
+        assert_eq!(unpolled(), 3);
+    });
+}
+
+#[test]
+fn only_a_message_about_the_player_asks_for_its_right() {
+    let (rig, _events) = Rig::with(Permission::Control, engine());
+    let admission = rig.admission(true);
+    let state: &State = &rig.service.state;
+    block_on(async {
+        for about_player in [false, true] {
+            let (_client, server) = tokio::io::duplex(WIDE);
+            let mut ws = server_socket(server, state, &admission).await;
+            let mut socket = rig.socket(&mut ws, &admission);
+            if about_player {
+                let reply = socket.reply("{}".into()).await;
+                assert!(matches!(reply, Err(End::Silent)));
+            } else {
+                assert!(socket.tell("{}".into()).await.is_ok());
+            }
+        }
+    });
+}
+
+#[test]
+fn one_connection_stays_free_of_watches() {
+    use crate::lan_service::active_fence_tests::pair_with;
+    let (rig, mut events) = Rig::new();
+    let state: &State = &rig.service.state;
+    let connect = |nonce: u8| {
+        let (_, pair) = pair_with(&rig.service, nonce, AccessList::for_local_player());
+        Admission::new(state, pair.access_token, false, false, false)
+    };
+    let mut watching: Vec<_> = (100..108)
+        .map(|nonce| {
+            let admission = connect(nonce).ok().unwrap();
+            let place = state
+                .app
+                .watches()
+                .open(admission.controller, admission.revision);
+            (place.unwrap(), admission)
+        })
+        .collect();
+    rig.connect(async |peer| {
+        assert!(matches!(connect(108), Err(Problem::RateLimited)));
+        peer.request(1, "localplayer.watch", "{}").await;
+        peer.code(1, "rate_limited").await;
+        peer.command(2, "stop").await;
+        events.recv().await.unwrap().answer(STOP, Outcome::Accepted);
+        peer.outcome(2, "accepted").await;
+        // It need not connect again to get a place that becomes free.
+        drop(watching.pop());
+        peer.watch(3).await;
+    });
+}
+
+/// A session watch may be silent as well, so it takes one of the same seats.
+#[test]
+fn a_ninth_connection_gets_no_session_watch() {
+    use crate::lan_service::active_fence_tests::pair_with;
+    let (rig, _events) = Rig::with(Permission::Control, engine());
+    let state: &State = &rig.service.state;
+    let connect = |nonce: u8| {
+        let (_, pair) = pair_with(&rig.service, nonce, engine());
+        Admission::new(state, pair.access_token, true, false, false)
+    };
+    let connections: Vec<_> = (100..109).map(|n| connect(n).ok().unwrap()).collect();
+    let watch = |n: usize| ActiveWatch::register(state, &connections[n], WatchScope::List {});
+    let mut open: Vec<_> = (0..8).map(|n| watch(n).ok().unwrap().0).collect();
+    assert!(matches!(watch(8), Err(Problem::RateLimited)));
+    // One that has a seat can have its second watch.
+    drop(watch(0).ok().unwrap());
+    // This one had not started, so nothing is kept for it.
+    drop(open.pop());
+    assert!(watch(8).is_ok());
+    // A registration that fails gives its seat back.
+    let gone = WatchScope::Detail {
+        session_id: "A".repeat(22),
+    };
+    let failed = ActiveWatch::register(state, &connections[8], gone);
+    assert!(matches!(failed, Err(Problem::NotFound)));
+    assert!(watch(7).is_ok());
+}
+
+/// For both kinds of watch, from the connection to the revocation.
+#[test]
+fn a_kept_seat_waits_for_its_controller_and_holds_no_connection() {
+    for (acl, op, body) in [
+        (AccessList::for_local_player(), "localplayer.watch", "{}"),
+        (engine(), "session.watch", r#"{"scope":"list"}"#),
+    ] {
+        let (rig, _events) = Rig::with(Permission::Control, acl);
+        let app = &rig.service.state.app;
+        let open = |n: u8| {
+            let id = ControllerId::parse(&URL_SAFE_NO_PAD.encode([n; 16])).unwrap();
+            app.watches().open(id, 0)
+        };
+        let _others: Vec<_> = (0..7).map(|n| open(n).unwrap()).collect();
+        for _ in 0..2 {
+            rig.connect(async |peer| {
+                peer.request(1, op, body).await;
+                assert_eq!(peer.json().await["type"], "result", "{op}");
+            });
+            assert!(open(8).is_none(), "{op}: the seat is kept");
+            let connections = app.0.lock().unwrap();
+            assert!(connections.iter().all(Option::is_none), "{op}");
+        }
+        rig.revoke();
+        assert!(
+            open(8).is_some(),
+            "{op}: nothing is kept after a revocation"
+        );
+    }
 }

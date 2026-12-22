@@ -4,7 +4,10 @@
 //! Nothing here gives out a path, an open file or a lock. Titles are single
 //! names. Identifiers, page cursors, rights, deadlines and limits for each
 //! controller belong to the caller.
-#![allow(dead_code, reason = "for the LAN service to come")]
+#![allow(
+    dead_code,
+    reason = "the LAN service uses it, but no command starts that with a player yet"
+)]
 
 use super::{
     audio::{Changes, Command, Completion, Error, Refusal, State, MAX_POSITION_MS},
