@@ -10,7 +10,7 @@
 //!
 //! What this process holds of the key is wiped after use, with one exception:
 //! ring's own copies, here and in the TLS server, cannot be wiped.
-#![allow(dead_code, reason = "for the LAN service to come")]
+#![allow(dead_code, reason = "only Debug reads the errno in an error")]
 
 use nix::{
     errno::Errno,

@@ -156,6 +156,9 @@ struct State {
     /// Set if player controllers are stored. Otherwise all state is in memory.
     #[cfg(target_os = "linux")]
     pairings: Option<pairing::Pairings>,
+    /// Tests set this to end the worker with an error.
+    #[cfg(test)]
+    fails: std::sync::atomic::AtomicBool,
 }
 
 impl State {
@@ -204,6 +207,8 @@ impl State {
             app: ws::Registry::default(),
             #[cfg(target_os = "linux")]
             pairings: None,
+            #[cfg(test)]
+            fails: false.into(),
         })
     }
 
@@ -735,6 +740,10 @@ async fn run(
             biased;
             _ = &mut stop => break,
             _ = maintenance.tick() => {
+                #[cfg(test)]
+                if state.fails.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(io::Error::other("synthetic failure"));
+                }
                 if state.maintain_authority(false) {
                     expiry = state.output_deadline();
                 }
