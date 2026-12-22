@@ -978,6 +978,17 @@
       },
       "sha256": "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
     },
+    "sd-listen-fds@0.2.0": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "8bb51d45a99c1bafff550fd40ce1d2152917dc9908fb3090c283e3f058d39b3f"
+    },
     "serde@1.0.230": {
       "declared": "MIT OR Apache-2.0",
       "notices": [
