@@ -17,7 +17,7 @@ function fixture(ports = {}) {
   const forbidden = (name) => () => { counts[name]++; throw Error(`unexpected ${name}`); };
   const ctx = {
     get storage() { return forbidden('storage')(); },
-    getWebSockets(tag) { counts.lookup++; return Array.from(sockets).filter(([w, t]) => !w.closed && t === tag).map(([w]) => w); },
+    getWebSockets(tag) { counts.lookup++; return Array.from(sockets).filter(([w, t]) => !w.closed && !w.unlisted && t === tag).map(([w]) => w); },
     acceptWebSocket(ws, [tag]) { counts.accept++; sockets.set(ws, tag); },
     setWebSocketAutoResponse: forbidden('timers'),
     waitUntil: forbidden('polls'),
@@ -28,8 +28,11 @@ function fixture(ports = {}) {
     async verifyUpgrade(r) { counts.verify++; return r; },
     async withAuthority(input, release) {
       counts.authority.push(input.stage);
-      if (allowed.before) await allowed.before(input);
-      return allowed.value ? release() : undefined;
+      const refused = allowed.before && await allowed.before(input) === 'refuse';
+      if (refused || !allowed.value) return undefined;
+      const outcome = release();
+      if (allowed.after) await allowed.after(input);
+      return outcome;
     },
     webSocketPair() {
       const server = {
@@ -161,7 +164,134 @@ test('cancellation detaches result and elapsed budget is not restarted', async (
   await f.read(app, 2, 1);
   f.now = 303;
   await f.result(engine, engine.sent.at(-1).id);
-  assert.equal(app.sent.length, 1);
+  assert.deepEqual(app.sent.slice(1), [{ type: 'error', id: 2, code: 'deadline_exceeded' }]);
+});
+
+test('one expired read is reported once and costs neither the engine leg nor another app', async () => {
+  const f = fixture();
+  const [engine, a] = await connected(f);
+  const b = await f.open('app');
+  await f.read(a, 1, 1);
+  const lost = engine.sent.at(-1).id;
+  f.now = 2;
+  // No result ever came for A. B's request is the next event.
+  await f.read(b, 1);
+  assert.deepEqual(a.sent.slice(1), [{ type: 'error', id: 1, code: 'deadline_exceeded' }]);
+  assert.equal(a.saved.pending, false);
+  const ticket = engine.sent.at(-1).id;
+  assert.ok(ticket > lost);
+  const before = structuredClone(f.counts);
+  await f.result(engine, lost);
+  await f.result(engine, lost);
+  assert.deepEqual(f.counts, before, 'late and duplicate results do no work');
+  await f.result(engine, ticket);
+  await f.result(engine, ticket);
+  assert.deepEqual(b.sent.slice(1).map((m) => [m.type, m.id]), [['result', 1]]);
+  await f.read(a, 2);
+  await f.result(engine, lost);
+  assert.equal(a.sent.length, 2, 'an old ticket cannot answer a newer request');
+  await f.result(engine, engine.sent.at(-1).id);
+  assert.deepEqual([a.sent.at(-1).type, a.sent.at(-1).id], ['result', 2]);
+  assert.equal(f.counts.close, 0);
+});
+
+test('a deadline passing during either authority wait is reported exactly once', async () => {
+  const f = fixture();
+  const [engine, a] = await connected(f);
+  const b = await f.open('app');
+  await f.read(a, 1, 10);
+  let release;
+  f.allowed.before = ({ stage }) => stage === 'result' && new Promise((r) => { release = r; });
+  const settling = f.result(engine, engine.sent.at(-1).id);
+  f.now = 11;
+  await f.read(b, 1);
+  release();
+  await settling;
+  assert.deepEqual(a.sent.slice(1), [{ type: 'error', id: 1, code: 'deadline_exceeded' }]);
+  // The same, but the waiting result is itself what notices the deadline.
+  f.allowed.before = ({ stage }) => { if (stage === 'result') f.now = 9000; };
+  await f.result(engine, engine.sent.at(-1).id);
+  assert.deepEqual(b.sent.slice(1), [{ type: 'error', id: 1, code: 'deadline_exceeded' }]);
+  assert.ok(!engine.closed && !a.closed && !b.closed);
+});
+
+test('repeated 1 ms reads do fixed work each, retain nothing and never disturb another app', async () => {
+  const f = fixture();
+  const [engine, a] = await connected(f);
+  const b = await f.open('app');
+  let now = 1;
+  const work = () => [f.counts.attach, f.counts.dispatch, f.counts.send, f.counts.authority.length];
+  await f.read(a, 1, 1);
+  for (let id = 2; id <= 200; id++) {
+    const before = work();
+    f.now = ++now;
+    await f.read(a, id, 1);
+    assert.deepEqual(work().map((n, i) => n - before[i]), [3, 1, 2, 2]);
+  }
+  assert.equal(a.sent.length, 200, 'hello and one error for each finished read');
+  f.now = ++now;
+  await f.read(b, 1);
+  await f.result(engine, engine.sent.at(-1).id);
+  assert.equal(b.sent.at(-1).type, 'result');
+  assert.equal(new Set(a.sent.slice(1).map((m) => m.id)).size, 200);
+  assert.equal(f.counts.close + f.counts.storage + f.counts.timers + f.counts.polls, 0);
+  // Hurrying does not queue: a second read inside the first is refused.
+  await f.read(a, 201, 5000);
+  await f.read(a, 202, 1);
+  assert.ok(a.closed && !b.closed && !engine.closed);
+});
+
+test('an expired read survives hibernation once reported; an unreported one fences only its app', async () => {
+  const f = fixture();
+  const [engine, a] = await connected(f);
+  const b = await f.open('app');
+  await f.read(a, 1, 1);
+  const lost = engine.sent.at(-1).id;
+  f.now = 2;
+  await f.result(engine, lost);
+  assert.equal(a.sent.at(-1).code, 'deadline_exceeded');
+  f.wake();
+  await f.result(engine, lost);
+  await f.read(a, 2);
+  assert.ok(engine.sent.at(-1).id > lost);
+  await f.result(engine, engine.sent.at(-1).id);
+  assert.equal(a.sent.at(-1).type, 'result');
+  await f.read(a, 3, 1);
+  f.now = 3;
+  f.wake();
+  await f.read(b, 1);
+  await f.result(engine, engine.sent.at(-1).id);
+  assert.ok(a.closed && !engine.closed);
+  assert.equal(b.sent.at(-1).type, 'result');
+});
+
+test('an expired read is not reported without current authority', async () => {
+  for (const lose of [(f) => { f.allowed.value = false; }, (f) => { f.now = 50; }]) {
+    const f = fixture();
+    const engine = await f.open('engine');
+    const a = await f.open('app', { expires: 50 });
+    await f.read(a, 1, 1);
+    f.now = 2;
+    lose(f);
+    await f.result(engine, engine.sent.at(-1).id);
+    assert.ok(a.closed && !engine.closed);
+    assert.equal(a.sent.length, 1);
+  }
+});
+
+test('apps of an engine whose transport ended without a close event yet hold no slot of its replacement', async () => {
+  const f = fixture();
+  const old = await f.open('engine');
+  const apps = [];
+  for (let i = 0; i < 16; i++) apps.push(await f.open('app'));
+  old.unlisted = true;
+  const replacement = await f.open('engine', { lease: 'synthetic_lease_replacement' });
+  const current = await f.open('app');
+  assert.ok(apps.every((s) => s.closed));
+  f.drop(old);
+  await f.read(current, 1);
+  await f.result(replacement, 1);
+  assert.equal(current.sent.at(-1).type, 'result');
 });
 
 test('cancel while dispatch authority is pending sends nothing and preserves replay fence', async () => {
@@ -422,4 +552,370 @@ test('bounded reusable UTF-8 sizing matches native allocation at every actual li
       }
     }
   }
+});
+
+// Asynchronous owners: the promise may settle long after the release, and an
+// owner may be slow for one app's notice while it serves another app.
+const tick = () => new Promise((r) => { setImmediate(r); });
+const errors = (s) => s.sent.filter((m) => m.type === 'error').map((m) => [m.id, m.code]);
+const terminals = (s) => s.sent.slice(1).map((m) => [m.type, m.id]);
+function gate(stage, open = []) { return { open, hold: (s) => (s.stage === stage ? new Promise((r) => { open.push(r); }) : undefined) }; }
+
+test('a slow notice for one app, found while admitting another, does not hold up that other app', async () => {
+  const f = fixture();
+  const [engine, a] = await connected(f);
+  const x = await f.open('app');
+  await f.read(x, 1, 5);
+  const dispatch = gate('dispatch'), notice = gate('error');
+  f.allowed.before = (s) => dispatch.hold(s) ?? notice.hold(s);
+  const first = f.read(a, 1);
+  f.now = 7;
+  dispatch.open.shift()();
+  await tick();
+  assert.equal(notice.open.length, 1, 'the expiry was found inside the release');
+  await f.result(engine, engine.sent.at(-1).id);
+  assert.equal(a.saved.pending, false);
+  const second = f.read(a, 2);
+  dispatch.open.shift()();
+  await tick();
+  await f.result(engine, engine.sent.at(-1).id);
+  assert.deepEqual(terminals(a), [['result', 1], ['result', 2]]);
+  assert.equal(x.saved.pending, true, 'a notice still owed is lost work if the owner is evicted');
+  let ended = false;
+  first.then(() => { ended = true; });
+  await tick();
+  assert.equal(ended, false, 'the event outlasts its notice');
+  notice.open.shift()();
+  await Promise.all([first, second]);
+  assert.deepEqual(errors(x), [[1, 'deadline_exceeded']]);
+  assert.equal(x.saved.pending, false);
+  assert.equal(f.counts.close, 0);
+});
+
+test('an owner settling after the engine answered leaves no marker and does not end the next request', async () => {
+  const f = fixture();
+  const [engine, a] = await connected(f);
+  const b = await f.open('app');
+  const settle = gate('dispatch');
+  f.allowed.after = settle.hold;
+  const first = f.read(a, 1);
+  await tick();
+  await f.result(engine, 1);
+  assert.equal(a.saved.pending, false);
+  const second = f.read(a, 2);
+  await tick();
+  settle.open.shift()();
+  await first;
+  assert.equal(a.saved.pending, true, 'the second read is still outstanding');
+  await f.result(engine, 2);
+  settle.open.shift()();
+  await second;
+  assert.deepEqual(terminals(a), [['result', 1], ['result', 2]]);
+  f.allowed.after = undefined;
+  f.wake();
+  await f.read(b, 1);
+  assert.ok(!a.closed);
+});
+
+test('an owner evicted before a slow notice closes only the app that is still owed it', async () => {
+  const f = fixture();
+  const [engine, a] = await connected(f);
+  const x = await f.open('app');
+  await f.read(x, 1, 1);
+  const notice = gate('error');
+  f.allowed.before = notice.hold;
+  f.now = 2;
+  void f.read(a, 1);
+  await tick();
+  await f.result(engine, engine.sent.at(-1).id);
+  f.wake();
+  await f.read(a, 2);
+  assert.ok(x.closed && !a.closed && !engine.closed);
+});
+
+test('one app cannot use up the authority calls of the others while its notices are slow', async () => {
+  const f = fixture();
+  const [engine, a] = await connected(f);
+  const b = await f.open('app');
+  const notice = gate('error');
+  f.allowed.before = notice.hold;
+  const events = [];
+  for (let id = 1; id <= 100 && !a.closed; id++) {
+    events.push(f.read(a, id, 1));
+    await tick();
+    f.now = id + 1;
+  }
+  assert.ok(a.closed && notice.open.length <= 4);
+  events.push(f.read(b, 1));
+  await tick();
+  await f.result(engine, engine.sent.at(-1).id);
+  assert.deepEqual(terminals(b), [['result', 1]]);
+  for (const go of notice.open) go();
+  await Promise.all(events);
+  assert.ok(!b.closed && !engine.closed);
+  assert.equal(a.sent.length, 1);
+});
+
+test('an owner that rejects after a release still tells the app whose read expired', async () => {
+  const f = fixture();
+  const [engine, a] = await connected(f);
+  const x = await f.open('app');
+  await f.read(x, 1, 5);
+  f.allowed.before = ({ stage }) => { if (stage === 'dispatch') f.now = 7; };
+  f.allowed.after = ({ stage }) => { if (stage === 'dispatch') throw Error('synthetic owner fault'); };
+  await f.read(a, 1);
+  assert.ok(a.closed && !x.closed && !engine.closed);
+  assert.deepEqual(errors(x), [[1, 'deadline_exceeded']]);
+});
+
+test('a refused result whose read was already pruned and reported is not reported again', async () => {
+  const f = fixture();
+  const [engine, a] = await connected(f);
+  const b = await f.open('app');
+  await f.read(a, 1, 5);
+  let refuse;
+  f.allowed.before = ({ stage }) => stage === 'result' && new Promise((r) => { refuse = r; });
+  const settling = f.result(engine, 1);
+  f.now = 7;
+  await f.read(b, 1);
+  assert.deepEqual(errors(a), [[1, 'deadline_exceeded']]);
+  refuse('refuse');
+  await settling;
+  assert.equal(errors(a).length, 1);
+  assert.ok(!a.closed);
+});
+
+test('a cancelled read is never reported as expired, at any stage', async () => {
+  // Outstanding at the engine, then pruned by another event.
+  let f = fixture();
+  let [, a] = await connected(f);
+  const b = await f.open('app');
+  await f.read(a, 1, 5);
+  await f.cancel(a, 1);
+  f.now = 7;
+  await f.read(b, 1);
+  assert.deepEqual([a.sent.length, a.saved.pending, a.closed], [1, false, false]);
+  assert.ok(!f.counts.authority.includes('error'), 'nothing to ask the owner');
+  // Still waiting for dispatch, released late or refused late.
+  for (const verdict of [undefined, 'refuse']) {
+    f = fixture();
+    [, a] = await connected(f);
+    let release;
+    f.allowed.before = ({ stage }) => stage === 'dispatch' && new Promise((r) => { release = r; });
+    const pending = f.read(a, 1, 5);
+    await f.cancel(a, 1);
+    f.now = 7;
+    release(verdict);
+    await pending;
+    assert.deepEqual([a.sent.length, a.saved.pending, a.closed, f.counts.dispatch], [1, false, false, 0]);
+  }
+  // Waiting for the notice itself.
+  f = fixture();
+  [, a] = await connected(f);
+  await f.read(a, 1, 5);
+  const notice = gate('error');
+  f.allowed.before = notice.hold;
+  f.now = 7;
+  const next = f.read(a, 2);
+  await f.cancel(a, 1);
+  notice.open.shift()();
+  await next;
+  assert.deepEqual(errors(a), []);
+  assert.ok(!a.closed);
+});
+
+test('the end of a cancelled read keeps the marker of a newer one', async () => {
+  const f = fixture();
+  const [engine, a] = await connected(f);
+  const b = await f.open('app');
+  await f.read(a, 1);
+  await f.cancel(a, 1);
+  await f.read(a, 2);
+  await f.result(engine, 1);
+  assert.equal(a.saved.pending, true);
+  f.wake();
+  await f.read(b, 1);
+  assert.ok(a.closed, 'the second read was lost with the owner');
+});
+
+test('an owner settling after the deadline adds no second reply to a read it did release', async () => {
+  const f = fixture();
+  const [engine, a] = await connected(f);
+  const settle = gate('dispatch');
+  f.allowed.after = settle.hold;
+  const first = f.read(a, 1, 5);
+  await tick();
+  f.now = 7;
+  settle.open.shift()();
+  await first;
+  await f.result(engine, 1);
+  assert.deepEqual(errors(a), [[1, 'deadline_exceeded']]);
+  // Likewise for a result that was sent in time.
+  f.allowed.after = undefined;
+  await f.read(a, 2, 5);
+  f.allowed.after = ({ stage }) => { if (stage === 'result') f.now = 20; };
+  await f.result(engine, 2);
+  assert.deepEqual(terminals(a), [['error', 1], ['result', 2]]);
+});
+
+test('a request still in admission keeps its turn and its marker', async () => {
+  // Against the late settlement of an earlier, already answered request.
+  let f = fixture();
+  let [engine, a] = await connected(f);
+  const settle = gate('dispatch'), admit = gate('dispatch');
+  f.allowed.after = settle.hold;
+  const first = f.read(a, 1);
+  await tick();
+  await f.result(engine, 1);
+  f.allowed.before = admit.hold;
+  const second = f.read(a, 2);
+  settle.open.shift()();
+  await first;
+  assert.equal(a.saved.pending, true);
+  f.allowed.after = undefined;
+  const third = f.read(a, 3);
+  assert.ok(a.closed, 'one request at a time');
+  for (const go of admit.open) go();
+  await Promise.all([second, third]);
+  assert.equal(f.counts.dispatch, 1);
+  // Against the notice of an earlier, expired request.
+  f = fixture();
+  [engine, a] = await connected(f);
+  await f.read(a, 1, 5);
+  const wait = gate('dispatch');
+  f.allowed.before = wait.hold;
+  f.now = 7;
+  const next = f.read(a, 2);
+  await tick();
+  assert.deepEqual([errors(a).length, a.saved.pending], [1, true]);
+  wait.open.shift()();
+  await next;
+  await f.result(engine, 2);
+  assert.deepEqual([terminals(a), a.saved.pending], [[['error', 1], ['result', 2]], false]);
+});
+
+test('a result released after both its deadline and the app grant ended closes the app', async () => {
+  const f = fixture();
+  const engine = await f.open('engine');
+  const a = await f.open('app', { expires: 50 });
+  await f.read(a, 1, 5);
+  f.allowed.before = ({ stage }) => { if (stage === 'result') f.now = 60; };
+  await f.result(engine, 1);
+  assert.ok(a.closed && !engine.closed);
+  assert.equal(a.sent.length, 1);
+});
+
+test('a grant that expires while a notice waits ends the app without the notice', async () => {
+  for (const short of ['app', 'engine']) {
+    const f = fixture();
+    const engine = await f.open('engine', short === 'engine' ? { expires: 50 } : {});
+    const a = await f.open('app', short === 'app' ? { expires: 50 } : {});
+    await f.read(a, 1, 5);
+    const notice = gate('error');
+    f.allowed.before = notice.hold;
+    f.now = 7;
+    const event = f.result(engine, 1);
+    await tick();
+    f.now = 60;
+    notice.open.shift()();
+    await event;
+    assert.ok(a.closed, short);
+    assert.equal(a.sent.length, 1);
+  }
+});
+
+test('a notice owed after a late refusal keeps the marker until it is sent', async () => {
+  for (const stage of ['dispatch', 'result']) {
+    const f = fixture();
+    const [engine, a] = await connected(f);
+    const notice = gate('error');
+    f.allowed.before = (s) => {
+      if (s.stage !== stage) return notice.hold(s);
+      f.now = 7;
+      return 'refuse';
+    };
+    const read = f.read(a, 1, 5);
+    if (stage === 'result') await read;
+    let ended = false;
+    const event = (stage === 'result' ? f.result(engine, 1) : read).then(() => { ended = true; });
+    await tick();
+    assert.equal(ended, false, 'the event outlasts its own notice');
+    assert.equal(notice.open.length, 1);
+    assert.equal(a.saved.pending, true, stage);
+    notice.open.shift()();
+    await event;
+    assert.deepEqual([errors(a), a.saved.pending, a.closed], [[[1, 'deadline_exceeded']], false, false]);
+  }
+});
+
+test('an event outlasts the notices it found on arrival', async () => {
+  const f = fixture();
+  const [engine, a] = await connected(f);
+  await f.read(a, 1, 5);
+  const notice = gate('error');
+  f.allowed.before = notice.hold;
+  f.now = 7;
+  let ended = false;
+  const event = f.result(engine, 1).then(() => { ended = true; });
+  await tick();
+  assert.equal(ended, false);
+  notice.open.shift()();
+  await event;
+  assert.equal(errors(a).length, 1);
+});
+
+test('an app refused for a second outstanding read is closed before the notice of another settles', async () => {
+  const f = fixture();
+  const [engine, a] = await connected(f);
+  const x = await f.open('app');
+  await f.read(x, 1, 5);
+  await f.read(a, 1);
+  const dispatch = gate('dispatch'), notice = gate('error');
+  f.allowed.before = (s) => dispatch.hold(s) ?? notice.hold(s);
+  const second = f.read(a, 2);
+  f.now = 7;
+  dispatch.open.shift()();
+  await tick();
+  assert.equal(notice.open.length, 1);
+  assert.ok(a.closed && !x.closed && !engine.closed);
+  notice.open.shift()();
+  await second;
+  assert.deepEqual(errors(x), [[1, 'deadline_exceeded']]);
+});
+
+test('every kind of unsettled authority call counts against its own connection only', async () => {
+  // Results that were sent, but whose owner has not settled.
+  let f = fixture();
+  let [engine, a] = await connected(f);
+  let b = await f.open('app');
+  const settle = gate('result');
+  f.allowed.after = settle.hold;
+  const events = [];
+  for (const id of [1, 2, 3, 4]) {
+    await f.read(a, id);
+    events.push(f.result(engine, id));
+    await tick();
+  }
+  assert.equal(terminals(a).length, 4);
+  await f.read(b, 1);
+  await f.read(a, 5);
+  assert.ok(a.closed && !b.closed && !engine.closed);
+  for (const go of settle.open) go();
+  await Promise.all(events);
+  // Neither dispatch nor notice settles: closed on the third expired read.
+  f = fixture();
+  [engine, a] = await connected(f);
+  b = await f.open('app');
+  const open = [];
+  f.allowed.after = () => new Promise((r) => { open.push(r); });
+  const reads = [];
+  for (const id of [1, 2, 3]) {
+    assert.ok(!a.closed);
+    reads.push(f.read(a, id, 1));
+    await tick();
+    f.now = id + 1;
+  }
+  assert.ok(a.closed && !b.closed && !engine.closed);
+  for (const go of open) go();
+  await Promise.all(reads);
 });

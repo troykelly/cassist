@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createAuthorizedBrowseRelay, provisionRelayAuthority } from './authority.mjs';
-import { encodeEngineResult } from './engine-wire.mjs';
+import { bindEngineCapabilities, encodeEngineResult, ENGINE_PROTOCOL } from './engine-wire.mjs';
 
 const id = key => `synthetic_opaque_${key}`;
 const instance = 'synthetic_engine_instance';
@@ -63,7 +63,7 @@ function fixture(overrides, {provision = true} = {}) {
     return owner.relay.fetch({leg,request:token});
   }
   async function open(...args) {const r=await upgrade(...args); assert.equal(r.status,101); return r.server;}
-  const read=(s,id,op='engine.capabilities')=>owner.relay.webSocketMessage(s,JSON.stringify({type:'request',id,op,timeoutMs:1200,body:{}}));
+  const read=(s,id,op='engine.capabilities',timeoutMs=1200)=>owner.relay.webSocketMessage(s,JSON.stringify({type:'request',id,op,timeoutMs,body:{}}));
   const reply=(s,id)=>owner.relay.webSocketMessage(s,encodeEngineResult(s.attachment,id,{maxSessions:1,maxQueueEntries:1}));
   return {scope,clock,db,queries,counts,sockets,ctx,ports,open,upgrade,apply,event,read,reply,provisionOwner,
     get owner(){return owner;}, restart(){owner=createAuthorizedBrowseRelay(ctx,ports);}, fail(){failWrites=true;}};
@@ -151,7 +151,9 @@ test('absolute/monotonic expiry, storage fault and verified control-plane orderi
     if (kind==='rollback') f.clock.wall--;
     if (kind==='monoRollback') f.clock.mono--;
     if (kind==='storage') { f.fail(); assert.equal(f.apply(2,null,[]),'denied'); assert.equal(f.db.prepare('SELECT revision FROM browse_authority').get().revision,1); }
-    await f.reply(server,1); assert.equal(client.sent.length,sends);
+    await f.reply(server,1);
+    assert.deepEqual(client.sent.slice(sends),kind==='mono' ? [{type:'error',id:1,code:'deadline_exceeded'}] : []);
+    if (kind==='mono') assert.ok(!client.closed && !server.closed);
   }
 });
 
@@ -232,4 +234,55 @@ test('duplicate after commit but before socket close completes local revocation'
   assert.equal(f.apply(2,e,[b]),'duplicate');
   assert.equal(client.closed,true); assert.equal(other.closed,undefined); assert.equal(server.closed,undefined);
   assert.deepEqual(f.queries,['SELECT']);
+});
+
+test('both real peers: one app expires, the next is served on the same leg, with no authority SQL', async () => {
+  const f=fixture(); assert.equal(f.apply(1,e,[a,b]),'applied');
+  const server=await f.open('engine',e), first=await f.open('app',a), second=await f.open('app',b);
+  let pause=0; const replies=[], closes=[];
+  const peer=bindEngineCapabilities({binding:server.attachment,wallClock:()=>f.clock.wall,monotonicClock:()=>f.clock.mono,
+    socket:{protocol:ENGINE_PROTOCOL,readyState:1,send:text=>replies.push(text),close:code=>closes.push(code)},
+    withCapabilities:(_,release)=>{f.clock.mono+=pause; return release({maxSessions:1,maxQueueEntries:1});}});
+  const pump=()=>peer.receive(JSON.stringify(server.sent.at(-1)));
+  f.queries.length=0;
+  for (let n=1;n<=3;n++) {
+    pause=1; await f.read(first,n,undefined,1); assert.equal(pump(),false);
+    pause=0; await f.read(second,n); assert.equal(pump(),true);
+    await f.owner.relay.webSocketMessage(server,replies.at(-1));
+    assert.deepEqual(first.sent.at(-1),{type:'error',id:n,code:'deadline_exceeded'});
+    assert.deepEqual([second.sent.at(-1).type,second.sent.at(-1).id],['result',n]);
+  }
+  assert.deepEqual([first.sent.length,second.sent.length,replies.length,closes,f.queries],[4,4,3,[],[]]);
+  // Revocation while a read is expired still ends the leg, without a reply.
+  await f.read(first,4,undefined,1); f.clock.mono+=1;
+  assert.equal(f.apply(2,null,[]),'applied');
+  assert.ok(server.closed && first.closed && second.closed);
+  assert.equal(first.sent.length,4);
+});
+
+test('a deadline that passes before the owner is asked is reported, not a disconnect', async () => {
+  const f=fixture(); assert.equal(f.apply(1,e,[a]),'applied');
+  const server=await f.open('engine',e), client=await f.open('app',a);
+  let ticks=0; const steady=f.ports.monotonicClock;
+  f.ports.monotonicClock=()=>f.clock.mono+ticks++;
+  f.restart();
+  await f.read(client,1,undefined,1);
+  assert.deepEqual(client.sent.slice(1),[{type:'error',id:1,code:'deadline_exceeded'}]);
+  assert.deepEqual([server.sent,client.attachment.pending],[[],false]);
+  f.clock.mono+=ticks; f.ports.monotonicClock=steady; f.restart();
+  await f.read(client,2); await f.reply(server,1);
+  assert.equal(client.sent.at(-1).type,'result');
+});
+
+test('an expired read is not reported to an app whose grant is not current', async () => {
+  for (const stale of [{lease:lease(1,'withdrawn')},{lease:b.lease},{authority:b.authority}]) {
+    const f=fixture(); assert.equal(f.apply(1,e,[a,b]),'applied');
+    const server=await f.open('engine',e), client=await f.open('app',a);
+    await f.read(client,1,undefined,1);
+    // Route, engine lease and expiry still match: only the owner can refuse.
+    client.attachment={...client.attachment,...stale};
+    f.clock.mono+=1;
+    await f.reply(server,1);
+    assert.deepEqual([client.sent.length,client.closed,server.closed],[1,true,undefined]);
+  }
 });
