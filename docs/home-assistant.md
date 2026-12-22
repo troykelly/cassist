@@ -203,12 +203,19 @@ If you deleted the files first, Home Assistant reports "Integration cassist not 
 - **The player is still listed in Home Assistant:** do not select "Remove previous
   configurations". Install the same commit again, restart, and then follow the three steps
   above.
-- **You have removed it already:** the key may still be in the file `cassist.pairings` in
-  the folder `.storage`, and usually no message says so. Remove the pairing on the music
-  computer. The key is useless then, also in backups, so you do not have to delete
-  anything. If you still want to delete the file, first check that no Cassist player is
-  listed in Home Assistant, because the file holds the keys of all of them. Stop Home
-  Assistant, delete only that one file, and change nothing else in `.storage`.
+- **You have removed it already:** the key is still in the file `cassist.pairings` in the
+  folder `.storage`. Remove the pairing on the music computer. The key is useless then,
+  also in backups, so you do not have to do anything else.
+
+  To delete the key too, install Cassist again, restart, and open the window to add a
+  Cassist player. You can close it without pairing. If no Cassist player is listed in Home
+  Assistant, Cassist then deletes all its old keys, and a repair tells you what to check on
+  the music computer. After that, delete the folder `custom_components/cassist` again.
+
+  If no repair appears, the key may still be there. That happens, for example, while a
+  damaged copy of Home Assistant's list of integrations is in `.storage`. Its name begins
+  with `core.config_entries.corrupt`. Change nothing in `.storage` by hand, and rely on
+  removing the pairing on the music computer.
 
 ### What was tried
 
