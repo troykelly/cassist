@@ -87,6 +87,10 @@ impl Fake {
         self.0.lock().unwrap().saves
     }
 
+    fn wall(&self) -> u64 {
+        self.0.lock().unwrap().wall
+    }
+
     fn count(&self) -> usize {
         self.0.lock().unwrap().records.len()
     }
@@ -133,6 +137,51 @@ impl Player {
         let mut now = self.now.lock().unwrap();
         now.monotonic += Duration::from_secs(seconds);
         now.unix_seconds += seconds;
+    }
+
+    fn run(&self, time: Duration) {
+        self.now.lock().unwrap().monotonic += time;
+    }
+
+    fn set_wall(&self, unix_seconds: u64) {
+        self.now.lock().unwrap().unix_seconds = unix_seconds;
+    }
+
+    /// The time that expiry uses.
+    fn time(&self) -> u64 {
+        let mut authority = self.authority.lock().unwrap();
+        authority.maintain(self.now()).unwrap();
+        authority.last.unix_seconds
+    }
+
+    fn stop(&self) -> Result<(), StoreError> {
+        self.store.stop(&self.authority, || Ok(self.now()))
+    }
+
+    fn clock_behind(&self) -> bool {
+        let clock = || Ok(self.now());
+        self.store.clock_behind(&self.authority, clock).unwrap()
+    }
+
+    /// An output of this controller. It is revoked when outputs are closed.
+    fn output(&self, token: &Secret) -> Arc<HandoffFence> {
+        let fence = Arc::new(HandoffFence::default());
+        let now = self.now();
+        let later = now.monotonic + Duration::from_secs(DAY);
+        let mut authority = self.authority.lock().unwrap();
+        let user = authority.authenticate(now, token).unwrap();
+        user.register_output(&fence, later, later).unwrap();
+        fence
+    }
+
+    /// Another thread panics while it holds the authority lock.
+    fn poison(&self) {
+        let authority = self.authority.clone();
+        let panicked = std::thread::spawn(move || {
+            let _guard = authority.lock().unwrap();
+            panic!("synthetic panic with the authority locked");
+        });
+        assert!(panicked.join().is_err());
     }
 
     fn issue(&self, permission: Permission) -> IssuedGrant {
@@ -364,6 +413,7 @@ fn other_rights_never_reach_the_player_or_the_disk() {
     }
     assert_eq!(disk.saves(), saves);
     assert_eq!(disk.start(START).unwrap().controllers(), 0);
+    let saves = disk.saves(); // That start saved once.
 
     // No constructor combines rights. If one did, the grant would be refused.
     assert!(AccessList::for_local_player()
@@ -711,10 +761,10 @@ fn a_clock_set_back_revives_nothing_and_blocks_new_pairings() {
         let grant = restarted.issue(Permission::Read);
         assert_eq!(
             restarted.redeem(&grant, 1).err(),
-            Some(RedeemError::Pairing(PairingError::Unavailable))
+            Some(RedeemError::ClockBehind)
         );
     }
-    assert_eq!(disk.0.lock().unwrap().wall, START + CREDENTIAL_SECS);
+    assert_eq!(disk.wall(), START + CREDENTIAL_SECS);
 }
 
 #[test]
@@ -752,4 +802,319 @@ fn a_clock_far_ahead_has_its_own_categories() {
     let saves = disk.saves();
     assert_eq!(category(disk.start(START)), "pairing_stored_clock_ahead");
     assert_eq!(disk.saves(), saves);
+}
+
+/// A machine without a clock battery, which starts in 1970 every time.
+const UNSET: u64 = 1_000;
+
+#[test]
+fn a_pairing_expires_even_if_every_start_is_in_1970() {
+    let disk = Fake::default();
+    let (_, receipt) = disk.start(START).unwrap().pair(Permission::Control);
+    for boot in 1..=6 {
+        let player = disk.start(UNSET).unwrap();
+        assert!(player.accepts(&receipt.access_token));
+        player.advance(5 * DAY);
+        assert_eq!(player.accepts(&receipt.access_token), boot < 6);
+        player.stop().unwrap();
+        assert_eq!(disk.wall(), START + boot * 5 * DAY);
+    }
+    assert_eq!(disk.count(), 0);
+}
+
+#[test]
+fn a_power_cut_loses_less_than_an_hour_while_the_clock_is_behind() {
+    let disk = Fake::default();
+    disk.start(START).unwrap().pair(Permission::Control);
+    for boot in 1..=3 {
+        let player = disk.start(UNSET).unwrap();
+        player.advance(3_599);
+        assert_eq!(player.maintain(), Ok(false));
+        player.advance(1);
+        assert_eq!(player.maintain(), Ok(true));
+        player.advance(3_599);
+        assert_eq!(player.maintain(), Ok(false));
+        assert_eq!(disk.wall(), START + boot * 3_600);
+    }
+}
+
+#[test]
+fn without_a_stored_controller_the_time_is_saved_daily() {
+    let disk = Fake::default();
+    disk.start(START).unwrap();
+    let player = disk.start(UNSET).unwrap();
+    player.advance(DAY - 1);
+    assert_eq!(player.maintain(), Ok(false));
+    player.advance(1);
+    assert_eq!(player.maintain(), Ok(true));
+}
+
+#[test]
+fn only_a_clock_over_an_hour_behind_stops_pairing_and_saves_hourly() {
+    for (back, behind) in [(3_600, false), (3_601, true)] {
+        let disk = Fake::default();
+        let player = disk.start(START).unwrap();
+        player.pair(Permission::Read);
+        player.set_wall(START - back);
+        assert_eq!(player.clock_behind(), behind);
+        for acl in [
+            AccessList::for_local_player(),
+            AccessList::for_local_wave([1; 16]),
+        ] {
+            let grant = player.issue_with(Permission::Read, acl);
+            let result = player.redeem(&grant, 1);
+            if behind {
+                let error = result.unwrap_err();
+                assert_eq!(error, RedeemError::ClockBehind);
+                assert_eq!(error.category(), "pairing_clock_behind");
+            } else {
+                result.unwrap();
+            }
+        }
+        player.advance(3_600);
+        assert_eq!(player.maintain(), Ok(behind));
+    }
+}
+
+#[test]
+fn time_is_the_highest_reading_plus_the_time_run_since() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    for _ in 0..1_000 {
+        player.run(Duration::from_millis(900));
+        player.time();
+    }
+    assert_eq!(player.time(), START + 900, "no part of a second is lost");
+    player.set_wall(START + 5_000);
+    assert_eq!(player.time(), START + 5_000);
+    player.set_wall(START + 100);
+    assert_eq!(player.time(), START + 5_000);
+    player.run(Duration::from_secs(10));
+    assert_eq!(player.time(), START + 5_010);
+    player.stop().unwrap();
+
+    let player = disk.start(UNSET).unwrap();
+    assert_eq!(player.time(), START + 5_010);
+    player.run(Duration::from_secs(7));
+    assert_eq!(player.time(), START + 5_017);
+
+    // Without a store, only the wall clock counts, as before.
+    let now = player.now();
+    let mut memory = LanAuthority::start(now).unwrap();
+    memory
+        .maintain(ClockSample {
+            monotonic: now.monotonic + Duration::from_secs(10),
+            ..now
+        })
+        .unwrap();
+    assert_eq!(memory.last.unix_seconds, now.unix_seconds);
+}
+
+#[test]
+fn a_failed_clock_does_not_stop_a_due_save() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let broken = || Err(PairingError::Unavailable);
+    for stop in [false, true] {
+        let (grant, _) = player.pair(Permission::Read);
+        let mut authority = player.authority.lock().unwrap();
+        assert!(authority.revoke_grant_immediately(grant.id));
+        drop(authority);
+        let save = || {
+            if stop {
+                player.store.stop(&player.authority, broken)
+            } else {
+                player.store.maintain(&player.authority, broken).map(|_| ())
+            }
+        };
+        disk.plan(&[FAILURES[0]]);
+        assert!(save().unwrap_err().no_space(), "the save error wins");
+        assert_eq!(disk.count(), 1);
+        let error = save().unwrap_err();
+        assert_eq!(error.category(), "pairing_authority_unavailable");
+        assert_eq!(disk.count(), 0);
+    }
+}
+
+#[test]
+fn a_controller_saved_but_not_created_is_removed_later() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let grant = player.issue(Permission::Control);
+    let (busy, id) = (player.clone(), grant.id);
+    disk.during(move || {
+        let mut authority = busy.authority.lock().unwrap();
+        assert!(authority.revoke_grant_immediately(id));
+    });
+    disk.plan(&[Outcome::Saved, FAILURES[0]]);
+    assert_eq!(
+        player.redeem(&grant, 1).err(),
+        Some(RedeemError::Pairing(PairingError::InvalidGrant))
+    );
+    assert_eq!((player.controllers(), disk.count()), (0, 1));
+    assert_eq!(player.maintain(), Ok(true));
+    assert_eq!(disk.count(), 0);
+}
+
+#[test]
+fn an_idle_player_notices_that_a_restored_controller_expired() {
+    let disk = Fake::default();
+    disk.start(START).unwrap().pair(Permission::Read);
+    let expiry = START + CREDENTIAL_SECS;
+    let player = disk.start(expiry - 10).unwrap();
+    let mut authority = player.authority.lock().unwrap();
+    // Either hint alone would do here, so check both.
+    let end = player.now().monotonic + Duration::from_secs(10);
+    assert_eq!(authority.next_record_expiry, Some(end));
+    assert_eq!(authority.next_controller_wall_expiry, Some(expiry));
+    player.advance(9);
+    assert_eq!(authority.maintain_idle(player.now()), Ok(false));
+    player.advance(1);
+    assert_eq!(authority.maintain_idle(player.now()), Ok(true));
+    assert!(authority.expired_binding(), "its sockets are closed");
+}
+
+#[test]
+fn a_revocation_takes_effect_while_another_save_is_slow() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let (old, receipt) = player.pair(Permission::Control);
+    let grant = player.issue(Permission::Control);
+    let revoking = Arc::new(Mutex::new(None));
+    let (busy, thread) = (player.clone(), revoking.clone());
+    disk.during(move || {
+        let (told, revoked) = std::sync::mpsc::channel();
+        let other = busy.clone();
+        *thread.lock().unwrap() = Some(std::thread::spawn(move || {
+            let clock = || Ok(other.now());
+            let callback = |_: &LanAuthority| told.send(()).unwrap();
+            other
+                .store
+                .revoke_grant(&other.authority, clock, old.id, callback)
+        }));
+        // This save cannot end before the revocation is in effect.
+        revoked.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(!busy.accepts(&receipt.access_token));
+    });
+    player.redeem(&grant, 1).unwrap();
+    let thread = revoking.lock().unwrap().take().unwrap();
+    let revocation = thread.join().unwrap().unwrap();
+    assert_eq!((revocation.found, revocation.saved), (true, Ok(())));
+    assert_eq!((player.controllers(), disk.count()), (1, 1));
+}
+
+#[test]
+fn a_table_that_fills_during_a_save_keeps_the_grant() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let grant = player.issue(Permission::Control);
+    let busy = player.clone();
+    disk.during(move || {
+        let mut authority = busy.authority.lock().unwrap();
+        while authority.receipts.len() < MAX_RECEIPTS {
+            let acl = AccessList::for_local_wave([1; 16]);
+            let other = authority.issue(busy.now(), Permission::Read, acl).unwrap();
+            authority
+                .redeem(busy.now(), &other.secret, &Secret::from_raw(&[1; 32]))
+                .unwrap();
+        }
+    });
+    assert_eq!(
+        player.redeem(&grant, 1).err(),
+        Some(RedeemError::Pairing(PairingError::Capacity))
+    );
+    assert_eq!((player.controllers(), disk.count()), (MAX_RECEIPTS, 0));
+    player.advance(RECOVERY_SECS);
+    player.redeem(&grant, 1).unwrap();
+    assert_eq!(disk.count(), 1);
+}
+
+#[test]
+fn an_unknown_result_makes_another_save_due() {
+    for outcome in FAILURES {
+        let disk = Fake::default();
+        let player = disk.start(START).unwrap();
+        let (grant, _) = player.pair(Permission::Read);
+        assert_eq!(player.revoke(grant.id).saved, Ok(()));
+        disk.plan(&[outcome]);
+        assert!(player.revoke(grant.id).saved.is_err());
+        let unknown = matches!(outcome, Outcome::Unknown(_));
+        assert_eq!(player.maintain(), Ok(unknown));
+    }
+}
+
+#[test]
+fn a_restored_life_is_never_longer_than_a_new_one() {
+    let disk = Fake::default();
+    let (_, receipt) = disk.start(START).unwrap().pair(Permission::Read);
+    disk.0.lock().unwrap().records[0].expires_at = START + 2 * CREDENTIAL_SECS;
+    let player = disk.start(START).unwrap();
+    player.run(Duration::from_secs(CREDENTIAL_SECS - 1));
+    assert!(player.accepts(&receipt.access_token));
+    player.run(Duration::from_secs(1));
+    assert!(!player.accepts(&receipt.access_token));
+}
+
+#[test]
+fn the_limits_between_clock_and_stored_time_are_exact() {
+    let year = 366 * DAY;
+    for (stored, now, expected) in [
+        (START, START + 10 * year, None),
+        (START, START + 10 * year + 1, Some("pairing_clock_ahead")),
+        (START + year, START, None),
+        (START + year + 1, START, Some("pairing_stored_clock_ahead")),
+    ] {
+        let disk = Fake::default();
+        disk.0.lock().unwrap().wall = stored;
+        let error = disk.start(now).err().map(|error| error.category());
+        assert_eq!(error, expected);
+    }
+}
+
+#[test]
+fn a_poisoned_authority_closes_outputs_before_and_during_a_save() {
+    for during in [false, true] {
+        let disk = Fake::default();
+        let player = disk.start(START).unwrap();
+        let (_, receipt) = player.pair(Permission::Control);
+        let output = player.output(&receipt.access_token);
+        let grant = player.issue(Permission::Control);
+        if during {
+            let busy = player.clone();
+            disk.during(move || busy.poison());
+        } else {
+            player.poison();
+        }
+        assert!(!output.revoked());
+        assert_eq!(
+            player.redeem(&grant, 1).err(),
+            Some(RedeemError::Pairing(PairingError::Unavailable))
+        );
+        assert!(output.revoked());
+    }
+}
+
+#[test]
+fn a_poisoned_store_is_reported_but_revocation_still_takes_effect() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let (kept, receipt) = player.pair(Permission::Control);
+    let (_, other) = player.pair(Permission::Control);
+    let output = player.output(&other.access_token);
+    let grant = player.issue(Permission::Control);
+    disk.during(|| panic!("synthetic panic during a save"));
+    let busy = player.clone();
+    let panicked = std::thread::spawn(move || busy.redeem(&grant, 1).is_ok());
+    assert!(panicked.join().is_err());
+
+    let unavailable = "pairing_authority_unavailable";
+    assert_eq!(player.maintain().unwrap_err().category(), unavailable);
+    assert_eq!(player.stop().unwrap_err().category(), unavailable);
+    let revocation = player.revoke(kept.id);
+    assert!(revocation.found);
+    assert_eq!(revocation.saved.unwrap_err().category(), unavailable);
+    assert!(!player.accepts(&receipt.access_token));
+    // The disk is no reason to stop anything for other controllers.
+    assert!(player.accepts(&other.access_token));
+    assert!(!output.revoked());
 }

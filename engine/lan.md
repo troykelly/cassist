@@ -24,18 +24,40 @@ On Linux, `PairingStore::open` starts an authority whose player controllers surv
 
 Only grants with exactly the `local_player` right are stored. That right allows `ReadLocalPlayer` and, with `control`, `ControlLocalPlayer`, and nothing else, not even `ReadEngine`. No other right allows those two. A stored record names no right, so each restored controller gets exactly this one, to read or to control. A stored controller's rights cannot be replaced: revoke it and pair again.
 
-A start drops expired records, keeps the original expiry of the others, and saves once before it succeeds. Grants and receipts are never stored. The higher of the current and the stored time counts, so a clock set back cannot revive a controller whose expiry was already stored. Until the clock catches up, new pairings are refused. Two implausible times stop the start and change nothing:
+A start drops expired records, keeps the original expiry of the others, and saves once before it succeeds. Grants and receipts are never stored. The higher of the current and the stored time counts, so a clock set back cannot revive a controller whose expiry was already stored. Two implausible times stop the start and change nothing:
 
 | Category | Meaning | Way out |
 | --- | --- | --- |
 | `pairing_clock_ahead` | The clock is over ten years after the stored time, or beyond what the API can express | Correct the clock. If it is right, reset. |
 | `pairing_stored_clock_ahead` | The stored time is over a year after the clock | Correct the clock. If it is right, reset. |
 
-To reset, drop the running store and its authority, correct the clock, then call `PairingStore::reset`.
+To reset, drop the running store and its authority, correct the clock, then call `PairingStore::reset`. If that fails, call it again, never `open`: the old content may still be there.
+
+### Time while the clock is wrong
+
+With a store, time never goes back, and is never more than the highest accepted wall reading plus the running time since that reading. A start counts from the higher of the stored time and the clock. So a pairing's remaining life shrinks while the player runs, even if the clock is behind. Memory-only authorities do not do this.
+
+If the clock is over an hour behind that time, new pairings are refused as `pairing_clock_behind`, and `PairingStore::clock_behind` says so beforehand. The time is saved with every save, at least daily, and hourly while the clock is that far behind and a controller is stored. Call `maintain` about once a minute, and `stop` last in a clean shutdown.
+
+What remains:
+
+- A machine that boots in 1970 each time refuses new pairings after every restart once a real time is stored. A reset helps only until a real time is stored again. Existing pairings expire by running time only.
+- Time spent off or suspended does not count while the clock is wrong.
+- A power cut loses up to about an hour of running time if the clock is over an hour behind, and up to about a day otherwise. The latter includes systems that restore a recently saved clock at boot, because that clock looks correct. Failed saves lose more.
+- If a controller expires while the player is off, or after the last save before a power cut, and the clock is then set back, it returns to whoever holds its token. It has at most the life left at the last saved time. Nothing on disk shows that more time passed.
+- A clock that jumps far ahead while the player runs expires pairings. If that time is saved, correcting the clock does not undo it.
 
 ### Locks and slow disks
 
 Lock order: the store lock, then the authority lock. Each snapshot is taken with both held, and only the store lock is held during disk I/O, so an older snapshot is never saved after a newer one. The store's methods block, so call them from a thread that may wait, never from an async, render or output thread. If the disk hangs, authentication, expiry, replay of a receipt, other grants and playback continue. New player pairings wait. A revocation takes effect and closes sockets at once, but its result waits. Limit how many calls may wait.
+
+### Rules for the caller
+
+- Revoke only through `PairingStore`. The authority's own methods do not report whether a revocation was saved.
+- Keep capacity for revocations apart from redemptions. Otherwise redemptions that wait for a slow disk can keep a revocation from starting.
+- The callback of a revocation runs with the authority locked. Close the sockets of revoked controllers there. Do not lock the authority, call the store, wait or panic.
+- Answer `NotSaved`, `ClockBehind` and `Unavailable` with `503`, never `401`. Otherwise a client gives up a valid grant or credential.
+- After a revocation was saved, open the directory path again and check it with `is_directory` before reporting it as saved.
 
 ### Failures and crashes
 
@@ -50,7 +72,7 @@ Lock order: the store lock, then the authority lock. Each snapshot is taken with
 | Revoke: save failed, content unknown | Revoked | The controller may be back until a save succeeds |
 | Revoke: crash before the save completes | - | The controller may be back |
 
-A controller whose token nobody received cannot be used. It takes one of 32 places until it expires, and the administration grant ID still revokes it. One grant never leaves two controllers. Repeating a revocation always saves everything again, even if the controller is already gone, and only a complete save is reported as saved. Before telling the owner so, open the directory path again and check it with `is_directory`.
+A controller whose token nobody received cannot be used. It takes one of 32 places until it expires, and the administration grant ID still revokes it. One grant never leaves two controllers. Repeating a revocation always saves everything again, even if the controller is already gone, and only a complete save is reported as saved.
 
 These limits also apply:
 
