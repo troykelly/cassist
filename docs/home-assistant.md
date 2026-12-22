@@ -52,13 +52,17 @@ An automation can pause, resume, stop or change the track. It cannot start a fil
 folder, because the player forgets its list of files when it restarts. Choose music
 yourself in Browse media.
 
-When you do, Home Assistant may keep the choice in its own records, for example in the
-trace of a script. What it keeps is a random code, not a file name. It no longer works
-after the player restarts, and it gives nobody access.
+**Do not choose music in the script or automation editor.** The editor saves the
+name of the file or folder, together with a random code for it. The name is then in the
+script or automation, in its traces, and in backups of Home Assistant. The code stops
+working when the player restarts, but the name stays until you delete it there. The
+integration cannot prevent this.
 
 ## Old pairings stay on the player
 
-If you pair again, or remove the integration, Home Assistant deletes its own key. The
+If you remove the integration, Home Assistant deletes its own key. If you pair again, it
+deletes the old key once the new one has worked for about a minute. Backups of Home
+Assistant that you made before still contain the key. The
 player still lists the old pairing until it ends, which can take 30 days. To remove it
 at once, run this on the music computer:
 
@@ -69,5 +73,6 @@ cassist-engine player unpair 3    # removes the pairing with ID 3
 
 ## Diagnostics
 
-The diagnostics file holds the state of the connection and the player, counts and
-delays. It holds no titles, addresses, codes or keys.
+What Cassist adds to the diagnostics file is the state of the connection and the player,
+counts and delays: no titles, addresses, codes or keys. Home Assistant adds facts about
+itself and its open repairs. Those can contain the name that you gave the player.
