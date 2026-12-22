@@ -10,9 +10,11 @@ import asyncio
 import errno
 import json
 import os
+import re
 import secrets
+import stat
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
@@ -30,6 +32,18 @@ _VERSION = 1
 # The engine forgets an unused code after 5 minutes. A day also covers a clock
 # that was corrected in between.
 _SENT_SECONDS = 86400
+# A file from a newer version may be wanted again. After 30 days its tokens
+# have expired. Only time that this process has seen pass counts, because a
+# date is worth nothing if a clock was wrong.
+_KEEP_SECONDS = 30 * 86400
+_COUNT_SECONDS = 6 * 3600  # at most this much is lost at a restart
+_NEWER = f"{_KEY}.newer."
+_UNUSABLE = f"{_KEY}.unusable."
+_ASIDE = re.compile(rf"{re.escape(_KEY)}\.(?:newer|unusable)\.[0-9a-f]{{32}}")
+# How Core names what it could not parse: only our key, and only its own time.
+_CORRUPT = re.compile(
+    rf"{re.escape(_KEY)}\.corrupt\.\d{{4}}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{{6}})?\+00:00"
+)
 
 
 class StorageFailed(Exception):
@@ -61,6 +75,14 @@ class Leftover:
     name: str | None = field(repr=False)  # None: the player was never added
 
 
+@dataclass(frozen=True, slots=True)
+class Recovery:
+    """What is left to do about files that could not be used."""
+
+    untold: list[str]  # names of files that the owner has not heard of
+    again_in: float | None  # seconds until another call is useful
+
+
 class PairingFile:
     """All access to the file, one operation at a time."""
 
@@ -74,6 +96,7 @@ class PairingFile:
         self._sent: set[str] = set()  # marks of codes
         # Attempts that are over, until the file says so too: was it unsent?
         self._ended: dict[str, bool] = {}
+        self._counted: dict[str, float] = {}  # file kept aside: monotonic time
 
     @staticmethod
     def get(hass: HomeAssistant) -> PairingFile:
@@ -136,16 +159,24 @@ class PairingFile:
             if not isinstance(record, dict):
                 return False
             before = dict(record)
+            changed = False
             if watched is not None:
                 record["watched"] = watched
             if settled is not None:
                 record["settled"] = settled
                 record["inherits"] = False
+                # If Core is killed before it has saved the entry, the next
+                # start uses the token before this one. The last run is the
+                # same for both, so both must say how it ended.
+                for old in _lineage(data["pairings"], handle)[1:]:
+                    if data["pairings"][old].get("settled") is not settled:
+                        data["pairings"][old]["settled"] = settled
+                        changed = True
             if silent_since:
                 record["silent_since"] = silent_since
             elif silent_since is not None:
                 record.pop("silent_since", None)
-            return record != before
+            return changed or record != before
 
         await self._change(change, may_wait=True)
 
@@ -166,6 +197,12 @@ class PairingFile:
             return True
 
         await self._change(change)
+        self._close_flow_of(current)
+
+    def _close_flow_of(self, handle: str | None) -> None:
+        """The flow that saved this token has ended: an entry has used it."""
+        for attempt in [one for one, held in self._open.items() if held is not None and held == handle]:
+            del self._open[attempt]
 
     async def remove(self, handle: str, remaining: set[str] | None) -> None:
         """Delete the token of a removed entry and all that is unused without it.
@@ -175,9 +212,8 @@ class PairingFile:
         those it replaced go. Their attempts need no proof: the owner has
         removed what they led to.
         """
-        saved = await self._saved_handles()
 
-        def change(data: dict[str, Any]) -> bool:
+        def change(data: dict[str, Any], saved: set[str] | None) -> bool:
             pairings = data["pairings"]
             own = set(_lineage(pairings, handle)) - (remaining or set())
             ended = _bound(data, own | {handle})
@@ -190,7 +226,9 @@ class PairingFile:
             )
             return bool(ended or gone or rest)
 
-        await self._change(change, may_wait=True)
+        # Also if the file cannot be read, or recover() would wait for the flow.
+        self._close_flow_of(handle)
+        await self._change_knowing_entries(change)
 
     async def delete(self, handle: str) -> None:
         """Forget the token of a removed entry, and the attempt it came from."""
@@ -329,16 +367,22 @@ class PairingFile:
         Core sets up a new one, Core does not plan to save it, and it is gone
         after a restart. The attempt is then the only trace of the pairing.
         """
-        if (saved := await self._saved_handles()) is None:
-            raise StorageFailed
-        await self._change(lambda data: self._drop_unused(data, used, saved), may_wait=True)
+
+        def change(data: dict[str, Any], saved: set[str] | None) -> bool:
+            if saved is None:
+                raise StorageFailed
+            return self._drop_unused(data, used, saved)
+
+        await self._change_knowing_entries(change)
 
     def _drop_unused(self, data: dict[str, Any], used: set[str], saved: set[str]) -> bool:
         """Keep attempts without a saved entry: each still needs its repair."""
         proven = used & saved
         ended = _bound(data, _with_replaced(data, proven))
-        # Core's file can still name an older token, which counts after a crash.
-        keep = saved | _with_replaced(data, used - proven)
+        # Core's file can still name an older token, which counts after a crash,
+        # or an entry that is just being removed. Whatever is in only one of
+        # the two keeps what it replaced, so that remove() finds it.
+        keep = saved | _with_replaced(data, used ^ saved)
         for attempt in ended:
             self._forget(data, attempt)
         keep |= set(self._open.values())
@@ -349,8 +393,70 @@ class PairingFile:
 
     async def _saved_handles(self) -> set[str] | None:
         """The tokens that entries in Core's file use, or None if unclear."""
+        return (await self._saved_entries())[0]
+
+    async def _saved_entries(self) -> tuple[set[str] | None, bool]:
         path = self._hass.config.path(STORAGE_DIR, ENTRIES_KEY)
-        return await self._hass.async_add_executor_job(_read_handles, path)
+        return await self._hass.async_add_executor_job(_read_entries, path)
+
+    # Files that cannot be used
+
+    async def recover(self) -> Recovery:
+        """Make way for a new file if no entry needs the unusable one.
+
+        Safe to repeat, also after a crash at any step: a file is renamed, then
+        noted here, then deleted if it may be. The note stays until told().
+        """
+        return await self._finish(self._recover())
+
+    async def _recover(self) -> Recovery:
+        run = self._hass.async_add_executor_job
+        async with self._lock:
+            if self._hass.state is CoreState.stopping:
+                raise StorageFailed
+            _, none_saved = await self._saved_entries()
+            unneeded = (
+                none_saved and not self._open
+                and not self._hass.config_entries.async_entries(DOMAIN)
+            )
+            if unneeded:
+                await run(_move_unusable, self._store.path)
+            data = await self._read(self._store)
+            found = await run(_find_aside, self._store.path, unneeded)
+            notes = data.get("aside", {})
+            before = {name: dict(note) for name, note in notes.items()}
+            for name in found:
+                note = notes.setdefault(name, {"age": 0, "told": False})
+                if name.startswith(_NEWER):
+                    now = time.monotonic()
+                    note["age"] += int(now - self._counted.setdefault(name, now))
+                    self._counted[name] = now
+            for name in [name for name, note in notes.items() if note["told"] and name not in found]:
+                del notes[name]
+            if notes != before:
+                data["aside"] = notes
+                await self._save(data)
+            again = None
+            for name, deletable in found.items():
+                if not deletable:
+                    continue
+                left = _KEEP_SECONDS - notes[name]["age"] if name.startswith(_NEWER) else 0
+                if left <= 0 and await run(_delete_aside, self._store.path, name):
+                    continue
+                again = min(_COUNT_SECONDS, max(left, 60), again or _COUNT_SECONDS)
+            return Recovery([name for name, note in notes.items() if not note["told"]], again)
+
+    async def told(self, name: str) -> None:
+        """The repair for this file is saved, so the note is not needed for it."""
+
+        def change(data: dict[str, Any]) -> bool:
+            note = data.get("aside", {}).get(name)
+            if note is None or note["told"]:
+                return False
+            note["told"] = True
+            return True
+
+        await self._change(change, may_wait=True)
 
     def _forget(self, data: dict[str, Any], attempt: str) -> str | None:
         """Drop an attempt, but remember that its code was sent."""
@@ -377,14 +483,7 @@ class PairingFile:
             raise StorageFailed from None
         if data is None:
             return {"pairings": {}, "attempts": {}, "sent": {}}
-        if (
-            not isinstance(data, dict)
-            or not isinstance(data.get("pairings"), dict)
-            or not isinstance(data.get("attempts"), dict)
-            or not isinstance(data.get("sent"), dict)
-            or not all(isinstance(record, dict) for record in data["attempts"].values())
-            or not all(type(sent) is int for sent in data["sent"].values())
-        ):
+        if not _usable(data):
             raise StorageFailed
         return data
 
@@ -395,33 +494,54 @@ class PairingFile:
 
         Otherwise the next one could overtake it and be overwritten.
         """
-        task = self._hass.async_create_task(
-            self._change_locked(change, may_wait), "cassist pairing file"
-        )
+        await self._finish(self._change_locked(change, may_wait))
+
+    async def _change_knowing_entries(
+        self, change: Callable[[dict[str, Any], set[str] | None], bool]
+    ) -> None:
+        """Read Core's entries under the same lock, and also if cancelled."""
+
+        async def work() -> None:
+            async with self._lock:
+                saved = await self._saved_handles()
+                await self._change_now(lambda data: change(data, saved), may_wait=True)
+
+        await self._finish(work())
+
+    async def _finish[T](self, work: Coroutine[Any, Any, T]) -> T:
+        task = self._hass.async_create_task(work, "cassist pairing file")
         task.add_done_callback(lambda done: done.cancelled() or done.exception())
         await asyncio.wait({task})
-        task.result()
+        return task.result()
 
     async def _change_locked(
         self, change: Callable[[dict[str, Any]], bool], may_wait: bool
     ) -> None:
         async with self._lock:
-            data = await self._read(self._store)
-            # While it stops, Core only queues the write for its last moment.
-            queued = self._hass.state is CoreState.stopping
-            if queued and not may_wait:
+            await self._change_now(change, may_wait)
+
+    async def _change_now(
+        self, change: Callable[[dict[str, Any]], bool], may_wait: bool
+    ) -> None:
+        data = await self._read(self._store)
+        if self._hass.state is CoreState.stopping and not may_wait:
+            raise StorageFailed
+        ended = self._apply_ended(data)
+        if not change(data) and not ended:
+            return
+        await self._save(data)
+        for attempt in ended:
+            self._ended.pop(attempt, None)
+
+    async def _save(self, data: dict[str, Any]) -> None:
+        # While it stops, Core only queues the write for its last moment.
+        queued = self._hass.state is CoreState.stopping
+        await self._store.async_save(data)
+        # Core logs a failed write and does not raise it, so look.
+        if not queued:
+            if await self._read(self._new_store()) != data:
                 raise StorageFailed
-            ended = self._apply_ended(data)
-            if not change(data) and not ended:
-                return
-            await self._store.async_save(data)
-            # Core logs a failed write and does not raise it, so look.
-            if not queued:
-                if await self._read(self._new_store()) != data:
-                    raise StorageFailed
-                await self._hass.async_add_executor_job(_sync_folder, self._store.path)
-            for attempt in ended:
-                self._ended.pop(attempt, None)
+            await self._hass.async_add_executor_job(_sync_folder, self._store.path)
 
 
 _PAIRING_FILE: HassKey[PairingFile] = HassKey(_KEY)
@@ -454,28 +574,105 @@ def _sync(descriptor: int) -> None:
             raise
 
 
-def _read_handles(path: str) -> set[str] | None:
+def _read_entries(path: str) -> tuple[set[str] | None, bool]:
     """Read Core's entries from disk; runs in the executor.
 
-    Core does not sync this file. Without that, a power failure could still
-    take back what was read here.
+    Return the tokens they use, or None if unclear, and whether it is certain
+    that none is ours. Core does not sync this file. Without that, a power
+    failure could still take back what was read here.
     """
     try:
         with open(path, "rb") as file:
             _sync(file.fileno())
             entries = json.loads(file.read())["data"]["entries"]
         _sync_folder(path)
-        found = set()
-        for entry in entries:
-            if entry["domain"] == DOMAIN and (handle := entry["data"].get(CONF_PAIRING)) is not None:
-                if not isinstance(handle, str):
-                    return None
-                found.add(handle)
-        return found
+        ours = [entry["data"] for entry in entries if entry["domain"] == DOMAIN]
+        found = {data[CONF_PAIRING] for data in ours if data.get(CONF_PAIRING) is not None}
+        if not all(isinstance(handle, str) for handle in found):
+            return None, False
+        return found, not ours
     except FileNotFoundError:
-        return set()  # Core has never saved an entry
+        return set(), False  # Core has never saved an entry, or lost them all
     except (AttributeError, KeyError, OSError, StorageFailed, TypeError, ValueError):
-        return None
+        return None, False
+
+
+def _usable(data: object) -> bool:
+    return (
+        isinstance(data, dict)
+        and isinstance(data.get("pairings"), dict)
+        and isinstance(data.get("attempts"), dict)
+        and isinstance(data.get("sent"), dict)
+        and all(isinstance(record, dict) for record in data["attempts"].values())
+        and all(type(sent) is int for sent in data["sent"].values())
+        and isinstance(notes := data.get("aside", {}), dict)
+        and all(
+            isinstance(note, dict) and type(note.get("age")) is int and type(note.get("told")) is bool
+            for note in notes.values()
+        )
+    )
+
+
+def _move_unusable(path: str) -> None:
+    """Rename a file that this version cannot use; runs in the executor.
+
+    Nothing happens after a disk error: the file may be good.
+    """
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            prefix = _UNUSABLE  # a folder, for example
+        else:
+            with open(path, "rb") as file:
+                raw = file.read()
+            prefix = _UNUSABLE
+            with suppress(ValueError, RecursionError):
+                whole = json.loads(raw)
+                version = whole.get("version") if isinstance(whole, dict) else None
+                if type(version) is int and version > _VERSION:
+                    prefix = _NEWER
+                elif version == _VERSION and _usable(whole.get("data")):
+                    return
+        # The name is new, so nothing is overwritten. A rename keeps the rights.
+        os.rename(path, os.path.join(os.path.dirname(path), prefix + secrets.token_hex(16)))
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise StorageFailed from None
+    _sync_folder(path)
+
+
+def _find_aside(path: str, unneeded: bool) -> dict[str, bool]:
+    """Names of files that were set aside, and whether each may be deleted.
+
+    What Core has set aside counts only while no entry is left.
+    """
+    found = {}
+    try:
+        with os.scandir(os.path.dirname(path)) as folder:
+            for one in folder:
+                if _ASIDE.fullmatch(one.name):
+                    found[one.name] = _is_own_file(one.stat(follow_symlinks=False))
+                elif unneeded and _CORRUPT.fullmatch(one.name) and _is_own_file(one.stat(follow_symlinks=False)):
+                    found[one.name] = True
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        raise StorageFailed from None
+    return found
+
+
+def _is_own_file(info: os.stat_result) -> bool:
+    return stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+
+
+def _delete_aside(path: str, name: str) -> bool:
+    """Delete one file, never a folder. False: try again later."""
+    try:
+        os.unlink(os.path.join(os.path.dirname(path), name))
+        _sync_folder(path)
+    except (OSError, StorageFailed):
+        return False
+    return True
 
 
 def _with_replaced(data: dict[str, Any], handles: set[str]) -> set[str]:

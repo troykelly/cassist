@@ -8,6 +8,7 @@ import logging
 import sys
 import tempfile
 import unittest
+from contextlib import suppress
 from pathlib import Path
 from types import MappingProxyType, ModuleType
 from unittest.mock import AsyncMock, Mock, patch
@@ -156,7 +157,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         if not hasattr(cassist, "async_remove_entry"):  # until the runtime is merged
             self.enterContext(patch.object(cassist, "async_remove_entry", self.remove_entry, create=True))
         self.delay = 0
-        self.issues = Mock(raise_leftovers=AsyncMock())
+        self.issues = Mock(raise_leftovers=AsyncMock(), recover=AsyncMock())
         self.enterContext(patch.object(config_flow, "issues", self.issues))
 
     async def setup_entry(self, hass, entry):
@@ -448,8 +449,66 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
                     self.assert_abort(result, step)
                 link.close.assert_awaited_once()
 
+    async def test_way_out_of_an_unusable_file(self):
+        good = {"pairings": {}, "attempts": {}, "sent": {}}
+
+        async def recover(_hass):
+            await self.file.recover()
+
+        self.issues.recover = recover
+        for name, version, data in (("newer", 2, good), ("shape", 1, {"pairings": {}}), ("broken", 1, None)):
+            with self.subTest(name):
+                entry = await self.added()
+                self.assert_abort(await self.pair(entry), "reconfigure_successful")  # two flows, both ended
+                sent = self.engine.pairings
+                content = "{" if data is None else json.dumps(
+                    {"version": version, "minor_version": 1, "key": "cassist.pairings", "data": data})
+                self.path.write_text(content, encoding="utf-8")
+                await self.core_saves()
+                if name != "broken":  # Core itself sets broken JSON aside
+                    flow = await self.start()
+                    with self.assertRaises(StorageFailed):  # an entry may still need the file
+                        await self.submit(flow, self.engine.code(pin="Z" * 42 + "U"))
+                    self.assertEqual((self.path.read_text(), self.engine.pairings), (content, sent))
+                    self.flows.async_abort(flow["flow_id"])
+                remove = PairingFile.remove
+
+                async def removing(file, *args, remove=remove):
+                    with suppress(StorageFailed):  # as the runtime does
+                        await remove(file, *args)
+
+                with patch.object(PairingFile, "remove", removing):
+                    await self.hass.config_entries.async_remove(entry.entry_id)
+                await self.core_saves()
+                self.assertIs((await self.pair())["type"], CREATED)
+                (entry,) = self.hass.config_entries.async_entries(DOMAIN)
+                kept = [path.read_text() for path in self.path.parent.glob("cassist.pairings.*")]
+                self.assertEqual(kept, [content] if name == "newer" else [])
+                for path in self.path.parent.glob("cassist.pairings.*"):
+                    path.unlink()
+                await self.hass.config_entries.async_remove(entry.entry_id)
+                await self.core_saves()
+
+    async def test_unusable_file_is_set_aside_at_opening_and_before_sending(self):
+        async def recover(_hass):
+            await self.file.recover()
+
+        self.issues.recover = recover
+        self.path.parent.mkdir(exist_ok=True)
+        await self.core_saves()
+        flow = None
+        for number in (1, 2):
+            self.path.write_text('{"version": 2}', encoding="utf-8")
+            if flow is None:
+                flow = await self.start()
+            else:  # the window was open before the file became unusable
+                self.assert_form(await self.submit(flow, self.engine.code(pin="Z" * 42 + "U")),
+                                 "user", {"address": "not_confirmed"})
+            self.assertEqual(len(list(self.path.parent.glob("cassist.pairings.newer.*"))), number)
+        self.assertEqual(self.engine.pairings, 0)
+
     async def test_unreadable_file_does_not_stop_the_form(self):
-        self.issues.raise_leftovers.side_effect = StorageFailed
+        self.issues.raise_leftovers.side_effect = self.issues.recover.side_effect = StorageFailed
         self.assert_form_without_address(await self.start(), "user")
         entry = await self.added()
         with patch.object(PairingFile, "pairing", side_effect=StorageFailed):
