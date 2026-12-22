@@ -95,6 +95,10 @@ async def open_pinned(origin: Origin, pin: bytes) -> tuple[asyncio.StreamReader,
             ssl_handshake_timeout=5,
             ssl_shutdown_timeout=1,
         )
+    except (ssl.SSLEOFError, ssl.SSLZeroReturnError):
+        # The peer went away, for example because it restarts. That says
+        # nothing about its identity, and nothing was sent.
+        raise ConnectionResetError() from None
     except ssl.SSLError:
         raise IdentityMismatch() from None
     try:
