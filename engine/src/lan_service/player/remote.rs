@@ -9,9 +9,12 @@ use super::{
         self, Answer, Browsing, Call, Control, Handover, Listing, Outcome, Player, Preparing,
         Refusal,
     },
+    watch::{self, Changes},
     Entry,
 };
-use crate::local_player::remote::{self, FolderList, Handed, LibraryError, RemotePlayer};
+use crate::local_player::remote::{
+    self, FolderList, Handed, LibraryError, RemoteChanges, RemotePlayer, RemoteState,
+};
 use tokio::sync::oneshot;
 
 #[cfg(test)]
@@ -60,6 +63,81 @@ impl Player for RemotePlayer {
             },
         };
         given(RemotePlayer::hand_over(self, command), call)
+    }
+
+    fn snapshot(&self) -> Option<watch::Snapshot> {
+        RemotePlayer::snapshot(self).ok().map(shown)
+    }
+
+    fn changes(&self) -> Option<Box<dyn Changes>> {
+        let changes = RemotePlayer::changes(self).ok()?;
+        Some(Box::new(changes))
+    }
+}
+
+impl Changes for RemoteChanges {
+    fn wait(&mut self) -> flight::Work<'_, bool> {
+        Box::pin(async move { RemoteChanges::wait(self).await.is_ok() })
+    }
+}
+
+/// Two of these have equal events exactly if `is_same_event` says so.
+fn shown(snapshot: remote::Snapshot) -> watch::Snapshot {
+    let remote::Snapshot {
+        sampled_at,
+        state,
+        track,
+        queue,
+        skipped,
+        error,
+        jumps,
+    } = snapshot;
+    watch::Snapshot {
+        sampled_at,
+        position_ms: track.as_ref().map_or(0, |track| track.position_ms),
+        event: watch::Event {
+            state: match state {
+                RemoteState::Stopped => "stopped",
+                RemoteState::Playing => "playing",
+                RemoteState::Paused => "paused",
+                RemoteState::Failed => "failed",
+            },
+            track: track.map(|track| watch::Track {
+                instance: track.instance,
+                title: track.title,
+                duration_ms: track.duration_ms,
+            }),
+            queue: queue.map(|queue| watch::Queue {
+                position: queue.position,
+                length: queue.length,
+                truncated: queue.truncated,
+            }),
+            skipped: skipped.map(|skipped| watch::Skipped {
+                count: skipped.count,
+                last_title: skipped.last_title,
+                last_error: playback_error(skipped.last_error),
+            }),
+            error: error.map(playback_error),
+            jumps,
+        },
+    }
+}
+
+/// Only names that the contract allows in a snapshot. Any other is a fault here.
+fn playback_error(name: &'static str) -> &'static str {
+    match name {
+        "decoder_failed"
+        | "decoder_unavailable"
+        | "output_failed"
+        | "output_unavailable"
+        | "library_io"
+        | "not_found"
+        | "path_refused"
+        | "permission_denied"
+        | "not_a_regular_file"
+        | "unsupported_type"
+        | "unsupported_kernel" => name,
+        _ => "internal",
     }
 }
 

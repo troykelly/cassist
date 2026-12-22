@@ -4,6 +4,7 @@
 
 use super::{
     orders::{Held, Orders, Slot},
+    watch::{Changes, Snapshot},
     Entry, Identifier,
 };
 use serde::{Deserialize, Deserializer};
@@ -43,11 +44,14 @@ const STOPS: usize = 2 * COMMAND;
 /// The most that one list of a folder may keep, from the call that makes it to
 /// its last page.
 pub(in crate::lan_service) const LIST: usize = 320 * KIB;
+/// What the player watch keeps to compare: two titles and small fields. Its
+/// messages are far smaller than `REPLY`, and only one of all is made at a time.
+const WATCH: usize = 2 * KIB;
 /// Any other request of a player controller, which can read nothing large.
 const OTHER: usize = 5 * KIB;
 /// A base request of any other controller. It has no list.
 const BASE: usize = 73 * KIB;
-const FREE: usize = BUDGET - TRANSPORT - REPLY - STOPS;
+const FREE: usize = BUDGET - TRANSPORT - REPLY - STOPS - WATCH;
 // One request in each place always fits, and a `play` that storage still has.
 const _: () = assert!(LIST + 2 * COMMAND + OTHER <= FREE && BASE <= FREE);
 
@@ -75,6 +79,10 @@ pub(in crate::lan_service) trait Player: Send + Sync {
     fn prepare(&self, entry: &Entry, call: Call) -> Preparing;
     /// Queues a command at once, or refuses it at once. The authority is locked.
     fn hand_over(&self, command: Control, call: Call) -> Handover;
+    /// `None` once the player is gone. The authority is locked.
+    fn snapshot(&self) -> Option<Snapshot>;
+    /// Make this before the first snapshot. `None` once the player is gone.
+    fn changes(&self) -> Option<Box<dyn Changes>>;
 }
 
 /// One reading of a folder. It never changes, so its pages are stable. Nothing

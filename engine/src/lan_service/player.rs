@@ -21,6 +21,7 @@ pub(super) mod pages;
 mod remote;
 #[cfg(test)]
 pub(super) mod tests;
+pub(super) mod watch;
 
 const MAX_CONTROLLERS: usize = 4;
 const MAX_IDENTIFIERS: usize = 4096;

@@ -95,7 +95,7 @@ fn the_budget_covers_one_request_in_each_place_and_counts_abandoned_calls() {
     let command = flight.reserve_command().unwrap();
     let other = flight.admit_base(true).unwrap();
     assert!(flight.admit_base(true).is_none());
-    assert!(used() + TRANSPORT + REPLY + STOPS <= 512 * 1024);
+    assert!(used() + TRANSPORT + REPLY + STOPS + WATCH <= 512 * 1024);
     // The requests end, but storage still has both calls.
     drop((list, play, command, other));
     assert_eq!(used(), LIST + COMMAND);

@@ -6,6 +6,7 @@ use super::{
         flight::{self, Control, Done, Flight, Job, Outcome, Place, Refusal, Stage},
         orders::{Controllers, Denied, Slot},
         pages::Pages,
+        watch::{Event, Shown, Watch, Watches},
         Entry as PlayerEntry, Identifier, Identifiers,
     },
     sessions::watch::{self, ReleaseFence, Subscription, WatchScope},
@@ -239,6 +240,7 @@ pub(super) struct Registry(
     Mutex<[Option<Entry>; MAX_SOCKETS]>,
     Identifiers<PlayerEntry>,
     Controllers,
+    Watches,
     #[cfg(test)] std::sync::atomic::AtomicUsize,
 );
 struct Entry {
@@ -254,7 +256,7 @@ struct Revocation {
 impl Registry {
     #[cfg(test)]
     pub(super) fn invalidation_passes(&self) -> usize {
-        self.3.load(Ordering::Relaxed)
+        self.4.load(Ordering::Relaxed)
     }
 
     /// The identifiers of player controllers. They outlive a connection, but
@@ -269,6 +271,10 @@ impl Registry {
         &self.2
     }
 
+    pub(super) fn player_watches(&self) -> &Watches {
+        &self.3
+    }
+
     /// Closes the affected sockets and forgets the affected identifiers. Call
     /// `identifiers().sweep()` once the authority is no longer locked.
     pub(super) fn invalidate(&self, mut affected: impl FnMut(ControllerId, u64) -> bool) -> bool {
@@ -277,7 +283,7 @@ impl Registry {
             return false;
         };
         #[cfg(test)]
-        self.3.fetch_add(1, Ordering::Relaxed);
+        self.4.fetch_add(1, Ordering::Relaxed);
         for entry in entries
             .iter()
             .flatten()
@@ -1038,11 +1044,12 @@ fn local_wave_revoke_between_projection_and_transport_denies_release() {
         json!({"channels":2,"sampleRateHz":48000,"frameCount":2})
     );
     let deadline = Some(Instant::now() + Duration::from_secs(1));
+    let wave = Some(Resource::LocalWave);
     // Same actual authority function is called on every transport poll_write
     // (including vectored) and poll_flush. Before revocation it permits release.
-    drop(write_authority(state, &admission, deadline, None, None, None, true).unwrap());
+    drop(write_authority(state, &admission, deadline, None, None, None, wave).unwrap());
     assert!(service.revoke_grant(handoff.id).unwrap());
-    assert!(write_authority(state, &admission, deadline, None, None, None, true).is_err());
+    assert!(write_authority(state, &admission, deadline, None, None, None, wave).is_err());
 }
 
 fn library_reply(id: u32, reply: LibraryReply) -> Ready {
@@ -1240,7 +1247,13 @@ struct Timed<'a, S> {
     watch_fence: Option<ReleaseFence>,
     command_fence: Option<super::sessions::CommandFence>,
     library_fence: Option<usize>,
-    local_wave_fence: bool,
+    resource_fence: Option<Resource>,
+}
+/// What a message is about, if its right must hold until it is written.
+#[derive(Clone, Copy)]
+enum Resource {
+    LocalWave,
+    Player,
 }
 impl<S: AsyncRead + Unpin> AsyncRead for Timed<'_, S> {
     fn poll_read(
@@ -1295,7 +1308,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Timed<'_, S> {
             this.watch_fence.as_ref(),
             this.command_fence.as_ref(),
             this.library_fence,
-            this.local_wave_fence,
+            this.resource_fence,
         )?;
         Pin::new(&mut this.inner).poll_write(cx, buf)
     }
@@ -1308,7 +1321,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Timed<'_, S> {
             this.watch_fence.as_ref(),
             this.command_fence.as_ref(),
             this.library_fence,
-            this.local_wave_fence,
+            this.resource_fence,
         )?;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
@@ -1325,7 +1338,7 @@ fn write_authority<'a>(
     watch: Option<&ReleaseFence>,
     command: Option<&super::sessions::CommandFence>,
     library_account: Option<usize>,
-    local_wave_fence: bool,
+    resource: Option<Resource>,
 ) -> io::Result<std::sync::MutexGuard<'a, crate::lan::LanAuthority>> {
     let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "app authority ended");
     let mut authority = state.authority().map_err(|_| denied())?;
@@ -1339,7 +1352,7 @@ fn write_authority<'a>(
     {
         return Err(denied());
     }
-    if command.is_some() || library_account.is_some() || local_wave_fence {
+    if command.is_some() || library_account.is_some() || resource.is_some() {
         let user = authority
             .authenticate(now, &admission.bearer)
             .map_err(|_| denied())?;
@@ -1357,8 +1370,15 @@ fn write_authority<'a>(
         if let Some(account) = library_account {
             library::check_account(state, &user, account).map_err(|_| denied())?;
         }
-        if local_wave_fence {
-            local_wave(state, &user).map_err(|_| denied())?;
+        match resource {
+            None => {}
+            Some(Resource::LocalWave) => {
+                local_wave(state, &user).map_err(|_| denied())?;
+            }
+            Some(Resource::Player) => {
+                user.authorize(Operation::ReadLocalPlayer)
+                    .map_err(|_| denied())?;
+            }
         }
     } else {
         authority.maintain(now).map_err(|_| denied())?;
@@ -1449,7 +1469,7 @@ pub(super) async fn serve_with<S: AsyncRead + AsyncWrite + Unpin>(
             watch_fence: None,
             command_fence: None,
             library_fence: None,
-            local_wave_fence: false,
+            resource_fence: None,
         },
         Role::Server,
         Some(config),
@@ -1488,7 +1508,7 @@ pub(super) async fn serve_with<S: AsyncRead + AsyncWrite + Unpin>(
     let mut per_second = 0;
     let mut second = Instant::now();
     loop {
-        let idle_deadline = base.idle_deadline();
+        let idle_deadline = base.idle_deadline(false);
         let watch_deadline = base.watch_deadline();
         let request_deadline = pending.as_ref().map(|job| job.deadline);
         tokio::select! {
@@ -1588,8 +1608,9 @@ impl<'a> Base<'a> {
         }
     }
 
-    fn idle_deadline(&mut self) -> Option<Instant> {
-        let watching = self.watches.iter().any(Option::is_some);
+    /// A watch of either kind may be quiet for as long as nothing changes.
+    fn idle_deadline(&mut self, player_watch: bool) -> Option<Instant> {
+        let watching = player_watch || self.watches.iter().any(Option::is_some);
         self.idle.deadline(watching, Instant::now())
     }
 
@@ -1696,7 +1717,7 @@ impl<'a> Base<'a> {
                     let body = serde_json::to_value(metadata).expect("fixed WAV metadata");
                     let reply = serde_json::to_string(&Reply::Result { id, body })
                         .expect("bounded WAV metadata");
-                    ws.get_mut().local_wave_fence = true;
+                    ws.get_mut().resource_fence = Some(Resource::LocalWave);
                     if !send(
                         ws,
                         state,
@@ -1708,7 +1729,7 @@ impl<'a> Base<'a> {
                     {
                         return false;
                     }
-                    ws.get_mut().local_wave_fence = false;
+                    ws.get_mut().resource_fence = None;
                     return true;
                 }
                 Some(Ready::Library(reply, staged, account)) => {
@@ -1920,6 +1941,7 @@ async fn serve_player<'a, S: AsyncRead + AsyncWrite + Unpin>(
         flight,
         base: Base::new(state, admission, idle),
         pages: None,
+        watch: None,
     }
     .run()
     .await;
@@ -1946,6 +1968,7 @@ struct PlayerSocket<'s, 'a, S> {
     base: Base<'a>,
     /// The list whose pages the client can still ask for.
     pages: Option<Pages>,
+    watch: Option<Watch<'a>>,
 }
 
 impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
@@ -1955,8 +1978,9 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
         let mut per_second = 0;
         let mut second = Instant::now();
         loop {
-            let idle = self.base.idle_deadline();
+            let idle = self.base.idle_deadline(self.watch.is_some());
             let watch_due = self.base.watch_deadline();
+            let player_watch_due = self.watch.as_ref().and_then(|watch| watch.due);
             let due = self.flight.due();
             let pages_end = self.pages.as_ref().map(Pages::until);
             let stop_waits = self.flight.stop_waits();
@@ -1967,6 +1991,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
                 () = when_due(watch_due) => {
                     or_end(self.base.end_late_watches(self.ws).await)
                 }
+                () = when_due(player_watch_due) => self.end_watch("resync_required").await,
                 () = when_due(due) => self.expire().await,
                 () = when_due(pages_end) => {
                     self.pages = None;
@@ -1989,6 +2014,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
                 index = watch_changed(&self.base.watches) => {
                     or_end(self.base.watch_event(self.ws, index).await)
                 }
+                () = player_changed(&mut self.watch) => self.player_event().await,
             };
             if let Err(end) = open {
                 return end;
@@ -1996,15 +2022,29 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
         }
     }
 
-    /// Never waits for the peer: a reply that cannot be written at once ends the
-    /// connection.
+    /// Something about the player. Its right is checked again with every write.
     async fn reply(&mut self, message: String) -> Open {
+        self.reply_by(message, Instant::now() + SEND_TIME).await
+    }
+
+    async fn reply_by(&mut self, message: String, limit: Instant) -> Open {
+        self.ws.get_mut().resource_fence = Some(Resource::Player);
+        or_end(send(self.ws, self.state, self.admission, message, limit).await)?;
+        self.ws.get_mut().resource_fence = None;
+        Ok(())
+    }
+
+    /// Something that tells nothing about the player, also without its right.
+    ///
+    /// Like every write it never waits for the peer: a message that cannot be
+    /// written at once ends the connection.
+    async fn tell(&mut self, message: String) -> Open {
         let limit = Instant::now() + SEND_TIME;
         or_end(send(self.ws, self.state, self.admission, message, limit).await)
     }
 
     async fn fail(&mut self, id: u32, code: &'static str) -> Open {
-        self.reply(error(id, code)).await
+        self.tell(error(id, code)).await
     }
 
     async fn message(
@@ -2054,6 +2094,13 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
                 ..
             }) => self.fail(id, code).await,
             Frame::Request(request) => self.admit_base(request, now).await,
+            Frame::Ack(id, sequence) if self.watch.as_ref().is_some_and(|w| w.id == id) => {
+                self.acknowledge(sequence).await
+            }
+            Frame::Close(id) if self.watch.as_ref().is_some_and(|w| w.id == id) => {
+                self.watch = None;
+                Ok(())
+            }
             Frame::Ack(id, sequence) => {
                 or_end(self.base.acknowledge(self.ws, id, sequence, now).await)
             }
@@ -2102,13 +2149,142 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
             return self.fail(id, problem_code(problem)).await;
         }
         match operation {
-            // Part 2b. It never waits, so it needs no place.
-            Asked::Watch => self.fail(id, "unavailable").await,
+            // It never waits, so it needs no place.
+            Asked::Watch => self.admit_watch(id, deadline, player).await,
             Asked::Browse(folder) => self.admit_browse(id, deadline, player, folder).await,
             Asked::Page(folder, cursor) => self.next_page(id, deadline, folder, cursor).await,
             Asked::Play(entry) => self.admit_play(id, deadline, player, entry).await,
             Asked::Control(Control::Stop) => self.admit_stop(id, deadline).await,
             Asked::Control(control) => self.admit_control(id, deadline, control).await,
+        }
+    }
+
+    /// A snapshot that is young enough to send, with its right checked in the same
+    /// step. `None` if it is not `wanted`.
+    fn look(
+        &self,
+        player: &dyn flight::Player,
+        wanted: impl Fn(&Event, bool) -> bool,
+    ) -> Result<Option<(Shown, Value)>, Problem> {
+        // One is enough, unless this process was stopped just in between.
+        for _ in 0..3 {
+            let (snapshot, control) = self.admission.authorized(self.state, |user| {
+                user.authorize(Operation::ReadLocalPlayer)?;
+                let control = user.authorize(Operation::ControlLocalPlayer).is_ok();
+                let snapshot = player.snapshot().ok_or(Problem::Unavailable)?;
+                Ok((snapshot, control))
+            })?;
+            if !wanted(&snapshot.event, control) {
+                return Ok(None);
+            }
+            if let Some(json) = snapshot.json(control, std::time::Instant::now()) {
+                return Ok(Some(((snapshot.event, control), json)));
+            }
+        }
+        Err(Problem::Unavailable)
+    }
+
+    async fn admit_watch(
+        &mut self,
+        id: u32,
+        deadline: Instant,
+        player: &dyn flight::Player,
+    ) -> Open {
+        if self.watch.is_some() {
+            return self.fail(id, "rate_limited").await;
+        }
+        let watches = self.state.app.player_watches();
+        let Some(place) = watches.open(self.admission.controller) else {
+            return self.fail(id, "rate_limited").await;
+        };
+        let mut watch_id = [0; 16];
+        if getrandom::fill(&mut watch_id).is_err() {
+            return self.fail(id, "unavailable").await;
+        }
+        // Before the snapshot, so that no change falls between them.
+        let Some(changes) = player.changes() else {
+            return self.fail(id, "unavailable").await;
+        };
+        let (shown, snapshot) = match self.look(player, |_, _| true) {
+            Ok(Some(seen)) => seen,
+            Err(Problem::Unauthenticated) => return Err(End::Silent),
+            Err(problem) => return self.fail(id, problem_code(problem)).await,
+            Ok(None) => return self.fail(id, "unavailable").await,
+        };
+        let mut watch = Watch::new(watch_id, changes, shown, place);
+        let body = json!({"watchId":watch.wire_id(),"sequence":0,"snapshot":snapshot});
+        let reply = serde_json::to_string(&Reply::Result { id, body }).expect("bounded snapshot");
+        let now = Instant::now();
+        if now >= deadline {
+            return self.fail(id, "deadline_exceeded").await;
+        }
+        self.reply_by(reply, release_deadline(deadline, now))
+            .await?;
+        watch.release(ACK_TIME);
+        self.watch = Some(watch);
+        Ok(())
+    }
+
+    /// The player has changed or gone, and the client may be told now.
+    async fn player_event(&mut self) -> Open {
+        let (Some(player), Some(mut watch)) = (self.player, self.watch.take()) else {
+            return Ok(());
+        };
+        watch.look();
+        let code = if watch.gone {
+            "unavailable"
+        } else {
+            match self.look(player, |event, control| {
+                (event, control) != (&watch.shown.0, watch.shown.1)
+            }) {
+                Ok(None) => {
+                    self.watch = Some(watch);
+                    return Ok(());
+                }
+                Ok(Some((shown, snapshot))) => {
+                    if let Some(sequence) = watch.sequence.checked_add(1) {
+                        let event = json!({
+                            "type": "watchEvent",
+                            "watchId": watch.wire_id(),
+                            "sequence": sequence,
+                            "snapshot": snapshot,
+                        });
+                        self.reply(event.to_string()).await?;
+                        watch.sequence = sequence;
+                        watch.shown = shown;
+                        watch.release(ACK_TIME);
+                        self.watch = Some(watch);
+                        return Ok(());
+                    }
+                    "resync_required"
+                }
+                Err(Problem::Unauthenticated) => return Err(End::Silent),
+                Err(Problem::NotFound) => "not_found",
+                Err(_) => "unavailable",
+            }
+        };
+        self.tell(watch.end(code)).await
+    }
+
+    /// The caller has found the watch that this is for.
+    async fn acknowledge(&mut self, sequence: u32) -> Open {
+        let Some(watch) = &mut self.watch else {
+            return Ok(());
+        };
+        if sequence > watch.sequence {
+            return self.end_watch("resync_required").await;
+        }
+        // An older one gives no permission to send more.
+        if sequence == watch.sequence {
+            watch.due = None;
+        }
+        Ok(())
+    }
+
+    async fn end_watch(&mut self, code: &'static str) -> Open {
+        match self.watch.take() {
+            Some(watch) => self.tell(watch.end(code)).await,
+            None => Ok(()),
         }
     }
 
@@ -2440,6 +2616,13 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
         };
         let reply = serde_json::to_string(&Reply::Result { id, body }).expect("fixed outcome");
         self.reply(reply).await
+    }
+}
+
+async fn player_changed(watch: &mut Option<Watch<'_>>) {
+    match watch {
+        Some(watch) => watch.ready().await,
+        None => std::future::pending().await,
     }
 }
 

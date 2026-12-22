@@ -118,6 +118,52 @@ fn an_error_of_storage_or_the_player_gets_the_name_of_the_contract() {
     });
 }
 
+#[test]
+fn a_watch_sees_what_the_real_player_does_and_its_end() {
+    run(|fixture, player, orders| async move {
+        fixture.file("synthetic.flac");
+        let player: &dyn Player = &player;
+        let mut changes = player.changes().unwrap();
+        let first = player.snapshot().unwrap();
+        assert_eq!(first.event.state, "stopped");
+        assert!(player.snapshot().unwrap().event == first.event);
+
+        let track = list(player, &orders, &player.root()).await.page(0, 1);
+        let preparing = player.prepare(&track[0], call(&orders, Slot::Play));
+        let prepared = preparing.await.ok().expect("something to play");
+        let (given, _kept) = prepared.play(call(&orders, Slot::Command));
+        assert!(matches!(
+            given.ok().expect("taken").await,
+            Outcome::Accepted
+        ));
+        let failed = loop {
+            assert!(changes.wait().await);
+            let now = player.snapshot().unwrap().event;
+            if now.state == "failed" {
+                break now;
+            }
+        };
+        assert!(failed != first.event);
+        assert!(failed.error.is_some());
+        let track = failed.track.expect("the track that failed");
+        assert_eq!(track.title, "synthetic");
+        assert!(track.instance > 0 && failed.queue.is_none());
+
+        fixture.end();
+        while changes.wait().await {}
+        assert!(player.snapshot().is_none() && player.changes().is_none());
+    });
+}
+
+#[test]
+fn an_error_that_the_contract_does_not_know_is_an_internal_one() {
+    assert_eq!(playback_error("decoder_failed"), "decoder_failed");
+    assert_eq!(playback_error("path_refused"), "path_refused");
+    for name in ["player_busy", "shutting_down", "nothing_playable", "new"] {
+        assert_eq!(playback_error(name), "internal");
+    }
+}
+
 /// The whole table at `LibraryError`, and that of the outcomes.
 #[test]
 fn every_error_has_its_code() {

@@ -7,7 +7,7 @@ use crate::{
     lan_service::{
         player::{
             flight::{Browsing, Call, Handover, Listing, NotTaken, Player, Prepared, Preparing},
-            Named as _,
+            watch, Named as _,
         },
         LocalService, SessionCatalog,
     },
@@ -47,6 +47,44 @@ struct Fake {
     state: Weak<State>,
     events: mpsc::UnboundedSender<Event>,
     refuse: Arc<Mutex<Option<NotTaken>>>,
+    show: Arc<Mutex<Show>>,
+}
+
+/// What the player shows. Without `changed` it is gone.
+struct Show {
+    event: watch::Event,
+    position_ms: u64,
+    /// The age of the next snapshots. After these they are new.
+    ages: Vec<Duration>,
+    snapshots: usize,
+    changed: Option<tokio::sync::watch::Sender<()>>,
+}
+
+impl Default for Show {
+    fn default() -> Self {
+        Self {
+            event: watch::Event {
+                state: "stopped",
+                track: None,
+                queue: None,
+                skipped: None,
+                error: None,
+                jumps: 0,
+            },
+            position_ms: 0,
+            ages: Vec::new(),
+            snapshots: 0,
+            changed: Some(tokio::sync::watch::Sender::new(())),
+        }
+    }
+}
+
+struct Signal(tokio::sync::watch::Receiver<()>);
+
+impl watch::Changes for Signal {
+    fn wait(&mut self) -> flight::Work<'_, bool> {
+        Box::pin(async move { self.0.changed().await.is_ok() })
+    }
 }
 
 /// What the player was asked to do. Dropping it ends the call without a result.
@@ -104,12 +142,29 @@ impl Fake {
         assert!(self.events.send(event).is_ok());
     }
 
-    fn take(&self, command: Option<Control>, call: Call) -> Handover {
+    fn assert_locked(&self) {
         let state = self.state.upgrade().unwrap();
         assert!(matches!(
             state.authority.try_lock(),
             Err(TryLockError::WouldBlock)
         ));
+    }
+
+    /// The player changes, and tells so once.
+    fn change(&self, change: impl FnOnce(&mut Show)) {
+        let mut show = self.show.lock().unwrap();
+        change(&mut show);
+        if let Some(changed) = &show.changed {
+            changed.send_replace(());
+        }
+    }
+
+    fn snapshots(&self) -> usize {
+        self.show.lock().unwrap().snapshots
+    }
+
+    fn take(&self, command: Option<Control>, call: Call) -> Handover {
+        self.assert_locked();
         if let Some(reason) = *self.refuse.lock().unwrap() {
             return Err((reason, call));
         }
@@ -142,6 +197,25 @@ impl Player for Fake {
 
     fn hand_over(&self, command: Control, call: Call) -> Handover {
         self.take(Some(command), call)
+    }
+
+    fn snapshot(&self) -> Option<watch::Snapshot> {
+        self.assert_locked();
+        let mut show = self.show.lock().unwrap();
+        show.changed.as_ref()?;
+        show.snapshots += 1;
+        let age = show.ages.pop().unwrap_or_default();
+        Some(watch::Snapshot {
+            sampled_at: std::time::Instant::now().checked_sub(age).unwrap(),
+            position_ms: show.position_ms,
+            event: show.event.clone(),
+        })
+    }
+
+    fn changes(&self) -> Option<Box<dyn watch::Changes>> {
+        let show = self.show.lock().unwrap();
+        let changed = show.changed.as_ref()?;
+        Some(Box::new(Signal(changed.subscribe())))
     }
 }
 
@@ -233,6 +307,7 @@ impl Rig {
             state: Arc::downgrade(&service.state),
             events,
             refuse: Arc::default(),
+            show: Arc::default(),
         };
         let rig = Self {
             service,
@@ -284,6 +359,7 @@ impl Rig {
             flight: Flight::new(state.app.controllers().get(admission.controller)),
             base: Base::new(state, admission, IDLE),
             pages: None,
+            watch: None,
         }
     }
 
@@ -364,7 +440,7 @@ async fn server_socket<'a>(
         watch_fence: None,
         command_fence: None,
         library_fence: None,
-        local_wave_fence: false,
+        resource_fence: None,
     };
     WebSocketStream::from_raw_socket(stream, Role::Server, None).await
 }
@@ -415,6 +491,44 @@ impl Peer {
 
     async fn browse(&mut self, id: u32) {
         self.request(id, "localplayer.browse", "{}").await;
+    }
+
+    /// Registers a player watch, and gives its ID and the first snapshot.
+    async fn watch(&mut self, id: u32) -> (String, Value) {
+        self.request(id, "localplayer.watch", "{}").await;
+        let mut reply = self.json().await;
+        assert_eq!(
+            (&reply["type"], &reply["id"], &reply["body"]["sequence"]),
+            (&json!("result"), &json!(id), &json!(0))
+        );
+        let watch = reply["body"]["watchId"].as_str().unwrap().to_owned();
+        (watch, reply["body"]["snapshot"].take())
+    }
+
+    async fn ack(&mut self, watch: &str, sequence: u32) {
+        self.send(format!(
+            r#"{{"type":"watchAck","watchId":"{watch}","sequence":{sequence}}}"#
+        ))
+        .await;
+    }
+
+    async fn close_watch(&mut self, watch: &str) {
+        self.send(format!(r#"{{"type":"watchClose","watchId":"{watch}"}}"#))
+            .await;
+    }
+
+    async fn event(&mut self, watch: &str, sequence: u32) -> Value {
+        let mut event = self.json().await;
+        assert_eq!(
+            (&event["type"], &event["watchId"], &event["sequence"]),
+            (&json!("watchEvent"), &json!(watch), &json!(sequence))
+        );
+        event["snapshot"].take()
+    }
+
+    async fn end(&mut self, watch: &str, code: &str) {
+        let expected = json!({"type":"watchEnd","watchId":watch,"code":code});
+        assert_eq!(self.json().await, expected);
     }
 
     async fn cancel(&mut self, id: u32) {
@@ -1331,4 +1445,286 @@ fn other_connections_keep_one_request_and_the_same_bytes() {
         assert!(events.try_recv().is_err());
         assert_eq!(rig.live(), 0);
     }
+}
+
+fn playing(show: &mut Show) {
+    show.event.state = "playing";
+    show.event.track = Some(watch::Track {
+        instance: 7,
+        title: "synthetic".into(),
+        duration_ms: None,
+    });
+}
+
+#[test]
+fn a_player_watch_shows_every_change_once_it_may() {
+    let (rig, _events) = Rig::new();
+    let player = &rig.player;
+    let begin = Instant::now();
+    rig.connect(async |peer| {
+        let (watch, first) = peer.watch(1).await;
+        assert_eq!(
+            first,
+            json!({"state":"stopped","controlAllowed":true,"track":null,
+                "queue":null,"skipped":null,"error":null})
+        );
+        peer.request(2, "localplayer.watch", "{}").await;
+        peer.code(2, "rate_limited").await;
+
+        // Nothing without an acknowledgement, however much changes.
+        player.change(playing);
+        player.change(|show| show.position_ms = 5_000);
+        time::sleep(Duration::from_millis(1_100)).await;
+        peer.quiet(3).await;
+        peer.ack(&watch, 0).await;
+        let event = peer.event(&watch, 1).await;
+        assert_eq!(event["state"], "playing");
+        assert_eq!(event["track"]["trackInstance"], 7);
+        assert_eq!(event["track"]["positionMs"], 5_000);
+
+        // The time that passes is no event, although the player may signal.
+        peer.ack(&watch, 1).await;
+        let looked = player.snapshots();
+        player.change(|show| show.position_ms = 6_000);
+        time::sleep(Duration::from_millis(1_100)).await;
+        peer.quiet(4).await;
+        assert_eq!(player.snapshots(), looked + 1);
+
+        // A pause and a resume look the same, but the position has jumped.
+        player.change(|show| show.event.jumps += 1);
+        player.change(|show| show.event.jumps += 1);
+        let released = Instant::now();
+        let event = peer.event(&watch, 2).await;
+        assert_eq!(event["track"]["positionMs"], 6_000);
+        assert!(event.get("jumps").is_none());
+        // At once: more than a second has passed. The next one has to wait.
+        assert!(released.elapsed() < Duration::from_millis(900));
+        peer.ack(&watch, 2).await;
+        player.change(|show| show.event.state = "paused");
+        assert_eq!(peer.event(&watch, 3).await["state"], "paused");
+        assert!(begin.elapsed() >= Duration::from_secs(3));
+
+        // An older acknowledgement permits nothing, and one from the future ends it.
+        peer.ack(&watch, 2).await;
+        peer.ack(&watch, 4).await;
+        peer.end(&watch, "resync_required").await;
+        let (again, _) = peer.watch(5).await;
+        assert_ne!(again, watch);
+        peer.close_watch(&again).await;
+        player.change(playing);
+        time::sleep(Duration::from_millis(1_100)).await;
+        peer.quiet(6).await;
+        peer.watch(7).await;
+    });
+}
+
+#[test]
+fn a_controller_that_may_only_read_sees_that_in_the_snapshot() {
+    let (rig, _events) = Rig::with(Permission::Read, AccessList::for_local_player());
+    rig.connect(async |peer| {
+        let (_, first) = peer.watch(1).await;
+        assert_eq!(first["controlAllowed"], false);
+    });
+}
+
+#[test]
+fn a_player_watch_ends_with_the_player() {
+    let (rig, _events) = Rig::new();
+    rig.connect(async |peer| {
+        let (watch, _) = peer.watch(1).await;
+        // Without an acknowledgement, which the end does not need.
+        rig.player.show.lock().unwrap().changed = None;
+        peer.end(&watch, "unavailable").await;
+        peer.request(2, "localplayer.watch", "{}").await;
+        peer.code(2, "unavailable").await;
+        peer.quiet(3).await;
+    });
+}
+
+#[test]
+fn a_snapshot_that_is_too_old_is_taken_again() {
+    let (rig, _events) = Rig::new();
+    rig.player.change(|show| {
+        playing(show);
+        show.ages = vec![Duration::from_secs(2), Duration::from_secs(6)];
+    });
+    rig.connect(async |peer| {
+        let (watch, first) = peer.watch(1).await;
+        let age = first["track"]["sampleAgeMs"].as_u64().unwrap();
+        assert!((2_000..=5_000).contains(&age), "{age}");
+        assert_eq!(rig.player.snapshots(), 2);
+        peer.close_watch(&watch).await;
+        rig.player
+            .change(|show| show.ages = vec![Duration::from_secs(6); 3]);
+        peer.request(2, "localplayer.watch", "{}").await;
+        peer.code(2, "unavailable").await;
+    });
+}
+
+#[test]
+fn a_late_acknowledgement_ends_the_player_watch() {
+    let (rig, _events) = Rig::new();
+    let admission = rig.admission(true);
+    let state: &State = &rig.service.state;
+    block_on(async {
+        let (client, server) = tokio::io::duplex(WIDE);
+        let mut ws = server_socket(server, state, &admission).await;
+        let mut peer = Peer::new(client, String::new()).await;
+        let mut socket = rig.socket(&mut ws, &admission);
+        let later = Instant::now() + LIMIT;
+        let before = Instant::now();
+        let registered = socket.admit(1, later, flight::Operation::Watch).await;
+        assert!(registered.is_ok());
+        // The real limit is 10 seconds after the snapshot.
+        let now = Instant::now();
+        let due = &mut socket.watch.as_mut().unwrap().due;
+        let limit = Duration::from_secs(10);
+        assert!((before + limit..=now + limit).contains(&due.replace(now).unwrap()));
+        let script = async {
+            let reply = peer.json().await;
+            let watch = reply["body"]["watchId"].as_str().unwrap();
+            peer.end(watch, "resync_required").await;
+            drop(peer);
+        };
+        tokio::join!(unconstrained(socket.run()), script);
+    });
+}
+
+#[test]
+fn a_player_watch_keeps_a_silent_connection_open() {
+    let (rig, _events) = Rig::new();
+    let admission = rig.admission(true);
+    let state: &State = &rig.service.state;
+    let limit = Duration::from_millis(300);
+    block_on(async {
+        let (client, server) = tokio::io::duplex(WIDE);
+        let ws = server_socket(server, state, &admission).await;
+        let flight = Flight::new(state.app.controllers().get(admission.controller));
+        let player: Option<&dyn Player> = Some(&rig.player);
+        let serve = serve_player(ws, state, &admission, player, flight, limit);
+        let script = async {
+            let mut peer = Peer::new(client, String::new()).await;
+            let (watch, _) = peer.watch(1).await;
+            peer.ack(&watch, 0).await;
+            time::sleep(limit * 3).await;
+            peer.quiet(2).await;
+            peer.close_watch(&watch).await;
+            let closed = Instant::now();
+            peer.gone().await;
+            assert!(closed.elapsed() >= limit / 2);
+        };
+        tokio::join!(unconstrained(serve), script);
+    });
+}
+
+#[test]
+fn a_revocation_ends_a_player_watch_without_another_event() {
+    let (rig, _events) = Rig::new();
+    rig.connect(async |peer| {
+        let (watch, _) = peer.watch(1).await;
+        peer.ack(&watch, 0).await;
+        peer.quiet(2).await;
+        rig.player.change(playing);
+        rig.revoke();
+        peer.gone().await;
+    });
+    // The count of open watches is right again.
+    let watches = rig.service.state.app.player_watches();
+    let all: Vec<_> = std::iter::from_fn(|| watches.open(rig.pair.controller_id)).collect();
+    assert_eq!(all.len(), 4);
+}
+
+/// The loop normally sees the revocation first.
+#[test]
+fn no_player_event_is_written_after_a_revocation() {
+    let (rig, _events) = Rig::new();
+    let admission = rig.admission(true);
+    let state: &State = &rig.service.state;
+    block_on(async {
+        let (client, server) = tokio::io::duplex(WIDE);
+        let mut ws = server_socket(server, state, &admission).await;
+        let mut peer = Peer::new(client, String::new()).await;
+        let mut socket = rig.socket(&mut ws, &admission);
+        let later = Instant::now() + LIMIT;
+        let registered = socket.admit(1, later, flight::Operation::Watch).await;
+        assert!(registered.is_ok());
+        assert_eq!(peer.json().await["id"], 1);
+        rig.player.change(playing);
+        rig.revoke();
+        assert!(matches!(socket.player_event().await, Err(End::Silent)));
+        drop(socket);
+        drop(ws);
+        peer.gone().await;
+    });
+}
+
+/// Rights do not change within a binding, so the loop cannot show this check.
+#[test]
+fn a_message_about_the_player_needs_the_right_when_it_is_written() {
+    for (acl, allowed) in [(AccessList::for_local_player(), true), (engine(), false)] {
+        let (rig, _events) = Rig::with(Permission::Control, acl);
+        let admission = rig.admission(true);
+        let state: &State = &rig.service.state;
+        let limit = Some(Instant::now() + LIMIT);
+        let write = |resource| {
+            write_authority(state, &admission, limit, None, None, None, resource).is_ok()
+        };
+        assert!(write(None));
+        assert_eq!(write(Some(Resource::Player)), allowed);
+    }
+}
+
+#[test]
+fn too_many_player_watches_are_refused() {
+    let (rig, _events) = Rig::new();
+    let watches = rig.service.state.app.player_watches();
+    let mut open: Vec<_> = std::iter::from_fn(|| watches.open(rig.pair.controller_id)).collect();
+    rig.connect(async |peer| {
+        peer.request(1, "localplayer.watch", "{}").await;
+        peer.code(1, "rate_limited").await;
+        open.pop();
+        peer.watch(2).await;
+    });
+}
+
+/// The echo to come must ask the same.
+#[test]
+fn one_value_of_the_service_decides_whether_the_extension_is_negotiated() {
+    let (rig, _events) = Rig::new();
+    let on = LocalPlayer::On(Some(Arc::new(rig.player.clone())));
+    for (player, offered, negotiated) in [
+        (&on, true, true),
+        (&on, false, false),
+        (&LocalPlayer::On(None), true, true),
+        (&LocalPlayer::Off, true, false),
+    ] {
+        let admission = rig.admission(offered);
+        let extension = player.extension();
+        assert_eq!(extension.negotiated(&admission).is_some(), negotiated);
+    }
+    // Until the echo, no service of today turns it on.
+    assert!(matches!(rig.service.state.local_player, LocalPlayer::Off));
+}
+
+/// The player loop gives such a controller nothing but its own operations.
+#[test]
+fn a_player_controller_gets_no_other_operation() {
+    let (rig, _events) = Rig::new();
+    rig.connect(async |peer| {
+        let item = "A".repeat(22);
+        let item = format!(r#"{{"itemId":"{item}"}}"#);
+        for (id, op, body) in [
+            (1, "library.providers", "{}"),
+            (2, "library.children", item.as_str()),
+        ] {
+            peer.request(id, op, body).await;
+            peer.code(id, "not_found").await;
+        }
+        // Never offered to it, so the answer does not depend on the right.
+        for (id, op) in [(3, "session.watch"), (4, "session.command")] {
+            peer.request(id, op, r#"{"scope":"list"}"#).await;
+            peer.code(id, "capability_unsupported").await;
+        }
+        peer.quiet(5).await;
+    });
 }
