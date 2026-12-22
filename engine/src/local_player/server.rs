@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Same-user control server on a private Unix socket. It never uses a network.
+//! Same-user control server on a private Unix socket. The network part, if the
+//! owner turned it on, runs beside it: see `lan.rs`.
 
 use super::{
     audio::{Command, Error, Opener, Player, State},
+    lan::Lan,
     library::{Library, Listing, Selection},
     protocol::{
         current_user, socket_directory, Request, Response, Skipped, StatusReport, COMMAND_LIMIT,
@@ -14,6 +16,7 @@ use nix::fcntl::{Flock, FlockArg};
 use std::{
     fs::{File, Permissions},
     io,
+    net::TcpListener,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError},
@@ -25,8 +28,9 @@ use tokio::{
     signal::unix::{signal, SignalKind},
     sync::{oneshot, OwnedSemaphorePermit, Semaphore},
     task::{spawn_blocking, JoinSet},
-    time::timeout,
+    time::{timeout, timeout_at, Instant},
 };
+use zeroize::Zeroizing;
 
 /// Connections served at once. Others wait in the kernel's bounded backlog.
 const MAX_CONNECTIONS: usize = 8;
@@ -36,6 +40,14 @@ const LIBRARY_CALLS: usize = 4;
 /// How long a client waits for the player to finish its command. After that the
 /// command may still take effect.
 const ANSWER_LIMIT: Duration = Duration::from_secs(4);
+/// For the whole shutdown. An installed service is killed after 15 seconds.
+const SHUTDOWN_LIMIT: Duration = Duration::from_secs(10);
+/// The part of it that the network may use. It needs about 3 seconds if the
+/// disk hangs. The rest is enough for the player, which needs 4 at most.
+const LAN_SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
+/// Holds an answer with a pairing code without growing, which would leave a
+/// copy of the code behind.
+pub(super) const ANSWER_ROOM: usize = 4_096;
 
 pub(super) struct Shared {
     pub(super) library: Arc<Library>,
@@ -47,6 +59,8 @@ pub(super) struct Shared {
     /// Held by the one storage call that closes what was left open.
     closing: Mutex<()>,
     user: u32,
+    /// `None` if network control is off.
+    lan: Option<Arc<Lan>>,
     /// Tests hold this for writing to make closing a refused file hang.
     #[cfg(test)]
     pub(super) hang_closing: tokio::sync::RwLock<()>,
@@ -93,7 +107,7 @@ impl<T> Offer<T> {
 }
 
 impl Shared {
-    fn new(library: Arc<Library>, player: Player, user: u32) -> Arc<Self> {
+    fn new(library: Arc<Library>, player: Player, user: u32, lan: Option<Arc<Lan>>) -> Arc<Self> {
         Arc::new(Self {
             library,
             library_calls: Arc::new(Semaphore::new(LIBRARY_CALLS)),
@@ -101,6 +115,7 @@ impl Shared {
             left_open: LeftOpen(Mutex::new(Vec::new())),
             closing: Mutex::new(()),
             user,
+            lan,
             #[cfg(test)]
             hang_closing: tokio::sync::RwLock::new(()),
             #[cfg(test)]
@@ -249,11 +264,15 @@ impl Shared {
             device: "none".into(),
         };
         let player = Player::start(config, opener(&library)).unwrap();
-        Self::new(library, player, current_user().unwrap())
+        Self::new(library, player, current_user().unwrap(), None)
     }
 }
 
-pub(super) fn run(options: ServeOptions) -> Result<(), &'static str> {
+/// `passed` is the listener that systemd passed, if any.
+pub(super) fn run(
+    options: ServeOptions,
+    passed: Result<Option<TcpListener>, &'static str>,
+) -> Result<(), &'static str> {
     let library = Library::open(&options.library)?;
     let user = current_user()?;
     let directory = socket_directory(true)?;
@@ -270,13 +289,20 @@ pub(super) fn run(options: ServeOptions) -> Result<(), &'static str> {
         .enable_all()
         .build()
         .map_err(|_| "server_io")?;
-    let result = runtime.block_on(serve(options, library, user, directory.join(SOCKET)));
+    let result = runtime.block_on(serve(
+        options,
+        passed,
+        library,
+        user,
+        directory.join(SOCKET),
+    ));
     runtime.shutdown_background();
     result
 }
 
 async fn serve(
     options: ServeOptions,
+    passed: Result<Option<TcpListener>, &'static str>,
     library: Library,
     user: u32,
     path: PathBuf,
@@ -298,28 +324,46 @@ async fn serve(
         .map_err(|_| "timed_out")?
         .map_err(|_| "server_io")?
         .map_err(|error| error.category())?;
-    let shared = Shared::new(library, player, user);
+    // Without network control, a passed listener is closed right here.
+    let lan = options.lan.map(|options| Lan::new(options, passed, user));
+    let shared = Shared::new(library, player, user, lan.clone());
 
     let result = match Socket::bind(path) {
         Ok(socket) => {
+            // PLAYER LINK: make the only one of this process here, from
+            // `RemotePlayer::new(Arc::clone(&shared))`, and give it to `run`.
+            // It then outlives every restart of the service.
+            //
+            // On a task of its own, so that even a panic there ends nothing else.
+            let network = lan.as_ref().map(|lan| tokio::spawn(Arc::clone(lan).run()));
             tokio::select! {
                 () = accept(&socket.listener, &shared) => {}
                 _ = terminate.recv() => {}
                 _ = interrupt.recv() => {}
                 _ = hangup.recv() => {}
             }
+            // No private command is accepted any more.
+            drop(socket);
+            if let Some(network) = network {
+                network.abort();
+                let _ = network.await;
+            }
             Ok(())
         }
         Err(error) => Err(error),
     };
 
+    let end = Instant::now() + SHUTDOWN_LIMIT;
+    if let Some(lan) = lan {
+        lan.stop(LAN_SHUTDOWN_LIMIT).await;
+    }
     // A command still running finishes first; those behind it never run. The
     // lock is free again before the player is dropped, which can take long.
     let stop = spawn_blocking(move || {
         let player = lock_player(&shared).take();
         drop(player);
     });
-    match timeout(COMMAND_LIMIT, stop).await {
+    match timeout_at(end, stop).await {
         Ok(Ok(())) => result,
         _ => Err("shutdown_incomplete"),
     }
@@ -337,11 +381,11 @@ thread_local! {
     pub(super) static NO_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// For threads that call storage. Their stack is what Rust and Tokio give a
-/// thread by default, but not changed by the environment. It only reserves
-/// addresses: memory is used as far as the stack really grows. These calls do
-/// not recurse, and keep lists and names on the heap.
-fn thread_builder(name: &str) -> std::thread::Builder {
+/// For threads that call storage or serve the network part. Their stack is what
+/// Rust and Tokio give a thread by default, but not changed by the environment.
+/// It only reserves addresses: memory is used as far as the stack really grows.
+/// These calls do not recurse, and keep lists and names on the heap.
+pub(super) fn thread_builder(name: &str) -> std::thread::Builder {
     let stack = 2 * 1024 * 1024;
     // More than there are addresses, so the system refuses it.
     #[cfg(test)]
@@ -439,7 +483,8 @@ async fn connection(
         error: Some(error.to_owned()),
         ..Response::default()
     });
-    if let Ok(mut line) = serde_json::to_vec(&response) {
+    let mut line = Zeroizing::new(Vec::with_capacity(ANSWER_ROOM));
+    if serde_json::to_writer(&mut *line, &response).is_ok() {
         line.push(b'\n');
         let _ = timeout(IO_LIMIT, stream.write_all(&line)).await;
     }
@@ -486,9 +531,15 @@ async fn execute(
             });
         }
         Request::Status {} => {
+            // Before the player is locked: a paired device may hold a lock of
+            // the service while it asks the player.
+            let lan = shared.lan.as_ref().and_then(|lan| lan.report());
             let player = lock_player(shared);
             return Ok(Response {
-                status: Some(report(player.as_ref().ok_or("shutting_down")?)),
+                status: Some(StatusReport {
+                    lan,
+                    ..report(player.as_ref().ok_or("shutting_down")?)
+                }),
                 ..Response::default()
             });
         }
@@ -509,6 +560,9 @@ async fn execute(
             position_ms: milliseconds,
             instance: None,
         },
+        Request::Pair { view_only } => return Ok(network(shared)?.pair(view_only)),
+        Request::Paired {} => return Ok(network(shared)?.paired().await),
+        Request::Unpair { pairing } => return Ok(network(shared)?.unpair(&pairing).await),
     };
     carry_out(shared, permit, command)
         .await
@@ -517,6 +571,10 @@ async fn execute(
         listing,
         ..Response::default()
     })
+}
+
+fn network(shared: &Shared) -> Result<&Lan, &'static str> {
+    shared.lan.as_deref().ok_or("lan_off")
 }
 
 async fn carry_out(
@@ -627,6 +685,7 @@ fn report(player: &Player) -> StatusReport {
             track,
             error: error.to_owned(),
         }),
+        lan: None,
     }
 }
 

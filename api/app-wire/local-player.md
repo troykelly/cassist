@@ -74,8 +74,10 @@ running gives `unavailable`. The checks run in this order: negotiation
 complete new snapshot. The [session watch rules](session-watch.md#register-and-publish)
 apply unchanged to registration, sequence numbers, acknowledgement, the 10 second
 acknowledgement limit, coalescing to one event per second, and `watchClose`. One
-player watch is allowed per connection. It also counts towards the existing limits of
-four watches per controller and 64 per engine. Excess gets `rate_limited`.
+player watch is allowed per connection. At most
+[eight connections](#connections-and-vanished-clients) of an engine can have a watch, and
+the existing limit of four watches per controller also applies. Excess gets
+`rate_limited`.
 
 | Field | Meaning |
 | --- | --- |
@@ -287,8 +289,9 @@ The client need not cancel anything before it sends `stop`.
 The client also treats a lost, late or malformed reply, and a lost connection, as an
 unknown outcome. **An unknown command is never sent again**, by client or engine, on
 this or another connection. The client reads the status instead: it closes its watch if
-it has one and registers a new one, once and without delay, for a fresh snapshot. That
-snapshot shows the present state. It does not prove what became of the command, which
+it has one and registers a new one, once and without delay, for a fresh snapshot. If the
+connection was lost, the [reconnection rules](#reconnection) and their delays apply
+instead. The fresh snapshot shows the present state. It does not prove what became of the command, which
 may still take effect and then causes an event.
 
 After an unknown outcome the client shows the uncertainty and is **blocked**. While it is
@@ -384,15 +387,22 @@ An identifier is 128 random bits in unpadded base64url. It stands for a name in 
 library, not for the contents of a file. It carries no meaning and grants nothing.
 
 - It belongs to one controller and one run of the player. It survives a reconnect
-  within that run. For anyone else, and after a restart, it is unknown. Clients must
+  within that run, unless it was forgotten meanwhile. For anyone else, and after a restart, it is unknown. Clients must
   not store it, for example in an automation.
 - The engine keeps at most 4,096 per controller. When full, it forgets the one that
   this controller has not received or used for longest. An entry keeps its identifier
   until it is forgotten. All of them go when the controller is revoked or expires.
-- Identifiers are kept for at most four controllers. To make room, the engine forgets
-  those of a controller without a connection, longest unused first.
 - The stored names take at most 2 MiB per controller. The engine stores a folder's path
   once, not with each item, and forgets identifiers sooner if this limit is reached.
+- Identifiers are kept for at most nine controllers, one for each connection, and take at
+  most 12 MiB for all of them. To make room, the engine first forgets those of a
+  controller without a connection, longest unused first. If that is not enough, connected
+  controllers lose the ones that they have not received or used for longest, but not from
+  the newest 1 MiB of each. So each keeps at least the whole list that it received last,
+  unless it has used many older ones since. The limits of 1 MiB and 12 MiB include
+  the engine's own memory for each identifier.
+- So other controllers never make a browse fail with `unavailable`. They can only make an
+  older identifier unknown.
 - An unknown or forgotten identifier gets `not_found`, exactly like a missing file. So
   does one whose file has become a folder, or the reverse. The client can browse again
   from the root. It must not guess another item to play.
@@ -462,8 +472,9 @@ The [base bounds](README.md#bounds-and-lifecycle) apply. In addition:
 | Commands handed over and unanswered per controller | One command and, after it, one `stop`. They count until the player itself answers, also after `unknown` and across reconnects. Meanwhile a further `stop` waits, and any other command gets `rate_limited` |
 | Block after an unknown outcome | Ends after 60 seconds at the latest if the watch stays live and no command is sent |
 | Time left at handover | 500 ms or more |
-| Identifiers | 4,096 per controller, for four controllers |
+| Identifiers | 4,096 per controller, for nine controllers, and 12 MiB in total |
 | Names stored with identifiers | 2 MiB per controller |
+| App connections | 9 per engine, at most 8 of them with a watch of any kind |
 | Held lists | One per connection, 320 KiB, for 5 minutes |
 
 All numbers are plain unsigned decimal integers, without fraction or exponent. A
@@ -510,9 +521,20 @@ client, the private socket or startup, and must not reach the wire.
 | `lan_address_invalid`, `lan_address_not_private`, `lan_port_refused` | never | never | never |
 | `lan_listener_ambiguous`, `lan_listener_missing`, `lan_listener_unknown`, `lan_unavailable` | never | never | never |
 | `lan_listener_invalid`, `lan_listener_not_passed` | never | never | never |
+| `lan_player_not_offered` | never | never | never |
+| `lan_no_thread`, `pairing_authority_unavailable`, `pairing_right_not_storable` | never | never | never |
 | `state_directory_missing`, `state_directory_refused`, `state_option_missing` | never | never | never |
 | `identity_clock_wrong`, `identity_failed`, `identity_in_use`, `identity_no_space`, `identity_unavailable` | never | never | never |
 | `identity_key_damaged`, `identity_key_missing`, `identity_unsafe_directory`, `identity_unsafe_file` | never | never | never |
+| `lan_address_missing`, `lan_storage_slow`, `lan_listener_failed`, `lan_port_in_use`, `lan_process_not_protected`, `lan_service_ended` | never | never | never |
+| `lan_failed`, `lan_off`, `lan_starting` | never | never | never |
+| `pairing_store_damaged`, `pairing_store_in_use`, `pairing_store_invalid_identity`, `pairing_store_other_identity`, `pairing_store_too_large` | never | never | never |
+| `pairing_store_unavailable`, `pairing_store_unsafe_directory`, `pairing_store_unsafe_file`, `pairing_store_unsupported_version`, `pairing_stored_clock_ahead` | never | never | never |
+| `pairing_capacity`, `pairing_clock_ahead`, `pairing_failed`, `pairing_no_place`, `pairing_save_failed` | never | never | never |
+| `pairing_save_invalid`, `pairing_save_no_space`, `pairing_save_too_large`, `pairing_save_unknown` | never | never | never |
+| `clock_behind`, `clock_not_set`, `restart_needed`, `save_failed`, `storage_full` | never | never | never |
+| `storage_slow`, `unsaved_removal` | never | never | never |
+| `identity_key_created`, `lan_service_failed`, `pairing_directory_in_use`, `pairing_save_unconfirmed` | never | never | never |
 
 `player_busy` has two meanings, which the name alone does not tell apart. The player's
 interface inside the engine process does: it refuses a command at once when the queue is
@@ -548,6 +570,24 @@ A controller has one connection. While it is registered, another upgrade gets th
 [existing `429`](README.md#authenticated-binding-before-hello) with `Retry-After`.
 A new connection never takes over from an old one, because two clients that shared a
 credential would then disconnect each other forever.
+
+An engine has places for nine connections, and at most eight of them can have a watch,
+of the player or of [sessions](session-watch.md). A further watch gets `rate_limited`,
+but a client without a watch can still browse. It can also command, unless an
+[unknown outcome](#unknown-outcomes) blocks it: then only a user's `stop` is allowed.
+This keeps silent clients from holding
+the last place: without a watch, a connection closes after 60 seconds without application
+traffic. If all nine places are taken, an upgrade gets `429`. A place is then free again
+after about a minute, or later if every client without a watch keeps sending. Pairing
+needs no such place. A client that is already connected can always send `stop`.
+
+When the watch of a client ends, the engine keeps its seat among the eight for 5 seconds.
+So a client that is still connected can register again at once, as after an unknown
+outcome. After a lost connection, the 5 seconds start when the engine notices the loss,
+which can be long before or after the client does. So any attempt to reconnect, even the
+first, can find the seat taken. A client that finds no seat gets `rate_limited` and
+follows the [delays](#reconnection). A [block](#unknown-outcomes) after an unknown outcome
+cannot end before the client has a watch again.
 
 A client can vanish without closing, for example by losing power. An idle watch sends
 nothing, so neither side would notice, and the controller would stay locked out.
@@ -669,8 +709,8 @@ engine may echo the header. Parts of some can exist earlier; the
 
 - **A connection to the player.** The player has an interface for other code in its own
   process, with [change signals](#what-the-player-must-signal), track instances, folder
-  lists in playing order and [commands in order](#how-the-player-must-take-commands). No
-  network code uses it yet. The player must run inside the engine process that serves
+  lists in playing order and [commands in order](#how-the-player-must-take-commands). The
+  LAN service can use it, but nothing gives it a player yet. The player must run inside the engine process that serves
   the paired connection. Its private socket
   [must not be proxied](../../docs/local-player.md#decisions) to an app.
 - **Identifiers, pages, cursors and limits** for each controller.
@@ -690,13 +730,11 @@ These gaps do not block the contract, but clients should know them:
 - A wait for storage or decoding is not shown while it lasts, and neither are names left
   out of a listing.
 - An engine forgets all pairings when it restarts, unless it was started with a store
-  for them. The player's own process does not use such a store yet. Without one, a
-  client gets `401` after a restart, stops and must be paired again. Stored pairings
-  must follow the `503` rule [above](#reconnection), and keep the local-player right
-  too: a restored pairing without it gets `not_found`, which also stops the client. Only
-  then does reconnection survive an engine restart.
-- An engine accepts two app connections in total, and a client that watches all day
-  keeps one. More are needed before general use, as a separate change.
+  for them. The player's own process uses such a store if its owner turns network
+  control on. Without one, a client gets `401` after a restart, stops and must be paired
+  again. Stored pairings must follow the `503` rule [above](#reconnection), and keep the
+  local-player right too: a restored pairing without it gets `not_found`, which also
+  stops the client. Only then does reconnection survive an engine restart.
 
 ### What the player must signal
 

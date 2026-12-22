@@ -20,7 +20,7 @@ use std::{
     os::fd::OwnedFd,
     os::unix::{
         ffi::OsStringExt,
-        fs::{symlink, DirBuilderExt, PermissionsExt},
+        fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt},
         net::UnixStream,
     },
     path::{Path, PathBuf},
@@ -970,41 +970,87 @@ fn refuses_bad_requests_without_disturbing_playback() {
     fixture.assert_undisturbed();
 }
 
-#[test]
-fn plays_and_says_that_network_control_is_not_there_yet() {
+/// A player with network control on a free port, and that address.
+fn networked() -> (Fixture, String) {
     let mut fixture = Fixture::idle();
     let state = fixture.path("state");
     fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
-    fixture.options = ["--lan-address", "127.0.0.1:8443", "--state"]
-        .map(String::from)
-        .into();
-    fixture.options.push(state.to_str().unwrap().into());
+    let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    fixture.options = [
+        "--lan-address",
+        &address,
+        "--state",
+        state.to_str().unwrap(),
+    ]
+    .map(String::from)
+    .into();
     fixture.start();
-    fixture.play_long_track();
-    let (status, stderr) = fixture.signal_server(Signal::SIGTERM);
-    assert!(status.success());
-    assert_eq!(stderr, "lan_unavailable\n");
-    assert_eq!(fs::read_dir(state).unwrap().count(), 0);
+    (fixture, format!("https://{address}"))
 }
 
-/// Nothing serves the network yet, so the player gives the listener up.
+/// No device can use the player yet, so nobody gets a code. The commit that
+/// changes this turns the first part into a test of the code.
+#[test]
+fn answers_the_owner_while_music_plays() {
+    let (mut fixture, address) = networked();
+    fixture.play_long_track();
+    fixture.wait("network control", |fixture| {
+        fixture.status()["lan"]["state"] == "running"
+    });
+    let expected = json!({"state": "running", "address": address});
+    assert_eq!(fixture.status()["lan"], expected);
+
+    for options in [&["pair"][..], &["pair", "--view-only"]] {
+        let (paired, stdout, stderr) = fixture.client(options);
+        assert!(!paired);
+        assert_eq!(stdout, "");
+        assert!(!stderr.is_empty());
+    }
+    assert!(fixture.client(&["paired"]).0);
+    // Nobody is paired, so there is nothing to remove.
+    assert!(!fixture.client(&["unpair", "1"]).0);
+    fixture.assert_undisturbed();
+    let (status, log) = fixture.signal_server(Signal::SIGTERM);
+    assert!(status.success());
+    assert_eq!(log, "identity_key_created\n");
+}
+
+#[test]
+fn keeps_its_memory_out_of_core_dumps_and_debuggers() {
+    let (fixture, _) = networked();
+    fixture.wait("network control", |fixture| {
+        fixture.status()["lan"]["state"] == "running"
+    });
+    let own = fs::metadata(&fixture.root).unwrap().uid();
+    let process = fixture.server.as_ref().unwrap().id();
+    // The kernel gives the files of such a process to root.
+    let environment = fs::metadata(format!("/proc/{process}/environ")).unwrap();
+    assert!(own == 0 || environment.uid() != own);
+    drop(fixture);
+
+    let fixture = Fixture::started();
+    let process = fixture.server.as_ref().unwrap().id();
+    let environment = fs::metadata(format!("/proc/{process}/environ")).unwrap();
+    assert_eq!(environment.uid(), own);
+}
+
+/// The state directory does not exist, so network control fails in each case.
 #[test]
 fn takes_the_listener_of_systemd_from_every_child_and_plays() {
     const LAN: &[&str] = &["--lan-listener", "systemd", "--state", "/nonexistent"];
     const NAME: &str = "cassist-lan";
-    for (options, passed, said) in [
+    const TWO: &str = "cassist-lan:cassist-lan";
+    for (options, passed, category) in [
         (&[][..], Some((NAME, "1")), ""),
-        (LAN, Some((NAME, "1")), "lan_unavailable\n"),
-        (LAN, None, "lan_listener_not_passed\n"),
-        (LAN, Some(("other", "1")), "lan_listener_invalid\n"),
+        (LAN, Some((NAME, "1")), "state_directory_missing"),
+        (LAN, None, "lan_listener_not_passed"),
+        (LAN, Some(("other", "1")), "lan_listener_invalid"),
         // Two, a second one that is not there, and no number at all.
-        (
-            LAN,
-            Some(("cassist-lan:cassist-lan", "2")),
-            "lan_listener_invalid\n",
-        ),
-        (LAN, Some((NAME, "2")), "lan_listener_invalid\n"),
-        (LAN, Some((NAME, "one")), "lan_listener_invalid\n"),
+        (LAN, Some((TWO, "2")), "lan_listener_invalid"),
+        (LAN, Some((NAME, "2")), "lan_listener_invalid"),
+        (LAN, Some((NAME, "one")), "lan_listener_invalid"),
         (&[][..], Some((NAME, "one")), ""),
     ] {
         let mut fixture = Fixture::idle();
@@ -1017,12 +1063,26 @@ fn takes_the_listener_of_systemd_from_every_child_and_plays() {
         let sockets = fixture.lines("sockets");
         assert!(sockets.len() >= 2, "{sockets:?}");
         assert!(sockets.iter().all(String::is_empty), "{sockets:?}");
-        // The server held the last copy.
-        let refused = TcpStream::connect(address).unwrap_err();
-        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+        if category.is_empty() {
+            assert_eq!(fixture.status().get("lan"), None);
+        } else {
+            fixture.wait("the failure", |fixture| {
+                fixture.status()["lan"]["reason"] == category
+            });
+        }
+        if category == "state_directory_missing" {
+            // The player keeps it, and closes what nobody would serve.
+            let mut client = TcpStream::connect(address).unwrap();
+            client.set_read_timeout(Some(LIMIT)).unwrap();
+            assert_eq!(client.read(&mut [0]).unwrap(), 0);
+        } else {
+            // The server held the last copy.
+            let refused = TcpStream::connect(address).unwrap_err();
+            assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+        }
         let (status, stderr) = fixture.signal_server(Signal::SIGTERM);
         assert!(status.success());
-        assert_eq!(stderr, said);
+        assert_eq!(stderr.trim_end(), category);
     }
 }
 

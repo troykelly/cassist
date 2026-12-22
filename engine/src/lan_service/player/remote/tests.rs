@@ -14,14 +14,17 @@ use tokio::time::{sleep, timeout, Instant};
 const LIMIT: Duration = Duration::from_secs(20);
 
 /// The fixture is made first, outside the runtime that the test runs in.
-fn run<T: Future<Output = ()>>(test: impl FnOnce(Fixture, RemotePlayer, Arc<Orders>) -> T) {
-    let fixture = Fixture::new();
-    let player = fixture.player();
-    let test = test(fixture, player, Arc::default());
+fn run<T: Future<Output = ()>>(test: impl FnOnce(Fixture, Connected, Arc<Orders>) -> T) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
         .unwrap();
+    let fixture = Fixture::new();
+    let player = Connected {
+        player: fixture.player(),
+        runtime: runtime.handle().clone(),
+    };
+    let test = test(fixture, player, Arc::default());
     runtime.block_on(async { timeout(LIMIT, test).await.unwrap() });
 }
 
@@ -155,12 +158,49 @@ fn a_watch_sees_what_the_real_player_does_and_its_end() {
     });
 }
 
+/// The list is that of `playbackError` in the schema.
 #[test]
 fn an_error_that_the_contract_does_not_know_is_an_internal_one() {
-    assert_eq!(playback_error("decoder_failed"), "decoder_failed");
-    assert_eq!(playback_error("path_refused"), "path_refused");
-    for name in ["player_busy", "shutting_down", "nothing_playable", "new"] {
-        assert_eq!(playback_error(name), "internal");
+    let shows = |name: &'static str| {
+        let event = shown(remote::Snapshot {
+            sampled_at: std::time::Instant::now(),
+            state: RemoteState::Failed,
+            track: None,
+            queue: None,
+            skipped: Some(remote::SkippedView {
+                count: 1,
+                last_title: "synthetic".into(),
+                last_error: name,
+            }),
+            error: Some(name),
+            jumps: 0,
+        })
+        .event;
+        (event.error.unwrap(), event.skipped.unwrap().last_error)
+    };
+    for name in [
+        "decoder_failed",
+        "decoder_unavailable",
+        "output_failed",
+        "output_unavailable",
+        "library_io",
+        "not_found",
+        "path_refused",
+        "permission_denied",
+        "not_a_regular_file",
+        "unsupported_type",
+        "unsupported_kernel",
+        "internal",
+    ] {
+        assert_eq!(shows(name), (name, name));
+    }
+    for name in [
+        "identity_in_use",
+        "player_busy",
+        "nothing_playable",
+        "unheard",
+    ] {
+        assert_eq!(shows(name), ("internal", "internal"));
     }
 }
 

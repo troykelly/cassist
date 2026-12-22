@@ -424,12 +424,9 @@ impl LocalService {
         key: PrivateKeyDer<'static>,
         directory: OwnedFd,
     ) -> Result<Self, PairingStartError> {
-        let key = Zeroizing::new(key);
-        let (identity, tls) = Identity::configure(address, origin, leaf, &key)?;
-        // The process that has the player gives it here, with the echo.
-        let state = open(identity, directory, ws::LocalPlayer::Off)?;
-        let listener = TcpListener::bind(address)?;
-        Self::listen_with_pairings(listener, state, tls)
+        Self::start_stored(address, origin, leaf, key, directory, || {
+            TcpListener::bind(address)
+        })
     }
 
     /// Like `bind_with_pairings`, on a listener that is already open, such as
@@ -441,11 +438,77 @@ impl LocalService {
         key: PrivateKeyDer<'static>,
         directory: OwnedFd,
     ) -> Result<Self, PairingStartError> {
+        let address = listener.local_addr()?;
+        Self::start_stored(address, origin, leaf, key, directory, || Ok(listener))
+    }
+
+    /// Opens the store, and only then asks for the listener on `address`. So
+    /// its owner can use it until the disk has answered.
+    pub(crate) fn start_stored(
+        address: SocketAddr,
+        origin: &str,
+        leaf: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        directory: OwnedFd,
+        listener: impl FnOnce() -> io::Result<TcpListener>,
+    ) -> Result<Self, PairingStartError> {
         let key = Zeroizing::new(key);
-        let (identity, tls) = Identity::configure(listener.local_addr()?, origin, leaf, &key)?;
+        let (identity, tls) = Identity::configure(address, origin, leaf, &key)?;
         // The process that has the player gives it here, with the echo.
         let state = open(identity, directory, ws::LocalPlayer::Off)?;
-        Self::listen_with_pairings(listener, state, tls)
+        Self::listen_with_pairings(listener()?, state, tls)
+    }
+
+    /// Whether paired devices can use the player. Until then, give nobody a
+    /// code: the device would be paired, and could do nothing.
+    pub(crate) fn offers_player(&self) -> bool {
+        self.state.local_player.has_player()
+    }
+
+    /// The highest number that a pairing was ever given, or 0. Lower ones that
+    /// are not listed are gone, or were never saved. Never waits for the disk.
+    pub fn last_pairing_number(&self) -> Result<u32, PairingError> {
+        Ok(self.state.authority()?.last_pairing_number())
+    }
+
+    /// Until the result is dropped, the disk seems to hang, as for a thread that
+    /// waits for it. Keeps no reference to the service itself.
+    #[cfg(test)]
+    pub(crate) fn hang_disk(&self) -> mpsc::Sender<()> {
+        let state = Arc::clone(&self.state);
+        let (hangs, is_hanging) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        thread::spawn(move || {
+            let held = state.pairings.as_ref().unwrap().store.hold_disk();
+            hangs.send(()).unwrap();
+            let _ = released.recv();
+            drop(held);
+        });
+        is_hanging.recv_timeout(Duration::from_secs(20)).unwrap();
+        release
+    }
+
+    /// As if the clock had been this far ahead until now.
+    #[cfg(test)]
+    pub(crate) fn pretend_clock_was_ahead(&self, by: Duration) {
+        // Sampled under the lock, or the service might read a later time first.
+        let mut authority = self.state.authority().unwrap();
+        let mut ahead = ClockSample::now().unwrap();
+        ahead.unix_seconds += by.as_secs();
+        authority.maintain(ahead).unwrap();
+    }
+
+    /// Each save stops once it has begun, until the result is dropped.
+    #[cfg(test)]
+    pub(crate) fn pause_saves(&self) -> mpsc::Sender<()> {
+        self.state.pairings.as_ref().unwrap().store.pause_saves()
+    }
+
+    /// Makes the service end by itself, with an error, within about a second.
+    #[cfg(test)]
+    pub(crate) fn fail_soon(&self) {
+        let fails = &self.state.fails;
+        fails.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The stored controllers, newest first, without any secret. Never waits
