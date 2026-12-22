@@ -95,6 +95,14 @@ fn known(items: &Items, controller: ControllerId, id: Identifier) -> bool {
     items.resolve(controller, 1, id).is_some()
 }
 
+impl<V: Stored> Identifiers<V> {
+    /// Whether anything is stored for this controller, under any revision.
+    pub(in crate::lan_service) fn holds(&self, controller: ControllerId) -> bool {
+        let table = self.lock();
+        table.sets.iter().any(|set| set.controller == controller)
+    }
+}
+
 /// Identifiers and bytes of the only controller.
 fn size(items: &Items) -> (usize, usize) {
     let table = items.lock();

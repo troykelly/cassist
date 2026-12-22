@@ -269,6 +269,47 @@ impl Rig {
         });
     }
 
+    /// The state of the loop, for a test that takes single steps.
+    fn socket<'s, 'a>(
+        &'a self,
+        ws: &'s mut WebSocketStream<Timed<'a, DuplexStream>>,
+        admission: &'a Admission<'a>,
+    ) -> PlayerSocket<'s, 'a, DuplexStream> {
+        let state: &State = &self.service.state;
+        PlayerSocket {
+            ws,
+            state,
+            admission,
+            player: Some(&self.player),
+            flight: Flight::new(state.app.controllers().get(admission.controller)),
+            base: Base::new(state, admission, IDLE),
+            pages: None,
+        }
+    }
+
+    /// Creates a session over HTTP, which changes the list of sessions.
+    async fn create_session(&self) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let state = &self.service.state;
+        let body = r#"{"targetSetId":"target"}"#;
+        let request = format!(
+            "POST /v1/sessions HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\
+             Engine-Instance: {}\r\nIdempotency-Key: 00000000-0000-4000-8000-000000000001\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            self.service.address,
+            self.pair.access_token.expose(),
+            state.instance,
+            body.len()
+        );
+        let (mut client, mut server) = tokio::io::duplex(WIDE);
+        client.write_all(request.as_bytes()).await.unwrap();
+        http::serve(&mut server, state).await.unwrap();
+        drop(server);
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 201 "), "{response}");
+    }
+
     /// An identifier that this controller has for a track.
     fn track(&self) -> String {
         let identifiers = self.service.state.app.identifiers();
@@ -326,6 +367,17 @@ async fn server_socket<'a>(
         local_wave_fence: false,
     };
     WebSocketStream::from_raw_socket(stream, Role::Server, None).await
+}
+
+/// A job that has just ended.
+fn job(id: u32, deadline: Instant) -> PlayerJob<'static> {
+    Job {
+        id,
+        deadline,
+        number: 1,
+        stage: Stage::Waiting,
+        _memory: None,
+    }
 }
 
 /// The client, and the identifier of a track that it knows.
@@ -701,7 +753,7 @@ fn a_revocation_or_expiry_ends_four_requests_without_a_reply() {
 }
 
 #[test]
-fn nothing_is_handed_over_or_issued_after_a_revocation() {
+fn nothing_is_handed_over_after_a_revocation() {
     let (rig, mut events) = Rig::new();
     rig.connect(async |peer| {
         peer.command(1, "play").await;
@@ -988,22 +1040,7 @@ fn a_late_result_is_not_used_even_if_the_timer_did_not_run() {
         let (client, server) = tokio::io::duplex(WIDE);
         let mut ws = server_socket(server, state, &admission).await;
         let mut peer = Peer::new(client, String::new()).await;
-        let mut socket = PlayerSocket {
-            ws: &mut ws,
-            state,
-            admission: &admission,
-            player: Some(&rig.player),
-            flight: Flight::new(state.app.controllers().get(admission.controller)),
-            base: Base::new(state, &admission, IDLE),
-            pages: None,
-        };
-        let job = |id, deadline| Job {
-            id,
-            deadline,
-            number: 1,
-            stage: Stage::Waiting,
-            _memory: None,
-        };
+        let mut socket = rig.socket(&mut ws, &admission);
         let now = Instant::now();
         let listed = socket.finish(job(1, now), Done::Listed(list(100)));
         assert!(listed.await.is_ok());
@@ -1019,6 +1056,104 @@ fn a_late_result_is_not_used_even_if_the_timer_did_not_run() {
         peer.code(2, "deadline_exceeded").await;
     });
     assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn a_page_or_browse_that_arrives_too_late_is_not_served() {
+    use flight::Operation as Asked;
+    let (rig, mut events) = Rig::new();
+    let admission = rig.admission(true);
+    let state: &State = &rig.service.state;
+    block_on(async {
+        let (client, server) = tokio::io::duplex(WIDE);
+        let mut ws = server_socket(server, state, &admission).await;
+        let mut peer = Peer::new(client, String::new()).await;
+        let mut socket = rig.socket(&mut ws, &admission);
+        let later = Instant::now() + LIMIT;
+        let listed = socket.finish(job(1, later), Done::Listed(list(100)));
+        assert!(listed.await.is_ok());
+        let first = peer.json().await;
+        let id = |name: &str| Identifier::parse(first["body"][name].as_str().unwrap()).unwrap();
+        let page = Asked::Page(id("id"), id("nextCursor"));
+        assert!(socket.admit(2, Instant::now(), page).await.is_ok());
+        peer.code(2, "deadline_exceeded").await;
+        // The cursor still works for a request in time.
+        assert!(socket.admit(3, later, page).await.is_ok());
+        assert_eq!(peer.json().await["body"]["nextCursor"], Value::Null);
+        let browse = Asked::Browse(None);
+        assert!(socket.admit(4, Instant::now(), browse).await.is_ok());
+        peer.code(4, "deadline_exceeded").await;
+    });
+    assert!(events.try_recv().is_err(), "storage was never asked");
+}
+
+/// The loop normally sees the revocation first.
+#[test]
+fn no_identifier_is_issued_after_a_revocation() {
+    let (rig, _events) = Rig::new();
+    let admission = rig.admission(true);
+    let state: &State = &rig.service.state;
+    block_on(async {
+        let (_client, server) = tokio::io::duplex(WIDE);
+        let mut ws = server_socket(server, state, &admission).await;
+        let mut socket = rig.socket(&mut ws, &admission);
+        rig.revoke();
+        let later = Instant::now() + LIMIT;
+        let listed = socket.finish(job(1, later), Done::Listed(list(100)));
+        assert!(matches!(listed.await, Err(End::Silent)));
+    });
+    assert!(!state.app.identifiers().holds(rig.pair.controller_id));
+}
+
+#[test]
+fn a_session_watch_gets_its_events_in_the_player_loop() {
+    let (rig, _events) = Rig::with(Permission::Control, engine());
+    rig.connect(async |peer| {
+        peer.request(1, "session.watch", r#"{"scope":"list"}"#)
+            .await;
+        let registered = peer.json().await;
+        let watch = registered["body"]["watchId"].as_str().unwrap();
+        let ack = format!(r#"{{"type":"watchAck","watchId":"{watch}","sequence":0}}"#);
+        peer.send(ack).await;
+        rig.create_session().await;
+        let event = peer.json().await;
+        assert_eq!(event["type"], "watchEvent");
+        assert_eq!(event["watchId"], watch);
+        assert_eq!(event["sequence"], 1);
+        assert_ne!(event["snapshot"], registered["body"]["snapshot"]);
+    });
+}
+
+#[test]
+fn a_session_watch_without_an_acknowledgement_ends_in_the_player_loop() {
+    let (rig, _events) = Rig::with(Permission::Control, engine());
+    let admission = rig.admission(true);
+    let state: &State = &rig.service.state;
+    block_on(async {
+        let (client, server) = tokio::io::duplex(WIDE);
+        let mut ws = server_socket(server, state, &admission).await;
+        let peer = Peer::new(client, String::new()).await;
+        let mut socket = rig.socket(&mut ws, &admission);
+        let ready = Some(super::Ready::Watch(WatchScope::List {}));
+        let later = Instant::now() + LIMIT;
+        assert!(socket
+            .finish(job(1, later), Done::Base(ready))
+            .await
+            .is_ok());
+        // The real limit is 10 seconds after the snapshot.
+        let watch = socket.base.watches[0].as_mut().unwrap();
+        let due = watch.due.replace(Instant::now()).unwrap();
+        assert_eq!(due, watch.last_release + Duration::from_secs(10));
+        let script = async {
+            let mut peer = peer;
+            let registered = peer.json().await;
+            let end = peer.json().await;
+            assert_eq!(end["type"], "watchEnd");
+            assert_eq!(end["watchId"], registered["body"]["watchId"]);
+            assert_eq!(end["code"], "resync_required");
+        };
+        tokio::join!(unconstrained(socket.run()), script);
+    });
 }
 
 #[test]
