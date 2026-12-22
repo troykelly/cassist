@@ -513,6 +513,14 @@ client, the private socket or startup, and must not reach the wire.
 | `state_directory_missing`, `state_directory_refused`, `state_option_missing` | never | never | never |
 | `identity_clock_wrong`, `identity_failed`, `identity_in_use`, `identity_no_space`, `identity_unavailable` | never | never | never |
 | `identity_key_damaged`, `identity_key_missing`, `identity_unsafe_directory`, `identity_unsafe_file` | never | never | never |
+| `lan_address_missing`, `lan_storage_slow`, `lan_listener_failed`, `lan_port_in_use`, `lan_process_not_protected`, `lan_service_ended` | never | never | never |
+| `lan_failed`, `lan_off`, `lan_starting` | never | never | never |
+| `pairing_store_damaged`, `pairing_store_in_use`, `pairing_store_invalid_identity`, `pairing_store_other_identity`, `pairing_store_too_large` | never | never | never |
+| `pairing_store_unavailable`, `pairing_store_unsafe_directory`, `pairing_store_unsafe_file`, `pairing_store_unsupported_version`, `pairing_stored_clock_ahead` | never | never | never |
+| `pairing_capacity`, `pairing_clock_ahead`, `pairing_failed`, `pairing_no_place`, `pairing_save_failed` | never | never | never |
+| `pairing_save_invalid`, `pairing_save_no_space`, `pairing_save_too_large`, `pairing_save_unknown` | never | never | never |
+| `clock_behind`, `clock_not_set`, `restart_needed`, `save_failed`, `storage_full` | never | never | never |
+| `storage_slow`, `unsaved_removal` | never | never | never |
 
 `player_busy` has two meanings, which the name alone does not tell apart. The player's
 interface inside the engine process does: it refuses a command at once when the queue is

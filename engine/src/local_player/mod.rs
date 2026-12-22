@@ -11,9 +11,11 @@ mod identity;
 mod lan;
 mod library;
 mod listener;
+mod owner;
 mod protocol;
 pub(crate) mod remote;
 mod server;
+mod zone;
 
 use std::{
     borrow::Cow,
@@ -26,8 +28,16 @@ use std::{
 const USAGE: &str = "invalid_arguments";
 
 /// Runs one `player` command. Failures print one short category, never a path.
+/// The commands about pairing print sentences for the owner instead.
 pub fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let mut args = args.peekable();
+    let command = args.peek().and_then(|name| name.to_str());
+    if let Some(command) = command.and_then(owner::Command::named) {
+        args.next();
+        return owner::run(command, args);
+    }
     dispatch(args).map_err(|category| {
+        // A closed standard error must not turn this into a panic.
         let _ = writeln!(io::stderr(), "{}", category.escape_debug());
         io::Error::from(io::ErrorKind::Other)
     })

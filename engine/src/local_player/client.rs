@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Sends one command to the running server and prints its answer.
+//! The answers about pairing are printed by `owner`.
 
 use super::library::MAX_NAME;
 use super::protocol::{
@@ -8,15 +9,25 @@ use super::protocol::{
 };
 use std::{borrow::Cow, io::Write};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
 };
+use zeroize::Zeroizing;
 
 pub(super) fn run(request: &Request) -> Result<(), Cow<'static, str>> {
+    let mut response = ask(request)?;
+    if let Some(error) = response.error.take() {
+        return Err(error.into());
+    }
+    print(request, &response).map_err(|_| "client_io".into())
+}
+
+/// The answer of the server, which can hold an error.
+pub(super) fn ask(request: &Request) -> Result<Response, &'static str> {
     let mut line = serde_json::to_vec(request).map_err(|_| "invalid_arguments")?;
     line.push(b'\n');
     if line.len() > MAX_REQUEST {
-        return Err("request_too_large".into());
+        return Err("request_too_large");
     }
     let user = current_user()?;
     let socket = socket_directory(false)?.join(SOCKET);
@@ -31,18 +42,15 @@ pub(super) fn run(request: &Request) -> Result<(), Cow<'static, str>> {
             .await
             .map_err(|_| "timed_out")?
     })?;
-    let mut response: Response = serde_json::from_slice(&answer).map_err(|_| "invalid_response")?;
-    if let Some(error) = response.error.take() {
-        return Err(error.into());
-    }
-    print(request, &response).map_err(|_| "client_io".into())
+    // Say nothing about the content: it can hold a pairing code.
+    serde_json::from_slice(&answer).map_err(|_| "invalid_response")
 }
 
 async fn exchange(
     socket: &std::path::Path,
     line: &[u8],
     user: u32,
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<Zeroizing<Vec<u8>>, &'static str> {
     let mut stream = UnixStream::connect(socket)
         .await
         .map_err(|error| match error.kind() {
@@ -54,15 +62,31 @@ async fn exchange(
         return Err("wrong_user");
     }
     stream.write_all(line).await.map_err(|_| "client_io")?;
-    let mut answer = Vec::new();
-    BufReader::new(stream.take(MAX_RESPONSE))
-        .read_until(b'\n', &mut answer)
-        .await
-        .map_err(|_| "client_io")?;
-    if answer.pop() != Some(b'\n') {
-        return Err("invalid_response");
+    read_line(stream.take(MAX_RESPONSE)).await
+}
+
+/// Reads one line. It can hold a pairing code, so no unwiped copy may stay in a
+/// buffer that was outgrown.
+async fn read_line(
+    mut source: impl tokio::io::AsyncRead + Unpin,
+) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    let mut answer = Zeroizing::new(Vec::with_capacity(8 * 1024));
+    loop {
+        let known = answer.len();
+        if known == answer.capacity() {
+            let mut larger = Zeroizing::new(Vec::with_capacity(known * 2));
+            larger.extend_from_slice(&answer);
+            answer = larger;
+        }
+        let read = source.read_buf(&mut *answer).await;
+        if read.map_err(|_| "client_io")? == 0 {
+            return Err("invalid_response");
+        }
+        if let Some(end) = answer[known..].iter().position(|byte| *byte == b'\n') {
+            answer.truncate(known + end);
+            return Ok(answer);
+        }
     }
-    Ok(answer)
 }
 
 fn print(request: &Request, response: &Response) -> std::io::Result<()> {
@@ -95,4 +119,26 @@ fn print(request: &Request, response: &Response) -> std::io::Result<()> {
         }
     }
     stdout.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(source: &[u8]) -> Result<Vec<u8>, &'static str> {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(read_line(source))
+            .map(|line| line.to_vec())
+    }
+
+    #[test]
+    fn reads_one_line_of_any_length() {
+        for length in [0, 1, 8_191, 8_192, 8_193, 100_000] {
+            let text = vec![b'x'; length];
+            assert_eq!(line(&[&text[..], b"\nmore\n"].concat()), Ok(text.clone()));
+            assert_eq!(line(&text), Err("invalid_response"));
+        }
+    }
 }

@@ -73,9 +73,17 @@ nothing_playable output_failed output_unavailable path_refused permission_denied
 runtime_directory_missing runtime_directory_refused server_io shutdown_incomplete shutting_down socket_refused
 socket_unavailable state_directory_missing state_directory_refused state_option_missing track_changed
 unsupported_device unsupported_kernel unsupported_type user_unavailable wrong_user
+lan_address_missing lan_storage_slow lan_listener_failed lan_port_in_use lan_process_not_protected lan_service_ended
+lan_failed lan_off lan_starting
+pairing_store_damaged pairing_store_in_use pairing_store_invalid_identity pairing_store_other_identity pairing_store_too_large
+pairing_store_unavailable pairing_store_unsafe_directory pairing_store_unsafe_file pairing_store_unsupported_version pairing_stored_clock_ahead
+pairing_capacity pairing_clock_ahead pairing_failed pairing_no_place pairing_save_failed
+pairing_save_invalid pairing_save_no_space pairing_save_too_large pairing_save_unknown
+clock_behind clock_not_set restart_needed save_failed storage_full
+storage_slow unsaved_removal
 '''.split())
-# Found by the same search, but not error names: states, and a warning from "list".
-NOT_ERRORS = {'stopped', 'playing', 'paused', 'failed', 'list_truncated'}
+# Found by the same search, but not error names: states, a warning from "list", and an instruction to serde.
+NOT_ERRORS = {'stopped', 'playing', 'paused', 'failed', 'list_truncated', 'snake_case'}
 ENGINE = r'''#!/bin/sh
 # {label}
 [ "$*" = "player status" ] || exit 64

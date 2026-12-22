@@ -1,7 +1,8 @@
 # Local music player
 
 A private command-line player for one Linux user. It plays files from one local
-directory through one ALSA device. It needs no account, app or network.
+directory through one ALSA device. It needs no account, app or network. Other devices
+can control it only if you turn that on and [pair them](#pairing-devices).
 
 ## Use
 
@@ -66,6 +67,125 @@ control or text-direction characters, are not shown or playable. Some network sh
 allow names over 255 bytes, for example 90 Chinese characters. If any entry is left
 out, standard error says how many and why, in a line that begins with
 `unsupported_names`.
+
+### Pairing devices
+
+With network control on, the player's `serve` command has the options `--state` and
+`--lan-address`. A device such as Home Assistant can then control the player, or only
+view it, after you pair it. Run these as the user who started the player:
+
+```sh
+cassist-engine player pair                  # a code for a device that may control
+cassist-engine player pair --view-only      # a code for a device that may only view
+cassist-engine player paired                # the list of pairings
+cassist-engine player unpair 3              # remove the pairing with ID 3
+```
+
+They print sentences instead of short error categories. The answer goes to standard
+output, and anything that went wrong to standard error with a non-zero exit status.
+
+`pair` prints the address and one code. All values here are made up:
+
+```text
+A device that you pair sees the names of your music folders and files.
+It can also control the player.
+
+Enter this address on the device:
+
+https://192.168.1.20:8443
+
+Then enter this code. It is one code, even if it fills several lines:
+
+EXAMPLE-ONLY-a-real-code-has-about-220-characters
+
+The code works once, within 5 minutes. Do not share it with anyone else.
+```
+
+With `--view-only`, the second line is `It cannot control the player.` The code is
+shown once and cannot be shown again. Run `pair` again for another one. It is kept out
+of errors and of the player's messages, but your terminal may keep what it showed.
+
+Before the code, `pair` also says if this computer's clock seems to be wrong, or if no
+device was ever paired with the player's current key. The second is normal the first
+time. Later, it can mean that the state folder is missing or empty.
+
+`paired` lists the pairings, newest first:
+
+```text
+Pairings, newest first. Times are in local time.
+
+ID  Access     Paired            Ends
+12  control    2026-12-22 20:14  2027-01-21 20:14
+3   view only  2026-10-23 21:14  2026-11-22 20:14 (ended)
+
+ID 12 was paired with the newest code.
+To remove a pairing, use its ID. For ID 12, run:
+cassist-engine player unpair 12
+```
+
+Below the list it names problems, such as a full disk, a wrong clock or a removal that
+is not saved. The times use the zone in `TZ`, or else that of the system in
+`/etc/localtime`. If neither can be read, they are in UTC and the first line says so.
+A pairing keeps its ID, and no other pairing gets it while the saved pairings exist.
+IDs start again after the state folder is emptied or an older copy of it is restored.
+
+`unpair` removes one pairing at once:
+
+```text
+Pairing 3 (view only, paired 2026-10-23 21:14) is removed.
+This is saved.
+```
+
+It exits 0 only if the removal is saved. Otherwise the device is removed for now, but
+may be paired again after the player restarts:
+
+```text
+Pairing 3 (view only, paired 2026-10-23 21:14) is removed.
+But this is not saved. If the player restarts, the device may be paired again.
+Run this again:
+cassist-engine player unpair 3
+If that does not help, this shows more: cassist-engine player paired
+```
+
+Repeating it is safe. It then says `Pairing 3 is no longer paired.` and saves again. An
+ID that was never used gives:
+
+```text
+There is no pairing with this ID. Nothing was removed.
+To see the pairings, run: cassist-engine player paired
+```
+
+If the commands cannot work, they say why and what to do. The most common answers:
+
+```text
+No player is running for this user.
+Run this as the user who started it.
+```
+
+```text
+Network control of this player is off, so it cannot be used from other devices.
+To turn it on, start the player with the options --state and --lan-address.
+```
+
+```text
+Network control of this player is still starting.
+Wait a few seconds. Then run this again.
+```
+
+```text
+Network control of this player is not running.
+Another program uses the player's port.
+Stop that program.
+The player tries again by itself. To check, run: cassist-engine player status
+```
+
+```text
+There is no free place for another device: 32 are paired.
+Remove one first. To see them, run: cassist-engine player paired
+```
+
+Keep the player's address the same, for example with a reservation in your router. With
+a new address, every device must be paired again.
 
 ### Different versions
 
@@ -235,7 +355,8 @@ or that the system has no thread to spare. The other commands still work.
   filesystems mounted inside the library are readable.
 - The control socket is `$XDG_RUNTIME_DIR/cassist/player.sock`. Its directory is
   mode 0700 and the socket is mode 0600. The server and client each check that
-  the other has the same UID. There is no network listener.
+  the other has the same UID. There is no network listener unless you turn on network
+  control.
 - A request is one JSON line of at most 4 KiB, answered by one JSON line. Eight
   connections are served at once. Reads, writes and commands have deadlines.
 - A lock on the socket directory allows one server per user. The kernel releases
