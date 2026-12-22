@@ -547,19 +547,21 @@ async fn when_due(due: Option<Instant>) {
 }
 
 struct IdleLimit {
+    limit: Duration,
     deadline: Instant,
     watching: bool,
 }
 impl IdleLimit {
-    fn new(now: Instant) -> Self {
+    fn new(now: Instant, limit: Duration) -> Self {
         Self {
-            deadline: now + IDLE,
+            limit,
+            deadline: now + limit,
             watching: false,
         }
     }
 
     fn activity(&mut self, now: Instant) {
-        self.deadline = now + IDLE;
+        self.deadline = now + self.limit;
     }
 
     fn deadline(&mut self, watching: bool, now: Instant) -> Option<Instant> {
@@ -575,7 +577,7 @@ impl IdleLimit {
 #[test]
 fn app_watch_disarms_idle_until_last_subscription_ends() {
     let start = Instant::now();
-    let mut idle = IdleLimit::new(start);
+    let mut idle = IdleLimit::new(start, IDLE);
     let later = start + IDLE * 2;
     assert_eq!(idle.deadline(false, start), Some(start + IDLE));
     assert_eq!(idle.deadline(true, start), None);
@@ -1445,27 +1447,19 @@ pub(super) async fn serve_with<S: AsyncRead + AsyncWrite + Unpin>(
     }
     let mut last = 0;
     let mut pending: Option<Pending<'_>> = None;
-    let mut locators = ws_library::Locators::default();
-    let mut watches: [Option<ActiveWatch>; 2] = [None, None];
-    let mut idle = IdleLimit::new(Instant::now());
+    let mut base = Base::new(state, &admission, IDLE);
     let mut per_second = 0;
     let mut second = Instant::now();
     loop {
-        let idle_deadline = idle.deadline(watches.iter().any(Option::is_some), Instant::now());
-        let watch_deadline = watches.iter().flatten().filter_map(|w| w.due).min();
+        let idle_deadline = base.idle_deadline();
+        let watch_deadline = base.watch_deadline();
         let request_deadline = pending.as_ref().map(|job| job.deadline);
         tokio::select! {
             biased;
             _=admission.invalidated()=>break,
             _=when_due(idle_deadline)=>break,
             _=when_due(watch_deadline)=>{
-                let now = Instant::now();
-                for slot in &mut watches {
-                    if slot.as_ref().is_some_and(|w| w.due.is_some_and(|due| due <= now)) {
-                        let watch = slot.take().expect("expired watch");
-                        if !send(&mut ws,state,&admission,watch.end("resync_required"),now+SEND_TIME).await {return;}
-                    }
-                }
+                if !base.end_late_watches(&mut ws).await {break;}
             }
             _=when_due(request_deadline)=>{
                 let id=pending.take().expect("pending read").id;
@@ -1478,7 +1472,7 @@ pub(super) async fn serve_with<S: AsyncRead + AsyncWrite + Unpin>(
                 if per_second>32 || admission.check(state).is_err() {break;}
                 let code=match message {
                     Some(Ok(Message::Text(text)))=>{
-                        let first=ws.get_mut().finish(); idle.activity(now);
+                        let first=ws.get_mut().finish(); base.idle.activity(now);
                         match request(text.as_str(),first,&mut last,Extensions::of(&admission,false)) {
                             Err(code)=>code,
                             Ok(Frame::Cancel(id))=>{
@@ -1492,35 +1486,16 @@ pub(super) async fn serve_with<S: AsyncRead + AsyncWrite + Unpin>(
                                 if pending.is_some() {
                                     if !send(&mut ws,state,&admission,error(new.id,"rate_limited"),now+SEND_TIME).await {break;}
                                 } else {
-                                    let locator = match &new.operation { Ok(AppOperation::Detail(id) | AppOperation::Library(Browse::Children(id, _))) => locators.get(id, now), _ => None };
-                                    let mut new = new;
-                                    if let Some((_, expires)) = &locator { new.deadline = new.deadline.min(*expires); }
-                                    // The provider proof and successful write/flush share
-                                    // this absolute deadline; dispatch cannot restart it.
-                                    if matches!(&new.operation, Ok(AppOperation::Detail(_)))
-                                         || (matches!(&new.operation, Ok(AppOperation::Library(Browse::Children(_, _))))
-                                             && locator.as_ref().is_some_and(|(loc, _)| loc.is_podcast())) {
-                                        new.deadline = detail_deadline(new.deadline, now);
-                                    }
-                                    pending=Some(Pending{id:new.id, deadline:new.deadline, work:Box::pin(execute(state,&admission,new,locator))});
+                                    pending=Some(base.start(new, now));
                                 }
                                 continue;
                             }
                             Ok(Frame::Ack(id, sequence))=>{
-                                if let Some(slot) = watches.iter_mut().find(|slot| slot.as_ref().is_some_and(|w| w.id == id)) {
-                                    let watch = slot.as_mut().expect("matched live watch");
-                                    if sequence > watch.sequence {
-                                        let message = watch.end("resync_required");
-                                        *slot = None;
-                                        if !send(&mut ws,state,&admission,message,now+SEND_TIME).await {break;}
-                                    } else if sequence == watch.sequence {
-                                        watch.due = None;
-                                    }
-                                }
+                                if !base.acknowledge(&mut ws, id, sequence, now).await {break;}
                                 continue;
                             }
                             Ok(Frame::Close(id))=>{
-                                if let Some(slot) = watches.iter_mut().find(|slot| slot.as_ref().is_some_and(|w| w.id == id)) { *slot = None; }
+                                base.close_watch(id);
                                 continue;
                             }
                         }
@@ -1546,107 +1521,320 @@ pub(super) async fn serve_with<S: AsyncRead + AsyncWrite + Unpin>(
                 job.work.as_mut().await
             }=>{
                 let request=pending.take().expect("pending read");
-                if admission.check(state).is_err() {break;}
-                let now=Instant::now();
-                let mut registered = None;
-                let result=if now>=request.deadline {error(request.id,"deadline_exceeded")} else { match ready {
-                    None=>break,
-                    Some(Ready::Reply(reply))=>reply,
-                    Some(Ready::LocalWave(metadata))=>{
-                        let body=serde_json::to_value(metadata).expect("fixed WAV metadata");
-                        let reply=serde_json::to_string(&Reply::Result{id:request.id,body}).expect("bounded WAV metadata");
-                        ws.get_mut().local_wave_fence=true;
-                        if !send(&mut ws,state,&admission,reply,release_deadline(request.deadline,Instant::now())).await {break;}
-                        ws.get_mut().local_wave_fence=false;
-                        continue;
-                    },
-                    Some(Ready::Library(reply, staged, account))=>{
-                        // Staged locators are not searchable while the result is
-                        // flushing. A failed release closes the connection.
-                        ws.get_mut().library_fence=Some(account);
-                        if !send(&mut ws,state,&admission,reply,release_deadline(request.deadline,Instant::now())).await {break;}
-                        ws.get_mut().library_fence=None;
-                        if admission.authorized(state, |user| library::check_account(state,user,account)).is_err() {break;}
-                        locators.publish(staged, Instant::now());
-                        continue;
-                    },
-                    Some(Ready::Command(body))=>{
-                        match admission.authorized(state, |user| super::sessions::app_command(
-                            state, user, admission.controller, admission.connection_id, request.deadline.into_std(), body)) {
-                            Ok(receipt)=>{
-                                let result=serde_json::to_string(&Reply::Result{id:request.id,body:receipt.body}).expect("bounded receipt");
-                                ws.get_mut().command_fence=Some(receipt.fence);
-                                // Commit already won. Never emit a timeout or rejection now.
-                                if !send(&mut ws,state,&admission,result,request.deadline.min(Instant::now()+SEND_TIME)).await {break;}
-                                ws.get_mut().command_fence=None;
-                                continue;
-                            },
-                            Err(Problem::Unauthenticated)=>break,
-                            Err(problem)=>command_rejection(request.id, problem),
-                        }
-                    },
-                    Some(Ready::Watch(scope))=>{
-                        let index=scope.slot();
-                        if watches[index].is_some() {error(request.id,"rate_limited")} else {
-                            match ActiveWatch::register(state,&admission,scope) {
-                                Ok((watch,snapshot))=>{
-                                    let body=json!({"watchId":watch.encode_id(),"sequence":0,"snapshot":snapshot});
-                                    registered=Some((index,watch));
-                                    serde_json::to_string(&Reply::Result{id:request.id,body}).expect("bounded snapshot")
-                                },
-                                Err(Problem::NotFound)=>error(request.id,"not_found"),
-                                Err(Problem::RateLimited)=>error(request.id,"rate_limited"),
-                                Err(Problem::Unavailable)=>error(request.id,"unavailable"),
-                                Err(Problem::CapabilityUnsupported)=>error(request.id,"capability_unsupported"),
-                                Err(_)=>break,
+                if !base.finish(&mut ws, request.id, request.deadline, ready).await {break;}
+            }
+            index=watch_changed(&base.watches)=>{
+                if !base.watch_event(&mut ws, index).await {break;}
+            }
+        }
+    }
+}
+
+/// The base operations of one connection, and what they keep. Both loops use it.
+/// `false` ends the connection.
+struct Base<'a> {
+    state: &'a State,
+    admission: &'a Admission<'a>,
+    locators: ws_library::Locators,
+    watches: [Option<ActiveWatch>; 2],
+    idle: IdleLimit,
+}
+
+impl<'a> Base<'a> {
+    fn new(state: &'a State, admission: &'a Admission<'a>, idle: Duration) -> Self {
+        Self {
+            state,
+            admission,
+            locators: ws_library::Locators::default(),
+            watches: [None, None],
+            idle: IdleLimit::new(Instant::now(), idle),
+        }
+    }
+
+    fn idle_deadline(&mut self) -> Option<Instant> {
+        let watching = self.watches.iter().any(Option::is_some);
+        self.idle.deadline(watching, Instant::now())
+    }
+
+    fn watch_deadline(&self) -> Option<Instant> {
+        self.watches.iter().flatten().filter_map(|w| w.due).min()
+    }
+
+    async fn end_late_watches<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        ws: &mut WebSocketStream<Timed<'_, S>>,
+    ) -> bool {
+        let now = Instant::now();
+        for slot in &mut self.watches {
+            let late = |watch: &mut ActiveWatch| watch.due.is_some_and(|due| due <= now);
+            if let Some(watch) = slot.take_if(late) {
+                let message = watch.end("resync_required");
+                if !send(ws, self.state, self.admission, message, now + SEND_TIME).await {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn start(&self, new: Request, now: Instant) -> Pending<'a> {
+        let (state, admission) = (self.state, self.admission);
+        let locator = match &new.operation {
+            Ok(AppOperation::Detail(id) | AppOperation::Library(Browse::Children(id, _))) => {
+                self.locators.get(id, now)
+            }
+            _ => None,
+        };
+        let mut new = new;
+        if let Some((_, expires)) = &locator {
+            new.deadline = new.deadline.min(*expires);
+        }
+        // The provider proof and successful write/flush share
+        // this absolute deadline; dispatch cannot restart it.
+        if matches!(&new.operation, Ok(AppOperation::Detail(_)))
+            || (matches!(
+                &new.operation,
+                Ok(AppOperation::Library(Browse::Children(_, _)))
+            ) && locator.as_ref().is_some_and(|(loc, _)| loc.is_podcast()))
+        {
+            new.deadline = detail_deadline(new.deadline, now);
+        }
+        Pending {
+            id: new.id,
+            deadline: new.deadline,
+            work: Box::pin(execute(state, admission, new, locator)),
+        }
+    }
+
+    async fn acknowledge<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        ws: &mut WebSocketStream<Timed<'_, S>>,
+        id: [u8; 16],
+        sequence: u32,
+        now: Instant,
+    ) -> bool {
+        let named = |slot: &&mut Option<ActiveWatch>| slot.as_ref().is_some_and(|w| w.id == id);
+        let Some(slot) = self.watches.iter_mut().find(named) else {
+            return true;
+        };
+        let watch = slot.as_mut().expect("matched live watch");
+        if sequence > watch.sequence {
+            let message = watch.end("resync_required");
+            *slot = None;
+            return send(ws, self.state, self.admission, message, now + SEND_TIME).await;
+        }
+        if sequence == watch.sequence {
+            watch.due = None;
+        }
+        true
+    }
+
+    fn close_watch(&mut self, id: [u8; 16]) {
+        for slot in &mut self.watches {
+            drop(slot.take_if(|watch| watch.id == id));
+        }
+    }
+
+    /// `ready` is what `execute` gave for this request.
+    async fn finish<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        ws: &mut WebSocketStream<Timed<'_, S>>,
+        id: u32,
+        deadline: Instant,
+        ready: Option<Ready>,
+    ) -> bool {
+        let (state, admission) = (self.state, self.admission);
+        if admission.check(state).is_err() {
+            return false;
+        }
+        let now = Instant::now();
+        let mut registered = None;
+        let result = if now >= deadline {
+            error(id, "deadline_exceeded")
+        } else {
+            match ready {
+                None => return false,
+                Some(Ready::Reply(reply)) => reply,
+                Some(Ready::LocalWave(metadata)) => {
+                    let body = serde_json::to_value(metadata).expect("fixed WAV metadata");
+                    let reply = serde_json::to_string(&Reply::Result { id: id, body })
+                        .expect("bounded WAV metadata");
+                    ws.get_mut().local_wave_fence = true;
+                    if !send(
+                        ws,
+                        state,
+                        admission,
+                        reply,
+                        release_deadline(deadline, Instant::now()),
+                    )
+                    .await
+                    {
+                        return false;
+                    }
+                    ws.get_mut().local_wave_fence = false;
+                    return true;
+                }
+                Some(Ready::Library(reply, staged, account)) => {
+                    // Staged locators are not searchable while the result is
+                    // flushing. A failed release closes the connection.
+                    ws.get_mut().library_fence = Some(account);
+                    if !send(
+                        ws,
+                        state,
+                        admission,
+                        reply,
+                        release_deadline(deadline, Instant::now()),
+                    )
+                    .await
+                    {
+                        return false;
+                    }
+                    ws.get_mut().library_fence = None;
+                    if admission
+                        .authorized(state, |user| library::check_account(state, user, account))
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    self.locators.publish(staged, Instant::now());
+                    return true;
+                }
+                Some(Ready::Command(body)) => {
+                    match admission.authorized(state, |user| {
+                        super::sessions::app_command(
+                            state,
+                            user,
+                            admission.controller,
+                            admission.connection_id,
+                            deadline.into_std(),
+                            body,
+                        )
+                    }) {
+                        Ok(receipt) => {
+                            let result = serde_json::to_string(&Reply::Result {
+                                id: id,
+                                body: receipt.body,
+                            })
+                            .expect("bounded receipt");
+                            ws.get_mut().command_fence = Some(receipt.fence);
+                            // Commit already won. Never emit a timeout or rejection now.
+                            if !send(
+                                ws,
+                                state,
+                                admission,
+                                result,
+                                deadline.min(Instant::now() + SEND_TIME),
+                            )
+                            .await
+                            {
+                                return false;
                             }
+                            ws.get_mut().command_fence = None;
+                            return true;
+                        }
+                        Err(Problem::Unauthenticated) => return false,
+                        Err(problem) => command_rejection(id, problem),
+                    }
+                }
+                Some(Ready::Watch(scope)) => {
+                    let index = scope.slot();
+                    if self.watches[index].is_some() {
+                        error(id, "rate_limited")
+                    } else {
+                        match ActiveWatch::register(state, admission, scope) {
+                            Ok((watch, snapshot)) => {
+                                let body = json!({"watchId":watch.encode_id(),"sequence":0,"snapshot":snapshot});
+                                registered = Some((index, watch));
+                                serde_json::to_string(&Reply::Result { id: id, body })
+                                    .expect("bounded snapshot")
+                            }
+                            Err(Problem::NotFound) => error(id, "not_found"),
+                            Err(Problem::RateLimited) => error(id, "rate_limited"),
+                            Err(Problem::Unavailable) => error(id, "unavailable"),
+                            Err(Problem::CapabilityUnsupported) => {
+                                error(id, "capability_unsupported")
+                            }
+                            Err(_) => return false,
                         }
                     }
                 }
-                };
-                let now=Instant::now();
-                if now>=request.deadline {
-                    if !send(&mut ws,state,&admission,error(request.id,"deadline_exceeded"),now+SEND_TIME).await {break;}
-                } else if let Some((index,mut watch))=registered {
-                    ws.get_mut().watch_fence=Some(watch.subscription.release_fence());
-                    if !send(&mut ws,state,&admission,result,request.deadline.min(now+SEND_TIME)).await {break;}
-                    ws.get_mut().watch_fence=None;
-                    watch.last_release=Instant::now();
-                    watch.due=Some(watch.last_release+ACK_TIME);
-                    watches[index]=Some(watch);
-                } else if !send(&mut ws,state,&admission,result,request.deadline.min(now+SEND_TIME)).await {break;}
             }
-            index=watch_changed(&watches)=>{
-                let watch=watches[index].as_mut().expect("changed watch");
-                let snapshot=admission.authorized(state, |user| watch.subscription.capture(state,user,admission.controller));
-                let snapshot=match snapshot {
-                    Ok(snapshot)=>snapshot,
-                    Err(Problem::NotFound)=>{
-                        let message=watch.end("not_found");
-                        watches[index]=None;
-                        if !send(&mut ws,state,&admission,message,Instant::now()+SEND_TIME).await {break;}
-                        continue;
-                    },
-                    Err(_)=>break,
-                };
-                let digest=snapshot_digest(&snapshot);
-                if digest==watch.digest {continue;}
-                let Some(sequence)=watch.sequence.checked_add(1) else {
-                    let message=watch.end("resync_required");
-                    watches[index]=None;
-                    if !send(&mut ws,state,&admission,message,Instant::now()+SEND_TIME).await {break;}
-                    continue;
-                };
-                let message=json!({"type":"watchEvent","watchId":watch.encode_id(),"sequence":sequence,"snapshot":snapshot}).to_string();
-                ws.get_mut().watch_fence=Some(watch.subscription.release_fence());
-                if !send(&mut ws,state,&admission,message,Instant::now()+SEND_TIME).await {break;}
-                ws.get_mut().watch_fence=None;
-                watch.sequence=sequence;
-                watch.digest=digest;
-                watch.last_release=Instant::now();
-                watch.due=Some(watch.last_release+ACK_TIME);
+        };
+        let now = Instant::now();
+        if now >= deadline {
+            if !send(
+                ws,
+                state,
+                admission,
+                error(id, "deadline_exceeded"),
+                now + SEND_TIME,
+            )
+            .await
+            {
+                return false;
             }
+        } else if let Some((index, mut watch)) = registered {
+            ws.get_mut().watch_fence = Some(watch.subscription.release_fence());
+            if !send(ws, state, admission, result, deadline.min(now + SEND_TIME)).await {
+                return false;
+            }
+            ws.get_mut().watch_fence = None;
+            watch.last_release = Instant::now();
+            watch.due = Some(watch.last_release + ACK_TIME);
+            self.watches[index] = Some(watch);
+        } else if !send(ws, state, admission, result, deadline.min(now + SEND_TIME)).await {
+            return false;
         }
+        true
+    }
+
+    async fn watch_event<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        ws: &mut WebSocketStream<Timed<'_, S>>,
+        index: usize,
+    ) -> bool {
+        let (state, admission) = (self.state, self.admission);
+        let watch = self.watches[index].as_mut().expect("changed watch");
+        let snapshot = admission.authorized(state, |user| {
+            watch
+                .subscription
+                .capture(state, user, admission.controller)
+        });
+        let snapshot = match snapshot {
+            Ok(snapshot) => snapshot,
+            Err(Problem::NotFound) => {
+                let message = watch.end("not_found");
+                self.watches[index] = None;
+                if !send(ws, state, admission, message, Instant::now() + SEND_TIME).await {
+                    return false;
+                }
+                return true;
+            }
+            Err(_) => return false,
+        };
+        let digest = snapshot_digest(&snapshot);
+        if digest == watch.digest {
+            return true;
+        }
+        let Some(sequence) = watch.sequence.checked_add(1) else {
+            let message = watch.end("resync_required");
+            self.watches[index] = None;
+            if !send(ws, state, admission, message, Instant::now() + SEND_TIME).await {
+                return false;
+            }
+            return true;
+        };
+        let message=json!({"type":"watchEvent","watchId":watch.encode_id(),"sequence":sequence,"snapshot":snapshot}).to_string();
+        ws.get_mut().watch_fence = Some(watch.subscription.release_fence());
+        if !send(ws, state, admission, message, Instant::now() + SEND_TIME).await {
+            return false;
+        }
+        ws.get_mut().watch_fence = None;
+        watch.sequence = sequence;
+        watch.digest = digest;
+        watch.last_release = Instant::now();
+        watch.due = Some(watch.last_release + ACK_TIME);
+        true
     }
 }
 
