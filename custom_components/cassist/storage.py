@@ -197,6 +197,12 @@ class PairingFile:
             return True
 
         await self._change(change)
+        self._close_flow_of(current)
+
+    def _close_flow_of(self, handle: str | None) -> None:
+        """The flow that saved this token has ended: an entry has used it."""
+        for attempt in [one for one, held in self._open.items() if held is not None and held == handle]:
+            del self._open[attempt]
 
     async def remove(self, handle: str, remaining: set[str] | None) -> None:
         """Delete the token of a removed entry and all that is unused without it.
@@ -220,6 +226,8 @@ class PairingFile:
             )
             return bool(ended or gone or rest)
 
+        # Also if the file cannot be read, or recover() would wait for the flow.
+        self._close_flow_of(handle)
         await self._change_knowing_entries(change)
 
     async def delete(self, handle: str) -> None:
