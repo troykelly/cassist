@@ -189,6 +189,10 @@ conversion, such as an alias for a raw device, cannot be detected.
 `player_busy` or `timed_out` means the outcome is unknown: check `status` before
 trying again.
 
+At most four commands wait while the player is busy with another. Further ones are
+refused with `player_busy` too, except `stop`: it is always taken, after what is
+already waiting.
+
 `library_busy` means four `list` or `play` requests are already waiting for
 storage. The other commands still work.
 

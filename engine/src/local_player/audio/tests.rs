@@ -10,7 +10,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
-        Arc,
+        mpsc, Arc,
     },
     time::{Duration, Instant},
 };
@@ -25,8 +25,12 @@ use nix::{
 };
 
 use super::{
-    board::Changes, length, linux::Timing, process::decoder_command, Config, Error, Folder, Format,
-    Opener, Player, State, Status, Track,
+    board::Changes,
+    handover::{Command as Order, Completion, Refusal},
+    length,
+    linux::Timing,
+    process::decoder_command,
+    Config, Error, Folder, Format, Opener, Player, State, Status, Track,
 };
 
 /// Only reached by a broken build; no test passes by waiting this long.
@@ -472,6 +476,90 @@ fn describe(player: &Player) -> String {
         status.skipped,
         status.last_skipped
     )
+}
+
+/// Most tests give a command and wait until it is finished.
+impl Player {
+    fn order(&self, command: Order) -> Result<Completion, Refusal> {
+        self.hand_over(command).map_err(|refused| refused.refusal)
+    }
+
+    fn wait(&self, command: Order) -> Result<(), Error> {
+        let mut completion = self.order(command)?;
+        finish(&mut completion).unwrap_or(Err(Error::Unavailable))
+    }
+
+    fn play(&self, track: Track) -> Result<(), Error> {
+        self.wait(Order::Play(track))
+    }
+
+    fn play_folder(&self, folder: Folder) -> Result<(), Error> {
+        self.wait(Order::PlayFolder(folder))
+    }
+
+    fn next(&self) -> Result<(), Error> {
+        self.wait(Order::Next)
+    }
+
+    fn previous(&self) -> Result<(), Error> {
+        self.wait(Order::Previous)
+    }
+
+    fn pause(&self) -> Result<(), Error> {
+        self.wait(Order::Pause)
+    }
+
+    fn resume(&self) -> Result<(), Error> {
+        self.wait(Order::Resume)
+    }
+
+    fn stop(&self) -> Result<(), Error> {
+        self.wait(Order::Stop)
+    }
+
+    fn seek(&self, position_ms: u64) -> Result<(), Error> {
+        self.wait(seek_to(position_ms))
+    }
+
+    fn seek_instance(&self, position_ms: u64, instance: u64) -> Result<(), Error> {
+        self.wait(Order::Seek {
+            position_ms,
+            instance: Some(instance),
+        })
+    }
+
+    /// Keeps the owner thread from doing anything until the result is dropped.
+    fn hold(&self) -> mpsc::Sender<()> {
+        let (running, is_running) = mpsc::channel();
+        let (held, release) = mpsc::channel();
+        self.order(Order::Hold { running, release }).unwrap();
+        is_running.recv_timeout(HANG).unwrap();
+        held
+    }
+}
+
+fn seek_to(position_ms: u64) -> Order {
+    Order::Seek {
+        position_ms,
+        instance: None,
+    }
+}
+
+fn finish_within(
+    completion: &mut Completion,
+    limit: Duration,
+) -> Option<Option<Result<(), Error>>> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async { tokio::time::timeout(limit, completion.finished()).await })
+        .ok()
+}
+
+/// `None` if the owner thread ended first.
+fn finish(completion: &mut Completion) -> Option<Result<(), Error>> {
+    finish_within(completion, HANG).expect("no answer")
 }
 
 /// Whether a wait ends at once. This uses up any earlier wake-up.
@@ -1805,6 +1893,107 @@ fn a_watcher_is_woken_for_changes_but_not_for_the_position() {
     assert_eq!(player.status().seeks, 3);
     player.play(rig.track(1_000)).unwrap();
     assert_eq!(player.status().seeks, 3);
+}
+
+#[test]
+fn a_late_answer_still_arrives_and_nothing_else_waits_for_it() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(480_000)).unwrap();
+    speaker.expect(0..5_000);
+    let held = player.hold();
+    let mut pause = player.order(Order::Pause).unwrap();
+    // Nobody waits for this one, but it runs all the same.
+    drop(player.order(seek_to(2_000)).unwrap());
+    // Given up on once, as after a time limit, and then waited for again.
+    assert_eq!(finish_within(&mut pause, Duration::from_millis(50)), None);
+    // The status can be read and commands handed over meanwhile.
+    assert_eq!(player.status().state, State::Playing);
+    let mut seek = player.order(seek_to(3_000)).unwrap();
+    drop(held);
+    assert_eq!(finish(&mut seek), Some(Ok(())));
+    let status = player.status();
+    assert_eq!((status.state, status.seeks), (State::Paused, 2));
+    assert_eq!(status.rendered_position_ms, 3_000);
+    // The answer to the earlier one was not lost.
+    assert_eq!(finish(&mut pause), Some(Ok(())));
+    player.stop().unwrap();
+    rig.assert_no_children();
+}
+
+#[test]
+fn a_refused_command_never_runs() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(480_000)).unwrap();
+    speaker.expect(0..5_000);
+    let held = player.hold();
+    let mut last = None;
+    for _ in 0..4 {
+        last = Some(player.order(seek_to(2_000)).unwrap());
+    }
+    assert_eq!(player.order(seek_to(9_000)).err(), Some(Refusal::Full));
+    assert_eq!(player.order(Order::Pause).err(), Some(Refusal::Full));
+    drop(held);
+    assert_eq!(finish(&mut last.unwrap()), Some(Ok(())));
+    let status = player.status();
+    assert_eq!((status.state, status.seeks), (State::Playing, 4));
+    // With the queue full again, two stops are still taken, and run once.
+    let held = player.hold();
+    for _ in 0..4 {
+        player.order(Order::Pause).unwrap();
+    }
+    let mut stops = [Order::Stop, Order::Stop].map(|stop| player.order(stop).unwrap());
+    drop(held);
+    for stop in &mut stops {
+        assert_eq!(finish(stop), Some(Ok(())));
+    }
+    assert_eq!(player.status().state, State::Stopped);
+    rig.assert_no_children();
+}
+
+/// The owner thread ends in three ways, and no wait outlives it.
+#[test]
+fn the_end_of_the_owner_ends_every_wait() {
+    for way in ["panic", "broken lock", "drop"] {
+        let rig = Rig::new();
+        let player = rig.player(STEADY);
+        let mut speaker = Speaker::open(&rig);
+        player.play(rig.track(480_000)).unwrap();
+        speaker.expect(0..5_000);
+        let held = player.hold();
+        if way == "panic" {
+            player.order(Order::Panic).unwrap();
+        }
+        let mut waiting = [Order::Pause, Order::Stop].map(|order| player.order(order).unwrap());
+        if way == "drop" {
+            let ending = std::thread::spawn(move || drop(player));
+            // Even before the owner is free again.
+            for completion in &mut waiting {
+                assert_eq!(finish(completion), None);
+            }
+            drop(held);
+            ending.join().unwrap();
+        } else {
+            if way == "broken lock" {
+                player.poison_handover();
+                let refused = player.order(Order::Pause).err();
+                assert_eq!(refused, Some(Refusal::Unavailable));
+            }
+            drop(held);
+            for completion in &mut waiting {
+                assert_eq!(finish(completion), None, "{way}");
+            }
+            let status = player.status();
+            assert_eq!(status.state, State::Failed, "{way}");
+            assert_eq!(status.error, Some("internal"), "{way}");
+            let refused = player.order(Order::Stop).err();
+            assert_eq!(refused, Some(Refusal::Unavailable), "{way}");
+        }
+        rig.assert_no_children();
+    }
 }
 
 /// Noticed as one, they leave everything as it was except for the count.

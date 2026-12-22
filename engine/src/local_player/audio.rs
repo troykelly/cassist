@@ -10,6 +10,7 @@ use std::{fs::File, path::PathBuf, sync::Arc};
 
 mod anchor;
 mod board;
+mod handover;
 mod length;
 mod linux;
 mod process;
@@ -107,6 +108,7 @@ pub(super) struct QueueStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Error {
     Unavailable,
+    ShuttingDown,
     Busy,
     NotActive,
     /// The playback that a command was meant for is over.
@@ -128,6 +130,7 @@ impl Error {
     pub(super) fn category(&self) -> &'static str {
         match self {
             Self::Unavailable => "player_unavailable",
+            Self::ShuttingDown => "shutting_down",
             Self::Busy => "player_busy",
             Self::NotActive => "not_active",
             Self::TrackChanged => "track_changed",
@@ -143,4 +146,5 @@ impl Error {
     }
 }
 
+pub(super) use handover::Command;
 pub(super) use linux::Player;

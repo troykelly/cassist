@@ -6,7 +6,7 @@ use std::{
     io::{self, Read},
     num::{NonZeroU32, NonZeroUsize},
     sync::{
-        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
+        mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
         Arc,
     },
     thread::{self, JoinHandle},
@@ -24,6 +24,7 @@ use nix::{
 use super::{
     anchor::Anchor,
     board::{Board, Changes, View},
+    handover::{Command, Completion, Handover, Place, Refused, Taken},
     length,
     process::{Decoder, Output, DECODER_TOKEN, OUTPUT_TOKEN},
     queue::Queue,
@@ -48,7 +49,8 @@ const REFILL_BYTES: usize = 16 * 1024;
 /// Blocks written before looking at commands again.
 const BLOCKS_PER_TURN: usize = 8;
 
-const COMMAND_LIMIT: Duration = Duration::from_secs(4);
+/// Wait for the owner thread to end when the player is dropped.
+const END_LIMIT: Duration = Duration::from_secs(4);
 const DECODER_EXIT_LIMIT: Duration = Duration::from_secs(2);
 const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 /// Rendering may run ahead of its speed limit by this much, to fill buffers.
@@ -126,30 +128,9 @@ impl Timing {
     }
 }
 
-enum Request {
-    Play(Track),
-    PlayFolder(Folder),
-    Next,
-    Previous,
-    Pause,
-    Resume,
-    Stop,
-    Seek {
-        position_ms: u64,
-        /// Refuse unless this is still the current playback.
-        instance: Option<u64>,
-    },
-}
-
-struct Command {
-    request: Request,
-    reply: SyncSender<Result<(), Error>>,
-}
-
 /// Handle to the owner thread. Dropping it stops playback and reaps children.
 pub(in crate::local_player) struct Player {
-    commands: Option<SyncSender<Command>>,
-    wake: Arc<EventFd>,
+    handover: Arc<Handover>,
     board: Arc<Board>,
     finished: Receiver<()>,
     owner: Option<JoinHandle<()>>,
@@ -178,7 +159,7 @@ impl Player {
         let wake = Arc::new(wake);
         let board = Arc::new(Board::new());
         let now = Instant::now();
-        let (commands, receiver) = mpsc::sync_channel(4);
+        let handover = Arc::new(Handover::new(Arc::clone(&wake)));
         let (finish, finished) = mpsc::sync_channel::<()>(0);
         let owner = Owner {
             session: Session::new(limits(), 0).map_err(|_| Error::Internal)?,
@@ -186,8 +167,8 @@ impl Player {
             timing,
             paced: now.checked_sub(BURST).unwrap_or(now),
             epoll: Arc::new(epoll),
-            wake: Arc::clone(&wake),
-            commands: receiver,
+            wake,
+            handover: Arc::clone(&handover),
             board: Arc::clone(&board),
             instances: 0,
             anchor: Anchor { at: now, frame: 0 },
@@ -212,65 +193,24 @@ impl Player {
             })
             .map_err(|_| Error::Unavailable)?;
         Ok(Self {
-            commands: Some(commands),
-            wake,
+            handover,
             board,
             finished,
             owner: Some(owner),
         })
     }
 
-    /// Accepts a track. Later tool, file or device trouble is in `status`.
-    pub(in crate::local_player) fn play(&self, track: Track) -> Result<(), Error> {
-        self.request(Request::Play(track))
-    }
-
-    /// Accepts the tracks of a folder, to be opened one at a time.
-    pub(in crate::local_player) fn play_folder(&self, folder: Folder) -> Result<(), Error> {
-        self.request(Request::PlayFolder(folder))
-    }
-
-    /// After the last track, or after a single one, this ends playback.
-    pub(in crate::local_player) fn next(&self) -> Result<(), Error> {
-        self.request(Request::Next)
-    }
-
-    /// Restarts a track that is more than three seconds in, or is the first.
-    pub(in crate::local_player) fn previous(&self) -> Result<(), Error> {
-        self.request(Request::Previous)
-    }
-
-    pub(in crate::local_player) fn pause(&self) -> Result<(), Error> {
-        self.request(Request::Pause)
-    }
-
-    pub(in crate::local_player) fn resume(&self) -> Result<(), Error> {
-        self.request(Request::Resume)
-    }
-
-    pub(in crate::local_player) fn stop(&self) -> Result<(), Error> {
-        self.request(Request::Stop)
-    }
-
-    pub(in crate::local_player) fn seek(&self, position_ms: u64) -> Result<(), Error> {
-        self.request(Request::Seek {
-            position_ms,
-            instance: None,
-        })
-    }
-
-    /// Refused with `TrackChanged` if another playback has begun since the
-    /// status with this instance was read.
-    #[cfg_attr(not(test), allow(dead_code, reason = "for later remote control"))]
-    pub(in crate::local_player) fn seek_instance(
+    /// Never waits: the command is taken in this step, or not at all.
+    pub(in crate::local_player) fn hand_over(
         &self,
-        position_ms: u64,
-        instance: u64,
-    ) -> Result<(), Error> {
-        self.request(Request::Seek {
-            position_ms,
-            instance: Some(instance),
-        })
+        command: Command,
+    ) -> Result<Completion, Refused> {
+        self.handover.hand_over(command)
+    }
+
+    #[cfg(test)]
+    pub(super) fn poison_handover(&self) {
+        self.handover.poison();
     }
 
     /// Subscribe before reading the status that the first wait starts from.
@@ -282,37 +222,17 @@ impl Player {
     pub(in crate::local_player) fn status(&self) -> Status {
         self.board.status(FRAMES_PER_MS)
     }
-
-    /// `Busy` after the time limit means the outcome is unknown.
-    fn request(&self, request: Request) -> Result<(), Error> {
-        let commands = self.commands.as_ref().ok_or(Error::Unavailable)?;
-        let (reply, answer) = mpsc::sync_channel(1);
-        commands
-            .try_send(Command { request, reply })
-            .map_err(|error| match error {
-                TrySendError::Full(_) => Error::Busy,
-                TrySendError::Disconnected(_) => Error::Unavailable,
-            })?;
-        self.wake();
-        answer
-            .recv_timeout(COMMAND_LIMIT)
-            .map_err(|error| match error {
-                RecvTimeoutError::Timeout => Error::Busy,
-                RecvTimeoutError::Disconnected => Error::Unavailable,
-            })?
-    }
-
-    fn wake(&self) {
-        // A full counter is already readable.
-        let _ = self.wake.write(1);
-    }
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
-        self.commands = None;
-        self.wake();
-        if self.finished.recv_timeout(COMMAND_LIMIT) == Err(RecvTimeoutError::Disconnected) {
+        let dropped = self.handover.close();
+        if !dropped.is_empty() {
+            let _ = thread::Builder::new()
+                .name("local-player-drop".into())
+                .spawn(move || drop(dropped));
+        }
+        if self.finished.recv_timeout(END_LIMIT) == Err(RecvTimeoutError::Disconnected) {
             if let Some(owner) = self.owner.take() {
                 let _ = owner.join();
             }
@@ -525,7 +445,7 @@ struct Owner {
     paced: Instant,
     epoll: Arc<Epoll>,
     wake: Arc<EventFd>,
-    commands: Receiver<Command>,
+    handover: Arc<Handover>,
     board: Arc<Board>,
     /// Playbacks begun so far; the number of the latest one.
     instances: u64,
@@ -559,6 +479,9 @@ impl Drop for Owner {
                 shown.view.error = Some(Error::Internal);
             });
         }
+        // Last, so that those who wait for a command behind this one find the
+        // final status.
+        drop(self.handover.close());
     }
 }
 
@@ -595,13 +518,17 @@ impl Owner {
                 // A thread that reads lengths may have ended.
                 self.measure();
                 loop {
-                    match self.commands.try_recv() {
-                        Ok(command) => {
-                            let result = self.handle(command.request);
-                            let _ = command.reply.try_send(result);
+                    match self.handover.take() {
+                        Taken::Next(Place { command, answer }) => {
+                            let result = self.handle(command);
+                            answer.send_replace(Some(result));
                         }
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => return,
+                        Taken::Nothing => break,
+                        Taken::Closed => return,
+                        Taken::Broken => {
+                            self.fail(Error::Internal);
+                            return;
+                        }
                     }
                 }
             }
@@ -616,28 +543,36 @@ impl Owner {
         }
     }
 
-    fn handle(&mut self, request: Request) -> Result<(), Error> {
-        match request {
-            Request::Play(track) => {
+    fn handle(&mut self, command: Command) -> Result<(), Error> {
+        match command {
+            Command::Play(track) => {
                 self.play(track);
                 Ok(())
             }
-            Request::PlayFolder(folder) => {
+            Command::PlayFolder(folder) => {
                 self.play_folder(folder);
                 Ok(())
             }
-            Request::Next => self.next(),
-            Request::Previous => self.previous(),
-            Request::Pause => self.set_paused(true),
-            Request::Resume => self.set_paused(false),
-            Request::Stop => {
+            Command::Next => self.next(),
+            Command::Previous => self.previous(),
+            Command::Pause => self.set_paused(true),
+            Command::Resume => self.set_paused(false),
+            Command::Stop => {
                 self.stop();
                 Ok(())
             }
-            Request::Seek {
+            Command::Seek {
                 position_ms,
                 instance,
             } => self.seek(position_ms, instance),
+            #[cfg(test)]
+            Command::Hold { running, release } => {
+                let _ = running.send(());
+                let _ = release.recv();
+                Ok(())
+            }
+            #[cfg(test)]
+            Command::Panic => panic!("ends the owner on purpose"),
         }
     }
 
