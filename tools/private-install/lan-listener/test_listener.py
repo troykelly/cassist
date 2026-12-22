@@ -40,6 +40,10 @@ CARD = Path('/dev/snd').is_dir()
 SOUND = 'direct' if CARD else 'pulse'
 SEEN = {private_install.RUNTIME, *private_install.SOUND[SOUND][1]}  # What the service may see in the runtime folder.
 
+# The service runs both. The workflow installs them; elsewhere one that is missing gets a stand-in.
+TOOLS = {name: path if os.path.exists(path) else '/bin/true' for name, path in (
+    ('ffmpeg', '/usr/bin/ffmpeg'), ('aplay', '/usr/bin/aplay'))}
+
 
 def without(name, *words):
     """Drop-in lines that take away the installer's lines of this name that contain one of the words."""
@@ -60,7 +64,7 @@ def installer_check():
     with tempfile.TemporaryDirectory(dir=Path.home()) as folder:
         library = Path(folder, 'music')
         library.mkdir()
-        entry = {'library': str(library), 'mount': '', 'sound': SOUND, 'ffmpeg': '/bin/true', 'aplay': '/bin/true'}
+        entry = {'library': str(library), 'mount': '', 'sound': SOUND, **TOOLS}
         environment = {**os.environ, 'XDG_DATA_HOME': f'{folder}/data'}
         installer = Installer(Path(__file__).resolve().parents[3], environment)
         installer.root.mkdir(parents=True)  # As in a real install. The check says nothing about a missing one.
@@ -166,9 +170,7 @@ class Listener(unittest.TestCase):
                 '[Unit]', f'PartOf={NAME}.service' if part_of else '',
                 '[Socket]', f'ListenStream={address}:{self.port}', 'FreeBind=yes', 'Accept=no', 'Backlog=32',
                 'FileDescriptorName=cassist-lan', '')))
-        ffmpeg = '/usr/bin/ffmpeg' if os.path.exists('/usr/bin/ffmpeg') else '/bin/true'
-        entry = {'library': library or str(self.library), 'mount': '', 'device': 'default', 'sound': sound,
-                 'ffmpeg': ffmpeg, 'aplay': '/bin/true'}
+        entry = {'library': library or str(self.library), 'mount': '', 'device': 'default', 'sound': sound, **TOOLS}
         binary = Path(self.install.name, 'current', private_install.BINARY)
         binary.parent.mkdir(exist_ok=True)
         words = ('/usr/bin/python3', '-B', str(PAYLOAD), str(self.report_path), json.dumps(self.given))
@@ -404,4 +406,9 @@ if __name__ == '__main__':
     print(subprocess.run(['systemctl', '--version'], capture_output=True, text=True).stdout.splitlines()[0])
     if systemctl('is-system-running', '--wait', check=False) not in ('running', 'degraded'):
         sys.exit('No systemd user manager. This is a failure, not a skip.')
+    if 'Listener' in sys.argv:
+        note('notice', f'Tested with the sound variant {SOUND!r}. No sound is played.')
+        for tool, path in TOOLS.items():
+            if path == '/bin/true':
+                note('warning', f'NOT TESTED: {tool} in the protected service. It is not installed here.')
     unittest.main(verbosity=2)
