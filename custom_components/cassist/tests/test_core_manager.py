@@ -325,9 +325,11 @@ class CoreManagerTest(unittest.TestCase):
             response.clear()
             previous_dials = dial.await_count
             reauth.reset_mock()
-            with patch.object(store, "load", side_effect=RuntimeError("synthetic custody failure")):
-                with lifecycle.explicit_entry_verification(hass, entry, HANDLE, store):
-                    self.assertFalse(await manager.async_reload(entry.entry_id))
+            with (
+                patch.object(store, "load", side_effect=RuntimeError("synthetic custody failure")),
+                lifecycle.explicit_entry_verification(hass, entry, HANDLE, store),
+            ):
+                self.assertFalse(await manager.async_reload(entry.entry_id))
             await self.assert_inert(hass, entry, VERIFICATION_FAILED)
             reauth.assert_not_called()
             self.assertEqual(dial.await_count, previous_dials)
