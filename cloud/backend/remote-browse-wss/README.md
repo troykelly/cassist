@@ -183,6 +183,40 @@ are established.
 
 The server uses `ctx.acceptWebSocket` for both legs, no outbound sockets, durable socket records, timers, alarms, heartbeats, polling, or autonomous reconnect/replay. Idle reinitialization rebuilds bounded socket indexes from role tags and socket attachments only on an event. The constructor performs no lookup. Versioned attachments carry routing hints, expiry and replay fences only (app ID high-water, private engine ticket high-water represented by its next value, and an app pending marker); do not store credentials, codec payloads, cursor, or pending request/result correlation. Idle eviction preserves completed sessions without reconnect. Unexpected eviction with lost in-flight work closes the affected app sockets and never reissues a read. Existing unrelated idle sockets can continue only under fresh authority. Engine disconnect fences all app sockets. App in-flight cap is one, further bounded by registration/controller caps. Cancel, timeout and socket loss detach local correlation without replay. No timer is scheduled for late messages; expiry is checked on meaningful events, so clients enforce their own deadline even when no terminal event is possible. Engine operations must obey bounded forwarded deadlines and cancellation by detachment; no long-lived background work.
 
+An app attachment additionally pins the exact engine lease alias (at most 96
+ASCII bytes, plus 17 bytes of JSON key and framing). Legacy app attachments
+without that field fail closed on recovery; no alias is inferred from the
+current engine. A late close/error for an old native socket cannot retire its
+replacement, even when route, instance and generation match. On a valid
+capability dispatch, the checked encoder produces only a bounded canonical
+ASCII string; a native send exception is therefore ambiguous transport
+delivery, never a client-format error or grounds to retry. A successful
+return only submits bytes; if the engine is no longer open immediately after
+it, retire without replay or claiming delivery. A non-open native engine at
+authorized admission/release also retires that exact leg. Clear its
+runtime attachment before close and detach all bound pending reads and apps.
+An app response send failure is app-local. No new SQL on the successful path;
+only constant-time ready-state and lease checks. If runtime retirement metadata
+cannot be written, or recovery finds multiple valid incumbent sockets, the
+same owner persists one typed retirement marker in
+the bounded use set for the exact spent engine lease. This is one conditional
+row update on failure, never a refund or grant revision. Its 17 encoded bytes
+are outside the lease grammar and it survives unchanged engine projections.
+A strictly newer engine lease removes it, and stale old callbacks cannot
+write it. Storage failure faults the live owner and still closes the leg; if
+both independent retirement fences and actual transport closure are lost,
+successful durable retirement cannot be inferred after eviction. The listed
+failure paths are fault injections, not evidence that supported Cloudflare
+runtime state and SQLite jointly fail atomically or that any single native
+operation guarantees recovery across their joint loss. Such uncertainty must
+remain an activation blocker. No heartbeat can
+prove absence or guarantee immediate detection of a silent half-open peer.
+The repository release preflight rejects `cloud-backend` while it remains
+`planned`; the native fixture is not an installed Worker or a production
+restore gate. Before wiring a production caller, require an enforceable
+restore/ingress fence (or qualify that at least one checked retirement fence
+persists before recovery for the supported runtime failure envelope).
+
 ```sh
 node --test --test-forbid-only cloud/backend/remote-browse-wss/{relay,authority,tenant}.test.mjs
 ```
