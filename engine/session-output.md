@@ -80,7 +80,7 @@ All 5,000 packets were sent and received.
 | Lateness | p50 | p99 | p99.9 | max |
 | --- | --- | --- | --- | --- |
 | Alarm | 0.315 ms | 0.379 ms | 0.457 ms | 0.900 ms |
-| Send after its window opened | 0.354 ms | not recorded | 0.589 ms | 0.992 ms |
+| Send after its window opened | 0.354 ms | 0.464 ms | 0.589 ms | 0.992 ms |
 
 Typical lateness left little room under the 0.5 ms (`1 ms - g`) condition for
 lateness not to accumulate. Rare worse wakes were absorbed. Target hardware,
