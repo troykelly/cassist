@@ -203,8 +203,8 @@ The [hosted listener check](../.github/workflows/lan-listener.yml) starts synthe
 units in the systemd user manager of three Ubuntu runners (22.04, 24.04 and 26.04).
 A small program stands in for the player. It uses the installer's own sandbox and
 checks that a socket unit can pass a TCP listener while the service cannot open a
-network socket, that the service starts without the listener, and what stopping and
-crashing do. It needs no secrets and refuses to run anywhere else.
+network socket or write to the home folder, that the service starts without the
+listener, and what stopping and crashing do. It needs no secrets and refuses to run anywhere else.
 
 Ubuntu 24.04 and later limit user namespaces through AppArmor, and the player's
 service needs one. So its first step runs the installer's own check on the unchanged

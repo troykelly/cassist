@@ -37,10 +37,15 @@ def installer_check():
         def say(self, message):
             said.append(message)
 
-    with tempfile.TemporaryDirectory(dir=Path.home()) as library:
-        entry = {'library': library, 'mount': '', 'ffmpeg': '/bin/true', 'aplay': '/bin/true'}
+    with tempfile.TemporaryDirectory(dir=Path.home()) as folder:
+        library = Path(folder, 'music')
+        library.mkdir()
+        entry = {'library': str(library), 'mount': '', 'ffmpeg': '/bin/true', 'aplay': '/bin/true'}
+        environment = {**os.environ, 'XDG_DATA_HOME': f'{folder}/data'}
+        installer = Installer(Path(__file__).resolve().parents[3], environment)
+        installer.root.mkdir(parents=True)  # As in a real install. The check says nothing about a missing one.
         try:
-            Installer(Path(__file__).resolve().parents[3]).rehearse(entry)
+            installer.rehearse(entry)
         except private_install.Refused as error:
             return str(error)
     if said:  # It could not test the service. That is no answer.
@@ -93,7 +98,7 @@ class Stock(unittest.TestCase):
         if restricted():
             self.assertIn('AppArmor on Ubuntu', refusal, 'The limit is on, but the installer did not name it.')
             self.assertIn('were not weakened', refusal)
-            self.assertRegex(refusal, r'\(exit \d+\)')
+            self.assertRegex(refusal, r'\(exit (217|226)\)', 'Not the exit of a refused user namespace.')
             note('warning', f'The player cannot be installed on this system as it is. The installer says: {refusal}')
         else:
             self.assertEqual(refusal, '')
