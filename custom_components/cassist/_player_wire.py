@@ -91,10 +91,11 @@ class WatchEnd:
 # Client to engine
 
 
-def request(request_id: int, operation: str, body: dict) -> str:
+def request(request_id: int, operation: str, body: dict, seconds: float = REQUEST_SECONDS) -> str:
+    """``seconds`` is the time that is left; the contract allows 1 to 5,000 ms."""
     return _text({
         "type": "request", "id": request_id, "op": operation,
-        "timeoutMs": REQUEST_SECONDS * 1000, "body": body,
+        "timeoutMs": min(max(1, round(seconds * 1000)), REQUEST_SECONDS * 1000), "body": body,
     })
 
 

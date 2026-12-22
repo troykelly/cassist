@@ -403,8 +403,16 @@ struct Controller {
     permission: Permission,
     acl: AccessList,
     binding_revision: u64,
-    /// Belongs in the store. True only for exactly the `local_player` right.
-    stored: bool,
+    /// Set if this belongs in the store, which needs exactly the
+    /// `local_player` right.
+    stored: Option<Stored>,
+}
+/// What only a stored controller has.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct Stored {
+    number: u32,
+    name: Box<str>,
+    paired_at: u64,
 }
 /// Everything fallible about a redemption, made before the grant is consumed.
 struct Prepared {
@@ -432,8 +440,10 @@ struct Recovery {
 /// the store saves and restores its `local_player` controllers.
 pub struct LanAuthority {
     last: ClockSample,
-    /// The highest wall time read, and when. With a store, time runs on from
-    /// here even if the wall clock is behind, so that every lifetime ends.
+    /// The accepted reading that gives the latest time once the running time
+    /// since it is added. It need not be the highest one. With a store, time
+    /// runs on from here even if the wall clock is behind, so that every
+    /// lifetime ends.
     anchor: ClockSample,
     // Deletions may leave a hint too early, never too late. Only a due hint
     // needs rebuilding; the one-shot output timer tracks its own deadlines.
@@ -449,9 +459,25 @@ pub struct LanAuthority {
     outputs: RefCell<OutputIndex>,
     /// The store that this authority belongs to, if any.
     store: Option<[u8; 16]>,
-    /// The stored content may lack a removal made here.
+    /// The stored content may differ, for whatever reason. A save is due.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     unsaved: bool,
+    /// The stored content may hold a controller that was removed here before
+    /// its expiry. An expired one does not count: it cannot be used again.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    unsaved_removal: bool,
+    /// The save that runs now is to make up for that.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    saving_removal: bool,
+    /// When the save that runs now began.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    saving_since: Option<Instant>,
+    /// Why the last save failed. A complete save clears it.
+    #[cfg(target_os = "linux")]
+    save_error: Option<StoreError>,
+    /// The number for the next stored controller. A failed save uses one up.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    next_number: u32,
     /// The wall time in the last complete save.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     saved_wall: u64,
@@ -567,6 +593,12 @@ impl LanAuthority {
             outputs: RefCell::default(),
             store: None,
             unsaved: false,
+            unsaved_removal: false,
+            saving_removal: false,
+            saving_since: None,
+            #[cfg(target_os = "linux")]
+            save_error: None,
+            next_number: 1,
             saved_wall: 0,
         })
     }
@@ -670,7 +702,7 @@ impl LanAuthority {
                     lower_expiry(&mut next_wall, controller.expires_at_unix_seconds);
                 }
             } else {
-                self.unsaved |= controller.stored;
+                self.unsaved |= controller.stored.is_some();
                 for receipt in &mut self.receipts {
                     if receipt.controller == controller.id {
                         receipt.key = None;
@@ -809,7 +841,7 @@ impl LanAuthority {
             return Err(PairingError::Unavailable);
         }
         let prepared = self.prepare(now, digest, grant, nonce)?;
-        self.commit(now, index, prepared, false)
+        self.commit(now, index, prepared, None)
     }
 
     fn pending_index(&self, digest: &Hash) -> Result<usize, PairingError> {
@@ -913,7 +945,7 @@ impl LanAuthority {
         now: ClockSample,
         index: usize,
         prepared: Prepared,
-        stored: bool,
+        stored: Option<Stored>,
     ) -> Result<PairingReceipt, PairingError> {
         self.has_room()?;
         self.is_unique(prepared.id, &prepared.verification)?;
@@ -1002,7 +1034,9 @@ impl LanAuthority {
         let before = self.controllers.len();
         self.controllers.retain(|controller| {
             let keep = controller.id != id;
-            self.unsaved |= !keep && controller.stored;
+            let removed = !keep && controller.stored.is_some();
+            self.unsaved |= removed;
+            self.unsaved_removal |= removed;
             keep
         });
         before != self.controllers.len()
@@ -1024,7 +1058,7 @@ impl LanAuthority {
             .find(|c| c.id == id)
             .ok_or(AccessError::NotFound)?;
         if c.permission != permission || c.acl != acl {
-            if c.stored || (self.store.is_some() && acl.local_player) {
+            if c.stored.is_some() || (self.store.is_some() && acl.local_player) {
                 // The change would not survive a restart. Revoke and pair again.
                 return Err(AccessError::Forbidden);
             }
@@ -1167,12 +1201,22 @@ mod durable {
 
     /// What this module needs from `Store`, so that tests can fail or pause it.
     pub(super) trait Disk: Send {
-        fn save(&mut self, records: &[Record], wall: u64) -> Result<(), persist::Error>;
+        fn save(
+            &mut self,
+            records: &[Record],
+            wall: u64,
+            next_number: u32,
+        ) -> Result<(), persist::Error>;
         fn is_directory(&self, dir: &OwnedFd) -> Result<bool, persist::Error>;
     }
     impl Disk for Store {
-        fn save(&mut self, records: &[Record], wall: u64) -> Result<(), persist::Error> {
-            Store::save(self, records, wall)
+        fn save(
+            &mut self,
+            records: &[Record],
+            wall: u64,
+            next_number: u32,
+        ) -> Result<(), persist::Error> {
+            Store::save(self, records, wall, next_number)
         }
         fn is_directory(&self, dir: &OwnedFd) -> Result<bool, persist::Error> {
             Store::is_directory(self, dir)
@@ -1185,17 +1229,20 @@ mod durable {
     ///
     /// Only `InvalidGrant` is about the request. For `NotSaved`, `ClockBehind`
     /// and `Unavailable`, answer 503, never 401: the client should try again.
-    /// Answer `Capacity` like a rate limit, with 429 and `Retry-After`. If all
-    /// 32 stored places are taken, only an expiry or a revocation helps.
+    /// Answer `Capacity` like a rate limit, with 429 and `Retry-After`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum RedeemError {
         Pairing(PairingError),
         /// Unavailable, because the new controller could not be saved.
         NotSaved(StoreError),
+        /// All 32 stored places are taken. Only an expiry or a revocation
+        /// helps. Answer it like `Capacity`.
+        NoPlace,
         /// The clock is over 23 days behind our time, so that a new pairing
         /// would last less than 7 days. Correct the clock. If it is right,
         /// reset. In 1970, after a start without a clock battery, a reset does
-        /// not help: clients refuse an expiry that is long past for them.
+        /// not help: some clients, such as Home Assistant, refuse an expiry
+        /// long past.
         ClockBehind,
     }
     impl RedeemError {
@@ -1206,6 +1253,7 @@ mod durable {
                 Self::Pairing(PairingError::Capacity) => "pairing_capacity",
                 Self::Pairing(PairingError::Unavailable) => "pairing_authority_unavailable",
                 Self::NotSaved(error) => error.category(),
+                Self::NoPlace => "pairing_no_place",
                 Self::ClockBehind => "pairing_clock_behind",
             }
         }
@@ -1232,32 +1280,82 @@ mod durable {
         pub saved: Result<(), StoreError>,
     }
 
+    /// One stored controller, for the owner's list. Holds no secret.
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct PairedController {
+        /// The short ID for the owner. It never changes, and no other controller
+        /// gets it for as long as the store keeps its content. Numbers start
+        /// again from an earlier point after a reset, if the file was deleted,
+        /// in a new or empty directory, and if an older copy was restored.
+        pub number: u32,
+        /// Given by the owner. Empty, as nothing can set it yet.
+        pub name: String,
+        pub controller_id: ControllerId,
+        /// Revokes this controller, also after a restart.
+        pub grant_id: GrantId,
+        pub permission: Permission,
+        /// The wall clock when it was paired, so wrong if that clock was.
+        pub paired_at_unix_seconds: u64,
+        pub expires_at_unix_seconds: u64,
+    }
+
+    impl fmt::Debug for PairedController {
+        /// Without the name, which can be personal.
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("PairedController")
+                .field("number", &self.number)
+                .field("name", &"[REDACTED]")
+                .field("controller_id", &self.controller_id)
+                .field("grant_id", &self.grant_id)
+                .field("permission", &self.permission)
+                .field("paired_at_unix_seconds", &self.paired_at_unix_seconds)
+                .field("expires_at_unix_seconds", &self.expires_at_unix_seconds)
+                .finish()
+        }
+    }
+
     struct Snapshot {
         records: Vec<Record>,
         wall: u64,
+        next_number: u32,
         /// `LanAuthority::unsaved` before this snapshot.
         unsaved: bool,
+        /// `LanAuthority::unsaved_removal` before this snapshot.
+        unsaved_removal: bool,
     }
 
     impl Snapshot {
         /// Only with the store lock held, or an older one could be saved last.
         fn take(authority: &mut LanAuthority) -> Result<Self, StoreError> {
+            let records = records(authority)?;
+            // From here, a removal during the save sets it again.
+            let unsaved = std::mem::take(&mut authority.unsaved);
+            let unsaved_removal = std::mem::take(&mut authority.unsaved_removal);
+            authority.saving_removal = unsaved_removal;
+            authority.saving_since = Some(Instant::now());
             Ok(Self {
-                records: records(authority)?,
+                records,
                 wall: authority.last.unix_seconds,
-                // From here, a removal during the save sets it again.
-                unsaved: std::mem::take(&mut authority.unsaved),
+                next_number: authority.next_number,
+                unsaved,
+                unsaved_removal,
             })
         }
 
         fn save(&self, disk: &mut dyn Disk) -> Result<(), persist::Error> {
-            disk.save(&self.records, self.wall)
+            disk.save(&self.records, self.wall, self.next_number)
         }
 
         fn settle(&self, authority: &mut LanAuthority, result: Result<(), persist::Error>) {
+            authority.saving_removal = false;
+            authority.saving_since = None;
+            authority.save_error = result.err().map(StoreError::from);
             match result {
                 Ok(()) => authority.saved_wall = self.wall,
-                Err(error) => authority.unsaved |= self.unsaved || !is_old(error),
+                Err(error) => {
+                    authority.unsaved |= self.unsaved || !is_old(error);
+                    authority.unsaved_removal |= self.unsaved_removal;
+                }
             }
         }
     }
@@ -1283,7 +1381,7 @@ mod durable {
     /// The stored side of one authority. Dropping it releases the directory;
     /// the authority then keeps working from memory, and saves nothing.
     ///
-    /// Every method except `instance` and `clock_behind` may block on the disk,
+    /// Every method except `instance`, `is_broken` and `clock_behind` may block on the disk,
     /// without holding the authority lock.
     /// Never call one from an async, render or output thread, or while holding
     /// the authority lock. Limit the redemptions that may wait, and keep
@@ -1327,6 +1425,7 @@ mod durable {
             let empty = Loaded {
                 records: Vec::new(),
                 wall_high_water: 0,
+                next_number: 1,
             };
             LanAuthority::start_persistent(now, store, empty)
         }
@@ -1374,7 +1473,7 @@ mod durable {
             }
 
             let mut disk = self.disk()?;
-            let (snapshot, prepared) = {
+            let (snapshot, prepared, stored) = {
                 let mut authority = self.lock_own(authority)?;
                 let now = clock()?;
                 authority.maintain(now)?;
@@ -1386,14 +1485,29 @@ mod durable {
                 if authority.clock_behind(now) {
                     return Err(RedeemError::ClockBehind);
                 }
-                if authority.controllers.iter().filter(|c| c.stored).count() >= MAX_RECORDS {
-                    return Err(PairingError::Capacity.into());
+                if authority
+                    .controllers
+                    .iter()
+                    .filter(|c| c.stored.is_some())
+                    .count()
+                    >= MAX_RECORDS
+                {
+                    return Err(RedeemError::NoPlace);
                 }
                 let prepared = authority.prepare(now, digest, grant, nonce)?;
-                let record = new_record(&authority.pending[index], &prepared)?;
+                let number = authority.next_number;
+                let stored = Stored {
+                    number,
+                    name: "".into(),
+                    paired_at: now.unix_seconds,
+                };
+                let record = new_record(&authority.pending[index], &prepared, &stored)?;
+                // Used up now, whatever becomes of the save. So a number that
+                // was ever listed is never given out again.
+                authority.next_number = number.checked_add(1).ok_or(PairingError::Unavailable)?;
                 let mut snapshot = Snapshot::take(&mut authority)?;
                 snapshot.records.push(record);
-                (snapshot, prepared)
+                (snapshot, prepared, stored)
             };
             let result = snapshot.save(disk.as_mut());
 
@@ -1408,7 +1522,7 @@ mod durable {
                         locked.maintain(now)?;
                         let index = locked.pending_index(&digest)?;
                         let now = locked.last;
-                        locked.commit(now, index, prepared, true)
+                        locked.commit(now, index, prepared, Some(stored))
                     })
                     .map_err(RedeemError::from),
             };
@@ -1416,6 +1530,7 @@ mod durable {
                 // The disk may hold a controller that does not exist. Remove it
                 // now, or else at the next save, which `unsaved` makes due.
                 locked.unsaved = true;
+                locked.unsaved_removal = true;
                 drop(locked);
                 let _ = self.save(disk.as_mut(), authority);
             }
@@ -1496,7 +1611,7 @@ mod durable {
                 let mut authority = self.lock_own(authority)?;
                 let clock = authority.observe(clock);
                 let hourly = clock.is_ok_and(|now| authority.gap(now) > SMALL_GAP_SECS)
-                    && authority.controllers.iter().any(|c| c.stored);
+                    && authority.controllers.iter().any(|c| c.stored.is_some());
                 let limit = if hourly {
                     SAVE_TIME_BEHIND_SECS
                 } else {
@@ -1513,6 +1628,20 @@ mod durable {
             }
             clock?;
             Ok(due)
+        }
+
+        /// Saves everything now, whether or not anything is due. For an owner who
+        /// repeats a removal that was not saved: the controller is no longer
+        /// listed then. An error means that this save failed. A clock that cannot
+        /// be read is not an error here: the content is saved all the same.
+        pub fn save_now(
+            &self,
+            authority: &Mutex<LanAuthority>,
+            clock: impl Fn() -> Result<ClockSample, PairingError>,
+        ) -> Result<(), StoreError> {
+            let mut disk = self.disk()?;
+            let _ = self.lock_own(authority)?.observe(clock);
+            self.save(disk.as_mut(), authority)
         }
 
         /// Saves the current time, and any removal not saved yet. Call it last
@@ -1576,6 +1705,18 @@ mod durable {
             Ok(authority)
         }
 
+        /// Whether a save panicked. Then nothing is saved any more until the
+        /// process starts again. Never waits for the disk.
+        pub fn is_broken(&self) -> bool {
+            self.disk.is_poisoned()
+        }
+
+        /// Until the result is dropped, the disk seems to hang.
+        #[cfg(test)]
+        pub(crate) fn hold_disk(&self) -> impl Sized + '_ {
+            self.disk().unwrap()
+        }
+
         /// A panic during a save leaves the content unknown: save no more.
         fn disk(&self) -> Result<MutexGuard<'_, Box<dyn Disk>>, StoreError> {
             self.disk.lock().map_err(|_| StoreError(Failure::Authority))
@@ -1590,36 +1731,47 @@ mod durable {
     }
 
     /// Refuses a controller with any right that the store cannot express.
-    fn record(controller: &Controller) -> Result<Record, StoreError> {
+    fn record(controller: &Controller, stored: &Stored) -> Result<Record, StoreError> {
         if !controller.acl.only_local_player() {
             return Err(StoreError(Failure::OtherRight));
         }
         Ok(Record {
+            number: stored.number,
+            name: stored.name.to_string(),
             controller_id: controller.id.wire(),
             grant_id: controller.grant.wire(),
             token_digest: controller.digest,
             control: controller.permission == Permission::Control,
+            paired_at: stored.paired_at,
             expires_at: controller.expires_at_unix_seconds,
         })
     }
 
     /// The record of the controller that this grant would become.
-    fn new_record(pending: &Pending, prepared: &Prepared) -> Result<Record, StoreError> {
+    fn new_record(
+        pending: &Pending,
+        prepared: &Prepared,
+        stored: &Stored,
+    ) -> Result<Record, StoreError> {
         if !pending.acl.only_local_player() {
             return Err(StoreError(Failure::OtherRight));
         }
         Ok(Record {
+            number: stored.number,
+            name: stored.name.to_string(),
             controller_id: prepared.id.wire(),
             grant_id: pending.id.wire(),
             token_digest: prepared.verification,
             control: pending.permission == Permission::Control,
+            paired_at: stored.paired_at,
             expires_at: prepared.expires_at_unix_seconds,
         })
     }
 
     fn records(authority: &LanAuthority) -> Result<Vec<Record>, StoreError> {
-        let stored = authority.controllers.iter().filter(|c| c.stored);
-        stored.map(record).collect()
+        let controllers = authority.controllers.iter();
+        let stored = controllers.filter_map(|c| Some(record(c, c.stored.as_ref()?)));
+        stored.collect()
     }
 
     /// A record names no right, because only `local_player` is ever stored. So
@@ -1640,7 +1792,11 @@ mod durable {
             },
             acl: AccessList::for_local_player(),
             binding_revision: 0,
-            stored: true,
+            stored: Some(Stored {
+                number: record.number,
+                name: record.name.as_str().into(),
+                paired_at: record.paired_at,
+            }),
         })
     }
 
@@ -1661,6 +1817,50 @@ mod durable {
     }
 
     impl LanAuthority {
+        /// Whether the disk may still hold a controller that was removed here
+        /// before its expiry, also while the save that is to change that runs.
+        pub fn removal_unsaved(&self) -> bool {
+            self.unsaved_removal || self.saving_removal
+        }
+
+        /// When the save that runs now began. Stays set if that save panicked.
+        pub fn saving_since(&self) -> Option<Instant> {
+            self.saving_since
+        }
+
+        /// Why the last save failed, until one succeeds.
+        pub fn save_error(&self) -> Option<StoreError> {
+            self.save_error
+        }
+
+        /// From now on, a save seems to run, until a real one has ended.
+        #[cfg(test)]
+        pub(crate) fn pretend_to_save(&mut self) {
+            self.saving_since = Some(Instant::now());
+        }
+
+        /// The stored controllers, newest first. From memory, not the disk.
+        pub fn paired_controllers(&self) -> Vec<PairedController> {
+            let controllers = self.controllers.iter();
+            let mut list: Vec<_> = controllers
+                .filter_map(|c| {
+                    let stored = c.stored.as_ref()?;
+                    Some(PairedController {
+                        number: stored.number,
+                        name: stored.name.to_string(),
+                        controller_id: c.id,
+                        grant_id: c.grant,
+                        permission: c.permission,
+                        paired_at_unix_seconds: stored.paired_at,
+                        expires_at_unix_seconds: c.expires_at_unix_seconds,
+                    })
+                })
+                .collect();
+            // Numbers only rise. The clock might have been set back.
+            list.sort_by_key(|c| std::cmp::Reverse(c.number));
+            list
+        }
+
         /// Takes a clock sample, expires what is due, and returns the sample.
         fn observe(
             &mut self,
@@ -1691,6 +1891,7 @@ mod durable {
                 unix_seconds: restored_wall(now.unix_seconds, loaded.wall_high_water)?,
             };
             let mut authority = Self::start(now)?;
+            authority.next_number = loaded.next_number;
             for stored in &loaded.records {
                 if stored.expires_at <= now.unix_seconds {
                     continue;
@@ -1706,7 +1907,11 @@ mod durable {
             let instance = *random()?;
             authority.store = Some(instance);
             // Opening does not prove that the content is durable. This does.
-            disk.save(&records(&authority)?, now.unix_seconds)?;
+            disk.save(
+                &records(&authority)?,
+                now.unix_seconds,
+                authority.next_number,
+            )?;
             authority.saved_wall = now.unix_seconds;
             let store = PairingStore {
                 instance,
@@ -1717,7 +1922,7 @@ mod durable {
     }
 }
 #[cfg(target_os = "linux")]
-pub use durable::{PairingStore, RedeemError, Revocation, StoreError};
+pub use durable::{PairedController, PairingStore, RedeemError, Revocation, StoreError};
 
 /// Valid only under the same authority lock and clock sample as authentication.
 pub(crate) struct Authenticated<'a>(&'a Controller, &'a RefCell<OutputIndex>);

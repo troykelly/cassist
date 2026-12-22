@@ -73,7 +73,8 @@ redemption/recovery, live bearer checks and preparation of the corresponding
 results. Bytes already authorized and handed to the transport cannot be recalled
 by revocation; any later check sees the revocation. Restart, rebind, identity
 change and shutdown discard all credentials and issue a new instance ID; no
-state persists or recovers across restart. No body, token, pin, client address or
+state persists or recovers across restart, except for
+[stored player pairings](#stored-player-pairings). No body, token, pin, client address or
 request target is logged by the service. Wiping adapter buffers is best-effort;
 TLS and JSON libraries may have internal copies.
 
@@ -87,6 +88,82 @@ output. Shutdown closes all such registrations immediately. Closing send
 admission is synchronous; the single owning worker must await the drain event
 outside the authority lock before acknowledging a terminal transition. No
 worker activation or new LAN command is installed by this integration.
+
+## Stored player pairings
+
+On Linux, `bind_with_pairings` keeps `local_player` controllers in a private
+directory, so their tokens survive a restart. Every other constructor keeps all
+state in memory. Grants, receipts and controllers with other rights are never
+stored. A player token can open the app socket and read its own capabilities,
+which name no session, target or library. Every other route answers `404`, and
+[the socket](#player-controllers) offers nothing else yet. An invalid token gets
+`401`. The [authority notes](lan.md#stored-controller-records) describe the
+store, its clock rules and its failures.
+
+Nothing waits for the disk on the control thread. Each of these uses threads of
+its own, so a disk that hangs delays no other request, no expiry and no
+revocation:
+
+- **Pairing.** At most two wait for the disk. A third gets `429`. Invalid
+  grants, replays and grants that are not stored need no place. A retry waits for
+  the save of its own grant that already runs, and takes no place either. After three
+  seconds the client gets `503` with `Retry-After`, and the save goes on.
+- **Revocation.** `revoke_grant_saved` and `revoke_controller_saved` refuse the
+  token and close its sockets before they return. At most two saves wait, apart
+  from the pairings. The result is saved, not saved, or saved in a directory that
+  the path no longer leads to. Limit the wait for it, and until then show
+  "revoked, not saved". Repeating a revocation saves again. If the list no longer
+  names the controller, `save_pairings` does so instead. Offer that only then: it
+  revokes nothing, so a controller that is listed again must be revoked again.
+- **Retries.** Once a minute, one thread retries what is not saved.
+- **Shutdown.** `shutdown` saves a last time and waits up to three seconds until
+  the directory is free. Dropping the service does neither.
+
+### What the owner should see
+
+`pairing_health` never waits for the disk, and holds no secret or client data:
+
+| Field | Tell the owner |
+| --- | --- |
+| `unsaved_removal` | A revocation is in effect, but a restart may bring the controller back |
+| `save_error` | Why the save that ended last failed. It is tried again if something is still unsaved |
+| `saving_for` | More than a few seconds: the disk hangs. Includes saves that the service makes by itself |
+| `restart_needed` | Nothing is saved any more. No retry helps: start the player again, then check the list and revoke again |
+| `waiting` | How many pairings and revocations wait for the disk. If it stays above zero without `saving_for`, opening the directory again after a save hangs: a storage fault too |
+| `clock_behind` | Correct the clock. New pairings are refused until then |
+| `failed_pairing` | Why the last pairing failed: for example `pairing_save_no_space`, `pairing_clock_behind`, or `pairing_no_place` if all 32 places are taken |
+
+Until the first complete save, a full disk shows as `pairing_save_unknown`. Use
+`StoreError::no_space` to recognise it.
+
+### A pairing without an answer
+
+After a `503` or a lost reply, a pairing may still complete. The same grant and
+nonce recover the token within 60 seconds of its completion. A client that does
+not retry, such as Home Assistant, should say: "Pairing was not confirmed and may
+still complete. Remove this pairing on the player, then pair again with a new
+code."
+
+The owner finds it in `paired_controllers`, newest first, and can compare its
+grant ID with the code just issued. It appears only once it is saved, so an empty
+list does not prove that the pairing failed. Revoke the old grant ID before
+issuing a new grant. That works at any time, also while the save still runs.
+
+### Directory still locked
+
+The error of `shutdown` holds a `PairingShutdownError`. It says separately whether
+the service failed, whether the last save failed or is not confirmed, and whether
+the directory is still in use. If the disk hangs, the old process may keep the
+directory locked until it ends. The next start then fails with `pairing_store_in_use`. Either another
+player uses the directory, or the old process has not fully ended. The local
+service stays off. Local playback does not need it.
+
+- Check for a second player, and check the storage. Once the old process has
+  ended, start again. If it cannot end because the disk is stuck, the disk must
+  recover, or the machine must be restarted.
+- Do not replace or delete the directory. The pairings would be lost, and the old
+  process would still use the old directory. A reset does not help either: it
+  fails in the same way.
 
 ## Bounds and interoperability
 
@@ -165,7 +242,17 @@ expiry, revocation, disconnect or backpressure, treat the outcome as unknown.
 Two sockets globally and one per controller can be upgraded, with one active
 request per socket. No requests wait for capacity. Sockets without active
 watches close after 60 seconds without application traffic. This is not a reconnect trigger: clients
-must not add background reconnects, polling, or keepalive workarounds. The
+must not add background reconnects, polling, or keepalive workarounds. The only
+exception is for a client that negotiated `Cassist-Local-Player: 1` and had a live
+player watch with this same pairing: it may reconnect under the
+[local player reconnection rules](../api/app-wire/local-player.md#reconnection).
+Separately, both peers use
+[kernel TCP keepalive](../api/app-wire/local-player.md#connections-and-vanished-clients)
+on every connection that negotiated that header, from the first one on and with or
+without a watch. Polling and application keepalives stay forbidden there too. This
+service does not echo that header yet, so no client may reconnect under this exception
+today. The service may turn on kernel keepalive for a socket as soon as its upgrade
+offers the header, even if it does not echo it. The
 control owner fences each binding;
 local revocation or binding replacement wakes and closes an affected socket.
 Controller monotonic expiry has a one-shot deadline. Existing authority
@@ -187,6 +274,62 @@ cap is 68 KiB plus 256 framing bytes; actual capability replies are bounded by
 the compact fixed schema and the 64-target catalogue. No render objects,
 workers, or media allocations are added. These protocol limits do not include
 TLS record storage or kernel socket buffers.
+
+### Player controllers
+
+Internal, and not negotiated yet. The engine keeps opaque identifiers for each
+player controller in memory: at most 4,096 and 2 MiB of names for each of four
+controllers. They survive a reconnect, and end with a revocation, an expiry, a
+changed binding or this process. At a limit the longest unused goes first. A
+controller with a connection never loses its identifiers to another one.
+
+A socket whose upgrade offers exactly `Cassist-Local-Player: 1` gets TCP keepalive:
+a probe after 15 seconds without traffic, then every 5 seconds, and a failure
+after three. Linux also limits unacknowledged data to 30 seconds. The offer is not
+echoed, so a client must not use the extension. Other sockets are unchanged.
+
+On its socket, a player controller gets these answers:
+
+| Request | Answer |
+| --- | --- |
+| `engine.capabilities` | Its own capabilities |
+| `library.providers`, `library.roots`, `library.children` | `not_found` |
+| `localwave.metadata.v1` | `not_found`, or `capability_unsupported` if not offered |
+| `session.watch`, `session.command`, library reads that are not implemented | `capability_unsupported` |
+| `localplayer.watch`, `localplayer.browse`, `localplayer.command` | `capability_unsupported` |
+| Any other operation | `unsupported_operation` |
+| A malformed request, or an invalid body of an enabled operation | `invalid_request` |
+
+The engine does not echo its offers of session watches or commands, because that
+would reveal whether sessions exist. The `localplayer` operations are known, but
+not negotiated yet, so every controller gets the same answer to them.
+
+The engine can already serve the extension, but does not negotiate it yet, so every
+socket still has one request at a time. Once negotiated, for any controller and
+whether or not the engine has a player:
+
+- There are four places: one browse, one command, one `stop`, and one other request,
+  which can be a second `stop`. More gets `rate_limited`.
+- A `stop` drops every earlier `play` of its controller that the player does not have
+  yet, also one of an earlier connection. It never waits for storage. It waits only
+  for the answer to an earlier `stop`.
+- Unfinished storage calls and unanswered commands count until they really end, also
+  after a reconnect. Nothing else is kept after the connection.
+- Requests of the base protocol work as on any other socket, one at a time. Without
+  the `local_player` right, or without a player, the player operations answer
+  `not_found`.
+- A connection keeps the list of the last folder for five minutes, or until its next
+  browse without a cursor. Further pages come from that list, not from storage.
+- A connection can have one player watch. Nothing polls: the player wakes it. It sends
+  at most one event per second, and none before the last one is acknowledged. After 10
+  seconds without that it ends. An open watch turns off the idle limit.
+- The player right is checked when a snapshot or page is made, and again when it is
+  written.
+- Every command gets one final reply while the connection and the authority last.
+- Payloads have a budget of 512 KiB for each connection, reserved before the work
+  starts. Room for two `stop` commands is always kept.
+- The right, the time left and a newer `stop` are checked in the same step that gives
+  a command to the player, with the authority locked.
 
 ## Opt-in provider reads (internal increment)
 

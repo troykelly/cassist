@@ -7,7 +7,12 @@
 mod accept;
 mod http;
 mod identity;
+mod keepalive;
 mod library;
+#[cfg(target_os = "linux")]
+mod pairing;
+#[cfg_attr(not(test), allow(dead_code))] // Until the player can be browsed.
+mod player;
 mod sessions;
 mod ws;
 mod ws_library;
@@ -18,10 +23,16 @@ use self::{
     identity::Identity,
 };
 use crate::lan::{
-    AccessList, ClockSample, ControllerId, GrantId, LanAuthority, PairingError, Permission,
+    AccessError, AccessList, Authenticated, Authorized, ClockSample, ControllerId, GrantId,
+    LanAuthority, Operation, PairingError, Permission,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 pub use library::{LibraryAccount, LibraryAdapter, LibraryCatalog};
+#[cfg(target_os = "linux")]
+pub use pairing::{
+    PairingHealth, PairingRevocation, PairingShutdownError, PairingStartError, RevocationSave,
+    ShutdownSaveError,
+};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Serialize;
 pub use sessions::SessionCatalog;
@@ -80,7 +91,15 @@ pub struct LocalService {
     worker: Option<JoinHandle<io::Result<()>>>,
     terminal: watch::Receiver<()>,
     owner_release: Arc<Mutex<bool>>,
+    #[cfg(target_os = "linux")]
+    pairing_keeper: Option<pairing::Keeper>,
 }
+
+// Owners share the service between threads.
+const _: () = {
+    const fn shared<T: Send + Sync>() {}
+    shared::<LocalService>();
+};
 
 /// Closed technical projection of one independently verified immutable PCM16
 /// WAV. This type validates only the scalar bounds, not descriptor provenance.
@@ -132,6 +151,11 @@ struct State {
     app: ws::Registry,
     library: Option<library::Library>,
     local_wave: Option<([u8; 16], LocalWaveMetadata)>,
+    /// Decides alone whether a connection can negotiate the player extension.
+    local_player: ws::LocalPlayer,
+    /// Set if player controllers are stored. Otherwise all state is in memory.
+    #[cfg(target_os = "linux")]
+    pairings: Option<pairing::Pairings>,
 }
 
 impl State {
@@ -144,12 +168,29 @@ impl State {
         let mut instance = [0; 16];
         getrandom::fill(&mut instance)
             .map_err(|_| io::Error::other("local entropy unavailable"))?;
-        let output_wake = Arc::new(Notify::new());
-        let mut authority = ClockSample::now()
+        let authority = ClockSample::now()
             .and_then(LanAuthority::start)
             .map_err(|_| io::Error::other("local authority initialization failed"))?;
+        // Player controllers need stored pairings, so there is no player here.
+        let player = ws::LocalPlayer::Off;
+        Self::with_authority(
+            identity, instance, authority, catalog, library, local_wave, player,
+        )
+        .map(Arc::new)
+    }
+
+    fn with_authority(
+        identity: Identity,
+        instance: [u8; 16],
+        mut authority: LanAuthority,
+        catalog: Option<SessionCatalog>,
+        library: Option<LibraryCatalog>,
+        local_wave: Option<LocalWaveMetadata>,
+        local_player: ws::LocalPlayer,
+    ) -> io::Result<Self> {
+        let output_wake = Arc::new(Notify::new());
         authority.set_output_notify(Arc::clone(&output_wake));
-        Ok(Arc::new(Self {
+        Ok(Self {
             identity,
             instance: URL_SAFE_NO_PAD.encode(instance),
             sessions: catalog
@@ -157,10 +198,13 @@ impl State {
                 .transpose()?,
             library: library.map(LibraryCatalog::into_inner),
             local_wave: local_wave.map(|metadata| (instance, metadata)),
+            local_player,
             authority: Mutex::new(authority),
             output_wake,
             app: ws::Registry::default(),
-        }))
+            #[cfg(target_os = "linux")]
+            pairings: None,
+        })
     }
 
     /// Same authority, identity and sessions, without a listener or its
@@ -198,7 +242,11 @@ impl State {
             .authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.maintain_locked(&mut authority, output_alarm, ClockSample::now())
+        let refresh = self.maintain_locked(&mut authority, output_alarm, ClockSample::now());
+        drop(authority);
+        // Also frees what a stored revocation has removed since the last time.
+        self.app.identifiers().sweep();
+        refresh
     }
 
     fn maintain_locked(
@@ -376,6 +424,15 @@ impl LocalService {
     ) -> io::Result<Self> {
         let address = listener.local_addr()?;
         let state = State::new(identity, catalog, library, local_wave)?;
+        Self::listen(listener, address, state, tls)
+    }
+
+    fn listen(
+        listener: TcpListener,
+        address: SocketAddr,
+        state: Arc<State>,
+        tls: TlsAcceptor,
+    ) -> io::Result<Self> {
         listener.set_nonblocking(true)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
@@ -417,6 +474,8 @@ impl LocalService {
             worker: Some(worker),
             terminal: terminated,
             owner_release,
+            #[cfg(target_os = "linux")]
+            pairing_keeper: None,
         })
     }
 
@@ -505,22 +564,28 @@ impl LocalService {
     }
 
     /// Trusted process owner only. Also revokes a controller whose reply was lost.
+    /// If pairings are stored, use `revoke_grant_saved`.
     pub fn revoke_grant(&self, id: GrantId) -> Result<bool, PairingError> {
         let mut authority = self.state.authority()?;
         let revoked = authority.revoke_grant_immediately(id);
         self.state
             .app
             .invalidate(|id, revision| !authority.has_binding(id, revision));
+        drop(authority);
+        self.state.app.identifiers().sweep();
         Ok(revoked)
     }
 
-    /// Trusted process owner only. Does not stop playback.
+    /// Trusted process owner only. Does not stop playback. If pairings are
+    /// stored, use `revoke_controller_saved`.
     pub fn revoke_controller(&self, id: ControllerId) -> Result<bool, PairingError> {
         let mut authority = self.state.authority()?;
         let revoked = authority.revoke_controller_immediately(id);
         self.state
             .app
             .invalidate(|id, revision| !authority.has_binding(id, revision));
+        drop(authority);
+        self.state.app.identifiers().sweep();
         Ok(revoked)
     }
 
@@ -541,6 +606,8 @@ impl LocalService {
         self.state
             .app
             .invalidate(|id, revision| !authority.has_binding(id, revision));
+        drop(authority);
+        self.state.app.identifiers().sweep();
         result
     }
 
@@ -570,8 +637,18 @@ impl LocalService {
 
     /// Stop accepting, cancel partial handshakes/requests and join the worker.
     /// Dropping the service invalidates all grants, receipts and bearer tokens.
+    ///
+    /// Stored pairings stay valid for the next start. This then also saves them
+    /// a last time, and waits a few seconds at most until the directory is free
+    /// again. Its error then holds a `PairingShutdownError`, which keeps apart
+    /// what failed. Dropping the service instead neither saves nor waits.
     pub fn shutdown(mut self) -> io::Result<()> {
-        self.join()
+        let ended = self.join();
+        #[cfg(target_os = "linux")]
+        if let Some(keeper) = self.pairing_keeper.take() {
+            return keeper.stop(&self.state, ended);
+        }
+        ended
     }
 
     fn join(&mut self) -> io::Result<()> {
@@ -717,6 +794,21 @@ async fn run(
     drop(listener);
     tasks.shutdown().await;
     Ok(())
+}
+
+/// Who may open an app socket and read its own capabilities: a controller that
+/// may read the engine, or one with only the `local_player` right. This allows
+/// nothing else. Every other operation still checks its own right.
+fn app_client(user: &Authenticated<'_>) -> Result<Authorized, AccessError> {
+    user.authorize(Operation::ReadEngine).or_else(|refused| {
+        user.authorize(Operation::ReadLocalPlayer)
+            .map_err(|_| refused)
+    })
+}
+
+/// Whether the player is all that this controller may use.
+fn only_player(user: &Authenticated<'_>) -> bool {
+    user.authorize(Operation::ReadLocalPlayer).is_ok()
 }
 
 impl From<PairingError> for Problem {

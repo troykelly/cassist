@@ -20,7 +20,7 @@ The [local transport](lan-service.md) provides an explicitly configured HTTPS li
 
 ## Stored controller records
 
-On Linux, `PairingStore::open` starts an authority whose player controllers survive a restart. Every other constructor stays memory-only. No listener uses the store yet.
+On Linux, `PairingStore::open` starts an authority whose player controllers survive a restart. Every other constructor stays memory-only. `LocalService::bind_with_pairings` uses it: see [Stored player pairings](lan-service.md#stored-player-pairings). The player process does not start that service yet.
 
 Only grants with exactly the `local_player` right are stored. That right allows `ReadLocalPlayer` and, with `control`, `ControlLocalPlayer`, and nothing else, not even `ReadEngine`. No other right allows those two. A stored record names no right, so each restored controller gets exactly this one, to read or to control. A stored controller's rights cannot be replaced: revoke it and pair again.
 
@@ -43,12 +43,22 @@ The time is saved with every save, at least daily, and hourly while the clock is
 
 What remains:
 
-- A machine that boots in 1970 each time refuses new pairings whenever the stored time is over 23 days ahead of its clock. That time may be a real one, or just the running time added up. Existing pairings expire by running time only. Such a machine needs a correct clock, not a reset: after a reset it would pair again, but clients refuse an expiry that is long past for them, and the pairings expire once the clock is corrected.
+- A machine that boots in 1970 each time refuses new pairings whenever the stored time is over 23 days ahead of its clock. That time may be a real one, or just the running time added up. Existing pairings expire by running time only. Such a machine needs a correct clock, not a reset: after a reset it would pair again, but some clients, such as Home Assistant, refuse an expiry long past, and the pairings expire once the clock is corrected.
 - A pairing made while the clock was ahead, before its correction, has an expiry that is too late by that error. It still runs for at most 30 days, but time spent off can stretch it to 30 days plus the error.
 - Time spent off or suspended does not count while the clock is wrong.
 - A power cut loses up to about an hour of running time if the clock is over an hour behind, and up to about a day otherwise. The latter includes systems that restore a recently saved clock at boot, because that clock looks correct. Failed saves lose more. Running time that is cut off before a save never counts, and this can repeat without limit. So a token can stay valid for as long as someone keeps the clock wrong and cuts the power early. Revoking it is the remedy.
 - If a controller expires while the player is off, or after the last save before a power cut, and the clock is then set back, it returns to whoever holds its token. It has at most the life left at the last saved time. Nothing on disk shows that more time passed.
 - A clock that jumps far ahead while the player runs expires pairings. If that time is saved, correcting the clock does not undo it.
+
+### The list of paired controllers
+
+`paired_controllers` lists the stored controllers from memory, newest first: number, name, controller ID, grant ID, permission, time of pairing and expiry, never a token or digest. The time of pairing is wrong if the clock was wrong at that moment.
+
+The number is the short ID for the owner. A controller keeps it for life, and no other one gets it: the next number is stored with the controllers and only rises. A pairing whose save failed uses one up, so numbers can have gaps. Numbers start again from an earlier point, so that an old number can then mean another device, after a reset, if `controllers.json` was deleted, in a new or empty directory, and if an older copy of the store was restored.
+
+The name is for a label that the owner gives. It is always empty, as nothing can set it yet. It holds at most 64 bytes, without control or text-direction characters. Before anything can set a name, rules for blank, invisible and duplicate names must be decided: the store accepts them today.
+
+This is version 2 of the store. Version 1 had no numbers, names or times of pairing. A file of version 1 is refused as `pairing_store_unsupported_version` and is not converted, because no player ever used that version.
 
 ### Locks and slow disks
 
@@ -60,7 +70,7 @@ Lock order: the store lock, then the authority lock. Each snapshot is taken with
 - Keep capacity for revocations apart from redemptions. Otherwise redemptions that wait for a slow disk can keep a revocation from starting.
 - The callback of a revocation runs with the authority locked. Close the sockets of revoked controllers there. Do not lock the authority, call the store, wait or panic.
 - Answer `NotSaved`, `ClockBehind` and `Unavailable` with `503`, never `401`. Otherwise a client gives up a valid grant or credential.
-- Answer `Capacity` like a rate limit, with `429` and `Retry-After`. If all 32 stored places are taken, only an expiry or a revocation helps.
+- Answer `Capacity` and `NoPlace` like a rate limit, with `429` and `Retry-After`. `NoPlace` means that all 32 stored places are taken: only an expiry or a revocation helps.
 - `stop` can wait forever, for a disk that hangs or for redemptions that wait before it. Stop new work first, and limit how long the shutdown waits for it. `clock_behind` never waits for the disk.
 - After a revocation was saved, open the directory path again and check it with `is_directory` before reporting it as saved.
 

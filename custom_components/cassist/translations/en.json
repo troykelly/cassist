@@ -33,8 +33,8 @@
         "submit": "Pair again"
       },
       "reauth_removed": {
-        "title": "The player refused access",
-        "description": "{name} no longer accepts this Home Assistant. Its pairing may have been removed or reset. To use the player again, open a terminal on the music computer and run:\n\n`{pair_command}`\n\nEnter the new code here.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.\n\nTo stop the music without pairing, run this there:\n\n`{stop_command}`",
+        "title": "Access no longer works",
+        "description": "Home Assistant can no longer use its pairing with {name}. The pairing may have been removed, reset or lost. To use the player again, open a terminal on the music computer and run:\n\n`{pair_command}`\n\nEnter the new code here.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.\n\nTo stop the music without pairing, run this there:\n\n`{stop_command}`",
         "data": {
           "address": "Address",
           "code": "One-time code"
@@ -134,6 +134,34 @@
       "title": "{name} needs an update",
       "description": "This version of Cassist is too old to use with Home Assistant. Update Cassist on the music computer. Then go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reload**."
     },
+    "no_connection": {
+      "title": "No connection to {name} for a day or more",
+      "description": "Home Assistant has had no working connection to {name} for a day or more. It keeps trying, and this message goes away by itself when the connection works.\n\n- Check that the music computer is on, the player is running and both are on your network.\n- If the player has a new address, go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reconfigure**.\n\nIf you turned the player off on purpose, you can ignore this message."
+    },
+    "pairings_unreadable": {
+      "title": "Old Cassist pairings may be left on the player",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Check for old pairings",
+            "description": "Home Assistant could not read its saved pairings with Cassist players, so it does not know which pairings are still on your players. The file with those pairings is `{file}` in the `.storage` folder of Home Assistant, unless it has been deleted since. Backups may contain a copy too. An old key stops working when its pairing is removed on the player.\n\nOn each music computer that was paired:\n\n1. Run this to see the pairings, newest first:\n   `{paired_command}`\n2. Remove the pairings that Home Assistant used before this problem, with their IDs from the list. For ID 3, run:\n   `{unpair_command} 3`\n   Keep a pairing that you made since, or that something else uses. If you remove one by mistake, you can pair again.\n3. When this is done, or if there is none, select **Done**.",
+            "submit": "Done"
+          }
+        }
+      }
+    },
+    "pairing_not_deleted": {
+      "title": "A key for {name} may be left in Home Assistant",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Remove the old pairing",
+            "description": "{name} was removed, but Home Assistant could not delete its saved key. The key stops working when its pairing is removed on the player. On the music computer:\n\n1. Run this to see the pairings, newest first:\n   `{paired_command}`\n2. Find the pairing that Home Assistant used for {name}. The list shows no device names, only when each pairing was made and when it ends. Remove it with its ID from the list. For ID 3, run:\n   `{unpair_command} 3`\n   If you are not sure, remove each one that could be it. A device that loses its pairing can be paired again.\n3. When it is removed, or if it is not in the list, select **Done**.",
+            "submit": "Done"
+          }
+        }
+      }
+    },
     "pairing_uncertain_again": {
       "title": "A Cassist pairing may be left on the player",
       "fix_flow": {
@@ -201,6 +229,7 @@
           "pair_again": "No access. Pair again",
           "not_confirmed": "Not connected. See Repairs",
           "update_needed": "Too old. Update Cassist on the music computer",
+          "no_answer": "No answer. Check the player, then reload Cassist",
           "failed_missing": "File is gone. Choose another",
           "failed_no_permission": "File may not be read. Change its permissions",
           "failed_not_playable": "Not a playable file. Choose another",
@@ -295,6 +324,12 @@
     },
     "automation_cannot_choose": {
       "message": "An automation cannot start chosen music yet, because the player forgets its list when it restarts. Choose music with Browse media."
+    },
+    "pairing_missing": {
+      "message": "The saved pairing is missing. Pair again with a new code."
+    },
+    "pairing_unreadable": {
+      "message": "Home Assistant could not read or save its pairings with Cassist players, so it did not connect. Try these in order. 1. Check that the disk of Home Assistant works and is not full. Then go to Settings > Devices & services > Cassist, open the three dots next to the player and select Reload. 2. If you went back to an older version of Home Assistant or Cassist, update it again. 3. Remove all Cassist players from Home Assistant, then add them again with new codes. Names, history and automations may need fixing afterwards. 4. Only if nothing else helps, restore a backup of Home Assistant. It can bring back an old pairing that no longer works."
     }
   },
   "common": {

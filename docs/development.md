@@ -209,7 +209,10 @@ The [hosted client check](../.github/workflows/ha-client.yml) uses independent
 Linux x64 Python 3.14.10 jobs for stable Core 2026.12.2 and test plugin
 0.13.375 (which selects Core 2026.10.4). It applies each tagged Core's
 `boto3`/`botocore` pair from `homeassistant/package_constraints.txt` to limit
-resolver backtracking, without adding them as requested roots. Both profiles
+resolver backtracking, without adding them as requested roots. The gate also
+downloads the whole `package_constraints.txt` from each tag's commit, checks its
+SHA-256 and resolves with it, as Home Assistant does when it installs. After
+installation that file must equal the copy inside the Core wheel. Both profiles
 need PyRIC through the Bluetooth dependency chain. PyPI lacks its wheel, so
 the gate verifies and stages one exact official Home Assistant universal wheel,
 including its metadata and verbatim license notices. It does not add the Home
@@ -258,6 +261,31 @@ config flow, manifest, persistent credential provider or Marketplace install.
 
 Each hosted profile runs four resolver checks, 27 direct-client tests, eight
 low-level lifecycle tests and two manager cases, each in a fresh interpreter.
+It also runs the tests of the [local player](home-assistant.md):
+
+| File | Smallest number of tests | Proves |
+| --- | --- | --- |
+| `test_player_wire.py`, `test_player_link.py` | 9, 74 | The connection, against a fake engine made from the contract's examples |
+| `test_texts.py` | 8 | One text for each outcome, all from `strings.json` |
+| `test_media_player.py`, `test_sensor.py` | 26, 8 | The entities on a real Core, over a synthetic runtime |
+| `test_guard.py`, `test_runtime.py`, `test_repairs.py` | 13, 71, 38 | Reconnecting, the quiet minute, repairs and the reminder, with a clock that only the test moves |
+| `test_storage.py`, `test_config_flow.py` | 61, 55 | The pairing file and the pairing window |
+| `test_end_to_end.py` | 10 | All parts together on a real Core, from pairing to removal, against the fake engine |
+| `test_interruptions.py` | 17 | The same after a crash, and after the pairing window was closed at each step |
+| `test_pairing_again.py` | 9 | Double clicks, two pairing windows, a quick removal and a lost browser, while entities load slowly |
+| `test_unreadable_file.py` | 4 | A pairing file that cannot be read: the way out and its repair |
+| `test_plugin_setup.py` | 1 | Core loads the real manifest and platforms. Plugin profile only |
+
+`bin/ha-client-check` names every test file with its smallest number of tests.
+It fails if a `test*.py` file is missing there, so a new file cannot be left out by
+accident. Write tests for `unittest`: the `core` profile has no pytest. Only
+tests that need the plugin's `hass` go into `test_plugin_setup.py`.
+
+The `core` profile lints the whole integration. It then runs `hassfest`, Home
+Assistant's own validator, from the official image of that Core release, named by
+its digest. The container has no network and a read-only view of the integration.
+None of these tests uses a real engine, a browser or a Home Assistant server.
+
 The manager fixture copies the unmodified hooks and client into a temporary
 config directory and writes its own private manifest and minimal flow there.
 The filesystem loader and native entry manager take the cold add, reload, failed
