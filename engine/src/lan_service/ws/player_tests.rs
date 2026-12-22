@@ -46,7 +46,7 @@ fn assert_unlocked(state: &Weak<State>) {
 struct Fake {
     state: Weak<State>,
     events: mpsc::UnboundedSender<Event>,
-    refuse: Arc<AtomicBool>,
+    refuse: Arc<Mutex<Option<NotTaken>>>,
 }
 
 /// What the player was asked to do. Dropping it ends the call without a result.
@@ -110,8 +110,8 @@ impl Fake {
             state.authority.try_lock(),
             Err(TryLockError::WouldBlock)
         ));
-        if self.refuse.load(Ordering::Relaxed) {
-            return Err((NotTaken::Full, call));
+        if let Some(reason) = *self.refuse.lock().unwrap() {
+            return Err((reason, call));
         }
         let (done, result) = oneshot::channel();
         assert!(self.events.send(Event::Handed(command, done, call)).is_ok());
@@ -795,13 +795,13 @@ fn an_exhausted_budget_still_leaves_room_for_two_stops() {
 fn a_refusal_reaches_the_client() {
     let (rig, mut events) = Rig::new();
     rig.connect(async |peer| {
-        rig.player.refuse.store(true, Ordering::Relaxed);
+        *rig.player.refuse.lock().unwrap() = Some(NotTaken::Full);
         peer.command(1, "pause").await;
         peer.code(1, "rate_limited").await;
         peer.command(2, "play").await;
         events.recv().await.unwrap().prepared(None);
         peer.code(2, "rate_limited").await;
-        rig.player.refuse.store(false, Ordering::Relaxed);
+        *rig.player.refuse.lock().unwrap() = None;
         // The refused play has given its place back.
         peer.command(3, "play").await;
         let refusal = Refusal::Rejected("library_busy");
@@ -818,6 +818,20 @@ fn a_refusal_reaches_the_client() {
         );
         assert!(events.try_recv().is_err());
     });
+}
+
+#[test]
+fn a_player_that_has_ended_takes_no_command() {
+    let (rig, mut events) = Rig::new();
+    rig.connect(async |peer| {
+        *rig.player.refuse.lock().unwrap() = Some(NotTaken::Gone);
+        for (id, kind) in [(1, "pause"), (2, "stop")] {
+            peer.command(id, kind).await;
+            peer.code(id, "unavailable").await;
+        }
+        assert!(events.try_recv().is_err());
+    });
+    assert_eq!(rig.live(), 0);
 }
 
 #[test]
