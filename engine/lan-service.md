@@ -103,7 +103,8 @@ its own, so a disk that hangs delays no other request, no expiry and no
 revocation:
 
 - **Pairing.** At most two wait for the disk. A third gets `429`. Invalid
-  grants, replays and grants that are not stored need no place. After three
+  grants, replays and grants that are not stored need no place. A retry waits for
+  the save of its own grant that already runs, and takes no place either. After three
   seconds the client gets `503` with `Retry-After`, and the save goes on.
 - **Revocation.** `revoke_grant_saved` and `revoke_controller_saved` refuse the
   token and close its sockets before they return. At most two saves wait, apart
@@ -129,9 +130,10 @@ issuing a new grant. That works at any time, also while the save still runs.
 
 ### Directory still locked
 
-If the disk hangs during a shutdown, `shutdown` returns `TimedOut`: the last save
-is not confirmed, and the old process may keep the directory locked until it
-ends. The next start then fails with `pairing_store_in_use`. Either another
+The error of `shutdown` holds a `PairingShutdownError`. It says separately whether
+the service failed, whether the last save failed or is not confirmed, and whether
+the directory is still in use. If the disk hangs, the old process may keep the
+directory locked until it ends. The next start then fails with `pairing_store_in_use`. Either another
 player uses the directory, or the old process has not fully ended. The local
 service stays off. Local playback does not need it.
 

@@ -188,21 +188,23 @@ fn narrow(service: &LocalService) -> PairingHandoff {
     issue(service, acl)
 }
 
-fn redeem_secret(service: &LocalService, grant: &str, nonce: u8) -> String {
+fn redeem_request(service: &LocalService, grant: &str, nonce: u8) -> String {
     let nonce = URL_SAFE_NO_PAD.encode([nonce; 32]);
     let body = serde_json::json!({"grant": grant, "retryNonce": nonce}).to_string();
-    let request = format!(
+    format!(
         "POST /v1/pairing HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\n\r\n{body}",
         service.address,
         body.len()
-    );
-    exchange(service, &request)
+    )
+}
+
+fn redeem_secret(service: &LocalService, grant: &str, nonce: u8) -> String {
+    exchange(service, &redeem_request(service, grant, nonce))
 }
 
 fn redeem_grant(service: &LocalService, grant: &PairingHandoff, nonce: u8) -> String {
-    let envelope: Value = serde_json::from_slice(&grant.envelope).unwrap();
-    redeem_secret(service, envelope["grant"].as_str().unwrap(), nonce)
+    redeem_secret(service, &secret(grant), nonce)
 }
 
 /// Pairs, and returns the access token.
@@ -232,6 +234,39 @@ fn upgrade(service: &LocalService, token: &str) -> u16 {
 
 fn pairings(service: &LocalService) -> &Pairings {
     service.state.pairings.as_ref().unwrap()
+}
+
+fn parts(error: &io::Error) -> &PairingShutdownError {
+    error.get_ref().unwrap().downcast_ref().unwrap()
+}
+
+fn secret(grant: &PairingHandoff) -> String {
+    let envelope: Value = serde_json::from_slice(&grant.envelope).unwrap();
+    envelope["grant"].as_str().unwrap().to_owned()
+}
+
+/// Starts or joins the save of a pairing, as the handler does, without a wait.
+fn start_save(
+    state: &Arc<State>,
+    grant: &PairingHandoff,
+    nonce: u8,
+) -> Result<watch::Receiver<SaveResult>, Problem> {
+    let request = PairingRequest {
+        grant: Secret::parse(&secret(grant)).unwrap(),
+        retry_nonce: Secret::parse(&URL_SAFE_NO_PAD.encode([nonce; 32])).unwrap(),
+    };
+    start_or_join(state, &Arc::new(request))
+}
+
+/// Another thread panics while it holds what `hold` returns.
+fn panic_holding<T>(hold: impl FnOnce() -> T + Send) {
+    thread::scope(|scope| {
+        let panicked = scope.spawn(|| {
+            let _held = hold();
+            panic!("synthetic panic");
+        });
+        assert!(panicked.join().is_err());
+    });
 }
 
 fn wait_for(what: &str, ready: impl Fn() -> bool) {
@@ -544,10 +579,241 @@ fn a_shutdown_ends_in_time_while_the_disk_hangs() {
     let begin = Instant::now();
     let error = service.shutdown().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    let parts = parts(&error);
+    assert!(parts.service.is_none());
+    assert_eq!(parts.save, Some(ShutdownSaveError::NotConfirmed));
+    assert!(parts.directory_in_use);
     // The player has ten seconds.
     assert!(begin.elapsed() < Duration::from_secs(8));
     assert_eq!(category(fixture.start()), "pairing_store_in_use");
     drop(held);
     drop(state);
     wait_for("a free directory", || fixture.start().is_ok());
+}
+
+#[test]
+fn a_retry_joins_the_save_of_its_grant() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let state = &service.state;
+    let grants = [player(&service), player(&service), player(&service)];
+    let slots = &pairings(&service).redeems;
+    let held = pairings(&service).store.hold_disk();
+    let first = start_save(state, &grants[0], 1).unwrap();
+    let retry = start_save(state, &grants[0], 1).unwrap();
+    let wrong_nonce = start_save(state, &grants[0], 2).unwrap();
+    assert_eq!(slots.available_permits(), REDEEM_SLOTS - 1);
+    let other = start_save(state, &grants[1], 1).unwrap();
+    assert_eq!(slots.available_permits(), 0);
+    assert!(matches!(
+        start_save(state, &grants[2], 1),
+        Err(Problem::RateLimited)
+    ));
+    // Still possible when every slot is taken.
+    drop(start_save(state, &grants[0], 1).unwrap());
+    drop(held);
+    wait_for("the saves", || slots.available_permits() == REDEEM_SLOTS);
+    for result in [first, retry, wrong_nonce, other] {
+        assert_eq!(*result.borrow(), Some(Ok(())));
+    }
+    assert_eq!(status(&redeem_grant(&service, &grants[0], 2)), 403);
+    pair(&service, &grants[0]);
+    pair(&service, &grants[2]);
+}
+
+#[test]
+fn revocations_are_saved_while_all_pairing_slots_wait() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let old = player(&service);
+    pair(&service, &old);
+    let grants = [player(&service), player(&service)];
+    let slots = &pairings(&service).redeems;
+    wait_for("the redemption", || {
+        slots.available_permits() == REDEEM_SLOTS
+    });
+    let held = pairings(&service).store.hold_disk();
+    let saves = grants
+        .each_ref()
+        .map(|grant| start_save(&service.state, grant, 1).unwrap());
+    assert_eq!(slots.available_permits(), 0);
+    let revocation = service
+        .revoke_grant_saved(old.id, reopen(&fixture))
+        .unwrap();
+    // It has a place of its own, so it waits instead of giving up.
+    let revocation = revocation.wait(Duration::ZERO).unwrap_err();
+    drop(held);
+    assert_eq!(revocation.wait(LONG).unwrap(), RevocationSave::Saved);
+    wait_for("the saves", || slots.available_permits() == REDEEM_SLOTS);
+    for save in saves {
+        assert_eq!(*save.borrow(), Some(Ok(())));
+    }
+    assert!(!stores(&fixture, old.id));
+}
+
+#[test]
+fn a_revocation_between_the_save_and_the_reply_withholds_the_token() {
+    use std::future::Future;
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    let request = redeem_request(&service, &secret(&grant), 1);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let response = runtime.block_on(async {
+        let (mut client, mut server) = duplex(16 * 1024);
+        client.write_all(request.as_bytes()).await.unwrap();
+        {
+            let mut serve = std::pin::pin!(http::serve(&mut server, &service.state));
+            let waits = std::future::poll_fn(|cx| {
+                // The disk hangs for as long as this first step takes.
+                let _held = pairings(&service).store.hold_disk();
+                std::task::Poll::Ready(serve.as_mut().poll(cx).is_pending())
+            });
+            assert!(waits.await);
+            // The handler does not run meanwhile, as this blocks its thread.
+            wait_for("the save", || {
+                !service.paired_controllers().unwrap().is_empty()
+            });
+            let revoked = revoke(&service, &fixture, grant.id);
+            assert_eq!(revoked, (true, RevocationSave::Saved));
+            serve.await.unwrap();
+        }
+        drop(server);
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        response
+    });
+    assert_eq!(status(&response), 403);
+    assert!(!response.contains("accessToken"));
+}
+
+#[test]
+fn the_directory_is_opened_again_only_after_the_save() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    pair(&service, &grant);
+    let (tell, seen) = mpsc::channel();
+    let open = reopen(&fixture);
+    let (file, id) = (fixture.path.join("controllers.json"), grant.id.wire());
+    let revocation = service.revoke_grant_saved(grant.id, move || {
+        let stored = fs::read_to_string(file)?.contains(&id);
+        tell.send(stored).unwrap();
+        open()
+    });
+    let save = revocation.unwrap().wait(LONG).unwrap();
+    assert_eq!(save, RevocationSave::Saved);
+    assert_eq!(seen.try_recv(), Ok(false));
+}
+
+#[test]
+fn a_revoked_controller_loses_its_socket_while_the_disk_hangs() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    pair(&service, &player(&service));
+    // A player token cannot open a socket yet.
+    let response = body(&redeem_grant(&service, &narrow(&service), 1));
+    let id = ControllerId::parse(response["controllerId"].as_str().unwrap()).unwrap();
+    let bearer = Secret::parse(response["accessToken"].as_str().unwrap()).unwrap();
+    let socket = ws::Admission::new(&service.state, bearer, false, false, false).unwrap();
+    let held = pairings(&service).store.hold_disk();
+    let revocation = service
+        .revoke_controller_saved(id, reopen(&fixture))
+        .unwrap();
+    assert!(revocation.found);
+    assert!(socket.is_invalidated());
+    drop(held);
+    assert_eq!(revocation.wait(LONG).unwrap(), RevocationSave::Saved);
+    assert_eq!(service.paired_controllers().unwrap().len(), 1);
+}
+
+#[test]
+fn a_shutdown_waits_for_a_pairing_that_is_being_saved() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    let state = Arc::clone(&service.state);
+    let (tell, holding) = mpsc::channel();
+    let slow_disk = thread::spawn(move || {
+        let held = state.pairings.as_ref().unwrap().store.hold_disk();
+        tell.send(()).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        drop(held);
+    });
+    holding.recv().unwrap();
+    drop(start_save(&service.state, &grant, 1).unwrap());
+    service.shutdown().unwrap();
+    slow_disk.join().unwrap();
+    let list = fixture.start().unwrap().paired_controllers().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].grant_id, grant.id);
+}
+
+#[test]
+fn a_failed_authority_loses_no_stored_pairing_and_refuses_no_token() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    let token = pair(&service, &grant);
+    let next = player(&service);
+    panic_holding(|| service.state.authority.lock().unwrap());
+    // 503 and never 401 or 403: the client keeps its credential.
+    assert_eq!(get(&service, "/v1/capabilities", &token), 503);
+    assert_eq!(status(&redeem_grant(&service, &next, 1)), 503);
+    assert!(service.paired_controllers().is_err());
+    let revocation = service.revoke_grant_saved(grant.id, reopen(&fixture));
+    assert_eq!(revocation.err(), Some(PairingError::Unavailable));
+    let error = service.shutdown().unwrap_err();
+    let parts = parts(&error);
+    let Some(ShutdownSaveError::Failed(save)) = parts.save else {
+        panic!("{parts:?}");
+    };
+    assert_eq!(save.category(), "pairing_authority_unavailable");
+    assert!(!parts.directory_in_use, "a restart is possible at once");
+    let service = fixture.start().unwrap();
+    assert_eq!(get(&service, "/v1/capabilities", &token), 404);
+}
+
+#[test]
+fn a_shutdown_keeps_the_errors_of_the_service_and_of_the_save() {
+    let fixture = Fixture::new();
+    let mut service = fixture.start().unwrap();
+    let id = unsaved_revocation(&service, &fixture);
+    service.join().unwrap();
+    let blocker = fixture.path.join("controllers.json.tmp");
+    fs::create_dir(&blocker).unwrap();
+    let keeper = service.pairing_keeper.take().unwrap();
+    let failed = Err(io::ErrorKind::BrokenPipe.into());
+    let error = keeper.stop(&service.state, failed).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    let parts = parts(&error);
+    assert!(parts.service.is_some());
+    assert!(matches!(parts.save, Some(ShutdownSaveError::Failed(_))));
+    assert!(!parts.directory_in_use);
+    assert_eq!(
+        error.to_string(),
+        "local service shutdown incomplete: service failed; pairing_save_failed;"
+    );
+    assert!(stores(&fixture, id));
+}
+
+/// A process that another test starts holds copies of all descriptors for a
+/// moment. The store gives up its lock itself, so that such a copy keeps none.
+#[test]
+fn a_copied_descriptor_keeps_no_directory_lock() {
+    use nix::fcntl::{Flock, FlockArg};
+    let fixture = Fixture::new();
+    let lock = || {
+        let directory = File::open(&fixture.path).unwrap();
+        Flock::lock(directory, FlockArg::LockExclusiveNonblock).map_err(|(_, error)| error)
+    };
+    let held = lock().unwrap();
+    let copy = held.try_clone().unwrap();
+    assert!(lock().is_err());
+    drop(held);
+    drop(lock().unwrap());
+    drop(copy);
 }

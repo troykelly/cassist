@@ -2,7 +2,7 @@
 
 use super::{
     http::{PairingRequest, Problem},
-    Identity, LocalService, State,
+    Identity, LocalService, State, CONNECTION_DEADLINE,
 };
 use crate::lan::{
     ClockSample, ControllerId, GrantId, LanAuthority, PairedController, PairingError, PairingStore,
@@ -16,13 +16,14 @@ use std::{
     os::fd::OwnedFd,
     sync::{
         mpsc::{self, RecvTimeoutError},
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, PoisonError, Weak,
     },
     thread,
     time::{Duration, Instant},
 };
+use subtle::ConstantTimeEq;
 use tokio::{
-    sync::{oneshot, Semaphore},
+    sync::{watch, Semaphore},
     time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
@@ -37,6 +38,10 @@ const REDEEM_SLOTS: usize = 2;
 /// How long a client waits for its pairing to be saved. Shorter than the
 /// connection deadline, so that it still gets an answer. The save goes on.
 const REDEEM_WAIT: Duration = Duration::from_secs(3);
+const _: () = assert!(
+    REDEEM_WAIT.as_secs() < CONNECTION_DEADLINE.as_secs(),
+    "a client must get its 503 before its connection ends"
+);
 
 /// Revocations that may wait for the disk at once. Kept apart, so that waiting
 /// redemptions cannot stop one from being saved.
@@ -90,39 +95,97 @@ impl Keeper {
 
     /// Makes the last save, and waits until nothing else uses the directory.
     /// `state` must be the only other use that remains, and end after this.
-    pub(super) fn stop(self, state: &Arc<State>) -> io::Result<()> {
+    /// `service` is how the service itself ended.
+    pub(super) fn stop(self, state: &Arc<State>, service: io::Result<()>) -> io::Result<()> {
         let end = Instant::now() + STOP_WAIT;
-        let timed_out = || {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "the last save of the pairings is not confirmed",
-            )
-        };
         let _ = self.stop.send(());
         let stopped = self.stopped.into_inner();
         let stopped = stopped.unwrap_or_else(PoisonError::into_inner);
-        let saved = match stopped.recv_timeout(STOP_WAIT) {
-            Ok(saved) => saved.map_err(io::Error::other),
-            Err(RecvTimeoutError::Timeout) => return Err(timed_out()),
-            Err(RecvTimeoutError::Disconnected) => {
-                return Err(io::Error::other("the pairing thread failed"));
-            }
+        let save = match stopped.recv_timeout(STOP_WAIT) {
+            Ok(saved) => saved.err().map(ShutdownSaveError::Failed),
+            Err(_) => Some(ShutdownSaveError::NotConfirmed),
         };
         // Threads that still redeem, revoke or end keep the directory locked.
-        while Arc::strong_count(state) > 1 {
+        let directory_in_use = loop {
+            if Arc::strong_count(state) == 1 {
+                break false;
+            }
             if Instant::now() >= end {
-                return saved.and(Err(timed_out()));
+                break true;
             }
             thread::sleep(Duration::from_millis(5));
+        };
+        let error = PairingShutdownError {
+            service: service.err(),
+            save,
+            directory_in_use,
+        };
+        if error.service.is_none() && error.save.is_none() && !directory_in_use {
+            return Ok(());
         }
-        saved
+        Err(io::Error::new(error.kind(), error))
     }
 }
+
+/// Why the last save of a shutdown does not count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShutdownSaveError {
+    Failed(StoreError),
+    /// It did not end in time, or its thread failed. It may still succeed.
+    NotConfirmed,
+}
+
+/// What went wrong in a shutdown with stored pairings. Each part is separate:
+/// the save can fail and leave the directory free, or the other way round.
+#[derive(Debug)]
+pub struct PairingShutdownError {
+    /// How the service itself failed.
+    pub service: Option<io::Error>,
+    /// Only what was not saved before is at risk, such as a revocation.
+    pub save: Option<ShutdownSaveError>,
+    /// Work that still runs keeps the directory locked, until it or this
+    /// process ends. A start before that fails with `pairing_store_in_use`.
+    pub directory_in_use: bool,
+}
+
+impl PairingShutdownError {
+    fn kind(&self) -> io::ErrorKind {
+        match (&self.service, self.save) {
+            (Some(error), _) => error.kind(),
+            (None, Some(ShutdownSaveError::Failed(_))) if !self.directory_in_use => {
+                io::ErrorKind::Other
+            }
+            _ => io::ErrorKind::TimedOut,
+        }
+    }
+}
+
+impl fmt::Display for PairingShutdownError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("local service shutdown incomplete:")?;
+        if self.service.is_some() {
+            f.write_str(" service failed;")?;
+        }
+        match self.save {
+            Some(ShutdownSaveError::Failed(error)) => write!(f, " {error};")?,
+            Some(ShutdownSaveError::NotConfirmed) => f.write_str(" save not confirmed;")?,
+            None => {}
+        }
+        if self.directory_in_use {
+            f.write_str(" directory still in use;")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for PairingShutdownError {}
 
 pub(super) struct Pairings {
     store: PairingStore,
     redeems: Arc<Semaphore>,
     revokes: Arc<Semaphore>,
+    /// The pairings that are being saved: at most one for each grant.
+    saves: Mutex<Vec<Weak<Save>>>,
 }
 
 /// Runs `work` on its own thread. Not on the runtime: that waits for its
@@ -151,6 +214,16 @@ fn run(
     Ok(())
 }
 
+/// `None` until the save has ended.
+type SaveResult = Option<Result<(), RedeemError>>;
+
+/// One pairing that is being saved. Its thread owns this, so that it is gone
+/// when the thread ends, however that happens.
+struct Save {
+    request: Arc<PairingRequest>,
+    result: watch::Sender<SaveResult>,
+}
+
 /// Saves and creates the controller for a valid grant. After `Ok`, the
 /// authority can replay the receipt. After the wait has ended with an error,
 /// the pairing may still complete: a retry with the same nonce then gets it.
@@ -158,25 +231,49 @@ pub(super) async fn redeem(
     state: &Arc<State>,
     request: &Arc<PairingRequest>,
 ) -> Result<(), Problem> {
-    let slots = match &state.pairings {
-        Some(pairings) => &pairings.redeems,
-        None => return Err(Problem::Unavailable),
+    let mut result = start_or_join(state, request)?;
+    let result = match timeout(REDEEM_WAIT, result.wait_for(Option::is_some)).await {
+        Ok(Ok(result)) => *result,
+        _ => None,
     };
-    let request = Arc::clone(request);
-    let (answer, answered) = oneshot::channel();
-    run(state, slots, move |state, pairings| {
+    result.ok_or(Problem::Unavailable)?.map_err(Problem::from)
+}
+
+/// A grant has at most one save. A retry waits for the one that already runs,
+/// and so cannot take the place of another client. Whether its nonce is right
+/// shows when the receipt is replayed.
+fn start_or_join(
+    state: &Arc<State>,
+    request: &Arc<PairingRequest>,
+) -> Result<watch::Receiver<SaveResult>, Problem> {
+    let pairings = state.pairings.as_ref().ok_or(Problem::Unavailable)?;
+    let mut saves = pairings
+        .saves
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    saves.retain(|save| save.strong_count() > 0);
+    let grant = request.grant.expose().as_bytes();
+    let same = |save: &Arc<Save>| bool::from(save.request.grant.expose().as_bytes().ct_eq(grant));
+    if let Some(save) = saves.iter().filter_map(Weak::upgrade).find(same) {
+        return Ok(save.result.subscribe());
+    }
+    let save = Arc::new(Save {
+        request: Arc::clone(request),
+        result: watch::Sender::new(None),
+    });
+    let result = save.result.subscribe();
+    let entry = Arc::downgrade(&save);
+    run(state, &pairings.redeems, move |state, pairings| {
         let redeemed = pairings.store.redeem(
             &state.authority,
             ClockSample::now,
-            &request.grant,
-            &request.retry_nonce,
+            &save.request.grant,
+            &save.request.retry_nonce,
         );
-        let _ = answer.send(redeemed.map(drop));
+        save.result.send_replace(Some(redeemed.map(drop)));
     })?;
-    match timeout(REDEEM_WAIT, answered).await {
-        Ok(Ok(redeemed)) => redeemed.map_err(Problem::from),
-        _ => Err(Problem::Unavailable),
-    }
+    saves.push(entry);
+    Ok(result)
 }
 
 impl From<RedeemError> for Problem {
@@ -399,6 +496,7 @@ fn open(identity: Identity, directory: OwnedFd) -> Result<Arc<State>, PairingSta
         store,
         redeems: Arc::new(Semaphore::new(REDEEM_SLOTS)),
         revokes: Arc::new(Semaphore::new(REVOKE_SLOTS)),
+        saves: Mutex::default(),
     });
     Ok(Arc::new(state))
 }
