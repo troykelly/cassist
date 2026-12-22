@@ -673,7 +673,7 @@ fn makes_no_key_in_a_process_that_could_leak_it() {
 fn storage_that_hangs_at_the_start_is_shown_and_does_not_stop_the_end() {
     static HANGS: AtomicBool = AtomicBool::new(true);
     let home = Arc::new(Home::new());
-    let hang = || {
+    let hang = || -> nix::Result<()> {
         while HANGS.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(5));
         }
