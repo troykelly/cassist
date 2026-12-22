@@ -119,6 +119,30 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
             await self.file.end_attempt("missing")
         write.assert_not_called()
 
+    async def test_outage_is_remembered_until_it_is_cleared(self):
+        handle = await self.file.save(credentials())
+        self.assertIsNone((await self.file.pairing(handle)).silent_since)
+        await self.file.set_flags(handle, silent_since=1_900_000_000)
+        await self.file.set_flags(handle, settled=False)
+        self.assertEqual((await self.restarted().pairing(handle)).silent_since, 1_900_000_000)
+        new = await self.replaced(handle)
+        self.assertIsNone((await self.file.pairing(new)).silent_since)
+        await self.file.set_flags(handle, silent_since=0)
+        self.assertIsNone((await self.restarted().pairing(handle)).silent_since)
+        with patch(WRITE) as write:
+            await self.file.set_flags(handle, silent_since=0)
+        write.assert_not_called()
+
+    async def test_damaged_outage_does_not_cost_the_pairing(self):
+        handle = await self.file.save(credentials())
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        for value in ("yesterday", True, -1, 1.5, None):
+            data["data"]["pairings"][handle]["silent_since"] = value
+            with self.subTest(value=value), patch("homeassistant.util.json.load_json", return_value=data):
+                pairing = await self.restarted().pairing(handle)
+                self.assertIsNotNone(pairing)
+                self.assertIsNone(pairing.silent_since)
+
     async def test_new_token_keeps_an_open_block_of_the_old_one(self):
         old = await self.file.save(credentials())
         await self.file.set_flags(old, settled=False)

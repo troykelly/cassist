@@ -43,6 +43,7 @@ class StoredPairing:
     expires: int  # Unix seconds; also "Approval ends"
     watched: bool  # had a live watch: reconnecting is allowed
     settled: bool  # last run ended without an open command
+    silent_since: int | None = None  # Unix seconds; an outage worth remembering
 
     @property
     def address(self) -> str:
@@ -118,8 +119,15 @@ class PairingFile:
         return _pairing(data["pairings"], handle)
 
     async def set_flags(
-        self, handle: str, *, watched: bool | None = None, settled: bool | None = None
+        self,
+        handle: str,
+        *,
+        watched: bool | None = None,
+        settled: bool | None = None,
+        silent_since: int | None = None,
     ) -> None:
+        """Change what is given; a ``silent_since`` of 0 clears it."""
+
         def change(data: dict[str, Any]) -> bool:
             record = data["pairings"].get(handle)
             if not isinstance(record, dict):
@@ -130,6 +138,10 @@ class PairingFile:
             if settled is not None:
                 record["settled"] = settled
                 record["inherits"] = False
+            if silent_since:
+                record["silent_since"] = silent_since
+            elif silent_since is not None:
+                record.pop("silent_since", None)
             return record != before
 
         await self._change(change, may_wait=True)
@@ -459,9 +471,10 @@ def _pairing(pairings: dict[str, Any], handle: str) -> StoredPairing | None:
         )
         if not client._valid_credentials(credentials):
             return None
+        silent = record.get("silent_since")
         return StoredPairing(
             credentials, credentials._expires, record["watched"] is True,
-            _settled(pairings, handle),
+            _settled(pairings, handle), silent if type(silent) is int and silent > 0 else None,
         )
     except (AttributeError, KeyError, TypeError, ValueError):
         return None
