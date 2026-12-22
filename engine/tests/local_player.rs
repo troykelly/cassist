@@ -515,7 +515,9 @@ fn lists_one_directory_safely() {
         (
             true,
             "a.flac\nalbums/\nb.MP3\nc.m4a\nd.aac\ne.wav\n".to_owned(),
-            "unsupported_names 7\n".to_owned()
+            "unsupported_names 7: left out, because a name is not UTF-8, is longer than 255 \
+             bytes, or contains control or text-direction characters\n"
+                .to_owned()
         )
     );
     for path in ["albums", "albums/"] {

@@ -9,6 +9,7 @@ use nix::{
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering,
+    ffi::OsString,
     fs::File,
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::Path,
@@ -44,7 +45,7 @@ pub(super) struct Listing {
 }
 
 /// Longest name shown or played, in bytes. Most file systems allow no more.
-const MAX_NAME: usize = 255;
+pub(super) const MAX_NAME: usize = 255;
 
 /// What `play` was asked for.
 pub(super) enum Selection {
@@ -236,19 +237,24 @@ fn scan(directory: &File, directories: bool) -> Result<Listing, &'static str> {
         if !kind.is_dir() && !kind.is_file() {
             continue;
         }
-        match entry.file_name().into_string() {
-            Ok(name) if name.len() <= MAX_NAME && displayable(&name) => {
-                if kind.is_dir() && directories || kind.is_file() && format_of(&name).is_some() {
-                    listing.entries.push(Entry {
-                        name,
-                        directory: kind.is_dir(),
-                    });
-                }
-            }
-            _ => listing.unsupported_names += 1,
+        let Some(name) = supported_name(entry.file_name()) else {
+            listing.unsupported_names += 1;
+            continue;
+        };
+        if kind.is_dir() && directories || kind.is_file() && format_of(&name).is_some() {
+            listing.entries.push(Entry {
+                name,
+                directory: kind.is_dir(),
+            });
         }
     }
     Ok(listing)
+}
+
+fn supported_name(name: OsString) -> Option<String> {
+    name.into_string()
+        .ok()
+        .filter(|name| name.len() <= MAX_NAME && displayable(name))
 }
 
 impl Listing {
@@ -424,6 +430,16 @@ mod tests {
             assert!(!displayable(&name), "{name:?}");
             assert_eq!(check_path(&name), Err("path_refused"), "{name:?}");
         }
+        // Some network shares count characters, not bytes, and so allow these.
+        // The file systems of a test machine do not.
+        let listed = |stem: &str| supported_name(format!("{stem}.flac").into());
+        assert!(listed(&"x".repeat(250)).is_some());
+        assert!(listed(&"x".repeat(251)).is_none());
+        assert!(listed(&"\u{66f2}".repeat(83)).is_some());
+        assert!(listed(&"\u{66f2}".repeat(90)).is_none());
+        assert!(listed("a\nb").is_none());
+        let not_utf8 = std::os::unix::ffi::OsStringExt::from_vec(vec![0xff]);
+        assert!(supported_name(not_utf8).is_none());
         let name = |length: usize| format!("a/{}.flac", "x".repeat(length - 5));
         assert_eq!(check_path(&name(MAX_NAME)), Ok(()));
         assert_eq!(check_path(&name(MAX_NAME + 1)), Err("path_refused"));

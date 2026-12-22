@@ -62,8 +62,10 @@ files. One request reads one directory, examines at most 16,384 entries and prin
 at most 1,024. If either limit applies, it prints `list_truncated` on standard
 error. When the first limit applies, the entries shown are an arbitrary part of the
 directory. Entries whose names are not UTF-8, are longer than 255 bytes, or contain
-control or text-direction characters, are not shown or playable. Standard error
-reports their count as `unsupported_names`.
+control or text-direction characters, are not shown or playable. Some network shares
+allow names over 255 bytes, for example 90 Chinese characters. If any entry is left
+out, standard error says how many and why, in a line that begins with
+`unsupported_names`.
 
 ### Different versions
 

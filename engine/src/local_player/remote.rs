@@ -11,7 +11,7 @@ use super::{
     library::{Library, Listing, Selection},
     server::{lock_player, Shared},
 };
-use std::{fmt, sync::Arc, time::Instant};
+use std::{fmt, mem::ManuallyDrop, sync::Arc, time::Instant};
 use tokio::{runtime::Handle, sync::OwnedSemaphorePermit};
 
 /// The one player of this process. Clones share it. None of them keeps the
@@ -91,38 +91,49 @@ impl RemotePlayer {
     /// Never waits for storage or the player. Check the right and the time left
     /// in the same step, right before this.
     pub(crate) fn hand_over(&self, command: RemoteCommand) -> Result<Handed, NotTaken> {
-        let (command, kept) = match command {
-            RemoteCommand::Play(mut prepared) => {
-                let ready = prepared.0.take().expect("only taken here or on drop");
-                (ready.command, Some(ready.kept))
-            }
-            RemoteCommand::Next => (Command::Next, None),
-            RemoteCommand::Previous => (Command::Previous, None),
-            RemoteCommand::Pause => (Command::Pause, None),
-            RemoteCommand::Resume => (Command::Resume, None),
-            RemoteCommand::Stop => (Command::Stop, None),
+        let command = match command {
+            RemoteCommand::Next => Command::Next,
+            RemoteCommand::Previous => Command::Previous,
+            RemoteCommand::Pause => Command::Pause,
+            RemoteCommand::Resume => Command::Resume,
+            RemoteCommand::Stop => Command::Stop,
             RemoteCommand::Seek {
                 position_ms,
                 instance,
-            } => {
-                let instance = Some(instance);
-                let seek = Command::Seek {
-                    position_ms,
-                    instance,
-                };
-                (seek, None)
+            } => Command::Seek {
+                position_ms,
+                instance: Some(instance),
+            },
+        };
+        self.give(command).map_err(|(reason, _)| reason)
+    }
+
+    /// Like `hand_over`, for what was prepared. Gives `held` back in any case and
+    /// never drops it, so this can be called under a lock that dropping it takes.
+    #[must_use = "dropping `held` may take a lock"]
+    pub(crate) fn play<H>(&self, mut prepared: Prepared<H>) -> (Result<Handed, NotTaken>, H) {
+        const ONCE: &str = "only taken here or on drop";
+        let mut opened = prepared.opened.take().expect(ONCE);
+        let held = prepared.held.take().expect(ONCE);
+        let result = match self.give(opened.command) {
+            Ok(handed) => Ok(handed),
+            Err((reason, command)) => {
+                opened.command = command;
+                opened.close();
+                Err(reason)
             }
         };
-        let handed = match lock_player(&self.shared).as_ref() {
+        (result, held)
+    }
+
+    fn give(&self, command: Command) -> Result<Handed, (NotTaken, Command)> {
+        match lock_player(&self.shared).as_ref() {
             Some(player) => player
                 .hand_over(command)
+                .map(Handed)
                 .map_err(|refused| (refused.refusal.into(), refused.command)),
             None => Err((NotTaken::Gone, command)),
-        };
-        handed.map(Handed).map_err(|(reason, command)| {
-            close_elsewhere(command, kept);
-            reason
-        })
+        }
     }
 
     fn is_gone(&self) -> bool {
@@ -133,14 +144,16 @@ impl RemotePlayer {
 
     /// Reads one folder, once, in playing order. Waits for storage. `held` is
     /// dropped only when storage has really answered, also if this call is given
-    /// up: put the controller's own permit in it.
+    /// up: put the controller's own permit in it. That can happen on any thread,
+    /// and right here if nothing is read. So hold no lock that dropping it takes,
+    /// neither while this future is polled nor when it is dropped.
     pub(crate) async fn browse(
         &self,
         folder: &Entry,
         held: impl Send + 'static,
     ) -> Result<FolderList, LibraryError> {
         let folder = folder.clone();
-        self.read(held, move |library, _kept| {
+        self.read(held, move |library, _slot, _held| {
             let listing = library.browse(&folder.path())?;
             Ok(FolderList::new(folder, listing))
         })
@@ -151,27 +164,37 @@ impl RemotePlayer {
     /// still the kind the entry says. Waits for storage; `held` as for `browse`.
     /// Nothing plays until the result is handed over. Dropping this future or its
     /// result means that it never will.
-    pub(crate) async fn prepare(
+    pub(crate) async fn prepare<H: Send + 'static>(
         &self,
         entry: &Entry,
-        held: impl Send + 'static,
-    ) -> Result<Prepared, LibraryError> {
+        held: H,
+    ) -> Result<Prepared<H>, LibraryError> {
         let entry = entry.clone();
-        self.read(held, move |library, kept| {
+        self.read(held, move |library, slot, held| {
             let directory = entry.kind == EntryKind::Folder;
             let command = match library.open_listed(&entry.path(), directory)? {
                 Selection::Track(track) => Command::Play(track),
                 Selection::Folder(folder, _) => Command::PlayFolder(folder),
             };
-            Ok(Prepared(Some(Ready { command, kept })))
+            Ok(Prepared {
+                opened: Some(Opened {
+                    command,
+                    _slot: slot,
+                    #[cfg(test)]
+                    library: Arc::clone(library),
+                }),
+                held: Some(held),
+            })
         })
         .await
     }
 
-    async fn read<T: Send + 'static>(
+    async fn read<T: Send + 'static, H: Send + 'static>(
         &self,
-        held: impl Send + 'static,
-        read: impl FnOnce(&Library, Kept) -> Result<T, &'static str> + Send + 'static,
+        held: H,
+        read: impl FnOnce(&Arc<Library>, OwnedSemaphorePermit, H) -> Result<T, &'static str>
+            + Send
+            + 'static,
     ) -> Result<T, LibraryError> {
         if self.is_gone() {
             return Err(LibraryError::Gone);
@@ -179,14 +202,10 @@ impl RemotePlayer {
         let slot = Arc::clone(&self.shared.library_calls)
             .try_acquire_owned()
             .map_err(|_| LibraryError::Busy)?;
-        let kept = Kept {
-            _slot: slot,
-            _held: Box::new(held),
-        };
         let shared = Arc::clone(&self.shared);
         let call = self
             .storage
-            .spawn_blocking(move || read(&shared.library, kept));
+            .spawn_blocking(move || read(&shared.library, slot, held));
         match call.await {
             Ok(answer) => answer.map_err(LibraryError::from_name),
             // It never ran, because the player's runtime has ended.
@@ -196,23 +215,42 @@ impl RemotePlayer {
     }
 }
 
-/// Kept while storage may still be busy with a call.
-struct Kept {
+/// What was opened for a play, with the storage slot that it took.
+struct Opened {
+    command: Command,
     _slot: OwnedSemaphorePermit,
-    _held: Box<dyn Send>,
+    #[cfg(test)]
+    library: Arc<Library>,
 }
 
-/// Closing a file may never return, so that is left to a thread of its own.
-/// What limits storage calls is kept until then, which limits these threads.
-fn close_elsewhere(command: Command, kept: Option<Kept>) {
-    if matches!(command, Command::Play(_)) {
-        // Without a thread to spare, it is closed right here after all.
-        let _ = std::thread::Builder::new()
-            .name("local-player-close".into())
-            .spawn(move || {
-                drop(command);
-                drop(kept);
-            });
+impl Opened {
+    /// Closing a file may never return, so that is left to a thread of its own.
+    /// The slot is kept until then, which limits these threads.
+    ///
+    /// Without a thread to spare, the file stays open and its slot taken for as
+    /// long as the process runs. So this can happen no more often than there are
+    /// slots, and the caller never waits.
+    fn close(self) {
+        if !matches!(self.command, Command::Play(_)) {
+            return;
+        }
+        let thread = std::thread::Builder::new().name("local-player-close".into());
+        #[cfg(test)]
+        let thread = if tests::NO_THREADS.get() {
+            // More than there are addresses, so the system refuses it.
+            thread.stack_size(1 << 50)
+        } else {
+            thread
+        };
+        // If this fails, it drops the closure, but not what is wrapped here.
+        let opened = ManuallyDrop::new(self);
+        let _ = thread.spawn(move || {
+            let opened = ManuallyDrop::into_inner(opened);
+            // Tests make storage hang here as well.
+            #[cfg(test)]
+            drop(opened.library.hang.blocking_read());
+            drop(opened);
+        });
     }
 }
 
@@ -298,8 +336,8 @@ impl Snapshot {
     }
 }
 
+/// All but a play, which [`RemotePlayer::play`] takes.
 pub(crate) enum RemoteCommand {
-    Play(Prepared),
     Next,
     Previous,
     Pause,
@@ -374,6 +412,12 @@ pub(crate) enum EntryKind {
 /// A name in the library and its kind, not its contents. Holds the path, but has
 /// no way to read it, and `Debug` shows only the kind. Equal entries name the
 /// same place and kind, so an identifier can be found again by entry.
+///
+/// Entries of one list share the path of their folder, and keep it in memory as
+/// long as any of them exists, also without the list. To limit the memory of
+/// many entries, count [`own_bytes`](Self::own_bytes) of each, and
+/// [`path_bytes`](Self::path_bytes) once for those that
+/// [share it](Self::shares_path_with).
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Entry {
     /// From the library root, without a final slash. Shared by a whole list.
@@ -406,10 +450,22 @@ impl Entry {
         }
     }
 
-    /// Bytes of its own name. The path of its folder is shared by the whole list
-    /// and counted once, by [`FolderList::path_bytes`].
-    pub(crate) fn name_bytes(&self) -> usize {
-        self.name.len()
+    /// Bytes that this entry alone keeps in memory, apart from what the allocator
+    /// adds.
+    pub(crate) fn own_bytes(&self) -> usize {
+        size_of::<Self>() + self.name.len()
+    }
+
+    /// The same for the path of its folder.
+    pub(crate) fn path_bytes(&self) -> usize {
+        // With the two counts of an `Arc`.
+        2 * size_of::<usize>() + self.parent.len()
+    }
+
+    /// Whether both keep the very same path in memory. Entries from two readings
+    /// of one folder do not, although they can be equal.
+    pub(crate) fn shares_path_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.parent, &other.parent)
     }
 
     /// As the library takes it.
@@ -507,11 +563,6 @@ impl FolderList {
         self.truncated
     }
 
-    /// Bytes of the path that all entries of this list share.
-    pub(crate) fn path_bytes(&self) -> usize {
-        self.path.len()
-    }
-
     /// Everything this keeps in memory, apart from what the allocator adds.
     pub(crate) fn held_bytes(&self) -> usize {
         size_of::<Self>()
@@ -523,24 +574,36 @@ impl FolderList {
     }
 }
 
-struct Ready {
-    command: Command,
-    kept: Kept,
+/// Something that can be played, open and checked. Keeps its storage slot until
+/// it is handed over, or its file is closed on another thread: do not let it
+/// wait for anything. Dropping it drops `held` on the same thread.
+pub(crate) struct Prepared<H> {
+    opened: Option<Opened>,
+    held: Option<H>,
 }
 
-/// Something that can be played, open and checked. Keeps its storage slot and
-/// `held` until it is handed over, or its file is closed on another thread.
-pub(crate) struct Prepared(Option<Ready>);
-
-impl Drop for Prepared {
+impl<H> Drop for Prepared<H> {
     fn drop(&mut self) {
-        if let Some(Ready { command, kept }) = self.0.take() {
-            close_elsewhere(command, Some(kept));
+        if let Some(opened) = self.opened.take() {
+            opened.close();
         }
     }
 }
 
-/// Every way in which `browse` and `prepare` fail.
+/// Every way in which `browse` and `prepare` fail. Nothing was handed over, so
+/// none of them is an unknown outcome. On the wire they become:
+///
+/// | Error | For a play | For a browse |
+/// | --- | --- | --- |
+/// | `Busy` | rejected `library_busy` | `rate_limited` |
+/// | `NotFound` | rejected `not_found` | `not_found` |
+/// | `PermissionDenied` | rejected `permission_denied` | `not_found` |
+/// | `NothingPlayable` | rejected `nothing_playable` | does not occur |
+/// | `NotARegularFile` | rejected `not_a_regular_file` | `not_found` |
+/// | `UnsupportedType` | rejected `unsupported_type` | `not_found` |
+/// | `UnsupportedKernel` | rejected `unsupported_kernel` | `unavailable` |
+/// | `Io` | rejected `library_io` | `unavailable` |
+/// | `Gone` | error `unavailable` | `unavailable` |
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LibraryError {
     /// All storage calls are taken. Nothing was read.
@@ -576,16 +639,22 @@ mod tests {
     use crate::local_player::Scratch;
     use nix::{sys::stat::Mode, unistd::mkfifo};
     use std::{
+        cell::Cell,
         fs,
         future::Future,
         os::unix::fs::symlink,
         path::{Path, PathBuf},
-        sync::mpsc,
+        sync::{mpsc, Mutex},
         time::Duration,
     };
     use tokio::{runtime::Runtime, time::timeout};
 
     const LIMIT: Duration = Duration::from_secs(20);
+
+    thread_local! {
+        /// Closing a file finds no thread to spare, if asked for on this one.
+        pub(super) static NO_THREADS: Cell<bool> = const { Cell::new(false) };
+    }
 
     struct Rig {
         remote: RemotePlayer,
@@ -725,8 +794,6 @@ mod tests {
             rig.file("secret/hidden.flac");
             let folder = rig.entry(&Entry::root(), "secret").await;
             let track = rig.entry(&folder, "hidden").await;
-            assert_eq!(folder.name_bytes(), 6);
-            assert_eq!(track.name_bytes(), 11);
             fs::remove_dir_all(rig.library.join("secret")).unwrap();
             let error = rig.remote.prepare(&track, ()).await.err();
             for text in [
@@ -752,9 +819,16 @@ mod tests {
             let folder = rig.entry(&Entry::root(), &folder).await;
             let list = rig.browse(&folder).await;
             assert_eq!((list.len(), list.truncated()), (1_024, false));
-            assert_eq!(list.path_bytes(), 255);
-            let names: usize = list.page(0, 1_024).map(|entry| entry.name_bytes()).sum();
-            assert_eq!(names, 1_024 * 255);
+            let names = 1_024 * 255;
+            let entries: Vec<_> = list.page(0, 1_024).collect();
+            for entry in &entries {
+                assert_eq!(entry.own_bytes(), size_of::<Entry>() + 255);
+                assert_eq!(entry.path_bytes(), 2 * size_of::<usize>() + 255);
+                assert!(entry.shares_path_with(&entries[0]));
+            }
+            // Read again, the path is another copy, although the entry is equal.
+            let again = rig.browse(&folder).await.page(0, 1).next().unwrap();
+            assert!(again == entries[0] && !again.shares_path_with(&entries[0]));
             assert!(list.held_bytes() >= names);
             assert!(list.held_bytes() <= 320 * 1024, "{}", list.held_bytes());
 
@@ -830,7 +904,7 @@ mod tests {
             let prepared = rig.remote.prepare(&album, ()).await.unwrap();
             // Only prepared, so nothing has happened.
             assert!(rig.remote.snapshot().unwrap().is_same_event(&before));
-            let mut handed = rig.remote.hand_over(RemoteCommand::Play(prepared)).unwrap();
+            let mut handed = rig.remote.play(prepared).0.unwrap();
             // Done, although nothing can be heard.
             assert_eq!(handed.finished().await, Outcome::Done);
             assert_eq!(handed.finished().await, Outcome::Done);
@@ -1026,9 +1100,11 @@ mod tests {
                             for _ in 0..4 {
                                 assert!(rig.remote.hand_over(RemoteCommand::Pause).is_ok());
                             }
-                            let play = RemoteCommand::Play(prepared);
-                            let refused = rig.remote.hand_over(play).err();
-                            assert_eq!(refused, Some(NotTaken::Full));
+                            let (refused, returned) = rig.remote.play(prepared);
+                            assert_eq!(refused.err(), Some(NotTaken::Full));
+                            // Given back, and not dropped.
+                            assert_eq!(Arc::strong_count(&held), 2);
+                            drop(returned);
                             // Only a stop still has a place.
                             let mut stop = rig.remote.hand_over(RemoteCommand::Stop).unwrap();
                             drop(busy);
@@ -1036,9 +1112,10 @@ mod tests {
                             assert!(rig.remote.snapshot().unwrap().track.is_none());
                         }
                         _ => {
-                            let play = RemoteCommand::Play(prepared);
-                            let mut handed = rig.remote.hand_over(play).unwrap();
-                            assert_eq!((Arc::strong_count(&held), rig.free_slots()), (1, 4));
+                            let (handed, returned) = rig.remote.play(prepared);
+                            let mut handed = handed.unwrap();
+                            assert_eq!((Arc::strong_count(&held), rig.free_slots()), (2, 4));
+                            drop(returned);
                             assert_eq!(handed.finished().await, Outcome::Done);
                         }
                     }
@@ -1048,6 +1125,76 @@ mod tests {
                     .await;
                 }
             }
+        });
+    }
+
+    /// The caller decides under a lock of its own, which its permit takes too.
+    #[test]
+    fn a_play_never_drops_what_the_caller_holds() {
+        struct Permit(Arc<Mutex<()>>);
+        impl Drop for Permit {
+            fn drop(&mut self) {
+                assert!(self.0.try_lock().is_ok(), "would wait for its own lock");
+            }
+        }
+        run(|rig| async move {
+            rig.file("1.flac");
+            let root = Entry::root();
+            let track = rig.entry(&root, "1").await;
+            let authority = Arc::new(Mutex::new(()));
+            for gone in [false, true] {
+                for entry in [&root, &track] {
+                    let permit = Permit(Arc::clone(&authority));
+                    // In the second round the player goes only after this.
+                    let prepared = rig.remote.prepare(entry, permit).await.unwrap();
+                    let player = gone.then(|| lock_player(&rig.remote.shared).take());
+                    let deciding = authority.lock().unwrap();
+                    let (result, permit) = rig.remote.play(prepared);
+                    assert_eq!(result.is_ok(), !gone);
+                    drop(deciding);
+                    drop(permit);
+                    if let Some(player) = player {
+                        *lock_player(&rig.remote.shared) = player;
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_file_that_does_not_close_holds_up_nobody() {
+        run(|rig| async move {
+            rig.file("1.flac");
+            let track = rig.entry(&Entry::root(), "1").await;
+            for (threads, refused) in [(true, false), (true, true), (false, false), (false, true)] {
+                let prepared = rig.remote.prepare(&track, ()).await.unwrap();
+                let before = rig.free_slots();
+                let hang = rig.remote.shared.library.hang.write().await;
+                NO_THREADS.set(!threads);
+                if refused {
+                    let busy = rig.hold();
+                    let mut pauses: Vec<_> = (0..4)
+                        .map(|_| rig.remote.hand_over(RemoteCommand::Pause).unwrap())
+                        .collect();
+                    let (result, ()) = rig.remote.play(prepared);
+                    assert_eq!(result.err(), Some(NotTaken::Full));
+                    drop(busy);
+                    let last = pauses.last_mut().unwrap();
+                    assert_eq!(last.finished().await, Outcome::NotActive);
+                } else {
+                    drop(prepared);
+                }
+                NO_THREADS.set(false);
+                // Returned, although the file is still open.
+                assert_eq!(rig.free_slots(), before);
+                drop(hang);
+                if threads {
+                    until("still open", || rig.free_slots() == before + 1).await;
+                }
+            }
+            // Both that found no thread keep their slots. The others still work.
+            assert_eq!(rig.free_slots(), 2);
+            assert!(rig.remote.prepare(&track, ()).await.is_ok());
         });
     }
 
