@@ -16,6 +16,7 @@ from homeassistant.config_entries import (
     ConfigFlow,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import frame
 from homeassistant.helpers import issue_registry as ir
 
 from custom_components import cassist
@@ -81,6 +82,7 @@ class RuntimeCase(unittest.IsolatedAsyncioTestCase):
         self.hass = HomeAssistant(temporary)
         self.addAsyncCleanup(self.hass.async_stop, force=True)
         loader.async_setup(self.hass)
+        frame.async_setup(self.hass)
         self.hass.config_entries = ConfigEntries(self.hass, {})
         await ir.async_load(self.hass)
         self.integration = loader.Integration(

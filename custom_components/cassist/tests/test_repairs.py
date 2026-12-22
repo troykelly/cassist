@@ -1,5 +1,6 @@
 """Repairs exist exactly while they are true, and their windows act once."""
 
+import asyncio
 import unittest
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -14,7 +15,12 @@ from custom_components.cassist._local_transport import IdentityMismatch
 from custom_components.cassist.const import COMMANDS, DOMAIN
 from custom_components.cassist.runtime import Access
 from custom_components.cassist.storage import PairingFile, StorageFailed
-from custom_components.cassist.tests.runtime_fixture import DAY, NAME, RuntimeCase
+from custom_components.cassist.tests.runtime_fixture import (
+    DAY,
+    NAME,
+    EntryVersion,
+    RuntimeCase,
+)
 
 
 def repairs_manager(hass):
@@ -88,6 +94,23 @@ class RepairsTest(RuntimeCase):
             self.assertEqual(window["step_id"], "reconfigure")
             self.assertEqual(result["next_flow"][1], window["flow_id"])
         self.assertEqual(self.issues(), {"approval_ending"})  # until paired again
+
+    async def test_two_windows_of_the_reminder_open_one_pairing_window(self):
+        await self.live(days=6)
+        gate = asyncio.Event()
+
+        async def slow(flow, _input=None):
+            await gate.wait()
+            return flow.async_show_form(step_id="reconfigure")
+
+        flows = [await self.open_fix("approval_ending") for _ in range(2)]
+        with patch.object(EntryVersion, "async_step_reconfigure", slow):
+            both = [asyncio.create_task(flow.async_step_confirm({})) for flow in flows]
+            await self.idle()
+            gate.set()
+            results = await asyncio.gather(*both)
+        window, = self.hass.config_entries.flow.async_progress()
+        self.assertEqual({result["next_flow"][1] for result in results}, {window["flow_id"]})
 
     async def not_confirmed(self):
         self.entry = await self.add_entry()

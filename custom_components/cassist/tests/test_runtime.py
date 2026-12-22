@@ -3,12 +3,13 @@
 import asyncio
 import unittest
 from dataclasses import replace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.core import CoreState
 
-from custom_components.cassist import _player_link, client, runtime
+from custom_components.cassist import _player_link, client, issues, runtime
 from custom_components.cassist._local_transport import IdentityMismatch
 from custom_components.cassist._player_types import (
     Command,
@@ -249,6 +250,125 @@ class ConnectionTest(RuntimeCase):
         async with self.entry.setup_lock:
             await self.entry.async_remove(self.hass)
         self.assertIsNone(await self.pairings.pairing(self.entry.data["pairing"]))
+
+    async def test_two_ends_wait_for_the_same_work(self):
+        player = await self.live()
+        gate = asyncio.Event()
+        close = player._link.close
+
+        async def slow():
+            await gate.wait()
+            await close()
+
+        with patch.object(player._link, "close", slow):
+            unload = asyncio.create_task(self.unload(self.entry))
+            await self.idle()
+            stop = asyncio.create_task(player.stop())
+            await self.idle()
+            self.assertFalse(unload.done() or stop.done())
+            stop.cancel()  # one that gives up does not end the work
+            await self.idle()
+            gate.set()
+            self.assertTrue(await unload)
+        self.assertEqual((player._tasks, self.time.timers), (set(), []))
+        self.assertEqual(await self.flags(), (True, True))
+
+    async def slow_setup(self):
+        """Start a setup whose platforms are not loaded yet."""
+        gate = asyncio.Event()
+
+        async def load(*_):
+            await gate.wait()
+
+        self.forward.side_effect = load
+        self.entry = await self.add_entry()
+        setup = asyncio.create_task(self.set_up(self.entry))
+        await self.until(lambda: self.forward.called)
+        return gate, setup
+
+    async def test_an_unload_waits_for_a_slow_setup(self):
+        gate, setup = await self.slow_setup()
+        unload = asyncio.create_task(self.unload(self.entry))
+        await self.idle()
+        self.assertFalse(unload.done())
+        self.assertEqual(self.links, 0)  # no connection before the entities
+        gate.set()
+        player = await setup
+        self.assertTrue(await unload)
+        self.assertEqual((player._tasks, self.time.timers, player._link), (set(), [], None))
+        await self.until(lambda: self.engine.connections == 0)
+        self.assertEqual(await self.flags(), (True, True))
+
+    async def test_no_connection_starts_while_home_assistant_stops(self):
+        gate, setup = await self.slow_setup()
+        self.hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+        await self.idle()
+        gate.set()
+        player = await setup
+        await self.idle()
+        self.assertEqual((self.links, player._tasks, self.time.timers), (0, set(), []))
+        self.assertEqual(await self.flags(), (True, True))
+
+    async def test_a_setup_that_meets_the_end_of_home_assistant_changes_nothing(self):
+        self.entry = await self.add_entry()
+
+        async def stopping(_hass):
+            self.hass.set_state(CoreState.stopping)
+
+        with patch.object(issues, "raise_leftovers", stopping), self.assertLogs(level="ERROR"):
+            await self.set_up(self.entry)
+        self.assertIs(self.entry.state, ConfigEntryState.SETUP_ERROR)
+        self.forward.assert_not_called()
+        self.assertEqual((self.links, self.time.timers), (0, []))
+        self.assertEqual(await self.flags(), (True, True))
+
+    async def failed_unload(self):
+        player = await self.live()
+        with patch.object(self.hass.config_entries, "async_unload_platforms", AsyncMock(return_value=False)):
+            self.assertFalse(await self.unload(self.entry))
+        self.assertIs(player.access, Access.LIVE)
+        return player
+
+    async def remove(self):
+        async with self.entry.setup_lock:
+            await self.entry.async_remove(self.hass)
+
+    async def test_removal_after_a_failed_unload_still_ends_everything(self):
+        player = await self.failed_unload()
+        await self.remove()
+        self.assertEqual((player._tasks, self.time.timers, player._link), (set(), [], None))
+        await self.until(lambda: self.engine.connections == 0)
+        self.assertIsNone(await self.pairings.pairing(self.entry.data["pairing"]))
+
+    async def test_a_connection_that_does_not_end_cannot_keep_the_token(self):
+        for problem in ("hangs", "fails"):
+            with self.subTest(problem=problem):
+                player = await self.failed_unload()
+                forever = asyncio.Event()
+
+                async def broken(problem=problem, forever=forever):
+                    if problem == "fails":
+                        raise ValueError("synthetic-sensitive-detail")
+                    await forever.wait()
+
+                with (
+                    patch.object(player, "_stop", broken), patch.object(runtime, "STOP_SECONDS", 0),
+                    self.assertLogs("custom_components.cassist", "WARNING") as logs,
+                ):
+                    await self.remove()
+                self.assertNotIn("synthetic-sensitive-detail", "".join(logs.output))
+                self.assertIsNone(await self.pairings.pairing(self.entry.data["pairing"]))
+                forever.set()
+                await player._stop()
+
+    async def test_a_token_that_cannot_be_deleted_does_not_keep_the_connection(self):
+        player = await self.failed_unload()
+        with (
+            patch.object(PairingFile, "delete", side_effect=StorageFailed),
+            self.assertLogs("custom_components.cassist", "WARNING"),
+        ):
+            await self.remove()
+        self.assertEqual((player._tasks, self.time.timers, player._link), (set(), [], None))
 
 
 class CommandTest(RuntimeCase):

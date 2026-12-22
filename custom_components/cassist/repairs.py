@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
 from homeassistant.components.repairs import RepairsFlow
@@ -21,6 +22,8 @@ if TYPE_CHECKING:
     from homeassistant.components.repairs import RepairsFlowResult
     from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
+
+_OPENING = "cassist.opening_pairing"
 
 
 class _Flow(RepairsFlow):
@@ -56,13 +59,16 @@ class ApprovalEndingFlow(_Flow):
     async def _confirmed(self) -> RepairsFlowResult:
         if (entry := self._entry()) is None:
             return self.async_create_entry(data={})
-        flow = next(entry.async_get_active_flows(self.hass, {SOURCE_RECONFIGURE, SOURCE_REAUTH}), None)
-        if flow is None:
-            flow = await self.hass.config_entries.flow.async_init(
-                DOMAIN, context={"source": SOURCE_RECONFIGURE, "entry_id": entry.entry_id},
-            )
-            if flow["type"] is FlowResultType.ABORT:
-                return self.async_abort(reason="pair_again")
+        # Core lists a flow only once its first step is done. So the second of
+        # two repair windows waits, and then finds the pairing window.
+        async with self.hass.data.setdefault(_OPENING, asyncio.Lock()):
+            flow = next(entry.async_get_active_flows(self.hass, {SOURCE_RECONFIGURE, SOURCE_REAUTH}), None)
+            if flow is None:
+                flow = await self.hass.config_entries.flow.async_init(
+                    DOMAIN, context={"source": SOURCE_RECONFIGURE, "entry_id": entry.entry_id},
+                )
+                if flow["type"] is FlowResultType.ABORT:
+                    return self.async_abort(reason="pair_again")
         return self.async_abort(reason="pair_again", next_flow=(FlowType.CONFIG_FLOW, flow["flow_id"]))
 
 

@@ -54,6 +54,7 @@ _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS = (Platform.MEDIA_PLAYER, Platform.SENSOR)
 IDLE_SECONDS = 60  # the engine closes a connection without a watch after this
+STOP_SECONDS = 10  # at most, before a removal goes on without it
 BROWSE_SECONDS = 20
 BROWSE_PAGES = 16
 BROWSE_WAITING = 4
@@ -154,7 +155,11 @@ class PlayerRuntime:
         self._commands: dict[Literal["stop", "other"], asyncio.Task[Reply]] = {}
         self._browse_lock = asyncio.Lock()
         self._browse_runs = 0
-        self._remove_stop_listener: Callable[[], None] | None = None
+        self._stopping: asyncio.Task[None] | None = None
+        # From the beginning, because the platforms can take a while to load.
+        self._remove_stop_listener: Callable[[], None] | None = hass.bus.async_listen_once(
+            EVENT_HOMEASSISTANT_STOP, self._on_home_assistant_stop,
+        )
 
     # For the entities
 
@@ -232,9 +237,8 @@ class PlayerRuntime:
 
     def start(self) -> None:
         """Make the one attempt that each setup permits."""
-        self._remove_stop_listener = self._hass.bus.async_listen_once(
-            EVENT_HOMEASSISTANT_STOP, self._on_home_assistant_stop,
-        )
+        if self._stopped or self._hass.is_stopping:
+            return
         self._check_reminder()
         self._start_attempt()
 
@@ -244,9 +248,16 @@ class PlayerRuntime:
         await self.stop()
 
     async def stop(self) -> None:
-        """Leave no task, timer or connection behind."""
-        if self._stopped:
-            return
+        """Leave no task, timer or connection behind.
+
+        An unload and the end of Home Assistant can meet here. Both wait for
+        the same work, which goes on if one of them gives up.
+        """
+        if self._stopping is None:
+            self._stopping = self._hass.async_create_task(self._stop(), "cassist stop", eager_start=True)
+        await asyncio.shield(self._stopping)
+
+    async def _stop(self) -> None:
         self._guard.tick()
         settled = not self._guard.blocked and not self._commands
         self._stopped = True
@@ -635,6 +646,13 @@ async def async_setup_player(
         await issues.raise_leftovers(hass)
     except StorageFailed:
         _LOGGER.warning("Could not look for unfinished pairings of Cassist")
+    if hass.is_stopping:
+        # Nothing was sent, so this must not cost the next start a quiet minute.
+        try:
+            await pairings.set_flags(handle, settled=stored.settled)
+        except StorageFailed:
+            _LOGGER.warning("Could not save the state of %s", entry.title)
+        raise ConfigEntryError("Home Assistant is stopping")
     runtime = entry.runtime_data = PlayerRuntime(hass, entry, pairings, stored, around)
     try:
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -656,6 +674,17 @@ async def async_unload_player(hass: HomeAssistant, entry: ConfigEntry) -> bool |
 
 async def async_remove_player(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Delete the token; the pairing on the player ends by itself."""
+    # Still there only if the platforms could not be unloaded. Core then
+    # removes the entry without calling the unload again.
+    if isinstance(runtime := getattr(entry, "runtime_data", None), PlayerRuntime):
+        try:
+            async with asyncio.timeout(STOP_SECONDS):
+                await runtime.stop()
+        except TimeoutError:
+            _LOGGER.warning("The connection to %s did not end in time", entry.title)
+        except Exception as error:  # noqa: BLE001 - the token must go anyway
+            _LOGGER.error("Unexpected %s while stopping the player", type(error).__name__)
+        runtime.remove_issues()
     handle = entry.data.get(CONF_PAIRING)
     if isinstance(handle, str):
         try:
