@@ -197,10 +197,14 @@ async def recover(hass: HomeAssistant) -> None:
     if recovery.again_in is not None:
         recover_later(hass, recovery.again_in)
     for note in recovery.orphaned:
-        await _say_orphaned(hass, note)
+        _say_orphaned(hass, note)
+    # "A key may be left" may not be true any more. This reads the file only if
+    # there is such a repair.
+    await clear_deleted(hass)
 
 
-async def _say_orphaned(hass: HomeAssistant, note: str) -> None:
+@callback
+def _say_orphaned(hass: HomeAssistant, note: str) -> None:
     """Say that keys without a player were deleted, but maybe not their pairings.
 
     Core calls nothing of ours if it removes a player while our files are
@@ -225,8 +229,6 @@ async def _say_orphaned(hass: HomeAssistant, note: str) -> None:
         translation_placeholders=COMMANDS,
     )
     _later(hass, issue_id, SAVED_SECONDS, _tell, issue_id, note)
-    # "A key may be left" is no longer true for the keys deleted just now.
-    await clear_deleted(hass)
 
 
 @callback
