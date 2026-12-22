@@ -18,6 +18,9 @@ use std::{
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(target_os = "linux")]
+#[allow(dead_code)] // Used by the next change, which restores paired controllers.
+mod persist;
 #[cfg(test)]
 mod tests;
 

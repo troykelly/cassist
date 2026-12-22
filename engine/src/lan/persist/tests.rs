@@ -1,0 +1,882 @@
+use super::*;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use fault::{At, Fault};
+use nix::unistd::mkfifo;
+use std::{
+    fs::{self, File, Permissions},
+    os::unix::fs::{symlink, MetadataExt, PermissionsExt},
+    path::PathBuf,
+};
+
+/// Makes a chosen system call of this thread fail, or be the last one.
+pub(super) mod fault {
+    use super::super::Step;
+    use nix::errno::Errno;
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, Debug)]
+    pub(in super::super) enum Fault {
+        /// The call has no effect and fails.
+        Fail(Errno),
+        /// The call takes effect, but reports a failure.
+        FailAfter(Errno),
+        /// A signal arrives first.
+        Interrupt,
+        /// The process ends just before the call: nothing later has an effect.
+        DieBefore,
+        /// The process ends just after the call.
+        DieAfter,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(in super::super) enum At {
+        Call(usize),
+        First(Step),
+    }
+
+    /// One attempted call, and whether it took effect.
+    #[derive(Clone, Copy, Debug)]
+    pub(in super::super) struct Call {
+        pub(in super::super) step: Step,
+        pub(in super::super) done: bool,
+    }
+
+    struct State {
+        plan: Option<(At, Fault)>,
+        dead: bool,
+        limit: usize,
+        trace: Vec<Call>,
+    }
+
+    impl State {
+        const IDLE: Self = Self {
+            plan: None,
+            dead: false,
+            limit: usize::MAX,
+            trace: Vec::new(),
+        };
+    }
+
+    thread_local! {
+        static STATE: RefCell<State> = const { RefCell::new(State::IDLE) };
+    }
+
+    /// Starts recording. `limit` is the most bytes that one transfer moves.
+    pub(in super::super) fn start(plan: Option<(At, Fault)>, limit: usize) {
+        STATE.with_borrow_mut(|state| {
+            *state = State {
+                plan,
+                limit,
+                ..State::IDLE
+            };
+        });
+    }
+
+    /// Ends the fault, and returns every call since `start`.
+    pub(in super::super) fn finish() -> Vec<Call> {
+        STATE
+            .with_borrow_mut(|state| std::mem::replace(state, State::IDLE))
+            .trace
+    }
+
+    pub(in super::super) fn transfer(wanted: usize) -> usize {
+        STATE.with_borrow(|state| wanted.min(state.limit))
+    }
+
+    pub(in super::super) fn run<T>(
+        step: Step,
+        mut call: impl FnMut() -> nix::Result<T>,
+    ) -> nix::Result<T> {
+        let fault = STATE.with_borrow_mut(|state| {
+            if state.dead {
+                return Some(Fault::DieBefore);
+            }
+            let hit = match state.plan {
+                Some((At::Call(index), _)) => index == state.trace.len(),
+                Some((At::First(wanted), _)) => wanted == step,
+                None => false,
+            };
+            if hit {
+                state.plan.take().map(|(_, fault)| fault)
+            } else {
+                None
+            }
+        });
+        let (result, done) = match fault {
+            Some(Fault::Fail(error)) => (Err(error), false),
+            Some(Fault::Interrupt) => (Err(Errno::EINTR), false),
+            Some(Fault::DieBefore) => (Err(Errno::EIO), false),
+            None | Some(Fault::FailAfter(_) | Fault::DieAfter) => {
+                let result = call();
+                let done = result.is_ok();
+                match fault {
+                    Some(Fault::FailAfter(error)) => (Err(error), done),
+                    Some(_) => (Err(Errno::EIO), done),
+                    None => (result, done),
+                }
+            }
+        };
+        STATE.with_borrow_mut(|state| {
+            state.dead |= matches!(fault, Some(Fault::DieBefore | Fault::DieAfter));
+            state.trace.push(Call { step, done });
+        });
+        result
+    }
+}
+
+const STEPS: [Step; 16] = [
+    Step::CreateOwnerProbe,
+    Step::StatOwnerProbe,
+    Step::StatDirectory,
+    Step::ReopenDirectory,
+    Step::LockDirectory,
+    Step::OpenFile,
+    Step::StatFile,
+    Step::ReadFile,
+    Step::StatTemporary,
+    Step::RemoveTemporary,
+    Step::CreateTemporary,
+    Step::SetTemporaryMode,
+    Step::WriteTemporary,
+    Step::SyncTemporary,
+    Step::Rename,
+    Step::SyncDirectory,
+];
+const FAULTS: [Fault; 6] = [
+    Fault::Fail(Errno::EIO),
+    Fault::Fail(Errno::ENOSPC),
+    Fault::FailAfter(Errno::EIO),
+    Fault::Interrupt,
+    Fault::DieBefore,
+    Fault::DieAfter,
+];
+/// Splits every file here into several reads and writes.
+const SHORT: usize = 300;
+const GOLDEN: &str = concat!(
+    r#"{"version":1,"checksum":"fbd3a20f4a58382a4f418efccc0b6234"#,
+    r#"072bf37838c3dc9bbcc6716ea7813b81","#,
+    r#""body":{"origin":"https://engine.example:8443","#,
+    r#""pin":"0707070707070707070707070707070707070707070707070707070707070707","#,
+    r#""wallHighWater":10,"records":["#,
+    r#"{"controllerId":"AQEBAQEBAQEBAQEBAQEBAQ","grantId":"ZWVlZWVlZWVlZWVlZWVlZQ","#,
+    r#""tokenDigest":"ababababababababababababababababababababababababababababababab01","#,
+    r#""control":true,"expiresAt":1001}]}}"#,
+    "\n"
+);
+
+/// A synthetic private directory, removed at the end of the test.
+struct Directory(PathBuf);
+
+impl Directory {
+    fn new() -> Self {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "cassist-synthetic-pairing-{:032x}",
+            u128::from_ne_bytes(nonce)
+        ));
+        fs::create_dir(&path).unwrap();
+        let directory = Self(path);
+        directory.mode(0o700);
+        directory
+    }
+
+    /// Already holds the content of `old`.
+    fn seeded() -> Self {
+        let directory = Self::new();
+        directory.put(FILE, GOLDEN.as_bytes());
+        directory
+    }
+
+    fn mode(&self, mode: u32) {
+        fs::set_permissions(&self.0, Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    fn put(&self, name: &str, bytes: &[u8]) {
+        fs::write(self.path(name), bytes).unwrap();
+        self.set_mode(name, 0o600);
+    }
+
+    fn set_mode(&self, name: &str, mode: u32) {
+        fs::set_permissions(self.path(name), Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn descriptor(&self) -> OwnedFd {
+        File::open(&self.0).unwrap().into()
+    }
+
+    fn open(&self) -> Result<(Store, Loaded), Error> {
+        Store::open(self.descriptor(), &identity())
+    }
+
+    fn loaded(&self) -> Loaded {
+        self.open().unwrap().1
+    }
+
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(&self.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn identity() -> Identity {
+    Identity {
+        origin: "https://engine.example:8443".to_owned(),
+        pin: [7; 32],
+    }
+}
+
+fn record(number: u8) -> Record {
+    let mut token_digest = [0xab; 32];
+    token_digest[31] = number;
+    Record {
+        controller_id: URL_SAFE_NO_PAD.encode([number; 16]),
+        grant_id: URL_SAFE_NO_PAD.encode([number + 100; 16]),
+        token_digest,
+        control: number % 2 == 1,
+        expires_at: 1_000 + u64::from(number),
+    }
+}
+
+fn content(numbers: &[u8], wall_high_water: u64) -> Loaded {
+    Loaded {
+        records: numbers.iter().copied().map(record).collect(),
+        wall_high_water,
+    }
+}
+
+fn old() -> Loaded {
+    content(&[1], 10)
+}
+
+fn save(store: &mut Store, content: &Loaded) -> Result<(), Error> {
+    store.save(&content.records, content.wall_high_water)
+}
+
+fn failed(cause: Cause, durable: Durable) -> Result<(), Error> {
+    Err(Error::Save { cause, durable })
+}
+
+/// A file with a correct checksum around any body.
+fn sealed(body: &str) -> Vec<u8> {
+    seal(body.as_bytes()).to_vec()
+}
+
+fn golden_body() -> &'static str {
+    let (_, body) = GOLDEN.split_once(r#""body":"#).unwrap();
+    body.strip_suffix("}\n").unwrap()
+}
+
+fn decoded(bytes: &[u8]) -> Result<Loaded, Error> {
+    decode(bytes, &identity())
+}
+
+#[test]
+fn round_trip_keeps_every_field_and_the_file_is_private() {
+    let directory = Directory::new();
+    let (mut store, loaded) = directory.open().unwrap();
+    assert_eq!(loaded, content(&[], 0));
+    assert!(directory.names().is_empty());
+
+    for expected in [content(&[1, 2, 3], 10), content(&[], 11), content(&[4], 12)] {
+        save(&mut store, &expected).unwrap();
+        drop(store);
+        assert_eq!(directory.names(), [FILE]);
+        let metadata = fs::metadata(directory.path(FILE)).unwrap();
+        assert_eq!(metadata.mode() & 0o7777, 0o600);
+        assert_eq!(metadata.nlink(), 1);
+        let (reopened, loaded) = directory.open().unwrap();
+        assert_eq!(loaded, expected);
+        store = reopened;
+    }
+}
+
+#[test]
+fn the_format_is_fixed() {
+    assert_eq!(decoded(GOLDEN.as_bytes()), Ok(old()));
+    let bytes = encode(&identity(), &old().records, 10).unwrap();
+    assert_eq!(std::str::from_utf8(&bytes).unwrap(), GOLDEN);
+    assert_eq!(sealed(golden_body()), GOLDEN.as_bytes());
+}
+
+#[test]
+fn the_largest_content_fits_without_growing_a_buffer() {
+    let identity = Identity {
+        origin: "o".repeat(MAX_ORIGIN),
+        pin: [255; 32],
+    };
+    let records: Vec<_> = (0..MAX_RECORDS)
+        .map(|number| Record {
+            control: false,
+            expires_at: MAX_WIRE_INTEGER,
+            ..record(u8::try_from(number).unwrap())
+        })
+        .collect();
+    let bytes = encode(&identity, &records, MAX_WIRE_INTEGER).unwrap();
+    assert!(bytes.len() <= ENCODED_CAPACITY);
+    assert_eq!(decode(&bytes, &identity).unwrap().records, records);
+}
+
+#[test]
+fn every_fault_while_saving_leaves_old_or_new_and_reports_the_truth() {
+    for seeded in [true, false] {
+        let before = if seeded { old() } else { content(&[], 0) };
+        let new = content(&[1, 2, 3], 20);
+        let later = content(&[2, 5], 30);
+        // Runs one save, beside a stale temporary file, with one fault.
+        let attempt = |plan| {
+            let directory = if seeded {
+                Directory::seeded()
+            } else {
+                Directory::new()
+            };
+            let (mut store, _) = directory.open().unwrap();
+            directory.put(TEMPORARY, b"stale");
+            fault::start(plan, SHORT);
+            let result = save(&mut store, &new);
+            (directory, store, result, fault::finish())
+        };
+
+        let (_, _, result, calls) = attempt(None);
+        assert_eq!(result, Ok(()));
+        let writes = calls
+            .iter()
+            .filter(|call| call.step == Step::WriteTemporary)
+            .count();
+        assert!(writes > 1);
+        let mut order: Vec<_> = calls.iter().map(|call| call.step).collect();
+        order.dedup();
+        assert_eq!(order, STEPS[8..]);
+
+        for (index, call) in calls.iter().enumerate() {
+            for fault in FAULTS {
+                for retry in [false, true] {
+                    let (directory, mut store, result, trace) =
+                        attempt(Some((At::Call(index), fault)));
+                    let case = format!("{seeded} {:?} {fault:?} {retry}", call.step);
+                    let renamed = trace
+                        .iter()
+                        .any(|call| call.step == Step::Rename && call.done);
+                    let tried = trace.iter().any(|call| call.step == Step::Rename);
+                    let died = matches!(fault, Fault::DieBefore | Fault::DieAfter);
+
+                    match (fault, result) {
+                        (Fault::Interrupt, result) => assert_eq!(result, Ok(()), "{case}"),
+                        // Nobody sees what a process that died would report.
+                        (Fault::DieBefore | Fault::DieAfter, _) => {}
+                        (
+                            Fault::Fail(error) | Fault::FailAfter(error),
+                            Err(Error::Save { cause, durable }),
+                        ) => {
+                            assert_eq!(cause, Cause::from(error), "{case}");
+                            // "Old" is a promise, so the name never changed.
+                            assert!(durable == Durable::Unknown || !renamed, "{case}");
+                            // "Unknown" is given only where it is needed.
+                            assert_eq!(durable == Durable::Unknown, tried, "{case}");
+                        }
+                        (_, result) => panic!("{case}: {result:?}"),
+                    }
+
+                    if retry && !died {
+                        save(&mut store, &later).unwrap();
+                        drop(store);
+                        assert_eq!(directory.loaded(), later, "{case}");
+                    } else {
+                        drop(store);
+                        let expected = if renamed { &new } else { &before };
+                        assert_eq!(directory.loaded(), *expected, "{case}");
+                        // What was left behind does not stop the next save.
+                        save(&mut directory.open().unwrap().0, &later).unwrap();
+                        assert_eq!(directory.loaded(), later, "{case}");
+                    }
+                    assert_eq!(directory.names(), [FILE], "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_fault_while_opening_changes_nothing() {
+    let attempt = |plan| {
+        let directory = Directory::seeded();
+        directory.put(TEMPORARY, b"stale");
+        fault::start(plan, SHORT);
+        let result = directory.open();
+        (directory, result, fault::finish())
+    };
+    let (_, result, calls) = attempt(None);
+    assert_eq!(result.unwrap().1, old());
+    let mut order: Vec<_> = calls.iter().map(|call| call.step).collect();
+    order.dedup();
+    let mut expected = STEPS[..10].to_vec();
+    expected.push(Step::SyncDirectory);
+    assert_eq!(order, expected);
+
+    for (index, call) in calls.iter().enumerate() {
+        for fault in FAULTS {
+            let (directory, result, _) = attempt(Some((At::Call(index), fault)));
+            let case = format!("{:?} {fault:?}", call.step);
+            match fault {
+                Fault::Interrupt => assert_eq!(result.unwrap().1, old(), "{case}"),
+                Fault::Fail(error) | Fault::FailAfter(error) => {
+                    assert_eq!(result.unwrap_err(), Error::Unavailable(error), "{case}");
+                }
+                Fault::DieBefore | Fault::DieAfter => drop(result),
+            }
+            assert_eq!(directory.loaded(), old(), "{case}");
+            assert_eq!(directory.names(), [FILE], "{case}");
+        }
+    }
+}
+
+#[test]
+fn the_result_stays_unknown_until_the_directory_is_synced() {
+    let directory = Directory::seeded();
+    let (mut store, _) = directory.open().unwrap();
+    let mut save_with = |step, numbers: &[u8]| {
+        let plan = (At::First(step), Fault::Fail(Errno::EIO));
+        fault::start(Some(plan), usize::MAX);
+        let result = save(&mut store, &content(numbers, 10));
+        fault::finish();
+        result
+    };
+    let io = Cause::Io(Errno::EIO);
+    assert_eq!(
+        save_with(Step::CreateTemporary, &[2]),
+        failed(io, Durable::Old)
+    );
+    assert_eq!(
+        save_with(Step::SyncDirectory, &[3]),
+        failed(io, Durable::Unknown)
+    );
+    // This one changed nothing, but the one before it is still unsettled.
+    assert_eq!(
+        save_with(Step::CreateTemporary, &[4]),
+        failed(io, Durable::Unknown)
+    );
+    // No save opens the stored file, so this plan never strikes.
+    assert_eq!(save_with(Step::OpenFile, &[5]), Ok(()));
+    assert_eq!(
+        save_with(Step::CreateTemporary, &[6]),
+        failed(io, Durable::Old)
+    );
+    drop(store);
+    assert_eq!(directory.loaded(), content(&[5], 10));
+}
+
+#[test]
+fn any_truncation_or_flipped_bit_is_an_error() {
+    let good = GOLDEN.as_bytes();
+    for length in 0..good.len() {
+        assert_eq!(decoded(&good[..length]), Err(Error::Damaged), "{length}");
+    }
+    let version = GOLDEN.find('1').unwrap();
+    for index in 0..good.len() {
+        for bit in 0..8 {
+            let mut bytes = good.to_vec();
+            bytes[index] ^= 1 << bit;
+            let expected = if index == version && bytes[index].is_ascii_digit() {
+                Error::UnsupportedVersion
+            } else {
+                Error::Damaged
+            };
+            assert_eq!(decoded(&bytes), Err(expected), "{index} {bit}");
+        }
+    }
+}
+
+#[test]
+fn a_refused_file_is_reported_and_left_alone() {
+    let text = |from: &str, to: &str| {
+        assert_eq!(GOLDEN.matches(from).count(), 1);
+        GOLDEN.replace(from, to).into_bytes()
+    };
+    // These have a correct checksum, so only the strict form refuses them.
+    let body = |from: &str, to: &str| {
+        assert_eq!(golden_body().matches(from).count(), 1);
+        sealed(&golden_body().replace(from, to))
+    };
+    let mut trailing = GOLDEN.as_bytes().to_vec();
+    trailing.push(b' ');
+    let mut largest = GOLDEN.as_bytes().to_vec();
+    largest.resize(MAX_FILE, b' ');
+    let mut oversized = largest.clone();
+    oversized.push(b' ');
+    let entry = golden_body()
+        .split_once('[')
+        .and_then(|(_, rest)| rest.strip_suffix("]}"))
+        .unwrap();
+
+    for (name, bytes, expected) in [
+        ("empty", Vec::new(), Error::Damaged),
+        (
+            "truncated",
+            GOLDEN.as_bytes()[..200].to_vec(),
+            Error::Damaged,
+        ),
+        ("trailing", trailing, Error::Damaged),
+        ("largest", largest, Error::Damaged),
+        ("oversized", oversized, Error::TooLarge),
+        (
+            "unknown field",
+            text(r#""body":"#, r#""extra":1,"body":"#),
+            Error::Damaged,
+        ),
+        (
+            "unknown body field",
+            body(r#""pin":"#, r#""extra":1,"pin":"#),
+            Error::Damaged,
+        ),
+        (
+            "unknown record field",
+            body(r#""control":"#, r#""extra":1,"control":"#),
+            Error::Damaged,
+        ),
+        (
+            "duplicate version",
+            text(r#""version":1"#, r#""version":1,"version":1"#),
+            Error::Damaged,
+        ),
+        (
+            "duplicate body field",
+            body(
+                r#""wallHighWater":10"#,
+                r#""wallHighWater":10,"wallHighWater":10"#,
+            ),
+            Error::Damaged,
+        ),
+        (
+            "duplicate record field",
+            body(r#""control":true"#, r#""control":true,"control":true"#),
+            Error::Damaged,
+        ),
+        (
+            "duplicate record",
+            body(entry, &format!("{entry},{entry}")),
+            Error::Damaged,
+        ),
+        (
+            "too many records",
+            body(entry, &[entry; MAX_RECORDS + 1].join(",")),
+            Error::TooLarge,
+        ),
+        (
+            "uppercase digest",
+            body("tokenDigest\":\"ab", "tokenDigest\":\"AB"),
+            Error::Damaged,
+        ),
+        (
+            "short digest",
+            body("tokenDigest\":\"ab", "tokenDigest\":\""),
+            Error::Damaged,
+        ),
+        (
+            "escaped string",
+            body("https", r"\u0068ttps"),
+            Error::Damaged,
+        ),
+        (
+            "identifier with spare bits",
+            body("AQEBAQEBAQEBAQEBAQEBAQ", "AQEBAQEBAQEBAQEBAQEBAR"),
+            Error::Damaged,
+        ),
+        (
+            "no expiry",
+            body(r#""expiresAt":1001"#, r#""expiresAt":0"#),
+            Error::Damaged,
+        ),
+        ("space", body(r#""pin":"#, r#" "pin":"#), Error::Damaged),
+        (
+            "next version",
+            text(r#""version":1"#, r#""version":2"#),
+            Error::UnsupportedVersion,
+        ),
+        (
+            "different later format",
+            br#"{"version":9,"content":[]}"#.to_vec(),
+            Error::UnsupportedVersion,
+        ),
+        (
+            "other origin",
+            body("engine.example", "other.example"),
+            Error::OtherIdentity,
+        ),
+        (
+            "other pin",
+            body(r#""pin":"07"#, r#""pin":"08"#),
+            Error::OtherIdentity,
+        ),
+    ] {
+        let directory = Directory::new();
+        directory.put(FILE, &bytes);
+        directory.put(TEMPORARY, b"stale");
+        // A refused file does not leave the directory locked either.
+        for _ in 0..2 {
+            assert_eq!(directory.open().unwrap_err(), expected, "{name}");
+        }
+        assert!(fs::read(directory.path(FILE)).unwrap() == bytes, "{name}");
+        assert_eq!(directory.names(), [FILE, TEMPORARY], "{name}");
+    }
+}
+
+#[test]
+fn an_unsafe_directory_is_refused() {
+    let directory = Directory::seeded();
+    for mode in [0o755, 0o750, 0o701, 0o500, 0o1700] {
+        directory.mode(mode);
+        assert_eq!(
+            directory.open().unwrap_err(),
+            Error::UnsafeDirectory,
+            "{mode:o}"
+        );
+    }
+    directory.mode(0o700);
+    directory.set_mode(FILE, 0o700);
+    let file = File::open(directory.path(FILE)).unwrap().into();
+    assert_eq!(
+        Store::open(file, &identity()).unwrap_err(),
+        Error::UnsafeDirectory
+    );
+    directory.set_mode(FILE, 0o600);
+    assert_eq!(directory.loaded(), old());
+}
+
+#[test]
+fn an_unsafe_file_is_refused_and_left_alone() {
+    type Change = fn(&Directory);
+    let changes: [(&str, Change); 7] = [
+        ("group", |d| d.set_mode(FILE, 0o640)),
+        ("read only", |d| d.set_mode(FILE, 0o400)),
+        ("no access", |d| d.set_mode(FILE, 0)),
+        ("symlink", |d| {
+            fs::rename(d.path(FILE), d.path("target")).unwrap();
+            symlink("target", d.path(FILE)).unwrap();
+        }),
+        ("hard link", |d| {
+            fs::hard_link(d.path(FILE), d.path("second")).unwrap();
+        }),
+        ("fifo", |d| {
+            fs::remove_file(d.path(FILE)).unwrap();
+            mkfifo(&d.path(FILE), Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+            d.set_mode(FILE, 0o600);
+        }),
+        ("directory", |d| {
+            fs::remove_file(d.path(FILE)).unwrap();
+            fs::create_dir(d.path(FILE)).unwrap();
+            d.set_mode(FILE, 0o600);
+        }),
+    ];
+    for (name, change) in changes {
+        let directory = Directory::seeded();
+        change(&directory);
+        let names = directory.names();
+        assert_eq!(directory.open().unwrap_err(), Error::UnsafeFile, "{name}");
+        assert_eq!(directory.names(), names, "{name}");
+    }
+}
+
+#[test]
+fn another_owner_is_refused() {
+    let directory = Directory::seeded();
+    let (mut store, _) = directory.open().unwrap();
+    let metadata = fs::metadata(&directory.0).unwrap();
+    assert_eq!(store.owner, metadata.uid());
+    assert_eq!(effective_owner(), Ok(metadata.uid()));
+
+    let other = store.owner.wrapping_add(1);
+    let descriptor = directory.descriptor();
+    let stat = fstat(&descriptor).unwrap();
+    assert!(is_private(&stat, SFlag::S_IFDIR, 0o700, store.owner));
+    assert!(!is_private(&stat, SFlag::S_IFDIR, 0o700, other));
+    assert!(read_file(&descriptor, store.owner).unwrap().is_some());
+    assert_eq!(
+        read_file(&descriptor, other).unwrap_err(),
+        Error::UnsafeFile
+    );
+
+    directory.put(TEMPORARY, b"not ours");
+    store.owner = other;
+    assert_eq!(
+        save(&mut store, &content(&[2], 20)),
+        failed(Cause::Io(Errno::EEXIST), Durable::Old)
+    );
+    assert_eq!(fs::read(directory.path(TEMPORARY)).unwrap(), b"not ours");
+}
+
+#[test]
+fn only_our_own_stale_temporary_file_is_removed() {
+    // A crash between creation and fchmod can leave fewer mode bits.
+    for mode in [0o600, 0o400, 0] {
+        let directory = Directory::seeded();
+        directory.put(TEMPORARY, b"stale");
+        directory.set_mode(TEMPORARY, mode);
+        directory.put("neighbour", b"kept");
+        assert_eq!(directory.loaded(), old());
+        assert_eq!(directory.names(), [FILE, "neighbour"]);
+    }
+
+    type Place = fn(&Directory);
+    let places: [(&str, Place); 3] = [
+        ("symlink", |d| symlink(FILE, d.path(TEMPORARY)).unwrap()),
+        ("directory", |d| fs::create_dir(d.path(TEMPORARY)).unwrap()),
+        ("readable by others", |d| {
+            d.put(TEMPORARY, b"foreign");
+            d.set_mode(TEMPORARY, 0o644);
+        }),
+    ];
+    for (name, place) in places {
+        let directory = Directory::seeded();
+        let (mut store, _) = directory.open().unwrap();
+        place(&directory);
+        assert_eq!(
+            save(&mut store, &content(&[2], 20)),
+            failed(Cause::Io(Errno::EEXIST), Durable::Old),
+            "{name}"
+        );
+        drop(store);
+        assert_eq!(directory.open().unwrap_err(), Error::UnsafeFile, "{name}");
+        assert_eq!(directory.names(), [FILE, TEMPORARY], "{name}");
+        assert_eq!(
+            fs::read(directory.path(FILE)).unwrap(),
+            GOLDEN.as_bytes(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_second_opener_is_told_that_the_store_is_in_use() {
+    let directory = Directory::seeded();
+    let descriptor = directory.descriptor();
+    // A duplicate shares its open file description, and would share a lock.
+    let duplicate = descriptor.try_clone().unwrap();
+    let (mut store, _) = Store::open(descriptor, &identity()).unwrap();
+    assert_eq!(directory.open().unwrap_err(), Error::InUse);
+    assert_eq!(
+        Store::open(duplicate, &identity()).unwrap_err(),
+        Error::InUse
+    );
+    // The refused openers did not disturb the first one.
+    save(&mut store, &content(&[2], 20)).unwrap();
+    assert_eq!(directory.open().unwrap_err(), Error::InUse);
+    drop(store);
+    assert_eq!(directory.loaded(), content(&[2], 20));
+}
+
+#[test]
+fn the_wall_high_water_never_decreases() {
+    let directory = Directory::seeded();
+    let (mut store, _) = directory.open().unwrap();
+    store.save(&[], 5).unwrap();
+    drop(store);
+    let (mut store, loaded) = directory.open().unwrap();
+    assert_eq!(loaded, content(&[], 10));
+
+    // A time seen by a failed save counts. One that was refused does not.
+    let plan = (At::First(Step::Rename), Fault::Fail(Errno::EIO));
+    fault::start(Some(plan), usize::MAX);
+    assert!(store.save(&[], 50).is_err());
+    fault::finish();
+    assert!(store.save(&[], MAX_WIRE_INTEGER + 1).is_err());
+    store.save(&[], 20).unwrap();
+    drop(store);
+    assert_eq!(directory.loaded(), content(&[], 50));
+}
+
+#[test]
+fn content_that_could_not_be_loaded_is_not_saved() {
+    let directory = Directory::seeded();
+    let (mut store, _) = directory.open().unwrap();
+    let many: Vec<_> = (0..=MAX_RECORDS)
+        .map(|number| record(u8::try_from(number).unwrap()))
+        .collect();
+    assert_eq!(store.save(&many, 20), failed(Cause::TooLarge, Durable::Old));
+
+    type Change = fn(&mut Record);
+    let changes: [Change; 7] = [
+        |r| r.controller_id = record(1).controller_id,
+        |r| r.grant_id = record(1).grant_id,
+        |r| r.token_digest = record(1).token_digest,
+        |r| r.controller_id.clear(),
+        |r| r.grant_id.push('A'),
+        |r| r.expires_at = 0,
+        |r| r.expires_at = MAX_WIRE_INTEGER + 1,
+    ];
+    for (index, change) in changes.into_iter().enumerate() {
+        let mut records = [record(1), record(2)];
+        change(&mut records[1]);
+        assert_eq!(
+            store.save(&records, 20),
+            failed(Cause::Invalid, Durable::Old),
+            "{index}"
+        );
+    }
+    drop(store);
+    assert_eq!(directory.loaded(), old());
+
+    for origin in [String::new(), "a\"b".to_owned(), "o".repeat(MAX_ORIGIN + 1)] {
+        let identity = Identity {
+            origin,
+            ..identity()
+        };
+        let result = Store::open(directory.descriptor(), &identity);
+        assert_eq!(result.unwrap_err(), Error::InvalidIdentity);
+    }
+}
+
+#[test]
+fn categories_are_distinct_and_nothing_prints_content() {
+    let save = |cause, durable| Error::Save { cause, durable };
+    let errors = [
+        Error::InvalidIdentity,
+        Error::UnsafeDirectory,
+        Error::InUse,
+        Error::UnsafeFile,
+        Error::TooLarge,
+        Error::Damaged,
+        Error::UnsupportedVersion,
+        Error::OtherIdentity,
+        Error::Unavailable(Errno::EIO),
+        save(Cause::Invalid, Durable::Old),
+        save(Cause::TooLarge, Durable::Old),
+        save(Cause::NoSpace, Durable::Old),
+        save(Cause::Io(Errno::EIO), Durable::Old),
+        save(Cause::NoSpace, Durable::Unknown),
+    ];
+    let mut categories: Vec<_> = errors.iter().map(Error::category).collect();
+    categories.sort_unstable();
+    categories.dedup();
+    assert_eq!(categories.len(), errors.len());
+    assert_eq!(Error::InUse.to_string(), Error::InUse.category());
+
+    let directory = Directory::seeded();
+    let (store, loaded) = directory.open().unwrap();
+    let printed = format!("{store:?} {loaded:?} {:?}", identity());
+    let secret = record(1);
+    for hidden in [
+        "abab",
+        "171",
+        "0707",
+        "7, 7",
+        "engine.example",
+        &secret.controller_id,
+        &secret.grant_id,
+    ] {
+        assert!(!printed.contains(hidden), "{hidden}");
+    }
+}
