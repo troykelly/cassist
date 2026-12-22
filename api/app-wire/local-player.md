@@ -520,9 +520,20 @@ client, the private socket or startup, and must not reach the wire.
 | `lan_address_invalid`, `lan_address_not_private`, `lan_port_refused` | never | never | never |
 | `lan_listener_ambiguous`, `lan_listener_missing`, `lan_listener_unknown`, `lan_unavailable` | never | never | never |
 | `lan_listener_invalid`, `lan_listener_not_passed` | never | never | never |
+| `lan_player_not_offered` | never | never | never |
+| `lan_no_thread`, `pairing_authority_unavailable`, `pairing_right_not_storable` | never | never | never |
 | `state_directory_missing`, `state_directory_refused`, `state_option_missing` | never | never | never |
 | `identity_clock_wrong`, `identity_failed`, `identity_in_use`, `identity_no_space`, `identity_unavailable` | never | never | never |
 | `identity_key_damaged`, `identity_key_missing`, `identity_unsafe_directory`, `identity_unsafe_file` | never | never | never |
+| `lan_address_missing`, `lan_storage_slow`, `lan_listener_failed`, `lan_port_in_use`, `lan_process_not_protected`, `lan_service_ended` | never | never | never |
+| `lan_failed`, `lan_off`, `lan_starting` | never | never | never |
+| `pairing_store_damaged`, `pairing_store_in_use`, `pairing_store_invalid_identity`, `pairing_store_other_identity`, `pairing_store_too_large` | never | never | never |
+| `pairing_store_unavailable`, `pairing_store_unsafe_directory`, `pairing_store_unsafe_file`, `pairing_store_unsupported_version`, `pairing_stored_clock_ahead` | never | never | never |
+| `pairing_capacity`, `pairing_clock_ahead`, `pairing_failed`, `pairing_no_place`, `pairing_save_failed` | never | never | never |
+| `pairing_save_invalid`, `pairing_save_no_space`, `pairing_save_too_large`, `pairing_save_unknown` | never | never | never |
+| `clock_behind`, `clock_not_set`, `restart_needed`, `save_failed`, `storage_full` | never | never | never |
+| `storage_slow`, `unsaved_removal` | never | never | never |
+| `identity_key_created`, `lan_service_failed`, `pairing_directory_in_use`, `pairing_save_unconfirmed` | never | never | never |
 
 `player_busy` has two meanings, which the name alone does not tell apart. The player's
 interface inside the engine process does: it refuses a command at once when the queue is
@@ -767,11 +778,11 @@ These do not block the contract, but clients should know them:
 - A wait for storage or decoding is not shown while it lasts, and neither are names left
   out of a listing.
 - An engine forgets all pairings when it restarts, unless it was started with a store
-  for them. The player's own process does not use such a store yet. Without one, a
-  client gets `401` after a restart, stops and must be paired again. Stored pairings
-  must follow the `503` rule [above](#reconnection), and keep the local-player right
-  too: a restored pairing without it gets `not_found`, which also stops the client. Only
-  then does reconnection survive an engine restart.
+  for them. The player's own process uses such a store if its owner turns network
+  control on. Without one, a client gets `401` after a restart, stops and must be paired
+  again. Stored pairings must follow the `503` rule [above](#reconnection), and keep the
+  local-player right too: a restored pairing without it gets `not_found`, which also
+  stops the client. Only then does reconnection survive an engine restart.
 
 ## Verification
 

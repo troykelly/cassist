@@ -348,13 +348,11 @@ impl<V: Stored> Set<V> {
         self.bytes + self.slots.len() * FIXED_COST
     }
 
-    /// Tables do not shrink by themselves, and `FIXED_COST` allows for half. The next
-    /// page still has room, or each page could make them grow and shrink again.
+    /// Tables do not shrink by themselves, and `FIXED_COST` allows for half.
     fn shrink(&mut self) {
         if self.slots.len() * 2 < self.slots.capacity() {
-            let room = self.slots.len() + pages::ITEMS + 1;
-            self.slots.shrink_to(room);
-            self.names.shrink_to(room);
+            self.slots.shrink_to_fit();
+            self.names.shrink_to_fit();
         }
     }
 }

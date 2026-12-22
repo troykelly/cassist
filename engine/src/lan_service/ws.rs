@@ -1462,6 +1462,12 @@ impl LocalPlayer {
         self.extension().negotiated(admission).is_some()
     }
 
+    /// Whether a paired device can use a player here.
+    #[cfg(target_os = "linux")]
+    pub(super) fn has_player(&self) -> bool {
+        matches!(self, Self::On(Some(_)))
+    }
+
     fn extension(&self) -> Extension<'_> {
         match self {
             #[cfg(any(test, not(target_os = "linux")))]
