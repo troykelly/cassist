@@ -40,7 +40,9 @@ dependencies, render-path work, media buffering or transport connections.
 ## Trust and ownership
 
 The process owner must transfer a dedicated listener, not a descriptor shared
-with a proxy, accept loop, or port-sharing group. `start` rejects wildcard,
+with a proxy, accept loop, or port-sharing group. The owner may keep a copy, as
+systemd does for a listener that it passes, if nothing accepts on it or shuts it
+down while the service runs. `start` rejects wildcard,
 multicast, mapped IPv6, and public interfaces. It accepts explicitly bound
 loopback, private IPv4, unique-local IPv6 and link-local interfaces. An IPv6
 link-local listener must include a nonzero interface scope ID in its local
@@ -91,7 +93,8 @@ worker activation or new LAN command is installed by this integration.
 
 ## Stored player pairings
 
-On Linux, `bind_with_pairings` keeps `local_player` controllers in a private
+On Linux, `bind_with_pairings`, and `start_with_pairings` for a listener that is
+already open, keep `local_player` controllers in a private
 directory, so their tokens survive a restart. Every other constructor keeps all
 state in memory. Grants, receipts and controllers with other rights are never
 stored. A player token can open the app socket and read its own capabilities,

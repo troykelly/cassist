@@ -1068,3 +1068,58 @@ fn a_directory_check_that_hangs_shows_as_waiting_without_a_save() {
     assert_eq!(save, RevocationSave::Saved);
     assert_eq!(settled(&service), HEALTHY);
 }
+
+/// The status of one request over real TLS.
+fn status_over_tls(fixture: &Fixture) -> u16 {
+    use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+    use std::io::{Read, Write};
+    let mut roots = RootCertStore::empty();
+    roots.add(fixture.leaf.clone()).unwrap();
+    let mut config = ClientConfig::builder_with_provider(crate::lan_service::tls_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+    let client = ClientConnection::new(Arc::new(config), name).unwrap();
+    let socket = std::net::TcpStream::connect(fixture.address()).unwrap();
+    socket.set_read_timeout(Some(LONG)).unwrap();
+    let mut tls = StreamOwned::new(client, socket);
+    let host = fixture.address();
+    write!(tls, "GET /v1/capabilities HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+    let mut response = String::new();
+    tls.read_to_string(&mut response).unwrap();
+    status(&response)
+}
+
+/// The fixture keeps the original listener, as systemd does.
+#[test]
+fn a_passed_listener_serves_again_after_a_shutdown() {
+    let fixture = Fixture::new();
+    let start = |listener: TcpListener, origin: String| {
+        LocalService::start_with_pairings(
+            listener,
+            &origin,
+            fixture.leaf.clone(),
+            fixture.key(),
+            fixture.directory(),
+        )
+    };
+    let origin = format!("https://{}", fixture.address());
+    for _ in 0..2 {
+        let copy = fixture.listener.try_clone().unwrap();
+        let service = start(copy, origin.clone()).unwrap();
+        assert_eq!(service.local_addr(), fixture.address());
+        assert_eq!(status_over_tls(&fixture), 401);
+        service.shutdown().unwrap();
+    }
+
+    let everywhere = TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    let port = everywhere.local_addr().unwrap().port();
+    let result = start(everywhere, format!("https://127.0.0.1:{port}"));
+    assert!(matches!(result, Err(PairingStartError::Listener(_))));
+    let copy = fixture.listener.try_clone().unwrap();
+    let result = start(copy, format!("https://127.0.0.1:{port}"));
+    assert!(matches!(result, Err(PairingStartError::Listener(_))));
+}

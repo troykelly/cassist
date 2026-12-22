@@ -313,7 +313,9 @@ struct Envelope<'a> {
 impl LocalService {
     /// Take exclusive ownership of a pre-bound, dedicated TCP listener. Pass a
     /// concrete private/link-local/loopback address, not a wildcard. Do not
-    /// duplicate the descriptor or configure port sharing. The actual port and
+    /// duplicate the descriptor or configure port sharing. Only the owner may
+    /// keep a copy, such as systemd or the player for a later start, and nothing
+    /// may accept on it or shut it down meanwhile. The actual port and
     /// (for IP origins) address must match `origin`. `leaf` is the complete DER
     /// end-entity certificate, whose key and SAN must match. No plaintext or
     /// fallback listener is created, even on configuration errors.
