@@ -28,11 +28,17 @@ account. It never uses `sudo` and never writes to the music folder.
 - 64-bit Linux on arm64 or x86_64, with systemd and a normal user login.
 - Python 3.10 or newer, git, `busctl` (part of systemd), a C compiler, and the exact Rust version pinned in
   [the CI workflow](../.github/workflows/scaffold.yml). The tool does not install them.
-- `ffmpeg` and `aplay`, a readable music folder, and a working ALSA device.
+- `ffmpeg` and `aplay`, a readable music folder, and a working ALSA device. Use
+  `default` or a `plughw:` name: the player refuses raw `hw:` devices.
+- Permission for this account to create user namespaces, which systemd needs to
+  protect a user service. Some systems, such as Ubuntu with AppArmor limits, may
+  not allow it. The install then fails and says so; it never weakens the service.
 - A clean checkout of the commit to install, with no untracked files.
 
-The first build may download the Rust packages named in `Cargo.lock`. After that
-the build itself runs offline.
+Each new version downloads the Rust packages named in `Cargo.lock` into a
+temporary folder, then builds offline. Your own Cargo configuration is not used,
+and the build stops if `/.cargo` has any. The exported source must match the
+commit file by file, so local Git attributes cannot change what is built.
 
 ## Commands
 
@@ -48,12 +54,13 @@ tools/private-install/private_install.py uninstall
 
 - **install** checks everything first and lists all problems together. Nothing
   changes if anything is wrong. The sound check plays a tenth of a second of
-  silence. Run it again with other options to change the settings; use `--ffmpeg`
+  silence outside the service. Run it again with other options to change the settings; use `--ffmpeg`
   or `--aplay` if those programs are not on `PATH`.
 - **upgrade** installs the commit now checked out and keeps the settings.
 - **rollback** returns to the previous version and its settings. Running it
   again goes forward again.
-- **status** changes nothing. It exits 0 only when the player is healthy.
+- **status** changes nothing. It exits 0 only when the player is healthy. It
+  explains any interrupted change and which command settles it.
 - **uninstall** removes the service and files this tool created, and nothing else.
 
 Exit codes: 0 success, 1 failed or unhealthy, 2 refused, 130 interrupted. A
@@ -62,11 +69,25 @@ checks may first repair what an interrupted run left behind.
 
 ## If something goes wrong
 
-A new version must stay running and healthy within about 45 seconds. Otherwise
-the previous version and settings are put back. A failed first install removes
-the service. If a run is interrupted, run the same command again: it first
-settles the unfinished work. Check `status` before repeating `rollback`, because
-a finished rollback would be reversed. Only one run can work at a time.
+A new version has about 45 seconds to prove itself: one process must answer as
+healthy for 10 seconds without restarting. A busy answer counts neither way and
+is asked again. A player that reports `failed` right after starting is not
+healthy. If the version does not pass, the previous version and settings are put
+back. A failed first install removes the service.
+
+Before each start, the service checks its own protection and runs `ffmpeg` and
+`aplay` once to print their versions. It plays nothing. **Sound from the service
+is not tested**, including through PipeWire or PulseAudio: play a track to check.
+
+If a run is interrupted, run `status` first. It says which command continues or
+undoes the change. Repeating a finished `rollback` would undo it. The next
+`install`, `upgrade` or `rollback` settles the unfinished work before anything
+else. After an interrupted install or upgrade, `rollback` only undoes that
+change. Only one run can work at a time.
+
+If the player, or a program it started, does not stop, `uninstall` fails and
+says so. It reports success only after systemd confirms that the service has
+stopped and nothing is left to start it.
 
 Changing version restarts the player, so the music stops. The player's own log is
 in `journalctl --user -u cassist-player.service`.
@@ -76,6 +97,12 @@ in `journalctl --user -u cassist-player.service`.
 User services normally start at login and stop at logout. If the account is set
 up that way, the tool says so and mentions `loginctl enable-linger`. It does not
 change this, because it affects all of that user's services.
+
+If the music folder or its drive is missing at startup, the service tries again
+every 15 seconds without giving up, and starts once it appears. The tool records
+the drive at install time, so an empty mount point does not count as music. Run
+`install` again after moving the music to another drive. A drive removed while
+the player runs needs a service restart after it returns.
 
 ## Where things are
 
@@ -98,11 +125,13 @@ is mounted inside a folder it manages.
 `$XDG_RUNTIME_DIR/cassist` is shared with a player started by hand, so neither
 systemd nor this tool ever removes it. The tool refuses to install while such a
 player is running. Each version is stored by commit with its SHA-256 digest. At
-most three are kept, always including the active and rollback versions. Rust's
-shared download cache is not removed by uninstall.
+most three are kept, always including the active and rollback versions.
 
-The service sees every folder, including the music, as read-only, apart from its
-private runtime folder and `/tmp`, which ALSA needs to share a sound card. It may use the sound card, local sockets and child
+Every folder mounted when the service starts is read-only to it, including the
+music, apart from `$XDG_RUNTIME_DIR/cassist` and `/tmp`, which ALSA needs to
+share a sound card. This does not cover a drive mounted later, even inside the
+music folder: systemd does not protect it until the service restarts. The player
+itself only reads music. It may use the sound card, local sockets and child
 processes, but not the network. Names with spaces, `%`, quotes or
 backslashes work for the music folder and tools. Names that are not UTF-8 are
 refused. So are line breaks and control characters in the music folder's name,
@@ -116,5 +145,5 @@ python3 -B -m unittest discover -s tools/private-install -v
 ```
 
 The tests are offline and use a temporary home with a stub player, build and
-systemd. They do not prove a real build, service, sound device, reboot or target
-machine. Check those on the named machine once its exception is recorded.
+systemd. They do not prove a real build, service, sandbox, sound device, late
+drive, reboot or target machine. Check those on the named machine once its exception is recorded.

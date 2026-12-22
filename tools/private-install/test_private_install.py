@@ -14,38 +14,45 @@ import signal
 import stat
 import subprocess
 import tempfile
-import time
 import unittest
 import unittest.mock
 
 import private_install
 from private_install import EXCEPTION_FILE, Failed, Installer, Refused, UNIT, quote, unit_text
 
-TOOLS = ('git', 'sh', 'cat', 'cp', 'rm', 'mkdir', 'grep', 'chmod', 'sleep', 'sed')
+TOOLS = ('git', 'sh', 'cat', 'cp', 'rm', 'mkdir', 'grep', 'chmod', 'sleep', 'sed', 'ln')
 STUBS = {
     # A user manager reduced to files: loaded unit, enabled, active, pid.
     'systemctl': r'''
 echo "$*" >> "$S/calls"
 shift
 unit=$CONFIG/systemd/user/cassist-player.service
+wants=$CONFIG/systemd/user/default.target.wants
 verb=$1
 if [ -e "$S/fail-$verb" ]; then echo "synthetic $verb failure" >&2; exit 1; fi
 pid=$(cat "$S/pid")
 case $verb in
   is-system-running) cat "$S/manager" ;;
   daemon-reload) rm -f "$S/loaded"; if [ -e "$unit" ]; then cp "$unit" "$S/loaded"; fi ;;
-  enable) [ -e "$unit" ] && : > "$S/enabled" ;;
-  disable) rm -f "$S/enabled" "$S/active" ;;
-  stop) rm -f "$S/active" ;;
+  enable) [ -e "$unit" ] && : > "$S/enabled" && mkdir -p "$wants" && ln -sf "$unit" "$wants/cassist-player.service" ;;
+  disable)
+    [ -e "$unit" ] || { echo "unit file does not exist" >&2; exit 1; }
+    rm -f "$S/enabled" "$wants/cassist-player.service"; [ -e "$S/stuck" ] || rm -f "$S/active" ;;
+  stop) [ -e "$S/stuck" ] || rm -f "$S/active" ;;
   reset-failed) ;;
   is-enabled) [ -e "$S/enabled" ] ;;
   restart)
     [ -e "$S/loaded" ] || exit 5
     echo $((pid + 1)) > "$S/pid"
     rm -f "$S/active"
+    [ ! -e "$S/check-exit" ] || { echo "Job failed" >&2; exit 1; }
     [ -x "$ROOT/current/cassist-engine" ] || { echo "cannot execute" >&2; exit 1; }
     : > "$S/active" ;;
   show)
+    if [ "$3" = ExecStartPre ]; then
+      [ ! -e "$S/check-exit" ] || echo "ExecStartPre={ path=/bin/sh ; code=exited ; status=$(cat "$S/check-exit") }"
+      exit
+    fi
     if [ "$3" = ExecStart ]; then
       if [ -e "$S/loaded" ]; then
         path=$(sed -n 's/%%/%/g; s/^ExecStart=:"\([^"]*\)" .*/\1/p' "$S/loaded")
@@ -53,6 +60,7 @@ case $verb in
       fi
       exit
     fi
+    if [ -e "$S/cgroup" ]; then echo ControlGroup=/unit; else echo ControlGroup=; fi
     if [ -e "$S/fragment" ]; then echo LoadState=loaded; echo "FragmentPath=$(cat "$S/fragment")"
     elif [ -e "$S/loaded" ]; then echo LoadState=loaded; echo "FragmentPath=$unit"
     else echo LoadState=not-found; echo FragmentPath=; fi
@@ -67,16 +75,17 @@ esac''',
     'busctl': 'cat "$S/unit-path"',
     'cargo': r'''
 if [ "$1" = --version ]; then echo "cargo 1.2.3 (stub)"; exit; fi
-echo "$* toolchain=$RUSTUP_TOOLCHAIN flags=${RUSTFLAGS-unset}" >> "$S/cargo"
+echo "$* toolchain=$RUSTUP_TOOLCHAIN flags=${RUSTFLAGS-unset} home=$CARGO_HOME in=$(pwd)" >> "$S/cargo"
+if [ -e "$S/leave-process" ]; then sleep 60 & echo $! > "$S/left"; fi
 if [ -e "$S/fail-cargo-$1" ]; then echo "synthetic cargo failure" >&2; exit 101; fi
-if [ -e "$S/slow-cargo" ]; then : > "$S/cargo-started"; sleep 1; fi
+if [ -e "$S/slow-cargo" ]; then echo > "$S/started"; read -r _ < "$S/gate"; fi
 if [ "$1" = build ]; then
   while [ $# -gt 0 ]; do
-    case $1 in --target) t=$2 ;; --target-dir) d=$2 ;; esac
+    case $1 in --manifest-path) m=${2%/*} ;; --target) t=$2 ;; --target-dir) d=$2 ;; esac
     shift
   done
   mkdir -p "$d/$t/release"
-  cp engine.sh "$d/$t/release/cassist-engine"
+  cp "$m/engine.sh" "$d/$t/release/cassist-engine"
   chmod 755 "$d/$t/release/cassist-engine"
 fi''',
     'rustc': r'''echo "release: $(cat "$S/rust")"; echo "host: aarch64-unknown-linux-gnu"''',
@@ -89,10 +98,15 @@ cat > "$S/aplay-input"
 [ "$3" != busy ] || { echo "Device or resource busy" >&2; exit 1; }''',
     'loginctl': 'cat "$S/linger"',
 }
-ENGINE = '''#!/bin/sh
+ENGINE = r'''#!/bin/sh
 # {label}
 [ "$*" = "player status" ] || exit 64
-[ -e {active} ] || exit 1
+[ -e {active} ] || {{ echo not_running >&2; exit 1; }}
+busy=$(cat {active}-busy 2>/dev/null)
+if [ "${{busy:-0}}" -gt 0 ]; then
+  echo $((busy - 1)) > {active}-busy
+  printf 'player_busy\nError: synthetic\n' >&2; exit 1
+fi
 echo '{{"state":"{state}","track":null,"renderedPositionMs":0,"error":null,"presentation":null}}'
 exit {code}
 '''
@@ -144,8 +158,10 @@ class PrivateInstallTest(unittest.TestCase):
             'schema': 1, 'owner': 'Synthetic Owner', 'decision': 'synthetic test record',
             'machine': hashlib.sha256(b'cassist private install\nsynthetic-machine').hexdigest()}))
         cls.commits = {}
-        for label, state, code in (('one', 'idle', 0), ('two', 'idle', 0), ('three', 'idle', 0), ('four', 'idle', 0),
-                                   ('five', 'idle', 0), ('unhealthy', 'error', 1), ('crashloop', 'idle', 0)):
+        for label, state, code in (('one', 'stopped', 0), ('two', 'stopped', 0), ('three', 'stopped', 0),
+                                   ('four', 'stopped', 0),
+                                   ('five', 'stopped', 0), ('unhealthy', 'error', 1), ('crashloop', 'stopped', 0),
+                                   ('failing', 'failed', 0)):
             (cls.checkout / 'engine.sh').write_text(ENGINE.format(
                 label=label, state=state, code=code, active=shlex.quote(str(cls.state / 'active'))))
             cls.git('add', '.')
@@ -176,7 +192,12 @@ class PrivateInstallTest(unittest.TestCase):
     def installer(self, at=None, action=None, **options):
         tool = Installer(self.checkout, **{'env': self.env, 'system': 'Linux', 'machine': 'aarch64',
                                            'uid': 1000, 'bits': 64, **options})
-        tool.poll_seconds, tool.health_seconds = 0.001, 0.2
+        # No test waits for, or depends on, real time.
+        now = [0.0]
+        tool.now, tool.clock = now, lambda: now[0]
+        tool.sleep = lambda seconds: now.__setitem__(0, now[0] + seconds)
+        tool.stable_seconds, tool.health_seconds = 2, 5
+        tool.cgroups, tool.cargo_config = self.state / 'cgroup', self.state / 'cargo-config'
         tool.machine_id, tool.mountinfo = self.state / 'machine-id', self.state / 'mountinfo'
         tool.output, tool.steps = [], []
 
@@ -255,7 +276,10 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertEqual(manifest['sha256'], private_install.digest(folder / 'cassist-engine'))
         self.assertEqual(stat.S_IMODE((folder / 'cassist-engine').stat().st_mode), 0o500)
         fetch, build = (self.state / 'cargo').read_text().splitlines()
-        self.assertEqual(fetch, 'fetch --locked --target aarch64-unknown-linux-gnu toolchain=1.2.3 flags=unset')
+        build_dir = self.root / 'build'
+        self.assertEqual(fetch, f'fetch --locked --manifest-path {build_dir}/source/Cargo.toml --target '
+                                f'aarch64-unknown-linux-gnu toolchain=1.2.3 flags=unset '
+                                f'home={build_dir}/cargo-home in=/')
         for word in ('--locked', '--offline', '--release', 'toolchain=1.2.3', 'flags=unset'):
             self.assertIn(word, build.split())
         self.assertFalse((self.root / 'build').exists())
@@ -289,8 +313,8 @@ class PrivateInstallTest(unittest.TestCase):
 
     def test_changed_settings_can_be_rolled_back(self):
         self.install()
-        self.install(device='hw:CARD=Other')
-        self.assertEqual(self.record()['active']['device'], 'hw:CARD=Other')
+        self.install(device='plughw:CARD=Other')
+        self.assertEqual(self.record()['active']['device'], 'plughw:CARD=Other')
         self.installer().rollback()
         self.assertEqual(self.record()['active']['device'], 'default')
         self.assert_running('one', 'one')
@@ -306,8 +330,10 @@ class PrivateInstallTest(unittest.TestCase):
 
     def test_old_versions_are_bounded_and_rollback_is_kept(self):
         self.install()
-        for label in ('two', 'three', 'four', 'five'):
-            self.upgrade_to(label)
+        for age, label in enumerate(('one', 'two', 'three', 'four', 'five')):
+            if label != 'one':
+                self.upgrade_to(label)
+            os.utime(self.root / 'versions' / self.commits[label] / 'manifest.json', (age, age))
         self.assert_running('five', 'four')
         self.assertEqual({path.name for path in (self.root / 'versions').iterdir()},
                          {self.commits[label] for label in ('three', 'four', 'five')})
@@ -401,6 +427,220 @@ class PrivateInstallTest(unittest.TestCase):
         source = Path(private_install.__file__).read_text()
         self.assertNotRegex(source, r"\[[^\]]*'(sudo|enable-linger)'")
 
+    # Interrupted work
+
+    def stopped_during_upgrade(self):
+        """Version three was being tried when the tool died; two is active and one is for rollback."""
+        self.install()
+        self.upgrade_to('two')
+        self.use('three')
+        pid = self.forked(lambda: self.at('check health', lambda: os._exit(9)).upgrade())
+        self.assertEqual(self.finish(pid), 9)
+
+    def at(self, name, action):
+        tool = self.installer()
+
+        def step(now):
+            if now == name:
+                action()
+        tool.step = step
+        return tool
+
+    def test_status_reports_an_interrupted_change(self):
+        self.stopped_during_upgrade()
+        tool = self.installer()
+        self.assertFalse(tool.status())
+        text = '\n'.join(tool.output)
+        self.assertIn(self.commits['three'][:12] + ' was interrupted', text)
+        self.assertIn('Run rollback to put version ' + self.commits['two'][:12], text)
+        fd = os.open(self.root / 'lock', os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            tool = self.installer()
+            self.assertFalse(tool.status())
+            self.assertIn('Another run is changing the install now.', tool.output)
+        finally:
+            os.close(fd)
+
+    def test_rollback_only_undoes_an_interrupted_upgrade(self):
+        self.stopped_during_upgrade()
+        tool = self.installer()
+        tool.rollback()
+        self.assertIn('The interrupted change was undone', '\n'.join(tool.output))
+        self.assert_running('two', 'one')
+
+    def test_recovery_comes_before_source_checks(self):
+        self.stopped_during_upgrade()
+        (self.checkout / 'stray').touch()
+        self.refuse('uncommitted', lambda: self.installer().upgrade(), untouched=False)
+        self.assert_running('two', 'one')
+
+    def test_an_interrupted_uninstall_is_reported(self):
+        self.install()
+        pid = self.forked(lambda: self.at('remove current', lambda: os._exit(9)).uninstall())
+        self.assertEqual(self.finish(pid), 9)
+        tool = self.installer()
+        self.assertFalse(tool.status())
+        self.assertIn('An uninstall was interrupted. Run uninstall to finish it.', tool.output)
+        self.installer().uninstall()
+        self.assert_removed()
+
+    def test_an_interrupted_rollback_says_to_check_first(self):
+        self.install()
+        self.upgrade_to('two')
+        tool = self.at('committed', lambda: os.kill(os.getpid(), signal.SIGTERM))
+        errors = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(errors):
+            self.assertEqual(private_install.main(['rollback'], tool), 130)
+        self.assertIn('Run status first', errors.getvalue())
+        self.assertIn('repeating it would undo it', errors.getvalue())
+        self.assertNotIn('same command again', errors.getvalue())
+        self.assert_running('one', 'two')
+
+    # Health
+
+    def test_health_needs_ten_stable_seconds_from_one_process(self):
+        self.install()
+        entry = self.record()['active']
+        self.assertEqual((Installer.stable_seconds, Installer.health_seconds), (10, 45))
+        for restart_at, expected in ((None, 10), (9, 19), (40, None)):
+            tool = self.installer()
+            tool.stable_seconds, tool.health_seconds = 10, 45
+            tool.service = lambda: {'ActiveState': 'active', 'MainPID':
+                                    '2' if restart_at is not None and tool.now[0] >= restart_at else '1'}
+            if restart_at == 40:  # Every process stays up for nine seconds.
+                tool.service = lambda: {'ActiveState': 'active', 'MainPID': str(int(tool.now[0]) // 9)}
+            with self.subTest(restart_at=restart_at):
+                reason = tool.healthy(entry)
+                self.assertEqual(reason, '' if expected else 'the player did not stay healthy for 10 seconds')
+                self.assertEqual(tool.now[0], expected or 45)
+
+    def test_busy_is_neither_healthy_nor_failed(self):
+        self.install()
+        entry, busy = self.record()['active'], self.state / 'active-busy'
+        busy.write_text('3')
+        self.assertEqual(self.installer().healthy(entry), '')
+        busy.write_text('1000')
+        self.assertIn('too busy to answer', self.installer().healthy(entry))
+        tool = self.installer()
+        self.assertFalse(tool.status())
+        self.assertIn('its health is unknown', '\n'.join(tool.output))
+        busy.write_text('3')
+        self.assertTrue(self.installer().status())
+
+    def test_failed_playback_right_after_a_start_is_unhealthy(self):
+        self.install()
+        with self.assertRaisesRegex(Failed, 'reports a failure right after starting.* put back and is healthy'):
+            self.upgrade_to('failing')
+        self.assert_running('one')
+
+    def test_a_blocked_sandbox_is_explained_and_not_weakened(self):
+        for status, reason in ((70, 'not weakened'), (217, 'AppArmor'), (226, 'not weakened'), (72, 'drive'),
+                               (73, 'ffmpeg cannot run'), (74, 'aplay cannot run')):
+            (self.state / 'check-exit').write_text(str(status))
+            with self.subTest(status), self.assertRaisesRegex(Failed, reason):
+                self.install()
+            self.assertFalse(self.unit.exists() or (self.state / 'active').exists())
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can write everywhere')
+    def test_the_check_inside_the_service(self):
+        status = self.state / 'status'
+        good, bad = shutil.which('true'), shutil.which('false')
+
+        def check(root='/proc', library='/proc', mount='/proc', ffmpeg=good, aplay=good):
+            script = private_install.CHECK.replace('/proc/self/status', shlex.quote(str(status)))
+            return subprocess.run(['/bin/sh', '-c', script, 'x', root, library, mount, ffmpeg, aplay]).returncode
+        status.write_text('Seccomp:\t2\n')
+        self.assertEqual(check(), 0)
+        self.assertEqual(check(mount=''), 0)
+        self.assertEqual(check(library=str(self.world / 'gone')), 72)
+        self.assertEqual(check(mount=str(self.music)), 72)
+        self.assertEqual(check(root=str(self.home)), 70)
+        self.assertEqual(check(library=str(self.music)), 70)
+        self.assertEqual(check(ffmpeg=bad), 73)
+        self.assertEqual(check(aplay=bad), 74)
+        status.write_text('Seccomp:\t0\n')
+        self.assertEqual(check(), 71)
+
+    def test_the_service_waits_for_a_late_drive_without_giving_up(self):
+        tool = self.installer()
+        tool.is_drive = lambda place: str(place) == str(self.music)
+        table = self.state / 'mountinfo'
+        table.write_text(table.read_text() + f'2 1 0:2 / {str(self.music).replace(" ", chr(92) + "040")} rw - x x rw\n')
+        self.install(tool)
+        self.assertEqual(self.record()['active']['mount'], str(self.music))
+        lines = self.unit.read_text().splitlines()
+        for line in ('StartLimitIntervalSec=0', 'Restart=on-failure', 'RestartSec=15', 'KillMode=control-group'):
+            self.assertIn(line, lines)
+        self.refuse('drive with the music is not mounted', lambda: self.installer().upgrade())
+
+    def test_sound_is_never_claimed_to_work(self):
+        self.assertIn('Sound from the service was not tested', '\n'.join(self.install().output))
+
+    # Removal
+
+    def test_removed_is_never_said_while_something_remains(self):
+        self.install()
+        (self.state / 'stuck').touch()
+        tool = self.installer()
+        with self.assertRaisesRegex(Failed, 'did not stop'):
+            tool.uninstall()
+        self.assertNotIn('was removed', '\n'.join(tool.output))
+        self.assertTrue(self.unit.exists() and (self.root / 'state.json').exists())
+        (self.state / 'stuck').unlink()
+        events = self.state / 'cgroup/unit/cgroup.events'
+        events.parent.mkdir(parents=True)
+        events.write_text('populated 1\nfrozen 0\n')
+        with self.assertRaisesRegex(Failed, 'still stuck'):
+            self.installer().uninstall()
+        events.write_text('populated 0\nfrozen 0\n')
+        self.installer().uninstall()
+        self.assert_removed()
+
+    def test_a_dangling_enablement_link_is_removed(self):
+        link = self.unit.parent / 'default.target.wants' / UNIT
+        self.install()
+        self.unit.unlink()
+        shutil.rmtree(self.root)
+        tool = self.installer()
+        self.assertFalse(tool.status())
+        self.assertEqual(tool.output, ['Not installed, but a service is still there. Run uninstall to remove it.'])
+        (self.state / 'active').unlink()
+        (self.state / 'loaded').unlink()
+        self.installer().uninstall()
+        self.assertFalse(link.is_symlink())
+        (self.state / 'enabled').unlink()  # The stub's own note; the link is what counts.
+        self.assert_removed()
+        link.symlink_to(self.unit)  # Left alone after everything else has gone.
+        self.installer().uninstall()
+        self.assertFalse(link.is_symlink())
+        link.symlink_to('/etc/systemd/user/other.service')
+        self.refuse('enables another', lambda: self.installer().uninstall())
+        self.refuse('enables another', self.install)
+
+    # Source
+
+    def test_an_altered_export_is_never_built(self):
+        info = self.checkout / '.git/info/attributes'
+        info.parent.mkdir(exist_ok=True)
+        with (self.checkout / 'engine.sh').open('a') as stream:
+            stream.write('# $Format:%H$\n')
+        self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+                 'commit', '--quiet', '-am', 'format')
+        for attribute in ('export-ignore', 'export-subst', 'text eol=crlf'):
+            info.write_text(f'engine.sh {attribute}\n')
+            self.git('update-index', '--refresh')
+            with self.subTest(attribute), self.assertRaisesRegex(Failed, r'differs from the commit .*engine\.sh'):
+                self.install()
+            self.assertFalse((self.state / 'cargo').exists() or self.unit.exists())
+
+    def test_outside_cargo_configuration_is_refused(self):
+        (self.state / 'cargo-config').mkdir()
+        (self.state / 'cargo-config/config.toml').touch()
+        with self.assertRaisesRegex(Failed, 'would change the build'):
+            self.install()
+        self.assertFalse((self.state / 'cargo').exists())
+
     # Refusals
 
     def test_everything_missing_is_reported_at_once(self):
@@ -423,7 +663,8 @@ class PrivateInstallTest(unittest.TestCase):
         for pattern, settings in (('cannot be read', {'library': str(plain)}), ('cannot be read', {'library': ''}),
                                   ('overlaps', {'library': str(self.home)}), ('overlaps', {'library': '/'}),
                                   ('could not be opened', {'device': 'missing'}), ('device name', {'device': '-x'}),
-                                  ('could not be opened', {'device': 'busy'}), ('cannot be run', {'ffmpeg': str(plain)}),
+                                  ('could not be opened', {'device': 'busy'}), ('raw audio', {'device': 'hw'}),
+                                  ('raw audio', {'device': 'hw:0,0'}), ('cannot be run', {'ffmpeg': str(plain)}),
                                   ('cannot be run', {'aplay': '/nonexistent/aplay'})):
             with self.subTest(settings):
                 self.refuse(pattern, lambda: self.install(**settings))
@@ -635,7 +876,7 @@ class PrivateInstallTest(unittest.TestCase):
         shutil.copy2(self.stubs / 'ffmpeg', ffmpeg)
         self.install(library=str(library), ffmpeg=str(ffmpeg))
         self.assert_running('one')
-        lines = [line for line in self.unit.read_text().splitlines() if line.startswith('ExecStart')]
+        lines = [line for line in self.unit.read_text().splitlines() if line.startswith('ExecStart=')]
         self.assertEqual(len(lines), 1)
         self.assertTrue(lines[0].startswith('ExecStart=:"'))
         self.assertIn('ReadOnlyPaths=' + quote(f'-{library}'), self.unit.read_text().splitlines())
@@ -747,26 +988,24 @@ class PrivateInstallTest(unittest.TestCase):
         self.install()
         self.assert_running('one')
 
-    def wait_for(self, path):
-        deadline = time.monotonic() + 10
-        while not path.exists():
-            self.assertLess(time.monotonic(), deadline, path)
-            time.sleep(0.005)
-
     def test_concurrent_runs(self):
-        waiting, release = self.world / 'waiting', self.world / 'release'
+        waiting, release = os.pipe(), os.pipe()
 
         def hold():
-            waiting.touch()
-            self.wait_for(release)
+            os.write(waiting[1], b'x')
+            os.close(release[1])
+            os.read(release[0], 1)
         pid = self.forked(lambda: self.install(self.installer(3, hold)))
         try:
-            self.wait_for(waiting)
+            os.close(waiting[1])
+            self.assertEqual(os.read(waiting[0], 1), b'x')
             for call in (self.install, lambda: self.installer().uninstall()):
                 self.refuse('Another run', call)
         finally:
-            release.touch()
+            os.close(release[1])
             code = self.finish(pid)
+            os.close(waiting[0])
+            os.close(release[0])
         self.assertEqual(code, 0)
         self.assert_running('one')
 
@@ -785,20 +1024,37 @@ class PrivateInstallTest(unittest.TestCase):
 
     def test_orphaned_build_keeps_the_lock(self):
         (self.state / 'slow-cargo').touch()
+        for name in ('started', 'gate'):
+            os.mkfifo(self.state / name)
         pid = self.forked(self.install)
-        self.wait_for(self.state / 'cargo-started')
+        (self.state / 'started').read_bytes()  # Waits for the build to start.
         os.kill(pid, signal.SIGKILL)
         self.assertEqual(self.finish(pid), -signal.SIGKILL)
         (self.state / 'slow-cargo').unlink()
         self.refuse('Another run', self.install)
-        deadline = time.monotonic() + 10
-        while True:
-            try:
-                self.install()
-                break
-            except Refused:
-                self.assertLess(time.monotonic(), deadline)
-                time.sleep(0.05)
+        (self.state / 'gate').write_text('go\n')
+        self.wait_for_lock()
+        for name in ('started', 'gate'):
+            (self.state / name).unlink()
+        self.install()
+        self.assert_running('one')
+
+    def wait_for_lock(self):
+        fd = os.open(self.root / 'lock', os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        finally:
+            os.close(fd)
+
+    def test_a_process_left_by_cargo_is_ended(self):
+        (self.state / 'leave-process').touch()
+        self.install()
+        left = Path('/proc') / (self.state / 'left').read_text().strip() / 'stat'
+        self.wait_for_lock()  # Freed by its death, not by the sixty seconds it would sleep.
+        try:
+            self.assertEqual(left.read_text().rsplit(')', 1)[1].split()[0], 'Z')
+        except FileNotFoundError:
+            pass
         self.assert_running('one')
 
     def test_command_line_exit_codes_and_a_real_signal(self):
