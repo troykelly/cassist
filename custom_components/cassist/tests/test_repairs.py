@@ -459,6 +459,32 @@ class LeftoverTest(RuntimeCase):
         self.assertEqual(path.read_bytes(), before)
         self.assertNotIn("pairings_unreadable", self.issues())
 
+    async def test_done_is_remembered_at_once(self):
+        self.put_unusable()
+        await issues.recover(self.hass)
+        flow = await self.open_fix("pairings_unreadable")
+        await flow.async_step_confirm({})
+        self.assertFalse([job for job in self.later if "unreadable" in self.names[job]])
+        self.assertEqual((await PairingFile(self.hass).recover()).untold, [])  # as after a restart
+
+    async def test_one_unusable_file_is_one_repair(self):
+        await self.live()
+        await self.unload(self.entry)
+        path = self.put_unusable()
+        self.hass.data.pop("cassist.pairings")
+        with self.assertLogs("custom_components.cassist", "WARNING"):
+            await self.remove()
+        self.assertEqual(self.issues(), {"pairing_not_deleted"})
+        await issues.recover(self.hass)
+        self.assertEqual(self.issues(), {"pairings_unreadable"})
+        self.assertTrue(path.exists())  # a new, usable one
+        # A later failure is about the new file and stays.
+        with self.assertLogs("custom_components.cassist", "WARNING"):
+            issues.set_not_deleted(self.hass, self.entry, True)
+        self.hass.data.pop(issues._RECOVERY)
+        await issues.recover(self.hass)
+        self.assertEqual(self.issues(), {"pairings_unreadable", "pairing_not_deleted"})
+
     async def test_a_newer_file_is_looked_at_again_with_one_timer(self):
         self.put_unusable(version=2)
         for _ in range(2):

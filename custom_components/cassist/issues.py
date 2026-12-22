@@ -170,9 +170,11 @@ async def recover(hass: HomeAssistant) -> None:
         issue_id = f"unreadable_{name}"
         if issue_id in hass.data.get(_RECOVERY, {}):
             continue  # raised a moment ago; it may be done already
+        if ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None:
+            _drop_not_deleted(hass)
         ir.async_create_issue(
             hass, DOMAIN, issue_id,
-            data={"kind": "done"},
+            data={"kind": "unreadable", "file": name},
             is_fixable=True,
             is_persistent=True,
             severity=ir.IssueSeverity.WARNING,
@@ -182,6 +184,27 @@ async def recover(hass: HomeAssistant) -> None:
         _later(hass, issue_id, SAVED_SECONDS, _tell, name)
     if recovery.again_in is not None:
         recover_later(hass, recovery.again_in)
+
+
+@callback
+def _drop_not_deleted(hass: HomeAssistant) -> None:
+    """Whatever token could not be deleted was in the file set aside just now.
+
+    The new repair covers every pairing in it, so one message is enough.
+    """
+    for domain, issue_id in list(ir.async_get(hass).issues):
+        if domain == DOMAIN and issue_id.startswith("not_deleted_"):
+            ir.async_delete_issue(hass, DOMAIN, issue_id)
+
+
+async def finish_unreadable(hass: HomeAssistant, name: str) -> None:
+    """The owner has dealt with it; remember that at once, not in a minute."""
+    if cancel := hass.data.get(_RECOVERY, {}).pop(f"unreadable_{name}", None):
+        cancel()
+    try:
+        await PairingFile.get(hass).told(name)
+    except StorageFailed:
+        pass  # the repair can come back; that is the safe side
 
 
 async def _tell(hass: HomeAssistant, name: str) -> None:
