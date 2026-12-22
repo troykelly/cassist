@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import time
 import unittest
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -13,6 +14,7 @@ from homeassistant.config_entries import (
     HANDLERS,
     ConfigEntry,
     ConfigEntryDisabler,
+    ConfigEntryState,
 )
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir
@@ -642,6 +644,178 @@ class LeftoverTest(RuntimeCase):
         self.hass.data.pop(issues._RECOVERY)
         await issues.recover(self.hass)
         self.assertEqual(self.issues(), {"pairings_unreadable", "pairing_not_deleted"})
+
+    async def orphan(self, count=1):
+        """Keys as they are left if Core removed the players without us."""
+        handles = [await self.pairings.save(self.engine.credentials()) for _ in range(count)]
+        self.core_file()
+        return handles
+
+    def core_file(self, *entries):
+        Path(self.hass.config.path(".storage", "core.config_entries")).write_text(json.dumps({
+            "version": 1, "minor_version": 5, "key": "core.config_entries",
+            "data": {"entries": list(entries)},
+        }), encoding="utf-8")
+
+    async def restarted_file(self):
+        """What the storage says after a restart, when no timer is left."""
+        self.hass.data.pop(issues._RECOVERY, None)
+        self.later.clear()
+        self.hass.data.pop("cassist.pairings")
+        self.pairings = PairingFile.get(self.hass)
+        return self.pairings
+
+    async def registry_saved(self):
+        registry = ir.async_get(self.hass)
+        await registry._store.async_save(registry._data_to_save())
+
+    async def told_orphaned(self):
+        job = next(job for job in self.later if "orphaned" in self.names[job])
+        self.later.remove(job)
+        await job(None)
+
+    async def test_keys_without_a_player_are_one_repair_until_done(self):
+        handles = await self.orphan(3)
+        for _ in range(3):  # repeated calls add no repair and no timer
+            await issues.recover(self.hass)
+        self.assertEqual([await self.pairings.has(handle) for handle in handles], [False] * 3)
+        issue, = ir.async_get(self.hass).issues.values()
+        self.assertEqual((issue.translation_key, issue.translation_placeholders), ("pairing_orphaned", COMMANDS))
+        self.assertTrue(issue.is_persistent and issue.is_fixable)
+        self.assertEqual(len(self.later), 1)
+
+        flow = await self.open_fix("pairing_orphaned")
+        self.assertEqual(self.issues(), {"pairing_orphaned"})  # looking is not Done
+        self.assertIs((await flow.async_step_confirm({}))["type"], FlowResultType.CREATE_ENTRY)
+        self.assertEqual(self.later, [])
+        self.assertEqual((await (await self.restarted_file()).recover()).orphaned, [])
+
+    async def test_a_crash_after_the_deletion_does_not_lose_the_message(self):
+        handle, = await self.orphan()
+        await self.pairings.recover()  # and here Home Assistant is killed
+        self.assertFalse(await (await self.restarted_file()).has(handle))
+        self.assertEqual(self.issues(), set())
+        await issues.recover(self.hass)
+        self.assertEqual(self.issues(), {"pairing_orphaned"})
+
+    async def test_the_note_stays_until_the_repair_is_on_disk(self):
+        await self.orphan()
+        await issues.recover(self.hass)
+        with patch.object(self.pairings, "told", wraps=self.pairings.told) as told:
+            await self.told_orphaned()  # not written yet
+            told.assert_not_awaited()
+            await issues.recover(self.hass)
+            await self.registry_saved()
+            await self.told_orphaned()
+            told.assert_awaited_once()
+        self.assertEqual((await self.pairings.recover()).orphaned, [])
+        self.assertEqual(self.issues(), {"pairing_orphaned"})  # only Done ends it
+
+    async def test_done_in_cores_own_window_counts(self):
+        await self.orphan()
+        await issues.recover(self.hass)
+        issue, = ir.async_get(self.hass).issues.values()
+        ir.async_delete_issue(self.hass, DOMAIN, issue.issue_id)
+        await issues.recover(self.hass)  # someone opens the window again
+        self.assertEqual(self.issues(), set())
+        await self.told_orphaned()
+        self.assertEqual((await self.pairings.recover()).orphaned, [])
+
+    async def test_a_second_clean_up_replaces_the_older_repair(self):
+        await self.orphan()
+        await issues.recover(self.hass)
+        older, = ir.async_get(self.hass).issues.values()
+        ir.async_ignore_issue(self.hass, DOMAIN, older.issue_id, True)
+        await self.registry_saved()
+        await self.told_orphaned()
+        await self.orphan()
+        await issues.recover(self.hass)
+        newer, = ir.async_get(self.hass).issues.values()
+        self.assertNotEqual(newer.issue_id, older.issue_id)
+        self.assertIsNone(newer.dismissed_version)  # ignoring the old one does not hide it
+
+    async def test_a_deletion_without_proof_says_nothing(self):
+        await self.orphan()
+        with patch.object(self.pairings, "_save", side_effect=StorageFailed), self.assertRaises(StorageFailed):
+            await issues.recover(self.hass)
+        self.assertEqual((self.issues(), self.later), (set(), []))
+
+    async def test_an_entry_of_any_kind_keeps_the_key(self):
+        entry = await self.add_entry()
+        for change in ({"disabled_by": ConfigEntryDisabler.USER}, {"state": ConfigEntryState.SETUP_ERROR}):
+            with self.subTest(change=change):
+                for name, value in change.items():
+                    object.__setattr__(entry, name, value)
+                self.core_file()  # Core's list alone is enough
+                await issues.recover(self.hass)
+                self.assertTrue(await self.pairings.has(entry.data["pairing"]))
+                self.assertEqual(self.issues(), set())
+        self.hass.config_entries._entries.clear()  # and so is its file
+        for content in ('{"data": {"entries": [{"domain": "cassist", "data": {}}]}}', "{broken", None):
+            with self.subTest(content=content):
+                path = Path(self.hass.config.path(".storage", "core.config_entries"))
+                path.unlink() if content is None else path.write_text(content, encoding="utf-8")
+                await issues.recover(self.hass)
+                self.assertTrue(await self.pairings.has(entry.data["pairing"]))
+                self.assertEqual(self.issues(), set())
+
+    async def test_an_unfinished_pairing_has_only_its_own_repair(self):
+        for other_key, expected in ((False, {"pairing_uncertain"}), (True, {"pairing_uncertain", "pairing_orphaned"})):
+            with self.subTest(other_key=other_key):
+                attempt = await self.pairings.begin_attempt(None)
+                await self.pairings.save(self.engine.credentials(), attempt=attempt)
+                await self.restarted_file()  # no window is open any more
+                if other_key:
+                    await self.pairings.save(self.engine.credentials())
+                self.core_file()
+                await issues.recover(self.hass)
+                await issues.raise_leftovers(self.hass)
+                self.assertEqual(self.issues(), expected)
+                await issues.finish_leftover(self.hass, attempt)
+
+    async def test_a_key_that_could_not_be_deleted_is_then_one_message(self):
+        await self.live()
+        await self.unload(self.entry)
+        with (
+            patch.object(self.pairings, "remove", side_effect=StorageFailed),
+            self.assertLogs("custom_components.cassist", "WARNING"),
+        ):
+            await self.remove()
+        self.assertEqual(self.issues(), {"pairing_not_deleted"})
+        self.core_file()
+        damaged = Path(self.hass.config.path(".storage", "core.config_entries.corrupt.synthetic"))
+        damaged.write_text(self.entry.data["pairing"], encoding="utf-8")
+        await self.orphan()
+        await issues.recover(self.hass)
+        # Its key stays, because Core lost its list then. So does its message.
+        self.assertEqual(self.issues(), {"pairing_not_deleted", "pairing_orphaned"})
+        damaged.unlink()
+        await self.restarted_file()
+        await self.registry_saved()
+        await issues.recover(self.hass)
+        self.assertEqual(self.issues(), {"pairing_orphaned"})
+
+    async def test_the_window_cleans_up_and_pairs_as_usual(self):
+        self.time.wall = time.time()  # the fake engine dates its approvals by the real clock
+        handle, = await self.orphan()
+        with patch.dict(HANDLERS, {DOMAIN: config_flow.CassistConfigFlow}):
+            flows = self.hass.config_entries.flow
+            window = await flows.async_init(DOMAIN, context={"source": "user"})
+            self.assertEqual((window["type"], window["errors"] or {}), (FlowResultType.FORM, {}))
+            self.assertFalse(await self.pairings.has(handle))
+            self.assertEqual(self.issues(), {"pairing_orphaned"})
+            result = await flows.async_configure(
+                window["flow_id"], {"address": self.engine.origin, "code": self.engine.code()})
+            while result["type"] in (FlowResultType.SHOW_PROGRESS, FlowResultType.SHOW_PROGRESS_DONE):
+                await self.hass.async_block_till_done()
+                result = await flows.async_configure(window["flow_id"])
+        self.assertIs(result["type"], FlowResultType.CREATE_ENTRY)
+        self.entry = result["result"]
+        self.player = self.entry.runtime_data
+        await self.until(lambda: self.player.access is Access.LIVE)
+        self.assertTrue(await self.pairings.has(self.entry.data["pairing"]))
+        self.assertEqual(self.issues(), {"pairing_orphaned"})
+        await self.unload(self.entry)
 
     async def test_a_newer_file_is_looked_at_again_with_one_timer(self):
         self.put_unusable(version=2)

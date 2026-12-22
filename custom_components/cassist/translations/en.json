@@ -150,6 +150,18 @@
         }
       }
     },
+    "pairing_orphaned": {
+      "title": "An old Cassist pairing may still be on the player",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Check for an old pairing",
+            "description": "Home Assistant found a saved key for a Cassist player that is no longer set up here, and deleted it. The pairing that belongs to it may still be on the player. Backups of Home Assistant may still contain the key. It stops working when its pairing is removed on the player.\n\nOn each music computer that was paired:\n\n1. Run this to see the pairings, newest first:\n   `{paired_command}`\n2. If there is an old pairing of this Home Assistant, remove it. The list shows no device names, only when each pairing was made and when it ends. Use the ID from the list. For ID 3, run:\n   `{unpair_command} 3`\n   Keep a pairing that you made since, or that something else uses. If you remove one by mistake, you can pair again.\n3. When it is removed, or if there is none, select **Done**.",
+            "submit": "Done"
+          }
+        }
+      }
+    },
     "pairing_not_deleted": {
       "title": "A key for {name} may be left in Home Assistant",
       "fix_flow": {
