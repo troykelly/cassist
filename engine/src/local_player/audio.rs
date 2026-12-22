@@ -6,7 +6,7 @@
 //! position reported here is what was *rendered*: up to about a third of a
 //! second of it can still be queued in the output pipe, `aplay` and ALSA.
 
-use std::{fs::File, path::PathBuf, sync::Arc};
+use std::{fs::File, os::fd::OwnedFd, path::PathBuf, sync::Arc};
 
 mod anchor;
 mod board;
@@ -25,6 +25,13 @@ pub(super) struct Config {
     pub(super) ffmpeg: PathBuf,
     pub(super) aplay: PathBuf,
     pub(super) device: String,
+    /// Set with network control: `ffmpeg` then runs with limits. See `confine`.
+    pub(super) confined: Option<Confined>,
+}
+
+pub(super) struct Confined {
+    /// Every helper inherits it, `aplay` too.
+    pub(super) lifeline: Option<OwnedFd>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

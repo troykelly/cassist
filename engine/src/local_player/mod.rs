@@ -143,6 +143,7 @@ fn serve_options(mut args: impl Iterator<Item = OsString>) -> Result<ServeOption
             ffmpeg: absolute(ffmpeg)?,
             aplay: absolute(aplay)?,
             device,
+            confined: None,
         },
         lan: lan_options(state, lan_address, lan_listener)?,
     })

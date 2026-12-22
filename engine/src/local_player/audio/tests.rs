@@ -194,6 +194,7 @@ impl Rig {
             ffmpeg: self.0.join("ffmpeg"),
             aplay: self.0.join("aplay"),
             device: device.into(),
+            confined: None,
         }
     }
 

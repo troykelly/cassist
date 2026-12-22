@@ -266,6 +266,7 @@ impl Shared {
             ffmpeg: "/nonexistent".into(),
             aplay: "/nonexistent".into(),
             device: "none".into(),
+            confined: None,
         };
         let player = Player::start(config, opener(&library)).unwrap();
         Self::new(library, player, current_user().unwrap(), None)

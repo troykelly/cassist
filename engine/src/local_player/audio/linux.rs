@@ -31,6 +31,7 @@ use super::{
     Config, Error, Folder, Format, Opener, QueueStatus, State, Status, Track,
 };
 use crate::{
+    local_player::confine,
     session::{Limits, Session},
     ContentEpoch, Input,
 };
@@ -1365,6 +1366,13 @@ impl Owner {
                                 }
                                 Ok(None) if ended.elapsed() < DECODER_EXIT_LIMIT => {
                                     return Ok(Next::Wait(EXIT_POLL));
+                                }
+                                // The launcher could not start it with its limits.
+                                Ok(Some(status))
+                                    if self.config.confined.is_some()
+                                        && confine::did_not_start(status) =>
+                                {
+                                    return Err(Error::DecoderUnavailable);
                                 }
                                 _ => return Err(Error::DecoderFailed),
                             }

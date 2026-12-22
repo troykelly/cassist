@@ -26,16 +26,72 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     os::{fd::RawFd, unix::process::CommandExt},
-    process::Command,
+    path::Path,
+    process::{Command, ExitStatus, Stdio},
+    time::{Duration, Instant},
 };
 
 /// The first argument after `player`. Not for owners, so it is in no help.
 pub(super) const MODE: &str = "confined-helper";
 
+/// Even if its file was replaced or removed since the player started.
+pub(super) const THIS_PROGRAM: &str = "/proc/self/exe";
+
+/// How long `ffmpeg` may take to say its version.
+const CHECK_LIMIT: Duration = Duration::from_secs(3);
+
 /// The helper was not limited, and so was not started.
 const NOT_CONFINED: i32 = 125;
 /// It was limited, but its program cannot be run.
 const NOT_STARTED: i32 = 126;
+
+/// What comes before the path of `ffmpeg`. Must be used by the process that
+/// starts it, on a thread that outlives it.
+pub(super) fn decoder_arguments(lifeline: Option<RawFd>) -> [String; 5] {
+    let lifeline = lifeline.map_or_else(|| "-".to_owned(), |number| number.to_string());
+    let player = std::process::id().to_string();
+    [
+        "player".into(),
+        MODE.into(),
+        "decoder".into(),
+        player,
+        lifeline,
+    ]
+}
+
+/// Whether the launcher gave up, so that the helper never ran.
+pub(super) fn did_not_start(status: ExitStatus) -> bool {
+    matches!(status.code(), Some(NOT_CONFINED | NOT_STARTED))
+}
+
+/// Whether this system can limit a helper, and this `ffmpeg` runs like that.
+/// Blocks for a few seconds at most.
+pub(super) fn works(ffmpeg: &Path) -> bool {
+    let started = Command::new(THIS_PROGRAM)
+        .args(decoder_arguments(None))
+        .arg(ffmpeg)
+        .arg("-version")
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = started else {
+        return false;
+    };
+    let end = Instant::now() + CHECK_LIMIT;
+    while Instant::now() < end {
+        match child.try_wait() {
+            Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+            Ok(Some(status)) => return status.success(),
+            Err(_) => return false,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
+}
 
 /// Takes the kind of helper, the player's process number, the lifeline or `-`,
 /// and then the program with its arguments.

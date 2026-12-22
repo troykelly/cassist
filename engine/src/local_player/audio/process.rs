@@ -12,7 +12,10 @@ use std::{
     ffi::OsStr,
     fs::File,
     io::{self, Read, Write},
-    os::{fd::AsFd, unix::process::CommandExt},
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::process::CommandExt,
+    },
     path::Path,
     process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::Arc,
@@ -33,7 +36,8 @@ use nix::{
     unistd::Pid,
 };
 
-use super::{Config, Error, Format};
+use super::{Config, Confined, Error, Format};
+use crate::local_player::confine;
 
 pub(super) const OUTPUT_TOKEN: u64 = 1;
 pub(super) const DECODER_TOKEN: u64 = 2;
@@ -131,6 +135,31 @@ pub(super) fn decoder_command(
     format: Format,
     position_ms: u64,
 ) -> io::Result<Command> {
+    with_decoder_arguments(command(ffmpeg), file, format, position_ms)
+}
+
+/// The same with the limits of `confine`, by way of this very program.
+fn confined_decoder_command(
+    config: &Config,
+    confined: &Confined,
+    file: &File,
+    format: Format,
+    position_ms: u64,
+) -> io::Result<Command> {
+    let mut command = command(Path::new(confine::THIS_PROGRAM));
+    let lifeline = confined.lifeline.as_ref().map(AsRawFd::as_raw_fd);
+    command
+        .args(confine::decoder_arguments(lifeline))
+        .arg(&config.ffmpeg);
+    with_decoder_arguments(command, file, format, position_ms)
+}
+
+fn with_decoder_arguments(
+    mut command: Command,
+    file: &File,
+    format: Format,
+    position_ms: u64,
+) -> io::Result<Command> {
     let (demuxer, codecs) = match format {
         Format::Flac => ("flac", "flac"),
         Format::Mp3 => ("mp3", "mp3,mp3float"),
@@ -150,7 +179,6 @@ pub(super) fn decoder_command(
     } else {
         (seek, None)
     };
-    let mut command = command(ffmpeg);
     command
         .stdin(Stdio::from(file.try_clone()?))
         .stdout(Stdio::piped())
@@ -202,7 +230,11 @@ impl Decoder {
         format: Format,
         position_ms: u64,
     ) -> Result<Self, Error> {
-        let mut child = decoder_command(&config.ffmpeg, file, format, position_ms)
+        let prepared = match &config.confined {
+            None => decoder_command(&config.ffmpeg, file, format, position_ms),
+            Some(confined) => confined_decoder_command(config, confined, file, format, position_ms),
+        };
+        let mut child = prepared
             .and_then(|mut command| command.spawn())
             .map_err(|_| Error::DecoderUnavailable)?;
         let stdout = child.stdout.take();
