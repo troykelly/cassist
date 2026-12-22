@@ -36,13 +36,8 @@ TOOLS = ('git', 'sh', 'cat', 'cp', 'rm', 'mkdir', 'grep', 'chmod', 'sleep', 'tim
 LIMIT = 60  # Seconds. Bounds a broken test; no passing test depends on it.
 STUBS = {
     'systemd-run': r'''
-exit=rehearsal-exit
-for word; do
-  printf '%s\0' "$word"
-  case $word in *ctypes*) exit=probe-exit ;; esac
-done >> "$S/rehearsal"
-echo >> "$S/rehearsal"
-exit "$(cat "$S/$exit" 2>/dev/null || echo 0)"''',
+for word; do printf '%s\0' "$word"; done >> "$S/rehearsal"
+exit "$(cat "$S/rehearsal-exit" 2>/dev/null || echo 0)"''',
     'cargo': r'''
 if [ "$1" = --version ]; then echo "cargo 1.2.3 (stub)"; exit; fi
 echo "$* toolchain=$RUSTUP_TOOLCHAIN flags=${RUSTFLAGS-unset} home=$CARGO_HOME in=$(pwd)" >> "$S/cargo"
@@ -98,6 +93,14 @@ exit {code}
 '''
 
 
+def command_words(text):
+    """The words of ExecStart= in a unit that this tool wrote, as systemd reads them."""
+    line = re.search(r'^ExecStart=:?(.*)', text, re.M)
+    return [quoted and re.sub(r'\\(x..|.)', lambda match: chr(int(match[1][1:], 16)) if len(match[1]) > 1 else match[1],
+                              quoted[1:-1]).replace('%%', '%') or plain
+            for quoted, plain in re.findall(r'("(?:[^"\\]|\\.)*")|([^\s"]+)', line[1])] if line else []
+
+
 class Manager:
     """A user manager reduced to files: loaded unit, enabling link, active, pid.
 
@@ -123,8 +126,15 @@ class Manager:
         result = getattr(self, verb.replace('-', '_'))(*args) or 0
         return result if isinstance(result, tuple) else (result, '', '')
 
-    def busctl(self, *_args):
-        return 0, self.text('unit-path'), ''
+    def busctl(self, *args):
+        if args[-1] == 'UnitPath':
+            return 0, self.text('unit-path'), ''
+        if (self.state / 'fail-show').exists():
+            return 1, '', 'synthetic failure'
+        if 'LoadUnit' in args:
+            return 0, json.dumps({'type': 'o', 'data': ['/unit']}), ''
+        words = command_words(self.text('loaded'))
+        return 0, json.dumps({'type': 'a(sasbttttuii)', 'data': [[words[0], words, False, 0]] if words else []}), ''
 
     def loginctl(self, *_args):
         return 0, self.text('linger'), ''
@@ -160,7 +170,7 @@ class Manager:
         (self.state / 'pid').write_text(str(int(self.text('pid')) + 1))
         (self.state / 'active').unlink(missing_ok=True)
         if (self.state / 'check-exit').exists():
-            return 1, '', 'Job failed'
+            return 0  # As in reality: the shell was started, and what it finds comes later.
         if not os.access(self.root / 'current/cassist-engine', os.X_OK):
             return 1, '', 'cannot execute'
         (self.state / 'active').touch()
@@ -170,12 +180,8 @@ class Manager:
             return 0, self.text('in-force'), ''
         if first == 'ExecStartPre':
             status = self.text('check-exit')
-            return 0, f'ExecStartPre={{ path=/bin/sh ; code=exited ; status={status} }}\n' if status else '', ''
+            return 0, f'ExecStart={{ path=/bin/sh ; code=exited ; status={status} }}\n' if status else '', ''
         loaded = self.text('loaded', None)
-        if first == 'ExecStart':
-            program = re.search(r'^ExecStart=:"([^"]*)"', loaded or '', re.M)
-            path = program and program[1].replace('%%', '%')
-            return 0, f'{{ path={path} ; argv[]={path} player serve ; pid=0 }}\n' if path else '', ''
         active, pid = (self.state / 'active').exists(), self.text('pid').strip()
         engine = self.root / 'current/cassist-engine'
         if active and engine.is_file() and b'crashloop' in engine.read_bytes():
@@ -2016,7 +2022,7 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertNotIn('Nothing to do', repeat)
         self.assertIn('extra.conf', '\n'.join(self.upgrade_to('two').output))
         self.in_force()
-        for line in ('ReadOnlyPaths=', 'ReadOnlyDirectories=', 'ExecStartPre=', 'SystemCallFilter=', 'ReadWritePaths=/',
+        for line in ('ReadOnlyPaths=', 'ReadOnlyDirectories=', 'ExecStart=', 'SystemCallFilter=', 'ReadWritePaths=/',
                      'BindPaths=%t/bus', 'BindReadOnlyPaths=-%t',
                      'BindPaths=/tmp', 'BindPaths=/run/podman/x', 'BindReadOnlyPaths=/srv:/var/tmp /tmp/.X11-unix',
                      f'BindPaths="{self.world}/run/systemd:/x"', f'BindPaths={self.world}',
@@ -2392,40 +2398,77 @@ class PrivateInstallTest(unittest.TestCase):
 
     def test_blocked_protection_is_found_before_the_build(self):
         self.install()
-        check, probe = ([word.replace('$$', '$') for word in run.split('\0')[:-1]]
-                        for run in (self.state / 'rehearsal').read_text().splitlines())
+        words = [word.replace('$$', '$') for word in (self.state / 'rehearsal').read_text().split('\0')[:-1]]
         for line in private_install.SANDBOX:
-            absolute = line.replace('%t', str(self.world / 'run'))  # systemd-run does not expand it.
-            self.assertIn(absolute, check)
-            self.assertIn(absolute, probe)
+            self.assertIn(line.replace('%t', str(self.world / 'run')), words)  # systemd-run does not expand it.
             self.assertIn(line, self.unit.read_text().splitlines())
-        # The install folder did not exist yet, so the nearest one above it was checked.
-        self.assertEqual(check[check.index('--') + 1:],
-                         ['/bin/sh', '-c', *private_install.check_words(self.home, self.record()['active'])])
-        self.assertEqual(probe[probe.index('--') + 1:], [
+        # The install folder did not exist yet, so the nearest one above it was checked. The
+        # check and what stands in for the player are one command, as in the unit.
+        self.assertEqual(words[words.index('--') + 1:], [
+            '/bin/sh', '-c', private_install.START,
+            *private_install.check_words(self.home, self.record()['active'])[1:],
             sys.executable, '-I', '-S', '-c', private_install.PROBE, str(os.stat('/proc/self/ns/net').st_ino)])
         (self.state / 'cargo').unlink()
-        for name, status, reason in (('rehearsal', 217, 'user namespace'), ('rehearsal', 226, 'not weakened'),
-                                     ('rehearsal', 73, 'ffmpeg cannot run'), ('probe', 75, 'did not block io_uring'),
-                                     ('probe', 79, 'shares the network')):
-            (self.state / f'{name}-exit').write_text(str(status))
+        for status, reason in ((217, 'user namespace'), (226, 'not weakened'), (73, 'ffmpeg cannot run'),
+                               (75, 'may use io_uring'), (79, 'shares the network'),
+                               (1, 'nothing is known .*systemd-run: 1')):
+            (self.state / 'rehearsal-exit').write_text(str(status))
             with self.subTest(status):
                 self.refuse(f'(?si){reason}', lambda: self.upgrade_to('two'))
-            (self.state / f'{name}-exit').unlink()
-        self.assertFalse((self.state / 'cargo').exists())
-        self.assert_running('one')
-        (self.state / 'probe-exit').write_text('1')
-        self.refuse('could not be tested whether io_uring is blocked', lambda: self.upgrade_to('two'))
-        (self.state / 'probe-exit').unlink()
-        # No test service could run at all, for example because systemd is too old or systemd-run is missing.
-        (self.state / 'rehearsal-exit').write_text('1')
-        self.refuse('could not run a short test service, so nothing is known .*systemd-run: 1',
-                    lambda: self.upgrade_to('two'))
         (self.state / 'rehearsal-exit').unlink()
         (self.stubs / 'systemd-run').unlink()
         self.refuse('nothing is known .*No such file', lambda: self.upgrade_to('two'))
         self.assertFalse((self.state / 'cargo').exists())
         self.assert_running('one')
+
+    def test_the_check_and_the_player_are_one_command(self):
+        """In a user manager, only the first command of a unit gets the separate network."""
+        self.install()
+        commands = [line for line in self.unit.read_text().splitlines() if line.startswith('Exec')]
+        self.assertEqual(len(commands), 1)
+        entry = self.record()['active']
+        self.assertEqual(command_words(commands[0]), [
+            '/bin/sh', '-c', private_install.START, *private_install.check_words(self.root, entry)[1:],
+            f'{self.root}/current/cassist-engine', 'player', 'serve', '--library', entry['library'],
+            '--device', 'default', '--ffmpeg', entry['ffmpeg'], '--aplay', entry['aplay']])
+        self.assertEqual(self.installer().loaded_program(), f'{self.root}/current/cassist-engine')
+
+    def test_an_install_with_a_separate_check_is_still_ours(self):
+        """Before, the check was ExecStartPre= and the program of ExecStart= was the player."""
+        self.install()
+        self.upgrade_to('two')
+        text = re.sub(r'(?m)^ExecStart=.*$', lambda _: 'ExecStart=:' + quote(f'{self.root}/current/cassist-engine')
+                      + ' player serve', self.unit.read_text())
+        self.unit.write_text(text)
+        (self.state / 'loaded').write_text(text)
+        self.edit_record(unit_digest=private_install.digest(self.unit))
+        self.save_world('separate check')
+        for name, active, previous in (('install', 'two', 'one'), ('rollback', 'one', 'two')):
+            self.load_world('separate check')
+            self.healthy_output()
+            self.commands()[name]()
+            self.assert_running(active, previous)
+        self.load_world('separate check')
+        self.installer().uninstall()
+        self.assert_removed()
+
+    def test_another_command_in_the_loaded_service_is_foreign(self):
+        self.install()
+        good = command_words((self.state / 'loaded').read_text())
+        engine = good.index(f'{self.root}/current/cassist-engine')
+        for words in (['/bin/sh', '-c', 'true'], [*good[:3], 'other-name', *good[4:]],
+                      [*good[:engine], '/bin/true', *good[engine + 1:]], ['/bin/true', *good[1:]]):
+            (self.state / 'loaded').write_text('ExecStart=:' + ' '.join(map(quote, words)) + '\n')
+            self.refuse('is not this install', lambda: self.installer().uninstall())
+        (self.state / 'loaded').write_text('[Service]\n')  # It has none.
+        self.assertIsNone(self.installer().loaded_program())
+
+    def test_the_player_never_ends_with_an_exit_code_of_the_check(self):
+        source = (Path(private_install.__file__).parents[2] / 'engine/src/main.rs').read_text()
+        codes = re.findall(r'ExitCode::from\((\w+)\)', source)
+        self.assertEqual(sorted(codes), ['1', '2'])
+        self.assertNotRegex(source, r'process::exit')
+        self.assertFalse({0, 1, 2} & set(private_install.CHECK_FAILURES))
 
     def test_a_blocked_first_install_leaves_nothing(self):
         (self.state / 'rehearsal-exit').write_text('217')
@@ -2573,10 +2616,11 @@ class PrivateInstallTest(unittest.TestCase):
         self.assert_running('one')
         lines = [line for line in self.unit.read_text().splitlines() if line.startswith('ExecStart=')]
         self.assertEqual(len(lines), 1)
-        self.assertTrue(lines[0].startswith('ExecStart=:"'))
+        self.assertTrue(lines[0].startswith('ExecStart=:/bin/sh -c "'))
         self.assertIn('ReadOnlyPaths=' + quote(f'-{library}'), self.unit.read_text().splitlines())
-        for path in (library, ffmpeg):
-            self.assertIn(quote(str(path)), lines[0])
+        words = command_words(lines[0])
+        self.assertEqual((words[words.index('--library') + 1], words[words.index('--ffmpeg') + 1]),
+                         (str(library), str(ffmpeg)))
 
     def test_unrepresentable_paths_are_refused(self):
         self.refuse('not valid UTF-8', lambda: self.install(library=os.fsdecode(b'/music/\xff')))
@@ -2861,9 +2905,12 @@ with open(here + "/settings", "r+") as stream:
     text = stream.read().replace("@NETWORK@", "%d %d" % tuple(passed))
     stream.seek(0)
     stream.write(text)
-settings = os.open(here + "/settings", os.O_RDONLY)
-sys.exit(subprocess.run([sys.argv[2], "--deserialize", str(settings), "--log-target=console"],
-                        pass_fds=[settings, *passed], stdin=subprocess.DEVNULL).returncode)
+for _ in range(int(sys.argv[3])):  # On the same network store, as for the commands of one unit.
+    open(here + "/output", "w").close()
+    settings = os.open(here + "/settings", os.O_RDONLY)
+    code = subprocess.run([sys.argv[2], "--deserialize", str(settings), "--log-target=console"],
+                          pass_fds=[settings, *passed], stdin=subprocess.DEVNULL).returncode
+sys.exit(code)
 '''
 # Runs as the service: reports what it can do there.
 INSIDE = '''
@@ -2949,7 +2996,7 @@ class RealProtectionTest(unittest.TestCase):
                  ('SystemCallArchitectures', 'native'): ['syscall-archs=0'],
                  ('SystemCallErrorNumber', 'EPERM'): ['syscall-errno=1'],
                  ('RuntimeDirectory', 'cassist'): ['directories-RuntimeDirectory=0700 cassist:no:no']}
-        elsewhere = {'Type', 'ExecStartPre', 'ExecStart', 'Restart', 'RestartSec', 'TimeoutStartSec', 'TimeoutStopSec',
+        elsewhere = {'Type', 'ExecStart', 'Restart', 'RestartSec', 'TimeoutStartSec', 'TimeoutStopSec',
                      'KillMode', 'RuntimeDirectoryMode', 'TasksMax'}  # For the manager, or used above.
         lines, allowed = [], None
         for name, value in settings:
@@ -2974,17 +3021,18 @@ class RealProtectionTest(unittest.TestCase):
         numbers = {self.seccomp.seccomp_syscall_resolve_name(call.encode()) for call in allowed} - {-1}
         return [*lines, 'syscall-allow-list=yes', *(f'syscall-filter={number} -1' for number in sorted(numbers))]
 
-    def start(self, *words, change=lambda settings: settings, network=True):
-        """Run a command as our service. Returns its exit code and output."""
+    def start(self, *words, change=lambda settings: settings, network=True, times=1):
+        """Run the unit's own command with other words in place of the player. Returns the last exit code and output."""
         home, run = '/home/player', f'/run/user/{os.getuid()}'
         root = Path(home, '.local/share/cassist-private-player')
         entry = {'commit': 'a' * 40, 'library': f'{home}/Music', 'mount': '', 'device': 'default',
                  'ffmpeg': '/bin/true', 'aplay': '/bin/true'}
-        settings = [(name, value) for section, name, value in private_install.unit_settings(
-            unit_text(root / 'current/cassist-engine', entry)) if section == '[Service]']
-        prefix = dict(settings)['ExecStartPre'][0]
-        self.assertEqual(prefix, ':')  # Tells systemd to leave $ alone: flag 16.
-        words = words or ('/bin/sh', '-c', *private_install.check_words(root, entry))
+        engine = root / 'current/cassist-engine'
+        text = unit_text(engine, entry)
+        settings = [item[1:] for item in private_install.unit_settings(text) if item[0] == '[Service]']
+        self.assertEqual([value[0] for name, value in settings if name.startswith('Exec')], [':'])  # Flag 16: leaves $.
+        command = command_words(text)
+        words = [*command[:command.index(str(engine))], *(words or ('/bin/true',))]
         env = {'HOME': home, 'XDG_RUNTIME_DIR': run, 'PATH': '/usr/bin:/bin'}
         with tempfile.TemporaryDirectory(prefix='cassist-private-install-') as here:
             output = Path(here, 'output')
@@ -3008,7 +3056,7 @@ class RealProtectionTest(unittest.TestCase):
                  '--bind', '/proc', '/proc',
                  '--unshare-user', '--die-with-parent', '--clearenv',
                  *(word for name, value in env.items() for word in ('--setenv', name, value)),
-                 sys.executable, '-I', '-S', '-c', START, here, str(EXECUTOR)],
+                 sys.executable, '-I', '-S', '-c', START, here, str(EXECUTOR), str(times)],
                 capture_output=True, timeout=LIMIT).returncode
             return code, output.read_text()
 
@@ -3025,14 +3073,23 @@ class RealProtectionTest(unittest.TestCase):
             self.assertEqual(self.start(change=lambda settings: [
                 item for item in settings if item != ('TemporaryFileSystem', f'{folder}:mode=0700')])[0], 78)
         self.assertEqual(self.start(change=without('PrivateNetwork'))[0], 79)
-        # The setting is there, but the program could not follow it. It starts the service all the same.
-        self.assertEqual(self.start('/bin/true', network=False)[0], 0)
-        self.assertEqual(self.start(network=False)[0], 79)
+        self.assertEqual(self.start(network=False)[0], 79)  # The setting is there, but could not be followed.
+
+    def test_a_second_command_would_not_get_the_separate_network(self):
+        """Why the check and the player are one command. systemd itself only logs this and goes on."""
+        self.assertEqual(self.start(times=1)[0], 0)
+        self.assertEqual(self.start(times=2)[0], 79)
+
+    def test_the_player_replaces_the_check(self):
+        code, output = self.start('/bin/sh', '-c', 'echo $$; printf "%s|" "$@"', 'player',
+                                  'a b', '$x %h "q" \\', "'", ';')
+        self.assertEqual((code, output.splitlines()[1]), (0, 'a b|$x %h "q" \\|\'|;|'))
 
     def test_the_separate_network_is_compared_with_the_one_outside(self):
-        probe = (sys.executable, '-I', '-S', '-c', private_install.PROBE, str(os.stat('/proc/self/ns/net').st_ino))
-        self.assertEqual(self.start(*probe)[0], 0)
-        self.assertEqual(self.start(*probe, network=False)[0], 79)
+        inside = self.start('/bin/sh', '-c', 'stat -Lc %i /proc/self/ns/net')[1].strip()
+        probe = (sys.executable, '-I', '-S', '-c', private_install.PROBE)
+        self.assertEqual(self.start(*probe, str(os.stat('/proc/self/ns/net').st_ino))[0], 0)
+        self.assertNotEqual(int(inside), os.stat('/proc/self/ns/net').st_ino)
 
     def test_what_the_service_can_do(self):
         code, output = self.start(sys.executable, '-I', '-S', '-c', INSIDE)

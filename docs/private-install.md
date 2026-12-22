@@ -130,7 +130,8 @@ cannot be tested, because then nothing is known. The tool also warns if
 less than 2 GB of disk space or 1 GB of memory and swap is free. Those limits
 are guesses: no build on a small machine has been measured.
 
-Before each start, the service checks its own protection and runs `ffmpeg` and
+Before each start, the service's one command checks its own protection, then becomes
+the player. It also and runs `ffmpeg` and
 `aplay` once to print their versions. It plays nothing. **Sound from the service
 is not tested**, including through PipeWire or PulseAudio: play a track to check.
 If there is no sound, run `status`. `output_unavailable` or `output_failed` means

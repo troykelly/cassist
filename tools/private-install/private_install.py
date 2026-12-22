@@ -97,7 +97,7 @@ HARMLESS = {'Description', 'Documentation', 'StartLimitIntervalSec', 'StartLimit
             'RestartSec', 'Nice', 'OOMScoreAdjust', 'CPUWeight', 'CPUQuota', 'IOWeight', 'MemoryHigh', 'MemoryMax',
             'MemoryLimit', 'TasksMax', 'LimitCORE', 'LimitNOFILE', 'SyslogIdentifier'}
 OLD_NAMES = {'ReadWriteDirectories': 'ReadWritePaths', 'ReadOnlyDirectories': 'ReadOnlyPaths'}
-CLEARING_REMOVES = {'ReadOnlyPaths', 'ExecStartPre', 'SystemCallFilter', 'SystemCallArchitectures'}
+CLEARING_REMOVES = {'ReadOnlyPaths', 'ExecStart', 'SystemCallFilter', 'SystemCallArchitectures'}
 # Groups that bring io_uring back when another file allows them again.
 WITH_IO_URING = {'@aio', '@system-service', '@known', *IO_URING}
 # Tries io_uring in the sandbox. Without a filter this harmless call fails with
@@ -125,17 +125,23 @@ CHECK = '; '.join((
     '[ -w /tmp ] && [ -z "$(ls -A /tmp /var/tmp | grep -v "^/.*:$")" ] || exit 78',
     'grep -q "^Num" /proc/self/net/unix && ! grep -q " [/@]" /proc/self/net/unix || exit 79',
     'grep -q "^Seccomp:.*2$" /proc/self/status || exit 71',
-    '"$4" -version </dev/null >/dev/null 2>&1 || exit 73',
-    '"$5" --version </dev/null >/dev/null 2>&1 || exit 74'))
+    'timeout -k 1 15 "$4" -version </dev/null >/dev/null 2>&1 || exit 73',
+    'timeout -k 1 15 "$5" --version </dev/null >/dev/null 2>&1 || exit 74'))
+CHECK_NAME = 'cassist-check'
+# Then the check's shell becomes the player. It must be the same process: in a user
+# manager, only the first command of a unit gets the separate network.
+START = CHECK + '; shift 5; exec "$@"'
 CHOICES = ('The install is not possible on this machine as it is. The owner can choose a machine that allows it, such '
            'as one with Debian or Raspberry Pi OS, or have an administrator allow user namespaces here, which this '
            'tool never does. See "Where the install is not possible" in docs/private-install.md')
+# The engine itself ends only with 0, 1 or 2, so these always come from the check.
 CHECK_FAILURES = {
     70: 'the service could write to your home folder or the install folder, so its file protection is not in force',
     71: 'the service runs without its system call filter',
     72: 'the music folder or its drive is not there',
     73: 'ffmpeg cannot run inside the protected service',
     74: 'aplay cannot run inside the protected service',
+    75: 'the service may use io_uring, which gets around its network protection',
     76: 'the service could write to the music folder, so its file protection is not in force',
     77: ('the service could reach other programs through your runtime folder, such as D-Bus or systemd, and through '
          'them leave its protection'),
@@ -143,6 +149,8 @@ CHECK_FAILURES = {
          'there'),
     79: ('the service shares the network of this machine, so it could reach other programs through sockets that have '
          'no file'),
+    126: 'the player or another program of the service cannot be run (exit {})',
+    127: 'the player or another program of the service is missing (exit {})',
     203: 'the service could not run its program (exit {})',
     217: 'systemd could not set up the user namespace for the service (exit {})',
     225: 'systemd could not set up a separate network for the service (exit {})',
@@ -152,7 +160,7 @@ CHECK_FAILURES = {
     230: 'systemd could not lock the execution domain of the service (exit {})',
     232: 'systemd could not limit the network access of the service (exit {})',
     233: 'systemd could not prepare the runtime folder (exit {})'}
-NOT_PROTECTED = {70, 71, 76, 77, 78, 79, 217, 225, 226, 227, 228, 230, 232}
+NOT_PROTECTED = {70, 71, 75, 76, 77, 78, 79, 217, 225, 226, 227, 228, 230, 232}
 NEED_NAMESPACES = {70, 76, 77, 78, 79, 217, 225, 226}  # These can fail because user namespaces are not allowed.
 # The player's answers that prove neither health nor failure.
 BUSY = {'player_busy', 'library_busy', 'busy', 'timed_out', 'request_timed_out'}
@@ -242,14 +250,13 @@ def in_place(name, value, run):
 
 
 def check_words(root, entry):
-    return [CHECK, 'cassist-check', str(root), entry['library'], entry['mount'], entry['ffmpeg'], entry['aplay']]
+    return [CHECK, CHECK_NAME, str(root), entry['library'], entry['mount'], entry['ffmpeg'], entry['aplay']]
 
 
 def unit_text(binary, entry):
-    words = ['player', 'serve']
+    words = [START, *check_words(binary.parents[1], entry)[1:], str(binary), 'player', 'serve']
     for name in SETTINGS:
-        words += ['--' + name, quote(entry[name])]
-    command = ':' + quote(str(binary)) + ' ' + ' '.join(words)
+        words += ['--' + name, entry[name]]
     # ProtectSystem=strict and ProtectHome make folders read-only to the player and its
     # children, except RuntimeDirectory, PulseAudio's folder and the private /tmp. The
     # library is listed too, in case neither covers it; '-' lets the check below report
@@ -258,7 +265,7 @@ def unit_text(binary, entry):
     # on very old kernels did that need a socket in /tmp. The sound servers' sockets
     # must be there first, or the service does not see them.
     library = quote('-' + entry['library'])
-    check = ':/bin/sh -c ' + ' '.join(map(quote, check_words(binary.parents[1], entry)))
+    command = ':/bin/sh -c ' + ' '.join(map(quote, words))
     sandbox = '\n'.join(SANDBOX)
     # A late drive or sound card is retried slowly, forever: no start limit.
     # systemd must never delete the runtime folder: a player started by hand uses
@@ -270,7 +277,6 @@ After=pipewire.socket pipewire-pulse.socket pulseaudio.socket
 
 [Service]
 Type=exec
-ExecStartPre={check}
 ExecStart={command}
 Restart=on-failure
 RestartSec=15
@@ -837,15 +843,12 @@ class Installer:
         units = self.unit_files([Path(fragment)] if removing and fragment else [])
         if not removing:
             self.require_unit_path()
-        code, out, _ = self.systemctl('show', '-p', 'ExecStart', '--value', UNIT, timeout=10)
-        if code != 0:
-            raise NoAnswer(f'Your systemd user manager did not say what {UNIT} runs. Try again.')
-        program = re.match(r'\{ path=(.*?) ; argv\[\]=', out, re.S)
+        program = self.loaded_program() if service['LoadState'] != 'not-found' else None
         if program:
-            if not program[1].endswith(f'/current/{BINARY}'):
-                raise Refused(f'The {UNIT} loaded in systemd runs {shown(program[1])}, which is not this install. '
+            if not program.endswith(f'/current/{BINARY}'):
+                raise Refused(f'The {UNIT} loaded in systemd runs {shown(program)}, which is not this install. '
                               + self.drop_ins(service)[0])
-            self.same_root(program[1][:-len(f'/current/{BINARY}')], 'The loaded service')
+            self.same_root(program[:-len(f'/current/{BINARY}')], 'The loaded service')
         elif service['LoadState'] == 'masked' or service['ActiveState'] not in ('inactive', 'failed'):
             if not fragment or real(fragment) == real(self.unit):
                 raise Refused(f'systemd has a {service["LoadState"]} {UNIT} that this tool cannot identify as its '
@@ -854,6 +857,36 @@ class Installer:
                 and not (removing and program)):  # The program was just shown to be ours.
             raise Refused(f'systemd already has {UNIT} from {shown(fragment)}, which this tool did not create.')
         return units
+
+    def loaded_program(self):
+        """The program that the loaded service runs, or None if it has none.
+
+        Asked over the bus, because systemctl shows the arguments without quotes. Our
+        own check in front of the player is skipped; without it, the program is the
+        player itself, as in installs from before the check was part of the command.
+        """
+        code, out, _ = self.run(['busctl', '--user', '--json=short', 'call', 'org.freedesktop.systemd1',
+                                 '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager', 'LoadUnit', 's',
+                                 UNIT], 10)
+        try:
+            path = json.loads(out)['data'][0] if code == 0 else ''
+        except (ValueError, KeyError, TypeError, IndexError):
+            path = ''
+        if not path:
+            raise NoAnswer(f'Your systemd user manager did not say what {UNIT} is. Try again.')
+        code, out, _ = self.run(['busctl', '--user', '--json=short', 'get-property', 'org.freedesktop.systemd1', path,
+                                 'org.freedesktop.systemd1.Service', 'ExecStart'], 10)
+        try:
+            commands = [(command[0], command[1]) for command in json.loads(out)['data']] if code == 0 else None
+        except (ValueError, KeyError, TypeError, IndexError):
+            commands = None
+        if commands is None:
+            raise NoAnswer(f'Your systemd user manager did not say what {UNIT} runs. Try again.')
+        if not commands:
+            return None
+        program, words = commands[0]
+        ours = program == '/bin/sh' and words[1:2] == ['-c'] and words[3:4] == [CHECK_NAME] and len(words) > 9
+        return words[9] if ours else program
 
     def unit_files(self, more=()):
         """Our unit files that exist. Refuses any foreign file or link at the places checked."""
@@ -933,7 +966,7 @@ class Installer:
             return 'unsure'
         if name in RELIED_ON:  # drop_ins() already compared what is in force.
             return '' if in_place(name, in_force.get(name), self.run_folder) else 'unsure'
-        if name in CLEARING_REMOVES and not value or name == 'ExecStart' and re.match(r'[-@:!|]*\+', value):
+        if name in CLEARING_REMOVES and not value or name.startswith('Exec') and re.match(r'[-@:!|]*\+', value):
             return 'removed'
         if name == 'SystemCallFilter' and not value.startswith('~') and WITH_IO_URING & set(value.split()):
             # Unless a later line denies it.
@@ -1240,23 +1273,18 @@ class Installer:
             if not os.access(folder, os.W_OK):
                 raise Refused(f'You cannot write to {shown(str(folder))}, so nothing can be installed there, and the '
                               'service\'s protection could not be tested on it.')
-        code, err = self.sandboxed(entry, '/bin/sh', '-c', *check_words(place, entry))
-        failed = 'The player could not run as a service here, so the new version was not installed: '
-        if code in CHECK_FAILURES:
-            raise Refused(f'{failed}{self.explain(code)}.')
+        # As in the unit: one command, in which the check becomes the player. Here a probe
+        # takes the player's place.
+        code, err = self.sandboxed(entry, '/bin/sh', '-c', START, *check_words(place, entry)[1:], sys.executable, '-I',
+                                   '-S', '-c', PROBE, str(os.stat('/proc/self/ns/net').st_ino))
+        found = shutil.which('systemd-run', path=self.env.get('PATH', ''))
+        if code in CHECK_FAILURES and found:
+            raise Refused('The player could not run as a service here, so the new version was not installed: '
+                          f'{self.explain(code)}.')
         if code != 0:
-            raise Refused('systemd could not run a short test service, so nothing is known about the protection the '
-                          f'player would get here ({shown(err.strip()[:200]) or f"systemd-run: {code}"}). The new '
+            raise Refused('A short test service could not be run to its end, so nothing is known about the protection '
+                          f'the player would get here ({shown(err.strip()[:200]) or f"systemd-run: {code}"}). The new '
                           'version was not installed. systemd may say more: journalctl --user -n 50')
-        code, err = self.sandboxed(entry, sys.executable, '-I', '-S', '-c', PROBE,
-                                   str(os.stat('/proc/self/ns/net').st_ino))
-        if code == 79:
-            raise Refused(f'{failed}{self.explain(code)}.')
-        if code != 0:
-            raise Refused(('systemd did not block io_uring for the service, so the player and ffmpeg could reach other '
-                           'programs and the network.' if code == 75 else 'It could not be tested whether io_uring is '
-                           f'blocked for the service ({shown(err.strip()[:200]) or code}).')
-                          + ' The new version was not installed.')
 
     def sandboxed(self, entry, *words):
         # Here systemd takes paths as they are: %t works only in a unit file.
@@ -1473,6 +1501,7 @@ class Installer:
 
     def start_failure(self):
         """Why systemd or the check in the unit refused to start the player, or ''."""
+        # ExecStartPre: installs from before the check and the player were one command.
         code, out, _ = self.systemctl('show', '-p', 'ExecStartPre', '-p', 'ExecStart', UNIT, timeout=10)
         for status in re.findall(r'code=exited ; status=(\d+)', out) if code == 0 else ():
             if int(status) in CHECK_FAILURES:
