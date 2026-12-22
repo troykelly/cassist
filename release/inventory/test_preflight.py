@@ -83,6 +83,15 @@ class GateTests(unittest.TestCase):
         self.inventory = json.loads((ROOT / "targets.json").read_bytes())
         self.fails("planned", phase="preflight")
 
+    def test_real_cloud_backend_alone_blocks_release_activation(self):
+        # Make all other targets synthetically ready; the actual unwired
+        # backend must itself block both release channels before delivery.
+        actual = json.loads((ROOT / "targets.json").read_bytes())["targets"]["cloud-backend"]
+        for channel in ("stable", "preview"):
+            self.inventory, self.manifest, self.evidence = fixture(channel)
+            self.inventory["targets"]["cloud-backend"] = actual
+            self.fails("cloud-backend: status planned is not ready", phase="preflight")
+
     def test_missing_inventory_target(self):
         del self.inventory["targets"]["cast-receiver"]
         del self.manifest["targets"]["cast-receiver"]

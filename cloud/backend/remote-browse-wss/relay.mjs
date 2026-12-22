@@ -11,16 +11,17 @@ const ENGINE_LIMIT = 69632;
 const opaque = (x) => typeof x === 'string' && /^[A-Za-z0-9_-]{16,96}$/.test(x);
 const u32 = (x) => Number.isInteger(x) && x > 0 && x <= 0xffffffff;
 const attachmentKeys = ['v', 'leg', 'authority', 'route', 'generation', 'instance', 'expires', 'high', 'next', 'pending'];
-const validAttachment = (a) => a && typeof a === 'object' &&
-  Object.keys(a).length === attachmentKeys.length + 1 &&
+const validAttachment = (a, inbound = false) => a && typeof a === 'object' &&
+  Object.keys(a).length === attachmentKeys.length + (!inbound && a.leg === 'app' ? 2 : 1) &&
   attachmentKeys.every((k) => Object.hasOwn(a, k)) && opaque(a.lease) &&
   a.v === 1 && (a.leg === 'app' || a.leg === 'engine') &&
   ['authority', 'route', 'generation'].every((k) => opaque(a[k])) &&
   typeof a.instance === 'string' && /^[A-Za-z0-9_-]{1,64}(?![\s\S])/.test(a.instance) &&
   Number.isSafeInteger(a.expires) && a.expires > 0 && (a.high === 0 || u32(a.high)) &&
   (a.next === 0 || u32(a.next)) && typeof a.pending === 'boolean' &&
-  (a.leg === 'engine' ? a.high === 0 && !a.pending : a.next === 0);
+  (a.leg === 'engine' ? a.high === 0 && !a.pending : a.next === 0 && (inbound || opaque(a.engineLease)));
 const sameRoute = (a, b) => a.route === b.route && a.generation === b.generation && a.instance === b.instance;
+const boundApp = (a,b) => sameRoute(a,b) && a.engineLease === b.lease;
 
 export class BrowseRelay {
   #ctx;
@@ -65,6 +66,28 @@ export class BrowseRelay {
     try { socket.close(1008); } catch { /* already closed */ }
   }
 
+  #retireEngine(socket) {
+    if (this.#engine !== socket) return;
+    this.#retireAttachment(socket,this.#sockets.get(socket).attachment);
+  }
+
+  #retireAttachment(socket,binding) {
+    // Invalidate recovery before trying the close; some runtimes can still
+    // enumerate closing sockets. If the metadata write fails, the existing
+    // authority row can deny recovery of this exact spent lease instead.
+    try { socket.serializeAttachment(null); }
+    catch { this.#deps.retireEngineLease?.(binding); }
+    finally { this.#close(socket); }
+  }
+
+  #canUseEngine(socket) {
+    if (this.#engine !== socket) return false;
+    try { if (socket.readyState === 1) return true; }
+    catch { /* unable to establish a usable native leg */ }
+    this.#retireEngine(socket);
+    return false;
+  }
+
   #forget(socket) {
     this.#sockets.delete(socket);
     if (this.#engine === socket) {
@@ -99,18 +122,43 @@ export class BrowseRelay {
     if (this.#initialized) return;
     this.#initialized = true;
     const engines = this.#ctx.getWebSockets('engine');
-    const e = engines.length === 1 && this.#attachment(engines[0]);
-    if (e?.leg === 'engine' && (!this.#deps.recoverAuthority || this.#deps.recoverAuthority(e) === true)) {
-      this.#engine = engines[0];
+    let e;
+    for (const socket of engines) {
+      const candidate = this.#attachment(socket);
+      if (candidate?.leg !== 'engine' || (this.#deps.recoverAuthority && this.#deps.recoverAuthority(candidate) !== true)) {
+        this.#close(socket);
+        continue;
+      }
+      if (e) {
+        // Never choose a winner from ambiguous recovery, including when a
+        // particular attachment remains enumerable after a failed close. Use
+        // the exact already-validated bindings, not fallible rereads.
+        const first = this.#engine;
+        // Once the current spent lease has two recoverable sockets, persist
+        // its retirement even if these two attachment clears both succeed.
+        // Other enumerated sockets may be unreadable and survive close.
+        this.#deps.retireEngineLease?.(e);
+        if (candidate.lease !== e.lease) this.#deps.retireEngineLease?.(candidate);
+        this.#retireAttachment(first,e);
+        this.#retireAttachment(socket,candidate);
+        for (const peer of engines) {
+          if (peer === first || peer === socket) continue;
+          const binding = this.#attachment(peer);
+          if (binding?.leg === 'engine') this.#retireAttachment(peer,binding);
+          else this.#close(peer);
+        }
+        break;
+      }
+      e = candidate;
+      this.#engine = socket;
       this.#sockets.set(this.#engine, { attachment: e, busy: false });
-    } else {
-      for (const socket of engines) this.#close(socket);
     }
+    if (this.#engine) this.#canUseEngine(this.#engine);
     let recovered = 0;
     const leases = new Set();
     for (const socket of this.#ctx.getWebSockets('app')) {
       const a = this.#attachment(socket);
-      if (!this.#engine || !a || a.leg !== 'app' || a.pending || !sameRoute(a, e) ||
+      if (!this.#engine || !a || a.leg !== 'app' || a.pending || !boundApp(a, e) ||
           recovered >= MAX_CLIENTS || (a.lease && leases.has(a.lease)) ||
           (this.#deps.recoverAuthority && this.#deps.recoverAuthority(a, e) !== true)) this.#close(socket);
       else {
@@ -146,17 +194,21 @@ export class BrowseRelay {
     this.#upgrades++;
     try {
       const peer = await d.verifyUpgrade(request);
-      const a = peer && { ...peer, high: 0, next: peer.leg === 'engine' ? 1 : 0, pending: false };
-      if (!validAttachment(a) || !(a.expires > d.wallClock())) return new Response(null, { status: 403 });
       const denied = new Response(null, { status: 403 });
+      const a = peer && { ...peer, high: 0, next: peer.leg === 'engine' ? 1 : 0, pending: false };
+      if (!validAttachment(a,true) || !(a.expires > d.wallClock())) return denied;
       // All state checks, upgrade and first hello are inside the authoritative
       // generation fence; never await or log inside the release closure.
       this.#init();
       const engine = this.#engine;
       const b = engine && this.#attachment(engine);
-      if (a.leg === 'app' && (!b || !sameRoute(a, b))) return denied;
+      if (a.leg === 'app') {
+        if (!b || !sameRoute(a,b)) return denied;
+        a.engineLease = b.lease;
+      }
       return await this.#withAuthority({ stage: 'upgrade', peer: a, engine: b, verified: peer }, accept => {
         if (!(a.expires > d.wallClock())) return denied;
+        if (a.leg === 'app' && (b.expires <= d.wallClock() || !this.#canUseEngine(engine))) return denied;
         const rolePeers = this.#ctx.getWebSockets(a.leg);
         let livePeers = 0;
         for (const incumbent of rolePeers) {
@@ -245,7 +297,7 @@ export class BrowseRelay {
     s.attachment = high;
     const engine = this.#engine;
     const b = engine && this.#attachment(engine);
-    if (!b || !sameRoute(a, b)) { this.#close(socket); return; }
+    if (!b || !boundApp(a, b)) { this.#close(socket); return; }
     const deadline = start + m.timeoutMs;
     const op = m.op;
     const outcome = await this.#withAuthority({ stage: m.error && d.recoverAuthority ? 'error' : 'dispatch', peer: a, engine: b, op, deadline }, () => {
@@ -274,12 +326,21 @@ export class BrowseRelay {
           this.#pending.size >= MAX_SHARD_PENDING || !u32(id)) return false;
       const wire = encodeEngineRead(b, id, remaining);
       if (!wire || d.monotonicClock() >= deadline) return false;
+      if (!this.#canUseEngine(engine)) return false;
       const engineNext = { ...es.attachment, next: id < 0xffffffff ? id + 1 : 0 };
       engine.serializeAttachment(engineNext);
       es.attachment = engineNext;
       this.#pending.set(id, { app: socket, appId: m.id, authority: a.authority, engine, deadline, op });
       try { engine.send(wire); }
-      catch (e) { this.#remove(id); throw e; }
+      catch {
+        // This call only sees a bounded, canonical string (never invalid
+        // app input). A throw leaves delivery uncertain; never retry it.
+        this.#retireEngine(engine);
+        return true;
+      }
+      // A successful return only submits bytes to the runtime. A transition
+      // to CLOSING/CLOSED may accompany it without an exception or delivery.
+      this.#canUseEngine(engine);
       return true;
     });
     if (!outcome) this.#close(socket);
@@ -302,7 +363,7 @@ export class BrowseRelay {
     if (p.cancelled) { this.#remove(m.id); return; }
     p.settling = true;
     const a = this.#attachment(p.app);
-    if (!a || !sameRoute(a, b)) { this.#close(p.app); return; }
+    if (!a || !boundApp(a, b)) { this.#close(p.app); return; }
     const result = await this.#withAuthority({ stage: 'result', peer: a, engine: b, op: p.op, deadline: p.deadline }, () => {
       if (this.#pending.get(m.id) !== p || this.#engine !== socket || !this.#sockets.has(p.app)) return 'gone';
       this.#remove(m.id);
@@ -310,15 +371,21 @@ export class BrowseRelay {
       if (!this.#sockets.has(p.app)) return 'gone';
       if (a.expires <= d.wallClock() || b.expires <= d.wallClock()) return 'denied';
       if (d.monotonicClock() >= p.deadline) return 'gone';
+      if (!this.#canUseEngine(socket)) return 'gone';
       const wire = encodeCapabilities(p.appId, a.instance, m);
       if (!fits(wire, ENGINE_LIMIT)) return 'denied';
       if (d.monotonicClock() >= p.deadline) return 'gone';
-      p.app.send(wire);
+      try { p.app.send(wire); }
+      catch { this.#close(p.app); return 'gone'; }
       return 'sent';
     });
     if (!result || result === 'denied') this.#close(p.app);
   }
 
-  webSocketClose(socket) { this.#init(); this.#close(socket); }
-  webSocketError(socket) { this.#init(); this.#close(socket); }
+  webSocketClose(socket) {
+    this.#init();
+    if (this.#engine === socket) this.#retireEngine(socket);
+    else this.#close(socket);
+  }
+  webSocketError(socket) { this.webSocketClose(socket); }
 }

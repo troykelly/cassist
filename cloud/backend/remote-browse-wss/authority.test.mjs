@@ -40,7 +40,7 @@ function fixture(overrides, {provision = true} = {}) {
     verifyAppUpgrade:async claims => claims===verification.app?.token ? verification.app?.claims : null,
     verifyEngineUpgrade:async claims => claims===verification.engine?.token ? verification.engine?.claims : null,
     webSocketPair() {
-      const server={sent:[], send(wire){ assert.ok(!this.closed); counts.sent++; this.sent.push(JSON.parse(wire)); },
+      const server={sent:[], readyState:1, send(wire){ assert.ok(!this.closed); counts.sent++; this.sent.push(JSON.parse(wire)); },
         close(){ this.closed=true; }, serializeAttachment(value){ this.attachment=structuredClone(value); },
         deserializeAttachment(){ return structuredClone(this.attachment); }};
       return [{server},server];

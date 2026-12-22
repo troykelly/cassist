@@ -18,11 +18,12 @@ function fixture({allocate=true, opaqueProof=false}={}) {
   const db=new DatabaseSync(':memory:');
   const ops=[], sockets=new Map(), reads=[], sends=[];
   const clock={wall:100,mono:100};
-  let rejectUpdate=false, suppressClose=false, afterBurn;
+  let rejectUpdate=false, rejectRetirement=false, suppressClose=false, afterBurn;
   const storage={sql:{exec(q,...args){
     const [op]=q.split(' ');
     ops.push(`${op}:${q.includes('browse_tenant')?'tenant':'child'}`);
     if (rejectUpdate && op==='UPDATE' && q.includes('browse_tenant')) throw Error('offline');
+    if (rejectRetirement && q.startsWith('UPDATE browse_authority SET consumed') && !q.includes('observed_at')) throw Error('offline');
     return {toArray:()=>{
       const rows=db.prepare(q).all(...args);
       if (q.startsWith('UPDATE browse_authority SET consumed')) afterBurn?.();
@@ -43,8 +44,12 @@ function fixture({allocate=true, opaqueProof=false}={}) {
   const deps={storage,scope,wallClock:()=>clock.wall,monotonicClock:()=>clock.mono,
     ...(opaqueProof ? {upgradeProof:true} : {verifyAppUpgrade:x=>verify(x,'app'),verifyEngineUpgrade:x=>verify(x,'engine')}),
     webSocketPair(){
-      const s={closed:false,sent:[],send(text){assert.ok(!this.closed); const wire=JSON.parse(text); this.sent.push(wire); sends.push([s,wire]);},
-        close(){if (!suppressClose) this.closed=true;}, serializeAttachment(x){this.attachment=structuredClone(x);},
+      const s={closed:false,readyState:1,sent:[],send(text){assert.ok(!this.closed); const wire=JSON.parse(text);
+        this.beforeSend?.(wire); this.sent.push(wire); sends.push([s,wire]);},
+        close(){if (!suppressClose) this.closed=true;}, serializeAttachment(x){
+          if (x===null && this.rejectRetire) throw Error('attachment unavailable');
+          this.attachment=structuredClone(x);
+        },
         deserializeAttachment(){return structuredClone(this.attachment);}};
       return [{server:s},s];
     },upgradeResponse:({server})=>({status:101,server}),
@@ -66,10 +71,123 @@ function fixture({allocate=true, opaqueProof=false}={}) {
   const reply=(s,id)=>owner.webSocketMessage(s,encodeEngineResult(s.attachment,id,{maxSessions:1,maxQueueEntries:1}));
   return {db,ops,sockets,reads,sends,clock,storage,paid,reg,upgrade,open,read,reply,ctx,deps,
     restart(){owner=createTenantRelay(ctx,deps);}, fail(){rejectUpdate=true;}, skipClose(x){suppressClose=x;},
+    failRetirement(){rejectRetirement=true;},
     afterBurn(fn){afterBurn=fn;},
     proof(i,leg,value){return owner.upgrade(scope.registrations[i].registration,{leg,request:new Request('https://fixture.invalid/',{
       headers:value===undefined?{}:{authorization:value}})});}};
 }
+
+test('failed engine attachment invalidation uses one exact durable retirement without refunding any lease',async()=>{
+  const f=fixture();
+  const e=engine(), a=app(), b=app(1,'other');
+  assert.equal(f.paid(1,true),'applied');
+  assert.equal(f.reg(0,1,e,[a,b]),'applied');
+  const old=await f.open(0,'engine',e), first=await f.open(0,'app',a);
+  f.skipClose(true);
+  old.rejectRetire=true;
+  old.beforeSend=()=>{throw Error('native send failed');};
+  f.ops.length=0;
+  await f.read(first,1);
+  assert.deepEqual(f.ops,['UPDATE:child']);
+  const state=()=>JSON.parse(f.db.prepare('SELECT consumed FROM browse_authority WHERE singleton=1').get().consumed);
+  const retired=state();
+  assert.ok(retired.includes(e.lease)&&retired.includes(a.lease));
+  assert.equal(retired.length,3);
+  f.restart();
+  assert.equal((await f.upgrade(0,'engine',e)).status,403);
+  assert.equal((await f.upgrade(0,'app',b)).status,403);
+  assert.equal(f.reg(0,2,e,[a,b]),'applied');
+  assert.deepEqual(state(),retired,'unrelated revision cannot resurrect a transport');
+  const fresh={...e,lease:`3_${id('fresh_engine')}`}, c=app(3,'fresh_app');
+  f.skipClose(false);
+  assert.equal(f.reg(0,3,fresh,[c]),'applied');
+  assert.deepEqual(state(),[]);
+  const replacement=await f.open(0,'engine',fresh), current=await f.open(0,'app',c);
+  await f.read(current,1);
+  await f.reply(replacement,1);
+  assert.equal(current.sent.length,2);
+});
+
+test('retirement storage failure denies the live owner without refund or retry',async()=>{
+  const f=fixture(), e=engine(), a=app(), b=app(1,'other');
+  assert.equal(f.paid(1,true),'applied');
+  assert.equal(f.reg(0,1,e,[a,b]),'applied');
+  const old=await f.open(0,'engine',e), first=await f.open(0,'app',a);
+  old.rejectRetire=true; old.beforeSend=()=>{throw Error('native send failed');};
+  f.failRetirement();
+  await f.read(first,1);
+  assert.ok(old.closed&&first.closed);
+  assert.equal((await f.upgrade(0,'app',b)).status,403);
+  assert.equal(f.reg(0,2,e,[a,b]),'denied');
+  f.restart(); // actual close succeeded; no stale runtime socket remains.
+  assert.equal((await f.upgrade(0,'engine',e)).status,403);
+  assert.equal((await f.upgrade(0,'app',b)).status,403);
+});
+
+test('ambiguous recovery fences the second recoverable engine even when it cannot be cleared or closed',async()=>{
+  const f=fixture(), e=engine(), a=app(), b=app(1,'other');
+  assert.equal(f.paid(1,true),'applied');
+  assert.equal(f.reg(0,1,e,[a,b]),'applied');
+  const first=await f.open(0,'engine',e), peer=await f.open(0,'app',a);
+  const [,duplicate]=f.deps.webSocketPair();
+  duplicate.serializeAttachment(first.attachment);
+  duplicate.rejectRetire=true;
+  const getAttachment=duplicate.deserializeAttachment.bind(duplicate);
+  let queries=0;
+  duplicate.deserializeAttachment=()=>{if (++queries===2) throw Error('transient reread failure'); return getAttachment();};
+  f.ctx.acceptWebSocket(duplicate,f.ctx.getTags(first));
+  const [,unreadable]=f.deps.webSocketPair();
+  unreadable.serializeAttachment(first.attachment);
+  unreadable.rejectRetire=true;
+  const readUnreadable=unreadable.deserializeAttachment.bind(unreadable);
+  let unreadableReads=0;
+  unreadable.deserializeAttachment=()=>{if (++unreadableReads===1) throw Error('transient attachment failure'); return readUnreadable();};
+  f.ctx.acceptWebSocket(unreadable,f.ctx.getTags(first));
+  f.skipClose(true);
+  f.restart();
+  await f.read(peer,1);
+  assert.equal(first.attachment,null);
+  assert.ok(duplicate.attachment && !duplicate.closed);
+  assert.ok(f.ops.includes('UPDATE:child'));
+  f.restart();
+  assert.equal((await f.upgrade(0,'app',b)).status,403);
+  await f.read(peer,2);
+  assert.equal(duplicate.sent.length,0);
+  assert.equal(unreadable.sent.length,0);
+  const fresh={...e,lease:`2_${id('fresh_engine')}`}, c=app(2,'fresh_app');
+  f.skipClose(false);
+  assert.equal(f.reg(0,2,fresh,[c]),'applied');
+  const replacement=await f.open(0,'engine',fresh), current=await f.open(0,'app',c);
+  await f.read(current,1);
+  await f.reply(replacement,1);
+  assert.equal(current.sent.length,2);
+});
+
+test('ambiguous recovery persists exact retirement even if both known attachments clear',async()=>{
+  const f=fixture(), e=engine(), a=app(), b=app(1,'other');
+  assert.equal(f.paid(1,true),'applied');
+  assert.equal(f.reg(0,1,e,[a,b]),'applied');
+  const first=await f.open(0,'engine',e), peer=await f.open(0,'app',a);
+  const [,duplicate]=f.deps.webSocketPair(), [,hidden]=f.deps.webSocketPair();
+  duplicate.serializeAttachment(first.attachment);
+  hidden.serializeAttachment(first.attachment);
+  const attachment=hidden.deserializeAttachment.bind(hidden);
+  let reads=0;
+  hidden.deserializeAttachment=()=>{if (++reads===1) throw Error('hidden attachment'); return attachment();};
+  f.ctx.acceptWebSocket(duplicate,f.ctx.getTags(first));
+  f.ctx.acceptWebSocket(hidden,f.ctx.getTags(first));
+  f.skipClose(true);
+  f.restart(); f.ops.length=0;
+  await f.read(peer,1);
+  assert.equal(first.attachment,null);
+  assert.equal(duplicate.attachment,null);
+  assert.ok(hidden.attachment&&!hidden.closed);
+  assert.equal(f.ops.filter(x=>x==='UPDATE:child').length,1);
+  f.restart();
+  assert.equal((await f.upgrade(0,'app',b)).status,403);
+  await f.read(peer,2);
+  assert.equal(hidden.sent.length,0);
+});
 
 test('opaque upgrades commit only installed scoped leases, with no alias fallback or socket lifetime coupling',async()=>{
   const f=fixture({opaqueProof:true});

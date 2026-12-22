@@ -4,6 +4,9 @@ import { verifyUpgradeProof } from './upgrade-proof.mjs';
 
 const MAX_APPS = 16;
 const STATE_LIMIT = 24576;
+// Not a lease, grant, or revision. Used only if retirement cannot invalidate
+// the runtime attachment. Its scope is the exact currently spent engine lease.
+const RETIRED_ENGINE = '!engine-retired';
 const INIT = `CREATE TABLE browse_authority (
   singleton INTEGER PRIMARY KEY CHECK (singleton BETWEEN 1 AND 4),
   environment TEXT NOT NULL, tenant TEXT NOT NULL, registration TEXT NOT NULL, route TEXT NOT NULL,
@@ -60,7 +63,8 @@ function decodeOwner(rows, scope, tenant = false) {
   if (!parsed || JSON.stringify(parsed) !== row.projection) throw Error('invalid persisted projection');
   const used = JSON.parse(row.consumed);
   const leases = leaseSet(parsed);
-  if (!Array.isArray(used) || used.length > MAX_APPS + 1 || !used.every(x=>opaque(x) && leases.has(x)) ||
+  if (!Array.isArray(used) || used.length > MAX_APPS + 2 ||
+      !used.every(x=>x === RETIRED_ENGINE ? parsed.engine !== null && used.includes(parsed.engine.lease) : opaque(x) && leases.has(x)) ||
       new Set(used).size !== used.length || JSON.stringify(used) !== row.consumed) throw Error('invalid persisted use');
   return {row,parsed,used:new Set(used)};
 }
@@ -147,7 +151,7 @@ export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgra
   }
   function matches(peer, now, upgrading = false) {
     const engine = projection.engine;
-    if (!engine || engine.expires <= now || !peer || peer.v !== 1 || peer.route !== scope.route ||
+    if (!engine || consumed.has(RETIRED_ENGINE) || engine.expires <= now || !peer || peer.v !== 1 || peer.route !== scope.route ||
         (peer.leg !== 'engine' && peer.leg !== 'app') || peer.generation !== engine.generation || peer.instance !== engine.instance ||
         !natural(peer.expires) || peer.expires <= now) return false;
     const grant = peer.leg === 'engine' ? engine : grants.get(peer.lease);
@@ -162,6 +166,20 @@ export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgra
       const now = clock();
       return now !== null && matches(peer,now) && (peer.leg === 'engine' || (engine?.leg === 'engine' && matches(engine,now)));
     } catch { return false; }
+  }
+  function retireEngineLease(peer) {
+    if (!load() || !projection.engine || projection.engine.lease !== peer.lease || !consumed.has(peer.lease)) return;
+    if (consumed.has(RETIRED_ENGINE)) return;
+    const next = new Set(consumed).add(RETIRED_ENGINE);
+    try {
+      // Transport failure can occur inside synchronous withAuthority release.
+      // Preserve the projection and clock; compare the exact loaded use set.
+      const rows = storage.transactionSync(() => sql(`UPDATE browse_authority SET consumed = ?
+        WHERE singleton = ? AND revision = ? AND consumed = ? RETURNING revision`,
+      JSON.stringify([...next]),slot,revision,JSON.stringify([...consumed])));
+      if (rows.length !== 1) throw Error('authority owner changed');
+      consumed = next;
+    } catch { fault = true; }
   }
   function withAuthority({stage,peer,engine,op,deadline,verified}, release) {
     if (locked || !['upgrade','dispatch','result','error'].includes(stage)) return undefined;
@@ -208,7 +226,7 @@ export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgra
   }
   const verifiedFields = ['authority','lease','generation','instance','expires'];
   const registrations = [...keys,...verifiedFields];
-  const relay = new BrowseRelay(ctx, {...deps,withAuthority,recoverAuthority,verifyUpgrade:async input => {
+  const relay = new BrowseRelay(ctx, {...deps,withAuthority,recoverAuthority,retireEngineLease,verifyUpgrade:async input => {
     // Trusted routing selects the private verifier, not an HTTP role header.
     const leg = input?.leg;
     if (leg !== 'engine' && leg !== 'app') return null;
@@ -260,7 +278,7 @@ export function createAuthorizedBrowseRelay(ctx, {storage, scope, verifyAppUpgra
       for (const app of next.apps) if ((engineChanged || JSON.stringify(grants.get(app.lease)) !== JSON.stringify(app)) &&
           (leaseRevision(app.lease) !== event.revision || (tenant && !tenant.current('app',app,now,app.expires)))) return 'denied';
       const leases = leaseSet(next);
-      const used = new Set([...consumed].filter(x=>leases.has(x)));
+      const used = new Set([...consumed].filter(x=>x === RETIRED_ENGINE ? !engineChanged : leases.has(x)));
       locked = true;
       try {
         storage.transactionSync(() => {

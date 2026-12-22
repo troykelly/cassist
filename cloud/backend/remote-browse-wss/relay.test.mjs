@@ -32,15 +32,16 @@ function fixture() {
     },
     webSocketPair() {
       const server = {
-        number: ++serial, sent: [], closed: false,
+        number: ++serial, sent: [], closed: false, readyState: 1,
         send(wire) {
           assert.ok(!this.closed);
           const msg = JSON.parse(wire);
+          this.beforeSend?.(msg);
           if (msg.type === 'private-read') counts.dispatch++;
           counts.send++;
           this.sent.push(msg);
         },
-        close() { if (!this.closed) counts.close++; this.closed = true; },
+        close() { if (this.suppressClose) return; if (!this.closed) counts.close++; this.closed = true; this.readyState = 3; },
         serializeAttachment(a) { counts.attach++; this.saved = structuredClone(a); },
         deserializeAttachment() { return structuredClone(this.saved); },
       };
@@ -216,6 +217,66 @@ test('fresh upgrade reclaims an expired idle engine without timers or polling', 
   assert.ok(old.closed && app.closed && !current.closed);
   assert.equal(f.counts.accept, 3);
   assert.equal(f.counts.storage + f.counts.timers + f.counts.polls, 0);
+});
+
+test('observed engine send failure fences all bound apps across wake and late old socket events', async () => {
+  const f = fixture();
+  const [old,first] = await connected(f);
+  const waiting = await f.open('app');
+  await f.read(waiting,1);
+  const ticket = old.sent[0].id;
+  old.suppressClose = true;
+  waiting.suppressClose = true;
+  old.beforeSend = m => {
+    assert.equal(m.type,'private-read');
+    throw Error('ambiguous native send');
+  };
+  await f.read(first,1);
+  assert.ok(first.closed);
+  assert.equal(old.saved,null,'terminal attachment invalidated even if close cannot take effect');
+  assert.equal((await f.upgrade(f.peer('app'))).status,403);
+  f.wake();
+  // Reuse route, generation and instance, but never the engine lease.
+  const replacement = await f.open('engine');
+  const current = await f.open('app');
+  f.wake();
+  f.drop(old);
+  await f.read(waiting,2);
+  await f.read(current,1);
+  await f.result(replacement,ticket);
+  assert.equal(waiting.sent.length,1);
+  assert.equal(current.sent.length,2);
+  assert.equal(f.counts.dispatch,2,'only original pending and fresh request were sent');
+  assert.ok(!replacement.closed && !current.closed);
+});
+
+test('app release failure and expired request do not retire a usable engine', async () => {
+  const f = fixture();
+  const [engine,app] = await connected(f);
+  app.beforeSend = () => {throw Error('app send failed');};
+  await f.read(app,1);
+  await f.result(engine,1);
+  assert.ok(app.closed && !engine.closed);
+  const next = await f.open('app');
+  f.allowed.before = ({stage}) => {if (stage === 'dispatch') f.now=2;};
+  await f.read(next,1,1);
+  assert.equal(next.sent.at(-1).code,'deadline_exceeded');
+  assert.equal(f.counts.dispatch,1);
+  assert.ok(!engine.closed);
+});
+
+test('send returning with a closing engine still retires the leg without replay', async () => {
+  const f = fixture();
+  const [engine,app] = await connected(f);
+  engine.beforeSend = () => {engine.readyState = 2;};
+  await f.read(app,1);
+  assert.ok(engine.closed && app.closed);
+  assert.equal(engine.saved,null);
+  assert.equal(f.counts.dispatch,1);
+  assert.equal(app.sent.length,1);
+  f.wake();
+  assert.equal((await f.upgrade(f.peer('app'))).status,403);
+  assert.equal(f.counts.dispatch,1);
 });
 
 test('public codecs handle registered unimplemented ops, exact wire tokens, nested duplicates and raw bounds', async () => {
