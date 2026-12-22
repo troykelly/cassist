@@ -46,7 +46,7 @@ function fixture({allocate=true, opaqueProof=false}={}) {
     webSocketPair(){
       const s={closed:false,readyState:1,sent:[],send(text){assert.ok(!this.closed); assert.equal(this.readyState,1); const wire=JSON.parse(text);
         this.beforeSend?.(wire); this.sent.push(wire); sends.push([s,wire]);},
-        close(){if (this.withhold) this.readyState=2; else if (!suppressClose) {this.closed=true; this.readyState=3;}}, serializeAttachment(x){
+        close(){if (this.loseClose) return; if (this.withhold) this.readyState=2; else if (!suppressClose) {this.closed=true; this.readyState=3;}}, serializeAttachment(x){
           if (x===null && this.rejectRetire) throw Error('attachment unavailable');
           this.attachment=structuredClone(x);
         },
@@ -349,13 +349,13 @@ async function withheld() {
   old.withhold=true;
   return {f,old,client};
 }
-async function replaced(f,old,rev=2) {
+async function replaced(f,old,rev=2,state=2) {
   const grant=next(rev), appGrant=app(rev,`app_${rev}`);
   assert.notEqual(f.reg(0,rev,grant,[appGrant]),'denied'); // Applied, or an exact replay.
   f.ops.length=0;
   const fresh=await f.open(0,'engine',grant), current=await f.open(0,'app',appGrant);
   assert.equal(f.ops.filter(x=>x==='UPDATE:child').length,2,'one burn per admitted leg');
-  assert.ok(!old.closed && old.readyState===2,'old leg is still listed and closing');
+  assert.ok(!old.closed && old.readyState===state,'old leg is still listed');
   let n=0;
   for (const restart of [false,true]) {
     if (restart) f.restart();
@@ -473,3 +473,74 @@ test('a refusal before allocation leaves the lease unspent; allocation never pre
   assert.equal((await f.upgrade(0,'engine',grant)).status,403);
   assert.equal(pairs,1);
 });
+
+for (const restart of [false,true]) for (const faulted of [false,true]) {
+  test(`verified replacement connects beside an open old leg whose every retirement failed${faulted?', owner faulted first':''}${restart?', after eviction':''}`,async()=>{
+    const {f,old,client}=await withheld();
+    for (const s of [old,client]) s.rejectRetire=s.loseClose=true;
+    f.failRetirement();
+    if (faulted) {
+      const spent=f.used();
+      await f.raw(old,'{');
+      assert.deepEqual(f.used(),spent,'durable retirement failed');
+      f.restart();
+    }
+    assert.equal(f.reg(0,2,next(2),[app(2,'app_2')]),'applied');
+    for (const s of [old,client]) assert.ok(s.attachment && s.readyState===1);
+    if (restart) f.restart();
+    await replaced(f,old,2,1);
+    assert.equal(old.sent.length,0);
+  });
+}
+
+test('the inventory precedes the burn, and a throwing inventory leaves the lease unspent',async()=>{
+  const f=fixture(), grant=next(1), list=f.ctx.getWebSockets, pair=f.deps.webSocketPair, accept=f.ctx.acceptWebSocket;
+  const order=[];
+  f.deps.webSocketPair=()=>{order.push('pair'); return pair();};
+  f.ctx.acceptWebSocket=(...x)=>{order.push('accept'); return accept(...x);};
+  f.restart();
+  assert.equal(f.paid(1,true),'applied');
+  assert.equal(f.reg(0,1,grant,[]),'applied');
+  f.ops.length=0;
+  f.ctx.getWebSockets=()=>{f.ctx.getWebSockets=list; throw Error('inventory failed');};
+  assert.equal((await f.upgrade(0,'engine',grant)).status,403);
+  assert.deepEqual([f.ops,f.used(),order],[[],[],[]]);
+  assert.equal((await f.upgrade(0,'engine',grant)).status,403,'the live owner stays faulted');
+  f.restart();
+  assert.equal(f.reg(0,1,grant,[]),'duplicate'); // Recover first, so only the inventory lists below.
+  f.ctx.getWebSockets=tag=>{order.push('list'); return list(tag);};
+  f.afterBurn(()=>order.push('burn'));
+  await f.open(0,'engine',grant);
+  assert.deepEqual(order,['list','burn','pair','accept']);
+});
+
+test('a burn that matches no row allocates nothing and faults the owner',async()=>{
+  const f=fixture(), grant=next(1), list=f.ctx.getWebSockets;
+  assert.equal(f.paid(1,true),'applied');
+  assert.equal(f.reg(0,1,grant,[]),'applied');
+  f.ctx.getWebSockets=tag=>{
+    f.ctx.getWebSockets=list;
+    f.db.exec('UPDATE browse_authority SET revision=2 WHERE singleton=1'); // Another writer.
+    return list(tag);
+  };
+  f.ops.length=0;
+  assert.equal((await f.upgrade(0,'engine',grant)).status,403);
+  assert.deepEqual(f.ops,['UPDATE:child']);
+  assert.deepEqual([f.used(),f.sockets.size],[[],0]);
+  assert.equal((await f.upgrade(0,'engine',grant)).status,403);
+  assert.deepEqual(f.ops,['UPDATE:child'],'no retry from the faulted owner');
+});
+
+for (const leg of ['engine','app']) {
+  test(`${leg} grant expiring during its burn allocates nothing and stays spent`,async()=>{
+    const f=fixture(), e=engine(), a=app();
+    assert.equal(f.paid(1,true),'applied');
+    assert.equal(f.reg(0,1,e,[a]),'applied');
+    if (leg==='app') await f.open(0,'engine',e);
+    const grant=leg==='app'?a:e, before=f.sockets.size;
+    f.afterBurn(()=>{f.clock.wall=grant.expires;});
+    assert.equal((await f.upgrade(0,leg,grant)).status,403);
+    assert.equal(f.sockets.size,before);
+    assert.ok(f.used().includes(grant.lease));
+  });
+}

@@ -6,7 +6,7 @@ import { encodeEngineResult } from './engine-wire.mjs';
 
 // Synthetic runtime and typed-codec boundary, not an implementation or proof
 // of the native upgrade, app parser, private attestation or Cloudflare runtime.
-function fixture() {
+function fixture(ports = {}) {
   let now = 1;
   let serial = 0;
   const counts = { accept: 0, lookup: 0, attach: 0, verify: 0, authority: [], dispatch: 0, send: 0, close: 0, storage: 0, timers: 0, polls: 0 };
@@ -23,6 +23,7 @@ function fixture() {
     waitUntil: forbidden('polls'),
   };
   const deps = {
+    ...ports,
     monotonicClock: () => now, wallClock: () => now,
     async verifyUpgrade(r) { counts.verify++; return r; },
     async withAuthority(input, release) {
@@ -42,7 +43,7 @@ function fixture() {
           this.sent.push(msg);
         },
         close() { if (this.withhold) { this.readyState = 2; return; } if (this.suppressClose) return; if (!this.closed) counts.close++; this.closed = true; this.readyState = 3; },
-        serializeAttachment(a) { counts.attach++; this.saved = structuredClone(a); },
+        serializeAttachment(a) { if (a === null && this.rejectRetire) throw Error('attachment unavailable'); counts.attach++; this.saved = structuredClone(a); },
         deserializeAttachment() { return structuredClone(this.saved); },
       };
       return [{ server }, server];
@@ -301,6 +302,67 @@ test('a leg already closing for its own reasons occupies no place before its clo
   await f.open('engine', { lease: 'synthetic_lease_replacement' });
   assert.equal(engine.saved, null);
   assert.ok(apps.every((s) => s.closed), 'apps of the closing engine are fenced');
+});
+
+test('a leg whose clear and close were both lost is not adopted and holds no place', async () => {
+  const f = fixture();
+  const engine = await f.open('engine');
+  const apps = [];
+  for (let i = 0; i < 16; i++) apps.push(await f.open('app'));
+  for (const lost of [apps[2], engine]) lost.rejectRetire = lost.suppressClose = true;
+  await f.raw(apps[2], '{');
+  assert.ok(apps[2].saved && apps[2].readyState === 1);
+  await f.open('app');
+  assert.equal((await f.upgrade(f.peer('app', { lease: 'synthetic_lease_over_limit' }))).status, 403);
+  await f.raw(engine, '{');
+  assert.ok(engine.saved && engine.readyState === 1);
+  const replacement = await f.open('engine', { lease: 'synthetic_lease_replacement' });
+  const current = await f.open('app');
+  await f.read(current, 1);
+  await f.result(replacement, 1);
+  assert.equal(current.sent.at(-1).type, 'result');
+  assert.equal(engine.sent.length, 0);
+});
+
+test('an adopted leg that lost current authority holds no place', async () => {
+  const revoked = new Set();
+  const f = fixture({ recoverAuthority: (a) => !revoked.has(a.lease) });
+  const engine = await f.open('engine');
+  const apps = [];
+  for (let i = 0; i < 16; i++) apps.push(await f.open('app'));
+  revoked.add(apps[4].saved.lease);
+  await f.open('app');
+  assert.equal(apps.filter((s) => s.closed).length, 1);
+  assert.ok(apps[4].closed);
+  revoked.add(engine.saved.lease);
+  await f.open('engine', { lease: 'synthetic_lease_replacement' });
+  assert.ok(engine.closed);
+});
+
+test('a listed closing leg is cleared once, not on every later pass', async () => {
+  const f = fixture();
+  const engine = await f.open('engine');
+  const app = await f.open('app');
+  for (const s of [engine, app]) s.withhold = true;
+  const before = f.counts.attach;
+  await f.raw(app, '{');
+  await f.raw(engine, '{');
+  assert.equal(f.counts.attach, before + 2);
+  for (let i = 0; i < 3; i++) {
+    f.wake();
+    await f.raw(app, '{');
+    f.drop(engine);
+  }
+  assert.equal(f.counts.attach, before + 2);
+  await f.open('engine', { lease: 'synthetic_lease_replacement' });
+  await f.open('app');
+  assert.equal(f.counts.attach, before + 4, 'only the two new attachments');
+  // An unreadable attachment is never assumed clear.
+  const read = app.deserializeAttachment;
+  app.deserializeAttachment = () => { throw Error('unreadable'); };
+  await f.raw(app, '{');
+  assert.equal(f.counts.attach, before + 5);
+  app.deserializeAttachment = read;
 });
 
 test('send returning with a closing engine still retires the leg without replay', async () => {

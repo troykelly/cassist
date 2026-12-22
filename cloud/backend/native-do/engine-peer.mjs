@@ -92,6 +92,7 @@ export async function startEnginePeer({binary,scratch,targetPort,install,env}) {
     const input=JSON.stringify({port:server.address().port,rootDerB64:new X509Certificate(root).raw.toString('base64url'),...install});
     permit(Buffer.byteLength(input)<=8192,'oversized peer configuration');
     child=spawn(binary,[witness,'--exact','--ignored','--nocapture','--test-threads=1'],{env,detached:true,stdio:['pipe','pipe','pipe']});
+    process.once('exit',kill); // Detached group: also end it if the runner exits abruptly.
     const output=[];
     let size=0, errors=0;
     let signalReady;

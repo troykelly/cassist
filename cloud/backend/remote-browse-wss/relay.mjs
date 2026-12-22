@@ -68,7 +68,11 @@ export class BrowseRelay {
   // that is a no-op for any lease other than the current one, so a late event
   // from an old socket cannot reach its replacement.
   #close(socket, binding = this.#sockets.get(socket)?.attachment) {
-    try { socket.serializeAttachment(null); }
+    try {
+      // A socket still listed after an earlier pass is already null: nothing
+      // to recover, so nothing to write. A failed read never skips the clear.
+      if (this.#sockets.has(socket) || !this.#cleared(socket)) socket.serializeAttachment(null);
+    }
     catch {
       binding ??= this.#attachment(socket);
       if (binding?.leg === 'engine') this.#deps.retireEngineLease?.(binding);
@@ -79,6 +83,11 @@ export class BrowseRelay {
     }
   }
 
+  #cleared(socket) {
+    try { return socket.deserializeAttachment() === null; }
+    catch { return false; }
+  }
+
   #open(socket) {
     try { return socket.readyState === 1; }
     catch { return false; /* unable to establish a usable native leg */ }
@@ -86,6 +95,12 @@ export class BrowseRelay {
 
   // Admission counts only legs this instance adopted and could still use.
   // Everything else is retired by the caller, never merely left uncounted.
+  // A socket whose clear and close were both lost stays open with a readable
+  // attachment, so neither of those alone proves it live. Adoption excludes it
+  // here. The other two are defence in depth for the composed owner: an adopted
+  // app is always bound to the adopted engine, because #forget drops them
+  // together, and every committed authority change runs invalidateAuthority
+  // (or faults the owner) before another admission.
   #live(socket, engine) {
     const a = this.#sockets.has(socket) && this.#attachment(socket);
     return !!a && this.#open(socket) && (a.leg === 'engine' || (!!engine && boundApp(a, engine))) &&

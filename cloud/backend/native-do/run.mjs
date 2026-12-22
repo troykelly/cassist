@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import {spawn, execFileSync} from 'node:child_process';
 import {createInterface} from 'node:readline';
-import {copyFile, mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {copyFile, mkdir, readFile, rm, writeFile} from 'node:fs/promises';
+import {mkdtempSync, rmSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {dirname, isAbsolute, join} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -65,9 +66,16 @@ const config :Workerd.Config = (
       (name = "app", address = "127.0.0.1:0", http = (), service = "app-edge")]
 );`;
 
-const scratch = await mkdtemp(join(tmpdir(),'cassist-workerd-'));
 const sockets = new Set();
 let child, exited;
+const scratch = mkdtempSync(join(tmpdir(),'cassist-workerd-'));
+// Last resort for exits that skip the finally below: an unhandled rejection,
+// an uncaught error, or a parent's timeout signal. Only SIGKILL escapes it.
+process.once('exit',()=>{
+  child?.kill('SIGKILL');
+  rmSync(scratch,{recursive:true,force:true,maxRetries:10,retryDelay:50});
+});
+for (const signal of ['SIGHUP','SIGINT','SIGTERM']) process.once(signal,()=>process.exit(1));
 let rust;
 function event(target,type,signal=AbortSignal.timeout(3000)) {
   return new Promise((resolve,reject)=>{
@@ -357,6 +365,7 @@ try {
     const oldEngine=await hold('engine',held.proofs[1][0]), oldApp=await hold('app',held.proofs[1][1]);
     assert.equal((await message(oldApp)).type,'hello');
     const closes=Promise.all([event(oldEngine,'close'),event(oldApp,'close')]);
+    closes.catch(()=>{}); // Awaited below; an earlier failure must still reach the finally.
     if (idle) {
       oldEngine.send('x'.repeat(513));
       await closes; // The frame itself, not the later replacement, ends the leg.
