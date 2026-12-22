@@ -7,7 +7,7 @@ use super::{
         orders::{Controllers, Denied, Slot},
         pages::Pages,
         watch::{Event, Shown, Watch, Watches},
-        Entry as PlayerEntry, Identifier, Identifiers,
+        Entry as PlayerEntry, Identifier, Identifiers, Linked,
     },
     sessions::watch::{self, ReleaseFence, Subscription, WatchScope},
     ws_library, State,
@@ -239,7 +239,7 @@ impl Handshake {
 pub(super) struct Registry(
     Mutex<[Option<Entry>; MAX_SOCKETS]>,
     Identifiers<PlayerEntry>,
-    Controllers,
+    std::sync::Arc<Controllers>,
     Watches,
     #[cfg(test)] std::sync::atomic::AtomicUsize,
 );
@@ -266,7 +266,7 @@ impl Registry {
     }
 
     /// What player controllers have open. A command that the player already has
-    /// outlives the connection and the binding.
+    /// outlives the connection, the binding and this service.
     pub(super) fn controllers(&self) -> &Controllers {
         &self.2
     }
@@ -1412,14 +1412,23 @@ pub(super) enum LocalPlayer {
     Off,
     /// `None` if the engine has no player. The client cannot tell.
     #[cfg_attr(not(test), allow(dead_code, reason = "comes with the echo"))]
-    On(Option<std::sync::Arc<dyn flight::Player>>),
+    On(Option<Linked>),
 }
 
 impl LocalPlayer {
+    /// An empty registry, but with what the controllers still have open.
+    pub(super) fn registry(&self) -> Registry {
+        let mut registry = Registry::default();
+        if let Self::On(Some(linked)) = self {
+            registry.2 = std::sync::Arc::clone(&linked.controllers);
+        }
+        registry
+    }
+
     fn extension(&self) -> Extension<'_> {
         match self {
             Self::Off => Extension::Off,
-            Self::On(player) => Extension::On(player.as_deref()),
+            Self::On(linked) => Extension::On(linked.as_ref().map(|linked| &*linked.player)),
         }
     }
 }

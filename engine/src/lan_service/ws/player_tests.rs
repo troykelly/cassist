@@ -1698,7 +1698,7 @@ fn too_many_player_watches_are_refused() {
 #[test]
 fn one_value_of_the_service_decides_whether_the_extension_is_negotiated() {
     let (rig, _events) = Rig::new();
-    let on = LocalPlayer::On(Some(Arc::new(rig.player.clone())));
+    let on = LocalPlayer::On(Some(Linked::new(rig.player.clone())));
     for (player, offered, negotiated) in [
         (&on, true, true),
         (&on, false, false),

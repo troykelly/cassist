@@ -14,14 +14,14 @@ use tokio::time::{sleep, timeout, Instant};
 const LIMIT: Duration = Duration::from_secs(20);
 
 /// The fixture is made first, outside the runtime that the test runs in.
-fn run<T: Future<Output = ()>>(test: impl FnOnce(Fixture, RemotePlayer, Arc<Orders>) -> T) {
-    let fixture = Fixture::new();
-    let player = fixture.player();
-    let test = test(fixture, player, Arc::default());
+fn run<T: Future<Output = ()>>(test: impl FnOnce(Fixture, Connected, Arc<Orders>) -> T) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
         .unwrap();
+    let fixture = Fixture::new();
+    let player = Connected::new(fixture.player(), runtime.handle().clone());
+    let test = test(fixture, player, Arc::default());
     runtime.block_on(async { timeout(LIMIT, test).await.unwrap() });
 }
 

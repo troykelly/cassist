@@ -198,10 +198,10 @@ impl State {
                 .transpose()?,
             library: library.map(LibraryCatalog::into_inner),
             local_wave: local_wave.map(|metadata| (instance, metadata)),
+            app: local_player.registry(),
             local_player,
             authority: Mutex::new(authority),
             output_wake,
-            app: ws::Registry::default(),
             #[cfg(target_os = "linux")]
             pairings: None,
         })

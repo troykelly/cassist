@@ -18,7 +18,7 @@ pub(super) mod flight;
 pub(super) mod orders;
 pub(super) mod pages;
 #[cfg(target_os = "linux")]
-mod remote;
+pub(super) mod remote;
 #[cfg(test)]
 pub(super) mod tests;
 pub(super) mod watch;
@@ -82,6 +82,25 @@ impl Named for Entry {
             Self::Test(item) => item.is_folder(),
             #[cfg(not(any(target_os = "linux", test)))]
             Self::Absent => true,
+        }
+    }
+}
+
+/// The player, and what its controllers have open. It outlives the local service:
+/// if that ends and starts again in this process, give it a clone of the same
+/// one. Otherwise a command without an answer would be forgotten, and the
+/// controller's next one taken too early.
+#[derive(Clone)]
+pub(super) struct Linked {
+    pub(super) player: Arc<dyn flight::Player>,
+    pub(super) controllers: Arc<orders::Controllers>,
+}
+
+impl Linked {
+    pub(super) fn new(player: impl flight::Player + 'static) -> Self {
+        Self {
+            player: Arc::new(player),
+            controllers: Arc::default(),
         }
     }
 }
