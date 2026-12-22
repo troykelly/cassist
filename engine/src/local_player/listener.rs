@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! The TCP listener that systemd opens and passes to the player. The service
 //! may not create network sockets, so neither the player nor `ffmpeg` can.
 
@@ -5,6 +6,7 @@ use super::private_address;
 use socket2::{Protocol, SockRef, Type};
 use std::{
     net::TcpListener,
+    ops::Range,
     os::fd::OwnedFd,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
@@ -19,14 +21,25 @@ const INVALID: &str = "lan_listener_invalid";
 /// Takes whatever systemd passed, or `None` if that is nothing. An error
 /// concerns only network control: the player must start all the same.
 ///
-/// Call this first, before any thread or child exists, also without network
-/// control: a passed descriptor is inherited by every child until it is taken.
+/// Call this first, before any thread or child exists and before anything is
+/// opened, also without network control: a passed descriptor is inherited by
+/// every child until it is taken. After an error, everything passed is closed.
 /// It works once, because the numbers can belong to something else later.
+///
+/// Descriptors that name another process in `LISTEN_PID` are left alone.
 pub(super) fn take() -> Result<Option<TcpListener>, &'static str> {
     static TAKEN: AtomicBool = AtomicBool::new(false);
     if TAKEN.swap(true, Ordering::Relaxed) {
         return Err(INVALID);
     }
+    let taken = passed();
+    if taken.is_err() {
+        close_inherited();
+    }
+    taken
+}
+
+fn passed() -> Result<Option<TcpListener>, &'static str> {
     let variable = |name| std::env::var(name).ok();
     let count = count(
         variable("LISTEN_PID").as_deref(),
@@ -35,11 +48,9 @@ pub(super) fn take() -> Result<Option<TcpListener>, &'static str> {
     )?;
     // The crate takes the numbers on trust. Owning one that is not open would
     // later close a descriptor of someone else.
-    let end = FIRST.checked_add(count).ok_or(INVALID)?;
-    if !(FIRST..end).all(|number| Path::new(&format!("/proc/self/fd/{number}")).is_symlink()) {
+    if !are_open(FIRST..FIRST.checked_add(count).ok_or(INVALID)?) {
         return Err(INVALID);
     }
-    // Whatever is refused from here on is closed.
     let mut passed = sd_listen_fds::get().map_err(|_| INVALID)?;
     let Some((name, inherited)) = passed.pop() else {
         return Ok(None);
@@ -48,6 +59,25 @@ pub(super) fn take() -> Result<Option<TcpListener>, &'static str> {
         return Err(INVALID);
     }
     check(name.as_deref(), inherited.into_std()).map(Some)
+}
+
+fn are_open(mut numbers: Range<u32>) -> bool {
+    numbers.all(|number| Path::new(&format!("/proc/self/fd/{number}")).is_symlink())
+}
+
+/// Without a usable count, nobody owns what was passed. Nothing else is open
+/// this early, so all of it goes. This needs `/proc`, as playing itself does.
+fn close_inherited() {
+    let numbers: Vec<u32> = std::fs::read_dir("/proc/self/fd")
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|number| *number >= FIRST)
+        .collect();
+    // One of them was the listing itself, which is closed by now.
+    for number in numbers {
+        let _ = i32::try_from(number).map(nix::unistd::close);
+    }
 }
 
 /// How many descriptors were passed to this process, not to a parent of it.
@@ -84,6 +114,7 @@ mod tests {
     use std::{
         net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
         os::{
+            fd::IntoRawFd,
             linux::net::SocketAddrExt,
             unix::net::{SocketAddr as UnixAddress, UnixListener},
         },
@@ -116,6 +147,14 @@ mod tests {
         ] {
             assert_eq!(count(pid, passed, 7), expected, "{pid:?} {passed:?}");
         }
+    }
+
+    #[test]
+    fn knows_which_descriptors_are_open() {
+        let open = u32::try_from(listener(Ipv4Addr::LOCALHOST).into_raw_fd()).unwrap();
+        assert!(are_open(open..open + 1));
+        assert!(are_open(open..open));
+        assert!(!are_open(u32::MAX - 1..u32::MAX));
     }
 
     #[test]

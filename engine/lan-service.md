@@ -400,6 +400,7 @@ to make synthetic keys. On other systems it remains a test dependency.
 `sd-listen-fds` 0.2.0 (MIT or Apache-2.0, MIT selected) is a runtime dependency on
 Linux only. It takes over the listener that systemd passes to the local player, which
 needs unsafe code that the engine forbids in its own source. It has no dependencies.
+It trusts the numbers it is given, so the player first checks that they are open.
 
 The raw WebSocket codec pins `tokio-tungstenite` and `tungstenite` 0.30.0,
 with TLS, compression and their HTTP upgrade features disabled. Ring's existing
