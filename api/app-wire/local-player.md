@@ -235,7 +235,9 @@ controller's authority last, the engine sends exactly one final reply to every
 `localplayer.command`, cancelled or not. The client keeps a cancelled command pending
 and uses that reply:
 
-- `cancelled` means that the command was stopped before handover and had no effect.
+- `cancelled` means that the command was stopped before handover and had no effect. The
+  one exception is a cancelled `stop`: it can already have [dropped](#stop) a waiting
+  `play`.
 - Any other reply means what it always means. The cancel came too late, or the command
   had already ended.
 - No reply by the original deadline means unknown.
@@ -277,9 +279,10 @@ it has one and registers a new one, once and without delay, for a fresh snapshot
 snapshot shows the present state. It does not prove what became of the command, which
 may still take effect and then causes an event.
 
-After an unknown outcome the client shows the uncertainty. The next command needs that
-fresh snapshot and a **new explicit decision**. A user's own `stop` is exempt from the
-snapshot: it can be sent at once, because stopping is safe in any state.
+After an unknown outcome the client shows the uncertainty and is **blocked**. While it is
+blocked, a command needs that fresh snapshot and a **new explicit decision**. A user's
+own `stop` is exempt from the snapshot: it can be sent at once, because stopping is safe
+in any state.
 
 - A user action is a new decision.
 - An automation is one only if its trigger has nothing to do with this player, such as
@@ -288,7 +291,47 @@ snapshot: it can be sent at once, because stopping is safe in any state.
   availability that follows from the unknown command, or by the reconnection. That
   would be an automatic retry.
 - If the client cannot tell what triggered a call, it is **not** a new decision, and the
-  client refuses it.
+  client refuses it. It must not keep a refused call to send it later.
+
+**The block ends by itself**, so that an unattended home does not stay blocked. It ends
+as soon as one of these is true:
+
+- A command that was allowed during the block, and sent after the unknown one, gets
+  `accepted`. No other reply ends it, because a rejection or an error can come from the
+  engine without reaching the player.
+- **60 seconds** have passed since the client received the fresh snapshot, its watch has
+  stayed live, and it has sent no command in that time. A new snapshot after a lost
+  watch, or a command sent, starts the 60 seconds again.
+
+Then calls of unknown origin are allowed again. Another unknown outcome starts a new
+block. A client that restarted, and cannot tell whether a command was left without a
+reply, starts blocked.
+
+Why this is safe:
+
+- **No double effect.** The engine hands over no further command, except a `stop`, until
+  the player itself has answered the earlier one. This holds after the engine has sent
+  `unknown`, and across reconnects. If the player hangs for longer than 60 seconds, a new
+  command gets `rate_limited` and is not added behind the old one.
+- **`accepted` proves the order.** The player takes commands one at a time in the order
+  of handover. So the unknown command has run by then, or never will: a `stop` drops a
+  `play` that is still waiting, and a lost connection drops anything not handed over.
+- **60 seconds outlast the effects of the unknown command.** The engine read that command
+  before it sent the fresh snapshot, or lost it with the old connection. From then on it
+  takes at most 5 seconds until handover. The player may first have to finish its current
+  work and the 4 commands its queue can hold. With the unknown command that makes 6
+  steps, each up to 3 seconds if all three helper programs have to be killed. The event
+  can then wait 1 second for coalescing and 10 seconds for an acknowledgement. That is 34
+  seconds, and the rest is margin. So an automation triggered by the late effect still
+  meets the block.
+
+One case remains. If storage blocks the player's own thread for longer, the effect and
+its event can come after the block has ended, and can then trigger an automation. That
+automation reacts to a real change, as it would without the unknown outcome. The unknown
+command still takes effect at most once.
+
+The rule is the same for all commands. `pause` or `stop` could safely be allowed earlier,
+but repeating `play` starts a track again and a late `resume` can undo a pause.
 
 There is no idempotency key, because nothing is ever replayed. Commands from several
 clients, and from the command line, take effect in the order the player receives
@@ -395,7 +438,8 @@ The [base bounds](README.md#bounds-and-lifecycle) apply. In addition:
 | Snapshot message | 4 KiB |
 | Request deadline | `timeoutMs`, 1 to 5,000 ms; clients should use 5,000 for `play` and browse |
 | Requests in progress per connection | One browse, one command, one `stop` and one other, which can be a second `stop`; excess gets `rate_limited` |
-| Commands handed over and unanswered per controller | One, and one `stop`, across reconnects; another command gets `rate_limited`, another `stop` waits |
+| Commands handed over and unanswered per controller | One, and one `stop`, until the player itself answers, also after `unknown` and across reconnects; another command gets `rate_limited`, another `stop` waits |
+| Block after an unknown outcome | Ends after 60 seconds at the latest if the watch stays live and no command is sent |
 | Time left at handover | 500 ms or more |
 | Identifiers | 4,096 per controller, for four controllers |
 | Names stored with identifiers | 2 MiB per controller |
@@ -596,7 +640,8 @@ Proposed: append "A negotiated extension can except an operation, as the
 
 Proposed: append "For the local player, an automation whose trigger is independent of
 that player counts as an explicit decision. One triggered by the reconciling state or
-by the reconnection does not, and neither does one whose trigger is unknown."
+by the reconnection does not, and neither does one whose trigger is unknown, until the
+block defined by the local player contract has ended."
 
 ## Versions
 
@@ -675,6 +720,12 @@ second on a real output. An output that does not play in real time, such as a te
 device, can cause an event each second, which is the coalescing limit.
 
 Player work in progress signals the first two rows, but not yet the last two.
+
+The player must also report **when it has really finished a command**, however late.
+Today it stops waiting for its own answer after 4 seconds and reports `player_busy`,
+while the command can still run. The engine needs the late answer to know when it may
+hand over the next one. Handover itself must not wait: the command enters the player's
+queue in that step or not at all.
 
 ## Verification
 
