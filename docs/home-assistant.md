@@ -6,6 +6,8 @@ directly on your network. It needs no account and no cloud.
 
 **Not released yet.** The integration needs Home Assistant 2026.10.4 or newer and
 a player that can be paired. This page describes what it does once both exist.
+Install it only from a published release, or earlier if the owner of this project has
+explicitly allowed it for your Home Assistant.
 
 ## What you see
 
