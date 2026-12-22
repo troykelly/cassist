@@ -55,6 +55,19 @@ class RepairsTest(RuntimeCase):
         self.assertEqual(self.issues(), set())  # "ends soon" is not true any more
         self.assertIs(player.access, Access.LIVE)  # the engine decides, not the date
 
+    async def test_the_reminder_follows_a_changed_clock(self):
+        await self.live(days=30)
+        self.time.wall += 24 * DAY  # corrected, or the computer was suspended
+        self.assertEqual(self.issues(), set())
+        self.time.advance(DAY)
+        self.assertEqual(self.issues(), {"approval_ending"})
+        self.time.wall += 30 * DAY  # far ahead: over
+        self.time.advance(DAY)
+        self.assertEqual(self.issues(), set())
+        self.time.wall -= 30 * DAY  # and back
+        self.time.advance(DAY)
+        self.assertEqual(self.issues(), {"approval_ending"})
+
     async def test_the_reminder_is_there_at_setup_and_goes_with_access(self):
         player = await self.live(days=6)
         self.assertEqual(self.issues(), {"approval_ending"})

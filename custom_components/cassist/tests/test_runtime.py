@@ -13,6 +13,8 @@ from custom_components.cassist import _player_link, client, issues, runtime
 from custom_components.cassist._local_transport import IdentityMismatch
 from custom_components.cassist._player_types import (
     Command,
+    Item,
+    Page,
     Refused,
     Reply,
     RequestFailed,
@@ -60,7 +62,7 @@ class ConnectionTest(RuntimeCase):
         self.time.advance(20 * 86400)
         await self.idle()
         self.assertEqual((self.links, self.engine.commands), (1, []))
-        self.assertEqual(self.waits(), [3 * 86400])  # only the reminder
+        self.assertEqual(self.waits(), [86400])  # only the reminder
 
     async def test_delays_grow_to_a_cap_with_a_random_part(self):
         await self.live()
@@ -81,6 +83,96 @@ class ConnectionTest(RuntimeCase):
         await self.engine.drop()
         self.time.advance(await self.retry_delay())
         self.assertEqual(await self.retry_delay(), 300)
+        # The random part comes on top, or all clients would return at once.
+        self.player._around = replace(self.around, chance=lambda: 1.0)
+        self.time.advance(300)
+        self.assertEqual(await self.retry_delay(), 450)
+
+    async def test_a_watch_can_ask_for_a_longer_delay(self):
+        await self.live()
+
+        async def refuse(connection, number, _body):
+            await self.engine._respond(connection, number, {"code": "rate_limited", "retryAfterMs": 45000})
+
+        await self.engine.end_watch("unavailable")
+        with patch.object(self.engine, "_watch", refuse):
+            self.time.advance(await self.retry_delay())
+            self.assertEqual(await self.retry_delay(), 45)
+        self.assertEqual(self.engine.connections, 1)
+
+    async def test_the_old_connection_ends_before_a_new_one_starts(self):
+        player = await self.live()
+        gate = asyncio.Event()
+        close = player._link.close
+
+        async def slow():
+            await gate.wait()
+            await close()
+
+        with patch.object(player._link, "close", slow):
+            self.engine.answer({"code": "invalid_request"})
+            reply = await player.command(PAUSE, person=True)
+            self.assertEqual(reply, Reply("error", "invalid_request"))
+            self.assertIs(player.access, Access.WAITING)
+            self.time.advance(await self.retry_delay())
+            await self.idle()
+            self.assertEqual(self.links, 1)
+            gate.set()
+            await self.until(lambda: player.access is Access.LIVE)
+        self.assertEqual((self.links, self.engine.connections), (2, 1))
+
+    async def test_what_happens_before_the_watch_returns_counts(self):
+        player = await self.live()
+        newer = replace(player.snapshot, received=player.snapshot.received + 1000)
+        cases = (
+            (lambda events: events.snapshot(newer), Access.LIVE),
+            (lambda events: events.watch_ended("unavailable"), Access.WAITING),
+            (lambda events: events.watch_ended("not_found"), Access.REMOVED),
+        )
+        for happen, access in cases:
+            with self.subTest(access=access):
+                await self.engine.end_watch("unavailable")
+                delay = await self.retry_delay()
+                watch = player._link.watch
+
+                async def busy(watch=watch, happen=happen):
+                    snapshot = await watch()
+                    happen(player._events)
+                    return snapshot
+
+                with patch.object(player._link, "watch", busy):
+                    self.time.advance(delay)
+                    await self.until(lambda: not player._trying)
+                self.assertIs(player.access, access)
+                self.assertIs(player.snapshot, newer if access is Access.LIVE else None)
+                if access is Access.WAITING:
+                    self.time.advance(await self.retry_delay())
+                    await self.until(lambda: player.access is Access.LIVE)
+                await self.idle()
+
+    async def test_only_changes_are_told_and_one_bad_listener_harms_nobody(self):
+        player = await self.live()
+        calls = []
+
+        def bad():
+            raise ValueError("synthetic-sensitive-detail")
+
+        player.subscribe(bad)
+        player.subscribe(lambda: calls.append(player.unconfirmed))
+        self.assertEqual(await player.command(PAUSE, person=True), Reply("accepted"))
+        self.assertEqual(calls, [])  # nothing on screen is different
+        self.engine.answer(None)
+        task = asyncio.create_task(player.command(NEXT, person=True))
+        await self.until(lambda: len(self.engine.commands) == 2)
+        with self.assertLogs("custom_components.cassist", "ERROR") as logs:
+            self.expire()
+            self.assertEqual(await task, Reply("unknown"))
+        self.assertEqual(calls, [True])
+        self.assertNotIn("synthetic-sensitive-detail", "".join(logs.output))
+
+    async def test_an_end_beyond_all_dates_is_shown_as_the_last_one(self):
+        player = await self.live(days=10**9)
+        self.assertEqual(player.expires.year, 9999)
 
     async def test_the_delay_starts_over_only_after_a_live_minute(self):
         player = await self.live()
@@ -224,11 +316,13 @@ class ConnectionTest(RuntimeCase):
         with patch.object(PairingFile, "pairing", side_effect=StorageFailed), self.assertLogs(level="ERROR"):
             await self.set_up(entry)
         self.assertIs(entry.state, ConfigEntryState.SETUP_ERROR)
+        self.assertEqual(entry.error_reason_translation_key, "pairing_unreadable")
         self.reauth.assert_not_called()
         await self.pairings.delete(entry.data["pairing"])
         with self.assertLogs(level="WARNING"):
             await self.set_up(entry)
         self.assertIs(entry.state, ConfigEntryState.SETUP_ERROR)
+        self.assertEqual(entry.error_reason_translation_key, "pairing_missing")
         self.reauth.assert_called_once()
         self.assertEqual(self.links, 0)
 
@@ -315,10 +409,9 @@ class ConnectionTest(RuntimeCase):
         async def stopping(_hass):
             self.hass.set_state(CoreState.stopping)
 
-        with patch.object(issues, "raise_leftovers", stopping), self.assertLogs(level="ERROR"):
+        with patch.object(issues, "raise_leftovers", stopping):
             await self.set_up(self.entry)
-        self.assertIs(self.entry.state, ConfigEntryState.SETUP_ERROR)
-        self.forward.assert_not_called()
+        await self.idle()
         self.assertEqual((self.links, self.time.timers), (0, []))
         self.assertEqual(await self.flags(), (True, True))
 
@@ -443,6 +536,65 @@ class CommandTest(RuntimeCase):
 
     async def silence(self, *_):
         """A watch request that gets no answer."""
+
+    async def test_a_persons_stop_needs_no_watch(self):
+        player = await self.live()
+        await self.engine.end_watch("unavailable")
+        await self.until(lambda: player.access is Access.WAITING)
+        self.assertEqual(await player.command(PAUSE, person=True), Reply("not_sent"))
+        self.assertEqual(await player.command(STOP, person=False), Reply("not_sent"))
+        self.assertEqual(await player.command(STOP, person=True), Reply("accepted"))
+        self.assertEqual([command["kind"] for command in self.engine.commands], ["stop"])
+
+    async def test_a_second_unknown_needs_a_second_watch(self):
+        player = await self.live()
+        register, waiting = self.engine._watch, []
+
+        async def hold(*request):
+            waiting.append(request)
+
+        with patch.object(self.engine, "_watch", hold):
+            await self.unknown()
+            await self.until(lambda: len(waiting) == 1)
+            await self.unknown(STOP)
+            await register(*waiting[0])
+            await self.until(lambda: len(waiting) == 2)
+            self.assertEqual(await self.refused(PAUSE, person=True), "still_checking")
+            await register(*waiting[1])
+            await self.fresh()
+        self.assertTrue(player.unconfirmed)
+        self.assertEqual((len(waiting), self.links), (2, 1))
+
+    async def test_a_lost_watch_ends_the_old_minute(self):
+        await self.live()
+        await self.unknown()
+        await self.fresh()
+        self.engine.upgrade = "503"
+        await self.engine.drop()
+        await self.until(lambda: self.player.access is Access.WAITING)
+        self.time.advance(61)
+        await self.unload(self.entry)
+        self.assertEqual(await self.flags(), (True, False))
+
+    async def test_the_answer_to_an_earlier_command_proves_nothing(self):
+        player = await self.live()
+        self.engine.answer(HOLD, None)
+        earlier = asyncio.create_task(player.command(NEXT, person=True))
+        await self.until(lambda: len(self.engine.commands) == 1)
+        stop = asyncio.create_task(player.command(STOP, person=True))
+        await self.until(lambda: len(self.engine.commands) == 2)
+        self.expire("stop")
+        self.assertEqual(await stop, Reply("unknown"))
+        await self.fresh()
+        await self.engine.release()
+        self.assertEqual(await earlier, Reply("accepted"))
+        self.assertTrue(player.unconfirmed)
+
+    async def test_a_command_answered_by_the_link_leaves_its_place_free(self):
+        player = await self.live()
+        gone = await player.command(Command("play", id="not an identifier"), person=True)
+        self.assertEqual(gone, Reply("rejected", "not_found"))
+        self.assertEqual(await player.command(PAUSE, person=True), Reply("accepted"))
 
     async def test_a_persons_accepted_command_ends_the_minute(self):
         player = await self.live()
@@ -583,6 +735,47 @@ class BrowseTest(RuntimeCase):
         with self.assertRaises(RequestFailed) as failure:
             await player.browse_folder(None)
         self.assertEqual(failure.exception.code, "lost")
+
+    async def test_pages_that_do_not_fit_together_end_the_connection(self):
+        item = Item("a", "track", "Synthetic")
+        page = Page("folder", "Synthetic", (item,), "next", False)
+        cases = {
+            "another folder": [page, replace(page, id="other", next_cursor=None)],
+            "an item twice": [page, replace(page, next_cursor=None)],
+            "no end": [replace(page, items=(Item(str(n), "track", "Synthetic"),)) for n in range(17)],
+        }
+        for name, pages in cases.items():
+            with self.subTest(name):
+                player = await self.live()
+                with (
+                    patch.object(player._link, "browse", AsyncMock(side_effect=pages)) as browse,
+                    self.assertRaises(RequestFailed) as failure,
+                ):
+                    await player.browse_folder(None)
+                self.assertLessEqual(browse.await_count, 16)
+                self.assertEqual(failure.exception.code, "lost")
+                self.assertIs(player.access, Access.WAITING)
+                await self.until(lambda: self.engine.connections == 0)
+                await self.unload(self.entry)
+
+    async def test_no_further_page_is_fetched_for_a_caller_who_left(self):
+        player = await self.live()
+        gate = asyncio.Event()
+        page = Page("folder", None, (Item("a", "track", "Synthetic"),), "next", False)
+
+        async def slow(*_):
+            await gate.wait()
+            return page
+
+        with patch.object(player._link, "browse", AsyncMock(side_effect=slow)) as browse:
+            gone = asyncio.create_task(player.browse_folder(None))
+            await self.idle()
+            gone.cancel()
+            await self.idle()
+            gate.set()
+            await self.until(lambda: not player._browse_runs)
+        self.assertEqual(browse.await_count, 1)
+        self.assertIs(player.access, Access.LIVE)
 
     async def test_a_cancelled_caller_does_not_block_the_next_one(self):
         player = await self.live()

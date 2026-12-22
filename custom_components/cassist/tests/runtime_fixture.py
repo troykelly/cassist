@@ -153,10 +153,10 @@ class RuntimeCase(unittest.IsolatedAsyncioTestCase):
         for _ in range(50):
             await asyncio.sleep(0)
 
-    def expire(self):
+    def expire(self, *slots):
         """Pass the 5 seconds that a command may take, for the oldest one."""
         link = self.player._link
-        link._expire(next(n for n, r in link._requests.items() if r.slot in ("command", "stop")))
+        link._expire(next(n for n, r in link._requests.items() if r.slot in (slots or ("command", "stop"))))
 
     def issues(self):
         return {issue.translation_key for issue in ir.async_get(self.hass).issues.values()}

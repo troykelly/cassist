@@ -37,6 +37,7 @@ from ._player_types import (
 )
 from .const import (
     CONF_PAIRING,
+    DOMAIN,
     LIVE_SECONDS,
     RECONNECT_SECONDS,
     REMINDER_SECONDS,
@@ -55,6 +56,8 @@ _LOGGER = logging.getLogger(__name__)
 PLATFORMS = (Platform.MEDIA_PLAYER, Platform.SENSOR)
 IDLE_SECONDS = 60  # the engine closes a connection without a watch after this
 STOP_SECONDS = 10  # at most, before a removal goes on without it
+DAY = 86400
+LAST_DATE = 253402300799  # the end of the year 9999
 BROWSE_SECONDS = 20
 BROWSE_PAGES = 16
 BROWSE_WAITING = 4
@@ -130,7 +133,7 @@ class PlayerRuntime:
     ) -> None:
         self.access = Access.CONNECTING
         self.snapshot: Snapshot | None = None
-        self.expires = datetime.fromtimestamp(stored.expires, UTC)
+        self.expires = datetime.fromtimestamp(min(stored.expires, LAST_DATE), UTC)
         self.instance: str | None = None
         self._hass = hass
         self._entry = entry
@@ -142,6 +145,7 @@ class PlayerRuntime:
         self._around = around or Surroundings(hass.loop.time, hass.loop.call_later)
         self._guard = Guard(self._around.now, blocked=not stored.settled)
         self._subscribers: list[Callable[[], None]] = []
+        self._shown: tuple[object, ...] | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
         self._timers: dict[str, Timer] = {}
         self._link: _player_link.PlayerLink | None = None
@@ -194,8 +198,9 @@ class PlayerRuntime:
         if task is None:
             slot = "stop" if stop else "other"
             task = self._spawn(self._send(link, command), "command")
-            self._commands[slot] = task
-            task.add_done_callback(lambda _: self._commands.pop(slot))
+            if not task.done():  # it is, if the link answered by itself
+                self._commands[slot] = task
+                task.add_done_callback(lambda _: self._commands.pop(slot))
         # A cancelled script must not lose the outcome.
         return await asyncio.shield(task)
 
@@ -568,11 +573,11 @@ class PlayerRuntime:
             return
         left = self._ends - self._around.wall()
         self._set_issue(issues.APPROVAL_ENDING, 0 < left <= REMINDER_SECONDS)
-        # Checks again when it fires, in case the clock was changed. After the
-        # end, "ends soon" is no longer true.
-        if left > 0:
-            wait = left - REMINDER_SECONDS if left > REMINDER_SECONDS else left
-            self._set_timer("reminder", wait, self._check_reminder)
+        # After the end, "ends soon" is no longer true. Timers do not follow a
+        # changed clock or a suspended computer, so compare the dates again at
+        # least once a day. That reads nothing from the player.
+        wait = left - REMINDER_SECONDS if left > REMINDER_SECONDS else left
+        self._set_timer("reminder", min(wait, DAY) if wait > 0 else DAY, self._check_reminder)
 
     def _set_issue(self, kind: str, present: bool) -> None:
         issues.set_entry_issue(self._hass, self._entry, kind, present)
@@ -619,9 +624,17 @@ class PlayerRuntime:
             timer.cancel()
 
     def _notify(self) -> None:
-        if not self._stopped:
-            for changed in tuple(self._subscribers):
+        """Tell the subscribers, but only if something is different."""
+        shown = (self.access, self.snapshot, self.unconfirmed, self.instance)
+        if self._stopped or shown == self._shown:
+            return
+        self._shown = shown
+        for changed in tuple(self._subscribers):
+            try:
                 changed()
+            except Exception as error:  # noqa: BLE001
+                # The others must hear it, and a command must keep its reply.
+                _LOGGER.error("Unexpected %s while showing the player", type(error).__name__)
 
 
 async def async_setup_player(
@@ -639,20 +652,20 @@ async def async_setup_player(
             await pairings.set_flags(handle, settled=False)
     except StorageFailed:
         # Not ConfigEntryNotReady: Core would plan attempts of its own.
-        raise ConfigEntryError("The saved pairing could not be read or changed") from None
+        raise ConfigEntryError(translation_domain=DOMAIN, translation_key="pairing_unreadable") from None
     if stored is None:
-        raise ConfigEntryAuthFailed("The saved pairing is missing")
+        raise ConfigEntryAuthFailed(translation_domain=DOMAIN, translation_key="pairing_missing")
     try:
         await issues.raise_leftovers(hass)
     except StorageFailed:
         _LOGGER.warning("Could not look for unfinished pairings of Cassist")
     if hass.is_stopping:
         # Nothing was sent, so this must not cost the next start a quiet minute.
+        # The entities may still load; start() then does nothing.
         try:
             await pairings.set_flags(handle, settled=stored.settled)
         except StorageFailed:
             _LOGGER.warning("Could not save the state of %s", entry.title)
-        raise ConfigEntryError("Home Assistant is stopping")
     runtime = entry.runtime_data = PlayerRuntime(hass, entry, pairings, stored, around)
     try:
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
