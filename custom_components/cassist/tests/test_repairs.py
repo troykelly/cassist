@@ -393,6 +393,62 @@ class RepairsTest(RuntimeCase):
         await issues.tidy(self.hass)
         self.assertEqual(self.issues(), set())
 
+    async def test_a_token_that_another_removal_deletes_takes_its_repair_along(self):
+        await self.live()
+        await self.unload(self.entry)
+        first, second = self.entry, await self.add_entry()
+        with (
+            patch.object(self.pairings, "remove", side_effect=StorageFailed),
+            self.assertLogs("custom_components.cassist", "WARNING"),
+        ):
+            await self.remove()
+        self.assertEqual(self.issues(), {"pairing_not_deleted"})
+        # Core's file no longer names the first one.
+        self.hass.config_entries._async_schedule_save()
+        await self.hass.config_entries._store._async_handle_write_data()
+        self.entry = second
+        await self.remove()
+        self.assertIsNone(await self.pairings.pairing(first.data["pairing"]))
+        self.assertEqual(self.issues(), set())
+
+    async def test_a_write_that_only_seems_to_fail_is_repeated(self):
+        await self.silent()
+        real = self.pairings.set_flags
+
+        async def unproven(handle, **flags):
+            await real(handle, **flags)
+            raise StorageFailed
+
+        with (
+            patch.object(self.pairings, "set_flags", unproven),
+            self.assertLogs("custom_components.cassist", "WARNING"),
+        ):
+            await self.try_after(3600)
+        self.assertIsNotNone(await self.silent_since())
+        self.engine.upgrade = "accept"
+        self.time.advance(60)
+        await self.until(lambda: self.player.access is Access.LIVE and not self.player._tasks)
+        self.assertIsNone(await self.silent_since())
+
+    async def test_the_date_has_one_write_at_a_time(self):
+        await self.live()
+        gate, open_now, most = asyncio.Event(), 0, 0
+
+        async def slow(_handle, **_flags):
+            nonlocal open_now, most
+            open_now += 1
+            most = max(most, open_now)
+            await gate.wait()
+            open_now -= 1
+
+        with patch.object(self.pairings, "set_flags", slow):
+            for date in (1, 2, 3):
+                self.player._save_silence(date)
+                await self.idle()
+            gate.set()
+            await self.until(lambda: not self.player._tasks)
+        self.assertEqual((most, self.player._silent_saved), (1, 3))
+
     async def test_the_repair_goes_when_nothing_tries_again(self):
         cases = (("401", Access.REMOVED, set()), ("no_echo", Access.UPDATE_NEEDED, {"update_needed"}))
         for upgrade, access, repairs_left in cases:

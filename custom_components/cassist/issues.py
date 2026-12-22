@@ -54,9 +54,13 @@ async def tidy(hass: HomeAssistant) -> None:
     """Delete what no entry uses, but nothing if that is unclear."""
     if (used := used_handles(hass)) is None:
         return
+    await PairingFile.get(hass).tidy(used)
+    await clear_deleted(hass)
+
+
+async def clear_deleted(hass: HomeAssistant) -> None:
+    """Take back what set_not_deleted() said about tokens that are gone now."""
     pairings = PairingFile.get(hass)
-    await pairings.tidy(used)
-    # A token that could not be deleted when its entry was removed may be gone.
     for issue in list(ir.async_get(hass).issues.values()):
         handle = (issue.data or {}).get("pairing")
         if issue.domain == DOMAIN and isinstance(handle, str) and await pairings.pairing(handle) is None:

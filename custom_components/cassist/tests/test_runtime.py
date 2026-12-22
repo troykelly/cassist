@@ -17,6 +17,7 @@ from homeassistant.config_entries import (
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import CoreState, HomeAssistant
 
+from custom_components import cassist
 from custom_components.cassist import _player_link, client, issues, runtime
 from custom_components.cassist._local_transport import IdentityMismatch
 from custom_components.cassist._player_types import (
@@ -319,7 +320,7 @@ class ConnectionTest(RuntimeCase):
                 self.assertTrue(await self.unload(self.entry))
                 self.assertEqual((self.time.timers, player._tasks, player._link), ([], set(), None))
                 await self.until(lambda: self.engine.connections == 0)
-                self.assertNotIn(EVENT_HOMEASSISTANT_STOP, self.hass.bus.async_listeners())
+                self.assertEqual(self.count_stop_listeners(), self.stop_listeners)
                 self.assertIs(self.entry.state, ConfigEntryState.NOT_LOADED)
                 self.engine.upgrade = "accept"
 
@@ -498,7 +499,7 @@ class ConnectionTest(RuntimeCase):
         self.assertIs(self.entry.state, ConfigEntryState.SETUP_ERROR)
         self.hass.config_entries.async_unload_platforms.assert_awaited_once_with(self.entry, runtime.PLATFORMS)
         self.assertEqual((self.links, self.time.timers), (0, []))
-        self.assertNotIn(EVENT_HOMEASSISTANT_STOP, self.hass.bus.async_listeners())
+        self.assertEqual(self.count_stop_listeners(), self.stop_listeners)
         self.assertEqual(await self.flags(), (True, True))
 
     async def entries_on_disk(self):
@@ -619,13 +620,62 @@ class ConnectionTest(RuntimeCase):
                 self.assertFalse(removing.done())
             gate.set()
             await asyncio.wait([removing])
-            await self.idle()
+        self.assertTrue(removing.cancelled())
         save.assert_called()  # or the entry would be back after a restart
 
     async def test_a_cancelled_removal_is_still_complete(self):
         await self.cancelled_removal(self.pairings.remove)
         self.assertIsNone(await self.pairings.pairing(self.entry.data["pairing"]))
         self.assertEqual(self.issues(), set())
+
+    async def test_a_time_limit_around_a_removal_still_ends_it(self):
+        await self.live()
+        await self.unload(self.entry)
+        gate, real = asyncio.Event(), self.pairings.remove
+
+        async def slow(*arguments):
+            await gate.wait()
+            await real(*arguments)
+
+        async def limited():
+            async with asyncio.timeout(0.01):
+                await cassist.async_remove_entry(self.hass, self.entry)
+                await asyncio.sleep(0)  # Core's next real wait
+
+        del self.hass.config_entries._entries[self.entry.entry_id]
+        with patch.object(self.pairings, "remove", slow):
+            removing = asyncio.create_task(limited())
+            await asyncio.wait([removing], timeout=0.05)
+            self.assertFalse(removing.done())
+            gate.set()
+            await asyncio.wait([removing])
+        self.assertIsInstance(removing.exception(), TimeoutError)
+        self.assertIsNone(await self.pairings.pairing(self.entry.data["pairing"]))
+
+    async def test_a_cancel_counts_more_than_a_failure(self):
+        gate = asyncio.Event()
+
+        async def fail():
+            await gate.wait()
+            raise ValueError("synthetic-sensitive-detail")
+
+        for cancel in (True, False):
+            with self.subTest(cancel=cancel):
+                gate.clear()
+                waiting = asyncio.create_task(cassist.finish(self.hass, fail(), "synthetic work"))
+                await self.idle()
+                if cancel:
+                    waiting.cancel()
+                    await self.idle()
+                    with self.assertLogs("custom_components.cassist", "ERROR") as logs:
+                        gate.set()
+                        await asyncio.wait([waiting])
+                    self.assertTrue(waiting.cancelled())
+                    self.assertNotIn("synthetic-sensitive-detail", "".join(logs.output))
+                else:
+                    gate.set()
+                    with self.assertRaises(ValueError):
+                        await waiting
 
     async def test_a_cancelled_removal_still_says_what_is_left(self):
         with self.assertLogs("custom_components.cassist", "WARNING"):

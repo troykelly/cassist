@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -18,12 +19,15 @@ def _entry_module():
 
     return _entry
 
+_LOGGER = logging.getLogger(__name__)
+
 
 async def finish(hass: HomeAssistant, work: Coroutine[None, None, None], name: str) -> bool:
     """Do work that must not stop half way; return whether a cancel came.
 
     Core cancels what it does for a browser that goes away. The caller passes
-    that on once the work is done.
+    that on once the work is done. If the work fails as well, the cancel goes
+    first, as it would without this function; the error is logged by its type.
     """
     task = hass.async_create_task(work, name)
     cancelled = False
@@ -32,6 +36,9 @@ async def finish(hass: HomeAssistant, work: Coroutine[None, None, None], name: s
             await asyncio.wait([task])
         except asyncio.CancelledError:
             cancelled = True
+    if cancelled and not task.cancelled() and (error := task.exception()) is not None:
+        _LOGGER.error("Unexpected %s in %s", type(error).__name__, name)
+        raise asyncio.CancelledError from None
     task.result()
     return cancelled
 
