@@ -307,7 +307,7 @@ pub(super) fn run(
 }
 
 async fn serve(
-    options: ServeOptions,
+    mut options: ServeOptions,
     passed: Result<Option<TcpListener>, &'static str>,
     library: Library,
     user: u32,
@@ -322,6 +322,11 @@ async fn serve(
     // exit status of every child.
     let _child = handler(SignalKind::child())?;
 
+    // Without network control, a passed listener is closed right here.
+    let lan = options.lan.map(|options| Lan::new(options, passed, user));
+    if let Some(lan) = &lan {
+        options.audio.confined = lan.claim(options.audio.ffmpeg.clone()).await;
+    }
     let library = Arc::new(library);
     let opener = opener(&library);
     let start = spawn_blocking(move || Player::start(options.audio, opener));
@@ -330,8 +335,6 @@ async fn serve(
         .map_err(|_| "timed_out")?
         .map_err(|_| "server_io")?
         .map_err(|error| error.category())?;
-    // Without network control, a passed listener is closed right here.
-    let lan = options.lan.map(|options| Lan::new(options, passed, user));
     let shared = Shared::new(library, player, user, lan.clone());
 
     let result = match Socket::bind(path) {

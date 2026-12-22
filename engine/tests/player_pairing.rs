@@ -520,8 +520,9 @@ Usually, only a part of that folder was restored or replaced.
    belong together. Then start the player, and check the list of pairings:
    devices that you removed since that backup may be paired again.
 2. Only if you cannot do that: every device must be paired again.
-   Stop the player. In the same folder, rename \"pairings\" to an unused name,
-   such as \"pairings-old\". Then start the player.
+   Stop the player. Open the same folder with: chmod 700 FOLDER
+   In it, rename \"pairings\" to an unused name, such as \"pairings-old\".
+   Then start the player.
 ",
         ),
         (
@@ -542,9 +543,9 @@ This is normal until this computer has set its clock after a start. The player
 tries again by itself. To check, run: cassist-engine player status
 If the date or time is wrong, correct it. Only if both are right and this
 message stays, the clock was far ahead before, and every device must be paired
-again: stop the player. In the folder that the option --state names, rename the
-folder \"pairings\" to an unused name, such as \"pairings-old\". Change nothing
-else there. Then start the player.
+again: stop the player. Open the folder that the option --state names, with:
+chmod 700 FOLDER. In it, rename the folder \"pairings\" to an unused name, such
+as \"pairings-old\". Change nothing else there. Then start the player.
 ",
         ),
         (

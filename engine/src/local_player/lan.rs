@@ -7,7 +7,9 @@
 //! log. The service can end and start again while the player runs.
 
 use super::{
-    identity::{self, Folder},
+    audio::Confined,
+    confine,
+    identity::{self, Access, Folder},
     protocol::{LanAnswer, LanReport, PairCode, PairingEntry, RemovalSave, Response},
     server::thread_builder,
     LanListener, LanOptions,
@@ -23,17 +25,15 @@ use crate::{
     },
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use nix::fcntl::OFlag;
 use std::{
-    fs::OpenOptions,
     io::{self, Write},
     net::{IpAddr, SocketAddr, TcpListener},
-    os::{fd::OwnedFd, unix::fs::OpenOptionsExt},
+    os::fd::OwnedFd,
     path::{Path, PathBuf},
     pin::pin,
     sync::{
-        atomic::{AtomicU32, Ordering},
-        mpsc, Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
+        mpsc, Arc, Mutex, MutexGuard, OnceLock, PoisonError,
     },
     time::Duration,
 };
@@ -52,6 +52,7 @@ const LISTENER_FAILED: &str = "lan_listener_failed";
 /// Also a note in the list of pairings.
 const ADDRESS_CHANGED: &str = "address_changed";
 const NOT_PROTECTED: &str = "lan_process_not_protected";
+const HELPERS_NOT_PROTECTED: &str = "lan_helpers_not_protected";
 const SERVICE_ENDED: &str = "lan_service_ended";
 const STORAGE_SLOW: &str = "lan_storage_slow";
 /// The system had no thread to spare, which can pass within moments.
@@ -60,6 +61,13 @@ const CLOCK_WRONG: &str = "identity_clock_wrong";
 const CLOCK_AHEAD: &str = "pairing_clock_ahead";
 const STORED_CLOCK_AHEAD: &str = "pairing_stored_clock_ahead";
 const UNAVAILABLE: &str = "lan_unavailable";
+/// The state folder did not answer before the player had to start.
+const STATE_UNAVAILABLE: &str = "identity_unavailable";
+const STATE_OPENED: &str = "state_directory_opened";
+/// How long the player waits for the state folder at its start, and again if that
+/// is just being opened then.
+const CLAIM_LIMIT: Duration = Duration::from_secs(5);
+const CLAIM_PAUSE: Duration = Duration::from_millis(50);
 /// A device could not use the player, so nobody is paired. The player always lends
 /// itself to the service, so this protects only against a fault here.
 const NOT_OFFERED: &str = "lan_player_not_offered";
@@ -88,12 +96,15 @@ struct Timing {
     /// How long an attempt may take, and an earlier player may still use the
     /// state, before that counts as a failure.
     patience: Duration,
+    /// How often to see whether the state folder is still closed.
+    look_again: Duration,
 }
 
 const TIMING: Timing = Timing {
     first_pause: Duration::from_secs(1),
     longest_pause: Duration::from_secs(60),
     patience: Duration::from_secs(20),
+    look_again: Duration::from_secs(60),
 };
 
 /// Failures that can end without the owner. All others wait for a restart.
@@ -121,12 +132,15 @@ fn may_pass(category: &str) -> bool {
 struct System {
     /// Keeps the key out of core dumps, and away from debuggers.
     protect: fn() -> nix::Result<()>,
+    /// Whether `ffmpeg` runs with its limits.
+    can_confine: fn(&Path) -> bool,
     /// The clock, in Unix seconds. `None` if it is before 1970.
     now: fn() -> Option<u64>,
 }
 
 const SYSTEM: System = System {
     protect: || nix::sys::prctl::set_dumpable(false),
+    can_confine: confine::works,
     now: || ClockSample::now().ok().map(|now| now.unix_seconds),
 };
 
@@ -197,6 +211,8 @@ pub(super) struct Lan {
     /// Pairings up to this number may look for an earlier address, or 0. Known
     /// only to the start that changed it, so it is kept until the player ends.
     moved_with: Arc<AtomicU32>,
+    /// The state folder, for as long as the player runs, or why there is none.
+    claimed: OnceLock<Result<Arc<Folder>, &'static str>>,
     /// Locked only for steps that never wait for the disk.
     phase: Mutex<Phase>,
 }
@@ -212,7 +228,7 @@ struct Running {
     /// Only `Lan::watch` has another one.
     service: Arc<LocalService>,
     /// Keeps other players away from the key.
-    _folder: Folder,
+    folder: Arc<Folder>,
     origin: String,
 }
 
@@ -336,8 +352,70 @@ impl Lan {
             log,
             latest_code: Mutex::default(),
             moved_with: Arc::default(),
+            claimed: OnceLock::new(),
             phase: Mutex::new(Phase::Starting),
         }
+    }
+
+    /// Opens the state folder and closes it behind itself. Call this once, before
+    /// any helper program can run: one that was taken over could use that moment.
+    /// So a failure lasts until the player is started again. Holds up the music
+    /// for some seconds at most, and only if something is wrong.
+    ///
+    /// Returns how `ffmpeg` has to run from now on. It has limits also if the
+    /// folder cannot be used now, because there can be a key in it. `None` means
+    /// that this is not possible here.
+    pub(super) async fn claim(&self, ffmpeg: PathBuf) -> Option<Confined> {
+        const WAITING: u8 = 0;
+        const OPENING: u8 = 1;
+        const TOO_LATE: u8 = 2;
+        let step = Arc::new(AtomicU8::new(WAITING));
+        let turn = |step: &AtomicU8, to| {
+            let turned = step.compare_exchange(WAITING, to, Ordering::SeqCst, Ordering::SeqCst);
+            turned.is_ok()
+        };
+        let (state, owner, system) = (self.state.clone(), self.owner, self.system);
+        let own = Arc::clone(&step);
+        let limited = Arc::new(AtomicBool::new(false));
+        let can_limit = Arc::clone(&limited);
+        let mut claimed = pin!(on_a_thread(move || {
+            // First, because a helper could keep a way into this process.
+            (system.protect)().map_err(|_| NOT_PROTECTED)?;
+            if !(system.can_confine)(&ffmpeg) {
+                return Err(HELPERS_NOT_PROTECTED);
+            }
+            can_limit.store(true, Ordering::SeqCst);
+            loop {
+                let begin = || turn(&own, OPENING);
+                match Folder::open(&state, owner, Access::Closed, begin) {
+                    // An earlier player, or one of its helpers, is still ending.
+                    Err(identity::Error::InUse) if own.load(Ordering::SeqCst) == WAITING => {
+                        std::thread::sleep(CLAIM_PAUSE);
+                    }
+                    Ok(folder) => return Ok(Arc::new(folder)),
+                    Err(error) => return Err(error.category()),
+                }
+            }
+        }));
+        let mut result = timeout(CLAIM_LIMIT, &mut claimed).await;
+        if result.is_err() {
+            // It ends at its next look, unless it has begun or the disk hangs.
+            turn(&step, TOO_LATE);
+            result = timeout(CLAIM_LIMIT, &mut claimed).await;
+        }
+        let result = match result {
+            Ok(Ok(result)) => result,
+            Ok(Err(failed)) => Err(failed.category()),
+            Err(_) => Err(STATE_UNAVAILABLE),
+        };
+        let lifeline = result.as_ref().ok().map(|folder| folder.lifeline());
+        let (result, lifeline) = match lifeline.transpose() {
+            Ok(lifeline) => (result, lifeline),
+            Err(error) => (Err(error.category()), None),
+        };
+        let _ = self.claimed.set(result);
+        let limited = limited.load(Ordering::SeqCst);
+        limited.then_some(Confined { lifeline })
     }
 
     /// Keeps the service running. Never returns: abort it, and then call `stop`.
@@ -403,6 +481,7 @@ impl Lan {
             given.recv().map_err(|_| gone())?
         };
         let (state, owner, system) = (self.state.clone(), self.owner, self.system);
+        let claimed = self.claimed.get().cloned();
         let (log, moved_with) = (self.log.clone(), Arc::clone(&self.moved_with));
         // The thread can stay behind if the disk hangs.
         let player = Arc::clone(player);
@@ -426,7 +505,8 @@ impl Lan {
                 }
                 listener()
             };
-            open(&state, owner, address, system.now, &player, listener, &log)
+            let folder = claimed.unwrap_or_else(|| unclaimed(&state, owner))?;
+            open(folder, address, system.now, &player, listener, &log)
         }));
         let mut patience = pin!(sleep(self.timing.patience));
         let (mut slow, mut given) = (false, false);
@@ -460,6 +540,7 @@ impl Lan {
             () = service.terminated() => SERVICE_ENDED,
             // The clock was changed after the certificate was made.
             () = service.certificate_unfit() => CLOCK_WRONG,
+            () = self.opened_again() => STATE_OPENED,
         };
         drop(service);
         let phase = std::mem::replace(&mut *self.lock(), Phase::Failed(category));
@@ -469,6 +550,17 @@ impl Lan {
             let _ = on_a_thread(move || running.shut_down(&log)).await;
         }
         category
+    }
+
+    /// Waits until somebody opens the closed state folder. Closing it again would
+    /// not undo that a helper may have been inside.
+    async fn opened_again(&self) {
+        let Some(Ok(folder)) = self.claimed.get() else {
+            return std::future::pending().await;
+        };
+        while folder.has_closed_mode() == Ok(true) {
+            sleep(self.timing.look_again).await;
+        }
     }
 
     /// Shows a failure, and logs it unless it is the same as before.
@@ -687,16 +779,19 @@ impl Lan {
         let listed = running.service.paired_controllers().map_err(refusal)?;
         let listed = listed.iter().find(|entry| entry.number == number);
         let revoke = |entry: &PairedController| {
-            let reopen = self.reopen();
+            let reopen = Self::reopen(running);
             running.service.revoke_grant_saved(entry.grant_id, reopen)
         };
         listed.map(revoke).transpose().map_err(refusal)
     }
 
     /// Opens the directory of the pairings again, to check a save.
-    fn reopen(&self) -> impl FnOnce() -> io::Result<OwnedFd> + Send + 'static {
-        let path = self.state.join("pairings");
-        move || open_directory(&path)
+    fn reopen(running: &Running) -> impl FnOnce() -> io::Result<OwnedFd> + Send + 'static {
+        let folder = Arc::clone(&running.folder);
+        move || {
+            let found = folder.find_pairings();
+            found.map_err(|error| io::Error::other(error.category()))
+        }
     }
 
     /// Up to 10 digits are a number, and anything else must be a grant ID.
@@ -713,7 +808,7 @@ impl Lan {
             Ok(id) => controller.grant_id == id,
             Err(number) => Some(controller.number) == number,
         });
-        let reopen = self.reopen();
+        let reopen = Self::reopen(running);
 
         let grant = listed.map(|controller| controller.grant_id).or(named.ok());
         if let Some(id) = grant {
@@ -783,18 +878,29 @@ fn health_names(health: &PairingHealth, paired: usize, stuck: bool) -> Vec<Strin
     .collect()
 }
 
+/// The player always claims the state folder first.
+#[cfg(not(test))]
+fn unclaimed(_: &Path, _: u32) -> Result<Arc<Folder>, &'static str> {
+    Err(UNAVAILABLE)
+}
+
+/// Most tests look inside, and start the service without a player around it.
+#[cfg(test)]
+fn unclaimed(state: &Path, owner: u32) -> Result<Arc<Folder>, &'static str> {
+    let folder = Folder::open(state, owner, Access::Open, || true);
+    folder.map(Arc::new).map_err(identity::Error::category)
+}
+
 /// Opens the key and the store, and starts the service. Blocks on the disk,
 /// without a limit.
 fn open(
-    state: &Path,
-    owner: u32,
+    folder: Arc<Folder>,
     address: SocketAddr,
     now: fn() -> Option<u64>,
     player: &PlayerLink,
     listener: impl FnOnce(Option<u32>) -> io::Result<TcpListener>,
     log: &Log,
 ) -> Result<Running, &'static str> {
-    let folder = Folder::open(state, owner).map_err(identity::Error::category)?;
     let now = now().ok_or(CLOCK_WRONG)?;
     let identity = folder
         .load(address.ip(), now)
@@ -819,7 +925,7 @@ fn open(
     .map_err(|error| start_category(&error))?;
     Ok(Running {
         service: Arc::new(service),
-        _folder: folder,
+        folder,
         origin,
     })
 }
@@ -834,14 +940,6 @@ fn start_category(error: &PairingStartError) -> &'static str {
             _ => UNAVAILABLE,
         },
     }
-}
-
-/// By its path, as the next start will find it.
-fn open_directory(path: &Path) -> io::Result<OwnedFd> {
-    let flags = OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW;
-    let mut options = OpenOptions::new();
-    options.read(true).custom_flags(flags.bits());
-    options.open(path).map(OwnedFd::from)
 }
 
 /// Whether this computer has the address now. Asks `/proc`, as the player may

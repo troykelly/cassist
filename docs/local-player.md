@@ -231,11 +231,32 @@ again, and IDs start at 1 again. Stop the player, rename the folder `pairings` i
 folder, and start the player. With the state folder from the example above:
 
 ```sh
+chmod 700 "$HOME/cassist-state"
 mv -T "$HOME/cassist-state/pairings" "$HOME/cassist-state/pairings-old"
 ```
 
 If `pairings-old` already exists, use another unused name. Change nothing else in the
 state folder. Its folder `identity` holds the player's key.
+
+The player closes its state folder (mode 0400) and leaves it so when it stops. Then not
+even your own programs can look inside. To change something in it, or to make a backup,
+stop the player and run `chmod 700` on the folder first. A backup of the closed folder is
+empty, so check that yours has the file `identity/key.der`. Never run `chmod` on it while
+the player runs: network control then ends until the next start. The player closes the
+folder again when it starts.
+
+If it cannot close the folder, network control stays off. This happens as root, on a disk
+without file modes, and on network drives. It also stays off if another program of yours,
+such as a terminal, is inside the folder. `status` says which it is. A version of the
+player from before this change refuses a closed folder with `identity_unsafe_directory`:
+run `chmod 700` before you go back to it.
+
+With network control on, `ffmpeg` runs with limits: it can read files and decode, but not
+write, use the network, start programs, or reach the player. If this system or its
+`ffmpeg` cannot run like that, network control stays off and says
+`lan_helpers_not_protected`. The music then plays without limits, and so it does whenever
+the player starts without `--state`. A damaged music file could then reach a key that is
+already there. `aplay` has no such limits yet.
 
 An older version of the player, for example after a rollback, accepts the pairings only
 at the address that was saved last. At any other one, its network control does not

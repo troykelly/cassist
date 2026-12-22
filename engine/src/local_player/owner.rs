@@ -692,6 +692,17 @@ To check, run: cassist-engine player status",
             "The system did not let the player protect its key in memory.",
             Check,
         ),
+        "lan_helpers_not_protected" => (
+            "\
+The player could not limit what ffmpeg may do. Without that, a damaged music
+file could reach the player's key.",
+            Restart(
+                "\
+Check that music plays. If it does, this system or its ffmpeg cannot run with
+these limits. Install the ffmpeg package of your distribution, if you use
+another one.",
+            ),
+        ),
         "lan_unavailable" => ("The cause is not known.", Check),
         "lan_listener_not_passed" => (
             "The player should get its port from systemd, but got none.",
@@ -722,9 +733,29 @@ The systemd socket needs exactly one ListenStream= with an address and a port.",
             "A file in the player's state folder is not private, or not a plain file.",
             Restart(PRIVATE),
         ),
-        "identity_in_use" | "pairing_store_in_use" => (
+        "pairing_store_in_use" => (
             "Another player uses the same state folder, or has not ended yet.",
             Retries("Stop the other player, if there is one."),
+        ),
+        "identity_in_use" => (
+            "Another player used the same state folder when this one started.",
+            Restart("Stop the other player, if there is one."),
+        ),
+        "state_directory_entered" => (
+            "Another program of yours is inside the player's state folder.",
+            Restart("Close it. It can be a terminal or a file manager that shows that folder."),
+        ),
+        "state_directory_opened" => (
+            "The player's state folder was opened while the player was running.",
+            Restart("Change nothing there while it runs. It closes the folder itself."),
+        ),
+        "state_directory_not_closed" => (
+            "The player could not close its state folder to other programs of yours.",
+            Restart(
+                "\
+Do not run the player as root. Put the folder on a disk of this computer with
+an ordinary Linux file system, such as ext4 or btrfs.",
+            ),
         ),
         "identity_key_missing" => (
             "The player's key is missing from its state folder.",
@@ -749,8 +780,9 @@ Usually, only a part of that folder was restored or replaced.",
    belong together. Then start the player, and check the list of pairings:
    devices that you removed since that backup may be paired again.
 2. Only if you cannot do that: every device must be paired again.
-   Stop the player. In the same folder, rename \"pairings\" to an unused name,
-   such as \"pairings-old\". Then start the player.",
+   Stop the player. Open the same folder with: chmod 700 FOLDER
+   In it, rename \"pairings\" to an unused name, such as \"pairings-old\".
+   Then start the player.",
             ),
         ),
         "identity_clock_wrong" => (
@@ -769,9 +801,9 @@ This is normal until this computer has set its clock after a start. The player
 tries again by itself. To check, run: cassist-engine player status
 If the date or time is wrong, correct it. Only if both are right and this
 message stays, the clock was far ahead before, and every device must be paired
-again: stop the player. In the folder that the option --state names, rename the
-folder \"pairings\" to an unused name, such as \"pairings-old\". Change nothing
-else there. Then start the player.",
+again: stop the player. Open the folder that the option --state names, with:
+chmod 700 FOLDER. In it, rename the folder \"pairings\" to an unused name, such
+as \"pairings-old\". Change nothing else there. Then start the player.",
             ),
         ),
         "identity_no_space" | "pairing_save_no_space" => (
@@ -797,7 +829,7 @@ mod tests {
     use super::*;
 
     /// All that can stop the network part.
-    const REASONS: [&str; 41] = [
+    const REASONS: [&str; 45] = [
         "lan_address_missing",
         "lan_port_in_use",
         "lan_listener_failed",
@@ -807,6 +839,7 @@ mod tests {
         "pairing_right_not_storable",
         "lan_service_ended",
         "lan_process_not_protected",
+        "lan_helpers_not_protected",
         "lan_unavailable",
         "lan_listener_not_passed",
         "lan_listener_invalid",
@@ -814,6 +847,9 @@ mod tests {
         "lan_port_refused",
         "state_directory_missing",
         "state_directory_refused",
+        "state_directory_not_closed",
+        "state_directory_entered",
+        "state_directory_opened",
         "identity_unsafe_directory",
         "identity_unsafe_file",
         "identity_in_use",

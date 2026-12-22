@@ -19,6 +19,7 @@ const QUICK: Timing = Timing {
     first_pause: Duration::from_millis(20),
     longest_pause: Duration::from_millis(100),
     patience: Duration::from_secs(20),
+    look_again: Duration::from_millis(20),
 };
 const IMPATIENT: Timing = Timing {
     patience: Duration::from_millis(100),
@@ -28,6 +29,8 @@ const IMPATIENT: Timing = Timing {
 /// The real clock, but the test program itself stays as it is.
 const FREE: System = System {
     protect: || Ok(()),
+    // The test program cannot start itself as a launcher.
+    can_confine: |_| true,
     ..SYSTEM
 };
 
@@ -642,7 +645,7 @@ fn turns_clients_away_while_the_owner_is_needed() {
 fn waits_for_an_earlier_player_without_calling_that_a_failure() {
     for (timing, shown) in [(QUICK, "starting"), (IMPATIENT, "failed")] {
         let home = Arc::new(Home::new());
-        let earlier = Folder::open(&home.scratch.0, home.owner).unwrap();
+        let earlier = unclaimed(&home.scratch.0, home.owner).unwrap();
         block_on(async {
             let lan = home.lan(home.passed(), timing);
             with_running(&lan, async {
@@ -662,6 +665,67 @@ fn waits_for_an_earlier_player_without_calling_that_a_failure() {
             shown == "failed"
         );
     }
+}
+
+/// As the player starts it. The service can start again without the folder being
+/// opened again.
+#[test]
+fn a_claimed_state_folder_stays_closed_while_the_service_runs() {
+    let home = Arc::new(Home::new());
+    let mode = || fs::metadata(&home.scratch.0).unwrap().permissions().mode() & 0o7777;
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        let confined = lan.claim("ffmpeg".into()).await.unwrap();
+        assert!(confined.lifeline.is_some());
+        assert_eq!(mode(), 0o400);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let pair = seen(&lan.pair(false));
+            assert!(pair["lan"]["pair"].is_object());
+            // Nothing is paired, but this saves and then looks at the folder.
+            let id = "A".repeat(22);
+            let removed = seen(&lan.unpair(&id).await);
+            assert_eq!(removed["lan"]["unpair"]["saved"], "saved");
+            assert_eq!(mode(), 0o400);
+            // Somebody opens it. Closing it again does not help any more.
+            fs::set_permissions(&home.scratch.0, Permissions::from_mode(0o700)).unwrap();
+            until_failed(&lan, STATE_OPENED).await;
+            fs::set_permissions(&home.scratch.0, Permissions::from_mode(0o400)).unwrap();
+            sleep(QUICK.longest_pause * 2).await;
+            assert_eq!(reason(&lan).as_deref(), Some(STATE_OPENED));
+        })
+        .await;
+        // Another one has to wait, and then gives up without opening it.
+        let second = home.lan(home.passed(), QUICK);
+        let held = lan.claimed.get().unwrap().clone().unwrap();
+        let limited = second.claim("ffmpeg".into()).await.unwrap();
+        assert!(limited.lifeline.is_none());
+        assert_eq!(
+            second.claimed.get().unwrap().as_ref().err(),
+            Some(&IDENTITY_IN_USE)
+        );
+        assert_eq!(mode(), 0o400);
+        drop(held);
+
+        // Without limits for the helpers, the folder is left alone.
+        let system = System {
+            can_confine: |_| false,
+            ..FREE
+        };
+        let log = Log::start(home.said.clone());
+        let state = home.scratch.0.clone();
+        let third = Lan::with(home.passed(), state, home.owner, QUICK, system, log);
+        assert!(third.claim("ffmpeg".into()).await.is_none());
+        let failed = third.claimed.get().unwrap().as_ref().err();
+        assert_eq!(failed, Some(&HELPERS_NOT_PROTECTED));
+        // The lock lasts as long as a helper holds the lifeline.
+        drop((lan, second));
+        let folder = || unclaimed(&home.scratch.0, home.owner).map(drop);
+        assert_eq!(folder(), Err(IDENTITY_IN_USE));
+        drop(confined);
+        assert_eq!(folder(), Ok(()));
+    });
+    fs::set_permissions(&home.scratch.0, Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]
