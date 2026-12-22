@@ -240,8 +240,9 @@ device cannot tell them apart, and a device that you remove from one stays paire
 other.
 
 Some messages ask you to begin a new list of pairings. Every device must then be paired
-again, and IDs start at 1 again. Stop the player, rename the folder `pairings` in its state
-folder, and start the player. With the state folder from the example above:
+again, and IDs start at 1 again. Stop the player itself, which `player stop` does not do:
+press Ctrl+C where `serve` runs, or stop its service. Rename the folder `pairings` in its
+state folder, and start the player. With the state folder from the example above:
 
 ```sh
 mv -T "$HOME/cassist-state/pairings" "$HOME/cassist-state/pairings-old"
@@ -274,7 +275,9 @@ https://192.168.1.20:8443
 Do this if you suspect that a music file has taken over `ffmpeg`, or that somebody has
 copied the state folder:
 
-1. Stop the player. Remove the suspicious file from your music.
+1. Stop the player itself: press Ctrl+C in the terminal where `serve` runs, or stop the
+   service that runs it. `cassist-engine player stop` only ends the music and is not
+   enough. Remove the suspicious file from your music.
 2. Rename the state folder and make a new, empty one. With the example above:
 
    ```sh
@@ -284,8 +287,9 @@ copied the state folder:
 
    If `cassist-state-old` already exists, use another unused name.
 3. Start the player. It makes a new key, and no device is paired.
-4. On each device, remove the player and pair it as a new one. This matters: until then,
-   the device still trusts the old key.
+4. On each device, remove the player first, then pair it as a new one. This matters:
+   until you remove it, the device still trusts the old key. In Home Assistant, check your
+   automations and dashboards afterwards.
 
 Never use the old folder again. These steps only replace the key and the pairings. They do
 not undo anything else that such a file did as your user. A program that it left behind
