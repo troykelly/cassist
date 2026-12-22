@@ -243,6 +243,14 @@ the compact fixed schema and the 64-target catalogue. No render objects,
 workers, or media allocations are added. These protocol limits do not include
 TLS record storage or kernel socket buffers.
 
+### Player controllers
+
+Internal, and not negotiated yet. The engine keeps opaque identifiers for each
+player controller in memory: at most 4,096 and 2 MiB of names for each of four
+controllers. They survive a reconnect, and end with a revocation, an expiry, a
+changed binding or this process. At a limit the longest unused goes first. A
+controller with a connection never loses its identifiers to another one.
+
 ## Opt-in provider reads (internal increment)
 
 `start_with_catalogs` can take a process-local `LibraryCatalog` of at most 16

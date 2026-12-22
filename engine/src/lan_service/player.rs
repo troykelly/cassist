@@ -1,0 +1,388 @@
+//! What the engine remembers about a player controller between connections: the
+//! opaque identifiers it gave out. They last for one run at most.
+//!
+//! Lock order: the authority, then this table. Nothing here locks anything
+//! else. No stored value is dropped while the table is locked, because a value
+//! may own something that is slow to release.
+
+use crate::lan::ControllerId;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    hash::Hash,
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+#[cfg(test)]
+pub(super) mod tests;
+
+const MAX_CONTROLLERS: usize = 4;
+const MAX_IDENTIFIERS: usize = 4096;
+const MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// Stands in for the player's own type, which comes later. Nothing can be
+/// stored until then.
+#[cfg(not(test))]
+#[derive(PartialEq, Eq, Hash)]
+pub(super) enum Entry {}
+#[cfg(not(test))]
+impl Stored for Entry {
+    fn memory(&self) -> Memory {
+        match *self {}
+    }
+}
+#[cfg(test)]
+pub(super) use tests::Item as Entry;
+
+/// The memory that a value keeps alive for as long as it is stored.
+#[derive(Clone, Copy)]
+pub(super) struct Memory {
+    /// Its own bytes, freed with this value.
+    pub(super) own: usize,
+    /// Memory that other values may share, such as the path of their folder.
+    pub(super) shared: Option<Shared>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Shared {
+    /// The same for two values exactly if they share this memory. Its address
+    /// will do, since a stored value keeps it alive.
+    pub(super) id: usize,
+    pub(super) bytes: usize,
+}
+
+/// Equal values mean the same place, and get the same identifier. Comparing,
+/// hashing and measuring happen under a lock, so they must not wait. The limit
+/// in bytes covers what `memory` reports, not the small fixed cost of an entry.
+pub(super) trait Stored: Eq + Hash {
+    fn memory(&self) -> Memory;
+}
+
+/// 128 random bits. It says nothing about the value.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
+pub(super) struct Identifier([u8; 16]);
+
+impl Identifier {
+    pub(super) fn wire(self) -> String {
+        URL_SAFE_NO_PAD.encode(self.0)
+    }
+
+    pub(super) fn parse(text: &str) -> Option<Self> {
+        let mut id = [0; 16];
+        (text.len() == 22 && URL_SAFE_NO_PAD.decode_slice(text, &mut id).ok() == Some(16))
+            .then_some(Self(id))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub(super) enum Refused {
+    /// These values alone exceed what one controller may keep.
+    TooLarge,
+    /// Every place belongs to a controller that is connected.
+    Full,
+    /// No randomness.
+    Unavailable,
+}
+
+/// Values that are no longer stored. Drop it only after every lock is released,
+/// also that of the authority.
+#[must_use]
+pub(super) struct Discarded<V> {
+    _values: Vec<Arc<V>>,
+    _set: Option<Set<V>>,
+}
+
+struct Slot<V> {
+    value: Arc<V>,
+    memory: Memory,
+    used: u64,
+}
+
+/// The identifiers of one controller, under one revision of its binding.
+struct Set<V> {
+    controller: ControllerId,
+    revision: u64,
+    used: u64,
+    slots: HashMap<Identifier, Slot<V>>,
+    names: HashMap<Arc<V>, Identifier>,
+    /// Oldest first.
+    order: BTreeMap<u64, Identifier>,
+    /// How many values use each shared memory, and its size.
+    shared: HashMap<usize, (usize, usize)>,
+    bytes: usize,
+}
+
+struct Table<V> {
+    sets: Vec<Set<V>>,
+    connected: Vec<ControllerId>,
+    clock: u64,
+    /// Removed under the authority lock, and dropped by `sweep`.
+    removed: Vec<Set<V>>,
+}
+
+pub(super) struct Identifiers<V>(Mutex<Table<V>>);
+
+impl<V> Default for Identifiers<V> {
+    fn default() -> Self {
+        Self(Mutex::new(Table {
+            sets: Vec::new(),
+            connected: Vec::new(),
+            clock: 0,
+            removed: Vec::new(),
+        }))
+    }
+}
+
+impl<V: Stored> Set<V> {
+    fn new(controller: ControllerId, revision: u64) -> Self {
+        Self {
+            controller,
+            revision,
+            used: 0,
+            slots: HashMap::new(),
+            names: HashMap::new(),
+            order: BTreeMap::new(),
+            shared: HashMap::new(),
+            bytes: 0,
+        }
+    }
+
+    fn count(&mut self, memory: Memory) {
+        self.bytes += memory.own;
+        if let Some(Shared { id, bytes }) = memory.shared {
+            let (users, _) = self.shared.entry(id).or_insert((0, bytes));
+            if *users == 0 {
+                self.bytes += bytes;
+            }
+            *users += 1;
+        }
+    }
+
+    fn uncount(&mut self, memory: Memory) {
+        self.bytes -= memory.own;
+        if let Some(Shared { id, .. }) = memory.shared {
+            if let Some((users, bytes)) = self.shared.get_mut(&id) {
+                *users -= 1;
+                if *users == 0 {
+                    self.bytes -= *bytes;
+                    self.shared.remove(&id);
+                }
+            }
+        }
+    }
+
+    /// Stores a value as the newest. One that is equal to it is replaced and
+    /// keeps its identifier, so that the values of one list share their memory.
+    fn put(
+        &mut self,
+        (value, memory): (Arc<V>, Memory),
+        fresh: Identifier,
+        now: u64,
+        discarded: &mut Vec<Arc<V>>,
+    ) -> Identifier {
+        let id = self.names.remove::<V>(&value).unwrap_or(fresh);
+        self.names.insert(Arc::clone(&value), id);
+        self.order.insert(now, id);
+        self.count(memory);
+        let slot = Slot {
+            value,
+            memory,
+            used: now,
+        };
+        if let Some(old) = self.slots.insert(id, slot) {
+            self.order.remove(&old.used);
+            self.uncount(old.memory);
+            discarded.push(old.value);
+        }
+        id
+    }
+
+    fn trim(&mut self, discarded: &mut Vec<Arc<V>>) {
+        while self.slots.len() > MAX_IDENTIFIERS || self.bytes > MAX_BYTES {
+            let Some((_, id)) = self.order.pop_first() else {
+                return;
+            };
+            if let Some(old) = self.slots.remove(&id) {
+                self.names.remove::<V>(&old.value);
+                self.uncount(old.memory);
+                discarded.push(old.value);
+            }
+        }
+    }
+}
+
+/// Whether one controller could keep all of these at once.
+fn fit<V>(values: &[(Arc<V>, Memory)]) -> bool {
+    let mut seen = HashSet::new();
+    let bytes = values.iter().fold(0usize, |sum, (_, memory)| {
+        let shared = memory
+            .shared
+            .filter(|shared| seen.insert(shared.id))
+            .map_or(0, |shared| shared.bytes);
+        sum.saturating_add(memory.own).saturating_add(shared)
+    });
+    values.len() <= MAX_IDENTIFIERS && bytes <= MAX_BYTES
+}
+
+fn draw(count: usize) -> Option<Vec<Identifier>> {
+    let mut random = vec![[0; 16]; count];
+    getrandom::fill(random.as_flattened_mut()).ok()?;
+    Some(random.into_iter().map(Identifier).collect())
+}
+
+impl<V: Stored> Identifiers<V> {
+    fn lock(&self) -> MutexGuard<'_, Table<V>> {
+        self.0.lock().unwrap_or_else(|poison| {
+            // A half-made change may not be trusted. Clients browse again.
+            let mut table = poison.into_inner();
+            let sets = std::mem::take(&mut table.sets);
+            table.removed.extend(sets);
+            self.0.clear_poison();
+            table
+        })
+    }
+
+    /// While connected, a controller does not lose its identifiers to another.
+    pub(super) fn connect(&self, controller: ControllerId) {
+        self.lock().connected.push(controller);
+    }
+
+    pub(super) fn disconnect(&self, controller: ControllerId) {
+        let mut table = self.lock();
+        if let Some(at) = table.connected.iter().position(|id| *id == controller) {
+            table.connected.swap_remove(at);
+        }
+    }
+
+    /// Gives each value its identifier, in the same order. Call it under the
+    /// authority lock, right after checking the right, so that no identifier is
+    /// issued after a revocation. Then release that lock before dropping the
+    /// second result, whether or not the call was refused. A refusal changes
+    /// nothing.
+    pub(super) fn issue(
+        &self,
+        controller: ControllerId,
+        revision: u64,
+        values: Vec<V>,
+    ) -> (Result<Vec<Identifier>, Refused>, Discarded<V>) {
+        let values: Vec<_> = values
+            .into_iter()
+            .map(|value| {
+                let memory = value.memory();
+                (Arc::new(value), memory)
+            })
+            .collect();
+        let refuse = |reason, values: Vec<(Arc<V>, Memory)>| {
+            let discarded = Discarded {
+                _values: values.into_iter().map(|(value, _)| value).collect(),
+                _set: None,
+            };
+            (Err(reason), discarded)
+        };
+        if !fit(&values) {
+            return refuse(Refused::TooLarge, values);
+        }
+        let Some(drawn) = draw(values.len()) else {
+            return refuse(Refused::Unavailable, values);
+        };
+
+        let mut guard = self.lock();
+        let table = &mut *guard;
+        let known = table
+            .sets
+            .iter()
+            .position(|set| set.controller == controller);
+        let current = known.filter(|&at| table.sets[at].revision == revision);
+        if current.is_some_and(|at| {
+            let slots = &table.sets[at].slots;
+            drawn.iter().any(|id| slots.contains_key(id))
+        }) {
+            // Never in practice. It must not replace what another one means.
+            return refuse(Refused::Unavailable, values);
+        }
+        let mut replaced = None;
+        let at = match current {
+            Some(at) => at,
+            None => {
+                // An older binding of the same controller ends here.
+                let leaving = match known {
+                    None if table.sets.len() == MAX_CONTROLLERS => {
+                        let connected = &table.connected;
+                        let idle = table
+                            .sets
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, set)| !connected.contains(&set.controller))
+                            .min_by_key(|(_, set)| set.used);
+                        match idle {
+                            Some((at, _)) => Some(at),
+                            None => return refuse(Refused::Full, values),
+                        }
+                    }
+                    known => known,
+                };
+                replaced = leaving.map(|at| table.sets.swap_remove(at));
+                table.sets.push(Set::new(controller, revision));
+                table.sets.len() - 1
+            }
+        };
+        let set = &mut table.sets[at];
+        let mut discarded = Vec::new();
+        let mut identifiers = Vec::with_capacity(values.len());
+        for (value, fresh) in values.into_iter().zip(drawn) {
+            table.clock += 1;
+            identifiers.push(set.put(value, fresh, table.clock, &mut discarded));
+        }
+        set.used = table.clock;
+        // These values fit, so only older ones have to go.
+        set.trim(&mut discarded);
+        drop(guard);
+        let discarded = Discarded {
+            _values: discarded,
+            _set: replaced,
+        };
+        (Ok(identifiers), discarded)
+    }
+
+    /// What the identifier stands for, if this controller has it. Release every
+    /// lock before dropping the result, as it may be the last one.
+    pub(super) fn resolve(
+        &self,
+        controller: ControllerId,
+        revision: u64,
+        id: Identifier,
+    ) -> Option<Arc<V>> {
+        let mut guard = self.lock();
+        let table = &mut *guard;
+        let set = table
+            .sets
+            .iter_mut()
+            .find(|set| set.controller == controller && set.revision == revision)?;
+        let slot = set.slots.get_mut(&id)?;
+        table.clock += 1;
+        set.order.remove(&slot.used);
+        set.order.insert(table.clock, id);
+        slot.used = table.clock;
+        set.used = table.clock;
+        Some(Arc::clone(&slot.value))
+    }
+
+    /// Forgets every controller whose binding ended. The authority may be
+    /// locked. Call `sweep` once it no longer is, which frees the memory.
+    pub(super) fn retain(&self, mut live: impl FnMut(ControllerId, u64) -> bool) {
+        let mut guard = self.lock();
+        let table = &mut *guard;
+        let ended = table
+            .sets
+            .extract_if(.., |set| !live(set.controller, set.revision));
+        table.removed.extend(ended);
+    }
+
+    /// Never call this with the authority locked.
+    pub(super) fn sweep(&self) {
+        let removed = std::mem::take(&mut self.lock().removed);
+        drop(removed);
+    }
+}

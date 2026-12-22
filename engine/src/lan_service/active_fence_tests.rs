@@ -163,7 +163,11 @@ fn acl() -> AccessList {
 }
 
 pub(super) fn pair(service: &LocalService, nonce: u8) -> (GrantId, PairingReceipt) {
-    let grant = service.issue_grant(Permission::Control, acl()).unwrap();
+    pair_with(service, nonce, acl())
+}
+
+fn pair_with(service: &LocalService, nonce: u8, acl: AccessList) -> (GrantId, PairingReceipt) {
+    let grant = service.issue_grant(Permission::Control, acl).unwrap();
     let json: serde_json::Value = serde_json::from_slice(&grant.envelope).unwrap();
     let secret = Secret::parse(json["grant"].as_str().unwrap()).unwrap();
     let nonce = Secret::parse(&URL_SAFE_NO_PAD.encode([nonce; 32])).unwrap();
@@ -448,4 +452,139 @@ fn invalid_authority_scope_closes_outputs_and_cannot_reopen() {
             now.monotonic + Duration::from_secs(2)
         )
         .is_err());
+}
+
+/// The revision of a binding that was never replaced.
+const FIRST: u64 = 0;
+
+/// One player controller with one identifier. The count goes up
+/// when the stored value is dropped, which needs the authority to be unlocked.
+struct PlayerFixture {
+    service: LocalService,
+    pair: PairingReceipt,
+    id: player::Identifier,
+    dropped: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl PlayerFixture {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let service = service();
+        let (_, pair) = pair_with(&service, 51, AccessList::for_local_player());
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&dropped);
+        let state = Arc::downgrade(&service.state);
+        let on_drop = move || {
+            let Some(state) = state.upgrade() else {
+                return;
+            };
+            // The worker may hold it for a moment, but this thread must not.
+            let limit = std::time::Instant::now() + Duration::from_secs(10);
+            while state.authority.try_lock().is_err() {
+                assert!(std::time::Instant::now() < limit, "authority is locked");
+                thread::sleep(Duration::from_millis(1));
+            }
+            count.fetch_add(1, Ordering::Relaxed);
+        };
+        let item = player::Entry::new("synthetic", Some(Box::new(on_drop)));
+        let authority = service.state.authority().unwrap();
+        let (issued, discarded) =
+            service
+                .state
+                .app
+                .identifiers()
+                .issue(pair.controller_id, FIRST, vec![item]);
+        assert!(authority.has_binding(pair.controller_id, FIRST));
+        drop(authority);
+        drop(discarded);
+        Self {
+            id: issued.unwrap()[0],
+            service,
+            pair,
+            dropped,
+        }
+    }
+
+    fn socket(&self) -> ws::Admission<'_> {
+        let bearer = Secret::parse(self.pair.access_token.expose()).unwrap();
+        ws::Admission::new(&self.service.state, bearer, false, false, false).unwrap()
+    }
+
+    fn known(&self) -> bool {
+        let identifiers = self.service.state.app.identifiers();
+        identifiers
+            .resolve(self.pair.controller_id, FIRST, self.id)
+            .is_some()
+    }
+
+    fn drops(&self) -> usize {
+        self.dropped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The worker's own sweep may have taken the value, and still be at it.
+    fn wait_for_drop(&self) {
+        let limit = std::time::Instant::now() + Duration::from_secs(20);
+        while self.drops() == 0 {
+            assert!(std::time::Instant::now() < limit, "never dropped");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(self.drops(), 1);
+    }
+}
+
+#[test]
+fn player_identifiers_survive_a_reconnect_and_end_with_a_revocation() {
+    let fixture = PlayerFixture::new();
+    drop(fixture.socket());
+    assert!(fixture.known());
+    let again = fixture.socket();
+    assert!(fixture.known());
+
+    // Another controller's revocation changes nothing.
+    let (_, other) = pair(&fixture.service, 52);
+    let revoke = |id| fixture.service.revoke_controller(id).unwrap();
+    assert!(revoke(other.controller_id));
+    assert!(fixture.known() && !again.is_invalidated());
+    assert_eq!(fixture.drops(), 0);
+
+    assert!(revoke(fixture.pair.controller_id));
+    assert!(again.is_invalidated());
+    assert!(!fixture.known());
+    fixture.wait_for_drop();
+}
+
+#[test]
+fn player_identifiers_end_when_the_binding_changes() {
+    let fixture = PlayerFixture::new();
+    fixture
+        .service
+        .replace_binding(
+            fixture.pair.controller_id,
+            Permission::Read,
+            AccessList::for_local_player(),
+        )
+        .unwrap();
+    assert!(!fixture.known());
+    fixture.wait_for_drop();
+}
+
+#[test]
+fn player_identifiers_end_when_the_controller_expires() {
+    let fixture = PlayerFixture::new();
+    let state = &fixture.service.state;
+    let mut authority = state.authority().unwrap();
+    let now = ClockSample::now().unwrap();
+    let expired = ClockSample {
+        unix_seconds: fixture.pair.expires_at_unix_seconds,
+        ..now
+    };
+    assert!(fixture.known());
+    state.maintain_locked(&mut authority, false, Ok(expired));
+    // Forgotten at once, but not dropped under the lock.
+    assert!(!fixture.known());
+    assert_eq!(fixture.drops(), 0);
+    drop(authority);
+    state.app.identifiers().sweep();
+    fixture.wait_for_drop();
 }

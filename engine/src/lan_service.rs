@@ -10,6 +10,8 @@ mod identity;
 mod library;
 #[cfg(target_os = "linux")]
 mod pairing;
+#[cfg_attr(not(test), allow(dead_code))] // Until the player can be browsed.
+mod player;
 mod sessions;
 mod ws;
 mod ws_library;
@@ -228,7 +230,11 @@ impl State {
             .authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.maintain_locked(&mut authority, output_alarm, ClockSample::now())
+        let refresh = self.maintain_locked(&mut authority, output_alarm, ClockSample::now());
+        drop(authority);
+        // Also frees what a stored revocation has removed since the last time.
+        self.app.identifiers().sweep();
+        refresh
     }
 
     fn maintain_locked(
@@ -553,6 +559,8 @@ impl LocalService {
         self.state
             .app
             .invalidate(|id, revision| !authority.has_binding(id, revision));
+        drop(authority);
+        self.state.app.identifiers().sweep();
         Ok(revoked)
     }
 
@@ -564,6 +572,8 @@ impl LocalService {
         self.state
             .app
             .invalidate(|id, revision| !authority.has_binding(id, revision));
+        drop(authority);
+        self.state.app.identifiers().sweep();
         Ok(revoked)
     }
 
@@ -584,6 +594,8 @@ impl LocalService {
         self.state
             .app
             .invalidate(|id, revision| !authority.has_binding(id, revision));
+        drop(authority);
+        self.state.app.identifiers().sweep();
         result
     }
 

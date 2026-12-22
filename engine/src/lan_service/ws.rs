@@ -2,6 +2,7 @@
 use super::{
     http::{self, Problem},
     library::{self, Browse, LibraryReply, Locator},
+    player::{Entry as PlayerEntry, Identifiers},
     sessions::watch::{self, ReleaseFence, Subscription, WatchScope},
     ws_library, State,
 };
@@ -229,6 +230,7 @@ impl Handshake {
 #[derive(Default)]
 pub(super) struct Registry(
     Mutex<[Option<Entry>; MAX_SOCKETS]>,
+    Identifiers<PlayerEntry>,
     #[cfg(test)] std::sync::atomic::AtomicUsize,
 );
 struct Entry {
@@ -244,15 +246,24 @@ struct Revocation {
 impl Registry {
     #[cfg(test)]
     pub(super) fn invalidation_passes(&self) -> usize {
-        self.1.load(Ordering::Relaxed)
+        self.2.load(Ordering::Relaxed)
     }
 
+    /// The identifiers of player controllers. They outlive a connection, but
+    /// not the binding.
+    pub(super) fn identifiers(&self) -> &Identifiers<PlayerEntry> {
+        &self.1
+    }
+
+    /// Closes the affected sockets and forgets the affected identifiers. Call
+    /// `identifiers().sweep()` once the authority is no longer locked.
     pub(super) fn invalidate(&self, mut affected: impl FnMut(ControllerId, u64) -> bool) -> bool {
+        self.1.retain(|id, revision| !affected(id, revision));
         let Ok(entries) = self.0.lock() else {
             return false;
         };
         #[cfg(test)]
-        self.1.fetch_add(1, Ordering::Relaxed);
+        self.2.fetch_add(1, Ordering::Relaxed);
         for entry in entries
             .iter()
             .flatten()
@@ -329,6 +340,9 @@ impl<'a> Admission<'a> {
             revision,
             wake: wake.clone(),
         });
+        if only_player {
+            state.app.identifiers().connect(controller);
+        }
         Ok(Self {
             registry: &state.app,
             slot,
@@ -569,6 +583,9 @@ impl Drop for Admission<'_> {
     fn drop(&mut self) {
         if let Ok(mut entries) = self.registry.0.lock() {
             entries[self.slot] = None;
+        }
+        if self.only_player {
+            self.registry.identifiers().disconnect(self.controller);
         }
     }
 }
