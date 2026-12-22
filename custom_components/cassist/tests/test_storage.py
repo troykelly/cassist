@@ -892,13 +892,10 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(write.call_count, 1)
         self.assertNotIn(TOKEN, self.path.read_text(encoding="utf-8"))
         await self.orphan()  # more of them, before the owner knows of the first
-        self.assertEqual((await self.file.recover()).orphaned, [note])
-        self.assertEqual(self.disk()["pairings"], {})
-        await self.file.told(note)
-        await self.orphan()
         (other,) = (await self.file.recover()).orphaned
         self.assertNotEqual(other, note)
-        await self.file.told(note)
+        self.assertEqual(self.disk()["pairings"], {})
+        await self.file.told(note)  # late, for the first one: that ends nothing
         self.assertEqual((await self.restarted().recover()).orphaned, [other])
         await self.file.told(other)
         self.assertEqual(await self.restarted().recover(), storage.Recovery([], None))

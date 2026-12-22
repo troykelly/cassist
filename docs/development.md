@@ -210,7 +210,10 @@ the running main process, not only from the check at the start. The test covers:
 - a TCP listener that systemd passes to the service, and a start without one;
 - stopping, crashing, and a start that must fail because a protection is missing.
 
-It needs no secrets and refuses to run anywhere else.
+It needs no secrets and refuses to run anywhere else. Before the test, the job installs
+`ffmpeg` and `aplay` from Ubuntu's own packages. It fails if that fails. The service starts
+both, and `ffmpeg` must not reach the network. No sound is played. The run page names
+the sound variant that was tested: `pulse` if the runner has no sound card.
 
 Ubuntu 24.04 and later limit user namespaces through AppArmor, and the player's
 service needs one. So the first step runs the installer's own check on the unchanged

@@ -638,9 +638,10 @@ class LeftoverTest(RuntimeCase):
         await issues.recover(self.hass)
         self.assertEqual(self.issues(), {"pairings_unreadable"})
         self.assertTrue(path.exists())  # a new, usable one
-        # A later failure is about the new file and stays.
+        # A later failure is about a key in the new file and stays.
+        later = await self.add_entry()
         with self.assertLogs("custom_components.cassist", "WARNING"):
-            issues.set_not_deleted(self.hass, self.entry, True)
+            issues.set_not_deleted(self.hass, later, True)
         self.hass.data.pop(issues._RECOVERY)
         await issues.recover(self.hass)
         self.assertEqual(self.issues(), {"pairings_unreadable", "pairing_not_deleted"})
@@ -734,6 +735,32 @@ class LeftoverTest(RuntimeCase):
         self.assertNotEqual(newer.issue_id, older.issue_id)
         self.assertIsNone(newer.dismissed_version)  # ignoring the old one does not hide it
 
+    async def test_keys_deleted_right_after_done_have_a_message_of_their_own(self):
+        await self.orphan()
+        await issues.recover(self.hass)
+        issue, = ir.async_get(self.hass).issues.values()
+        ir.async_delete_issue(self.hass, DOMAIN, issue.issue_id)  # Done in Core's own window
+        await self.orphan()
+        await issues.recover(self.hass)
+        self.assertEqual(self.issues(), {"pairing_orphaned"})
+        while any("orphaned" in self.names[job] for job in self.later):
+            await self.told_orphaned()
+        self.assertEqual(self.issues(), {"pairing_orphaned"})
+        self.assertEqual(len((await self.pairings.recover()).orphaned), 1)  # not on disk yet
+
+    async def test_ignoring_a_repair_does_not_hide_the_next_clean_up(self):
+        await self.orphan()
+        await issues.recover(self.hass)
+        older, = ir.async_get(self.hass).issues.values()
+        ir.async_ignore_issue(self.hass, DOMAIN, older.issue_id, True)
+        await self.registry_saved()
+        await self.restarted_file()  # before the note was ended
+        await self.orphan()
+        await issues.recover(self.hass)
+        newer, = ir.async_get(self.hass).issues.values()
+        self.assertEqual(newer.translation_key, "pairing_orphaned")
+        self.assertIsNone(newer.dismissed_version)
+
     async def test_a_deletion_without_proof_says_nothing(self):
         await self.orphan()
         with patch.object(self.pairings, "_save", side_effect=StorageFailed), self.assertRaises(StorageFailed):
@@ -794,6 +821,36 @@ class LeftoverTest(RuntimeCase):
         await self.registry_saved()
         await issues.recover(self.hass)
         self.assertEqual(self.issues(), {"pairing_orphaned"})
+
+    async def test_a_key_of_an_unfinished_pairing_takes_its_old_message_along(self):
+        await self.live()
+        await self.unload(self.entry)
+        with (
+            patch.object(self.pairings, "remove", side_effect=StorageFailed),
+            self.assertLogs("custom_components.cassist", "WARNING"),
+        ):
+            await self.remove()
+        attempt = await self.pairings.begin_attempt(None)
+
+        def bind(data):  # as if the minute after the pairing were not over
+            data["attempts"][attempt]["handle"] = self.entry.data["pairing"]
+            return True
+
+        await self.pairings._change(bind)
+        await self.registry_saved()
+        await self.restarted_file()
+        self.core_file()
+        await issues.recover(self.hass)
+        await issues.raise_leftovers(self.hass)
+        self.assertFalse(await self.pairings.has(self.entry.data["pairing"]))
+        self.assertEqual(self.issues(), {"pairing_uncertain"})
+
+    async def test_other_repairs_stay(self):
+        await self.attempt()
+        await issues.raise_leftovers(self.hass)
+        await self.orphan()
+        await issues.recover(self.hass)
+        self.assertEqual(self.issues(), {"pairing_uncertain", "pairing_orphaned"})
 
     async def test_the_window_cleans_up_and_pairs_as_usual(self):
         self.time.wall = time.time()  # the fake engine dates its approvals by the real clock
