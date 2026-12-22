@@ -71,7 +71,7 @@ OUTCOMES = {
         'pairing_save_invalid', 'pairing_save_no_space', 'pairing_save_too_large', 'pairing_save_unknown',
         'clock_behind', 'clock_not_set', 'restart_needed', 'save_failed', 'storage_full',
         'storage_slow', 'unsaved_removal', 'owner_not_confirmed', 'state_directory_not_closed', 'lan_helpers_not_protected',
-        'state_directory_entered', 'state_directory_opened',
+        'state_directory_entered', 'state_directory_opened', 'state_directory_not_ready',
         'address_changed', 'identity_key_created', 'lan_service_failed', 'pairing_directory_in_use', 'pairing_save_unconfirmed',
         ), NEVER),
 }

@@ -702,7 +702,7 @@ fn a_claimed_state_folder_stays_closed_while_the_service_runs() {
         assert!(limited.lifeline.is_none());
         assert_eq!(
             second.claimed.get().unwrap().as_ref().err(),
-            Some(&IDENTITY_IN_USE)
+            Some(&STATE_NOT_READY)
         );
         assert_eq!(mode(), 0o400);
         drop(held);

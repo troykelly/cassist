@@ -116,6 +116,11 @@ fn carry_out(
     args: impl Iterator<Item = OsString>,
 ) -> Result<Zeroizing<String>, String> {
     let request = command.request(args)?;
+    // This process will hold the code, and a helper of the player could read the
+    // memory of another program of this user.
+    if matches!(request, Request::Pair { .. }) && nix::sys::prctl::set_dumpable(false).is_err() {
+        return Err(refused(command, "internal"));
+    }
     // The answer to `unpair` has only the ID. This tells which one it was. If it
     // fails, the removal must still be tried.
     let before = match &request {
@@ -733,13 +738,17 @@ The systemd socket needs exactly one ListenStream= with an address and a port.",
             "A file in the player's state folder is not private, or not a plain file.",
             Restart(PRIVATE),
         ),
-        "pairing_store_in_use" => (
+        "identity_in_use" | "pairing_store_in_use" => (
             "Another player uses the same state folder, or has not ended yet.",
             Retries("Stop the other player, if there is one."),
         ),
-        "identity_in_use" => (
-            "Another player used the same state folder when this one started.",
-            Restart("Stop the other player, if there is one."),
+        "state_directory_not_ready" => (
+            "The player's state folder was not ready when the player started.",
+            Restart(
+                "\
+Stop any other player that uses it. If there is none, check the disk with that
+folder.",
+            ),
         ),
         "state_directory_entered" => (
             "Another program of yours is inside the player's state folder.",
@@ -829,7 +838,7 @@ mod tests {
     use super::*;
 
     /// All that can stop the network part.
-    const REASONS: [&str; 45] = [
+    const REASONS: [&str; 46] = [
         "lan_address_missing",
         "lan_port_in_use",
         "lan_listener_failed",
@@ -848,6 +857,7 @@ mod tests {
         "state_directory_missing",
         "state_directory_refused",
         "state_directory_not_closed",
+        "state_directory_not_ready",
         "state_directory_entered",
         "state_directory_opened",
         "identity_unsafe_directory",

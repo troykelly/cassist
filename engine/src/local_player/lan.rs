@@ -61,8 +61,9 @@ const CLOCK_WRONG: &str = "identity_clock_wrong";
 const CLOCK_AHEAD: &str = "pairing_clock_ahead";
 const STORED_CLOCK_AHEAD: &str = "pairing_stored_clock_ahead";
 const UNAVAILABLE: &str = "lan_unavailable";
-/// The state folder did not answer before the player had to start.
-const STATE_UNAVAILABLE: &str = "identity_unavailable";
+/// It was in use, or its disk was slow, when the player had to start. Lasts until
+/// the next start.
+const STATE_NOT_READY: &str = "state_directory_not_ready";
 const STATE_OPENED: &str = "state_directory_opened";
 /// How long the player waits for the state folder at its start, and again if that
 /// is just being opened then.
@@ -392,6 +393,7 @@ impl Lan {
                     Err(identity::Error::InUse) if own.load(Ordering::SeqCst) == WAITING => {
                         std::thread::sleep(CLAIM_PAUSE);
                     }
+                    Err(identity::Error::InUse) => return Err(STATE_NOT_READY),
                     Ok(folder) => return Ok(Arc::new(folder)),
                     Err(error) => return Err(error.category()),
                 }
@@ -405,8 +407,9 @@ impl Lan {
         }
         let result = match result {
             Ok(Ok(result)) => result,
-            Ok(Err(failed)) => Err(failed.category()),
-            Err(_) => Err(STATE_UNAVAILABLE),
+            Ok(Err(NoAnswer::Panicked)) => Err(UNAVAILABLE),
+            // Also without a thread to spare. There is no second attempt.
+            Ok(Err(NoAnswer::NotStarted)) | Err(_) => Err(STATE_NOT_READY),
         };
         let lifeline = result.as_ref().ok().map(|folder| folder.lifeline());
         let (result, lifeline) = match lifeline.transpose() {
