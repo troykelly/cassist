@@ -1,0 +1,285 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Pair with a Cassist player",
+        "description": "On the computer that plays the music, run `{pair_command}`. It shows an address and a code. The code works once, for 5 minutes.\n\nPeople who use this Home Assistant will see the names of folders and files in the player's library.",
+        "data": {
+          "address": "Address",
+          "code": "One-time code"
+        },
+        "data_description": {
+          "address": "Copy it from the player, for example {example_address}.",
+          "code": "Copy the whole code. It is long because it also proves that this is your player."
+        },
+        "submit": "Pair"
+      },
+      "connect": {
+        "title": "Paired, but not connected",
+        "description": "Pairing worked, but Home Assistant could not open the player. Check that it is running, then select **Try again**.",
+        "submit": "Try again"
+      },
+      "reauth_expired": {
+        "title": "Approval has ended",
+        "description": "The approval for {name} ended on {date}. To use the player again, run `{pair_command}` on it and enter the new code here.",
+        "data": {
+          "address": "[%key:component::cassist::config::step::user::data::address%]",
+          "code": "[%key:component::cassist::config::step::user::data::code%]"
+        },
+        "data_description": {
+          "address": "[%key:component::cassist::config::step::user::data_description::address%]",
+          "code": "[%key:component::cassist::config::step::user::data_description::code%]"
+        },
+        "submit": "Pair again"
+      },
+      "reauth_removed": {
+        "title": "Access was removed",
+        "description": "{name} no longer accepts this Home Assistant. Someone removed its access, or the player was reset. To use the player again, run `{pair_command}` on it and enter the new code here.",
+        "data": {
+          "address": "[%key:component::cassist::config::step::user::data::address%]",
+          "code": "[%key:component::cassist::config::step::user::data::code%]"
+        },
+        "data_description": {
+          "address": "[%key:component::cassist::config::step::user::data_description::address%]",
+          "code": "[%key:component::cassist::config::step::user::data_description::code%]"
+        },
+        "submit": "[%key:component::cassist::config::step::reauth_expired::submit%]"
+      },
+      "reconfigure": {
+        "title": "Pair again",
+        "description": "Pair {name} again to renew its approval or to change its address. Run `{pair_command}` on the player and enter the new code here.",
+        "data": {
+          "address": "[%key:component::cassist::config::step::user::data::address%]",
+          "code": "[%key:component::cassist::config::step::user::data::code%]"
+        },
+        "data_description": {
+          "address": "[%key:component::cassist::config::step::user::data_description::address%]",
+          "code": "[%key:component::cassist::config::step::user::data_description::code%]"
+        },
+        "submit": "[%key:component::cassist::config::step::reauth_expired::submit%]"
+      }
+    },
+    "progress": {
+      "pairing": "Checking the player, then pairing. Keep this window open."
+    },
+    "error": {
+      "invalid_address": "This address is not valid. Copy it from the player.",
+      "invalid_code": "This code is not complete. Copy all of it and paste it again.",
+      "code_refused": "The player did not accept this code. It is wrong, too old or already used. Get a new code on the player.",
+      "cannot_reach": "No answer from this address. Check that the player is running and on your network. The code was not used, so you can paste it again.",
+      "not_confirmed": "Could not confirm that this is your player, so nothing was sent to it. Check the address, and the date and time on both devices.",
+      "other_player": "This code is from a different player. If you set up the player again from the start, remove it from Home Assistant and add it as new.",
+      "still_closed": "The player still does not answer."
+    },
+    "abort": {
+      "already_configured": "This player is already set up as {name}. The code was not used. To pair it again, open it in Home Assistant and select **Reconfigure**.",
+      "pairing_uncertain": "The player's answer was lost, so pairing may have worked or not.\n\n1. On the player, remove the pairing made at about {time}, if there is one.\n2. Get a new code on the player.\n3. Start pairing again.",
+      "no_player": "Pairing worked, but the code gives no access to a music player. On the player, remove this pairing. Then run `{pair_command}` and start again.",
+      "update_needed": "Pairing worked, but the player is too old to use with Home Assistant. Update Cassist on the player, then pair again.",
+      "reauth_successful": "Paired again. The new approval ends on {date}.",
+      "reconfigure_successful": "[%key:component::cassist::config::abort::reauth_successful%]"
+    },
+    "create_entry": {
+      "default": "Paired. The approval ends on {date}. Home Assistant reminds you 7 days before."
+    }
+  },
+  "issues": {
+    "approval_ending": {
+      "title": "Approval for {name} ends on {date}",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Approval ends soon",
+            "description": "The approval for {name} ends on {date}. After that, Home Assistant cannot show or control the player. Music that is playing does not stop.\n\nTo renew the approval, pair again with a new code.",
+            "submit": "Pair again"
+          }
+        },
+        "abort": {
+          "pair_again": "Enter the new code in the next window."
+        }
+      }
+    },
+    "not_confirmed": {
+      "title": "Could not confirm {name}",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Is this your player?",
+            "description": "Something at the address of {name} did not prove that it is your player. Home Assistant sent nothing to it and stopped connecting.\n\nCheck that no other device uses this address, and that the date and time are right on both devices. Then select **Try again**.\n\nIf you set up the player again from the start, remove it from Home Assistant and add it as new.",
+            "submit": "Try again"
+          }
+        }
+      }
+    },
+    "pairing_uncertain": {
+      "title": "A Cassist pairing may be left on the player",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Check for a leftover pairing",
+            "description": "Pairing stopped before Home Assistant got an answer. On the player, remove the pairing made at about {time}, if there is one. Then select **Done**. To set up the player, start again with a new code.",
+            "submit": "Done"
+          }
+        }
+      }
+    },
+    "update_needed": {
+      "title": "{name} needs an update",
+      "description": "The player is too old to use with Home Assistant. Update Cassist on the player. Then open the Cassist integration and reload it."
+    }
+  },
+  "device": {
+    "player": {
+      "name": "Cassist player"
+    }
+  },
+  "entity": {
+    "media_player": {
+      "player": {
+        "state_attributes": {
+          "queue_position": {
+            "name": "Place in folder"
+          },
+          "queue_length": {
+            "name": "Tracks in folder"
+          },
+          "queue_cut": {
+            "name": "Folder too long to play in full",
+            "state": {
+              "false": "[%key:common::state::no%]",
+              "true": "[%key:common::state::yes%]"
+            }
+          },
+          "skipped_count": {
+            "name": "Files skipped"
+          },
+          "last_skipped_title": {
+            "name": "Last file skipped"
+          },
+          "last_skipped_reason": {
+            "name": "Why it was skipped",
+            "state": {
+              "missing": "The file is gone",
+              "no_permission": "The player may not read it",
+              "not_playable": "It is not a music file the player can play",
+              "damaged": "It could not be played and may be damaged",
+              "storage": "The music storage did not answer",
+              "unexpected": "Unexpected problem"
+            }
+          }
+        }
+      }
+    },
+    "sensor": {
+      "status": {
+        "name": "Status",
+        "state": {
+          "working": "Working",
+          "view_only": "Working, view only",
+          "skipped": "Some files were skipped",
+          "unconfirmed": "Last command not confirmed",
+          "reconnecting": "Reconnecting",
+          "pair_again": "Access ended, pair again",
+          "not_confirmed": "Stopped, player not confirmed",
+          "update_needed": "Player needs an update",
+          "failed_missing": "Stopped, file is gone",
+          "failed_no_permission": "Stopped, file may not be read",
+          "failed_not_playable": "Stopped, not a playable file",
+          "failed_damaged": "Stopped, file could not be played",
+          "failed_storage": "Stopped, cannot read the music",
+          "failed_program": "Stopped, playback program missing",
+          "failed_output": "Stopped, no sound output",
+          "failed_system": "Stopped, player's system is too old",
+          "failed_unexpected": "Stopped, unexpected problem"
+        }
+      },
+      "approval_ends": {
+        "name": "Approval ends"
+      }
+    }
+  },
+  "exceptions": {
+    "command_unconfirmed": {
+      "message": "The player did not confirm in time. The command may still take effect. Check what is playing before you try again."
+    },
+    "automation_refused": {
+      "message": "Not done. The last command to this player was not confirmed, so automations are refused for about a minute. This one will not run later by itself."
+    },
+    "still_checking": {
+      "message": "Not done. Home Assistant is checking what the player is doing. Try again in a moment. Stop works now."
+    },
+    "command_busy": {
+      "message": "Not done. The player is busy with an earlier command. Try again in a moment."
+    },
+    "too_slow": {
+      "message": "Not done. The player took too long. Try again."
+    },
+    "stopped_first": {
+      "message": "Not started, because the player was told to stop."
+    },
+    "player_closed": {
+      "message": "Not done. The player is not ready. Check that it is running."
+    },
+    "view_only": {
+      "message": "Not done. Home Assistant may only view this player. To control it, pair again and allow control on the player."
+    },
+    "nothing_playing": {
+      "message": "Nothing is playing. Choose music with Browse media."
+    },
+    "track_changed": {
+      "message": "The track changed before you moved to a new position. Nothing was changed."
+    },
+    "position_refused": {
+      "message": "The player cannot move to this position. Nothing was changed."
+    },
+    "item_gone": {
+      "message": "This file or folder is no longer there, or the list is old. Open Browse media again and choose it there."
+    },
+    "no_permission": {
+      "message": "The player may not read this file or folder. Change its permissions on the player."
+    },
+    "not_playable": {
+      "message": "The player cannot play this file. Choose another one."
+    },
+    "folder_without_music": {
+      "message": "This folder has no music files of its own. Open a folder inside it."
+    },
+    "storage_busy": {
+      "message": "Not started. The player is busy reading files. Try again in a moment."
+    },
+    "storage_failed": {
+      "message": "The player could not read its music. Check its disk or network storage."
+    },
+    "system_too_old": {
+      "message": "The player's operating system is too old to open music files. Update it."
+    },
+    "only_own_music": {
+      "message": "This player plays only its own files. Choose music with Browse media."
+    },
+    "folder_cut": {
+      "message": "The player lists at most 1,024 items of a folder. To see the rest, move some files to other folders."
+    },
+    "browse_gone": {
+      "message": "This folder is no longer there, or the list is old. Open Browse media again."
+    },
+    "browse_expired": {
+      "message": "The list became too old while it was loading. Open the folder again."
+    },
+    "browse_busy": {
+      "message": "The player is busy with another list. Try again in a moment."
+    },
+    "browse_slow": {
+      "message": "The folder took too long to open. Check the player's disk or network storage, then try again."
+    },
+    "browse_closed": {
+      "message": "The player cannot show its music now. Check that it is running and can read its disk."
+    },
+    "automation_cannot_choose": {
+      "message": "An automation cannot start chosen music yet, because the player forgets its list when it restarts. Choose music with Browse media."
+    }
+  },
+  "common": {
+    "library_root": "Music on this player",
+    "folder_cut": "Not everything is shown. Folder too long."
+  }
+}
