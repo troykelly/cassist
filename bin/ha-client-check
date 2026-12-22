@@ -188,6 +188,7 @@ SUITES = (
     ("test_texts.py", 7), ("test_media_player.py", 23), ("test_sensor.py", 6),
     ("test_guard.py", 12), ("test_runtime.py", 39), ("test_repairs.py", 13),
     ("test_storage.py", 26), ("test_config_flow.py", 33), ("test_end_to_end.py", 9),
+    ("test_interruptions.py", 15),
 )
 # Run further down, each in its own way.
 SEPARATE = {"test_core_manager.py", "test_plugin_setup.py"}

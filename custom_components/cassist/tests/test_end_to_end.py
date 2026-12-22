@@ -41,7 +41,9 @@ STATUS = "sensor.cassist_player_status"
 APPROVAL = "sensor.cassist_player_approval_ends"
 
 
-class EndToEndTest(unittest.IsolatedAsyncioTestCase):
+class WholeCase(unittest.IsolatedAsyncioTestCase):
+    """One Core and one engine, and what people do with them."""
+
     async def asyncSetUp(self):
         self.config = self.enterContext(tempfile.TemporaryDirectory())
         self.engine = await self.enterAsyncContext(FakeEngine())
@@ -176,8 +178,8 @@ class EndToEndTest(unittest.IsolatedAsyncioTestCase):
         await self.engine.settled()
         await self.until(lambda: self.state() == "playing")
 
-    # Tests
 
+class EndToEndTest(WholeCase):
     async def test_pair_browse_and_play(self):
         entry = await self.pair()
         self.assertEqual(entry.unique_id, self.engine.pin)
