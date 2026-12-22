@@ -32,7 +32,7 @@ class InvalidHandoff(ClientError):
 
 
 class Unavailable(ClientError):
-    """No connection or live response is available."""
+    """No usable stored record, connection or live response is available."""
 
 
 class ProtocolFailure(ClientError):
@@ -570,7 +570,9 @@ async def verify_capabilities(handle: str, store: CredentialStore) -> Capability
             if credentials is None:
                 raise ReauthenticationRequired
             if not _valid_credentials(credentials):
-                raise ProtocolFailure
+                # A local custody fault: no peer was contacted, and an unusable
+                # record is not evidence that the engine rejected its bearer.
+                raise Unavailable
             if credentials._expires <= time.time():
                 raise ReauthenticationRequired
             reader, writer = await open_pinned(credentials._origin, credentials._pin)

@@ -237,6 +237,61 @@ fn watchdog_keeps_expiry_invalidation_after_request_side_retirement() {
 }
 
 #[test]
+fn expired_bearer_gets_exact_app_upgrade_denial() {
+    use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+
+    let service = service();
+    let (_, pair) = pair(&service, 42);
+    let head = format!(
+        "GET /v1/app HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Protocol: cassist.app.v1\r\nAuthorization: Bearer {}\r\n\r\n",
+        service.address,
+        pair.access_token.expose()
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    // The real request handler over memory; TLS is covered by lan_service.rs.
+    let exchange = || {
+        runtime.block_on(async {
+            let (mut client, mut server) = duplex(2048);
+            client.write_all(head.as_bytes()).await.unwrap();
+            let admitted = http::serve(&mut server, &service.state)
+                .await
+                .unwrap()
+                .is_some();
+            drop(server);
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            (admitted, response)
+        })
+    };
+    let (admitted, response) = exchange();
+    assert!(admitted && response.starts_with("HTTP/1.1 101 "));
+
+    // Observe the exact wall expiry. The authority keeps that high-water mark,
+    // so the handler's later real clock sample cannot revive the credential.
+    let mut authority = service.state.authority().unwrap();
+    let now = ClockSample::now().unwrap();
+    let expired = ClockSample {
+        unix_seconds: pair.expires_at_unix_seconds,
+        ..now
+    };
+    assert!(expired.unix_seconds > now.unix_seconds);
+    authority.maintain(expired).unwrap();
+    drop(authority);
+
+    let shared: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../custom_components/cassist/tests/upgrade_denial.json"
+    ))
+    .unwrap();
+    let (admitted, response) = exchange();
+    assert!(!admitted);
+    assert_eq!(response, shared["response"].as_str().unwrap());
+}
+
+#[test]
 fn real_service_mutations_cancel_pending_but_not_resource_owned_playback() {
     let service = service();
     let (grant, first) = pair(&service, 4);

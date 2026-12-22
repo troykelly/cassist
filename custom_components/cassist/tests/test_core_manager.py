@@ -36,6 +36,7 @@ from wsproto import ConnectionType, WSConnection, events
 DOMAIN = "cassist"
 HANDLE = "synthetic-manager-volatile-handle"
 TITLE = "Synthetic Cassist manager fixture"
+APPROVAL_REQUIRED = "Cassist setup was not explicitly approved"
 AUTH_REQUIRED = "Fresh Cassist approval is required"
 VERIFICATION_FAILED = "Cassist verification failed"
 SOURCE = Path(__file__).resolve().parents[1]
@@ -222,7 +223,9 @@ class CoreManagerTest(unittest.TestCase):
                     origin, pin, fixture["TOKEN"], fixture["INSTANCE"], int(time.time()) + 3600,
                 ))
                 with patch.object(asyncio, "open_connection", wraps=asyncio.open_connection) as dial:
-                    entry_id = await self.exercise_approved_reload(hass, lifecycle, store, features, peers, dial, response)
+                    entry_id = await self.exercise_approved_reload(
+                        hass, lifecycle, store, features, peers, dial, response, fixture["UPGRADE_DENIAL"],
+                    )
                 return entry_id, (
                     fixture["TOKEN"], fixture["INSTANCE"], "fixture-target", fixture["b64"](pin),
                     f"https://127.0.0.1:{port}",
@@ -237,7 +240,7 @@ class CoreManagerTest(unittest.TestCase):
         finally:
             await hass.async_stop(force=True)
 
-    async def exercise_approved_reload(self, hass, lifecycle, store, features, peers, dial, response):
+    async def exercise_approved_reload(self, hass, lifecycle, store, features, peers, dial, response, denial):
         manager = hass.config_entries
         entry = ConfigEntry(
             data={}, discovery_keys=MappingProxyType({}), domain=DOMAIN, minor_version=1,
@@ -283,29 +286,24 @@ class CoreManagerTest(unittest.TestCase):
             self.assertFalse(await manager.async_reload(entry.entry_id))
         self.assertEqual(store.loads, [HANDLE, HANDLE])
         dial.assert_awaited_once()
-        await self.assert_inert(hass, entry)
+        await self.assert_inert(hass, entry, AUTH_REQUIRED)
         dial.assert_called_once()
         self.assertEqual(len(peers), 1)
         store.record = replace(store.record, _expires=int(time.time()) + 3600)
-        await self.exercise_denial_and_cancellation(hass, lifecycle, entry, store, peers, dial, response)
+        await self.exercise_denial_and_cancellation(hass, lifecycle, entry, store, peers, dial, response, denial)
         store.record = None
         return entry.entry_id
 
-    async def exercise_denial_and_cancellation(self, hass, lifecycle, entry, store, peers, dial, response):
+    async def exercise_denial_and_cancellation(self, hass, lifecycle, entry, store, peers, dial, response, denial):
         manager = hass.config_entries
-        body = b'{"type":"/problems/unauthenticated","title":"Unauthenticated","status":401}'
-        denial = (
-            b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nCache-Control: no-store\r\n"
-            b"Content-Type: application/problem+json\r\nContent-Length: "
-            + str(len(body)).encode("ascii")
-            + b'\r\nWWW-Authenticate: Bearer realm="cassist-local"\r\n\r\n' + body
-        )
+        malformed = denial.replace(b'"status":401', b'"status":403')
+        self.assertNotEqual(malformed, denial)
         # Observe Core's real reauth decision without installing a reauth step.
         original = ConfigEntry.async_start_reauth_if_available
         with patch.object(ConfigEntry, "async_start_reauth_if_available", autospec=True, side_effect=original) as reauth:
             for raw, reason, auth_calls in (
                 (denial, AUTH_REQUIRED, 1),
-                (denial.replace(b'"status":401', b'"status":403'), VERIFICATION_FAILED, 0),
+                (malformed, VERIFICATION_FAILED, 0),
             ):
                 response["denial"] = raw
                 previous_dials = dial.await_count
@@ -330,6 +328,16 @@ class CoreManagerTest(unittest.TestCase):
                 lifecycle.explicit_entry_verification(hass, entry, HANDLE, store),
             ):
                 self.assertFalse(await manager.async_reload(entry.entry_id))
+            await self.assert_inert(hass, entry, VERIFICATION_FAILED)
+            reauth.assert_not_called()
+            self.assertEqual(dial.await_count, previous_dials)
+
+            # Nor is a loaded but corrupt record evidence of a rejected bearer.
+            valid = store.record
+            store.record = replace(valid, _pin=b"corrupt")
+            with lifecycle.explicit_entry_verification(hass, entry, HANDLE, store):
+                self.assertFalse(await manager.async_reload(entry.entry_id))
+            store.record = valid
             await self.assert_inert(hass, entry, VERIFICATION_FAILED)
             reauth.assert_not_called()
             self.assertEqual(dial.await_count, previous_dials)
@@ -442,6 +450,7 @@ class CoreManagerTest(unittest.TestCase):
             with lifecycle.explicit_entry_verification(hass, entry, HANDLE, store):
                 self.assertFalse(await manager.async_reload(entry.entry_id))
             self.assertEqual(store.loads, [HANDLE])
+            await self.assert_inert(hass, entry, AUTH_REQUIRED)
             self.assertFalse(await manager.async_reload(entry.entry_id))
             self.assertEqual(store.loads, [HANDLE])
             await self.assert_inert(hass, entry)
@@ -475,7 +484,7 @@ class CoreManagerTest(unittest.TestCase):
         finally:
             await hass.async_stop(force=True)
 
-    async def assert_inert(self, hass, entry, reason=AUTH_REQUIRED):
+    async def assert_inert(self, hass, entry, reason=APPROVAL_REQUIRED):
         await self.assert_no_authority_surfaces(hass, entry)
         self.assertIs(entry.state, ConfigEntryState.SETUP_ERROR)
         self.assertEqual(entry.reason, reason)

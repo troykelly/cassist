@@ -247,7 +247,7 @@ and `None` on Core 2026.11 and later. The tests supply temporary Core loader
 and migration metadata and injected volatile storage; they do not qualify a production
 config flow, manifest, persistent credential provider or Marketplace install.
 
-Each hosted profile runs four resolver checks, 20 direct-client tests, seven
+Each hosted profile runs four resolver checks, 24 direct-client tests, seven
 low-level lifecycle tests and two manager cases, each in a fresh interpreter.
 The manager fixture copies the unmodified hooks and client into a temporary
 config directory and writes its own private manifest and minimal flow there.
@@ -265,11 +265,15 @@ authenticated upgrade, one correlated `engine.capabilities` request and the
 WebSocket close. Native unload drops the snapshot; an explicitly approved
 reload with an expired credential and an unapproved reload cannot dial.
 On a pinned stream, only a complete, well-framed v1 authentication denial
-marks the bearer rejected; malformed denials and protected-store failures
-fail verification without requesting reauthentication. Missing scoped approval
-also cannot request reauthentication. The manager fixture observes the native
-Core reauth decision without installing a reauth step, and cancels a pending
-Upgrade to check peer retirement and absence of retained runtime state.
+marks the bearer rejected; truncated or malformed denials, protected-store
+failures and corrupt stored records fail verification without requesting
+reauthentication. Missing scoped approval has its own fixed reason and also
+cannot request reauthentication. The client tests take the denial from one
+[synthetic fixture](../custom_components/cassist/tests/upgrade_denial.json)
+that an engine test compares with its real `/v1/app` output. The manager
+fixture observes the native Core reauth decision without installing a reauth
+step, and cancels a pending Upgrade to check peer retirement and absence of
+retained runtime state.
 Final-write, reinitialization and remove check that no handle, credential or
 peer identifier is retained in entry storage. Both cases reuse the existing
 installed profile and local certificate fixture; no new dependency, external

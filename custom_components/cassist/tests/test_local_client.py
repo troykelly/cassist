@@ -5,6 +5,7 @@ import hashlib
 import json
 import traceback
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 import h11
@@ -25,6 +26,7 @@ from custom_components.cassist.tests.loopback_fixture import (
     HELLO,
     INSTANCE,
     TOKEN,
+    UPGRADE_DENIAL,
     b64,
     leaf,
     server_context,
@@ -33,6 +35,7 @@ from custom_components.cassist.tests.loopback_fixture import (
 
 GRANT = b64(b"g" * 32)
 PRIVATE_MARKER = "synthetic-sensitive-backend-detail"
+EOF, HOLD = object(), object()
 
 
 class Store:
@@ -374,6 +377,31 @@ class LocalClientTest(unittest.IsolatedAsyncioTestCase):
         self.assert_redacted(failure.exception)
         dial.assert_not_awaited()
 
+    async def test_corrupt_stored_record_is_unavailable_before_dial(self):
+        valid = client.Credentials(
+            client._origin("https://engine.invalid"), b"p" * 32, TOKEN, INSTANCE, 4_000_000_000,
+        )
+        self.assertTrue(client._valid_credentials(valid))
+        for name, record in (
+            ("type", object()),
+            ("origin", replace(valid, _origin=replace(valid._origin, port=1))),
+            ("pin", replace(valid, _pin=b"short")),
+            ("token", replace(valid, _token=PRIVATE_MARKER)),
+            ("instance", replace(valid, _instance=PRIVATE_MARKER)),
+            ("expiry", replace(valid, _expires=0)),
+        ):
+            with self.subTest(name=name):
+                self.store.record = record
+                with (
+                    patch.object(client, "open_pinned") as dial,
+                    self.assertRaises(client.ClientError) as failure,
+                    self.assertNoLogs(client.__name__),
+                ):
+                    await client.verify_capabilities("opaque-fixture-handle", self.store)
+                self.assertIs(type(failure.exception), client.Unavailable)
+                self.assertNotIn(PRIVATE_MARKER, "".join(traceback.format_exception(failure.exception)))
+                dial.assert_not_awaited()
+
     async def test_nonobject_receipt_stays_uncertain_and_never_persists(self):
         async def handler(reader, writer):
             await self.exchange(reader, writer, raw_payload=b"[]")
@@ -440,16 +468,13 @@ class LocalClientTest(unittest.IsolatedAsyncioTestCase):
         return await client.verify_capabilities("opaque-fixture-handle", self.store)
 
     async def test_pinned_upgrade_401_requires_reauthentication_without_retry(self):
-        body = b'{"type":"/problems/unauthenticated","title":"Unauthenticated","status":401}'
+        head, body = self.split_denial()
         length = str(len(body)).encode("ascii")
-        head = (
-            b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nCache-Control: no-store\r\n"
-            b"Content-Type: application/problem+json\r\nContent-Length: " + length
-            + b'\r\nWWW-Authenticate: Bearer realm="cassist-local"\r\n\r\n'
-        )
-        await self.assert_pinned_denial(head + body, client.ReauthenticationRequired)
+        await self.assert_pinned_denial([UPGRADE_DENIAL], client.ReauthenticationRequired)
         for name, malformed in (
             ("missing challenge", head.replace(b'WWW-Authenticate: Bearer realm="cassist-local"\r\n', b"") + body),
+            ("extra header", head.replace(b"Connection:", b"Date: synthetic\r\nConnection:") + body),
+            ("HTTP/1.0", head.replace(b"HTTP/1.1", b"HTTP/1.0") + body),
             ("folded challenge", head.replace(b"Bearer realm", b"Bearer\r\n realm") + body),
             ("duplicate length", head.replace(b"Content-Length: ", b"Content-Length: " + length + b"\r\nContent-Length: ") + body),
             ("comma length", head.replace(b"Content-Length: " + length, b"Content-Length: " + length + b", " + length) + body),
@@ -459,12 +484,80 @@ class LocalClientTest(unittest.IsolatedAsyncioTestCase):
             ("wrong problem", head + body.replace(b'"status":401', b'"status":403')),
         ):
             with self.subTest(name=name):
-                await self.assert_pinned_denial(malformed, client.ProtocolFailure)
+                self.assertNotEqual(malformed, UPGRADE_DENIAL)
+                await self.assert_pinned_denial([malformed], client.ProtocolFailure)
 
-    async def assert_pinned_denial(self, denial, expected):
+    @staticmethod
+    def split_denial():
+        head, separator, body = UPGRADE_DENIAL.partition(b"\r\n\r\n")
+        return head + separator, body
+
+    async def test_split_denial_requires_reauthentication(self):
+        head, body = self.split_denial()
+        for name, chunks in (
+            ("head then body", [head, body]),
+            ("split body", [head, body[:1], body[1:-1], body[-1:]]),
+            ("coalesced partial body", [head + body[:20], body[20:]]),
+            ("split status line", [head[:7], head[7:], body]),
+            ("split header", [head[:40], head[40:] + body]),
+            ("split terminator", [head[:-3], head[-3:-1], head[-1:], body]),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(b"".join(chunks), UPGRADE_DENIAL)
+                await self.assert_pinned_denial(chunks, client.ReauthenticationRequired)
+
+    async def test_incomplete_or_malformed_split_denial_never_rejects_credentials(self):
+        head, body = self.split_denial()
+        for name, steps, expected in (
+            # Without a complete head there is no response to classify.
+            ("partial head", [head[:-1], EOF], client.Unavailable),
+            ("missing body", [head, EOF], client.ProtocolFailure),
+            ("truncated body", [head, body[:-1], EOF], client.ProtocolFailure),
+            ("wrong problem", [head, body.replace(b'"status":401', b'"status":403')], client.ProtocolFailure),
+            ("overlong body", [head, body + b"x"], client.ProtocolFailure),
+        ):
+            with self.subTest(name=name):
+                await self.assert_pinned_denial(steps, expected)
+
+    async def test_cancellation_during_denial_body_closes_stream(self):
+        head, body = self.split_denial()
+        await self.assert_pinned_denial([head, body[:20], HOLD], asyncio.CancelledError)
+
+    async def assert_pinned_denial(self, steps, expected):
+        """Deliver one step per client read, so no split depends on timing.
+
+        Bytes arrive only after the client has consumed every earlier step.
+        EOF closes the peer cleanly; HOLD leaves the read pending and cancels.
+        """
+        steps = list(steps)
         handle = "opaque-fixture-handle"
         loop = asyncio.get_running_loop()
         observed = []
+        requested, held = asyncio.Event(), asyncio.Event()
+        actual_open = client.open_pinned
+
+        async def paced_open(*args):
+            reader, writer = await actual_open(*args)
+            actual_read = reader.read
+
+            async def read(limit):
+                await requested.wait()
+                if not steps:
+                    self.fail("client read past the scripted denial")
+                step = steps.pop(0)
+                peer, = observed
+                if step is HOLD:
+                    held.set()
+                elif step is EOF:
+                    peer.transport.close()
+                else:
+                    self.assertLessEqual(len(step), limit)
+                    peer.transport.write(step)
+                    return await reader.readexactly(len(step))
+                return await actual_read(limit)
+
+            reader.read = read
+            return reader, writer
 
         class DenyUpgrade(asyncio.Protocol):
             def connection_made(self, transport):
@@ -488,7 +581,7 @@ class LocalClientTest(unittest.IsolatedAsyncioTestCase):
                     self.extra = len(self.head) - (end + 4)
                     del self.head[end + 4:]
                     self.sent = True
-                    self.transport.write(denial)
+                    requested.set()
 
             def connection_lost(self, _error):
                 # The product intentionally aborts TLS. Observe plaintext as
@@ -509,14 +602,20 @@ class LocalClientTest(unittest.IsolatedAsyncioTestCase):
         record = client.Credentials(origin, pin, TOKEN, INSTANCE, 4_000_000_000)
         self.store.record = record
         with (
-            patch.object(client, "open_pinned", wraps=client.open_pinned) as dial,
+            patch.object(client, "open_pinned", side_effect=paced_open) as dial,
             patch.object(self.store, "load", wraps=self.store.load) as load,
             patch.object(self.store, "save", wraps=self.store.save) as save,
             self.assertRaises(expected) as failure,
         ):
-            await client.verify_capabilities(handle, self.store)
+            task = asyncio.create_task(client.verify_capabilities(handle, self.store))
+            self.addCleanup(task.cancel)
+            if HOLD in steps:
+                await asyncio.wait_for(held.wait(), 2)
+                task.cancel()
+            await task
 
         self.assertIs(type(failure.exception), expected)
+        self.assertEqual(steps, [])
         dial.assert_awaited_once_with(origin, pin)
         load.assert_awaited_once_with(handle)
         save.assert_not_awaited()
