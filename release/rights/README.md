@@ -92,6 +92,26 @@ is retried. If removing private scratch also fails, the original cause is still
 the one reported. If only that removal fails, the refusal is
 `private build cleanup` and no evidence is printed.
 
+The additional `--native-player-client` opt-in requires both native flags. In the
+same private target directory it compiles the `local_player` integration harness,
+with the same receipt checks, and again requires Cargo to report the original engine
+as fresh. It then runs one exact test, which Cargo ignores everywhere else. That test
+starts the inspected engine as `player serve` on loopback, with stand-ins for the
+decoder and the sound output. It gives two codes from `player pair` to
+`tools/ha-client/player_link_driver.py` over a pipe. The driver uses Home Assistant's
+own client modules in the Python environment prepared above. It pairs, browses folders
+of many pages without a pause, controls the player, watches it for more than a minute
+of silence, and notices a restart and a removal. The test requires every step in order,
+and the checker requires its fixed line. So this run cannot be skipped unnoticed. If the
+client stops early, the refusal adds only its last step, the type of its error, and file
+names with line numbers, never a message, code, token or title.
+`no report from the client` does not mean that the client failed: the test or the player
+can have failed first, for example while restarting the player.
+`runtime_player_client_waited` counts how often the engine asked the client to come
+again later, which is allowed. The run takes about a minute and a half, with a limit of
+200 seconds. This proves neither Home Assistant itself, a real device, a real decoder
+nor sound.
+
 The additional `--native-eligible-exec` opt-in requires both native flags and
 the same exact Linux x64 checkout. It reuses the linked executable, collector,
 and prepared Python environment (cryptography only for a fresh in-memory TLS
