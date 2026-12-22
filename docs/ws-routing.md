@@ -67,6 +67,13 @@ Mark sent but unconfirmed actions **outcome unknown**; reconcile from the
 engine's authoritative state or scoped receipt. Never replay on reconnect,
 wake or another route, even with the same idempotency key. If unresolved,
 show uncertainty and require a new explicit decision, not an automatic retry.
+Only for `localplayer.command` on a connection that negotiated
+`Cassist-Local-Player: 1`, an automation whose trigger is independent of that player
+counts as such a decision, once the client has a fresh snapshot. Two kinds of
+automation must not act before the
+[block after an unknown outcome](../api/app-wire/local-player.md#unknown-outcomes)
+has ended: one whose trigger is unknown, and one triggered by the reconnection or by a
+change in the player's state. The unknown command itself is never sent again.
 
 ## Remote connections must hibernate
 
