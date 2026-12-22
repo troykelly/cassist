@@ -43,7 +43,7 @@ The time is saved with every save, at least daily, and hourly while the clock is
 
 What remains:
 
-- A machine that boots in 1970 each time refuses new pairings whenever the stored time is over 23 days ahead of its clock. That time may be a real one, or just the running time added up. Existing pairings expire by running time only. Such a machine needs a correct clock, not a reset: after a reset it would pair again, but clients refuse an expiry that is long past for them, and the pairings expire once the clock is corrected.
+- A machine that boots in 1970 each time refuses new pairings whenever the stored time is over 23 days ahead of its clock. That time may be a real one, or just the running time added up. Existing pairings expire by running time only. Such a machine needs a correct clock, not a reset: after a reset it would pair again, but some clients, such as Home Assistant, refuse an expiry long past, and the pairings expire once the clock is corrected.
 - A pairing made while the clock was ahead, before its correction, has an expiry that is too late by that error. It still runs for at most 30 days, but time spent off can stretch it to 30 days plus the error.
 - Time spent off or suspended does not count while the clock is wrong.
 - A power cut loses up to about an hour of running time if the clock is over an hour behind, and up to about a day otherwise. The latter includes systems that restore a recently saved clock at boot, because that clock looks correct. Failed saves lose more. Running time that is cut off before a save never counts, and this can repeat without limit. So a token can stay valid for as long as someone keeps the clock wrong and cuts the power early. Revoking it is the remedy.

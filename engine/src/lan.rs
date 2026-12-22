@@ -432,8 +432,10 @@ struct Recovery {
 /// the store saves and restores its `local_player` controllers.
 pub struct LanAuthority {
     last: ClockSample,
-    /// The highest wall time read, and when. With a store, time runs on from
-    /// here even if the wall clock is behind, so that every lifetime ends.
+    /// The accepted reading that gives the latest time once the running time
+    /// since it is added. It need not be the highest one. With a store, time
+    /// runs on from here even if the wall clock is behind, so that every
+    /// lifetime ends.
     anchor: ClockSample,
     // Deletions may leave a hint too early, never too late. Only a due hint
     // needs rebuilding; the one-shot output timer tracks its own deadlines.
@@ -1195,7 +1197,8 @@ mod durable {
         /// The clock is over 23 days behind our time, so that a new pairing
         /// would last less than 7 days. Correct the clock. If it is right,
         /// reset. In 1970, after a start without a clock battery, a reset does
-        /// not help: clients refuse an expiry that is long past for them.
+        /// not help: some clients, such as Home Assistant, refuse an expiry
+        /// long past.
         ClockBehind,
     }
     impl RedeemError {
