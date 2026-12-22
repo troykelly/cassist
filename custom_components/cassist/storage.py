@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import json
 import os
 import secrets
 import time
@@ -16,11 +17,13 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
 
+from homeassistant.config_entries import STORAGE_KEY as ENTRIES_KEY
 from homeassistant.core import CoreState, HomeAssistant
-from homeassistant.helpers.storage import Store
+from homeassistant.helpers.storage import STORAGE_DIR, Store
 from homeassistant.util.hass_dict import HassKey
 
 from . import client
+from .const import CONF_PAIRING, DOMAIN
 
 _KEY = "cassist.pairings"
 _VERSION = 1
@@ -160,9 +163,6 @@ class PairingFile:
             pairings[handle].update(
                 replaces=current, inherits=True, settled=_settled(pairings, current)
             )
-            # An entry uses the current token, so the attempt it came from worked.
-            for done in _bound(data, {current} - {None}):
-                self._forget(data, done)
             return True
 
         await self._change(change)
@@ -171,8 +171,11 @@ class PairingFile:
         """Delete the token of a removed entry and all that is unused without it.
 
         ``remaining`` has the tokens of all other entries, or None if that is
-        unclear. Then only the entry's own token and those it replaced go.
+        unclear. Then, or if Core's file is, only the entry's own token and
+        those it replaced go. Their attempts need no proof: the owner has
+        removed what they led to.
         """
+        saved = await self._saved_handles()
 
         def change(data: dict[str, Any]) -> bool:
             pairings = data["pairings"]
@@ -181,7 +184,10 @@ class PairingFile:
             for attempt in ended:
                 self._forget(data, attempt)
             gone = [old for old in own if pairings.pop(old, None) is not None]
-            rest = remaining is not None and self._drop_unused(data, remaining)
+            rest = (
+                remaining is not None and saved is not None
+                and self._drop_unused(data, remaining, saved)
+            )
             return bool(ended or gone or rest)
 
         await self._change(change, may_wait=True)
@@ -307,6 +313,8 @@ class PairingFile:
         """Return the attempts that no entry and no open flow uses."""
         async with self._lock:
             data = await self._read(self._store)
+        # Until tidy() has proof, attempts of replaced tokens are still there.
+        used = _with_replaced(data, used)
         return [
             Leftover(attempt, record.get("name"))
             for attempt, record in data["attempts"].items()
@@ -315,20 +323,34 @@ class PairingFile:
         ]
 
     async def tidy(self, used: set[str]) -> None:
-        """End attempts that led to an entry, and delete tokens nobody uses."""
+        """End attempts that led to an entry, and delete tokens nobody uses.
 
-        await self._change(lambda data: self._drop_unused(data, used), may_wait=True)
+        An entry in memory proves nothing. If the browser disconnects while
+        Core sets up a new one, Core does not plan to save it, and it is gone
+        after a restart. The attempt is then the only trace of the pairing.
+        """
+        if (saved := await self._saved_handles()) is None:
+            raise StorageFailed
+        await self._change(lambda data: self._drop_unused(data, used, saved), may_wait=True)
 
-    def _drop_unused(self, data: dict[str, Any], used: set[str]) -> bool:
-        """Keep attempts without an entry: each still needs its repair."""
-        ended = _bound(data, used)
+    def _drop_unused(self, data: dict[str, Any], used: set[str], saved: set[str]) -> bool:
+        """Keep attempts without a saved entry: each still needs its repair."""
+        proven = used & saved
+        ended = _bound(data, _with_replaced(data, proven))
+        # Core's file can still name an older token, which counts after a crash.
+        keep = saved | _with_replaced(data, used - proven)
         for attempt in ended:
             self._forget(data, attempt)
-        keep = used | set(self._open.values())
+        keep |= set(self._open.values())
         unused = [handle for handle in data["pairings"] if handle not in keep]
         for handle in unused:
             del data["pairings"][handle]
         return bool(ended or unused)
+
+    async def _saved_handles(self) -> set[str] | None:
+        """The tokens that entries in Core's file use, or None if unclear."""
+        path = self._hass.config.path(STORAGE_DIR, ENTRIES_KEY)
+        return await self._hass.async_add_executor_job(_read_handles, path)
 
     def _forget(self, data: dict[str, Any], attempt: str) -> str | None:
         """Drop an attempt, but remember that its code was sent."""
@@ -417,12 +439,48 @@ def _sync_folder(path: str) -> None:
     try:
         folder = os.open(os.path.dirname(path), os.O_RDONLY)
         try:
-            os.fsync(folder)
+            _sync(folder)
         finally:
             os.close(folder)
+    except OSError:
+        raise StorageFailed from None
+
+
+def _sync(descriptor: int) -> None:
+    try:
+        os.fsync(descriptor)
     except OSError as error:
         if error.errno not in (errno.EINVAL, errno.ENOTSUP):  # cannot be asked for
-            raise StorageFailed from None
+            raise
+
+
+def _read_handles(path: str) -> set[str] | None:
+    """Read Core's entries from disk; runs in the executor.
+
+    Core does not sync this file. Without that, a power failure could still
+    take back what was read here.
+    """
+    try:
+        with open(path, "rb") as file:
+            _sync(file.fileno())
+            entries = json.loads(file.read())["data"]["entries"]
+        _sync_folder(path)
+        found = set()
+        for entry in entries:
+            if entry["domain"] == DOMAIN and (handle := entry["data"].get(CONF_PAIRING)) is not None:
+                if not isinstance(handle, str):
+                    return None
+                found.add(handle)
+        return found
+    except FileNotFoundError:
+        return set()  # Core has never saved an entry
+    except (AttributeError, KeyError, OSError, StorageFailed, TypeError, ValueError):
+        return None
+
+
+def _with_replaced(data: dict[str, Any], handles: set[str]) -> set[str]:
+    """Add the tokens that these have replaced."""
+    return handles.union(*(_lineage(data["pairings"], handle) for handle in handles))
 
 
 def _lineage(pairings: dict[str, Any], handle: str | None) -> list[str]:
