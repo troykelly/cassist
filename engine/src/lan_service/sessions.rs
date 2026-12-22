@@ -1091,6 +1091,9 @@ pub(super) fn app_command(
 
 pub(super) struct CapabilityScope {
     pub(super) permission: Permission,
+    /// False also for a player controller, so that its reply does not tell
+    /// whether this engine has sessions.
+    pub(super) sessions: bool,
     pub(super) targets: Vec<Box<str>>,
     pub(super) provider_library: Option<&'static str>,
 }
@@ -1102,7 +1105,15 @@ pub(super) fn capabilities(state: &State, bearer: &Secret) -> Result<CapabilityS
         return Err(Problem::Unavailable);
     }
     let user = authority.authenticate(now, bearer)?;
-    let auth = user.authorize(Operation::ReadEngine)?;
+    let auth = super::app_client(&user)?;
+    if super::only_player(&user) {
+        return Ok(CapabilityScope {
+            permission: auth.permission,
+            sessions: false,
+            targets: Vec::new(),
+            provider_library: None,
+        });
+    }
     let mut targets = Vec::new();
     if let Some(sessions) = &state.sessions {
         let sessions = sessions.lock().map_err(|_| Problem::Unavailable)?;
@@ -1125,6 +1136,7 @@ pub(super) fn capabilities(state: &State, bearer: &Secret) -> Result<CapabilityS
     }
     Ok(CapabilityScope {
         permission: auth.permission,
+        sessions: state.sessions.is_some(),
         targets,
         provider_library: state
             .library

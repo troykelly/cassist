@@ -7,9 +7,12 @@
 mod accept;
 mod http;
 mod identity;
+mod keepalive;
 mod library;
 #[cfg(target_os = "linux")]
 mod pairing;
+#[cfg_attr(not(test), allow(dead_code))] // Until the player can be browsed.
+mod player;
 mod sessions;
 mod ws;
 mod ws_library;
@@ -20,7 +23,8 @@ use self::{
     identity::Identity,
 };
 use crate::lan::{
-    AccessList, ClockSample, ControllerId, GrantId, LanAuthority, PairingError, Permission,
+    AccessError, AccessList, Authenticated, Authorized, ClockSample, ControllerId, GrantId,
+    LanAuthority, Operation, PairingError, Permission,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 pub use library::{LibraryAccount, LibraryAdapter, LibraryCatalog};
@@ -230,7 +234,11 @@ impl State {
             .authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.maintain_locked(&mut authority, output_alarm, ClockSample::now())
+        let refresh = self.maintain_locked(&mut authority, output_alarm, ClockSample::now());
+        drop(authority);
+        // Also frees what a stored revocation has removed since the last time.
+        self.app.identifiers().sweep();
+        refresh
     }
 
     fn maintain_locked(
@@ -555,6 +563,8 @@ impl LocalService {
         self.state
             .app
             .invalidate(|id, revision| !authority.has_binding(id, revision));
+        drop(authority);
+        self.state.app.identifiers().sweep();
         Ok(revoked)
     }
 
@@ -566,6 +576,8 @@ impl LocalService {
         self.state
             .app
             .invalidate(|id, revision| !authority.has_binding(id, revision));
+        drop(authority);
+        self.state.app.identifiers().sweep();
         Ok(revoked)
     }
 
@@ -586,6 +598,8 @@ impl LocalService {
         self.state
             .app
             .invalidate(|id, revision| !authority.has_binding(id, revision));
+        drop(authority);
+        self.state.app.identifiers().sweep();
         result
     }
 
@@ -772,6 +786,21 @@ async fn run(
     drop(listener);
     tasks.shutdown().await;
     Ok(())
+}
+
+/// Who may open an app socket and read its own capabilities: a controller that
+/// may read the engine, or one with only the `local_player` right. This allows
+/// nothing else. Every other operation still checks its own right.
+fn app_client(user: &Authenticated<'_>) -> Result<Authorized, AccessError> {
+    user.authorize(Operation::ReadEngine).or_else(|refused| {
+        user.authorize(Operation::ReadLocalPlayer)
+            .map_err(|_| refused)
+    })
+}
+
+/// Whether the player is all that this controller may use.
+fn only_player(user: &Authenticated<'_>) -> bool {
+    user.authorize(Operation::ReadLocalPlayer).is_ok()
 }
 
 impl From<PairingError> for Problem {

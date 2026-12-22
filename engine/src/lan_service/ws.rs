@@ -2,10 +2,11 @@
 use super::{
     http::{self, Problem},
     library::{self, Browse, LibraryReply, Locator},
+    player::{Entry as PlayerEntry, Identifiers},
     sessions::watch::{self, ReleaseFence, Subscription, WatchScope},
     ws_library, State,
 };
-use crate::lan::{ClockSample, ControllerId, Operation, PairingError, Secret};
+use crate::lan::{ClockSample, ControllerId, PairingError, Secret};
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine as _,
@@ -98,9 +99,10 @@ pub(super) struct Handshake(
     pub(super) bool,
     pub(super) bool,
     bool,
+    bool,
 );
 impl Handshake {
-    const HEADERS: [&'static str; 9] = [
+    const HEADERS: [&'static str; 10] = [
         "Connection",
         "Upgrade",
         "Sec-WebSocket-Key",
@@ -110,6 +112,7 @@ impl Handshake {
         "Cassist-Session-Commands",
         "Cassist-Library-Audio-Detail",
         "Cassist-Local-Wave",
+        "Cassist-Local-Player",
     ];
     pub(super) fn is_upgrade_header(name: &str) -> bool {
         Self::HEADERS
@@ -119,10 +122,16 @@ impl Handshake {
     pub(super) fn local_wave_offered(&self) -> bool {
         self.4
     }
+    /// Exactly one header with exactly this value. Not echoed yet, so nothing is
+    /// negotiated and no client may use the extension.
+    pub(super) fn local_player_offered(&self) -> bool {
+        self.5
+    }
     pub(super) fn parse(headers: &[httparse::Header<'_>]) -> Result<Self, Problem> {
-        let mut values = [None; 9];
+        let mut values = [None; 10];
         let mut duplicate_detail = false;
         let mut duplicate_local_wave = false;
+        let mut duplicate_local_player = false;
         for field in headers {
             if let Some(index) = Self::HEADERS
                 .iter()
@@ -137,6 +146,10 @@ impl Handshake {
                         duplicate_local_wave = true;
                         continue;
                     }
+                    if index == 9 {
+                        duplicate_local_player = true;
+                        continue;
+                    }
                     return Err(Problem::Invalid);
                 }
             } else if field
@@ -147,7 +160,7 @@ impl Handshake {
                 return Err(Problem::Invalid);
             }
         }
-        let [Some(connection), Some(upgrade), Some(key), Some(b"13"), Some(protocol), watch, commands, detail, local_wave] =
+        let [Some(connection), Some(upgrade), Some(key), Some(b"13"), Some(protocol), watch, commands, detail, local_wave, local_player] =
             values
         else {
             return Err(Problem::Invalid);
@@ -170,6 +183,7 @@ impl Handshake {
             commands == Some(b"1"),
             !duplicate_detail && detail == Some(b"1"),
             !duplicate_local_wave && local_wave == Some(b"1"),
+            !duplicate_local_player && local_player == Some(b"1"),
         ))
     }
     pub(super) async fn accept(
@@ -215,6 +229,7 @@ impl Handshake {
 #[derive(Default)]
 pub(super) struct Registry(
     Mutex<[Option<Entry>; MAX_SOCKETS]>,
+    Identifiers<PlayerEntry>,
     #[cfg(test)] std::sync::atomic::AtomicUsize,
 );
 struct Entry {
@@ -230,15 +245,24 @@ struct Revocation {
 impl Registry {
     #[cfg(test)]
     pub(super) fn invalidation_passes(&self) -> usize {
-        self.1.load(Ordering::Relaxed)
+        self.2.load(Ordering::Relaxed)
     }
 
+    /// The identifiers of player controllers. They outlive a connection, but
+    /// not the binding.
+    pub(super) fn identifiers(&self) -> &Identifiers<PlayerEntry> {
+        &self.1
+    }
+
+    /// Closes the affected sockets and forgets the affected identifiers. Call
+    /// `identifiers().sweep()` once the authority is no longer locked.
     pub(super) fn invalidate(&self, mut affected: impl FnMut(ControllerId, u64) -> bool) -> bool {
+        self.1.retain(|id, revision| !affected(id, revision));
         let Ok(entries) = self.0.lock() else {
             return false;
         };
         #[cfg(test)]
-        self.1.fetch_add(1, Ordering::Relaxed);
+        self.2.fetch_add(1, Ordering::Relaxed);
         for entry in entries
             .iter()
             .flatten()
@@ -260,10 +284,16 @@ pub(super) struct Admission<'a> {
     deadline: Instant,
     wake: std::sync::Arc<Revocation>,
     connection_id: [u8; 16],
-    watch: bool,
-    commands: bool,
+    pub(super) watch: bool,
+    pub(super) commands: bool,
     pub(super) detail: bool,
     local_wave: bool,
+    /// The client offered the player extension and the kernel probes this
+    /// connection. Not negotiated yet: nothing may depend on it before the echo.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) local_player: bool,
+    /// Fixed for this binding revision, like every right.
+    only_player: bool,
 }
 impl<'a> Admission<'a> {
     #[cfg(test)]
@@ -284,7 +314,8 @@ impl<'a> Admission<'a> {
             return Err(Problem::Unavailable);
         }
         let user = authority.authenticate(now, &bearer)?;
-        let controller = user.authorize(Operation::ReadEngine)?.controller_id;
+        let controller = super::app_client(&user)?.controller_id;
+        let only_player = super::only_player(&user);
         let revision = user.binding_revision();
         let deadline = user.deadline().into();
         let detail = detail
@@ -312,6 +343,9 @@ impl<'a> Admission<'a> {
             revision,
             wake: wake.clone(),
         });
+        if only_player {
+            state.app.identifiers().connect(controller);
+        }
         Ok(Self {
             registry: &state.app,
             slot,
@@ -321,15 +355,22 @@ impl<'a> Admission<'a> {
             deadline,
             wake,
             connection_id: nonce,
-            watch,
-            commands,
+            // An echo would tell a player controller that sessions exist.
+            watch: watch && !only_player,
+            commands: commands && !only_player,
             detail,
             local_wave: false,
+            local_player: false,
+            only_player,
         })
     }
 
     pub(super) fn with_local_wave(mut self, offered: bool) -> Self {
         self.local_wave = offered;
+        self
+    }
+    pub(super) fn with_local_player(mut self, ready: bool) -> Self {
+        self.local_player = ready;
         self
     }
     fn check(&self, state: &State) -> Result<(), Problem> {
@@ -411,7 +452,7 @@ impl<'a> Admission<'a> {
         }
         let user = authority.authenticate(now, &self.bearer)?;
         if user.binding_revision() != self.revision
-            || user.authorize(Operation::ReadEngine)?.controller_id != self.controller
+            || super::app_client(&user)?.controller_id != self.controller
         {
             return Err(Problem::Unauthenticated);
         }
@@ -551,6 +592,9 @@ impl Drop for Admission<'_> {
     fn drop(&mut self) {
         if let Ok(mut entries) = self.registry.0.lock() {
             entries[self.slot] = None;
+        }
+        if self.only_player {
+            self.registry.identifiers().disconnect(self.controller);
         }
     }
 }
@@ -726,6 +770,12 @@ async fn execute(
         return Some(Ready::Reply(error(id, "deadline_exceeded")));
     }
     let problem = match request.operation {
+        // One gate for all, also for those that check no right of their own.
+        Ok(ref operation)
+            if admission.only_player && !matches!(operation, AppOperation::Capabilities) =>
+        {
+            Problem::NotFound
+        }
         Err(code) => return Some(Ready::Reply(error(id, code))),
         Ok(AppOperation::Watch(scope)) => return Some(Ready::Watch(scope)),
         Ok(AppOperation::Command(body)) => return Some(Ready::Command(body)),
@@ -738,10 +788,10 @@ async fn execute(
         Ok(AppOperation::Capabilities) => match http::capabilities(state, &admission.bearer) {
             Ok(body) => {
                 let mut body = serde_json::to_value(body).expect("bounded capabilities");
-                if admission.watch {
+                if admission.watch && !admission.only_player {
                     body["features"]["sessionWatch"] = json!("available");
                 }
-                if admission.commands {
+                if admission.commands && !admission.only_player {
                     body["features"]["sessionCommands"] = body["features"]["queueEditing"].clone();
                 }
                 if admission.detail {
@@ -875,6 +925,48 @@ fn local_wave_offer_and_request_are_opt_in() {
         decode(r#"{"alias":"test"}"#, true),
         Err("invalid_request")
     ));
+}
+
+#[test]
+fn a_local_player_offer_is_one_exact_header_and_never_an_error() {
+    let parse = |offers: &[(&'static str, &'static [u8])]| {
+        let base: [(&str, &[u8]); 5] = [
+            ("Connection", b"upgrade"),
+            ("Upgrade", b"websocket"),
+            ("Sec-WebSocket-Key", b"AAECAwQFBgcICQoLDA0ODw=="),
+            ("Sec-WebSocket-Version", b"13"),
+            ("Sec-WebSocket-Protocol", SUBPROTOCOL.as_bytes()),
+        ];
+        let headers: Vec<_> = base
+            .iter()
+            .chain(offers)
+            .map(|&(name, value)| httparse::Header { name, value })
+            .collect();
+        Handshake::parse(&headers).unwrap()
+    };
+    const NAME: &str = "Cassist-Local-Player";
+    assert!(!parse(&[]).local_player_offered());
+    assert!(parse(&[(NAME, b"1")]).local_player_offered());
+    assert!(parse(&[("cassist-LOCAL-player", b"1")]).local_player_offered());
+    for value in [&b""[..], b"0", b"01", b"2", b"1,1", b"1;", b"true", b"\xff"] {
+        assert!(!parse(&[(NAME, value)]).local_player_offered());
+    }
+    let pairs: [(&[u8], &[u8]); 3] = [(b"1", b"1"), (b"1", b"0"), (b"0", b"1")];
+    for (first, second) in pairs {
+        let twice = parse(&[(NAME, first), ("cassist-local-player", second)]);
+        assert!(!twice.local_player_offered());
+    }
+    let thrice = parse(&[(NAME, b"1"), (NAME, b"1"), (NAME, b"1")]);
+    assert!(!thrice.local_player_offered());
+
+    // Independent of the other offers, in both directions.
+    let other = parse(&[
+        ("Cassist-Local-Wave", b"1"),
+        ("Cassist-Session-Watch", b"1"),
+    ]);
+    assert!(other.local_wave_offered() && other.1 && !other.local_player_offered());
+    let only = parse(&[(NAME, b"1")]);
+    assert!(!(only.1 || only.2 || only.3 || only.local_wave_offered()));
 }
 
 #[test]
@@ -1032,6 +1124,13 @@ fn request(
                 } else {
                     Err("capability_unsupported")
                 }
+            } else if matches!(
+                op.as_str(),
+                "localplayer.watch" | "localplayer.browse" | "localplayer.command"
+            ) {
+                // Known, but never negotiated yet. This comes before the body and
+                // the right, so it is the same answer for every controller.
+                Err("capability_unsupported")
             } else if op == "session.watch" {
                 if watch {
                     serde_json::from_str::<WatchScope>(value)
@@ -1187,8 +1286,7 @@ fn write_authority<'a>(
             .authenticate(now, &admission.bearer)
             .map_err(|_| denied())?;
         if user.binding_revision() != admission.revision
-            || user
-                .authorize(Operation::ReadEngine)
+            || super::app_client(&user)
                 .map_err(|_| denied())?
                 .controller_id
                 != admission.controller

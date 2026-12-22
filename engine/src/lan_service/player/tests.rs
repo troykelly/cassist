@@ -1,0 +1,318 @@
+use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+type OnDrop = Box<dyn Fn() + Send + Sync>;
+
+/// A synthetic name in a synthetic folder.
+pub(in crate::lan_service) struct Item {
+    folder: Arc<str>,
+    name: String,
+    on_drop: Option<OnDrop>,
+}
+
+impl Item {
+    pub(in crate::lan_service) fn new(name: &str, on_drop: Option<OnDrop>) -> Self {
+        Self {
+            folder: "synthetic".into(),
+            name: name.into(),
+            on_drop,
+        }
+    }
+}
+
+impl Drop for Item {
+    fn drop(&mut self) {
+        if let Some(on_drop) = &self.on_drop {
+            on_drop();
+        }
+    }
+}
+
+impl PartialEq for Item {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.folder, &self.name) == (&other.folder, &other.name)
+    }
+}
+impl Eq for Item {}
+impl Hash for Item {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (&self.folder, &self.name).hash(state);
+    }
+}
+impl Stored for Item {
+    fn memory(&self) -> Memory {
+        Memory {
+            own: self.name.len(),
+            shared: Some(Shared {
+                id: self.folder.as_ptr() as usize,
+                bytes: self.folder.len(),
+            }),
+        }
+    }
+}
+
+type Items = Identifiers<Item>;
+
+fn controller(n: u8) -> ControllerId {
+    ControllerId::parse(&URL_SAFE_NO_PAD.encode([n; 16])).unwrap()
+}
+
+fn list(folder: &Arc<str>, names: impl IntoIterator<Item = String>) -> Vec<Item> {
+    names
+        .into_iter()
+        .map(|name| Item {
+            folder: Arc::clone(folder),
+            name,
+            on_drop: None,
+        })
+        .collect()
+}
+
+fn numbered(folder: &Arc<str>, numbers: std::ops::Range<usize>) -> Vec<Item> {
+    list(folder, numbers.map(|n| format!("item {n}")))
+}
+
+fn issue(items: &Items, controller: ControllerId, values: Vec<Item>) -> Vec<Identifier> {
+    items.issue(controller, 1, values).0.unwrap()
+}
+
+fn one(items: &Items, controller: ControllerId, name: &str) -> Identifier {
+    issue(items, controller, vec![Item::new(name, None)])[0]
+}
+
+fn known(items: &Items, controller: ControllerId, id: Identifier) -> bool {
+    items.resolve(controller, 1, id).is_some()
+}
+
+/// Identifiers and bytes of the only controller.
+fn size(items: &Items) -> (usize, usize) {
+    let table = items.lock();
+    let [set] = &table.sets[..] else {
+        panic!("one controller")
+    };
+    assert_eq!(set.slots.len(), set.names.len());
+    assert_eq!(set.slots.len(), set.order.len());
+    (set.slots.len(), set.bytes)
+}
+
+#[test]
+fn an_identifier_is_opaque_and_its_text_is_canonical() {
+    let items = Items::default();
+    let id = one(&items, controller(1), "a");
+    let text = id.wire();
+    assert_eq!(text.len(), 22);
+    assert_eq!(Identifier::parse(&text), Some(id));
+    assert_ne!(one(&Items::default(), controller(1), "a"), id, "random");
+    let zero = "A".repeat(22);
+    assert_eq!(Identifier::parse(&zero), Some(Identifier([0; 16])));
+    let trailing_bits = format!("{}B", "A".repeat(21));
+    for bad in [&zero[..21], &format!("{zero}A"), &trailing_bits, "", "/"] {
+        assert_eq!(Identifier::parse(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn an_identifier_belongs_to_one_controller_and_one_binding() {
+    let items = Items::default();
+    let (a, b) = (controller(1), controller(2));
+    let id = one(&items, a, "a");
+    let other = one(&items, b, "a");
+    assert_ne!(id, other, "the same place, but not the same identifier");
+    assert!(known(&items, a, id) && known(&items, b, other));
+    assert!(!known(&items, b, id) && !known(&items, a, other));
+    assert!(!known(&items, controller(3), id));
+    assert!(items.resolve(a, 2, id).is_none());
+
+    // A new revision of the binding starts again.
+    let (issued, _discarded) = items.issue(a, 2, vec![Item::new("a", None)]);
+    assert_ne!(issued.unwrap()[0], id);
+    assert!(!known(&items, a, id));
+    assert_eq!(items.lock().sets.len(), 2);
+}
+
+#[test]
+fn a_reconnect_keeps_identifiers_and_a_second_listing_repeats_them() {
+    let items = Items::default();
+    let a = controller(1);
+    items.connect(a);
+    let folder: Arc<str> = "folder".into();
+    let first = issue(&items, a, numbered(&folder, 0..64));
+    let before = size(&items);
+    items.disconnect(a);
+    items.connect(a);
+    assert!(first.iter().all(|id| known(&items, a, *id)));
+
+    // The same names from a later reading, which has its own copy of the path.
+    let later: Arc<str> = "folder".into();
+    assert_eq!(issue(&items, a, numbered(&later, 0..64)), first);
+    assert_eq!(size(&items), before);
+    assert_eq!(Arc::strong_count(&folder), 1, "the old copy is free");
+    let twice = issue(
+        &items,
+        a,
+        numbered(&later, 0..1)
+            .into_iter()
+            .chain(numbered(&later, 0..1))
+            .collect(),
+    );
+    assert_eq!(twice, [first[0], first[0]]);
+    assert_eq!(size(&items), before);
+}
+
+#[test]
+fn the_oldest_unused_identifier_is_forgotten_first() {
+    let items = Items::default();
+    let a = controller(1);
+    let folder: Arc<str> = "folder".into();
+    let ids = issue(&items, a, numbered(&folder, 0..MAX_IDENTIFIERS));
+    assert_eq!(size(&items).0, MAX_IDENTIFIERS);
+    assert!(known(&items, a, ids[0]), "used, so no longer the oldest");
+    issue(&items, a, numbered(&folder, 1..2)); // Received again.
+    let new = issue(
+        &items,
+        a,
+        numbered(&folder, MAX_IDENTIFIERS..MAX_IDENTIFIERS + 2),
+    );
+    assert_eq!(size(&items).0, MAX_IDENTIFIERS);
+    let gone: Vec<_> = (0..ids.len())
+        .filter(|&n| !known(&items, a, ids[n]))
+        .collect();
+    assert_eq!(gone, [2, 3]);
+    assert!(new.iter().all(|id| known(&items, a, *id)));
+}
+
+#[test]
+fn shared_memory_counts_once_and_the_limit_in_bytes_holds() {
+    let items = Items::default();
+    let a = controller(1);
+    let folder: Arc<str> = "f".repeat(1000).into();
+    let names = |c: &str| [c.repeat(10), c.repeat(20)];
+    let first = issue(&items, a, list(&folder, names("a")));
+    assert_eq!(size(&items), (2, 1030));
+
+    // Exactly full, then one byte more.
+    let rest: Arc<str> = "r".repeat(MAX_BYTES - 1030 - 10).into();
+    let big = issue(&items, a, list(&rest, ["b".repeat(10)]));
+    assert_eq!(size(&items), (3, MAX_BYTES));
+    issue(&items, a, list(&rest, ["c".into()]));
+    assert_eq!(size(&items), (3, MAX_BYTES - 9));
+    assert!(!known(&items, a, first[0]));
+    assert!(known(&items, a, first[1]) && known(&items, a, big[0]));
+
+    // The path is freed with the last value that shares it.
+    issue(&items, a, list(&rest, ["d".repeat(11)]));
+    assert_eq!(size(&items), (2, MAX_BYTES - 1019));
+    assert_eq!(Arc::strong_count(&folder), 1);
+}
+
+#[test]
+fn values_that_cannot_fit_are_refused_and_change_nothing() {
+    let items = Items::default();
+    let a = controller(1);
+    let id = one(&items, a, "a");
+    let folder: Arc<str> = "f".repeat(MAX_BYTES).into();
+    let (issued, _discarded) = items.issue(a, 1, list(&folder, ["b".into()]));
+    assert_eq!(issued, Err(Refused::TooLarge));
+    let folder: Arc<str> = "folder".into();
+    let (issued, _discarded) = items.issue(a, 1, numbered(&folder, 0..MAX_IDENTIFIERS + 1));
+    assert_eq!(issued, Err(Refused::TooLarge));
+    assert_eq!(size(&items).0, 1);
+    assert!(known(&items, a, id));
+}
+
+#[test]
+fn a_fifth_controller_replaces_only_one_that_is_not_connected() {
+    let items = Items::default();
+    let ids: Vec<_> = (1..=4).map(|n| one(&items, controller(n), "a")).collect();
+    let holds = |n: u8| known(&items, controller(n), ids[usize::from(n) - 1]);
+    items.connect(controller(1));
+    assert!(holds(2)); // Used, so 3 is now the longest unused without a connection.
+    one(&items, controller(5), "a");
+    assert_eq!(items.lock().sets.len(), MAX_CONTROLLERS);
+    assert!(!holds(3));
+    assert!(holds(1) && holds(2) && holds(4));
+
+    for n in [2, 4, 5] {
+        items.connect(controller(n));
+    }
+    let (issued, _discarded) = items.issue(controller(6), 1, vec![Item::new("a", None)]);
+    assert_eq!(issued, Err(Refused::Full));
+    assert!(holds(1) && holds(2) && holds(4));
+    items.disconnect(controller(4));
+    one(&items, controller(6), "a");
+    assert!(!holds(4));
+}
+
+#[test]
+fn an_ended_binding_is_forgotten_at_once_and_freed_by_the_sweep() {
+    let items = Items::default();
+    let (a, b) = (controller(1), controller(2));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&dropped);
+    let on_drop: OnDrop = Box::new(move || {
+        count.fetch_add(1, Ordering::Relaxed);
+    });
+    let id = issue(&items, a, vec![Item::new("a", Some(on_drop))])[0];
+    let other = one(&items, b, "a");
+    items.retain(|id, revision| id != a && revision == 1);
+    assert!(!known(&items, a, id));
+    assert!(known(&items, b, other));
+    assert_eq!(dropped.load(Ordering::Relaxed), 0);
+    items.sweep();
+    assert_eq!(dropped.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn no_value_is_dropped_while_the_table_is_locked() {
+    let items = Arc::new(Items::default());
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let item = |name: &str| {
+        let table = Arc::downgrade(&items);
+        let dropped = Arc::clone(&dropped);
+        let check = move || {
+            if let Some(table) = table.upgrade() {
+                assert!(table.0.try_lock().is_ok());
+                dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        Item::new(name, Some(Box::new(check)))
+    };
+    let drops = || dropped.swap(0, Ordering::Relaxed);
+    let a = controller(1);
+    issue(&items, a, vec![item("a")]);
+    assert_eq!(drops(), 0);
+    issue(&items, a, vec![item("a")]);
+    assert_eq!(drops(), 1, "replaced by an equal one");
+    let folder: Arc<str> = "folder".into();
+    issue(&items, a, numbered(&folder, 0..MAX_IDENTIFIERS));
+    assert_eq!(drops(), 1, "pushed out");
+    let mut many = numbered(&folder, 0..MAX_IDENTIFIERS);
+    many.push(item("a"));
+    assert!(items.issue(a, 1, many).0.is_err());
+    assert_eq!(drops(), 1, "refused");
+    issue(&items, a, vec![item("a")]);
+    drop(items.issue(a, 2, vec![item("b")]));
+    assert_eq!(drops(), 1, "an older binding");
+    items.retain(|_, _| false);
+    assert_eq!(drops(), 0);
+    items.sweep();
+    assert_eq!(drops(), 1, "revoked");
+}
+
+#[test]
+fn a_poisoned_table_forgets_everything_and_works_again() {
+    let items = Items::default();
+    let a = controller(1);
+    let id = one(&items, a, "a");
+    let failed = std::thread::scope(|scope| {
+        let failing = scope.spawn(|| {
+            let _table = items.0.lock().unwrap();
+            panic!("synthetic");
+        });
+        failing.join().is_err()
+    });
+    assert!(failed);
+    assert!(!known(&items, a, id));
+    let id = one(&items, a, "a");
+    assert!(known(&items, a, id));
+}

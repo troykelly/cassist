@@ -278,7 +278,7 @@ fn wait_for(what: &str, ready: impl Fn() -> bool) {
 }
 
 #[test]
-fn a_stored_token_survives_a_restart_and_no_route_serves_it_yet() {
+fn a_stored_token_survives_a_restart_and_opens_only_the_app_socket() {
     let fixture = Fixture::new();
     let service = fixture.start().unwrap();
     let grant = player(&service);
@@ -289,12 +289,17 @@ fn a_stored_token_survives_a_restart_and_no_route_serves_it_yet() {
     service.shutdown().unwrap();
 
     let service = fixture.start().unwrap();
-    // 404 and not 401: the token is valid, but has no right to any of these.
-    for path in ["/v1/capabilities", "/v1/sessions", "/v1/providers"] {
-        assert_eq!(get(&service, path, &token), 404, "{path}");
+    // 404 and not 401: the token is valid, but has no right to the others.
+    for (path, expected) in [
+        ("/v1/capabilities", 200),
+        ("/v1/sessions", 404),
+        ("/v1/providers", 404),
+    ] {
+        assert_eq!(get(&service, path, &token), expected, "{path}");
         assert_eq!(get(&service, path, &other), 401, "{path}");
     }
-    assert_eq!(upgrade(&service, &token), 404);
+    assert_eq!(upgrade(&service, &token), 101);
+    assert_eq!(upgrade(&service, &other), 401);
     assert_eq!(status(&redeem_grant(&service, &grant, 1)), 403);
 }
 
@@ -330,7 +335,7 @@ fn a_slow_disk_limits_waiting_pairings_and_loses_none() {
     wait_for("the saves", || slots.available_permits() == REDEEM_SLOTS);
     for grant in &grants {
         let token = pair(&service, grant);
-        assert_eq!(get(&service, "/v1/capabilities", &token), 404);
+        assert_eq!(get(&service, "/v1/capabilities", &token), 200);
     }
 }
 
@@ -395,7 +400,6 @@ fn a_revocation_reports_whether_it_was_saved_and_where() {
 fn a_revocation_closes_sockets_while_the_disk_hangs() {
     let fixture = Fixture::new();
     let service = fixture.start().unwrap();
-    // A player token cannot open a socket yet.
     let [first, second, last] = [(); 3].map(|()| narrow(&service));
     let stored = player(&service);
     let tokens = [&first, &second, &last].map(|grant| pair(&service, grant));
@@ -413,11 +417,14 @@ fn a_revocation_closes_sockets_while_the_disk_hangs() {
         .revoke_grant_saved(first.id, reopen(&fixture))
         .unwrap();
     let open = socket(&tokens[1]);
+    let player_socket = socket(&stored_token);
     let also_waiting = service
         .revoke_grant_saved(second.id, reopen(&fixture))
         .unwrap();
     assert!(open.is_invalidated());
     assert_eq!(slots.available_permits(), 0);
+    drop(open); // Only two sockets fit.
+    assert!(!player_socket.is_invalidated());
 
     // No slot is left. Only the save is missing.
     let open = socket(&tokens[2]);
@@ -427,6 +434,7 @@ fn a_revocation_closes_sockets_while_the_disk_hangs() {
         assert_eq!(get(&service, "/v1/capabilities", token), 401);
     }
     assert!(open.is_invalidated());
+    assert!(player_socket.is_invalidated());
     assert!(service.paired_controllers().unwrap().is_empty());
     let waiting = waiting.wait(Duration::ZERO).unwrap_err();
     assert!(waiting.found);
@@ -457,7 +465,7 @@ fn a_late_pairing_is_listed_recoverable_and_revocable() {
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].grant_id, grant.id);
     let token = pair(&service, &grant);
-    assert_eq!(get(&service, "/v1/capabilities", &token), 404);
+    assert_eq!(get(&service, "/v1/capabilities", &token), 200);
     let revoked = revoke(&service, &fixture, grant.id);
     assert_eq!(revoked, (true, RevocationSave::Saved));
     assert!(service.paired_controllers().unwrap().is_empty());
@@ -717,8 +725,7 @@ fn a_revoked_controller_loses_its_socket_while_the_disk_hangs() {
     let fixture = Fixture::new();
     let service = fixture.start().unwrap();
     pair(&service, &player(&service));
-    // A player token cannot open a socket yet.
-    let response = body(&redeem_grant(&service, &narrow(&service), 1));
+    let response = body(&redeem_grant(&service, &player(&service), 1));
     let id = ControllerId::parse(response["controllerId"].as_str().unwrap()).unwrap();
     let bearer = Secret::parse(response["accessToken"].as_str().unwrap()).unwrap();
     let socket = ws::Admission::new(&service.state, bearer, false, false, false).unwrap();
@@ -777,7 +784,7 @@ fn a_failed_authority_loses_no_stored_pairing_and_refuses_no_token() {
     assert_eq!(save.category(), "pairing_authority_unavailable");
     assert!(!parts.directory_in_use, "a restart is possible at once");
     let service = fixture.start().unwrap();
-    assert_eq!(get(&service, "/v1/capabilities", &token), 404);
+    assert_eq!(get(&service, "/v1/capabilities", &token), 200);
 }
 
 #[test]
