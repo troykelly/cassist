@@ -155,6 +155,18 @@ class RepairsTest(RuntimeCase):
         await self.idle()
         self.assertEqual(self.links, links)  # only a person tries again
 
+    async def test_a_refusal_for_now_keeps_the_repair(self):
+        flow = await self.not_confirmed()
+        for upgrade in ("503", "429"):
+            self.engine.upgrade = upgrade
+            result = await flow.async_step_confirm({})
+            self.assertEqual(result["errors"], {"base": "no_answer"})
+            self.assertEqual(self.issues(), {"not_confirmed"})
+        self.assertNotIn("retry", self.player._timers)
+        self.engine.upgrade = "accept"
+        self.assertIs((await flow.async_step_confirm({}))["type"], FlowResultType.CREATE_ENTRY)
+        self.assertEqual(self.issues(), set())
+
 
 class LeftoverTest(RuntimeCase):
     async def asyncSetUp(self):

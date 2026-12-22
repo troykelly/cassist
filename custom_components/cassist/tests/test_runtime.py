@@ -5,7 +5,11 @@ import unittest
 from dataclasses import replace
 from unittest.mock import AsyncMock, patch
 
-from homeassistant.config_entries import ConfigEntry, ConfigEntryState
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigEntryDisabler,
+    ConfigEntryState,
+)
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import CoreState
 
@@ -227,11 +231,15 @@ class ConnectionTest(RuntimeCase):
         self.engine.upgrade = "503"
         self.entry = await self.add_entry(watched=False)
         player = await self.set_up(self.entry)
-        await self.until(lambda: player.access is Access.WAITING)
+        await self.until(lambda: player.access is Access.NO_ANSWER)
         self.time.advance(3600)
         await self.idle()
         self.assertEqual((self.links, self.engine.connections), (1, 0))
         self.assertIs(self.entry.state, ConfigEntryState.LOADED)
+        self.engine.upgrade = "accept"  # and a reload is the way out
+        await self.unload(self.entry)
+        player = await self.set_up(self.entry)
+        await self.until(lambda: player.access is Access.LIVE)
 
     async def test_the_first_live_watch_permits_reconnecting(self):
         await self.live(watched=False)
@@ -341,9 +349,24 @@ class ConnectionTest(RuntimeCase):
     async def test_removal_deletes_the_token(self):
         await self.live()
         await self.unload(self.entry)
-        async with self.entry.setup_lock:
-            await self.entry.async_remove(self.hass)
+        await self.remove()
         self.assertIsNone(await self.pairings.pairing(self.entry.data["pairing"]))
+
+    async def test_removal_soon_after_pairing_again_leaves_no_token(self):
+        for reloaded in (True, False):
+            with self.subTest(reloaded=reloaded):
+                await self.live()
+                kept = await self.add_entry()
+                object.__setattr__(kept, "disabled_by", ConfigEntryDisabler.USER)
+                handles = [self.entry.data["pairing"], await self.pair_again()]
+                if reloaded:
+                    await self.unload(self.entry)
+                    self.player = await self.set_up(self.entry)
+                    await self.until(lambda: self.player.access is Access.LIVE)
+                await self.remove()
+                self.assertEqual([await self.pairings.pairing(handle) for handle in handles], [None, None])
+                self.assertIsNotNone(await self.pairings.pairing(kept.data["pairing"]))
+                del self.hass.config_entries._entries[kept.entry_id]
 
     async def test_two_ends_wait_for_the_same_work(self):
         player = await self.live()
@@ -366,6 +389,48 @@ class ConnectionTest(RuntimeCase):
             self.assertTrue(await unload)
         self.assertEqual((player._tasks, self.time.timers), (set(), []))
         self.assertEqual(await self.flags(), (True, True))
+
+    async def test_an_end_that_gives_up_does_not_free_the_next_one(self):
+        player = await self.live()
+        gate = asyncio.Event()
+        close = player._link.close
+
+        async def slow():
+            await gate.wait()
+            await close()
+
+        with patch.object(player._link, "close", slow):
+            first = asyncio.create_task(player.stop())
+            await self.idle()
+            first.cancel()
+            await asyncio.wait([first])
+            second = asyncio.create_task(player.stop())
+            await self.idle()
+            self.assertFalse(second.done())
+            gate.set()
+            await second
+        self.assertEqual((player._tasks, self.time.timers), (set(), []))
+        self.assertEqual(await self.flags(), (True, True))
+
+    async def test_core_really_stops(self):
+        """Core cancels background tasks first, and only then tells anybody."""
+        for command_open in (False, True):
+            with self.subTest(command_open=command_open):
+                if command_open:
+                    await self.asyncSetUp()  # another Core and engine
+                player = await self.live()
+                task = None
+                if command_open:
+                    self.engine.answer(HOLD)
+                    task = asyncio.create_task(player.command(NEXT, person=True))
+                    await self.until(lambda: self.engine.commands)
+                await self.hass.async_stop(force=True)
+                if task is not None:
+                    self.assertEqual(await task, Reply("unknown"))
+                self.assertEqual((player._tasks, self.time.timers, player._link), (set(), [], None))
+                # Read what is on disk, not what this run remembers.
+                stored = await PairingFile(self.hass).pairing(self.entry.data["pairing"])
+                self.assertEqual((stored.watched, stored.settled), (True, not command_open))
 
     async def slow_setup(self):
         """Start a setup whose platforms are not loaded yet."""
@@ -432,10 +497,6 @@ class ConnectionTest(RuntimeCase):
         self.assertIs(player.access, Access.LIVE)
         return player
 
-    async def remove(self):
-        async with self.entry.setup_lock:
-            await self.entry.async_remove(self.hass)
-
     async def test_removal_after_a_failed_unload_still_ends_everything(self):
         player = await self.failed_unload()
         await self.remove()
@@ -467,7 +528,7 @@ class ConnectionTest(RuntimeCase):
     async def test_a_token_that_cannot_be_deleted_does_not_keep_the_connection(self):
         player = await self.failed_unload()
         with (
-            patch.object(PairingFile, "delete", side_effect=StorageFailed),
+            patch.object(PairingFile, "remove", side_effect=StorageFailed),
             self.assertLogs("custom_components.cassist", "WARNING"),
         ):
             await self.remove()
@@ -640,9 +701,10 @@ class CommandTest(RuntimeCase):
         first = asyncio.create_task(player.command(NEXT, person=True))
         await self.until(lambda: self.engine.commands)
         self.assertEqual(await player.command(PAUSE, person=True), Reply("error", "rate_limited"))
-        stops = await asyncio.gather(*(player.command(STOP, person=True) for _ in range(2)))
-        self.assertEqual(stops, [Reply("accepted")] * 2)
+        stops = [asyncio.create_task(player.command(STOP, person=True)) for _ in range(2)]
+        await self.until(lambda: len(self.engine.commands) == 2)
         await self.engine.release()
+        self.assertEqual(await asyncio.gather(*stops), [Reply("accepted")] * 2)
         self.assertEqual(await first, Reply("accepted"))
         self.assertEqual([command["kind"] for command in self.engine.commands], ["next", "stop"])
 
@@ -658,6 +720,35 @@ class CommandTest(RuntimeCase):
         self.assertEqual(await self.refused(STOP, person=False), "automation_refused")
         self.time.advance(60)
         self.assertFalse(self.player.unconfirmed)
+
+    async def test_pairing_again_keeps_the_block_and_adds_none(self):
+        for unknown in (True, False):
+            with self.subTest(unknown=unknown):
+                await self.live()
+                if unknown:
+                    await self.unknown()
+                old = self.entry.data["pairing"]
+                await self.pair_again()
+                await self.unload(self.entry)
+                if unknown:
+                    await self.pairings.delete(old)  # the copy must do then
+                self.player = await self.set_up(self.entry)
+                self.assertEqual(self.player.unconfirmed, unknown)
+                await self.unload(self.entry)
+
+    async def test_an_error_that_ends_access_while_a_watch_is_registered(self):
+        for code, access in (("invalid_request", Access.WAITING), ("not_found", Access.REMOVED)):
+            with self.subTest(code=code):
+                player = await self.live()
+                with patch.object(self.engine, "_watch", self.silence):
+                    await self.unknown()
+                    self.assertTrue(player._trying)
+                    self.engine.answer({"code": code})
+                    self.assertEqual(await player.command(STOP, person=True), Reply("error", code))
+                    await self.until(lambda player=player: not player._trying)
+                self.assertIs(player.access, access)
+                self.assertEqual("retry" in player._timers, access is Access.WAITING)
+                await self.unload(self.entry)
 
     async def test_a_clean_unload_starts_without_a_block(self):
         await self.live()

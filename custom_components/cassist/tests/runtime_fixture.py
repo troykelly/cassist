@@ -134,6 +134,20 @@ class RuntimeCase(unittest.IsolatedAsyncioTestCase):
         async with entry.setup_lock:
             return await entry.async_unload(self.hass, integration=self.integration)
 
+    async def remove(self):
+        """Remove the entry as Core does, up to its registries."""
+        await self.hass.config_entries._async_remove(self.entry.entry_id)
+
+    async def pair_again(self):
+        """Give the entry a new token as the flow does, before the reload."""
+        attempt = await self.pairings.begin_attempt(NAME)
+        credentials = replace(self.engine.credentials(), _expires=int(self.time.wall + 30 * DAY))
+        handle = await self.pairings.save(credentials, attempt=attempt)
+        await self.pairings.set_flags(handle, watched=True)
+        await self.pairings.adopt(attempt, handle, self.entry.data["pairing"])
+        object.__setattr__(self.entry, "data", MappingProxyType({"pairing": handle}))
+        return handle
+
     async def live(self, **options):
         """An entry with a live watch."""
         self.entry = await self.add_entry(**options)

@@ -42,6 +42,7 @@ from .const import (
     RECONNECT_SECONDS,
     REMINDER_SECONDS,
     REQUEST_SECONDS,
+    WATCH_RETRY_CODES,
 )
 from .storage import PairingFile, StorageFailed
 
@@ -62,7 +63,6 @@ BROWSE_SECONDS = 20
 BROWSE_PAGES = 16
 BROWSE_WAITING = 4
 # Any other error says that the engine does not follow the contract.
-_WATCH_LATER = {"lost", "resync_required", "unavailable", "rate_limited", "deadline_exceeded", "cancelled"}
 _COMMAND_ERRORS = {"unavailable", "rate_limited", "deadline_exceeded", "cancelled", "forbidden"}
 
 type Attempt = Literal["ok", "not_confirmed", "no_answer"]
@@ -78,6 +78,7 @@ class Access(StrEnum):
     REMOVED = auto()
     NOT_CONFIRMED = auto()
     UPDATE_NEEDED = auto()
+    NO_ANSWER = auto()  # never live with this pairing: nothing tries again
 
 
 class Timer(Protocol):
@@ -352,7 +353,7 @@ class PlayerRuntime:
                 self._end(Access.UPDATE_NEEDED)
             case RequestFailed(code="not_found"):
                 self._end(Access.REMOVED)
-            case RequestFailed(code=code) if code not in _WATCH_LATER:
+            case RequestFailed(code=code) if code not in WATCH_RETRY_CODES:
                 self._end(Access.UPDATE_NEEDED)
             case RequestFailed():
                 if error.code == "lost":
@@ -362,16 +363,13 @@ class PlayerRuntime:
                 if not isinstance(error, client.Unavailable):
                     # Only the type: a text could hold something private.
                     _LOGGER.error("Unexpected %s while connecting to the player", type(error).__name__)
-                retry_after = getattr(error, "retry_after", None)
                 self._drop_link()
-                if repair and retry_after is None:
-                    # Still not confirmed, and only a person may try again.
+                if repair:
+                    # The repair stays until a connection works, and only a
+                    # person may try again.
                     self._end(Access.NOT_CONFIRMED)
                     return "no_answer"
-                # Only the confirmed player can have sent a Retry-After.
-                if retry_after is not None:
-                    self._set_issue(issues.NOT_CONFIRMED, False)
-                self._wait(retry_after)
+                self._wait(getattr(error, "retry_after", None))
         return "ok"
 
     def _live(self, snapshot: Snapshot) -> None:
@@ -409,8 +407,9 @@ class PlayerRuntime:
                 self._drop_link()
             self._set_timer("retry", delay, self._start_attempt)
         else:
-            # Never live with this pairing: only a person may try again.
+            # The contract forbids another attempt; a reload makes one.
             self._drop_link()
+            self.access = Access.NO_ANSWER
         self._notify()
 
     def _end(self, access: Access) -> None:
@@ -701,6 +700,7 @@ async def async_remove_player(hass: HomeAssistant, entry: ConfigEntry) -> None:
     handle = entry.data.get(CONF_PAIRING)
     if isinstance(handle, str):
         try:
-            await PairingFile.get(hass).delete(handle)
+            # Core has taken this entry out of its list already.
+            await PairingFile.get(hass).remove(handle, issues.used_handles(hass))
         except StorageFailed:
             _LOGGER.warning("Could not delete the saved pairing of %s", entry.title)
