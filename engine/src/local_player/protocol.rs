@@ -149,6 +149,11 @@ impl PairCode {
         let plain = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
         ((1..=Self::MAX).contains(&code.len()) && code.bytes().all(plain)).then_some(Self(code))
     }
+
+    /// Only for the one place that prints it.
+    pub(super) fn reveal(&self) -> &str {
+        &self.0
+    }
 }
 
 impl Serialize for PairCode {
