@@ -1,0 +1,138 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: Apache-2.0
+"""Stands in for the player: reports what systemd passed and what its sandbox allows. Synthetic, no secrets.
+
+Usage: probe_payload.py REPORT [once]
+"""
+import ctypes, errno, fcntl, json, mmap, os, select, signal, socket, stat, struct, subprocess, sys
+
+
+def attempt(action):
+    try:
+        action()
+        return 'ok'
+    except OSError as error:
+        return errno.errorcode.get(error.errno, str(error))
+
+
+def descriptors(pid='self'):
+    found = {}
+    for name in os.listdir(f'/proc/{pid}/fd'):
+        try:
+            found[name] = os.readlink(f'/proc/{pid}/fd/{name}').split('[')[0]
+        except OSError:
+            pass  # The one used for listing.
+    return found
+
+
+def child_descriptors():
+    """What a helper started like the engine starts ffmpeg would hold: nothing is closed for it."""
+    child = subprocess.Popen(['/bin/cat'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, close_fds=False, env={})
+    try:
+        # Only sockets: the child may still be loading its libraries.
+        return [name for name, target in descriptors(child.pid).items() if target.startswith('socket')]
+    finally:
+        child.stdin.close()
+        child.wait()
+
+
+def uring_socket(family, port):
+    """Create a socket through io_uring, which RestrictAddressFamilies does not cover, and connect it."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    parameters = ctypes.create_string_buffer(120)
+    ring = libc.syscall(425, 1, parameters)  # io_uring_setup, the same number on x86-64 and arm64
+    if ring < 0:
+        return errno.errorcode[ctypes.get_errno()]
+    try:
+        entries = struct.unpack_from('10I', parameters)
+        sq = struct.unpack_from('8I', parameters, 40)
+        cq = struct.unpack_from('8I', parameters, 80)
+        submit = mmap.mmap(ring, sq[6] + entries[0] * 4, offset=0)
+        complete = mmap.mmap(ring, cq[5] + entries[1] * 16, offset=0x8000000)
+        requests = mmap.mmap(ring, 64, offset=0x10000000)
+        requests[:64] = struct.pack('<BBHiQQIIQ', 45, 0, 0, family, socket.SOCK_STREAM, 0, 0, 0, 1).ljust(64, b'\0')
+        struct.pack_into('I', submit, sq[6], 0)
+        struct.pack_into('I', submit, sq[1], 1)
+        if libc.syscall(426, ring, 1, 1, 1, None, 0) < 0:
+            return errno.errorcode[ctypes.get_errno()]
+        result = struct.unpack_from('<Qi', complete, cq[5])[1]
+        if result < 0:
+            return errno.errorcode[-result]
+        made = socket.socket(fileno=result)
+        connected = attempt(lambda: made.connect(('127.0.0.1', port)))
+        made.close()
+        return f'created, connect: {connected}'
+    finally:
+        os.close(ring)
+
+
+def main():
+    path, once = sys.argv[1], 'once' in sys.argv[2:]
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    passed = int(os.environ.get('LISTEN_FDS', 0)) if os.environ.get('LISTEN_PID') == str(os.getpid()) else 0
+    report = {
+        'pid': os.getpid(), 'listen_fds': passed, 'names': os.environ.get('LISTEN_FDNAMES'),
+        'stdin_is_socket': stat.S_ISSOCK(os.fstat(0).st_mode), 'descriptors': descriptors(),
+        'seccomp': [line.split()[1] for line in open('/proc/self/status') if line.startswith('Seccomp:')][0],
+        'etc_writable': os.access('/etc', os.W_OK), 'uid_map': open('/proc/self/uid_map').read().split(),
+        'socket': {name: attempt(lambda: socket.socket(getattr(socket, name), socket.SOCK_STREAM).close())
+                   for name in ('AF_UNIX', 'AF_INET', 'AF_INET6')},
+        'netlink': attempt(lambda: socket.socket(socket.AF_NETLINK, socket.SOCK_RAW).close()),
+    }
+    number = 3 if passed else 0 if report['stdin_is_socket'] else None
+    listener = None
+    if number is not None:
+        report['cloexec_as_passed'] = bool(fcntl.fcntl(number, fcntl.F_GETFD) & fcntl.FD_CLOEXEC)
+        report['child_before'] = child_descriptors()
+        listener = socket.socket(fileno=fcntl.fcntl(number, fcntl.F_DUPFD_CLOEXEC, 5))
+        if number:
+            os.close(number)
+        else:
+            null = os.open('/dev/null', os.O_RDONLY)
+            os.dup2(null, 0)
+            os.close(null)
+        report['child_after'] = child_descriptors()
+        report['nonblocking'] = attempt(lambda: listener.setblocking(False))
+        report['address'] = listener.getsockname()
+        report['listening'] = listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+    report['uring_inet'] = uring_socket(socket.AF_INET, report.get('address', [0, 9])[1])
+    ffmpeg = '/usr/bin/ffmpeg'
+    if os.path.exists(ffmpeg):
+        port = report.get('address', [0, 9])[1]
+        # Without the filter it connects and waits for data, so its own limit ends it.
+        run = subprocess.run([ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error', '-rw_timeout', '3000000', '-f', 's16le',
+                              '-i', f'tcp://127.0.0.1:{port}', '-f', 'null', '-'],
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, env={})
+        report['ffmpeg_tcp'] = [run.returncode, run.stderr.strip()[-160:]]
+
+    def save():
+        with open(path + '.tmp', 'w') as file:
+            json.dump(report, file, indent=1)
+        os.rename(path + '.tmp', path)
+
+    save()
+    if listener is None:
+        if not once:
+            signal.pause()
+        return
+    poll = select.epoll()
+    poll.register(listener, select.EPOLLIN)
+    while True:
+        for _ in poll.poll(5 if once else -1):
+            peer, _ = listener.accept()  # accept4 with SOCK_CLOEXEC
+            tcp = socket.IPPROTO_TCP
+            report['accepted'] = {'cloexec': not peer.get_inheritable(), **{name: attempt(
+                lambda: peer.setsockopt(level, option, value)) for name, level, option, value in (
+                    ('nodelay', tcp, socket.TCP_NODELAY, 1), ('keepalive', socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+                    ('idle', tcp, socket.TCP_KEEPIDLE, 15), ('interval', tcp, socket.TCP_KEEPINTVL, 5),
+                    ('probes', tcp, socket.TCP_KEEPCNT, 3), ('user_timeout', tcp, socket.TCP_USER_TIMEOUT, 30000))}}
+            save()
+            report['sent'] = attempt(lambda: peer.sendall(f'{os.getpid()}\n'.encode()))
+            peer.close()
+            save()
+        if once:
+            return
+
+
+main()

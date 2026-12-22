@@ -197,6 +197,23 @@ built from and checked against the selected SDK stubs in private scratch; it is
 not reused or distributed. The step installs nothing and uploads no APK, key,
 system image, or worktree files.
 
+## LAN listener under systemd
+
+The [hosted listener check](../.github/workflows/lan-listener.yml) starts synthetic
+units in the systemd user manager of three Ubuntu runners (22.04, 24.04 and 26.04).
+A small program stands in for the player. It uses the installer's own sandbox and
+checks that a socket unit can pass a TCP listener while the service cannot open a
+network socket, that the service starts without the listener, and what stopping and
+crashing do. It needs no secrets and refuses to run anywhere else.
+
+Ubuntu 24.04 and later limit user namespaces through AppArmor, and the player's
+service needs one. So its first step runs the installer's own check on the unchanged
+runner and requires a refusal that names AppArmor. The run page shows that text as a
+warning: **the player cannot be installed there as the system is**. Only then does the
+job lift the limit on its throwaway machine. A pass does not show that the
+installer works on a stock Ubuntu 24.04 or later, and it covers neither Debian,
+Raspberry Pi OS, sound nor the engine itself.
+
 ## Home Assistant
 
 `bin/ha-setup` installs isolated environments with uv; the test plugin pins an
