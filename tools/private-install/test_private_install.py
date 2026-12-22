@@ -864,6 +864,95 @@ class PrivateInstallTest(unittest.TestCase):
             if schema is not True:  # Equal to 1, as before.
                 self.refuse('is damaged', lambda: self.installer().status())
 
+    NEWER = {'future': {'ratio': 'R', 'name': 'é'}}
+
+    def newer_record(self, **changes):
+        """An install whose record a newer version wrote, in its own layout. Returns the bytes."""
+        self.edit_record(**self.NEWER, **changes)
+        path = self.root / 'state.json'
+        text = json.dumps(json.loads(path.read_text()), ensure_ascii=False, indent=3).replace('"R"', '1.10')
+        path.write_text(f' {text}\n\n', encoding='utf-8')
+        return path.read_bytes()
+
+    def newer_tool(self):
+        """The version that knows the extra field."""
+        return unittest.mock.patch.dict(private_install.EMPTY, {'future': None})
+
+    def test_an_unfinished_uninstall_keeps_a_newer_record(self):
+        def offline():
+            (self.state / 'manager').write_text('offline\n')
+        self.install()
+        self.upgrade_to('two')
+        before = self.newer_record()
+        self.save_world('newer record')
+        path = self.root / 'state.json'
+        for hinder in (offline, (self.state / 'stuck').touch):
+            self.load_world('newer record')
+            hinder()
+            for _ in range(2):  # A repeat warns again and changes nothing more.
+                tool = self.installer()
+                with self.assertRaises(Failed):
+                    tool.uninstall()
+                self.assertIn('may leave things that only the newer one knows about', '\n'.join(tool.output))
+                self.assertEqual(path.read_bytes(), before.replace(b'"pending": null', b'"pending": "uninstall"'))
+            self.refuse('was written by a newer version', self.install)
+            (self.state / 'manager').write_text('running\n')
+            (self.state / 'stuck').unlink(missing_ok=True)
+            with self.newer_tool():
+                self.assertIn('An uninstall was interrupted. Run uninstall to finish it.', self.status_output())
+                self.installer().uninstall()
+            self.assert_removed()
+
+    def test_interrupted_uninstall_of_a_newer_record(self):
+        self.install()
+        self.newer_record()
+        self.save_world('interrupt newer')
+
+        def kept():
+            if (self.root / 'state.json').exists():
+                self.assertEqual(self.record()['future'], {'ratio': 1.1, 'name': 'é'})
+
+        def uninstall(tool):
+            kept()
+            tool.uninstall()
+        self.each_step('interrupt newer', uninstall, self.assert_removed, kept)
+
+    def test_a_newer_record_that_cannot_be_changed_safely_is_not_written(self):
+        self.install()
+        active = self.record()['active']
+        self.save_world('current record')
+        path = self.root / 'state.json'
+        cases = [{'pending': 'a-new-word'}, {'pending': {**active, 'future': 1}}, {'pending': ...}]
+        texts = [lambda data: data.replace(b'"pending"', b'"pending": null, "pending"'),
+                 lambda data: b'\xef\xbb\xbf' + data, lambda data: data.decode().encode('utf-16')]
+        for changes, alter in [(case, bytes) for case in cases] + [({}, text) for text in texts]:
+            self.load_world('current record')
+            before = alter(self.newer_record(**changes))
+            path.write_bytes(before)
+            (self.state / 'stuck').touch()
+            tool = self.installer()
+            with self.subTest(before), self.assertRaisesRegex(Failed, 'did not stop'):
+                tool.uninstall()
+            self.assertEqual(path.read_bytes(), before)
+            self.assertIn('The install record was left unchanged', '\n'.join(tool.output))
+            (self.state / 'stuck').unlink()
+            self.installer().uninstall()
+            self.assert_removed()
+
+    def test_only_a_started_uninstall_replaces_the_service_file_as_proof(self):
+        self.install()
+        self.newer_record()
+        self.unit.unlink()
+        self.link.unlink()
+        self.refuse('No service file proves', lambda: self.installer().uninstall())
+        self.newer_record(pending='uninstall')
+        self.save_world('started')
+        self.unit.write_text('[Service]\nExecStart=/bin/true\n')  # A foreign service still stops it.
+        self.refuse('not created by this tool', lambda: self.installer().uninstall())
+        self.load_world('started')
+        self.assertIn('An uninstall had already started', self.uninstall_output())
+        self.assert_removed()
+
     def test_an_unusable_path_in_the_record_is_damage(self):
         self.install()
         self.upgrade_to('two')

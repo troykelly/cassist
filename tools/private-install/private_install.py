@@ -43,6 +43,8 @@ EXCEPTION_KEYS = {'schema', 'machine', 'decision'}  # 'owner' is optional: the r
 SETTINGS = ('library', 'device', 'ffmpeg', 'aplay')
 COMMIT = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})\Z')
 KEEP = 3  # Active, rollback and one more.
+# 'pending' is None, a version entry or UNINSTALL. A new word there needs a higher
+# schema: older versions would call the record damaged, and they write UNINSTALL there.
 EMPTY = {'schema': 1, 'unit': None, 'unit_digest': None, 'command': None, 'active': None, 'previous': None,
          'pending': None}
 # The first commit whose tool can read a record with the 'command' field.
@@ -108,6 +110,7 @@ class NoAnswer(Refused):
 
 class NoRecord(Refused):
     """The install folder is there, but its record is damaged or missing."""
+    started = False  # Whether the record says that an uninstall has started.
 
     def __init__(self, what):
         super().__init__(f'{what} Nothing was changed. If this tool made that folder, run uninstall: it removes what '
@@ -118,7 +121,8 @@ class NoRecord(Refused):
 class NewerRecord(NoRecord):
     """The record has parts that this version does not know."""
 
-    def __init__(self, what):
+    def __init__(self, what, started):
+        self.started = started
         self.what = f'{what} This version may leave things that only the newer one knows about.'
         Refused.__init__(self, f'{what} Nothing was changed. Use the tool from the checkout that made it, or a newer '
                          'one. If you no longer have it, uninstall with this one removes what it can prove is its own, '
@@ -239,6 +243,33 @@ def sync_directory(path):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def with_uninstall(data):
+    """The bytes of a newer version's record with only 'pending' changed, or None if that is not certain."""
+    try:
+        text = data.decode('utf-8')
+        before = json.loads(text)
+        decoder, space = json.JSONDecoder(), re.compile(r'[ \t\n\r]*')
+        spans, position = [], text.index('{') + 1
+        while True:
+            name, position = decoder.raw_decode(text, space.match(text, position).end())
+            position = space.match(text, position).end() + 1  # The colon: json.loads() accepted the text.
+            start = space.match(text, position).end()
+            _, position = decoder.raw_decode(text, start)
+            if name == 'pending':
+                spans.append((start, position))
+            position = space.match(text, position).end() + 1
+            if text[position - 1] == '}':
+                break
+        (start, end), = spans  # Exactly one.
+        old = before['pending']
+        if not (old in (None, UNINSTALL) or valid_entry(old)):
+            return None  # It means something that only the newer version knows.
+        result = f'{text[:start]}{json.dumps(UNINSTALL)}{text[end:]}'
+        return result.encode('utf-8') if json.loads(result) == {**before, 'pending': UNINSTALL} else None
+    except (ValueError, KeyError, IndexError, TypeError):
+        return None
 
 
 def valid_path(value):
@@ -466,7 +497,7 @@ class Installer:
                 return dict(EMPTY)
             if isinstance(state, dict) and newer(state):
                 raise NewerRecord(f'The install record {shown(str(self.state_file))} was written by a newer version '
-                                  'of this tool.')
+                                  'of this tool.', state.get('pending') == UNINSTALL)
             raise NoRecord(f'The install record {shown(str(self.state_file))} is damaged.')
         if not any_unit and state['unit'] is not None and real(state['unit']) != real(self.unit):
             raise Refused(f'This install put its service in {shown(state["unit"])}, but this run would use '
@@ -478,6 +509,23 @@ class Installer:
         state = {**self.load(), 'unit': str(self.unit), **changes}
         self.write(self.state_file, json.dumps(state, indent=1, sort_keys=True).encode() + b'\n')
         return state
+
+    def mark_uninstall(self):
+        """Record that an uninstall has started. In a newer version's record, change nothing else."""
+        try:
+            data = self.state_file.read_bytes()
+            state = json.loads(data)
+        except (OSError, ValueError):
+            state = None
+        if not isinstance(state, dict) or not newer(state):
+            self.save(pending=UNINSTALL)
+            return
+        marked = with_uninstall(data)
+        if marked is None:
+            self.say('The install record was left unchanged, because this version cannot safely add to it that an '
+                     'uninstall has started.')
+        elif marked != data:
+            self.write(self.state_file, marked)
 
     @contextmanager
     def locked(self):
@@ -1897,7 +1945,7 @@ class Installer:
         try:
             recorded = self.load(any_unit=True)['unit']
         except NoRecord as error:
-            recorded = self.prove(error.what, problems)
+            recorded = self.prove(error, problems)
         if recorded:
             self.unit = Path(recorded)  # Where the install put it, whatever this shell says now.
         if problems:
@@ -1912,7 +1960,7 @@ class Installer:
         try:
             with self.locked():
                 self.guard(removing=True)
-                self.save(pending=UNINSTALL)
+                self.mark_uninstall()
                 self.remove_files()
         except OSError as error:
             raise Failed(f'The uninstall is not finished. {self.blocked(error)}\nThen run uninstall again.') from error
@@ -1924,16 +1972,23 @@ class Installer:
                 self.say(f'Left {shown(str(path))}: this tool did not create it.')
         self.say('The player was removed. Your music folder was not touched.')
 
-    def prove(self, what, problems):
-        """Without a record, our own service file must name this folder. Returns its path, or refuses with steps."""
+    def prove(self, record, problems):
+        """Without a record we can use, prove that this folder is ours, or refuse with steps.
+
+        The proof is our own service file naming it, or a newer version's record saying
+        that an uninstall has started. Returns the service file's path, if there is one.
+        """
+        what = record.what
         self.refuse_mounts()  # Never suggest deleting a folder with a drive in it.
         steps = []
         try:
             units = self.unit_files() if problems else self.guard(removing=True)
-            if units and (not os.path.lexists(self.state_file) or stat.S_ISREG(os.lstat(self.state_file).st_mode)):
+            ordinary = not os.path.lexists(self.state_file) or stat.S_ISREG(os.lstat(self.state_file).st_mode)
+            if (units or record.started) and ordinary:
                 self.proven = True
-                self.say(f'{what} The service file shows that this folder is its own, so the uninstall continues.')
-                return str(units[0])
+                self.say(f'{what} ' + ('The service file shows that this folder is its own' if units else
+                                       'An uninstall had already started') + ', so the uninstall continues.')
+                return str(units[0]) if units else None
             reasons = ['No service file proves that this folder belongs to this tool.' if not units else
                        f'{shown(str(self.state_file))} is not an ordinary file.']
             steps += [f'systemctl --user stop {UNIT}']
@@ -1960,7 +2015,7 @@ class Installer:
         if not self.root.exists() and not units:
             raise Refused(*problems)
         with self.locked():
-            self.save(pending=UNINSTALL)
+            self.mark_uninstall()
             removed = self.remove_links(units)
         start = ('Its start link was removed, so the player will not start by itself again.' if removed else
                  'No link that starts the player by itself was found.')
