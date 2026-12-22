@@ -138,6 +138,18 @@
       "title": "No connection to {name} for a day or more",
       "description": "Home Assistant has had no working connection to {name} for a day or more. It keeps trying, and this message goes away by itself when the connection works.\n\n- Check that the music computer is on, the player is running and both are on your network.\n- If the player has a new address, go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reconfigure**.\n\nIf you turned the player off on purpose, you can ignore this message."
     },
+    "pairings_unreadable": {
+      "title": "Old Cassist pairings may be left on the player",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Check for old pairings",
+            "description": "Home Assistant could not read its saved pairings with Cassist players, so it does not know which ones are left. A copy of an old key may also remain in the files or backups of Home Assistant. A key stops working when its pairing is removed on the player.\n\nOn each music computer that was paired:\n\n1. Run this to see the pairings, newest first:\n   `{paired_command}`\n2. Remove each pairing that you no longer use, with its ID from the list. For ID 3, run:\n   `{unpair_command} 3`\n   If you have paired again since then, keep that new pairing.\n3. When this is done, select **Done**.",
+            "submit": "Done"
+          }
+        }
+      }
+    },
     "pairing_uncertain_again": {
       "title": "A Cassist pairing may be left on the player",
       "fix_flow": {
@@ -305,7 +317,7 @@
       "message": "The saved pairing is missing. Pair again with a new code."
     },
     "pairing_unreadable": {
-      "message": "Home Assistant could not read or save its pairing with the player, so it did not connect. Check that the disk of Home Assistant works and is not full. Then go to Settings > Devices & services > Cassist, open the three dots next to the player and select Reload. If this message comes back, restore a backup of Home Assistant."
+      "message": "Home Assistant could not read or save its pairings with Cassist players, so it did not connect. Try these in order. 1. Check that the disk of Home Assistant works and is not full. Then go to Settings > Devices & services > Cassist, open the three dots next to the player and select Reload. 2. If you went back to an older version of Home Assistant or Cassist, update it again. 3. Remove all Cassist players from Home Assistant, then add them again with new codes. Names, history and automations may need fixing afterwards. 4. Only if nothing else helps, restore a backup of Home Assistant. It can bring back an old pairing that no longer works."
     }
   },
   "common": {

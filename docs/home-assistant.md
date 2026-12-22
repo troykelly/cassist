@@ -83,7 +83,7 @@ integration cannot prevent this.
 
 ## Old pairings stay on the player
 
-Backups of Home Assistant contain the key that controls your player. Keep them private. If you remove the integration, Home Assistant normally deletes its own copy of the key. If it could not read the file with the key, a copy can stay in its `.storage` folder. Then remove the pairing on the player, as shown below. If you pair again, it deletes the old key once the new one has worked for about a minute. Older backups still contain it. The player lists an old pairing until it ends, which can take 30 days. To remove it at once, run this on the music computer, as the user who runs the player:
+Backups of Home Assistant contain the key that controls your player. Keep them private. If you remove the integration, Home Assistant normally deletes its own copy of the key. It cannot do so if the file with the key was damaged, came from a newer version or could not be read. Then a copy can stay in its `.storage` folder. The sure way to make a key useless is to remove its pairing on the player, as shown below. If you pair again, it deletes the old key once the new one has worked for about a minute. Older backups still contain it. The player lists an old pairing until it ends, which can take 30 days. To remove it at once, run this on the music computer, as the user who runs the player:
 
 ```sh
 cassist-engine player paired      # the list, newest first, with an ID for each
