@@ -1888,3 +1888,34 @@ fn a_ninth_connection_gets_no_session_watch() {
     assert!(matches!(failed, Err(Problem::NotFound)));
     assert!(watch(7).is_ok());
 }
+
+/// For both kinds of watch, from the connection to the revocation.
+#[test]
+fn a_kept_seat_waits_for_its_controller_and_holds_no_connection() {
+    for (acl, op, body) in [
+        (AccessList::for_local_player(), "localplayer.watch", "{}"),
+        (engine(), "session.watch", r#"{"scope":"list"}"#),
+    ] {
+        let (rig, _events) = Rig::with(Permission::Control, acl);
+        let app = &rig.service.state.app;
+        let open = |n: u8| {
+            let id = ControllerId::parse(&URL_SAFE_NO_PAD.encode([n; 16])).unwrap();
+            app.watches().open(id, 0)
+        };
+        let _others: Vec<_> = (0..7).map(|n| open(n).unwrap()).collect();
+        for _ in 0..2 {
+            rig.connect(async |peer| {
+                peer.request(1, op, body).await;
+                assert_eq!(peer.json().await["type"], "result", "{op}");
+            });
+            assert!(open(8).is_none(), "{op}: the seat is kept");
+            let connections = app.0.lock().unwrap();
+            assert!(connections.iter().all(Option::is_none), "{op}");
+        }
+        rig.revoke();
+        assert!(
+            open(8).is_some(),
+            "{op}: nothing is kept after a revocation"
+        );
+    }
+}
