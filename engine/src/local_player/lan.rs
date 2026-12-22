@@ -55,7 +55,8 @@ const CLOCK_WRONG: &str = "identity_clock_wrong";
 const CLOCK_AHEAD: &str = "pairing_clock_ahead";
 const STORED_CLOCK_AHEAD: &str = "pairing_stored_clock_ahead";
 const UNAVAILABLE: &str = "lan_unavailable";
-/// This version pairs nobody, as devices could not use the player.
+/// A device could not use the player, so nobody is paired. The player always lends
+/// itself to the service, so this protects only against a fault here.
 const NOT_OFFERED: &str = "lan_player_not_offered";
 const IDENTITY_IN_USE: &str = "identity_in_use";
 const STORE_IN_USE: &str = "pairing_store_in_use";
@@ -190,9 +191,6 @@ pub(super) struct Lan {
     latest_code: Mutex<Option<GrantId>>,
     /// Locked only for steps that never wait for the disk.
     phase: Mutex<Phase>,
-    /// Tests of pairing set this, as the service has no player yet.
-    #[cfg(test)]
-    pretend_offered: std::sync::atomic::AtomicBool,
 }
 
 enum Phase {
@@ -319,8 +317,6 @@ impl Lan {
             log,
             latest_code: Mutex::default(),
             phase: Mutex::new(Phase::Starting),
-            #[cfg(test)]
-            pretend_offered: true.into(),
         }
     }
 
@@ -350,6 +346,10 @@ impl Lan {
         }
     }
 
+    /// Always call this at the end: the running service has the link to the player,
+    /// whose shared state has this. Only taking the service out here ends that
+    /// circle, so that all of it is freed.
+    ///
     /// Call it only after `run` was aborted and has ended. Waits for `limit` at
     /// most, and reports what went wrong only to the log.
     pub(super) async fn stop(&self, limit: Duration) {
@@ -530,20 +530,9 @@ impl Lan {
         respond(self.with_service(|running| self.issue(running, view_only)))
     }
 
-    fn is_offered(&self, service: &LocalService) -> bool {
-        #[cfg(test)]
-        if self
-            .pretend_offered
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return true;
-        }
-        service.offers_player()
-    }
-
     fn issue(&self, running: &Running, view_only: bool) -> Result<LanAnswer, Refusal> {
         let service = &running.service;
-        if !self.is_offered(service) {
+        if !service.offers_player() {
             return Err(NOT_OFFERED.into());
         }
         if (self.system.now)().is_none_or(|now| now < EARLIEST_CLOCK) {

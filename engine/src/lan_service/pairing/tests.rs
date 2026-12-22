@@ -931,6 +931,18 @@ impl RealPlayer {
     }
 }
 
+#[test]
+fn only_a_service_with_a_player_offers_it() {
+    let real = RealPlayer::new();
+    let fixture = Fixture::new();
+    let without = fixture.start().unwrap();
+    assert!(!without.offers_player());
+    without.shutdown().unwrap();
+    let with = real.start(&fixture).unwrap();
+    assert!(with.offers_player());
+    with.shutdown().unwrap();
+}
+
 /// Its tools do not exist, so the play is carried out and then fails.
 #[test]
 fn a_device_plays_stops_and_sees_the_end_of_the_real_player() {
