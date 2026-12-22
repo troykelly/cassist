@@ -295,6 +295,12 @@
     },
     "automation_cannot_choose": {
       "message": "An automation cannot start chosen music yet, because the player forgets its list when it restarts. Choose music with Browse media."
+    },
+    "pairing_missing": {
+      "message": "The saved pairing is missing. Pair again with a new code."
+    },
+    "pairing_unreadable": {
+      "message": "Home Assistant could not read or save its pairing with the player, so it did not connect. Check that its disk works and is not full. Then open the three dots next to the player and select Reload."
     }
   },
   "common": {
