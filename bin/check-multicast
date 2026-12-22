@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Run the ignored RTP arrival test in a private, loopback-only Linux network
+# namespace. Hosted CI only: this needs passwordless sudo, so bin/check must
+# not call it. The unnamed namespaces live only as long as their processes.
+#
+# The test must read /proc/1/ns/net, but an unprivileged user cannot inspect a
+# root-owned init. A private PID namespace supplies a PID 1 that stays in the
+# host network namespace and runs as the caller, so the comparison still
+# rejects the host namespace. When that PID 1 exits, the kernel kills the rest.
+set -euo pipefail
+
+test_name=rtp::arrival::tests::joined_ipv4_loopback_arrival
+group=239.255.255.98
+system_path=/usr/sbin:/usr/bin:/sbin:/bin
+
+fail() { printf 'Isolated multicast check failed: %s\n' "$1" >&2; exit 1; }
+
+interfaces() { awk -F: 'NR > 2 { gsub(/[[:space:]]/, "", $1); print $1 }' /proc/net/dev; }
+
+[[ $(uname -s) == Linux ]] || fail 'Linux required'
+self=$(realpath -- "${BASH_SOURCE[0]}")
+stage=${1:-}
+
+if [[ -n $stage ]]; then
+  [[ $# == 5 ]] || fail 'unexpected arguments'
+  export PATH=$system_path LC_ALL=C
+  host=$2 uid=$3 gid=$4 binary=$5
+  [[ $host =~ ^net:\[[1-9][0-9]*\]$ && $uid =~ ^[1-9][0-9]*$ && $gid =~ ^[1-9][0-9]*$ ]] ||
+    fail 'invalid internal arguments'
+  drop=(setpriv "--reuid=$uid" "--regid=$gid" --clear-groups --inh-caps=-all
+    --ambient-caps=-all --bounding-set=-all --no-new-privs)
+fi
+
+case "$stage" in
+  '') [[ $# == 0 ]] || fail 'no arguments accepted' ;;
+  --init)
+    # Root, PID 1 of the private PID namespace, still in the host network.
+    [[ $$ == 1 && $(id -u) == 0 ]] || fail 'private PID namespace required'
+    [[ $(readlink /proc/self/ns/net) == "$host" ]] || fail 'unexpected parent network namespace'
+    # Standard input is the caller's lease: it ends however the caller exits.
+    exec 3>&1 4<&0
+    exec "${drop[@]}" --pdeathsig=KILL bash "$self" --wait "${@:2}" < <(
+      { IFS= read -r _ <&4 || :; echo 130; } 3>&- &
+      rc=0
+      unshare --net -- bash "$self" --network "${@:2}" </dev/null >&3 3>&- 4<&- || rc=$?
+      echo "$rc"
+    )
+    ;;
+  --wait)
+    # Unprivileged PID 1. The first line is the result or a lost lease.
+    IFS= read -r -t 60 rc || fail 'no result from the private namespace'
+    [[ $rc =~ ^[0-9]+$ ]] || fail 'invalid result from the private namespace'
+    exit "$rc"
+    ;;
+  --network)
+    # Root, in the new network namespace. Never configure any other one.
+    own=$(readlink /proc/self/ns/net)
+    [[ $own == net:* && $own != "$host" ]] || fail 'network namespace is not private'
+    [[ $(interfaces) == lo ]] || fail 'network namespace has interfaces other than lo'
+    ip link set dev lo up
+    ip route add "$group/32" dev lo
+    exec "${drop[@]}" bash "$self" --test "${@:2}"
+    ;;
+  --test)
+    [[ $(id -u) == "$uid" && $(id -g) == "$gid" ]] || fail 'privileges were not dropped'
+    awk '/^Cap(Inh|Prm|Eff|Bnd|Amb):/ { n++; if ($2 !~ /^0+$/) bad = 1 }
+      /^NoNewPrivs:/ { nnp = $2 } END { exit !(n == 5 && !bad && nnp == 1) }' /proc/self/status ||
+      fail 'capabilities remain'
+    [[ $(readlink /proc/self/ns/net) != "$host" && $(interfaces) == lo ]] ||
+      fail 'network namespace is not isolated'
+    # PID 1 becomes readable once it has dropped its own privileges.
+    for ((i = 0; i < 100; i++)); do
+      init=$(readlink /proc/1/ns/net 2>/dev/null) && break
+      sleep 0.05
+    done
+    [[ ${init:-} == "$host" ]] || fail 'PID 1 does not identify the host network namespace'
+    rc=0
+    output=$(CASSIST_SYNTHETIC_PARENT_NETNS=$host timeout --kill-after=2s 20s \
+      "$binary" --exact "$test_name" --ignored --test-threads=1 2>&1) || rc=$?
+    printf '%s\n' "$output"
+    [[ $rc == 0 ]] || fail "test exited with status $rc"
+    [[ $'\n'"$output" == *$'\n'"test result: ok. 1 passed; 0 failed; 0 ignored;"* ]] ||
+      fail 'the test did not run exactly once'
+    exit 0
+    ;;
+  *) fail 'unknown argument' ;;
+esac
+
+# Unprivileged caller.
+uid=$(id -u) gid=$(id -g)
+[[ $uid != 0 && $gid != 0 ]] || fail 'run as a normal user'
+for tool in awk bash id ip readlink setpriv sleep sudo timeout unshare; do
+  PATH=$system_path command -v "$tool" >/dev/null || fail "missing system tool: $tool"
+done
+for tool in cargo python3; do
+  command -v "$tool" >/dev/null || fail "missing tool: $tool"
+done
+sudo=$(PATH=$system_path command -v sudo)
+unshare=$(PATH=$system_path command -v unshare)
+bash=$(PATH=$system_path command -v bash)
+cd "$(dirname "$self")/.."
+
+# Same selection as the release tests in bin/check, so Cargo reuses its output.
+binary=$(cargo test --locked --offline --workspace --release --lib --no-run --message-format=json |
+  python3 -IB -c '
+import json, os, sys
+rows = [json.loads(line) for line in sys.stdin if line.startswith("{")]
+found = [row for row in rows if row["reason"] == "compiler-artifact" and row["executable"]
+         and row["target"]["name"] == "cassist_engine" and row["profile"]["test"]]
+if len(found) != 1:
+    sys.exit("expected exactly one engine library test binary")
+print("Engine test binary:", "reused" if found[0]["fresh"] else "rebuilt", file=sys.stderr)
+print(os.path.realpath(found[0]["executable"]))
+') || fail 'no release test binary'
+[[ -f $binary && -x $binary ]] || fail 'release test binary is not executable'
+
+host=$(readlink /proc/self/ns/net)
+init=$("$sudo" -n readlink /proc/1/ns/net) || fail 'passwordless sudo required'
+[[ $init == "$host" ]] || fail 'the caller is not in the host network namespace'
+
+# Hold the only write end of the lease. If this script dies, even by SIGKILL,
+# the private PID 1 sees end of file and exits with everything below it.
+exec {lease}> >(exec "$sudo" -n "$unshare" --mount --pid --kill-child --mount-proc -- \
+  "$bash" "$self" --init "$host" "$uid" "$gid" "$binary")
+child=$!
+stop() {
+  trap '' HUP INT TERM
+  exec {lease}>&-
+  wait "$child" || :
+  exit 130
+}
+trap stop HUP INT TERM
+rc=0
+wait "$child" || rc=$?
+[[ $rc == 0 ]] || fail "isolated run exited with status $rc"
+printf 'Isolated multicast check passed: %s\n' "$test_name"
