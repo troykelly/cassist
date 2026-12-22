@@ -1,19 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import signal
 import struct
+import sys
+import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from release.rights import _arm64_archive as arm_archive
 from release.rights.link import (ACTIVATION_WITNESS, CORE, RING, SOURCE, ActivationReceiptRefused, CleanupUnconfirmed,
                                  Refused, activation_harness, archive, cleanup_activation, collect_activation,
                                  eligible_exec_pass, executable_snapshot, gnu_build_id, native, native_inputs, open_executable, outputs,
-                                 private_build_directory, run_runtime, runtime_pass)
+                                 private_build_directory, read_arm64_executable, run_runtime, runtime_pass)
 
 GNU = "aarch64-unknown-linux-gnu"
 DARWIN = "x86_64-apple-darwin"
@@ -75,6 +79,122 @@ class ArchiveTests(unittest.TestCase):
                         magic + symbol + obj[:48] + b"9999999999" + obj[58:]):
             with self.subTest(blob=invalid[:32]), self.assertRaises(Refused):
                 archive(invalid, GNU)
+
+
+class PrivateArm64ArchiveTests(unittest.TestCase):
+    def encoded(self, payload):
+        out = io.BytesIO()
+        arm_archive.write_archive(io.BytesIO(payload), out, len(payload), hashlib.sha256(payload).hexdigest())
+        return out.getvalue()
+
+    def test_canonical_wire_bytes_and_independent_tar_interop(self):
+        payload = b"exact binary bytes"
+        expected = self.encoded(payload)
+        self.assertEqual(self.encoded(payload), expected)
+        self.assertEqual(len(expected), 2048)
+        self.assertEqual(expected[:14], b"cassist-engine")
+        self.assertEqual(expected[512:512 + len(payload)], payload)
+        self.assertEqual(expected[512 + len(payload):], bytes(1536 - len(payload)))
+        with tarfile.open(fileobj=io.BytesIO(expected), mode="r:") as tar:
+            self.assertEqual(tar.getnames(), ["cassist-engine"])
+            member = tar.getmembers()[0]
+            self.assertTrue(member.isfile())
+            self.assertEqual((member.size, member.mode, member.uid, member.gid, member.mtime,
+                              member.uname, member.gname, member.linkname),
+                             (len(payload), 0o755, 0, 0, 0, "", "", ""))
+        self.assertEqual(arm_archive.readback(io.BytesIO(expected), len(payload), hashlib.sha256(payload).hexdigest()),
+                         (len(expected), hashlib.sha256(expected).hexdigest()))
+
+    def test_readback_rejects_metadata_payload_padding_and_extra_bytes(self):
+        payload = b"abc"
+        archive_bytes = self.encoded(payload)
+        sha = hashlib.sha256(payload).hexdigest()
+        for offset in (0, 99, 103, 108, 116, 128, 139, 148, 156, 157, 257, 265, 499, 512, 515, 1024, 2047):
+            corrupt = bytearray(archive_bytes)
+            corrupt[offset] ^= 1
+            with self.subTest(offset=offset), self.assertRaises(arm_archive.Refused):
+                arm_archive.readback(io.BytesIO(corrupt), len(payload), sha)
+        for invalid in (archive_bytes[:-1], archive_bytes[:514], archive_bytes + b"\0", archive_bytes * 2):
+            with self.assertRaises(arm_archive.Refused):
+                arm_archive.readback(io.BytesIO(invalid), len(payload), sha)
+        reordered = bytearray(archive_bytes)
+        reordered[156] = ord("2")  # Link, with a valid recomputed tar checksum.
+        checksum = sum(reordered[:148]) + 256 + sum(reordered[156:512])
+        reordered[148:156] = f"{checksum:06o}\0 ".encode()
+        with self.assertRaises(arm_archive.Refused):
+            arm_archive.readback(io.BytesIO(reordered), len(payload), sha)
+
+    def test_bounded_writer_checks_short_extra_digest_and_write_errors(self):
+        payload = b"x" * (arm_archive.CHUNK + 17)
+        sha = hashlib.sha256(payload).hexdigest()
+
+        class Bounded(io.BytesIO):
+            def read(self, size=-1):
+                if not 0 < size <= arm_archive.CHUNK:
+                    raise AssertionError("unbounded read")
+                return super().read(size)
+
+        out = io.BytesIO()
+        arm_archive.write_archive(Bounded(payload), out, len(payload), sha)
+        self.assertEqual(arm_archive.readback(Bounded(out.getvalue()), len(payload), sha)[0], len(out.getvalue()))
+        for source, size, digest in ((payload[:-1], len(payload), sha), (payload + b"x", len(payload), sha),
+                                     (payload, len(payload), "0" * 64), (b"", 0, sha),
+                                     (b"", arm_archive.MAX_BINARY + 1, sha)):
+            with self.assertRaises(arm_archive.Refused):
+                arm_archive.write_archive(Bounded(source), io.BytesIO(), size, digest)
+        with self.assertRaises(arm_archive.Refused):
+            arm_archive.write_archive(Bounded(payload), SimpleNamespace(write=lambda data: len(data) - 1), len(payload), sha)
+
+    def test_held_postlink_input_must_match_path_including_cargo_hardlinks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            path = root / "cassist-engine"
+            path.write_bytes(b"observed")
+            path.chmod(0o700)
+            with open_executable(path) as source:
+                self.assertEqual(read_arm64_executable(source, path)[0], b"observed")
+                os.link(path, root / "link")
+                self.assertEqual(read_arm64_executable(source, path)[1][5], 2)
+                (root / "link").unlink()
+                path.rename(root / "original")
+                path.write_bytes(b"observed")
+                path.chmod(0o700)
+                with self.assertRaises(Refused):
+                    read_arm64_executable(source, path)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux anonymous archive")
+    def test_anonymous_success_and_interruptions_never_leave_or_replace_files(self):
+        payload = b"abc"
+        sha = hashlib.sha256(payload).hexdigest()
+        result = arm_archive.readback(io.BytesIO(self.encoded(payload)), len(payload), sha)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            foreign = root / "cassist-engine.tar"
+            foreign.write_bytes(b"do not overwrite")
+            observed_fds = []
+
+            def interrupted_write(source, writer, size, digest):
+                observed_fds.append(writer.fileno())
+                writer.write(b"partial")
+                raise KeyboardInterrupt()
+
+            with patch.object(arm_archive, "write_archive", side_effect=interrupted_write), self.assertRaises(KeyboardInterrupt):
+                arm_archive.verify_private_archive(root, io.BytesIO(payload), len(payload), sha)
+
+            def interrupted_read(archive, *args):
+                observed_fds.append(archive.fileno())
+                self.assertEqual(os.fstat(archive.fileno()).st_nlink, 0)
+                archive.read(1)
+                raise OSError("injected read error")
+
+            with patch.object(arm_archive, "readback", side_effect=interrupted_read), self.assertRaises(OSError):
+                arm_archive.verify_private_archive(root, io.BytesIO(payload), len(payload), sha)
+            for fd in observed_fds:
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+            self.assertEqual(arm_archive.verify_private_archive(root, io.BytesIO(payload), len(payload), sha), result)
+            self.assertEqual(list(root.iterdir()), [foreign])
+            self.assertEqual(foreign.read_bytes(), b"do not overwrite")
 
 
 class NativeTests(unittest.TestCase):

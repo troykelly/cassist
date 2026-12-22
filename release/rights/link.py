@@ -19,9 +19,10 @@ import tempfile
 import time
 
 from release.rights.engine import RING, SOURCE, TARGETS
+from release.rights import _arm64_archive
 
 CORE = "ring_core_0_17_14_"
-MAX_BINARY = 64 * 1024 * 1024
+MAX_BINARY = _arm64_archive.MAX_BINARY
 MAX_ARCHIVE = 64 * 1024 * 1024
 MAX_RECEIPT = 16 * 1024 * 1024
 MAX_MEMBERS = 512
@@ -32,6 +33,7 @@ RUNTIME_TIMEOUT = 120
 CLEANUP_TIMEOUT = 3
 ACTIVATION_WITNESS = b"CASSIST_POST_LINK_ACTIVATION_OK\n"
 HA_CLIENT_WITNESS = rb"CASSIST_POST_LINK_HA_CUSTODY_OK ([0-9]{1,5})\n"
+ARM64_LINUX = "aarch64-unknown-linux-gnu"
 
 
 class Refused(ValueError):
@@ -168,7 +170,7 @@ def activation_harness(receipt, root, base, target, engine):
     return harness
 
 
-def executable_snapshot(stream, path):
+def executable_identity(stream, path):
     def identity(info):
         require(stat.S_ISREG(info.st_mode) and bool(info.st_mode & stat.S_IXUSR) and
                 0 < info.st_size <= MAX_BINARY)
@@ -177,11 +179,32 @@ def executable_snapshot(stream, path):
     require(path.resolve(strict=True) == path)
     initial = identity(os.fstat(stream.fileno()))
     require(identity(path.lstat()) == initial)
+    return initial
+
+
+def executable_snapshot(stream, path):
+    initial = executable_identity(stream, path)
     stream.seek(0)
     data = stream.read(MAX_BINARY + 1)
-    require(len(data) == initial[3] and identity(os.fstat(stream.fileno())) == initial and
-            identity(path.lstat()) == initial)
+    require(len(data) == initial[3] and executable_identity(stream, path) == initial)
     return initial, hashlib.sha256(data).hexdigest()
+
+
+def read_arm64_executable(stream, path):
+    initial = executable_identity(stream, path)
+    # Cargo may hard-link its profile executable to another output in this
+    # private tree. Pin the observed link count rather than assume it is one.
+    require(initial[5] > 0 and os.fstat(stream.fileno()).st_uid == os.geteuid())
+    stream.seek(0)
+    data = bytearray(initial[3])  # The existing ELF inspection needs random access.
+    with memoryview(data) as view:
+        pos = 0
+        while pos < len(view):
+            count = stream.readinto(view[pos:pos + _arm64_archive.CHUNK])
+            require(count is not None and count > 0)
+            pos += count
+    require(not stream.read(1) and executable_identity(stream, path) == initial)
+    return data, initial
 
 
 def open_executable(path):
@@ -508,6 +531,8 @@ def main():
         commit = git("rev-parse", "HEAD")
         require(re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", commit) is not None and
                 not git("status", "--porcelain"))
+        if target == ARM64_LINUX and os.environ.get("GITHUB_ACTIONS") == "true":
+            require(os.environ.get("GITHUB_SHA") == commit.decode("ascii"))
         if args.native_activation:
             stage = "exact native Linux activation inputs"
             require(native_inputs(target, args.commit, commit, sys.platform, os.uname().machine))
@@ -531,7 +556,11 @@ def main():
                 original = held.enter_context(open_executable(exe))
                 expected = executable_snapshot(original, exe)
             stage = "native executable header and dependencies"
-            binary = read_bytes(exe, MAX_BINARY)
+            if target == ARM64_LINUX:
+                original = held.enter_context(open_executable(exe))
+                binary, arm64_identity = read_arm64_executable(original, exe)
+            else:
+                binary = read_bytes(exe, MAX_BINARY)
             needed, identifier = native(binary, target)
             stage = "ring archive and object headers"
             archived = read_bytes(ar, MAX_ARCHIVE)
@@ -548,6 +577,16 @@ def main():
                         "ring_archive_sha256": hashlib.sha256(archived).hexdigest(), "ring_object_count": members,
                         "ring_ordered_object_hashes_sha256": digest, "ring_defined_symbol_count": symbols,
                         "declared_dynamic_library_count": needed}
+            if target == ARM64_LINUX:
+                stage = "private ARM64 archive and independent readback"
+                del binary, archived
+                require(executable_identity(original, exe) == arm64_identity)
+                size, archive_digest = _arm64_archive.verify_private_archive(
+                    base, original, arm64_identity[3], evidence["binary_sha256"])
+                require(executable_identity(original, exe) == arm64_identity and
+                        git("rev-parse", "HEAD") == commit and not git("status", "--porcelain"))
+                evidence.update(private_archive_format=_arm64_archive.FORMAT,
+                                private_archive_size=size, private_archive_sha256=archive_digest)
             if args.native_activation:
                 stage = "original release executable identity"
                 require(expected[1] == evidence["binary_sha256"] and executable_snapshot(original, exe) == expected)
