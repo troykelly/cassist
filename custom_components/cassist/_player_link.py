@@ -45,11 +45,12 @@ _UNASKED_SECONDS = 10
 # of all kinds, apart from a stop. The engine refuses over 24 browse requests, and
 # over 32 messages, each stop included, end the connection. A browse waits for its
 # turn. A command never waits: beyond the limit it is refused here, and a stop is
-# always sent. The six places above _PACE_MESSAGES are for what must go at once:
-# to close a watch, register a new one and acknowledge its snapshots.
+# always sent. The eight places above _PACE_MESSAGES are for what must go at once.
+# A command and a stop can become unknown together. Then a watch is closed, a new
+# one registered and its snapshot acknowledged, twice; and two events can follow.
 _PACE_SECONDS = 1
 _PACE_BROWSES = 12
-_PACE_MESSAGES = 18
+_PACE_MESSAGES = 16
 _MAX_MESSAGES = 24
 
 
@@ -345,11 +346,11 @@ class PlayerLink:
         """Wait until a browse may go; raise ``failure`` if that is too late."""
         while not self._over:
             now = self._loop.time()
-            delay = max(earliest - now, self._messages.pace.browse_delay())
-            if delay <= 0:
-                return
+            delay = max(0.0, earliest - now, self._messages.pace.browse_delay())
             if now + delay >= due:
                 raise failure
+            if delay <= 0:
+                return
             await asyncio.wait([self._ended], timeout=delay)
 
     async def _browse_once(self, folder: str | None, body: dict, due: float) -> Page | RequestFailed:
