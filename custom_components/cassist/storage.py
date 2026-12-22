@@ -487,7 +487,9 @@ class PairingFile:
             if record.get("handle") in gone:
                 gone.discard(record["handle"])
                 record["handle"] = None
-        if gone and not data.get("orphaned"):
+        if gone:
+            # Always a new note: the owner may have dealt with, or ignored, the
+            # repair for the one before, and must still hear of these keys.
             data["orphaned"] = [secrets.token_hex(16)]
         return True
 
