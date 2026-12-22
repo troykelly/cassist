@@ -82,13 +82,18 @@ def until(what, limit=20):
 
 
 class Stock(unittest.TestCase):
-    """Before the workflow changes the system."""
+    """Before the workflow changes the system.
+
+    The installer uses one text for several causes, so this alone does not prove that AppArmor is
+    the reason. Listener starts with the same check, after only that limit was lifted.
+    """
 
     def test_the_installer_says_clearly_whether_its_sandbox_works_here(self):
         refusal = installer_check()
         if restricted():
             self.assertIn('AppArmor on Ubuntu', refusal, 'The limit is on, but the installer did not name it.')
             self.assertIn('were not weakened', refusal)
+            self.assertRegex(refusal, r'\(exit \d+\)')
             note('warning', f'The player cannot be installed on this system as it is. The installer says: {refusal}')
         else:
             self.assertEqual(refusal, '')
@@ -140,8 +145,11 @@ class Listener(unittest.TestCase):
         return json.loads(self.report_path.read_text())
 
     def ask(self, limit=20):
+        """The process that answers. A connection closed without an answer is an error."""
         with socket.create_connection(('127.0.0.1', self.port), limit) as client:
-            return int(client.recv(32) or 0)
+            answer = client.recv(32)
+        self.assertRegex(answer, rb'^[1-9][0-9]*\n$')
+        return int(answer)
 
     def refused(self):
         with self.assertRaises(ConnectionRefusedError):
@@ -152,6 +160,8 @@ class Listener(unittest.TestCase):
         report = self.start()
         self.assertEqual((report['listen_fds'], report['names'], report['listening']), (1, 'cassist-lan', 1))
         self.assertEqual(report['socket'], {'AF_UNIX': 'ok', 'AF_INET': 'EAFNOSUPPORT', 'AF_INET6': 'EAFNOSUPPORT'})
+        self.assertEqual((report['seccomp'], report['etc_writable']), ('2', False))
+        self.assertNotEqual(report['uid_map'], ['0', '0', '4294967295'])  # A user namespace of its own.
         self.assertEqual(report['child_after'], [])
         self.assertEqual(self.ask(), report['pid'])
         accepted = json.loads(self.report_path.read_text())['accepted']
@@ -159,6 +169,8 @@ class Listener(unittest.TestCase):
         self.assertEqual(set(accepted.values()), {'ok'})
         if any('io_uring' in line for line in SANDBOX):
             self.assertEqual(report['uring_inet'], 'EPERM')
+            limit = Path('/proc/sys/kernel/io_uring_disabled')  # Not 0: the kernel may be the reason for EPERM.
+            print('kernel.io_uring_disabled:', limit.read_text().strip() if limit.exists() else 'not known')
         else:
             note('warning', f'The installer does not deny io_uring yet. TCP through it: {report["uring_inet"]}')
 
@@ -189,12 +201,16 @@ class Listener(unittest.TestCase):
         self.units(part_of=False)
         first = self.start()['pid']
         systemctl('stop', f'{NAME}.service')
-        self.assertNotEqual(self.ask(), first)
+        self.report_path.unlink()
+        answered = self.ask()
+        self.assertNotEqual(answered, first)
+        self.assertEqual(answered, self.report()['pid'])
 
     def test_crash(self):
         """The pause before a restart is not cut short, and the port works again afterwards."""
         self.units()
         first = self.start()['pid']
+        self.report_path.unlink()
         os.kill(first, signal.SIGKILL)
         began = time.monotonic()
         until(lambda: state('service') == 'activating')
@@ -204,7 +220,9 @@ class Listener(unittest.TestCase):
             print('waiting client was reset')
         until(lambda: state('service') == 'active')
         self.assertGreater(time.monotonic() - began, 1.5)
-        self.assertNotEqual(self.ask(), first)
+        answered = self.ask()
+        self.assertNotEqual(answered, first)
+        self.assertEqual(answered, self.report()['pid'])
 
     def test_stdin_socket_depends_on_the_socket(self):
         """Records why StandardInput=socket was not chosen."""
@@ -212,7 +230,10 @@ class Listener(unittest.TestCase):
         systemctl('start', f'{NAME}.service', check=False)
         time.sleep(3)
         self.assertFalse(self.report_path.exists())
+        self.assertNotEqual(state('service'), 'active')
         print('no socket:', systemctl('show', '-p', 'ActiveState,SubState,Result,NRestarts', f'{NAME}.service'))
+        self.units(stdin='socket')  # The same service starts once there is one.
+        self.assertTrue(self.start()['stdin_is_socket'])
 
 
 if __name__ == '__main__':
