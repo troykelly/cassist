@@ -246,26 +246,111 @@ fn values_that_cannot_fit_are_refused_and_change_nothing() {
 }
 
 #[test]
-fn a_fifth_controller_replaces_only_one_that_is_not_connected() {
+fn a_tenth_controller_replaces_only_one_that_is_not_connected() {
     let items = Items::default();
-    let ids: Vec<_> = (1..=4).map(|n| one(&items, controller(n), "a")).collect();
+    let ids: Vec<_> = (1..=9).map(|n| one(&items, controller(n), "a")).collect();
     let holds = |n: u8| known(&items, controller(n), ids[usize::from(n) - 1]);
     items.connect(controller(1));
     assert!(holds(2)); // Used, so 3 is now the longest unused without a connection.
-    one(&items, controller(5), "a");
+    one(&items, controller(10), "a");
     assert_eq!(items.lock().sets.len(), MAX_CONTROLLERS);
     assert!(!holds(3));
-    assert!(holds(1) && holds(2) && holds(4));
+    assert!([1, 2, 4, 5, 6, 7, 8, 9].into_iter().all(holds));
 
-    for n in [2, 4, 5] {
+    for n in [2, 4, 5, 6, 7, 8, 9, 10] {
         items.connect(controller(n));
     }
-    let (issued, _discarded) = items.issue(controller(6), 1, vec![Item::new("a", None)]);
+    let (issued, _discarded) = items.issue(controller(11), 1, vec![Item::new("a", None)]);
     assert_eq!(issued, Err(Refused::Full));
-    assert!(holds(1) && holds(2) && holds(4));
+    assert!([1, 2, 4, 5, 6, 7, 8, 9].into_iter().all(holds));
     items.disconnect(controller(4));
-    one(&items, controller(6), "a");
+    one(&items, controller(11), "a");
     assert!(!holds(4));
+}
+
+/// 1,024 names of 255 bytes in a folder of its own, given out page by page.
+fn longest_list(items: &Items, to: ControllerId, folder: &str) -> Vec<Identifier> {
+    let folder: Arc<str> = folder.into();
+    let names: Vec<_> = (0..1024).map(|n| format!("{n:0>255}")).collect();
+    let pages = names.chunks(64);
+    pages
+        .flat_map(|page| issue(items, to, list(&folder, page.iter().cloned())))
+        .collect()
+}
+
+fn total(items: &Items) -> usize {
+    items.lock().sets.iter().map(Set::cost).sum()
+}
+
+#[test]
+fn connected_controllers_share_the_memory_and_keep_their_newest_list() {
+    let items = Items::default();
+    let mut lists = Vec::new();
+    for n in 1..=9 {
+        items.connect(controller(n));
+    }
+    // Four each would need more than there is.
+    for round in 0..4 {
+        lists.clear();
+        for n in 1..=9 {
+            let folder = format!("folder {round}");
+            lists.push(longest_list(&items, controller(n), &folder));
+            assert!(total(&items) <= MAX_TOTAL);
+        }
+    }
+    assert!(total(&items) > MAX_TOTAL - KEPT, "the memory is used");
+    // Now one takes all that it can get.
+    for round in 4..12 {
+        longest_list(&items, controller(9), &format!("folder {round}"));
+    }
+    assert!(total(&items) <= MAX_TOTAL);
+    for (n, list) in (1..=8).zip(&lists) {
+        assert!(
+            list.iter().all(|id| known(&items, controller(n), *id)),
+            "{n}"
+        );
+    }
+    for set in &items.lock().sets {
+        assert!(set.slots.capacity() <= 4 * set.slots.len());
+        assert_eq!(set.slots.len(), set.order.len());
+        assert_eq!(set.slots.len(), set.names.len());
+    }
+}
+
+#[test]
+fn those_without_a_connection_lose_their_identifiers_first() {
+    let items = Items::default();
+    for n in 1..=5 {
+        items.connect(controller(n));
+    }
+    let idle = [8, 9].map(|n| longest_list(&items, controller(n), "folder")[0]);
+    let mut first = Vec::new();
+    for round in 0..3 {
+        for n in 1..=5 {
+            let list = longest_list(&items, controller(n), &format!("folder {round}"));
+            if round == 0 {
+                first.push(list);
+            }
+        }
+    }
+    // These 17 lists fit, and so does another, but not 19.
+    assert_eq!(items.lock().sets.len(), 7);
+    let more = |n| drop(longest_list(&items, controller(n), "one more"));
+    more(1);
+    more(2);
+    assert_eq!(items.lock().sets.len(), 6);
+    assert!(!known(&items, controller(8), idle[0]));
+    more(3);
+    assert!(!known(&items, controller(9), idle[1]));
+    for (n, list) in (1..).zip(&first) {
+        assert!(known(&items, controller(n), list[0]), "{n}");
+    }
+    // Only now a connected one has to give up what it has not used for longest.
+    more(4);
+    assert!(known(&items, controller(1), first[0][0]), "used just now");
+    assert!(!known(&items, controller(1), first[0][1]));
+    assert!(known(&items, controller(5), first[4][1]));
+    assert!(total(&items) <= MAX_TOTAL);
 }
 
 #[test]

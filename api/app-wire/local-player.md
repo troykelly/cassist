@@ -74,8 +74,9 @@ running gives `unavailable`. The checks run in this order: negotiation
 complete new snapshot. The [session watch rules](session-watch.md#register-and-publish)
 apply unchanged to registration, sequence numbers, acknowledgement, the 10 second
 acknowledgement limit, coalescing to one event per second, and `watchClose`. One
-player watch is allowed per connection. It also counts towards the existing limits of
-four watches per controller and 64 per engine. Excess gets `rate_limited`.
+player watch is allowed per connection, and [eight per engine](#connections-and-vanished-clients).
+The existing limits of four watches per controller and 64 per engine also apply. Excess
+gets `rate_limited`.
 
 | Field | Meaning |
 | --- | --- |
@@ -389,10 +390,15 @@ library, not for the contents of a file. It carries no meaning and grants nothin
 - The engine keeps at most 4,096 per controller. When full, it forgets the one that
   this controller has not received or used for longest. An entry keeps its identifier
   until it is forgotten. All of them go when the controller is revoked or expires.
-- Identifiers are kept for at most four controllers. To make room, the engine forgets
-  those of a controller without a connection, longest unused first.
 - The stored names take at most 2 MiB per controller. The engine stores a folder's path
   once, not with each item, and forgets identifiers sooner if this limit is reached.
+- Identifiers are kept for at most nine controllers, one for each connection, and take at
+  most 12 MiB for all of them. To make room, the engine first forgets those of a
+  controller without a connection, longest unused first. If that is not enough, connected
+  controllers lose the ones that they have not received or used for longest. Each of them
+  still keeps the newest 1 MiB of its own. A whole list, 1,024 entries, takes less.
+- So other controllers never make a browse fail with `unavailable`. They can only make an
+  older identifier unknown.
 - An unknown or forgotten identifier gets `not_found`, exactly like a missing file. So
   does one whose file has become a folder, or the reverse. The client can browse again
   from the root. It must not guess another item to play.
@@ -462,8 +468,9 @@ The [base bounds](README.md#bounds-and-lifecycle) apply. In addition:
 | Commands handed over and unanswered per controller | One command and, after it, one `stop`. They count until the player itself answers, also after `unknown` and across reconnects. Meanwhile a further `stop` waits, and any other command gets `rate_limited` |
 | Block after an unknown outcome | Ends after 60 seconds at the latest if the watch stays live and no command is sent |
 | Time left at handover | 500 ms or more |
-| Identifiers | 4,096 per controller, for four controllers |
+| Identifiers | 4,096 per controller, for nine controllers, and 12 MiB in total |
 | Names stored with identifiers | 2 MiB per controller |
+| App connections | 9 per engine, at most 8 of them with a player watch |
 | Held lists | One per connection, 320 KiB, for 5 minutes |
 
 All numbers are plain unsigned decimal integers, without fraction or exponent. A
@@ -542,6 +549,14 @@ A controller has one connection. While it is registered, another upgrade gets th
 [existing `429`](README.md#authenticated-binding-before-hello) with `Retry-After`.
 A new connection never takes over from an old one, because two clients that shared a
 credential would then disconnect each other forever.
+
+An engine has places for nine connections, and at most eight of them can have a player
+watch. A further watch gets `rate_limited`, but that client can still browse and command.
+This keeps silent clients from holding the last place: without a watch, a connection
+closes after 60 seconds without application traffic. If all nine places are taken, an
+upgrade gets `429`. A place is then free again after about a minute, or later if every
+client without a watch keeps sending. Pairing needs no such place. A client that is
+already connected can always send `stop`.
 
 A client can vanish without closing, for example by losing power. An idle watch sends
 nothing, so neither side would notice, and the controller would stay locked out.
@@ -689,9 +704,6 @@ These gaps do not block the contract, but clients should know them:
   must follow the `503` rule [above](#reconnection), and keep the local-player right
   too: a restored pairing without it gets `not_found`, which also stops the client. Only
   then does reconnection survive an engine restart.
-- An engine accepts nine app connections in total, and at most eight of them can have a
-  player watch. A further watch gets `rate_limited`. This keeps one connection free for
-  somebody new, who can still browse and send commands.
 
 ### What the player must signal
 

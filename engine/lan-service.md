@@ -284,8 +284,11 @@ TLS record storage or kernel socket buffers.
 ### Player controllers
 
 Internal, and not negotiated yet. The engine keeps opaque identifiers for each
-player controller in memory: at most 4,096 and 2 MiB of names for each of four
-controllers. They survive a reconnect, and end with a revocation, an expiry, a
+player controller in memory: at most 4,096 and 2 MiB of names for each of nine
+controllers, and 12 MiB for all, with an allowance of 400 bytes for each identifier.
+Four controllers with full tables need about that much. If it is not enough,
+controllers without a connection lose theirs first. Then the longest unused go, but no
+controller goes below 1 MiB this way, and the longest folder list needs less. They survive a reconnect, and end with a revocation, an expiry, a
 changed binding or this process. At a limit the longest unused goes first. A
 controller with a connection never loses its identifiers to another one.
 

@@ -615,11 +615,13 @@ async fn watch_changed(watches: &[Option<ActiveWatch>; 2]) -> usize {
 }
 impl Drop for Admission<'_> {
     fn drop(&mut self) {
-        if let Ok(mut entries) = self.registry.0.lock() {
-            entries[self.slot] = None;
-        }
+        // First, so that never more controllers count as connected than there are
+        // connections.
         if self.only_player {
             self.registry.identifiers().disconnect(self.controller);
+        }
+        if let Ok(mut entries) = self.registry.0.lock() {
+            entries[self.slot] = None;
         }
     }
 }
