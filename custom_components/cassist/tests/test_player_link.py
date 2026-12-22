@@ -553,6 +553,26 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await link.command(PLAY), UNKNOWN)
         self.assertEqual(self.events.losses, 1)
 
+    async def test_exact_size_and_fragment_limits(self):
+        body = {"outcome": "accepted"}
+        for size, pieces, outcome in (
+            (68 * 1024, 1, ACCEPTED), (68 * 1024 + 1, 1, UNKNOWN), (600, 512, ACCEPTED), (600, 513, UNKNOWN),
+        ):
+            async def reply(connection, number, _body, size=size, pieces=pieces):
+                text = json.dumps({"type": "result", "id": number, "body": body}).ljust(size)
+                parts = [*text[:pieces - 1], text[pieces - 1:]]
+                connection.writer.write(b"".join(
+                    connection.wire.send(ws.TextMessage(data=part, message_finished=index == pieces))
+                    for index, part in enumerate(parts, 1)
+                ))
+                await connection.writer.drain()
+
+            with self.subTest(size=size, pieces=pieces), patch.object(self.engine, "_command", reply):
+                link = await self.link()
+                self.assertEqual(await link.command(PLAY), outcome)
+                await link.close()
+                await self.engine.until(lambda: not self.engine.connections)
+
     async def test_unfinished_message_has_a_deadline(self):
         with patch.object(module, "REQUEST_SECONDS", 0.2):
             await self.link()
