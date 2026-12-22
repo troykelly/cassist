@@ -6,7 +6,7 @@
 
 use super::{
     client::ask,
-    protocol::{LanAnswer, LanReport, PairCode, PairingEntry, RemovalSave, Request, Response},
+    protocol::{LanAnswer, LanReport, PairCode, PairingEntry, RemovalSave, Request},
     zone::Zone,
 };
 use crate::lan::GrantId;
