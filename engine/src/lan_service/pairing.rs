@@ -1,7 +1,10 @@
 //! Keeps the player controllers of one service in a `PairingStore`.
 
-use super::{Identity, LocalService, State};
-use crate::lan::{ClockSample, PairingError, PairingStore, StoreError};
+use super::{
+    http::{PairingRequest, Problem},
+    Identity, LocalService, State,
+};
+use crate::lan::{ClockSample, PairingError, PairingStore, RedeemError, StoreError};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::{
@@ -9,6 +12,12 @@ use std::{
     net::{SocketAddr, TcpListener},
     os::fd::OwnedFd,
     sync::Arc,
+    thread,
+    time::Duration,
+};
+use tokio::{
+    sync::{oneshot, Semaphore},
+    time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
@@ -16,8 +25,80 @@ use zeroize::Zeroizing;
 #[cfg(test)]
 mod tests;
 
+/// Redemptions that may wait for the disk at once. A disk that hangs keeps this
+/// many threads, and the connections stay free for everything else.
+const REDEEM_SLOTS: usize = 2;
+/// How long a client waits for its pairing to be saved. Shorter than the
+/// connection deadline, so that it still gets an answer. The save goes on.
+const REDEEM_WAIT: Duration = Duration::from_secs(3);
+
 pub(super) struct Pairings {
     store: PairingStore,
+    redeems: Arc<Semaphore>,
+}
+
+/// Runs `work` on its own thread. Not on the runtime: that waits for its
+/// blocking tasks when it ends, so a disk that hangs would stop the shutdown.
+/// The slot is free again only when the work has really ended.
+fn run(
+    state: &Arc<State>,
+    slots: &Arc<Semaphore>,
+    work: impl FnOnce(&State, &Pairings) + Send + 'static,
+) -> Result<(), Problem> {
+    let slot = Arc::clone(slots)
+        .try_acquire_owned()
+        .map_err(|_| Problem::RateLimited)?;
+    let state = Arc::clone(state);
+    thread::Builder::new()
+        .name("cassist-pairing".into())
+        .spawn(move || {
+            if let Some(pairings) = &state.pairings {
+                work(&state, pairings);
+            }
+            // First the state, which may be the last to hold the directory.
+            drop(state);
+            drop(slot);
+        })
+        .map_err(|_| Problem::Unavailable)?;
+    Ok(())
+}
+
+/// Saves and creates the controller for a valid grant. After `Ok`, the
+/// authority can replay the receipt. After the wait has ended with an error,
+/// the pairing may still complete: a retry with the same nonce then gets it.
+pub(super) async fn redeem(
+    state: &Arc<State>,
+    request: &Arc<PairingRequest>,
+) -> Result<(), Problem> {
+    let slots = match &state.pairings {
+        Some(pairings) => &pairings.redeems,
+        None => return Err(Problem::Unavailable),
+    };
+    let request = Arc::clone(request);
+    let (answer, answered) = oneshot::channel();
+    run(state, slots, move |state, pairings| {
+        let redeemed = pairings.store.redeem(
+            &state.authority,
+            ClockSample::now,
+            &request.grant,
+            &request.retry_nonce,
+        );
+        let _ = answer.send(redeemed.map(drop));
+    })?;
+    match timeout(REDEEM_WAIT, answered).await {
+        Ok(Ok(redeemed)) => redeemed.map_err(Problem::from),
+        _ => Err(Problem::Unavailable),
+    }
+}
+
+impl From<RedeemError> for Problem {
+    fn from(error: RedeemError) -> Self {
+        match error {
+            RedeemError::Pairing(error) => error.into(),
+            // Never 401 or 403: the grant is still good.
+            RedeemError::NotSaved(_) | RedeemError::ClockBehind => Self::Unavailable,
+        }
+    }
 }
 
 /// Why a service that stores its pairings did not start.
@@ -101,6 +182,9 @@ fn open(identity: Identity, directory: OwnedFd) -> Result<Arc<State>, PairingSta
     // One instance for the store, sessions and clients alike.
     let instance = store.instance();
     let mut state = State::with_authority(identity, instance, authority, None, None, None)?;
-    state.pairings = Some(Pairings { store });
+    state.pairings = Some(Pairings {
+        store,
+        redeems: Arc::new(Semaphore::new(REDEEM_SLOTS)),
+    });
     Ok(Arc::new(state))
 }

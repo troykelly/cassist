@@ -1,7 +1,7 @@
 use super::{library, sessions, ws, State};
-use crate::lan::{AccessError, ClockSample, Permission, Secret};
+use crate::lan::{AccessError, ClockSample, PairingError, Permission, Secret};
 use serde::{Deserialize, Serialize};
-use std::io;
+use std::{io, sync::Arc};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
@@ -188,11 +188,11 @@ impl Problem {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct PairingRequest {
+pub(super) struct PairingRequest {
     #[serde(deserialize_with = "deserialize_secret")]
-    grant: Secret,
+    pub(super) grant: Secret,
     #[serde(deserialize_with = "deserialize_secret")]
-    retry_nonce: Secret,
+    pub(super) retry_nonce: Secret,
 }
 
 fn deserialize_secret<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Secret, D::Error> {
@@ -467,7 +467,7 @@ fn parse_bearer(value: &[u8]) -> Option<Secret> {
 
 pub(super) async fn serve<'a, S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
-    state: &'a State,
+    state: &'a Arc<State>,
 ) -> io::Result<Option<ws::Admission<'a>>> {
     // Initialized fixed-size buffers allow wiping body and credentials whether
     // a request succeeds, fails or is cancelled. Parse the headers only once.
@@ -534,7 +534,7 @@ pub(super) async fn serve<'a, S: AsyncRead + AsyncWrite + Unpin>(
 
 async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
-    state: &State,
+    state: &Arc<State>,
     head: Head,
     bytes: Zeroizing<Vec<u8>>,
     filled: usize,
@@ -554,7 +554,7 @@ async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(
                 return Problem::Invalid.send(stream).await;
             };
             drop(body);
-            return match pairing_reply(state, payload) {
+            return match pairing_reply(state, payload).await {
                 Ok(reply) => send(stream, "201 Created", "application/json", "", &reply).await,
                 Err(problem) => problem.send(stream).await,
             };
@@ -644,13 +644,40 @@ pub(super) fn capabilities<'a>(
     })
 }
 
-fn pairing_reply(state: &State, request: PairingRequest) -> Result<Zeroizing<Vec<u8>>, Problem> {
+/// Memory first. This alone answers every request without a store, and with one
+/// every invalid grant, replay and grant that is not stored. So nobody without
+/// a valid grant can use up the few places that wait for the disk.
+async fn pairing_reply(
+    state: &Arc<State>,
+    request: PairingRequest,
+) -> Result<Zeroizing<Vec<u8>>, Problem> {
+    let reply = redeem(state, &request)?;
+    #[cfg(target_os = "linux")]
+    if state.pairings.is_some() && matches!(reply, Err(PairingError::Unavailable)) {
+        let request = Arc::new(request);
+        super::pairing::redeem(state, &request).await?;
+        // The receipt exists now. Replay it, so that a revocation since then
+        // still counts, as it does for every other reply.
+        return redeem(state, &request)?.map_err(Problem::from);
+    }
+    reply.map_err(Problem::from)
+}
+
+/// Prepares the reply under the authority lock. The inner error is the
+/// authority's own answer about this request.
+fn redeem(
+    state: &State,
+    request: &PairingRequest,
+) -> Result<Result<Zeroizing<Vec<u8>>, PairingError>, Problem> {
     let mut authority = state.authority()?;
     let now = ClockSample::now()?;
     if !state.identity.valid_at(now.unix_seconds) {
         return Err(Problem::Unavailable);
     }
-    let receipt = authority.redeem(now, &request.grant, &request.retry_nonce)?;
+    let receipt = match authority.redeem(now, &request.grant, &request.retry_nonce) {
+        Ok(receipt) => receipt,
+        Err(error) => return Ok(Err(error)),
+    };
     let reply = PairingReply {
         controller_id: receipt.controller_id.wire(),
         engine_instance: &state.instance,
@@ -661,7 +688,7 @@ fn pairing_reply(state: &State, request: PairingRequest) -> Result<Zeroizing<Vec
     };
     let mut body = Zeroizing::new(Vec::with_capacity(256));
     serde_json::to_writer(&mut *body, &reply).expect("fixed response into Vec");
-    Ok(body)
+    Ok(Ok(body))
 }
 
 async fn send<S: AsyncWrite + Unpin>(

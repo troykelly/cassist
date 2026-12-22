@@ -1579,6 +1579,12 @@ mod durable {
             Ok(authority)
         }
 
+        /// Until the result is dropped, the disk seems to hang.
+        #[cfg(test)]
+        pub(crate) fn hold_disk(&self) -> impl Sized + '_ {
+            self.disk().unwrap()
+        }
+
         /// A panic during a save leaves the content unknown: save no more.
         fn disk(&self) -> Result<MutexGuard<'_, Box<dyn Disk>>, StoreError> {
             self.disk.lock().map_err(|_| StoreError(Failure::Authority))
