@@ -32,7 +32,8 @@ pub const MAX_CONTROLLERS: usize = 256;
 const MAX_CONSUMED: usize = 256;
 const MAX_ACL_IDS: usize = 64;
 const MAX_ID_LEN: usize = 64;
-const GRANT_SECS: u64 = 300;
+/// How long a grant can be redeemed.
+pub const GRANT_SECS: u64 = 300;
 const RECOVERY_SECS: u64 = 60;
 const CREDENTIAL_SECS: u64 = 30 * 24 * 60 * 60;
 /// A stored authority refuses a new pairing that would live for less than this.
@@ -1126,6 +1127,9 @@ mod durable {
         sync::{Mutex, MutexGuard},
     };
 
+    /// Player controllers that can be stored at once.
+    pub const MAX_PAIRINGS: usize = MAX_RECORDS;
+
     const YEAR_SECS: u64 = 366 * 24 * 60 * 60;
     /// No player was off for longer than this: its clock is wrong.
     const MAX_CLOCK_AHEAD_SECS: u64 = 10 * YEAR_SECS;
@@ -1839,6 +1843,12 @@ mod durable {
             self.saving_since = Some(Instant::now());
         }
 
+        /// The highest number that a pairing was ever given, or 0. Counts one
+        /// whose save failed or still runs, until a restart forgets it.
+        pub fn last_pairing_number(&self) -> u32 {
+            self.next_number.saturating_sub(1)
+        }
+
         /// The stored controllers, newest first. From memory, not the disk.
         pub fn paired_controllers(&self) -> Vec<PairedController> {
             let controllers = self.controllers.iter();
@@ -1922,7 +1932,9 @@ mod durable {
     }
 }
 #[cfg(target_os = "linux")]
-pub use durable::{PairedController, PairingStore, RedeemError, Revocation, StoreError};
+pub use durable::{
+    PairedController, PairingStore, RedeemError, Revocation, StoreError, MAX_PAIRINGS,
+};
 
 /// Valid only under the same authority lock and clock sample as authentication.
 pub(crate) struct Authenticated<'a>(&'a Controller, &'a RefCell<OutputIndex>);

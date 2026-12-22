@@ -8,6 +8,7 @@ mod client;
 #[cfg(test)]
 pub(crate) mod fixture;
 mod identity;
+mod lan;
 mod library;
 mod listener;
 mod owner;
@@ -51,18 +52,7 @@ fn dispatch(mut args: impl Iterator<Item = OsString>) -> Result<(), Cow<'static,
         // Before anything that can start a thread or a child, and always.
         let passed = listener::take();
         let options = serve_options(args)?;
-        if let Some(lan) = &options.lan {
-            // Playback goes on without it. The owner must not believe it is on.
-            let reason = match (&lan.listener, &passed) {
-                (LanListener::Systemd, Err(category)) => *category,
-                (LanListener::Systemd, Ok(None)) => "lan_listener_not_passed",
-                _ => "lan_unavailable",
-            };
-            // Nor may a full disk or a closed pipe behind this stop playback.
-            let _ = writeln!(io::stderr(), "{reason}");
-        }
-        drop(passed);
-        server::run(options)?;
+        server::run(options, passed)?;
         return Ok(());
     }
     let argument = args
@@ -97,7 +87,6 @@ struct ServeOptions {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-#[allow(dead_code, reason = "for the LAN service to come")]
 struct LanOptions {
     /// Where the key, the certificate and the pairings are kept.
     state: PathBuf,
@@ -105,7 +94,6 @@ struct LanOptions {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-#[allow(dead_code, reason = "for the LAN service to come")]
 enum LanListener {
     Address(SocketAddr),
     /// Already open, and passed by systemd. It decides the address.

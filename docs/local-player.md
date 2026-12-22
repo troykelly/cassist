@@ -72,8 +72,10 @@ out, standard error says how many and why, in a line that begins with
 ### Pairing devices
 
 With network control on, the player's `serve` command has the options `--state` and
-`--lan-address`. A device such as Home Assistant can then control the player, or only
-view it, after you pair it. Run these as the user who started the player:
+`--lan-address`. You can then pair a device, such as Home Assistant, that may control
+the player or only view it. **In this version a paired device cannot use the player yet:**
+pairing works, but the player does not offer its network controls. The installer does not
+turn network control on. Run these as the user who started the player:
 
 ```sh
 cassist-engine player pair                  # a code for a device that may control
@@ -184,6 +186,14 @@ The player tries again by itself. To check, run: cassist-engine player status
 There is no free place for another device: 32 are paired.
 Remove one first. To see them, run: cassist-engine player paired
 ```
+
+Keep this computer's address the same, for example with a reservation in your router.
+With a new address, every device must be paired again.
+
+Network control never holds up the music. If it fails, the player plays on, says why in
+`status` and in its log, and tries again by itself if waiting can help. With network
+control on, core dumps of the player and debugging it as the same user are off, because
+its memory holds the private key.
 
 With network control on, `status` prints its JSON line as always, and then on standard
 error the state of network control in words, for example:
