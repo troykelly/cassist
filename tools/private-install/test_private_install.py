@@ -1,5 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline tests with a stub engine, stub system commands and a temporary home."""
+"""Offline tests with a stub engine, stub system commands and a temporary home.
+
+Manager and the stub systemd-run only answer questions; they protect nothing. So
+every test here says what the tool does with an answer, not that systemd gives it.
+Only RealProtectionTest runs our service's settings through a real systemd program.
+Nothing here covers a real user manager, a sound card, or an install.
+"""
 
 from contextlib import redirect_stderr, redirect_stdout
 import ctypes
@@ -313,7 +319,7 @@ class PrivateInstallTest(unittest.TestCase):
         tool.build_seconds = LIMIT * 2
         tool.cgroups, tool.cargo_config = self.state / 'cgroup', self.state / 'cargo-config'
         tool.machine_id, tool.mountinfo = self.state / 'machine-id', self.state / 'mountinfo'
-        tool.userns_limit = self.state / 'userns-limit'
+        tool.kernel = self.state / 'kernel'
         tool.meminfo, tool.build_disk = self.state / 'meminfo', 0  # Ignore this machine's own room.
         tool.output, tool.steps = [], []
         manager, start = Manager(self), tool.run
@@ -1298,7 +1304,7 @@ class PrivateInstallTest(unittest.TestCase):
         self.assert_running('one')
 
     def test_a_blocked_sandbox_is_explained_and_not_weakened(self):
-        for status, reason in ((70, 'not weakened'), (217, 'AppArmor'), (226, 'not weakened'), (72, 'drive'),
+        for status, reason in ((70, 'not weakened'), (217, 'cause is not known'), (226, 'not weakened'), (72, 'drive'),
                                (73, 'ffmpeg cannot run'), (74, 'aplay cannot run')):
             (self.state / 'check-exit').write_text(str(status))
             with self.subTest(status), self.assertRaisesRegex(Failed, reason):
@@ -1309,18 +1315,21 @@ class PrivateInstallTest(unittest.TestCase):
     def test_the_check_inside_the_service(self):
         status = self.state / 'status'
         good, bad = shutil.which('true'), shutil.which('false')
+        self.assertTrue(os.access(self.home, os.W_OK))  # So a refusal below comes from the check.
 
-        def check(root='/proc', library='/proc', mount='/proc', ffmpeg=good, aplay=good):
+        def check(root='/proc', library='/proc', mount='/proc', ffmpeg=good, aplay=good, home='/proc'):
             script = private_install.CHECK.replace('/proc/self/status', shlex.quote(str(status)))
             return subprocess.run(['/bin/sh', '-c', script, 'x', root, library, mount, ffmpeg, aplay],
-                                  env={'HOME': str(self.top)}, timeout=LIMIT).returncode
+                                  env={'HOME': home, 'MARK': str(self.top)}, timeout=LIMIT).returncode
         status.write_text('Seccomp:\t2\n')
         self.assertEqual(check(), 0)
         self.assertEqual(check(mount=''), 0)
         self.assertEqual(check(library=str(self.world / 'gone')), 72)
         self.assertEqual(check(mount=str(self.music)), 72)
         self.assertEqual(check(root=str(self.home)), 70)
-        self.assertEqual(check(library=str(self.music)), 70)
+        self.assertEqual(check(home=str(self.home)), 70)
+        self.assertEqual(check(home=''), 70)
+        self.assertEqual(check(library=str(self.music)), 76)
         self.assertEqual(check(ffmpeg=bad), 73)
         self.assertEqual(check(aplay=bad), 74)
         status.write_text('Seccomp:\t0\n')
@@ -2206,7 +2215,7 @@ class PrivateInstallTest(unittest.TestCase):
                          ['/bin/sh', '-c', *private_install.check_words(self.home, self.record()['active'])])
         self.assertEqual(probe[probe.index('--') + 1:], [sys.executable, '-I', '-S', '-c', private_install.PROBE])
         (self.state / 'cargo').unlink()
-        for name, status, reason in (('rehearsal', 217, 'AppArmor'), ('rehearsal', 226, 'not weakened'),
+        for name, status, reason in (('rehearsal', 217, 'user namespace'), ('rehearsal', 226, 'not weakened'),
                                      ('rehearsal', 73, 'ffmpeg cannot run'), ('probe', 75, 'did not block io_uring')):
             (self.state / f'{name}-exit').write_text(str(status))
             with self.subTest(status):
@@ -2224,15 +2233,17 @@ class PrivateInstallTest(unittest.TestCase):
         self.refuse('nothing was changed', self.install)
         self.assert_removed()
 
+    def limit_namespaces(self, name, value):
+        path = self.state / 'kernel' / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'{value}\n')
+
     def test_the_owner_is_told_what_to_choose_where_it_is_not_possible(self):
-        limit = self.state / 'userns-limit'
+        apparmor = 'kernel/apparmor_restrict_unprivileged_userns'
         choices = 'not possible on this machine as it is. The owner can choose .* administrator'
-        for value, noted in ((None, False), ('0\n', False), ('1\n', True)):
-            if value:
-                limit.write_text(value)
-            (self.state / 'rehearsal-exit').write_text('226')
-            problem, = self.refuse(choices, self.install)
-            self.assertEqual('AppArmor limits user namespaces on this machine' in problem, noted)
+        (self.state / 'rehearsal-exit').write_text('226')
+        self.limit_namespaces(apparmor, 1)
+        self.refuse(f'AppArmor limits user namespaces on this machine.*{choices}', self.install)
         guide = (Path(private_install.__file__).parents[2] / 'docs/private-install.md').read_text()
         self.assertIn('## Where the install is not possible', guide)  # Named in the message.
         # An administrator allowed it for systemd: only the test decides.
@@ -2245,6 +2256,36 @@ class PrivateInstallTest(unittest.TestCase):
         (self.state / 'active').unlink()
         (self.state / 'check-exit').write_text('226')
         self.assertRegex(self.status_output(), f'not running: .*AppArmor limits.*{choices}')
+
+    def test_only_the_true_cause_is_named(self):
+        limits = (('kernel/apparmor_restrict_unprivileged_userns', 1, 'AppArmor limits'),
+                  ('kernel/unprivileged_userns_clone', 0, 'turned off for ordinary accounts'),
+                  ('user/max_user_namespaces', 0, 'turned off on this machine'))
+        for limit in (None, *limits):
+            shutil.rmtree(self.state / 'kernel', ignore_errors=True)
+            for name, value, _ in limits:  # The others are there, but do not limit anything.
+                self.limit_namespaces(name, value if limit and name == limit[0] else 1 - value)
+            for code in private_install.CHECK_FAILURES:
+                (self.state / 'rehearsal-exit').write_text(str(code))
+                with self.subTest(limit=limit, code=code):
+                    problem, = self.refuse('so nothing was changed', self.install)
+                    self.assertNotIn('{', problem)
+                    named = limit and code in private_install.NEED_NAMESPACES
+                    for _, _, text in limits:
+                        self.assertEqual(text in problem, bool(named and text == limit[2]))
+                    self.assertEqual('AppArmor' in problem, bool(named and limit == limits[0]))
+                    self.assertEqual('The owner can choose' in problem, bool(named))
+                    self.assertEqual('cause is not known' in problem,
+                                     code in private_install.NOT_PROTECTED and not named)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can write everywhere')
+    def test_protection_is_only_tested_on_folders_that_are_writable(self):
+        self.home.chmod(0o500)
+        try:
+            self.refuse('You cannot write to', self.install)
+        finally:
+            self.home.chmod(0o755)
+        self.assertFalse((self.state / 'rehearsal').exists())
 
     def test_the_io_uring_probe(self):
         """Runs the probe for real, alone and with a filter like the service's."""
@@ -2586,6 +2627,183 @@ class PrivateInstallTest(unittest.TestCase):
         self.use('unhealthy')
         self.assertEqual(main('upgrade'), 1)
         self.assert_running('one')
+
+
+EXECUTOR = Path('/usr/lib/systemd/systemd-executor')
+# Starts systemd's program in a place of its own, after preparing the folders.
+START = '''
+import os, socket, subprocess, sys
+here, home, run = sys.argv[1], os.environ["HOME"], os.environ["XDG_RUNTIME_DIR"]
+root = home + "/.local/share/cassist-private-player"
+for path in (root, home + "/Music", run + "/pulse"):
+    os.makedirs(path)
+os.chmod(run, 0o700)
+os.chmod(run + "/pulse", 0o755)
+others = []
+for path in (run + "/pulse/native", run + "/pipewire-0"):
+    others.append(socket.socket(socket.AF_UNIX))
+    others[-1].bind(path)
+    others[-1].listen()
+settings = os.open(here + "/settings", os.O_RDONLY)
+sys.exit(subprocess.run([sys.argv[2], "--deserialize", str(settings), "--log-target=console"],
+                        pass_fds=[settings], stdin=subprocess.DEVNULL).returncode)
+'''
+# Runs as the service: reports what it can do there.
+INSIDE = '''
+import errno, json, os, socket
+home, run = os.environ["HOME"], os.environ["XDG_RUNTIME_DIR"]
+def attempt(call):
+    try:
+        call()
+        return "ok"
+    except OSError as error:
+        return errno.errorcode[error.errno]
+def create(folder):
+    return attempt(lambda: open(folder + "/new", "x").close())
+def connect(path):
+    return attempt(lambda: socket.socket(socket.AF_UNIX).connect(path))
+def listen():
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(run + "/cassist/player.sock")
+    server.listen()
+    socket.socket(socket.AF_UNIX).connect(run + "/cassist/player.sock")
+print(json.dumps({
+    "write": {name: create(path) for name, path in {
+        "home": home, "install": home + "/.local/share/cassist-private-player", "music": home + "/Music",
+        "run": run, "own": run + "/cassist", "tmp": "/tmp", "usr": "/usr"}.items()},
+    "pulse mode": attempt(lambda: os.chmod(run + "/pulse", 0o700)), "pulse": connect(run + "/pulse/native"),
+    "pipewire": connect(run + "/pipewire-0"), "own socket": attempt(listen),
+    "network": attempt(lambda: socket.socket(socket.AF_INET)), "read": attempt(lambda: os.listdir(home + "/Music"))}))
+'''
+
+
+class RealProtectionTest(unittest.TestCase):
+    """Runs our service's settings and check through the real program that systemd uses to start services.
+
+    It gets an empty /home and /run/user of its own, so it touches no real ones. The
+    settings are read from our unit text here, not by systemd itself, so this does
+    not cover how systemd reads a unit, starts, stops or restarts one.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        def answer(*words):
+            try:
+                return subprocess.run(words, capture_output=True, text=True, timeout=LIMIT)
+            except OSError:
+                return subprocess.CompletedProcess(words, 127, '', '')
+        # The program's input format is private to each systemd version.
+        if not re.match(r'systemd 257\b', answer(str(EXECUTOR), '--version').stdout):
+            raise unittest.SkipTest('NOT COVERED: the real protection needs systemd-executor 257')
+        try:
+            cls.seccomp = ctypes.CDLL('libseccomp.so.2')
+        except OSError:
+            raise unittest.SkipTest('NOT COVERED: the real protection needs libseccomp') from None
+        if answer('bwrap', '--ro-bind', '/', '/', '--tmpfs', '/home', '--unshare-user', 'true').returncode:
+            raise unittest.SkipTest('NOT COVERED: the real protection needs bwrap and user namespaces')
+        cls.groups, group = {}, None
+        for line in answer('systemd-analyze', 'syscall-filter').stdout.splitlines():
+            if line.startswith('@'):
+                group = cls.groups.setdefault(line.strip(), [])
+            elif group is not None and line.strip() and not line.strip().startswith('#'):
+                group.append(line.strip())
+        if '@system-service' not in cls.groups:
+            raise unittest.SkipTest('NOT COVERED: the real protection needs systemd-analyze')
+
+    def calls(self, words):
+        return {call for word in words for call in (
+            self.calls(self.groups[word]) if word.startswith('@') else (word,))}
+
+    def context(self, settings):
+        """Our [Service] settings as the program's input. An unknown one fails, so that none is left out silently."""
+        same = {'NoNewPrivileges': 'no-new-privileges', 'ProtectSystem': 'protect-system',
+                'ProtectHome': 'protect-home', 'LockPersonality': 'lock-personality', 'UMask': 'umask',
+                'RestrictSUIDSGID': 'restrict-suid-sgid', 'RuntimeDirectoryPreserve': 'runtime-directory-preserve-mode'}
+        fixed = {('PrivateUsers', 'yes'): ['private-users=self'],
+                 ('RestrictNamespaces', 'yes'): ['restrict-namespaces=0'],
+                 ('RestrictAddressFamilies', 'AF_UNIX'): ['address-families=1', 'address-families-allow-list=yes'],
+                 ('SystemCallArchitectures', 'native'): ['syscall-archs=0'],
+                 ('SystemCallErrorNumber', 'EPERM'): ['syscall-errno=1'],
+                 ('RuntimeDirectory', 'cassist'): ['directories-RuntimeDirectory=0700 cassist:no:no']}
+        elsewhere = {'Type', 'ExecStartPre', 'ExecStart', 'Restart', 'RestartSec', 'TimeoutStartSec', 'TimeoutStopSec',
+                     'KillMode', 'RuntimeDirectoryMode', 'TasksMax'}  # For the manager, or used above.
+        lines, allowed = [], None
+        for name, value in settings:
+            if name in same:
+                lines.append(f'{same[name]}={value}')
+            elif name in ('ReadWritePaths', 'ReadOnlyPaths'):
+                kind = 'read-write-paths' if name == 'ReadWritePaths' else 'read-only-paths'
+                value = value.replace('%t', f'/run/user/{os.getuid()}').replace('%%', '%')
+                lines += [f'{kind}={word}' for word in shlex.split(value)]
+            elif name == 'SystemCallFilter':
+                if value.startswith('~'):
+                    allowed -= self.calls(value[1:].split())  # Fails if it comes first.
+                else:
+                    allowed = (allowed or self.calls(['@default'])) | self.calls(value.split())
+            elif name not in elsewhere:
+                lines += fixed[name, value]
+        numbers = {self.seccomp.seccomp_syscall_resolve_name(call.encode()) for call in allowed} - {-1}
+        return [*lines, 'syscall-allow-list=yes', *(f'syscall-filter={number} -1' for number in sorted(numbers))]
+
+    def start(self, *words, change=lambda settings: settings):
+        """Run a command as our service. Returns its exit code and output."""
+        home, run = '/home/player', f'/run/user/{os.getuid()}'
+        root = Path(home, '.local/share/cassist-private-player')
+        entry = {'commit': 'a' * 40, 'library': f'{home}/Music', 'mount': '', 'device': 'default',
+                 'ffmpeg': '/bin/true', 'aplay': '/bin/true'}
+        settings = [(name, value) for section, name, value in private_install.unit_settings(
+            unit_text(root / 'current/cassist-engine', entry)) if section == '[Service]']
+        words = words or ('/bin/sh', '-c', *private_install.check_words(root, entry))
+        env = {'HOME': home, 'XDG_RUNTIME_DIR': run, 'PATH': '/usr/bin:/bin'}
+        with tempfile.TemporaryDirectory(prefix='cassist-private-install-') as here:
+            output = Path(here, 'output')
+            output.touch()
+            folders = [f'{kind}Directory' for kind in ('Runtime', 'State', 'Cache', 'Logs', 'Configuration')]
+            parts = (
+                [f'exec-context-{line}' for line in (
+                    'std-input=null', 'std-output=file', f'std-output-file={output}', 'std-error=null',
+                    *self.context(change(settings)))],
+                [f'exec-command-path={words[0]}',
+                 *('exec-command-argv=' + word.replace('\\', r'\\').replace('\n', r'\n') for word in words)],
+                [f'exec-parameters-{line}' for line in (
+                    'runtime-scope=user', 'flags=2051', 'unit-id=test.service',
+                    *(f'environment={name}={value}' for name, value in env.items()),
+                    *(f'prefix-directories-{name}={run}' for name in folders))])
+            Path(here, 'settings').write_text('\n\n'.join('\n'.join(part) for part in parts) + '\n\n\n\n')
+            code = subprocess.run(
+                ['bwrap', '--ro-bind', '/', '/', '--tmpfs', '/home', '--tmpfs', '/run', '--dir', '/run/systemd',
+                 '--tmpfs', '/tmp', '--bind', here, here, '--dev', '/dev', '--bind', '/proc', '/proc',
+                 '--unshare-user', '--die-with-parent', '--clearenv',
+                 *(word for name, value in env.items() for word in ('--setenv', name, value)),
+                 sys.executable, '-I', '-S', '-c', START, here, str(EXECUTOR)],
+                capture_output=True, timeout=LIMIT).returncode
+            return code, output.read_text()
+
+    def test_the_check_passes_for_an_ordinary_install_in_a_home_folder(self):
+        self.assertEqual(self.start(), (0, ''))
+
+    def test_the_check_notices_missing_protection(self):
+        def without(*names):
+            return lambda settings: [item for item in settings if item[0] not in names]
+        self.assertEqual(self.start(change=without('ProtectHome'))[0], 70)  # As it was once released for review.
+        self.assertEqual(self.start(change=without('ProtectHome', 'ProtectSystem', 'ReadOnlyPaths'))[0], 70)
+
+    def test_what_the_service_can_do(self):
+        code, output = self.start(sys.executable, '-I', '-S', '-c', INSIDE)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output), {
+            'write': {'home': 'EROFS', 'install': 'EROFS', 'music': 'EROFS', 'run': 'EROFS', 'own': 'ok', 'tmp': 'ok',
+                      'usr': 'EROFS'},
+            'pulse mode': 'ok', 'pulse': 'ok', 'pipewire': 'ok', 'own socket': 'ok', 'network': 'EAFNOSUPPORT',
+            'read': 'ok'})
+
+    def test_io_uring_is_blocked(self):
+        def allowed(settings):
+            return [item for item in settings if 'io_uring' not in item[1]]
+        probe = (sys.executable, '-I', '-S', '-c', private_install.PROBE)
+        self.assertEqual(self.start(*probe)[0], 0)
+        if self.start(*probe, change=allowed)[0] != 75:
+            self.skipTest('this kernel or container already blocks io_uring')
 
 
 if __name__ == '__main__':

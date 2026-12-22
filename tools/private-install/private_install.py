@@ -61,15 +61,22 @@ IO_URING = ('io_uring_setup', 'io_uring_enter', 'io_uring_register')
 # The service's protection, except the music folder's own line. The order matters:
 # the first SystemCallFilter line decides that only listed calls are allowed, and
 # the second takes some away. The other way round, everything else would be allowed.
-SANDBOX = ('NoNewPrivileges=yes', 'PrivateUsers=yes', 'ProtectSystem=strict', 'ReadWritePaths=/tmp',
+# ProtectSystem=strict leaves /home, /root and /run/user writable, so ProtectHome is
+# needed too. RuntimeDirectory stays writable.
+SANDBOX = ('NoNewPrivileges=yes', 'PrivateUsers=yes', 'ProtectSystem=strict', 'ProtectHome=read-only',
+           'ReadWritePaths=/tmp',
            'LockPersonality=yes', 'RestrictSUIDSGID=yes', 'RestrictNamespaces=yes', 'RestrictAddressFamilies=AF_UNIX',
            'SystemCallArchitectures=native', 'SystemCallFilter=@system-service',
            'SystemCallFilter=~' + ' '.join(IO_URING), 'SystemCallErrorNumber=EPERM')
+# The PulseAudio library sets this folder's mode before it connects, and gives up if
+# it cannot. Connecting to a socket needs no write access; PipeWire's stays read-only.
+SOUND_FOLDER = 'pulse'
 # Values that systemd must report as in force, whatever other files say. in_place()
 # also checks SystemCallFilter, which systemd reports as a long list.
 RELIED_ON = {**{name: ('yes',) for name in ('NoNewPrivileges', 'PrivateUsers', 'LockPersonality', 'RestrictSUIDSGID',
                                             'RestrictNamespaces', 'RuntimeDirectoryPreserve')},
-             'ProtectSystem': ('strict',), 'RestrictAddressFamilies': ('AF_UNIX',),
+             'ProtectSystem': ('strict',), 'ProtectHome': ('read-only', 'yes', 'tmpfs'),
+             'RestrictAddressFamilies': ('AF_UNIX',),
              'KillMode': ('control-group', 'mixed')}
 # Settings in other files that cannot weaken the protection. Anything not known
 # here is reported as unconfirmed, never as safe.
@@ -86,28 +93,38 @@ WITH_IO_URING = {'@aio', '@system-service', '@known', *IO_URING}
 PROBE = ('import ctypes, errno, sys; call = ctypes.CDLL(None, use_errno=True).syscall; '
          'sys.exit(75 if call(425, 1, None) >= 0 or ctypes.get_errno() == errno.EFAULT else 0)')
 # Runs in the service's own sandbox before every start. systemd can skip file
-# protection without an error when it lacks permission, so prove it is there.
+# protection without an error when it lacks permission, so prove it is there. The
+# user can normally write to the first two folders tested, so a failed write test
+# there means that the protection works. rehearse() checks that outside the service.
 CHECK = '; '.join((
     'PATH=/usr/bin:/bin',
     '[ -d "$2" ] || exit 72',
     '[ -z "$3" ] || [ "$(stat -c %d "$3")" != "$(stat -c %d "$3/..")" ] || exit 72',
-    '[ ! -w "$1" ] && [ ! -w "$2" ] || exit 70',
+    '[ -n "$HOME" ] && [ ! -w "$HOME" ] && [ ! -w "$1" ] || exit 70',
+    '[ ! -w "$2" ] || exit 76',
     'grep -q "^Seccomp:.*2$" /proc/self/status || exit 71',
     '"$4" -version </dev/null >/dev/null 2>&1 || exit 73',
     '"$5" --version </dev/null >/dev/null 2>&1 || exit 74'))
-WEAK = ('systemd could not apply the protections this service needs (exit {}). This account may not be allowed to '
-        'create user namespaces, for example because of AppArmor on Ubuntu 24.04 and 26.04. The protections were not '
-        'weakened')
 CHOICES = ('The install is not possible on this machine as it is. The owner can choose a machine that allows it, such '
            'as one with Debian or Raspberry Pi OS, or have an administrator allow user namespaces here, which this '
            'tool never does. See "Where the install is not possible" in docs/private-install.md')
 CHECK_FAILURES = {
-    **dict.fromkeys((70, 71, 217, 226, 227, 228, 230, 232), WEAK),
+    70: 'the service could write to your home folder or the install folder, so its file protection is not in force',
+    71: 'the service runs without its system call filter',
     72: 'the music folder or its drive is not there',
     73: 'ffmpeg cannot run inside the protected service',
     74: 'aplay cannot run inside the protected service',
+    76: 'the service could write to the music folder, so its file protection is not in force',
     203: 'the service could not run its program (exit {})',
+    217: 'systemd could not set up the user namespace for the service (exit {})',
+    226: 'systemd could not set up the protected view of the files for the service (exit {})',
+    227: 'systemd could not stop the service from gaining privileges (exit {})',
+    228: 'systemd could not set up the system call filter for the service (exit {})',
+    230: 'systemd could not lock the execution domain of the service (exit {})',
+    232: 'systemd could not limit the network access of the service (exit {})',
     233: 'systemd could not prepare the runtime folder (exit {})'}
+NOT_PROTECTED = {70, 71, 76, 217, 226, 227, 228, 230, 232}
+NEED_NAMESPACES = {70, 76, 217, 226}  # These can fail because user namespaces are not allowed.
 # The player's answers that prove neither health nor failure.
 BUSY = {'player_busy', 'library_busy', 'busy', 'timed_out', 'request_timed_out'}
 
@@ -198,8 +215,8 @@ def unit_text(binary, entry):
         words += ['--' + name, quote(entry[name])]
     command = ':' + quote(str(binary)) + ' ' + ' '.join(words)
     # ProtectSystem=strict makes folders read-only to the player and its children,
-    # except RuntimeDirectory and /tmp, where ALSA's dmix shares a socket with
-    # other programs. The library is listed too, in case it is under /tmp; '-'
+    # except RuntimeDirectory, PulseAudio's folder and /tmp, where ALSA's dmix shares
+    # a socket with other programs. The library is listed too, in case it is under /tmp; '-'
     # lets the check below report a missing one. Neither covers a filesystem that
     # is mounted after the start. Devices stay visible for the sound card.
     library = quote('-' + entry['library'])
@@ -227,6 +244,7 @@ RuntimeDirectoryPreserve=yes
 UMask=0077
 TasksMax=128
 {sandbox}
+ReadWritePaths=-%t/{SOUND_FOLDER}
 ReadOnlyPaths={library}
 
 [Install]
@@ -343,7 +361,7 @@ class Installer:
     status_seconds = 20.0  # The player's own client gives up after 18.
     build_seconds = 6 * 3600
     machine_id = Path('/etc/machine-id')
-    userns_limit = Path('/proc/sys/kernel/apparmor_restrict_unprivileged_userns')
+    kernel = Path('/proc/sys')
     mountinfo = Path('/proc/self/mountinfo')
     cgroups = Path('/sys/fs/cgroup')
     meminfo = Path('/proc/meminfo')
@@ -663,8 +681,9 @@ class Installer:
         advice = ('docs/releases.md allows deployment only through a GitHub Release. The owner must grant an '
                   f'exception, recorded in {EXCEPTION_FILE} and merged to main after review. '
                   f'This machine is {key}.')
-        if self.userns_note():  # Say so before the owner decides anything.
-            advice += f' {self.userns_note()}Unless it allows them for systemd, the install will be refused. {CHOICES}.'
+        if self.namespace_limit():  # Say so before the owner decides anything.
+            advice += (f' {self.namespace_limit()}Unless systemd is excepted, the install will be refused. '
+                       f'{CHOICES}.')
         copies = [self.git('show', f'{commit}:{EXCEPTION_FILE}') for commit in ('refs/remotes/origin/main', commit)]
         if any(code != 0 for code, _, _ in copies):
             raise Refused(f'No owner exception is recorded on both main and this commit. {advice}')
@@ -816,8 +835,11 @@ class Installer:
                                       timeout=10)
         in_force = dict(line.split('=', 1) for line in out.splitlines() if '=' in line) if code == 0 else {}
         removed = {name for name in relied_on if in_place(name, in_force.get(name)) is False}
-        if any('io_uring' in line for line in self.missing_protection()):
-            removed.discard('SystemCallFilter')  # Our own older service file allows it; status says so.
+        # Do not blame other files for what our own older service file lacks; status names that.
+        missing = self.missing_protection()
+        if any('io_uring' in line for line in missing):
+            removed.discard('SystemCallFilter')
+        removed -= {line.partition('=')[0] for line in missing} - {'SystemCallFilter'}
         unsure = set()
         try:
             library = self.load(any_unit=True)['active']['library']
@@ -1147,6 +1169,10 @@ class Installer:
         self.step('check protection')
         # The install folder may not exist yet. Its nearest folder must be read-only too.
         place = next(path for path in (self.root, *self.root.parents) if path.is_dir())
+        for folder in {place, Path(self.home)}:
+            if not os.access(folder, os.W_OK):
+                raise Refused(f'You cannot write to {shown(str(folder))}, so nothing can be installed there, and the '
+                              'service\'s protection could not be tested on it.')
         code, err = self.sandboxed(entry, '/bin/sh', '-c', *check_words(place, entry))
         if code in CHECK_FAILURES:
             raise Refused(f'The player could not run as a service here, so nothing was changed: {self.explain(code)}.')
@@ -1160,24 +1186,39 @@ class Installer:
                      'Most of it is tested when it starts.')
 
     def sandboxed(self, entry, *words):
-        lines = (*SANDBOX, 'ReadOnlyPaths=' + quote('-' + entry['library'], specifiers=False), 'RuntimeMaxSec=60')
+        sound = os.path.join(self.env['XDG_RUNTIME_DIR'], SOUND_FOLDER)
+        lines = (*SANDBOX, *(f'{name}=' + quote('-' + path, specifiers=False) for name, path in
+                             (('ReadWritePaths', sound), ('ReadOnlyPaths', entry['library']))), 'RuntimeMaxSec=60')
         code, _, err = self.run(['systemd-run', '--user', '--wait', '--collect', '--quiet',
                                  *(word for line in lines for word in ('-p', line)), '--',
                                  *(word.replace('$', '$$') for word in words)], 90)
         return code, err
 
     def explain(self, code):
-        """What an exit code of the service or its check means, and what the owner can do."""
+        """What an exit code of the service or its check means, its cause if known, and what the owner can do."""
         text = CHECK_FAILURES[code].format(code)
-        return f'{text}. {self.userns_note()}{CHOICES}' if CHECK_FAILURES[code] == WEAK else text
+        if code not in NOT_PROTECTED:
+            return text
+        text += '. The protections were not weakened. '
+        cause = self.namespace_limit() if code in NEED_NAMESPACES else ''
+        if cause:
+            return f'{text}{cause}{CHOICES}'
+        return f'{text}The cause is not known. systemd may say more: journalctl --user -n 50'
 
-    def userns_note(self):
-        try:
-            limited = self.userns_limit.read_text().strip() == '1'
-        except OSError:
-            limited = False
-        return ('AppArmor limits user namespaces on this machine (kernel.apparmor_restrict_unprivileged_userns is 1), '
-                'as Ubuntu 24.04 and 26.04 do by default. ' if limited else '')
+    def namespace_limit(self):
+        """What stops this account from using user namespaces, if the system says so."""
+        for name, value, text in (
+                ('kernel/apparmor_restrict_unprivileged_userns', '1',
+                 'AppArmor limits user namespaces on this machine ({}), as Ubuntu 24.04 and 26.04 do by default. '),
+                ('kernel/unprivileged_userns_clone', '0',
+                 'User namespaces are turned off for ordinary accounts ({}). '),
+                ('user/max_user_namespaces', '0', 'User namespaces are turned off on this machine ({}). ')):
+            try:
+                if (self.kernel / name).read_text().strip() == value:
+                    return text.format(f'{name.replace("/", ".")} is {value}')
+            except OSError:
+                pass
+        return ''
 
     def warn_if_small(self):
         free = shutil.disk_usage(self.root).free

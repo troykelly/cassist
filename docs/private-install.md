@@ -212,8 +212,10 @@ tool marks it and deletes everything in a marked one, so keep nothing there. It
 never deletes or uses a `build` folder with files but no mark. Each version is stored by commit with its SHA-256 digest. At
 most three are kept, always including the active and rollback versions.
 
-Every folder mounted when the service starts is read-only to it, including the
-music, apart from `$XDG_RUNTIME_DIR/cassist` and `/tmp`, which ALSA needs to
+Every folder mounted when the service starts is read-only to it, including your
+home folder and the music. The exceptions are `$XDG_RUNTIME_DIR/cassist`,
+`$XDG_RUNTIME_DIR/pulse`, whose mode the PulseAudio library insists on setting,
+and `/tmp`, which ALSA needs to
 share a sound card. This does not cover a drive mounted later, even inside the
 music folder: systemd does not protect it until the service restarts. The player
 itself only reads music. It may use the sound card, local sockets and child
@@ -233,6 +235,9 @@ python3 -B -m unittest discover -s tools/private-install -v
 ```
 
 The tests are offline and use a temporary home with a stub player, build and
-systemd. They do not prove a real build, service, sandbox, sound device, late
-drive, reboot or target machine. Check those on the named machine once its
+systemd, which answers but protects nothing. Where systemd 257, `bwrap` and user
+namespaces are available, a few tests also run the service's own settings and
+check through systemd's real start program; elsewhere they are skipped as "NOT
+COVERED". No test proves a real build, user service, sound device, late drive,
+reboot or target machine. Check those on the named machine once its
 exception is recorded.
