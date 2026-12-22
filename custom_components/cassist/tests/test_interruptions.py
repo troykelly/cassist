@@ -17,6 +17,7 @@ from contextlib import suppress
 from pathlib import Path
 from unittest.mock import patch
 
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.data_entry_flow import FlowResultType, UnknownFlow
 
 from custom_components.cassist import client
@@ -118,6 +119,27 @@ class CrashTest(InterruptedCase):
         await self.engine.release()
         await self.blocked_after()
 
+    async def test_while_a_command_is_open_just_after_pairing_again(self):
+        """Core saves the entry a second later, so its file names the old token."""
+        entry = await self.paired()
+        old = entry.data["pairing"]
+        await self.play()
+        result = await self.submit((await self.start_flow(entry))["flow_id"])
+        self.assertEqual(result["reason"], "reconfigure_successful")
+        await self.shows("skipped")
+        self.engine.answer(HOLD)
+        call = asyncio.ensure_future(self.refused("command_unconfirmed", "media_next_track"))
+        await self.engine.until(lambda: self.engine.commands)
+        left = self.copy()
+        entries = Path(left, ".storage", "core.config_entries").read_text(encoding="utf-8")
+        self.assertIn(old, entries)  # or this test would prove nothing
+        self.assertNotIn(entry.data["pairing"], entries)
+        await self.crash(left)
+        await call
+        await self.shows("unconfirmed")
+        await self.refused("automation_refused", "media_pause", person=False)
+        self.assertEqual(self.sent(), ["next"])
+
     async def test_in_the_quiet_minute(self):
         await self.paired()
         await self.play()
@@ -194,6 +216,34 @@ class CrashTest(InterruptedCase):
         self.assertEqual(self.tokens(), old)
         self.assertEqual(self.issues().keys(), {"pairing_uncertain_again"})
         self.assertEqual(self.engine.pairings, 2)
+
+    async def test_just_after_the_player_was_removed(self):
+        """Core saves the removal a second later, so the entry comes back."""
+        entry = await self.paired()
+        removed = entry.data["pairing"]
+        await self.hass.config_entries.async_remove(entry.entry_id)
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.stored()["pairings"], {})
+        left = self.copy()
+        self.assertIn(removed, Path(left, ".storage", "core.config_entries").read_text(encoding="utf-8"))
+        await self.crash(left)
+        entry, = self.hass.config_entries.async_entries("cassist")
+        self.assertIs(entry.state, ConfigEntryState.SETUP_ERROR)
+        self.assertEqual(entry.error_reason_translation_key, "pairing_missing")
+        # Core drops the last full stop.
+        self.assertEqual(
+            entry.reason.removesuffix("."), "The saved pairing is missing. Pair again with a new code")
+        upgrades = self.engine.upgrades
+        self.time.advance(3600)
+        self.assertEqual((self.engine.upgrades, self.engine.pairings), (upgrades, 1))
+
+        # Core asks for a new code by itself, and that repairs the entry.
+        window, = self.hass.config_entries.flow.async_progress()
+        self.assertEqual(window["step_id"], "reauth_removed")
+        result = await self.submit(window["flow_id"])
+        self.assertEqual(result["reason"], "reauth_successful")
+        await self.shows("working")
+        self.assert_grants(sent=2, accepted=2)
 
     async def test_after_pairing_and_before_core_saved_the_entry(self):
         await self.pair()
