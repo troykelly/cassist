@@ -21,6 +21,7 @@ OPERATIONS = {'watchRequest': 'localplayer.watch', 'commandRequest': 'localplaye
 WATCH_ENVELOPES = {'watchEvent', 'watchEnd', 'watchAck', 'watchClose'}
 
 
+SNAPSHOT_BYTES = 4 * 1024
 UNKNOWN = '**unknown**'
 NEVER = ('never', 'never', 'never')
 SAME = 'same name'
@@ -280,7 +281,7 @@ class LocalPlayer(unittest.TestCase):
             event['snapshot']['track']['title'] = title
             event['snapshot']['skipped']['lastTitle'] = title
             receive('watchEvent', event)
-            self.assertLess(len(json.dumps(event).encode()), 4 * 1024)
+            self.assertLess(len(json.dumps(event).encode()), SNAPSHOT_BYTES)
 
     def test_every_player_error_name_is_mapped_once(self):
         used = set()
@@ -318,3 +319,10 @@ class LocalPlayer(unittest.TestCase):
                          str(defs['queue']['properties']['length']['maximum']))
         self.assertEqual(limits['Title'], f"{defs['title']['maxLength']} UTF-8 bytes")
         self.assertEqual(defs['track']['properties']['positionMs']['maximum'], 7 * 24 * 3600 * 1000)
+        self.assertEqual(limits['Snapshot message'], f'{SNAPSHOT_BYTES // 1024} KiB')
+        self.assertEqual(limits['Time left at handover'], '500 ms or more')
+        handover = TEXT.split('**Handover** is')[1].split('\n\n')[0]
+        self.assertEqual(re.findall(r'\d+', handover), ['500', '500', '500'])
+        self.assertIn('answered 250 ms before the deadline', TEXT)
+        for part, field in (('queue', 'position'), ('queue', 'length'), ('skipped', 'count')):
+            self.assertEqual(defs[part]['properties'][field]['maximum'], 1024)

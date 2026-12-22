@@ -101,8 +101,10 @@ what a client would estimate. The jumps are:
 - a `seek` that the player took, from any client;
 - a pause or a resume that took effect, even if the other one followed before the next
   snapshot, so that `state` looks unchanged; and
-- content that starts to advance after a [stall](#what-the-player-must-signal) of more
-  than 1 second. One stall causes one event, at its end and not while it lasts.
+- while playing, a rendered position more than 1 second ahead of or behind the one
+  [expected](#what-the-player-must-signal) since the last jump. This covers a wait for
+  storage or decoding, short pauses of the output, and slow drift. It is noticed only
+  when content is rendered, so a long wait causes one event, at its end.
 
 The passing of time never causes an event, and neither does steady progress. No field
 reports a jump: the new snapshot, with its new position, is the message. When the
@@ -111,7 +113,7 @@ jump since the last snapshot of this watch as a change. It reads the count of ju
 the same step as the snapshot, so that none falls between two snapshots.
 
 **Sampling.** The engine takes the position when it captures a snapshot for sending,
-also during a stall, when the position stands still. `sampleAgeMs` is at most 5,000.
+also while the player waits for content and the position stands still. `sampleAgeMs` is at most 5,000.
 If a snapshot would be older when it is serialized, the engine captures a new one. It
 must not send a smaller age than the true one.
 
@@ -120,8 +122,16 @@ as `positionMs + sampleAgeMs` plus the time since it received the message, on it
 monotonic clock and no further than a known duration. In any other state the position
 stands still. This is only an estimate. While the player waits for a file or for
 decoding, which can take 5 minutes after a far seek in an MP3 file, the estimate runs
-ahead. The event at the end of the stall corrects it. Never poll or register again to
+ahead. The next event corrects it: when content returns, or when the state changes, for
+example to `failed` or by a pause. Until then there is none. Never poll or register again to
 refresh the position.
+
+**How far off an estimate can be.** While content advances, the position in the engine
+can differ by up to 2 seconds from what the latest snapshot leads to: that snapshot
+could be 1 second off one way, and the position now 1 second off the other. To this add
+the network delay of the snapshot, which the client cannot measure, the wait of up to 1
+second for coalescing, any wait for an acknowledgement, and the drift between the two
+clocks. During a wait for content there is no limit. No accuracy beyond this is claimed.
 
 **Presentation is not claimed.** The position counts audio that the engine rendered,
 not audio that was heard. No field confirms sound, or that a pause is audible.
@@ -179,7 +189,7 @@ has ended gets `not_active`, whatever instance it names.
 | `{outcome: "accepted"}` | The player took the command. A file may still fail to open or decode, and nothing is claimed about sound |
 | `{outcome: "rejected", reason}` | The command had no effect |
 | `{outcome: "unknown"}` | It may have taken effect, or may still do so |
-| Base `error` | The command never reached the player, so it had no effect |
+| Base `error` | The command never reached the player. Only a [`stop`](#stop) can still have dropped a waiting `play` |
 
 The fixed reasons are:
 
@@ -199,8 +209,11 @@ The fixed reasons are:
 **Handover** is the moment when the engine gives the command to the player. Right
 before it the engine checks, as one step with revocation, that the connection,
 bearer, right and permission are current, that the request was not cancelled, and
-that at least 500 ms of its deadline are left. A command with a shorter `timeoutMs`
-therefore always gets `deadline_exceeded`. After handover nothing can be undone:
+that at least 500 ms of its deadline are left. If there has been no handover when less
+than 500 ms are left, the engine replies `deadline_exceeded` **at that point**, and not
+only at the deadline. So the client learns in time that the player was given nothing. A
+command with a `timeoutMs` below 500 always gets this reply. After handover nothing can
+be undone:
 
 - Before handover, a failure is an `error` or a rejection. A `play` that is given up
   while waiting for storage gets `deadline_exceeded` or `cancelled` and is dropped. It
@@ -231,36 +244,51 @@ and uses that reply:
 
 ### Stop
 
-`stop` does not wait for a `play` and is never refused because of one. When a `stop`
-passes its own checks, the engine does the following in one step with its handover:
+`stop` does not wait for a `play` and is never refused because of one. As soon as a
+`stop` passes the checks of negotiation, body, right and permission, the engine drops
+every `play` that has not been handed over and that
 
-- If a `play` from the same controller has not been handed over, the engine drops it.
-  That `play` never reaches the player, and its reply is the error `cancelled`, even
-  though the client did not cancel it. The two replies can arrive in either order.
-- If the `play` was already handed over, the player takes the `stop` after it.
+- comes from the same controller, and
+- has a lower request ID on the same connection, or came over an earlier connection.
 
-A `stop` that is refused, for example with `forbidden`, drops nothing. A `play` from
-another controller is not affected and can start after the `stop`. The client need not
-cancel anything first.
+A dropped `play` never reaches the player. Its reply is the error `cancelled`, even
+though the client did not cancel it. The replies to the `stop` and the `play` can arrive
+in either order. A `play` with a higher request ID was sent after the `stop` and is not
+dropped by it. If a `play` was already handed over, the player takes the `stop` after it.
+
+The drop comes first and stands on its own. It is not undone if the `stop` itself is
+then cancelled, runs out of time or finds no free place for a request. A second `stop`
+drops waiting plays in the same way, even while the first is unanswered. It is handed
+over once the player has answered the first, or gets `deadline_exceeded` if that takes
+too long.
+
+**One controller's `stop` does not drop another controller's waiting `play`.** That
+`play` can still start after the `stop`, and so can one from the command line. A user
+who then hears music has to stop it again.
+
+The client need not cancel anything before it sends `stop`.
 
 ### Unknown outcomes
 
 The client also treats a lost, late or malformed reply, and a lost connection, as an
-unknown outcome. **An unknown command is never sent again**, by client or engine, on this or
-another connection. The client reads the status instead: it closes its watch if it
-has one and registers a new one, once and without delay, for a fresh snapshot. That snapshot shows the
-present state. It does not prove what became of the command, which may still take
-effect and then causes an event.
+unknown outcome. **An unknown command is never sent again**, by client or engine, on
+this or another connection. The client reads the status instead: it closes its watch if
+it has one and registers a new one, once and without delay, for a fresh snapshot. That
+snapshot shows the present state. It does not prove what became of the command, which
+may still take effect and then causes an event.
 
 After an unknown outcome the client shows the uncertainty. The next command needs that
-fresh snapshot and a **new explicit decision**:
+fresh snapshot and a **new explicit decision**. A user's own `stop` is exempt from the
+snapshot: it can be sent at once, because stopping is safe in any state.
 
-- A user action is one.
+- A user action is a new decision.
 - An automation is one only if its trigger has nothing to do with this player, such as
   a time or a door. This needs a [change to existing wording](#existing-wording-to-change).
 - An automation is not one if it was triggered by that snapshot, by any player state or
   availability that follows from the unknown command, or by the reconnection. That
   would be an automatic retry.
+- If the client cannot tell what triggered a call, it is **not** a new decision, and the
+  client refuses it.
 
 There is no idempotency key, because nothing is ever replayed. Commands from several
 clients, and from the command line, take effect in the order the player receives
@@ -346,9 +374,9 @@ abandons the call, drops its late answer, and keeps counting it until it returns
   limit of four storage calls also applies.
 - Storage is never read while the engine holds an authority lock or on the render
   path, nor to answer a watch, a cursor or any command other than `play`.
-- So [`stop`](#stop) always reaches the player at once. The other commands do too,
-  unless the client's own `play` is still waiting. Then they get `rate_limited`, until
-  that `play` is answered or cancelled.
+- So [`stop`](#stop) never waits for storage. It waits only for an earlier `stop` of the
+  same controller, and for the player to take it. The other commands do not wait for
+  storage either, but get `rate_limited` while the client's own `play` is unanswered.
 - A browse that was abandoned keeps no list and issues no identifiers.
 - If storage blocks the player's own thread, commands become `unknown`.
 
@@ -366,8 +394,9 @@ The [base bounds](README.md#bounds-and-lifecycle) apply. In addition:
 | Title | 255 UTF-8 bytes |
 | Snapshot message | 4 KiB |
 | Request deadline | `timeoutMs`, 1 to 5,000 ms; clients should use 5,000 for `play` and browse |
-| Requests in progress per connection | One browse, one command, one `stop` and one other; excess gets `rate_limited` |
-| Commands handed over and unanswered per controller | One, and one `stop`, across reconnects; excess gets `rate_limited` |
+| Requests in progress per connection | One browse, one command, one `stop` and one other, which can be a second `stop`; excess gets `rate_limited` |
+| Commands handed over and unanswered per controller | One, and one `stop`, across reconnects; another command gets `rate_limited`, another `stop` waits |
+| Time left at handover | 500 ms or more |
 | Identifiers | 4,096 per controller, for four controllers |
 | Names stored with identifiers | 2 MiB per controller |
 | Held lists | One per connection, 320 KiB, for 5 minutes |
@@ -507,6 +536,11 @@ a restart. The client then:
 3. adopts the new instance for this pairing; and
 4. registers a watch as usual.
 
+An engine that keeps its pairings across restarts must answer `503` with `Retry-After`,
+and **never `401`**, while it is still loading them or cannot read them. It cannot know
+then that a bearer is wrong, and `401` would make every client stop for good. A client
+that gets `503` keeps its credential and follows the delays above.
+
 The pin and the bearer prove the engine, not the instance. If either fails, the client
 stops and adopts nothing.
 
@@ -562,7 +596,7 @@ Proposed: append "A negotiated extension can except an operation, as the
 
 Proposed: append "For the local player, an automation whose trigger is independent of
 that player counts as an explicit decision. One triggered by the reconciling state or
-by the reconnection does not."
+by the reconnection does not, and neither does one whose trigger is unknown."
 
 ## Versions
 
@@ -603,10 +637,11 @@ These gaps do not block the contract, but clients should know them:
 - There is no volume or mute, no artwork, and no artist, album or other tag. A track has
   only the title from its file name.
 - `durationMs` stays null for files that state no length, such as raw AAC.
-- A stall is not shown while it lasts, and neither are names left out of a listing.
+- A wait for storage or decoding is not shown while it lasts, and neither are names left
+  out of a listing.
 - The engine forgets all pairings when it restarts. A client then gets `401`, stops and
-  must be paired again. Lasting pairings are separate work. They must keep the
-  local-player right too: a restored pairing without it gets `not_found`, which also
+  must be paired again. Lasting pairings are separate work. They must follow the `503`
+  rule [above](#reconnection), and keep the local-player right too: a restored pairing without it gets `not_found`, which also
   stops the client. Only then does reconnection survive an engine restart.
 - An engine accepts two app connections in total, and a client that watches all day
   keeps one. More are needed before general use, as a separate change.
@@ -621,24 +656,25 @@ step as the status. The event must fire when any of these changes:
 | State, track title, queue, skips, error, duration, track instance | Their value changes |
 | Jump count: seek | The player accepts a seek. A refused seek does not count |
 | Jump count: pause and resume | The state really changes from `playing` to `paused` or back. A repeated pause does not count |
-| Jump count: end of a stall | Content is rendered again after more than 1 second of stall |
+| Jump count: position | Content is rendered, and its position is more than 1 second from the expected one |
 
 The jump count only rises, for as long as the player runs. It may be several counts, if
 all of them are read in the same step. It is needed because the state after a pause and
 a resume equals the state before.
 
-**Stall** is the time, while the state is `playing`, in which the player renders no
-content because it waits for a file, for the decoder, or for an output that takes
-nothing for more than 1 second. The ordinary wait for a full output buffer is not a
-stall. Time before the first content of a playback, or after a seek or resume, counts;
-time while paused does not. Shorter stalls add up: the player keeps the sum since the
-jump count last rose or a track instance began, and raises the count when content is
-next rendered with a sum over 1 second. So an estimate stays within about 1 second
-once content advances. This must not add work for each audio block beyond comparing a
-time, and must not wake anyone during the stall.
+**The expected position** needs one pair of values: a position and the monotonic time at
+which it held. The player sets the pair whenever the jump count rises and whenever a
+track instance begins. While playing, the expected position is that position plus the
+time since. While paused, nothing is expected or compared; the resume sets the pair
+again. The player compares when it renders a block of content, not on a timer and not
+while it waits. So a wait wakes nobody until it is over. A track instance that takes
+more than 1 second to produce its first content counts once, when it does.
 
-Player work in progress signals the first two rows. It does not yet count a pause and
-resume, or the end of a stall.
+The player may render a little ahead to fill its buffers. That lead must stay below 1
+second on a real output. An output that does not play in real time, such as a test
+device, can cause an event each second, which is the coalescing limit.
+
+Player work in progress signals the first two rows, but not yet the last two.
 
 ## Verification
 
