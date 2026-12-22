@@ -123,13 +123,20 @@ Home Assistant, in writing and for one exact commit. There are no automatic upda
   home network only. **Never forward the port in your router**, and never open it to the
   internet.
 - **Better wait until the [private installer](private-install.md) offers network control.**
-  Its service cannot be reached over the network yet. Starting the player in a terminal
-  with network control, as the [player's guide](local-player.md#pairing-devices) shows, is
-  possible but **not recommended**. It then runs without the protection of that service.
-  A damaged or hostile music file that takes over the player, or the program that decodes
-  your music, could then change your files and use the network as you. It could also read
-  the player's secret key, as every other program of your user can. And the music ends
-  with the terminal.
+  Its service cannot be reached over the network yet. Starting the player by hand with
+  network control is possible, but **not recommended**, because it then runs without the
+  protection of that service. A damaged or hostile music file that takes over the player,
+  or the program that decodes your music, could then change your files and use the network
+  as you. It could also read the player's secret key, as every other program of your user
+  can. Read the security limit in the [player's guide](local-player.md#pairing-devices)
+  first.
+- If you do it anyway: only one player can run for your user. So stop the service with
+  `systemctl --user stop cassist-player`, and start the player by hand as that guide
+  shows. It ends with its terminal. After the trial, press Ctrl+C there and run
+  `systemctl --user start cassist-player`. The service also starts by itself at your next
+  login or restart.
+- The player must come from the same commit. If you use the installer, update it from that
+  commit first.
 - Home Assistant needs the internet at the first start with Cassist, because it downloads
   the Python packages that Cassist needs.
 
@@ -140,6 +147,7 @@ Run this in the configuration folder of Home Assistant, the one with
 
 ```sh
 COMMIT=PUT-THE-COMMIT-HERE
+test -f configuration.yaml &&
 mkdir cassist-new &&
 curl -fL -o cassist-new/cassist.tar.gz "https://github.com/troykelly/cassist/archive/$COMMIT.tar.gz" &&
 tar -xzf cassist-new/cassist.tar.gz -C cassist-new &&
@@ -152,8 +160,9 @@ rm -r cassist-new && echo "Installed $COMMIT"
 ```
 
 It replaces the old files only after the new ones have arrived. If it does not end with
-`Installed`, delete the folder `cassist-new` and run it again before you restart anything.
-After `Installed`, restart Home Assistant completely. An update keeps your pairing.
+`Installed`, do not restart Home Assistant. Check that you are in the right folder, delete
+the folder `cassist-new`, and run all the lines again, until you see `Installed`. Then
+restart Home Assistant completely. An update keeps your pairing.
 
 To see which commit is installed, run `cat custom_components/cassist/installed-commit.txt`
 in the same folder. Home Assistant shows version 0.0.0 for every commit.
@@ -175,7 +184,8 @@ the title and status look right, [pair again](#pair-again) with control.
 
 1. Go to **Settings > Devices & services > Cassist**, open the three dots next to the
    player and select **Delete**. Do this for every Cassist player.
-2. Delete the folder `custom_components/cassist`, and restart Home Assistant.
+2. Look under **Settings > System > Repairs** and do what any Cassist repair says. Then
+   delete the folder `custom_components/cassist`, and restart Home Assistant.
 3. On the music computer, remove the pairing, as shown under
    [Old pairings stay on the player](#old-pairings-stay-on-the-player).
 
@@ -184,10 +194,12 @@ If you deleted the files first, Home Assistant reports "Integration cassist not 
 - **The player is still listed in Home Assistant:** do not select "Remove previous
   configurations". Install the same commit again, restart, and then follow the three steps
   above.
-- **You have removed it already:** the key is still in the file `cassist.pairings` in the
-  folder `.storage`, and no message says so. Remove the pairing on the music computer. The
-  key is useless then, also in backups. If no Cassist player is left, you may delete that
-  one file while Home Assistant is stopped. Change nothing else in `.storage`.
+- **You have removed it already:** the key may still be in the file `cassist.pairings` in
+  the folder `.storage`, and usually no message says so. Remove the pairing on the music
+  computer. The key is useless then, also in backups, so you do not have to delete
+  anything. If you still want to delete the file, first check that no Cassist player is
+  listed in Home Assistant, because the file holds the keys of all of them. Stop Home
+  Assistant, delete only that one file, and change nothing else in `.storage`.
 
 ### What was tried
 
