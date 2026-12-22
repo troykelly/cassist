@@ -74,9 +74,10 @@ running gives `unavailable`. The checks run in this order: negotiation
 complete new snapshot. The [session watch rules](session-watch.md#register-and-publish)
 apply unchanged to registration, sequence numbers, acknowledgement, the 10 second
 acknowledgement limit, coalescing to one event per second, and `watchClose`. One
-player watch is allowed per connection, and [eight per engine](#connections-and-vanished-clients).
-The existing limits of four watches per controller and 64 per engine also apply. Excess
-gets `rate_limited`.
+player watch is allowed per connection. At most
+[eight connections](#connections-and-vanished-clients) of an engine can have a watch, and
+the existing limit of four watches per controller also applies. Excess gets
+`rate_limited`.
 
 | Field | Meaning |
 | --- | --- |
