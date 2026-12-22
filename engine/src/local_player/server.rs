@@ -509,6 +509,10 @@ async fn execute(
             position_ms: milliseconds,
             instance: None,
         },
+        // Until the player runs the LAN service.
+        Request::Pair { .. } | Request::Paired {} | Request::Unpair { .. } => {
+            return Err("lan_unavailable");
+        }
     };
     carry_out(shared, permit, command)
         .await
