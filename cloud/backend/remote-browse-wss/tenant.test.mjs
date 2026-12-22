@@ -44,9 +44,9 @@ function fixture({allocate=true, opaqueProof=false}={}) {
   const deps={storage,scope,wallClock:()=>clock.wall,monotonicClock:()=>clock.mono,
     ...(opaqueProof ? {upgradeProof:true} : {verifyAppUpgrade:x=>verify(x,'app'),verifyEngineUpgrade:x=>verify(x,'engine')}),
     webSocketPair(){
-      const s={closed:false,readyState:1,sent:[],send(text){assert.ok(!this.closed); const wire=JSON.parse(text);
+      const s={closed:false,readyState:1,sent:[],send(text){assert.ok(!this.closed); assert.equal(this.readyState,1); const wire=JSON.parse(text);
         this.beforeSend?.(wire); this.sent.push(wire); sends.push([s,wire]);},
-        close(){if (!suppressClose) this.closed=true;}, serializeAttachment(x){
+        close(){if (this.withhold) this.readyState=2; else if (!suppressClose) {this.closed=true; this.readyState=3;}}, serializeAttachment(x){
           if (x===null && this.rejectRetire) throw Error('attachment unavailable');
           this.attachment=structuredClone(x);
         },
@@ -67,9 +67,11 @@ function fixture({allocate=true, opaqueProof=false}={}) {
   };
   const open=async (...args)=>{const r=await upgrade(...args); assert.equal(r.status,101); return r.server;};
   const message=(s,m)=>owner.webSocketMessage(s,JSON.stringify(m));
+  const raw=(s,m)=>owner.webSocketMessage(s,m), gone=s=>owner.webSocketClose(s);
+  const used=()=>JSON.parse(db.prepare('SELECT consumed FROM browse_authority WHERE singleton=1').get().consumed);
   const read=(s,id)=>message(s,{type:'request',id,op:'engine.capabilities',timeoutMs:1200,body:{}});
   const reply=(s,id)=>owner.webSocketMessage(s,encodeEngineResult(s.attachment,id,{maxSessions:1,maxQueueEntries:1}));
-  return {db,ops,sockets,reads,sends,clock,storage,paid,reg,upgrade,open,read,reply,ctx,deps,
+  return {db,ops,sockets,reads,sends,clock,storage,paid,reg,upgrade,open,read,reply,raw,gone,used,ctx,deps,
     restart(){owner=createTenantRelay(ctx,deps);}, fail(){rejectUpdate=true;}, skipClose(x){suppressClose=x;},
     failRetirement(){rejectRetirement=true;},
     afterBurn(fn){afterBurn=fn;},
@@ -171,6 +173,7 @@ test('ambiguous recovery persists exact retirement even if both known attachment
   const [,duplicate]=f.deps.webSocketPair(), [,hidden]=f.deps.webSocketPair();
   duplicate.serializeAttachment(first.attachment);
   hidden.serializeAttachment(first.attachment);
+  hidden.rejectRetire=true;
   const attachment=hidden.deserializeAttachment.bind(hidden);
   let reads=0;
   hidden.deserializeAttachment=()=>{if (++reads===1) throw Error('hidden attachment'); return attachment();};
@@ -333,4 +336,140 @@ test('expired, offline, wrong roster, and missing cold owner fail closed without
   assert.throws(()=>createTenantRelay(h.ctx,{...h.deps,scope:{...scope,registrations:[...scope.registrations,...scope.registrations,...scope.registrations]}}));
   h.db.exec('DELETE FROM browse_authority WHERE singleton=2');
   assert.equal(provisionTenantRelay(h.storage,scope,100,'existing'),false);
+});
+
+// A withheld Close reply: the runtime keeps listing the socket as CLOSING and
+// may still deliver its frames, until the peer or transport finally ends it.
+const next=(rev,key='next')=>({...engine(),lease:`${rev}_${id(`engine_${key}`)}`});
+async function withheld() {
+  const f=fixture();
+  assert.equal(f.paid(1,true),'applied');
+  assert.equal(f.reg(0,1),'applied');
+  const old=await f.open(0,'engine',engine()), client=await f.open(0,'app',app());
+  old.withhold=true;
+  return {f,old,client};
+}
+async function replaced(f,old,rev=2) {
+  const grant=next(rev), appGrant=app(rev,`app_${rev}`);
+  assert.notEqual(f.reg(0,rev,grant,[appGrant]),'denied'); // Applied, or an exact replay.
+  f.ops.length=0;
+  const fresh=await f.open(0,'engine',grant), current=await f.open(0,'app',appGrant);
+  assert.equal(f.ops.filter(x=>x==='UPDATE:child').length,2,'one burn per admitted leg');
+  assert.ok(!old.closed && old.readyState===2,'old leg is still listed and closing');
+  let n=0;
+  for (const restart of [false,true]) {
+    if (restart) f.restart();
+    // Every kind of late event from the exact old socket.
+    await f.raw(old,'x'.repeat(513)); await f.raw(old,'{'); f.gone(old);
+    await f.read(current,++n); await f.reply(fresh,n);
+    assert.equal(current.sent.at(-1).type,'result');
+    assert.equal(current.sent.at(-1).id,n);
+  }
+  assert.deepEqual([fresh.closed,current.closed],[false,false]);
+  assert.equal((await f.upgrade(0,'engine',grant)).status,403,'spent lease stays spent');
+}
+
+for (const restart of [false,true]) {
+  const when=restart?'after eviction':'live';
+  test(`replaced engine withholding its Close reply never burns the fresh lease, ${when}`,async()=>{
+    const {f,old,client}=await withheld();
+    assert.equal(f.reg(0,2,next(2),[app(2,'app_2')]),'applied');
+    assert.equal(old.readyState,2); assert.equal(client.closed,true);
+    assert.equal(old.attachment,null);
+    if (restart) f.restart();
+    await replaced(f,old);
+  });
+  for (const [name,frame] of [['oversized','x'.repeat(513)],['non-text',new ArrayBuffer(4)],['malformed','{']]) {
+    test(`${name} engine frame retires the leg before a replacement, ${when}`,async()=>{
+      const {f,old,client}=await withheld();
+      f.ops.length=0;
+      await f.raw(old,frame);
+      assert.equal(old.readyState,2); assert.equal(old.attachment,null); assert.equal(client.closed,true);
+      assert.deepEqual(f.ops,[],'ordinary retirement writes no SQL');
+      if (restart) f.restart();
+      assert.equal((await f.upgrade(0,'engine',engine())).status,403);
+      await replaced(f,old);
+    });
+  }
+  test(`uncleared engine attachment falls back to one durable retirement, ${when}`,async()=>{
+    const {f,old}=await withheld();
+    const spare=app(2,'spare');
+    assert.equal(f.reg(0,2,engine(),[app(),spare]),'applied');
+    old.rejectRetire=true; f.ops.length=0;
+    await f.raw(old,'{');
+    assert.deepEqual(f.ops,['UPDATE:child']);
+    await f.raw(old,'{'); f.gone(old);
+    assert.deepEqual(f.ops,['UPDATE:child'],'late events do not write again');
+    // Even if the runtime lost the close itself, the durable fence holds.
+    old.readyState=1;
+    if (restart) f.restart();
+    assert.equal((await f.upgrade(0,'app',spare)).status,403);
+    assert.ok(!f.used().includes(spare.lease));
+    old.readyState=2;
+    await replaced(f,old,3);
+  });
+  test(`uncleared attachment of a superseded engine needs no extra write, ${when}`,async()=>{
+    const {f,old}=await withheld();
+    old.rejectRetire=true; f.ops.length=0;
+    assert.equal(f.reg(0,2,next(2),[app(2,'app_2')]),'applied');
+    assert.deepEqual(f.ops,['UPDATE:child']);
+    assert.ok(old.attachment);
+    if (restart) f.restart();
+    await replaced(f,old);
+  });
+  test(`closing apps release all sixteen slots, ${when}`,async()=>{
+    const {f,old:e}=await withheld();
+    const first=Array.from({length:16},(_,i)=>app(2,`first_${i}`));
+    assert.equal(f.reg(0,2,engine(),first),'applied');
+    const stale=await Promise.all(first.map(g=>f.open(0,'app',g)));
+    for (const [i,s] of stale.entries()) {
+      s.withhold=true; s.rejectRetire=i%2===0;
+      await f.raw(s,'{');
+      assert.equal(s.readyState,2);
+    }
+    if (restart) f.restart();
+    const second=Array.from({length:16},(_,i)=>app(3,`second_${i}`));
+    assert.equal(f.reg(0,3,engine(),second),'applied');
+    const live=await Promise.all(second.map(g=>f.open(0,'app',g)));
+    await f.read(live[15],1); await f.reply(e,1);
+    assert.equal(live[15].sent.at(-1).type,'result');
+    assert.ok(live.every(s=>s.readyState===1));
+  });
+}
+
+for (const rejectRetire of [false,true]) {
+  test(`app closed for a protocol violation is not re-adopted, attachment ${rejectRetire?'uncleared':'cleared'}`,async()=>{
+    const {f,old:e,client}=await withheld();
+    client.withhold=true; client.rejectRetire=rejectRetire;
+    await f.raw(client,'{');
+    assert.equal(client.readyState,2);
+    f.restart();
+    await f.read(client,1);
+    assert.equal(e.sent.length,0);
+    assert.equal(e.readyState,1);
+  });
+}
+
+test('a refusal before allocation leaves the lease unspent; allocation never precedes a durable burn',async()=>{
+  const {f,old}=await withheld();
+  const spare=app(2,'spare');
+  assert.equal(f.reg(0,2,engine(),[app(),spare]),'applied');
+  old.readyState=2; f.ops.length=0;
+  assert.equal((await f.upgrade(0,'app',spare)).status,403);
+  assert.deepEqual(f.ops,[]);
+  assert.ok(!f.used().includes(spare.lease));
+
+  const grant=next(3);
+  assert.equal(f.reg(0,3,grant,[]),'applied');
+  const pair=f.deps.webSocketPair, accept=f.ctx.acceptWebSocket;
+  let pairs=0;
+  f.deps.webSocketPair=()=>{pairs++; assert.ok(f.used().includes(grant.lease)); return pair();};
+  f.ctx.acceptWebSocket=()=>{throw Error('native allocation failed');};
+  f.restart();
+  const race=await Promise.all([f.upgrade(0,'engine',grant),f.upgrade(0,'engine',grant)]);
+  assert.deepEqual(race.map(r=>r.status),[403,403]);
+  assert.equal(pairs,1,'the concurrent replay never reaches allocation');
+  f.ctx.acceptWebSocket=accept; f.restart();
+  assert.equal((await f.upgrade(0,'engine',grant)).status,403);
+  assert.equal(pairs,1);
 });

@@ -227,8 +227,8 @@ try {
   const allocated = await request(`/allocate?expires=${expires}`,post);
   assert.deepEqual(allocated.result,[true,'applied','applied','applied']);
   const credential = (slot,leg)=>allocated.proofs[slot][leg==='engine'?0:1];
-  const open = async (slot,leg,{proof=credential(slot,leg),deny=false}={}) => {
-    const socket = new WebSocket(`ws://${local}/upgrade?slot=${slot}&leg=${leg}`,{
+  const open = async (slot,leg,{proof=credential(slot,leg),deny=false,prefix=''}={}) => {
+    const socket = new WebSocket(`ws://${local}${prefix}/upgrade?slot=${slot}&leg=${leg}`,{
       protocols:[leg==='app'?'cassist.app.v1':ENGINE_PROTOCOL],headers:{authorization:`Bearer ${proof}`}});
     sockets.add(socket);
     if (deny) {await event(socket,'error');assert.notEqual(socket.readyState,WebSocket.OPEN);return;}
@@ -238,8 +238,8 @@ try {
     if (hello) assert.equal(hello.type,'hello');
     return socket;
   };
-  async function connectEngine(slot,proof,binding) {
-    const socket = await open(slot,'engine',{proof});
+  async function connectEngine(slot,proof,binding,prefix='') {
+    const socket = await open(slot,'engine',{proof,prefix});
     const peer = {socket,reads:0,frames:0,bytes:0};
     const engine = bindEngineCapabilities({binding,socket,wallClock:()=>Date.now(),monotonicClock:()=>performance.now(),
       withCapabilities:(_,release)=>{peer.reads++; return release(limits);}});
@@ -339,9 +339,63 @@ try {
   assert.deepEqual((await request('/observe')).sql,[['SELECT','registration',1,0]]);
   await roundTrip(blueEngine,blueApp,2);
   assert.deepEqual((await request('/observe')).sql,[]);
+  // Real peers that receive Close 1008 and never answer. One owner replaces
+  // the engine live; the other closes it for an oversized frame, hibernates
+  // with the unanswered sockets listed, and is first woken by the replacement.
+  async function withheldClose(mode) {
+    const prefix=`/withheld/${mode}`, idle=mode==='oversized';
+    const until=Date.now()+120_000;
+    const held=await request(`${prefix}/allocate?expires=${until}`,post);
+    const hold=async(leg,proof)=>{
+      const {status,app:peer}=await appUpgrade(port,proof,{path:`${prefix}/upgrade?slot=1&leg=${leg}`,host:local,
+        protocol:leg==='app'?'cassist.app.v1':ENGINE_PROTOCOL,withhold:true});
+      assert.equal(status,101);
+      sockets.add(peer);
+      return peer;
+    };
+    const legs=()=>request(`${prefix}/legs`);
+    const oldEngine=await hold('engine',held.proofs[1][0]), oldApp=await hold('app',held.proofs[1][1]);
+    assert.equal((await message(oldApp)).type,'hello');
+    const closes=Promise.all([event(oldEngine,'close'),event(oldApp,'close')]);
+    if (idle) {
+      oldEngine.send('x'.repeat(513));
+      await closes; // The frame itself, not the later replacement, ends the leg.
+    }
+    // A distinct expiry rotates the paid generation used by the fresh app.
+    const fresh=await request(`${prefix}/replace?expires=${until+1}${idle?'&idle=1':''}`,post);
+    assert.deepEqual(fresh.result,['applied','applied']);
+    assert.deepEqual((await closes).map(e=>e.code),[1008,1008]);
+    const closing=await legs();
+    assert.deepEqual(closing.result,{engine:[[2,null]],app:[[2,null]]},'runtime lists retired CLOSING sockets');
+    if (idle) await sleep(13_000);
+    const engine=await connectEngine(1,fresh.proofs[0][0],fresh.bindings[0],prefix);
+    const app=await open(1,'app',{proof:fresh.proofs[0][1],prefix});
+    const admitted=await legs();
+    assert.equal(admitted.born!==closing.born,idle,'natural eviction only in the idle case');
+    const states=list=>list.map(([state])=>state).sort();
+    assert.deepEqual([states(admitted.result.engine),states(admitted.result.app)],[[1,2],[1,2]]);
+    await roundTrip(engine,app,1);
+    // Late frames, then transport loss, on the exact old sockets.
+    oldEngine.send(encodeEngineResult(held.bindings[1],1,limits));
+    oldApp.send(JSON.stringify({type:'request',id:1,op:'engine.capabilities',timeoutMs:2000,body:{}}));
+    await roundTrip(engine,app,2);
+    oldEngine.close(); oldApp.close();
+    let remaining;
+    for (let n=0;n<40;n++) {
+      remaining=(await legs()).result;
+      if (remaining.engine.length===1 && remaining.app.length===1) break;
+      await sleep(25);
+    }
+    assert.deepEqual([states(remaining.engine),states(remaining.app)],[[1],[1]]);
+    await roundTrip(engine,app,3);
+    assert.equal(engine.frames,3,'the retired app never reached the replacement engine');
+    return {evicted:idle,listedAfterClose:closing.result,admitted:states(admitted.result.engine)};
+  }
   const alarmArmed = await request('/arm',post);
   const closeDeadline = AbortSignal.timeout(25_000);
-  const closed = await Promise.all([event(redApp,'close',closeDeadline),event(blueApp,'close',closeDeadline)]);
+  // Separate owners share this wait, so the withheld-close idle adds no time.
+  const [withheld,...closed] = await Promise.all([Promise.all(['replaced','oversized'].map(withheldClose)),
+    event(redApp,'close',closeDeadline),event(blueApp,'close',closeDeadline)]);
   assert.deepEqual(closed.map(e=>e.code),[1008,1008]);
   assert.deepEqual([redEngine.socket.readyState,blueEngine.socket.readyState],[WebSocket.OPEN,WebSocket.OPEN]);
   const alarm = await request('/observe');
@@ -367,6 +421,7 @@ try {
   assert.deepEqual((await Promise.all(fenced)).map(e=>e.code),[1008,1008]);
   console.log('native capabilities application bytes and SQL',JSON.stringify({idleAppFrames:0,idleEngineFrames:0,warm:warmTrace,
     firstPostIdle:coldTrace,freshUpgradeSql:freshUpgrades.sql,explicitRebind:rebound}));
+  console.log('native withheld Close replies',JSON.stringify(withheld));
   if (rustPeer !== undefined) {
     const allocation=await request(`/rust/allocate?expires=${Date.now()+40_000}`,post);
     assert.deepEqual(allocation.result,[true,'applied','applied','applied']);

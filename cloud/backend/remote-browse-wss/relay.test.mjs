@@ -41,7 +41,7 @@ function fixture() {
           counts.send++;
           this.sent.push(msg);
         },
-        close() { if (this.suppressClose) return; if (!this.closed) counts.close++; this.closed = true; this.readyState = 3; },
+        close() { if (this.withhold) { this.readyState = 2; return; } if (this.suppressClose) return; if (!this.closed) counts.close++; this.closed = true; this.readyState = 3; },
         serializeAttachment(a) { counts.attach++; this.saved = structuredClone(a); },
         deserializeAttachment() { return structuredClone(this.saved); },
       };
@@ -263,6 +263,44 @@ test('app release failure and expired request do not retire a usable engine', as
   assert.equal(next.sent.at(-1).code,'deadline_exceeded');
   assert.equal(f.counts.dispatch,1);
   assert.ok(!engine.closed);
+});
+
+test('admission still refuses a second live engine and a seventeenth live app', async () => {
+  for (const wake of [false, true]) {
+    const f = fixture();
+    const engine = await f.open('engine');
+    const apps = [];
+    for (let i = 0; i < 16; i++) apps.push(await f.open('app'));
+    if (wake) f.wake();
+    const before = f.counts.accept;
+    assert.equal((await f.upgrade(f.peer('engine', { lease: 'synthetic_lease_second_engine' }))).status, 403);
+    assert.equal((await f.upgrade(f.peer('app', { lease: 'synthetic_lease_seventeenth' }))).status, 403);
+    assert.equal(f.counts.accept, before);
+    assert.ok(!engine.closed && apps.every((s) => !s.closed));
+    // Exactly the closing slot is reusable while its socket is still listed.
+    apps[3].withhold = true;
+    await f.raw(apps[3], '{');
+    if (wake) f.wake();
+    assert.ok(await f.open('app', { lease: 'synthetic_lease_reclaimed' }));
+    assert.equal((await f.upgrade(f.peer('app', { lease: 'synthetic_lease_over_limit' }))).status, 403);
+    assert.equal(apps[3].readyState, 2);
+    assert.ok(!engine.closed);
+  }
+});
+
+test('a leg already closing for its own reasons occupies no place before its close event', async () => {
+  const f = fixture();
+  const engine = await f.open('engine');
+  const apps = [];
+  for (let i = 0; i < 16; i++) apps.push(await f.open('app'));
+  apps[5].readyState = 2;
+  await f.open('app');
+  assert.equal(apps[5].saved, null);
+  assert.equal(apps.filter((s) => s.closed).length, 1);
+  engine.readyState = 2;
+  await f.open('engine', { lease: 'synthetic_lease_replacement' });
+  assert.equal(engine.saved, null);
+  assert.ok(apps.every((s) => s.closed), 'apps of the closing engine are fenced');
 });
 
 test('send returning with a closing engine still retires the leg without replay', async () => {
