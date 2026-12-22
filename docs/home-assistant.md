@@ -37,6 +37,10 @@ those that stop the music. People can use the buttons.
   can control the player during that minute too.
 - **A script that you start counts as you for its first 5 seconds.** After that it
   counts as an automation.
+- **Apple Home and some voice assistants count as automations.** This is so for Home
+  Assistant's HomeKit Bridge, and for Alexa and Google Assistant through Home Assistant
+  Cloud, because Home Assistant does not say which person it was. During that minute they
+  are refused, **also when you ask them to stop the music**. Use the buttons instead.
 
 ## Stop does nothing while there is no connection
 
