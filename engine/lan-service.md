@@ -375,7 +375,15 @@ and untrusted 0.9.0 use ISC. `httparse`, `serde`, `serde_json`, `idna`,
 `x509-parser` and its ASN.1/DER parser crates are MIT or Apache-2.0. ICU4X and
 several support/data crates use Unicode-3.0; `unicode-ident` includes Unicode
 terms in addition to its selectable source license. `memchr` may use MIT;
-`zmij` is MIT. `rcgen` (MIT or Apache-2.0) is only for synthetic test keys.
+`zmij` is MIT.
+
+`rcgen` 0.14.12 and its ASN.1 writer `yasna` 0.6.0 (both MIT or Apache-2.0, MIT
+selected) are runtime dependencies on Linux only, so that the local player can make
+its own certificate. No other package becomes new at run time. `rcgen` has all its
+features off there: it only encodes, and the engine signs with ring, so there is no
+second crypto provider and no PEM code. Only the tests turn on its `ring` feature,
+to make synthetic keys. On other systems it remains a test dependency.
+
 The raw WebSocket codec pins `tokio-tungstenite` and `tungstenite` 0.30.0,
 with TLS, compression and their HTTP upgrade features disabled. Ring's existing
 SHA-1 primitive is used only for the RFC 6455 upgrade challenge, not identity

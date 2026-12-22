@@ -907,6 +907,16 @@
       },
       "sha256": "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
     },
+    "rcgen@0.14.12": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE"
+      },
+      "sha256": "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
+    },
     "ring@0.17.14": {
       "declared": "Apache-2.0 AND ISC",
       "notices": [
@@ -1400,6 +1410,17 @@
         "MIT": "LICENSE-MIT"
       },
       "sha256": "d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202"
+    },
+    "yasna@0.6.0": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "b5f6765e852b9b4dc8e2a76843e4d64d1cea8e79bcde0b6901aea8e7c7f08282"
     },
     "yoke-derive@0.8.4": {
       "declared": "Unicode-3.0",
