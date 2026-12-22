@@ -115,7 +115,9 @@ and needs the owner's exception, or run `uninstall`.
 
 If the install record is damaged or missing, run `uninstall`. If the service file
 proves that the data folder is its own, it removes the install as usual. If not,
-it changes nothing and prints the exact commands to finish by hand.
+it changes nothing and prints the exact commands to finish by hand. If systemd
+does not answer, it suggests deleting nothing, because a player may still be
+running: run `uninstall` again later.
 
 Changing version restarts the player, so the music stops. The player's own log is
 in `journalctl --user -u cassist-player.service`.
@@ -153,7 +155,11 @@ is mounted inside a folder it manages.
 
 `$XDG_RUNTIME_DIR/cassist` is shared with a player started by hand, so neither
 systemd nor this tool ever removes it. The tool refuses to install while such a
-player is running. Each version is stored by commit with its SHA-256 digest. At
+player is running.
+
+`build` in the data folder is scratch space that exists only during a build. The
+tool marks it and deletes everything in a marked one, so keep nothing there. It
+never deletes or uses a `build` folder with files but no mark. Each version is stored by commit with its SHA-256 digest. At
 most three are kept, always including the active and rollback versions.
 
 Every folder mounted when the service starts is read-only to it, including the
@@ -175,4 +181,5 @@ python3 -B -m unittest discover -s tools/private-install -v
 
 The tests are offline and use a temporary home with a stub player, build and
 systemd. They do not prove a real build, service, sandbox, sound device, late
-drive, reboot or target machine. Check those on the named machine once its exception is recorded.
+drive, reboot or target machine. Check those on the named machine once its
+exception is recorded.

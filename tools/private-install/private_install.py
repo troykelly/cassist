@@ -33,6 +33,7 @@ UNIT = 'cassist-player.service'
 RUNTIME = 'cassist'  # The player's folder below XDG_RUNTIME_DIR.
 UNIT_HEADER = '# Created by cassist tools/private-install. Changes here are overwritten.\n'
 BINARY = 'cassist-engine'
+SCRATCH = '.cassist-private-install-scratch'  # Marks the build folder as this tool's to delete.
 TARGETS = {'aarch64': 'aarch64-unknown-linux-gnu', 'arm64': 'aarch64-unknown-linux-gnu',
            'x86_64': 'x86_64-unknown-linux-gnu'}
 PIN_FILE = '.github/workflows/scaffold.yml'
@@ -87,7 +88,7 @@ CHECK_FAILURES = {
     203: 'the service could not run its program (exit {})',
     233: 'systemd could not prepare the runtime folder (exit {})'}
 # The player's answers that prove neither health nor failure.
-BUSY = {'player_busy', 'library_busy', 'busy', 'timed_out'}
+BUSY = {'player_busy', 'library_busy', 'busy', 'timed_out', 'request_timed_out'}
 
 
 class Refused(Exception):
@@ -96,6 +97,10 @@ class Refused(Exception):
     def __init__(self, *problems):
         super().__init__('\n'.join(problems))
         self.problems = problems
+
+
+class NoAnswer(Refused):
+    """systemd did not say what is running, so nothing can be concluded."""
 
 
 class NoRecord(Refused):
@@ -640,13 +645,15 @@ class Installer:
         self.refuse_mounts()
         service = self.service()
         if 'LoadState' not in service or 'ActiveState' not in service:
-            raise Refused(f'Your systemd user manager did not describe {UNIT}.')
+            raise NoAnswer(f'Your systemd user manager did not describe {UNIT}. Try again.')
         fragment = service.get('FragmentPath')
         units = self.unit_files([Path(fragment)] if removing and fragment else [])
         if not removing:
             self.require_unit_path()
         code, out, _ = self.systemctl('show', '-p', 'ExecStart', '--value', UNIT, timeout=10)
-        program = re.match(r'\{ path=(.*?) ; argv\[\]=', out, re.S) if code == 0 else None
+        if code != 0:
+            raise NoAnswer(f'Your systemd user manager did not say what {UNIT} runs. Try again.')
+        program = re.match(r'\{ path=(.*?) ; argv\[\]=', out, re.S)
         if program:
             if not program[1].endswith(f'/current/{BINARY}'):
                 raise Refused(f'The {UNIT} loaded in systemd runs {shown(program[1])}, which is not this install. '
@@ -961,11 +968,54 @@ class Installer:
             return False
 
     def clear_build(self):
-        if self.build_dir.is_symlink():
-            raise Failed(f'{shown(str(self.build_dir))} is a link; this tool will not follow or remove it.')
-        if self.build_dir.exists():
-            self.step('clear build')
-            shutil.rmtree(self.build_dir)
+        """Delete the build folder if it carries our mark. Anything else there is not ours and stays."""
+        mark = self.build_dir / SCRATCH
+        if self.build_dir.is_symlink() or not self.build_dir.is_dir():
+            return
+        names = os.listdir(self.build_dir)
+        if names and (mark.is_symlink() or not mark.is_file()):
+            return
+        self.step('clear build')
+
+        def stop(_function, path, error):
+            error = error if isinstance(error, OSError) else error[1]
+            error.filename = os.fspath(path)  # The whole path, for blocked().
+            raise error
+        handler = {'onexc' if sys.version_info >= (3, 12) else 'onerror': stop}
+        for name in names:
+            path = self.build_dir / name
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path, **handler)
+            elif name != SCRATCH:
+                self.unlink(path)
+        self.unlink(mark)  # Last, or an interruption would leave files without a mark.
+        os.rmdir(self.build_dir)
+
+    def tidy(self):
+        """Remove what is no longer needed. Failing to must not stop anything else."""
+        for remove in (self.clear_build, self.prune):
+            try:
+                remove()
+            except OSError as error:
+                self.say(self.blocked(error))
+
+    def blocked(self, error):
+        """Name what stopped a change, and suggest chmod only if that would help."""
+        if not isinstance(error.filename, (str, bytes, os.PathLike)):
+            return str(error)
+        path = Path(os.path.abspath(os.fsdecode(error.filename)))
+        text = f'{shown(str(path))} could not be changed or removed: {error.strerror}.'
+        if error.errno not in (errno.EACCES, errno.EPERM):
+            return text
+        for folder in (*reversed(path.parents), path):
+            need = os.R_OK | os.W_OK | os.X_OK if folder in (path.parent, path) else os.X_OK
+            if folder.is_symlink() or not folder.is_dir() or os.access(folder, need):
+                continue
+            text += f' The folder {shown(str(folder))} does not allow it.'
+            if folder.stat().st_uid == os.geteuid():
+                text += f' To allow it, run: chmod u+rwx -- {shlex.quote(str(folder))}'
+            return text
+        return text
 
     def rehearse(self, entry):
         """Before a long build, run the service's own check in a short-lived service with the same protection."""
@@ -998,9 +1048,15 @@ class Installer:
     def build(self):
         """Build the commit itself, not the working files, then store it by commit."""
         self.clear_build()
+        if os.path.lexists(self.build_dir):
+            raise Failed(f'{shown(str(self.build_dir))} is in the way. It does not carry this tool\'s mark, so it '
+                         'was left alone. Move it away and try again.')
         source, output = self.build_dir / 'source', self.build_dir / 'target'
         self.step('create build')
-        source.mkdir(parents=True, mode=0o700)
+        self.build_dir.mkdir(mode=0o700)
+        self.step('mark build')
+        (self.build_dir / SCRATCH).touch(mode=0o600)
+        source.mkdir(mode=0o700)
         archive = self.build_dir / 'source.tar'
         code, _, err = self.git('archive', '--format=tar', f'--output={archive}', self.commit)
         if code != 0:
@@ -1093,25 +1149,26 @@ class Installer:
 
     def remove_version(self, folder):
         self.step('remove version')
-        place = folder  # The folder that must be writable for the next removal.
+        for name in ('manifest.json', BINARY, '.manifest.json.tmp', f'.{BINARY}.tmp'):
+            self.unlink(folder / name)
+        self.remove_empty(folder)
+
+    def remove_empty(self, folder):
         try:
-            for name in ('manifest.json', BINARY, '.manifest.json.tmp', f'.{BINARY}.tmp'):
-                self.unlink(folder / name)
-            place = folder.parent
             os.rmdir(folder)
+        except FileNotFoundError:
+            pass
         except OSError as error:
-            if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
-                self.say(f'Left {shown(str(folder))}: it holds files this tool did not create.')
-                return
-            raise Failed(f'Files in {shown(str(place))} could not be removed: {error.strerror}. To allow it, run: '
-                         f'chmod u+rwx -- {shlex.quote(str(place))}') from error
+            if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                raise
+            self.say(f'Left {shown(str(folder))}: it holds files this tool did not create.')
 
     def discard(self, folder):
         """Remove a version that is no longer needed. Failing to must not stop anything else."""
         try:
             self.remove_version(folder)
-        except Failed as error:
-            self.say(str(error))
+        except OSError as error:
+            self.say(self.blocked(error))
 
     def prune(self):
         """Keep active, rollback and the newest others up to KEEP; drop partial ones."""
@@ -1135,16 +1192,21 @@ class Installer:
         return self.versions / entry['commit'] / BINARY
 
     def probe(self, entry, timeout):
-        """Ask the player once: (True, False or None if that proves nothing; what it said; its state)."""
+        """Ask the player once: (True, False or None if that proves nothing; what it said; its report).
+
+        Only the fields used here matter: the player may add others.
+        """
         code, out, err = self.run([str(self.binary(entry)), 'player', 'status'], timeout)
         text = shown((out or err).strip()[:2000])
         if code is None or code != 0 and err.split('\n')[0].strip() in BUSY:
-            return None, text, None
+            return None, text, {}
         try:
-            state = json.loads(out)['state']
-        except (ValueError, KeyError, TypeError):
-            state = None
-        return code == 0 and state in ('stopped', 'playing', 'paused', 'failed'), text, state
+            report = json.loads(out)
+        except ValueError:
+            report = None
+        if not isinstance(report, dict):
+            report = {}
+        return code == 0 and report.get('state') in ('stopped', 'playing', 'paused', 'failed'), text, report
 
     def start_failure(self):
         """Why systemd or the check in the unit refused to start the player, or ''."""
@@ -1168,8 +1230,8 @@ class Installer:
                     return failure or reason
             good = False
             if active == 'active' and pid not in (None, '0'):
-                good, text, state = self.probe(entry, max(1, min(self.status_seconds, deadline - self.clock())))
-                if good and fresh and state == 'failed':
+                good, text, report = self.probe(entry, max(1, min(self.status_seconds, deadline - self.clock())))
+                if good and fresh and report['state'] == 'failed':
                     return f'the player reports a failure right after starting: {text[:300]}'
                 reason = (f'the player was too busy to answer ({text[:300]})' if good is None else
                           f'the player is not healthy: {text[:300]}')
@@ -1367,8 +1429,7 @@ class Installer:
                 # Still marked pending. A damaged version must not block its replacement.
                 worked, self.given_up = False, state
                 self.say(f'That did not work: {error}')
-        self.clear_build()
-        self.prune()
+        self.tidy()
         return worked
 
     def activate(self, target):
@@ -1451,8 +1512,7 @@ class Installer:
             raise
         finally:
             with shielded():
-                self.clear_build()
-                self.prune()
+                self.tidy()
 
     def sound_help(self, entry):
         return ('If there is no sound, run status: output_unavailable or output_failed means that aplay could not use '
@@ -1609,9 +1669,9 @@ class Installer:
                 problems.append('The player is too busy to answer, so its health is unknown. Try again.')
             elif not good:
                 problems.append('The player is not healthy.')
-            elif player == 'failed':
+            elif player['state'] == 'failed':
                 problems.append('The player runs, but the last playback failed.')
-                if 'output_unavailable' in text or 'output_failed' in text:
+                if player.get('error') in ('output_unavailable', 'output_failed'):
                     problems.append(self.sound_help(active))
             self.explain_linger()
         for problem in problems:
@@ -1622,18 +1682,9 @@ class Installer:
         self.remove_service()
         self.clear_build()
         for folder in self.stored():
-            try:
-                self.remove_version(folder)
-            except Failed as error:
-                raise Failed(f'The uninstall is not finished: the service was removed, but some files were not. '
-                             f'{error}\nThen run uninstall again.') from error
+            self.remove_version(folder)
         self.step('remove versions')
-        try:
-            os.rmdir(self.versions)
-        except FileNotFoundError:
-            pass
-        except OSError:
-            self.say(f'Left {shown(str(self.versions))}: it holds files this tool did not create.')
+        self.remove_empty(self.versions)
         self.step('remove state')
         self.unlink(self.root / '.state.json.tmp')
         self.unlink(self.state_file)
@@ -1647,7 +1698,7 @@ class Installer:
         try:
             recorded = self.load(any_unit=True)['unit']
         except NoRecord as error:
-            recorded = self.prove(error.what, online=not problems)
+            recorded = self.prove(error.what, problems)
         if recorded:
             self.unit = Path(recorded)  # Where the install put it, whatever this shell says now.
         if problems:
@@ -1658,10 +1709,13 @@ class Installer:
         if not self.root.exists() and not units and not links and service.get('LoadState') == 'not-found':
             self.say('Nothing to remove.')
             return
-        with self.locked():
-            self.guard(removing=True)
-            self.save(pending=UNINSTALL)
-            self.remove_files()
+        try:
+            with self.locked():
+                self.guard(removing=True)
+                self.save(pending=UNINSTALL)
+                self.remove_files()
+        except OSError as error:
+            raise Failed(f'The uninstall is not finished. {self.blocked(error)}\nThen run uninstall again.') from error
         others = [path for path in service.get('DropInPaths', '').split() if not path.startswith('/usr/')]
         if others:
             self.say(f'Left {shown(" ".join(others))}: this tool did not create it.')
@@ -1670,27 +1724,34 @@ class Installer:
                 self.say(f'Left {shown(str(path))}: this tool did not create it.')
         self.say('The player was removed. Your music folder was not touched.')
 
-    def prove(self, what, online):
+    def prove(self, what, problems):
         """Without a record, our own service file must name this folder. Returns its path, or refuses with steps."""
         self.refuse_mounts()  # Never suggest deleting a folder with a drive in it.
-        steps, reasons = [], [what]
+        steps = []
         try:
-            units = self.guard(removing=True) if online else self.unit_files()
+            units = self.unit_files() if problems else self.guard(removing=True)
             if units and (not os.path.lexists(self.state_file) or stat.S_ISREG(os.lstat(self.state_file).st_mode)):
                 self.proven = True
                 self.say(f'{what} The service file shows that this folder is its own, so the uninstall continues.')
                 return str(units[0])
-            reasons.append('No service file proves that this folder belongs to this tool.' if not units else
-                           f'{shown(str(self.state_file))} is not an ordinary file.')
+            reasons = ['No service file proves that this folder belongs to this tool.' if not units else
+                       f'{shown(str(self.state_file))} is not an ordinary file.']
             steps += [f'systemctl --user stop {UNIT}']
             steps += [f'rm -- {shlex.quote(str(path))}' for path in (*units, *self.links(self.unit))]
             steps += ['systemctl --user daemon-reload']
-        except Refused as error:  # Another service has our name; leave it alone.
-            reasons += error.problems
+        except NoAnswer as error:
+            problems = problems or list(error.problems)
+        except Refused as error:  # Another service has our name, or one we cannot tell apart.
+            reasons = [*error.problems, f'A player may still be running from this folder. Check first what {UNIT} is '
+                       'with the first command below, and stop it only if it is yours. Delete nothing while it runs.']
+            steps += [f'systemctl --user --no-pager status {UNIT}']
+        if problems:  # What is running is unknown, so suggest nothing that deletes.
+            raise Refused(what, *problems, 'So nothing was removed, and a player may still be running. '
+                          'Log in normally as this user and run uninstall again.')
         root = shlex.quote(str(self.root))
-        steps += [f'ls -lR -- {root}', f'rm -r -- {root}']
-        raise Refused(*reasons, 'So nothing was removed. If the listing shows only files you do not need, you can '
-                      'finish by hand with these commands:\n    ' + '\n    '.join(steps))
+        steps += [f'ls -lR -- {root}', f'rm -r --one-file-system -- {root}']
+        raise Refused(what, *reasons, 'So nothing was removed. If the listing shows only files you do not need, you '
+                      'can finish by hand with these commands:\n    ' + '\n    '.join(steps))
 
     def disable_only(self, problems):
         """Without systemd nothing can be stopped or confirmed, so only prevent the next start."""
@@ -1761,7 +1822,7 @@ def main(argv=None, installer=None):
         print('Not done:', *(f'- {problem}' for problem in error.problems), sep='\n', file=sys.stderr)
         return 2
     except (Failed, OSError) as error:
-        print(f'Failed: {error}', file=sys.stderr)
+        print(f'Failed: {installer.blocked(error) if isinstance(error, OSError) else error}', file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print('Stopped. Run status first to see what is installed.'

@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shlex
 import shutil
@@ -23,65 +24,12 @@ import unittest.mock
 import private_install
 from private_install import EXCEPTION_FILE, Failed, Installer, Refused, UNIT, quote, unit_text
 
-TOOLS = ('git', 'sh', 'cat', 'cp', 'rm', 'mkdir', 'grep', 'chmod', 'sleep', 'sed', 'ln', 'timeout')
+TOOLS = ('git', 'sh', 'cat', 'cp', 'rm', 'mkdir', 'grep', 'chmod', 'sleep', 'timeout')
 LIMIT = 60  # Seconds. Bounds a broken test; no passing test depends on it.
 STUBS = {
-    # A user manager reduced to files: loaded unit, enabled, active, pid.
-    'systemctl': r'''
-echo "$*" >> "$S/calls"
-shift
-unit=$CONFIG/systemd/user/cassist-player.service
-wants=$CONFIG/systemd/user/default.target.wants
-verb=$1
-if [ -e "$S/fail-$verb" ]; then echo "synthetic $verb failure" >&2; exit 1; fi
-pid=$(cat "$S/pid")
-case $verb in
-  is-system-running) cat "$S/manager" ;;
-  daemon-reload) rm -f "$S/loaded"; if [ -e "$unit" ]; then cp "$unit" "$S/loaded"; fi ;;
-  enable) [ -e "$unit" ] && mkdir -p "$wants" && ln -sf "$unit" "$wants/cassist-player.service" ;;
-  disable)
-    [ -e "$unit" ] || { echo "unit file does not exist" >&2; exit 1; }
-    rm -f "$wants/cassist-player.service"; [ -e "$S/stuck" ] || rm -f "$S/active" ;;
-  stop) [ -e "$S/stuck" ] || rm -f "$S/active" ;;
-  reset-failed) ;;
-  is-enabled) [ -L "$wants/cassist-player.service" ] ;;
-  restart)
-    [ -e "$S/loaded" ] || exit 5
-    echo $((pid + 1)) > "$S/pid"
-    rm -f "$S/active"
-    [ ! -e "$S/check-exit" ] || { echo "Job failed" >&2; exit 1; }
-    [ -x "$ROOT/current/cassist-engine" ] || { echo "cannot execute" >&2; exit 1; }
-    : > "$S/active" ;;
-  show)
-    if [ "$3" = NoNewPrivileges ]; then cat "$S/in-force"; exit; fi
-    if [ "$3" = ExecStartPre ]; then
-      [ ! -e "$S/check-exit" ] || echo "ExecStartPre={ path=/bin/sh ; code=exited ; status=$(cat "$S/check-exit") }"
-      exit
-    fi
-    if [ "$3" = ExecStart ]; then
-      if [ -e "$S/loaded" ]; then
-        path=$(sed -n 's/%%/%/g; s/^ExecStart=:"\([^"]*\)" .*/\1/p' "$S/loaded")
-        echo "{ path=$path ; argv[]=$path player serve ; ignore_errors=no ; pid=0 }"
-      fi
-      exit
-    fi
-    echo "DropInPaths=$(cat "$S/drop-ins" 2>/dev/null)"
-    if [ -e "$S/cgroup" ]; then echo ControlGroup=/unit; else echo ControlGroup=; fi
-    if [ -e "$S/fragment" ]; then echo LoadState=loaded; echo "FragmentPath=$(cat "$S/fragment")"
-    elif [ -e "$S/loaded" ]; then echo LoadState=loaded; echo "FragmentPath=$unit"
-    else echo LoadState=not-found; echo FragmentPath=; fi
-    if [ -e "$S/active" ]; then
-      if grep -q crashloop "$ROOT/current/cassist-engine"; then echo $((pid + 1)) > "$S/pid"; fi
-      echo ActiveState=active; echo "MainPID=$pid"
-    else echo ActiveState=inactive; echo MainPID=0; fi
-    if [ -e "$unit" ] && ! [ "$(cat "$unit")" = "$(cat "$S/loaded" 2>/dev/null)" ]
-    then echo NeedDaemonReload=yes; else echo NeedDaemonReload=no; fi ;;
-  *) echo "unexpected $verb" >&2; exit 64 ;;
-esac''',
     'systemd-run': r'''
 for word; do printf '%s\0' "$word"; done >> "$S/rehearsal"
 exit "$(cat "$S/rehearsal-exit" 2>/dev/null || echo 0)"''',
-    'busctl': 'cat "$S/unit-path"',
     'cargo': r'''
 if [ "$1" = --version ]; then echo "cargo 1.2.3 (stub)"; exit; fi
 echo "$* toolchain=$RUSTUP_TOOLCHAIN flags=${RUSTFLAGS-unset} home=$CARGO_HOME in=$(pwd)" >> "$S/cargo"
@@ -110,7 +58,6 @@ echo "$*" >> "$S/aplay"
 cat > "$S/aplay-input"
 [ "$3" != missing ] || { echo "Unknown PCM missing" >&2; exit 1; }
 [ "$3" != busy ] || { echo "Device or resource busy" >&2; exit 1; }''',
-    'loginctl': 'cat "$S/linger"',
 }
 ENGINE = r'''#!/bin/sh
 # {label}
@@ -124,6 +71,98 @@ fi
 echo '{{"state":"{state}","track":null,"renderedPositionMs":0,"error":null,"presentation":null}}'
 exit {code}
 '''
+
+
+class Manager:
+    """A user manager reduced to files: loaded unit, enabling link, active, pid.
+
+    It answers in this process, because the tests ask it thousands of times.
+    """
+
+    def __init__(self, test):
+        self.state, self.root, self.unit, self.link = test.state, test.root, test.unit, test.link
+
+    def text(self, name, default=''):
+        try:
+            return (self.state / name).read_text()
+        except FileNotFoundError:
+            return default
+
+    def systemctl(self, user, verb, *args):
+        if user != '--user':
+            return 64, '', 'not the user manager'
+        with (self.state / 'calls').open('a') as stream:
+            print(user, verb, *args, file=stream)
+        if (self.state / f'fail-{verb}').exists():
+            return 1, '', f'synthetic {verb} failure\n'
+        result = getattr(self, verb.replace('-', '_'))(*args) or 0
+        return result if isinstance(result, tuple) else (result, '', '')
+
+    def busctl(self, *_args):
+        return 0, self.text('unit-path'), ''
+
+    def loginctl(self, *_args):
+        return 0, self.text('linger'), ''
+
+    def is_system_running(self):
+        return 0, self.text('manager'), ''
+
+    def daemon_reload(self):
+        (self.state / 'loaded').unlink(missing_ok=True)
+        if self.unit.exists():
+            shutil.copy(self.unit, self.state / 'loaded')
+
+    def enable(self, _unit):
+        if not self.unit.exists():
+            return 1
+        self.link.parent.mkdir(exist_ok=True)
+        self.link.unlink(missing_ok=True)
+        self.link.symlink_to(self.unit)
+
+    def stop(self, _unit):
+        if not (self.state / 'stuck').exists():
+            (self.state / 'active').unlink(missing_ok=True)
+
+    def reset_failed(self, _unit):
+        pass
+
+    def is_enabled(self, _unit):
+        return int(not self.link.is_symlink())
+
+    def restart(self, _unit):
+        if not (self.state / 'loaded').exists():
+            return 5
+        (self.state / 'pid').write_text(str(int(self.text('pid')) + 1))
+        (self.state / 'active').unlink(missing_ok=True)
+        if (self.state / 'check-exit').exists():
+            return 1, '', 'Job failed'
+        if not os.access(self.root / 'current/cassist-engine', os.X_OK):
+            return 1, '', 'cannot execute'
+        (self.state / 'active').touch()
+
+    def show(self, _option, first, *_rest):
+        if first == 'NoNewPrivileges':
+            return 0, self.text('in-force'), ''
+        if first == 'ExecStartPre':
+            status = self.text('check-exit')
+            return 0, f'ExecStartPre={{ path=/bin/sh ; code=exited ; status={status} }}\n' if status else '', ''
+        loaded = self.text('loaded', None)
+        if first == 'ExecStart':
+            program = re.search(r'^ExecStart=:"([^"]*)"', loaded or '', re.M)
+            path = program and program[1].replace('%%', '%')
+            return 0, f'{{ path={path} ; argv[]={path} player serve ; pid=0 }}\n' if path else '', ''
+        active, pid = (self.state / 'active').exists(), self.text('pid').strip()
+        engine = self.root / 'current/cassist-engine'
+        if active and engine.is_file() and b'crashloop' in engine.read_bytes():
+            (self.state / 'pid').write_text(str(int(pid) + 1))
+        fragment = self.text('fragment') or (str(self.unit) if loaded is not None else '')
+        return 0, ''.join(f'{name}={value}\n' for name, value in {
+            'DropInPaths': self.text('drop-ins'),
+            'ControlGroup': '/unit' if (self.state / 'cgroup').exists() else '',
+            'LoadState': 'loaded' if fragment else 'not-found', 'FragmentPath': fragment,
+            'ActiveState': 'active' if active else 'inactive', 'MainPID': pid if active else '0',
+            'NeedDaemonReload': 'yes' if self.unit.exists() and self.unit.read_text() != loaded else 'no',
+        }.items()), ''
 
 
 class Interrupted(KeyboardInterrupt):
@@ -140,6 +179,10 @@ class PrivateInstallTest(unittest.TestCase):
         cls.addClassCleanup(temporary.cleanup)
         cls.top = Path(temporary.name)
         cls.addClassCleanup(cls.end_processes)
+        # A real sync is slow and proves nothing here; test_replacing_a_file_is_durable checks the order.
+        sync = unittest.mock.patch('os.fsync')
+        sync.start()
+        cls.addClassCleanup(sync.stop)
         cls.world = cls.top / 'world'
         cls.home = cls.world / 'home $x %h'
         cls.checkout = cls.world / 'checkout'
@@ -159,8 +202,7 @@ class PrivateInstallTest(unittest.TestCase):
             (cls.stubs / tool).symlink_to(shutil.which(tool))
         for name, body in STUBS.items():
             path = cls.stubs / name
-            path.write_text(f'#!/bin/sh\nS={shlex.quote(str(cls.state))}\nROOT={shlex.quote(str(cls.root))}\n'
-                            f'CONFIG={shlex.quote(str(cls.home / ".config"))}\n{body}\n')
+            path.write_text(f'#!/bin/sh\nS={shlex.quote(str(cls.state))}\n{body}\n')
             path.chmod(0o755)
         for name, text in {'pid': '100', 'manager': 'running', 'linger': 'yes', 'rust': '1.2.3',
                            'machine-id': 'synthetic-machine', 'mountinfo': '1 0 0:1 / / rw - synthetic none rw',
@@ -169,7 +211,7 @@ class PrivateInstallTest(unittest.TestCase):
                            }.items():
             (cls.state / name).write_text(text + '\n')
         (cls.music / 'song.flac').write_bytes(b'synthetic music')
-        cls.git('init', '--quiet')
+        cls.git('init', '--quiet', '--template=')
         (cls.checkout / '.github/workflows/scaffold.yml').write_text("env:\n  RUSTUP_TOOLCHAIN: '1.2.3'\n")
         cls.exception = cls.checkout / EXCEPTION_FILE
         cls.exception.parent.mkdir(parents=True)
@@ -189,6 +231,7 @@ class PrivateInstallTest(unittest.TestCase):
             cls.commits[label] = cls.git('rev-parse', 'HEAD').strip()
         cls.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
         cls.git('checkout', '--quiet', '--detach', cls.commits['one'])
+        cls.git('repack', '-a', '-d', '--quiet')  # Fewer files to copy for each test.
         cls.save_world('fresh')
 
     @classmethod
@@ -251,6 +294,12 @@ class PrivateInstallTest(unittest.TestCase):
         tool.machine_id, tool.mountinfo = self.state / 'machine-id', self.state / 'mountinfo'
         tool.meminfo, tool.build_disk = self.state / 'meminfo', 0  # Ignore this machine's own room.
         tool.output, tool.steps = [], []
+        manager, start = Manager(self), tool.run
+
+        def run(argv, *args, **options):
+            answer = getattr(manager, argv[0], None) if argv[0] in ('systemctl', 'busctl', 'loginctl') else None
+            return answer(*argv[1:]) if answer else start(argv, *args, **options)
+        tool.run = run
 
         def step(name):
             tool.steps.append(name)
@@ -620,6 +669,38 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertIn('its health is unknown', '\n'.join(tool.output))
         busy.write_text('3')
         self.assertTrue(self.installer().status())
+
+    def test_busy_answers_match_the_player(self):
+        source = Path(private_install.__file__).parents[2] / 'engine/src/local_player'
+        names = set()
+        for path in source.rglob('*.rs'):
+            if path.name != 'tests.rs':
+                names.update(re.findall(r'"([a-z_]+)"', path.read_text()))
+        self.assertIn('not_running', names)  # The search still finds error names.
+        waiting = {name for name in names if re.search(r'busy|time_?d?_?out', name)}
+        self.assertEqual(private_install.BUSY, waiting, 'decide whether a new answer proves anything about health')
+
+    def replace_answer(self, answer):
+        engine = self.root / 'current/cassist-engine'
+        engine.chmod(0o700)
+        engine.write_text(f'#!/bin/sh\necho {shlex.quote(json.dumps(answer))}\n')
+        manifest = engine.with_name('manifest.json')
+        manifest.write_text(json.dumps({**json.loads(manifest.read_text()), 'sha256': private_install.digest(engine)}))
+        return self.record()['active']
+
+    def test_extra_status_fields_are_ignored(self):
+        self.install()
+        answer = {'state': 'playing', 'track': 'a', 'renderedPositionMs': 1, 'error': None, 'presentation': 'unknown',
+                  'queue': [{'track': 'output_failed', 'state': 'failed'}], 'album': {'error': 'output_failed'}}
+        self.assertEqual(self.installer().healthy(self.replace_answer(answer)), '')
+        self.healthy_output()
+        self.replace_answer({**answer, 'state': 'failed'})  # Only the player's own error field counts.
+        self.assertNotIn('works with aplay in a terminal', self.status_output())
+        self.replace_answer({**answer, 'state': 'failed', 'error': 'output_failed'})
+        self.assertIn('works with aplay in a terminal', self.status_output())
+        for wrong in ({}, [], None, 'playing', {'state': ['playing']}, {'state': 'new'}):
+            with self.subTest(wrong):
+                self.assertIn('not healthy', self.installer().healthy(self.replace_answer(wrong)))
 
     def test_failed_playback_right_after_a_start_is_unhealthy(self):
         self.install()
@@ -992,15 +1073,16 @@ class PrivateInstallTest(unittest.TestCase):
         quoted = shlex.quote(str(self.root))
         self.unit.unlink()
         steps = self.refuse('No service file proves', lambda: self.installer().uninstall())[-1]
-        for step in (f'systemctl --user stop {UNIT}', f'rm -- {shlex.quote(str(self.link))}', f'rm -r -- {quoted}'):
+        for step in (f'systemctl --user stop {UNIT}', f'rm -- {shlex.quote(str(self.link))}',
+                     f'rm -r --one-file-system -- {quoted}'):
             self.assertIn(f'\n    {step}', steps)
         self.assertTrue((self.state / 'active').exists())
         # Another service has our name: only the folder is ours to talk about.
         self.load_world('bad record')
         self.unit.write_text('[Service]\nExecStart=/bin/true\n')
         steps = self.refuse('not created by this tool', lambda: self.installer().uninstall())[-1]
-        self.assertIn(f'rm -r -- {quoted}', steps)
-        self.assertNotIn('systemctl', steps)
+        self.assertIn(f'rm -r --one-file-system -- {quoted}', steps)
+        self.assertNotIn('systemctl --user stop', steps)
         # A drive inside the folder: never suggest deleting it.
         self.load_world('bad record')
         self.unit.unlink()
@@ -1009,6 +1091,112 @@ class PrivateInstallTest(unittest.TestCase):
         table.write_text(table.read_text() + f'2 1 0:2 / {place} rw - synthetic none rw\n')
         for problem in self.refuse('Something is mounted', lambda: self.installer().uninstall()):
             self.assertNotIn('rm -r', problem)
+
+    def test_uninstall_without_an_answer_suggests_no_deletion(self):
+        self.install()
+        (self.root / 'state.json').write_text('{')
+        self.save_world('no answer')
+
+        def offline():
+            (self.state / 'manager').write_text('offline\n')
+        for silence in (offline, (self.state / 'fail-show').touch):
+            self.load_world('no answer')
+            self.unit.unlink()
+            silence()
+            problems = self.refuse('may still be running', lambda: self.installer().uninstall())
+            self.assertIn('run uninstall again', problems[-1])
+            self.assertNotRegex('\n'.join(problems), r'\brm\b')
+
+    def test_uninstall_says_to_check_a_service_it_cannot_identify(self):
+        self.install()
+        (self.root / 'state.json').write_text('{')
+        self.unit.unlink()
+        (self.state / 'loaded').unlink()  # It runs, but systemd no longer says what it is.
+        problems = self.refuse('cannot identify', lambda: self.installer().uninstall())
+        self.assertIn('may still be running from this folder. Check first', '\n'.join(problems))
+        steps = problems[-1].split('\n    ')[1:]
+        self.assertEqual(steps[0], f'systemctl --user --no-pager status {UNIT}')
+        self.assertNotIn('stop', problems[-1])
+
+    # The build folder
+
+    def test_only_a_marked_build_folder_is_deleted(self):
+        build = self.root / 'build'
+        self.install()
+        build.mkdir()
+        (build / 'mine').write_text('mine')
+        with self.assertRaisesRegex(Failed, "in the way.*Move it away"):
+            self.upgrade_to('two')
+        self.assertEqual((build / 'mine').read_text(), 'mine')
+        self.assert_running('one')
+        self.assertIn(f'Left {build}: this tool did not create it.', self.uninstall_output())
+        self.assertEqual((build / 'mine').read_text(), 'mine')
+        shutil.rmtree(self.root)
+        self.install()
+        elsewhere = self.world / 'elsewhere'
+        elsewhere.mkdir()
+        for name in ('mine', private_install.SCRATCH):
+            (elsewhere / name).touch()
+        build.symlink_to(elsewhere)  # A link is never followed, even to a marked folder.
+        self.assertIn(f'Left {build}', self.uninstall_output())
+        self.assertTrue((elsewhere / 'mine').exists())
+
+    def test_a_marked_or_empty_build_folder_is_cleared(self):
+        self.install()
+        build = self.root / 'build'
+        build.mkdir()
+        self.upgrade_to('two')
+        self.assertFalse(build.exists())
+        (build / 'source/deep').mkdir(parents=True)
+        (build / private_install.SCRATCH).touch()
+        (build / 'link').symlink_to(self.music)
+        self.installer().uninstall()
+        self.assert_removed()
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can write everywhere')
+    def test_a_read_only_build_folder_is_named(self):
+        self.install()
+        deep = self.root / 'build/source/deep'
+        deep.mkdir(parents=True)
+        (self.root / 'build' / private_install.SCRATCH).touch()
+        (deep / 'file').touch()
+        deep.chmod(0o500)
+        try:
+            with self.assertRaises(Failed) as caught:
+                self.installer().uninstall()
+            self.assertIn(f'chmod u+rwx -- {shlex.quote(str(deep))}\n', str(caught.exception))
+            self.assertTrue((self.root / 'build' / private_install.SCRATCH).exists())
+        finally:
+            deep.chmod(0o700)
+        self.installer().uninstall()
+        self.assert_removed()
+
+    def test_chmod_is_suggested_only_for_permission(self):
+        self.install()
+        rmdir = os.rmdir
+
+        def fail(path, *args, **options):
+            if Path(path).name == self.commits['one']:
+                raise OSError(5, 'Input/output error', str(path))
+            return rmdir(path, *args, **options)
+        with unittest.mock.patch('os.rmdir', fail), self.assertRaises(Failed) as caught:
+            self.installer().uninstall()
+        self.assertIn('Input/output error', str(caught.exception))
+        self.assertIn(self.commits['one'], str(caught.exception))
+        self.assertNotIn('chmod', str(caught.exception))
+        self.installer().uninstall()
+        self.assert_removed()
+
+    def test_replacing_a_file_is_durable(self):
+        order, replace = [], os.replace
+        path = self.world / 'durable'
+
+        def sync(fd):
+            order.append('folder' if stat.S_ISDIR(os.fstat(fd).st_mode) else path.with_name('.durable.tmp').read_text())
+        with unittest.mock.patch('os.fsync', sync), \
+                unittest.mock.patch('os.replace', lambda *args: (order.append('replace'), replace(*args))):
+            self.installer().write(path, b'data')
+        self.assertEqual(order, ['data', 'replace', 'folder'])
 
     def test_uninstall_reports_a_file_named_current(self):
         self.install()
@@ -1372,12 +1560,7 @@ class PrivateInstallTest(unittest.TestCase):
 
     def test_failed_sound_is_explained(self):
         self.install()
-        engine = self.root / 'versions' / self.commits['one'] / 'cassist-engine'
-        engine.chmod(0o700)
-        engine.write_text(engine.read_text().replace('"stopped"', '"failed"').replace(
-            '"error":null', '"error":"output_failed"'))
-        manifest = engine.with_name('manifest.json')
-        manifest.write_text(json.dumps({**json.loads(manifest.read_text()), 'sha256': private_install.digest(engine)}))
+        self.replace_answer({'state': 'failed', 'error': 'output_failed'})
         text = self.status_output()
         self.assertIn('last playback failed', text)
         self.assertIn('works with aplay in a terminal', text)
