@@ -245,7 +245,17 @@ expiry, revocation, disconnect or backpressure, treat the outcome as unknown.
 Two sockets globally and one per controller can be upgraded, with one active
 request per socket. No requests wait for capacity. Sockets without active
 watches close after 60 seconds without application traffic. This is not a reconnect trigger: clients
-must not add background reconnects, polling, or keepalive workarounds. The
+must not add background reconnects, polling, or keepalive workarounds. The only
+exception is for a client that negotiated `Cassist-Local-Player: 1` and had a live
+player watch with this same pairing: it may reconnect under the
+[local player reconnection rules](../api/app-wire/local-player.md#reconnection).
+Separately, both peers use
+[kernel TCP keepalive](../api/app-wire/local-player.md#connections-and-vanished-clients)
+on every connection that negotiated that header, from the first one on and with or
+without a watch. Polling and application keepalives stay forbidden there too. This
+service does not echo that header yet, so no client may reconnect under this exception
+today. The service may turn on kernel keepalive for a socket as soon as its upgrade
+offers the header, even if it does not echo it. The
 control owner fences each binding;
 local revocation or binding replacement wakes and closes an affected socket.
 Controller monotonic expiry has a one-shot deadline. Existing authority
@@ -296,6 +306,33 @@ On its socket, a player controller gets these answers:
 The engine does not echo its offers of session watches or commands, because that
 would reveal whether sessions exist. The `localplayer` operations are known, but
 not negotiated yet, so every controller gets the same answer to them.
+
+The engine can already serve the extension, but does not negotiate it yet, so every
+socket still has one request at a time. Once negotiated, for any controller and
+whether or not the engine has a player:
+
+- There are four places: one browse, one command, one `stop`, and one other request,
+  which can be a second `stop`. More gets `rate_limited`.
+- A `stop` drops every earlier `play` of its controller that the player does not have
+  yet, also one of an earlier connection. It never waits for storage. It waits only
+  for the answer to an earlier `stop`.
+- Unfinished storage calls and unanswered commands count until they really end, also
+  after a reconnect. Nothing else is kept after the connection.
+- Requests of the base protocol work as on any other socket, one at a time. Without
+  the `local_player` right, or without a player, the player operations answer
+  `not_found`.
+- A connection keeps the list of the last folder for five minutes, or until its next
+  browse without a cursor. Further pages come from that list, not from storage.
+- A connection can have one player watch. Nothing polls: the player wakes it. It sends
+  at most one event per second, and none before the last one is acknowledged. After 10
+  seconds without that it ends. An open watch turns off the idle limit.
+- The player right is checked when a snapshot or page is made, and again when it is
+  written.
+- Every command gets one final reply while the connection and the authority last.
+- Payloads have a budget of 512 KiB for each connection, reserved before the work
+  starts. Room for two `stop` commands is always kept.
+- The right, the time left and a newer `stop` are checked in the same step that gives
+  a command to the player, with the authority locked.
 
 ## Opt-in provider reads (internal increment)
 

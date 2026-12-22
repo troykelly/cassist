@@ -151,6 +151,8 @@ struct State {
     app: ws::Registry,
     library: Option<library::Library>,
     local_wave: Option<([u8; 16], LocalWaveMetadata)>,
+    /// Decides alone whether a connection can negotiate the player extension.
+    local_player: ws::LocalPlayer,
     /// Set if player controllers are stored. Otherwise all state is in memory.
     #[cfg(target_os = "linux")]
     pairings: Option<pairing::Pairings>,
@@ -169,8 +171,12 @@ impl State {
         let authority = ClockSample::now()
             .and_then(LanAuthority::start)
             .map_err(|_| io::Error::other("local authority initialization failed"))?;
-        Self::with_authority(identity, instance, authority, catalog, library, local_wave)
-            .map(Arc::new)
+        // Player controllers need stored pairings, so there is no player here.
+        let player = ws::LocalPlayer::Off;
+        Self::with_authority(
+            identity, instance, authority, catalog, library, local_wave, player,
+        )
+        .map(Arc::new)
     }
 
     fn with_authority(
@@ -180,6 +186,7 @@ impl State {
         catalog: Option<SessionCatalog>,
         library: Option<LibraryCatalog>,
         local_wave: Option<LocalWaveMetadata>,
+        local_player: ws::LocalPlayer,
     ) -> io::Result<Self> {
         let output_wake = Arc::new(Notify::new());
         authority.set_output_notify(Arc::clone(&output_wake));
@@ -191,6 +198,7 @@ impl State {
                 .transpose()?,
             library: library.map(LibraryCatalog::into_inner),
             local_wave: local_wave.map(|metadata| (instance, metadata)),
+            local_player,
             authority: Mutex::new(authority),
             output_wake,
             app: ws::Registry::default(),

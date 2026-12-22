@@ -27,7 +27,7 @@ NEVER = ('never', 'never', 'never')
 SAME = 'same name'
 # Command, browse and snapshot, for each error name of the player.
 OUTCOMES = {
-    'player_busy': (UNKNOWN, '`unavailable`', 'never'),
+    'player_busy': (f'full queue: error `rate_limited`; no answer yet: {UNKNOWN}', '`unavailable`', 'never'),
     'timed_out': (UNKNOWN, '`unavailable`', 'never'),
     'player_unavailable': (UNKNOWN, '`unavailable`', 'never'),
     'server_io': (UNKNOWN, '`unavailable`', 'never'),
@@ -138,6 +138,11 @@ def receive(name, frame):
 
 def example(name, index=0):
     return copy.deepcopy(EXAMPLES[name]['valid'][index]['frame'])
+
+
+def flat(path):
+    """The text of a document without its line breaks."""
+    return ' '.join(path.read_text().split())
 
 
 def table(heading):
@@ -295,9 +300,7 @@ class LocalPlayer(unittest.TestCase):
                 self.assertNotIn(name, stated)
                 stated[name] = tuple(outcome)
         self.assertEqual(stated, OUTCOMES)
-        # A name still being added to the player may be mapped before it exists.
-        self.assertEqual(used - set(stated), set())
-        self.assertLessEqual(set(stated) - used, {'track_changed'})
+        self.assertEqual(set(stated), used)
 
         reasons = set(DOC['$defs']['commandResult']['oneOf'][1]['properties']['reason']['enum'])
         self.assertEqual({command.split('`')[1] for command, _, _ in stated.values()
@@ -310,6 +313,61 @@ class LocalPlayer(unittest.TestCase):
         codes = set(re.findall(r'`(\w+)`', TEXT.split('Browse uses only the codes ')[1].split('.')[0]))
         self.assertLessEqual({browse.strip('`') for _, browse, _ in stated.values()
                               if browse.startswith('`')}, codes)
+
+    def test_older_documents_limit_their_exceptions_to_this_extension(self):
+        """Each rule stays, directly followed by an exception with all its conditions."""
+        root = ROOT.parents[1]
+        watched = 'had a live player watch with this same pairing'
+        verified = ('if the origin, certificate, pin and bearer all verify', 'only the instance differs')
+        for path, rule, conditions in (
+            ('engine/lan-service.md',
+             'clients must not add background reconnects, polling, or keepalive workarounds.', (watched,)),
+            ('api/app-wire/README.md', 'close and reacquire trusted state, not a cloud fallback.',
+             (watched, *verified, 'the engine echoes that header again')),
+            ('api/app-wire/README.md',
+             "any other client's reconnect policy must be bounded and honour `Retry-After`.",
+             (watched, 'limit the rate of attempts', 'and honour `Retry-After`')),
+            ('api/app-wire/README.md', 'client must drop all replies to locally cancelled IDs.',
+             ('`localplayer.command`',)),
+            ('api/v1/README.md', 'must not adopt its expectation from the hello it needs to check.',
+             (watched, *verified)),
+            ('docs/ws-routing.md', 'require a new explicit decision, not an automatic retry.',
+             ('`localplayer.command`', 'whose trigger is independent of that player',
+              'once the client has a fresh snapshot')),
+        ):
+            with self.subTest(path=path, rule=rule):
+                _, after = flat(root / path).split(rule)
+                exception = after.split('. ')[0]
+                self.assertRegex(exception, r'^ (The only exception|Only for)')
+                for condition in ('`Cassist-Local-Player: 1`', *conditions):
+                    self.assertIn(condition, exception)
+        self.assertEqual(len(table('### Exceptions in older documents')), 6)
+
+        # The contract itself states the same conditions.
+        contract = flat(ROOT / 'local-player.md')
+        self.assertIn('restore **a player watch that was live with this same pairing', contract)
+        self.assertIn('If the certificate, origin and pin verify, the engine accepts the bearer, '
+                      'and only the instance in the hello differs', contract)
+
+    def test_older_documents_state_what_holds_beside_the_exceptions(self):
+        root = ROOT.parents[1]
+        for path, sentence in (
+            ('engine/lan-service.md', 'on every connection that negotiated that header, from the first '
+             'one on and with or without a watch.'),
+            ('engine/lan-service.md', 'This service does not echo that header yet, so no client may '
+             'reconnect under this exception today. The service may turn on kernel keepalive for a '
+             'socket as soon as its upgrade offers the header, even if it does not echo it.'),
+            ('api/app-wire/README.md', 'while it is loading them or cannot read them, it answers the '
+             '`503` below instead, never this `401`.'),
+            ('docs/ws-routing.md', 'has ended: one whose trigger is unknown, and one triggered by the '
+             "reconnection or by a change in the player's state. The unknown command itself is never "
+             'sent again.'),
+            ('api/v1/README.md', 'The mark holds no grant, nonce or token, and is not the '
+             'pending-attempt fence just named.'),
+            ('api/v1/README.md', 'it is not reconciliation and never permits a second send.'),
+        ):
+            with self.subTest(path=path, sentence=sentence):
+                self.assertIn(sentence, flat(root / path))
 
     def test_documented_limits_match_the_schema(self):
         defs = DOC['$defs']
@@ -324,11 +382,18 @@ class LocalPlayer(unittest.TestCase):
         handover = TEXT.split('**Handover** is')[1].split('\n\n')[0]
         self.assertEqual(re.findall(r'\d+', handover), ['500', '500', '500'])
         self.assertIn('answered 250 ms before the deadline', TEXT)
-        # Deadline; current work, queue of four and place for a stop, 3 s each;
-        # coalescing and acknowledgement.
-        self.assertEqual(5 + (1 + 4 + 1) * 3 + 1 + 10, 34)
-        self.assertIn('needs at most 6 steps', TEXT)
-        self.assertRegex(TEXT, r'That is 34\s+seconds')
+        # Deadline; current work and waiting commands, 3 s each; coalescing and
+        # acknowledgement. A stop can wait before, between and after the others.
+        source = (ROOT.parents[1] / 'engine/src/local_player/audio/handover.rs').read_text()
+        others = int(re.search(r'const MAX_WAITING: usize = (\d+);', source)[1])
+        waiting = others + others + 1
+        steps = 1 + waiting
+        total = 5 + steps * 3 + 1 + 10
+        self.assertLess(total, 60)
+        self.assertIn(f'needs at most {steps} steps', TEXT)
+        self.assertIn(f'and {waiting} waiting commands', TEXT)
+        self.assertRegex(TEXT, rf'at most {others} are not a `stop`')
+        self.assertRegex(TEXT, rf'That is {total}\s+seconds')
         self.assertIn('- **60 seconds** have passed since the client received the fresh snapshot', TEXT)
         self.assertIn('after 60 seconds at the latest', limits['Block after an unknown outcome'])
         for part, field in (('queue', 'position'), ('queue', 'length'), ('skipped', 'count')):
