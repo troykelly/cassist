@@ -17,6 +17,8 @@ use std::{
 pub(super) mod flight;
 pub(super) mod orders;
 pub(super) mod pages;
+#[cfg(target_os = "linux")]
+mod remote;
 #[cfg(test)]
 pub(super) mod tests;
 
