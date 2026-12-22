@@ -180,7 +180,16 @@ fn a_local_player_offer_changes_no_byte_yet() {
             "Cassist-Local-Player: \r\n".to_owned(),
         ] {
             // A malformed or repeated offer does not fail the upgrade either.
-            let (reply, mut client) = raw_upgrade(&f, &pair["accessToken"], &offer);
+            // The slot of the last socket is free only just after it has closed.
+            let limit = Instant::now() + Duration::from_secs(10);
+            let (reply, mut client) = loop {
+                let upgraded = raw_upgrade(&f, &pair["accessToken"], &offer);
+                if !upgraded.0.starts_with("HTTP/1.1 429 ") {
+                    break upgraded;
+                }
+                assert!(Instant::now() < limit, "the slot stays taken");
+                thread::sleep(Duration::from_millis(20));
+            };
             assert_eq!(reply, format!("{UPGRADED}\r\n"), "{offer:?}");
             assert_eq!(app_read(&mut client)["maxInFlight"], 1);
             let operations = [
@@ -194,7 +203,6 @@ fn a_local_player_offer_changes_no_byte_yet() {
                     json!({"type":"error","id":id,"code":"capability_unsupported"})
                 );
             }
-            // The slot is free again only once the engine has seen the close.
             client.close(None).unwrap();
             while client.read().is_ok() {}
         }
