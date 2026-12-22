@@ -98,9 +98,10 @@ pub(super) struct Handshake(
     pub(super) bool,
     pub(super) bool,
     bool,
+    bool,
 );
 impl Handshake {
-    const HEADERS: [&'static str; 9] = [
+    const HEADERS: [&'static str; 10] = [
         "Connection",
         "Upgrade",
         "Sec-WebSocket-Key",
@@ -110,6 +111,7 @@ impl Handshake {
         "Cassist-Session-Commands",
         "Cassist-Library-Audio-Detail",
         "Cassist-Local-Wave",
+        "Cassist-Local-Player",
     ];
     pub(super) fn is_upgrade_header(name: &str) -> bool {
         Self::HEADERS
@@ -119,10 +121,17 @@ impl Handshake {
     pub(super) fn local_wave_offered(&self) -> bool {
         self.4
     }
+    /// Exactly one header with exactly this value. Not echoed yet, so nothing is
+    /// negotiated and no client may use the extension.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn local_player_offered(&self) -> bool {
+        self.5
+    }
     pub(super) fn parse(headers: &[httparse::Header<'_>]) -> Result<Self, Problem> {
-        let mut values = [None; 9];
+        let mut values = [None; 10];
         let mut duplicate_detail = false;
         let mut duplicate_local_wave = false;
+        let mut duplicate_local_player = false;
         for field in headers {
             if let Some(index) = Self::HEADERS
                 .iter()
@@ -137,6 +146,10 @@ impl Handshake {
                         duplicate_local_wave = true;
                         continue;
                     }
+                    if index == 9 {
+                        duplicate_local_player = true;
+                        continue;
+                    }
                     return Err(Problem::Invalid);
                 }
             } else if field
@@ -147,7 +160,7 @@ impl Handshake {
                 return Err(Problem::Invalid);
             }
         }
-        let [Some(connection), Some(upgrade), Some(key), Some(b"13"), Some(protocol), watch, commands, detail, local_wave] =
+        let [Some(connection), Some(upgrade), Some(key), Some(b"13"), Some(protocol), watch, commands, detail, local_wave, local_player] =
             values
         else {
             return Err(Problem::Invalid);
@@ -170,6 +183,7 @@ impl Handshake {
             commands == Some(b"1"),
             !duplicate_detail && detail == Some(b"1"),
             !duplicate_local_wave && local_wave == Some(b"1"),
+            !duplicate_local_player && local_player == Some(b"1"),
         ))
     }
     pub(super) async fn accept(
@@ -888,6 +902,47 @@ fn local_wave_offer_and_request_are_opt_in() {
 }
 
 #[test]
+fn a_local_player_offer_is_one_exact_header_and_never_an_error() {
+    let parse = |offers: &[(&'static str, &'static [u8])]| {
+        let base: [(&str, &[u8]); 5] = [
+            ("Connection", b"upgrade"),
+            ("Upgrade", b"websocket"),
+            ("Sec-WebSocket-Key", b"AAECAwQFBgcICQoLDA0ODw=="),
+            ("Sec-WebSocket-Version", b"13"),
+            ("Sec-WebSocket-Protocol", SUBPROTOCOL.as_bytes()),
+        ];
+        let headers: Vec<_> = base
+            .iter()
+            .chain(offers)
+            .map(|&(name, value)| httparse::Header { name, value })
+            .collect();
+        Handshake::parse(&headers).unwrap()
+    };
+    const NAME: &str = "Cassist-Local-Player";
+    assert!(!parse(&[]).local_player_offered());
+    assert!(parse(&[(NAME, b"1")]).local_player_offered());
+    assert!(parse(&[("cassist-LOCAL-player", b"1")]).local_player_offered());
+    for value in [&b""[..], b"0", b"01", b"2", b"1,1", b"1;", b"true", b"\xff"] {
+        assert!(!parse(&[(NAME, value)]).local_player_offered());
+    }
+    for (first, second) in [(&b"1"[..], &b"1"[..]), (b"1", b"0"), (b"0", b"1")] {
+        let twice = parse(&[(NAME, first), ("cassist-local-player", second)]);
+        assert!(!twice.local_player_offered());
+    }
+    let thrice = parse(&[(NAME, b"1"), (NAME, b"1"), (NAME, b"1")]);
+    assert!(!thrice.local_player_offered());
+
+    // Independent of the other offers, in both directions.
+    let other = parse(&[
+        ("Cassist-Local-Wave", b"1"),
+        ("Cassist-Session-Watch", b"1"),
+    ]);
+    assert!(other.local_wave_offered() && other.1 && !other.local_player_offered());
+    let only = parse(&[(NAME, b"1")]);
+    assert!(!(only.1 || only.2 || only.3 || only.local_wave_offered()));
+}
+
+#[test]
 fn local_wave_revoke_between_projection_and_transport_denies_release() {
     use crate::{
         lan::Secret,
@@ -1042,6 +1097,13 @@ fn request(
                 } else {
                     Err("capability_unsupported")
                 }
+            } else if matches!(
+                op.as_str(),
+                "localplayer.watch" | "localplayer.browse" | "localplayer.command"
+            ) {
+                // Known, but never negotiated yet. This comes before the body and
+                // the right, so it is the same answer for every controller.
+                Err("capability_unsupported")
             } else if op == "session.watch" {
                 if watch {
                     serde_json::from_str::<WatchScope>(value)

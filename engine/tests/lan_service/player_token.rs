@@ -166,6 +166,42 @@ fn a_player_socket_answers_only_capabilities() {
 }
 
 #[test]
+fn a_local_player_offer_changes_no_byte_yet() {
+    let (_upstream, f) = full_fixture();
+    let player = session_pair(&f, AccessList::for_local_player());
+    let other = session_pair(&f, session_acl(true));
+    let one = "Cassist-Local-Player: 1\r\n";
+    for pair in [&player, &other] {
+        for offer in [
+            String::new(),
+            one.to_owned(),
+            one.repeat(2),
+            "cassist-local-player: 01\r\n".to_owned(),
+            "Cassist-Local-Player: \r\n".to_owned(),
+        ] {
+            // A malformed or repeated offer does not fail the upgrade either.
+            let (reply, mut client) = raw_upgrade(&f, &pair["accessToken"], &offer);
+            assert_eq!(reply, format!("{UPGRADED}\r\n"), "{offer:?}");
+            assert_eq!(app_read(&mut client)["maxInFlight"], 1);
+            let operations = [
+                "localplayer.watch",
+                "localplayer.browse",
+                "localplayer.command",
+            ];
+            for (id, op) in (1..).zip(operations) {
+                assert_eq!(
+                    app_call(&mut client, id, op, json!({}), 5000),
+                    json!({"type":"error","id":id,"code":"capability_unsupported"})
+                );
+            }
+            // The slot is free again only once the engine has seen the close.
+            client.close(None).unwrap();
+            while client.read().is_ok() {}
+        }
+    }
+}
+
+#[test]
 fn a_revoked_player_loses_its_socket_and_its_token() {
     let (_upstream, f) = full_fixture();
     let player = session_pair(&f, AccessList::for_local_player());
