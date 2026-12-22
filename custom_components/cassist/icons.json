@@ -1,0 +1,23 @@
+{
+  "entity": {
+    "sensor": {
+      "approval_ends": {
+        "default": "mdi:calendar-clock"
+      },
+      "status": {
+        "default": "mdi:alert-circle-outline",
+        "state": {
+          "working": "mdi:check-circle-outline",
+          "view_only": "mdi:eye-outline",
+          "skipped": "mdi:skip-next-circle-outline",
+          "unconfirmed": "mdi:help-circle-outline",
+          "reconnecting": "mdi:lan-disconnect",
+          "pair_again": "mdi:key-alert",
+          "not_confirmed": "mdi:shield-alert-outline",
+          "update_needed": "mdi:update",
+          "no_answer": "mdi:lan-disconnect"
+        }
+      }
+    }
+  }
+}

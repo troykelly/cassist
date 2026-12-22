@@ -1,0 +1,221 @@
+"""The player as a Home Assistant media player."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+from collections.abc import Hashable
+from dataclasses import replace
+from datetime import timedelta
+from typing import Any
+
+from homeassistant.components.media_player import (
+    SERVICE_PLAY_MEDIA,
+    BrowseMedia,
+    MediaPlayerEnqueue,
+    MediaPlayerEntity,
+    MediaPlayerEntityFeature,
+    MediaPlayerState,
+    MediaType,
+)
+from homeassistant.const import Platform
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceNotSupported
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.util import dt as dt_util
+
+from ._player_types import Command, PlayerState, Refused, Snapshot
+from .browse import NOTE_ID, async_browse, parse
+from .entity import CassistEntity, PlayerEntry, is_person
+from .errors import command_error, error, refused, skip_reason
+from .runtime import Access
+
+# Core must never let Stop wait behind a slow Play.
+PARALLEL_UPDATES = 0
+
+Feature = MediaPlayerEntityFeature
+_STATES = {
+    PlayerState.PLAYING: MediaPlayerState.PLAYING,
+    PlayerState.PAUSED: MediaPlayerState.PAUSED,
+    PlayerState.STOPPED: MediaPlayerState.IDLE,
+    PlayerState.FAILED: MediaPlayerState.IDLE,
+}
+_IDLE = Feature.STOP | Feature.PLAY_MEDIA | Feature.BROWSE_MEDIA
+# Play and Pause stay offered together, so that one sent late does no harm.
+_ACTIVE = (
+    _IDLE
+    | Feature.PLAY
+    | Feature.PAUSE
+    | Feature.NEXT_TRACK
+    | Feature.PREVIOUS_TRACK
+)
+_MAX_POSITION_MS = 604_800_000
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: PlayerEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+) -> None:
+    """Add the media player."""
+    async_add_entities([CassistPlayer(entry)])
+
+
+class CassistPlayer(CassistEntity, MediaPlayerEntity):
+    """The local player."""
+
+    _attr_name = None
+    _attr_media_content_type = MediaType.MUSIC
+    # Core records the title of the current track like that of any player.
+    _unrecorded_attributes = frozenset({"last_skipped_title"})
+
+    def __init__(self, entry: PlayerEntry) -> None:
+        self._snapshot: Snapshot | None = None
+        super().__init__(entry, "player")
+
+    def _read(self) -> Hashable:
+        runtime = self._runtime
+        snapshot = runtime.snapshot if runtime.access is Access.LIVE else None
+        self._snapshot = snapshot
+        self._attr_available = snapshot is not None
+        self._attr_state = _STATES[snapshot.state] if snapshot else None
+        self._attr_supported_features = _features(snapshot)
+        self._attr_extra_state_attributes = _attributes(snapshot)
+        track = snapshot.track if snapshot else None
+        self._attr_media_title = track.title if track else None
+        self._attr_media_duration = None
+        self._attr_media_position = None
+        self._attr_media_position_updated_at = None
+        if track is None or self._attr_state is MediaPlayerState.IDLE:
+            return _still(snapshot)
+
+        playing = snapshot.state is PlayerState.PLAYING
+        position = track.position_ms + (track.sample_age_ms if playing else 0)
+        if track.duration_ms is not None:
+            position = min(position, track.duration_ms)
+            self._attr_media_duration = track.duration_ms // 1000
+        # Whole seconds, and the moment at which the position was just that.
+        seconds, rest = divmod(position, 1000)
+        waited = asyncio.get_running_loop().time() - snapshot.received
+        self._attr_media_position = seconds
+        self._attr_media_position_updated_at = dt_util.utcnow() - timedelta(
+            seconds=waited, milliseconds=rest if playing else 0
+        )
+        # While playing, each snapshot brings a new position.
+        return snapshot if playing else _still(snapshot)
+
+    async def _send(self, command: Command, person: bool) -> None:
+        """Send once. Nothing is kept or sent again."""
+        try:
+            reply = await self._runtime.command(command, person=person)
+        except Refused as err:
+            failed = refused(err)
+        else:
+            failed = command_error(reply)
+        if failed is not None:
+            raise failed from None
+
+    async def _press(self, command: Command) -> None:
+        # Core sets the context right before the call; read it before waiting.
+        await self._send(command, await is_person(self.hass, self._context))
+
+    async def async_media_play(self) -> None:
+        """Resume."""
+        await self._press(Command("resume"))
+
+    async def async_media_pause(self) -> None:
+        """Pause."""
+        await self._press(Command("pause"))
+
+    async def async_media_stop(self) -> None:
+        """Stop. Waits for no other call."""
+        await self._press(Command("stop"))
+
+    async def async_media_next_track(self) -> None:
+        """Go to the next track."""
+        await self._press(Command("next"))
+
+    async def async_media_previous_track(self) -> None:
+        """Go to the previous track."""
+        await self._press(Command("previous"))
+
+    async def async_media_seek(self, position: float) -> None:
+        """Move within the track that is on screen now."""
+        track = self._snapshot.track if self._snapshot else None
+        if track is None:
+            raise error("nothing_playing")
+        if not math.isfinite(position) or not 0 <= position * 1000 <= _MAX_POSITION_MS:
+            raise error("position_refused")
+        await self._press(
+            Command(
+                "seek",
+                position_ms=round(position * 1000),
+                track_instance=track.instance,
+            )
+        )
+
+    async def async_play_media(
+        self,
+        media_type: MediaType | str,
+        media_id: str,
+        enqueue: MediaPlayerEnqueue | None = None,
+        announce: bool | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Play a file or folder that a person chose in Browse media."""
+        if media_id == NOTE_ID:
+            # A tap on the note about a cut list arrives as a call to play it.
+            raise error("folder_cut")
+        choice = parse(media_id)
+        if announce or choice is None:
+            raise error("only_own_music")
+        if enqueue in (MediaPlayerEnqueue.ADD, MediaPlayerEnqueue.NEXT):
+            raise ServiceNotSupported(
+                Platform.MEDIA_PLAYER, SERVICE_PLAY_MEDIA, self.entity_id
+            )
+        if not await is_person(self.hass, self._context):
+            raise error("automation_cannot_choose")
+        if choice.instance != self._runtime.instance:
+            raise error("item_gone")
+        await self._send(Command("play", id=choice.id), True)
+
+    async def async_browse_media(
+        self,
+        media_content_type: MediaType | str | None = None,
+        media_content_id: str | None = None,
+    ) -> BrowseMedia:
+        """Show one folder."""
+        return await async_browse(self.hass, self._runtime, media_content_id)
+
+
+def _still(snapshot: Snapshot | None) -> Snapshot | None:
+    """Leave out the times, which mean nothing while the position stands still."""
+    if snapshot is None:
+        return None
+    track = snapshot.track
+    return replace(
+        snapshot, received=0.0, track=track and replace(track, sample_age_ms=0)
+    )
+
+
+def _features(snapshot: Snapshot | None) -> Feature:
+    if snapshot is None or not snapshot.control_allowed:
+        return Feature(0)
+    if snapshot.state not in (PlayerState.PLAYING, PlayerState.PAUSED):
+        return _IDLE
+    if snapshot.track is None or snapshot.track.duration_ms is None:
+        return _ACTIVE
+    return _ACTIVE | Feature.SEEK
+
+
+def _attributes(snapshot: Snapshot | None) -> dict[str, Any]:
+    attributes: dict[str, Any] = {}
+    if snapshot and (queue := snapshot.queue):
+        attributes["queue_position"] = queue.position
+        attributes["queue_length"] = queue.length
+        attributes["queue_cut"] = queue.truncated
+    if snapshot and (skipped := snapshot.skipped):
+        attributes["skipped_count"] = skipped.count
+        attributes["last_skipped_title"] = skipped.last_title
+        attributes["last_skipped_reason"] = skip_reason(skipped.last_error)
+    return attributes
