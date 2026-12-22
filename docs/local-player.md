@@ -51,8 +51,9 @@ non-zero and prints one short error category, such as `not_found`,
 | `queueTruncated` | `true` if the folder holds more than the queue |
 | `skippedTracks` | Number of files in the folder that could not be played |
 | `lastSkipped` | Of those, the one tried last: its `track` and `error` |
+| `lan` | [Network control](#pairing-devices), if it is on: its `state` (`starting`, `running` or `failed`), and the `reason` and `address` if known |
 
-The last seven are absent when they do not apply. The queue fields are absent for a
+The last eight are absent when they do not apply. The queue fields are absent for a
 single file. `trackInstance` changes whenever a file starts, even the same one again.
 Pause, resume and seek keep it. After a folder ends, the two skip fields stay until the next `play` or
 `stop`.
@@ -182,6 +183,15 @@ The player tries again by itself. To check, run: cassist-engine player status
 ```text
 There is no free place for another device: 32 are paired.
 Remove one first. To see them, run: cassist-engine player paired
+```
+
+With network control on, `status` prints its JSON line as always, and then on standard
+error the state of network control in words, for example:
+
+```text
+Network control of this player is on.
+Its address is:
+https://192.168.1.20:8443
 ```
 
 Keep the player's address the same, for example with a reservation in your router. With

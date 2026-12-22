@@ -94,6 +94,12 @@ fn print(request: &Request, response: &Response) -> std::io::Result<()> {
     if let Some(status) = &response.status {
         serde_json::to_writer(&mut stdout, status)?;
         writeln!(stdout)?;
+        if let Some(lan) = &status.lan {
+            stdout.flush()?;
+            // An extra for people. Programs read the line above, which is out.
+            let text = super::owner::lan_status(lan);
+            let _ = std::io::stderr().write_all(text.as_bytes());
+        }
     }
     if let Some(listing) = &response.listing {
         // Print paths from the library root, ready to pass to `play` or `list`.

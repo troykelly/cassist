@@ -683,6 +683,74 @@ fn an_output_that_nobody_reads_is_an_error_without_a_panic() {
 }
 
 #[test]
+fn status_keeps_its_line_and_explains_network_control() {
+    let plain = json!({
+        "state": "stopped", "track": null, "renderedPositionMs": 0,
+        "error": null, "presentation": "unknown",
+    });
+    let line_of = |lan: Option<&Value>| {
+        let lan = lan.map_or_else(String::new, |lan| format!(",\"lan\":{lan}"));
+        format!(
+            "{{\"state\":\"stopped\",\"track\":null,\"renderedPositionMs\":0,\
+             \"error\":null,\"presentation\":\"unknown\"{lan}}}\n"
+        )
+    };
+    assert_eq!(
+        run(&["status"], &json!({ "status": plain })),
+        (Some(0), line_of(None), String::new())
+    );
+    let cases = [
+        (
+            json!({"state": "running", "address": ADDRESS}),
+            "\
+Network control of this player is on.
+Its address is:
+https://192.168.1.20:8443
+",
+        ),
+        (
+            json!({"state": "starting"}),
+            "\
+Network control of this player is still starting.
+Wait a few seconds. Then run this again.
+",
+        ),
+        (
+            json!({"state": "failed", "reason": "lan_address_missing", "address": ADDRESS}),
+            "\
+Network control of this player is not running.
+This computer does not have the address that the player should use.
+Check the network, and that your router still gives out this address.
+The player tries again by itself. To check, run: cassist-engine player status
+Its address is:
+https://192.168.1.20:8443
+",
+        ),
+        (
+            json!({"state": "failed", "reason": "new_reason"}),
+            "\
+Network control of this player is not running.
+For a reason this command does not know: new_reason
+Restart the player. If this stays, look at the player's own messages.
+",
+        ),
+        (
+            json!({"state": "resting"}),
+            "Network control of this player is in a state this command does not know: resting\n",
+        ),
+    ];
+    for (lan, words) in cases {
+        let mut status = plain.clone();
+        status["lan"] = lan.clone();
+        let (code, stdout, stderr) = run(&["status"], &json!({ "status": status }));
+        assert_eq!((code, stderr.as_str()), (Some(0), words));
+        let shown: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(shown["lan"], lan);
+        assert_eq!(stdout.lines().count(), 1);
+    }
+}
+
+#[test]
 fn other_commands_keep_their_short_errors() {
     for error in ["lan_unavailable", "not_active"] {
         let answer = json!({ "error": error });
