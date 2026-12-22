@@ -2,11 +2,15 @@
 use super::{
     http::{self, Problem},
     library::{self, Browse, LibraryReply, Locator},
-    player::{Entry as PlayerEntry, Identifiers},
+    player::{
+        flight::{self, Done, Flight, Job, Outcome, Place, Refusal, Stage},
+        orders::{Controllers, Denied, Slot},
+        Entry as PlayerEntry, Identifiers,
+    },
     sessions::watch::{self, ReleaseFence, Subscription, WatchScope},
     ws_library, State,
 };
-use crate::lan::{ClockSample, ControllerId, PairingError, Secret};
+use crate::lan::{ClockSample, ControllerId, Operation, PairingError, Secret};
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine as _,
@@ -39,6 +43,9 @@ use tokio_tungstenite::{
     },
     WebSocketStream,
 };
+
+#[cfg(test)]
+mod player_tests;
 
 const _: () = assert!(matches!(log::STATIC_MAX_LEVEL, log::LevelFilter::Off));
 const SUBPROTOCOL: &str = "cassist.app.v1";
@@ -230,6 +237,7 @@ impl Handshake {
 pub(super) struct Registry(
     Mutex<[Option<Entry>; MAX_SOCKETS]>,
     Identifiers<PlayerEntry>,
+    Controllers,
     #[cfg(test)] std::sync::atomic::AtomicUsize,
 );
 struct Entry {
@@ -245,13 +253,19 @@ struct Revocation {
 impl Registry {
     #[cfg(test)]
     pub(super) fn invalidation_passes(&self) -> usize {
-        self.2.load(Ordering::Relaxed)
+        self.3.load(Ordering::Relaxed)
     }
 
     /// The identifiers of player controllers. They outlive a connection, but
     /// not the binding.
     pub(super) fn identifiers(&self) -> &Identifiers<PlayerEntry> {
         &self.1
+    }
+
+    /// What player controllers have open. A command that the player already has
+    /// outlives the connection and the binding.
+    pub(super) fn controllers(&self) -> &Controllers {
+        &self.2
     }
 
     /// Closes the affected sockets and forgets the affected identifiers. Call
@@ -262,7 +276,7 @@ impl Registry {
             return false;
         };
         #[cfg(test)]
-        self.2.fetch_add(1, Ordering::Relaxed);
+        self.3.fetch_add(1, Ordering::Relaxed);
         for entry in entries
             .iter()
             .flatten()
@@ -289,8 +303,7 @@ pub(super) struct Admission<'a> {
     pub(super) detail: bool,
     local_wave: bool,
     /// The client offered the player extension and the kernel probes this
-    /// connection. Not negotiated yet: nothing may depend on it before the echo.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// connection. Not negotiated yet: until the echo, `serve` ignores it.
     pub(super) local_player: bool,
     /// Fixed for this binding revision, like every right.
     only_player: bool,
@@ -727,6 +740,8 @@ enum AppOperation {
     Detail(String),
     Watch(WatchScope),
     Command(super::sessions::AppCommand),
+    /// Only if the player extension is negotiated.
+    Player(flight::Operation),
 }
 
 struct Request {
@@ -777,6 +792,8 @@ async fn execute(
             Problem::NotFound
         }
         Err(code) => return Some(Ready::Reply(error(id, code))),
+        // Has its own loop, and never comes here.
+        Ok(AppOperation::Player(_)) => Problem::CapabilityUnsupported,
         Ok(AppOperation::Watch(scope)) => return Some(Ready::Watch(scope)),
         Ok(AppOperation::Command(body)) => return Some(Ready::Command(body)),
         Ok(AppOperation::LocalWave) => {
@@ -836,8 +853,14 @@ async fn execute(
             }
         },
     };
-    let code = match problem {
-        Problem::Unauthenticated => return None,
+    if matches!(problem, Problem::Unauthenticated) {
+        return None;
+    }
+    Some(Ready::Reply(error(id, problem_code(problem))))
+}
+
+fn problem_code(problem: Problem) -> &'static str {
+    match problem {
         Problem::Invalid => "invalid_request",
         Problem::NotFound => "not_found",
         Problem::Forbidden => "forbidden",
@@ -845,8 +868,7 @@ async fn execute(
         Problem::RateLimited => "rate_limited",
         Problem::CapabilityUnsupported => "capability_unsupported",
         _ => "unavailable",
-    };
-    Some(Ready::Reply(error(id, code)))
+    }
 }
 
 fn local_wave(
@@ -908,10 +930,13 @@ fn local_wave_offer_and_request_are_opt_in() {
             &text,
             Instant::now(),
             &mut 0,
-            false,
-            false,
-            false,
-            local_wave,
+            Extensions {
+                watch: false,
+                commands: false,
+                detail: false,
+                local_wave,
+                player: false,
+            },
         )
         .unwrap()
         {
@@ -1037,14 +1062,37 @@ enum Frame {
     Ack([u8; 16], u32),
     Close([u8; 16]),
 }
-fn request(
-    text: &str,
-    first: Instant,
-    last: &mut u32,
+/// What this connection negotiated.
+#[derive(Clone, Copy)]
+struct Extensions {
     watch: bool,
     commands: bool,
     detail: bool,
     local_wave: bool,
+    player: bool,
+}
+impl Extensions {
+    fn of(admission: &Admission<'_>, player: bool) -> Self {
+        Self {
+            watch: admission.watch,
+            commands: admission.commands,
+            detail: admission.detail,
+            local_wave: admission.local_wave,
+            player,
+        }
+    }
+}
+fn request(
+    text: &str,
+    first: Instant,
+    last: &mut u32,
+    Extensions {
+        watch,
+        commands,
+        detail,
+        local_wave,
+        player,
+    }: Extensions,
 ) -> Result<Frame, CloseCode> {
     use serde::de::DeserializeSeed;
     if !text.trim_ascii_start().starts_with('{') {
@@ -1128,9 +1176,15 @@ fn request(
                 op.as_str(),
                 "localplayer.watch" | "localplayer.browse" | "localplayer.command"
             ) {
-                // Known, but never negotiated yet. This comes before the body and
-                // the right, so it is the same answer for every controller.
-                Err("capability_unsupported")
+                if player {
+                    flight::Operation::parse(&op, value)
+                        .map(AppOperation::Player)
+                        .ok_or("invalid_request")
+                } else {
+                    // Before the body and the right, so it is the same answer for
+                    // every controller.
+                    Err("capability_unsupported")
+                }
             } else if op == "session.watch" {
                 if watch {
                     serde_json::from_str::<WatchScope>(value)
@@ -1324,6 +1378,19 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     state: &State,
     admission: Admission<'_>,
 ) {
+    // The echo of the offer turns the player on, and comes last.
+    serve_with(stream, state, admission, None).await;
+}
+
+/// Four requests at once need an exact offer, the `local_player` right and a
+/// player. Every other connection has one, as before.
+pub(super) async fn serve_with<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    state: &State,
+    admission: Admission<'_>,
+    player: Option<&dyn flight::Player>,
+) {
+    let player = player.filter(|_| admission.local_player && admission.only_player);
     let config = WebSocketConfig::default()
         .read_buffer_size(512)
         .write_buffer_size(0)
@@ -1355,7 +1422,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         engine_instance: &state.instance,
         connection_id: &URL_SAFE_NO_PAD.encode(admission.connection_id),
         binding: "direct_tls",
-        max_in_flight: 1,
+        max_in_flight: if player.is_some() { 4 } else { 1 },
     })
     .expect("fixed hello");
     if !send(
@@ -1367,6 +1434,13 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     )
     .await
     {
+        return;
+    }
+    if let Some(player) = player {
+        let orders = state.app.controllers().get(admission.controller);
+        let flight = Flight::new(orders);
+        // Boxed, so that other connections do not carry its size.
+        Box::pin(serve_player(ws, state, &admission, player, flight)).await;
         return;
     }
     let mut last = 0;
@@ -1405,7 +1479,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 let code=match message {
                     Some(Ok(Message::Text(text)))=>{
                         let first=ws.get_mut().finish(); idle.activity(now);
-                        match request(text.as_str(),first,&mut last,admission.watch,admission.commands,admission.detail,admission.local_wave) {
+                        match request(text.as_str(),first,&mut last,Extensions::of(&admission,false)) {
                             Err(code)=>code,
                             Ok(Frame::Cancel(id))=>{
                                 if pending.as_ref().is_some_and(|r|r.id==id) {
@@ -1575,6 +1649,458 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 }
+
+/// How a player connection ends.
+enum End {
+    /// The authority, the peer or the transport is gone.
+    Silent,
+    /// The peer closed. The codec has its answer ready.
+    Answer,
+    Close(CloseCode),
+}
+
+/// `Err` ends the connection.
+type Open = Result<(), End>;
+
+/// A command that the player did not get.
+enum NotHanded<'a> {
+    /// An earlier `stop` has no answer yet.
+    Waits(Job<'a>),
+    Failed(u32, &'static str),
+    Ended,
+}
+
+async fn serve_player<'a, S: AsyncRead + AsyncWrite + Unpin>(
+    mut ws: WebSocketStream<Timed<'a, S>>,
+    state: &'a State,
+    admission: &'a Admission<'a>,
+    player: &'a dyn flight::Player,
+    flight: Flight<'a>,
+) {
+    // Drops every request before the last write, which may wait.
+    let end = PlayerSocket {
+        ws: &mut ws,
+        state,
+        admission,
+        player,
+        flight,
+    }
+    .run()
+    .await;
+    let _ = match end {
+        End::Silent => return,
+        End::Answer => time::timeout(SEND_TIME, ws.flush()).await,
+        End::Close(code) => {
+            let reason = "".into();
+            let close = Message::Close(Some(CloseFrame { code, reason }));
+            time::timeout(SEND_TIME, ws.send(close)).await
+        }
+    };
+}
+
+/// The loop of a player connection. It starts no task: a call that outlives it
+/// belongs to the player, and keeps only the controller's `Orders`.
+struct PlayerSocket<'s, 'a, S> {
+    ws: &'s mut WebSocketStream<Timed<'a, S>>,
+    state: &'a State,
+    admission: &'a Admission<'a>,
+    player: &'a dyn flight::Player,
+    flight: Flight<'a>,
+}
+
+impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
+    async fn run(mut self) -> End {
+        let orders = std::sync::Arc::clone(self.flight.orders());
+        let mut last = 0;
+        let mut idle = Instant::now() + IDLE;
+        let mut per_second = 0;
+        let mut second = Instant::now();
+        loop {
+            let due = self.flight.due();
+            let stop_waits = self.flight.stop_waits();
+            let open = tokio::select! {
+                biased;
+                () = self.admission.invalidated() => Err(End::Silent),
+                () = time::sleep_until(idle) => Err(End::Silent),
+                () = when_due(due) => self.expire().await,
+                () = orders.stop_answered(), if stop_waits => self.hand_over_stops().await,
+                message = self.ws.next() => {
+                    let now = Instant::now();
+                    if now - second >= Duration::from_secs(1) {
+                        second = now;
+                        per_second = 0;
+                    }
+                    per_second += 1;
+                    if per_second > 32 || self.admission.check(self.state).is_err() {
+                        return End::Silent;
+                    }
+                    if matches!(message, Some(Ok(Message::Text(_)))) {
+                        idle = now + IDLE;
+                    }
+                    self.message(message, &mut last, now).await
+                }
+                (job, done) = self.flight.done() => self.finish(job, done).await,
+            };
+            if let Err(end) = open {
+                return end;
+            }
+        }
+    }
+
+    /// Never waits for the peer: a reply that cannot be written at once ends the
+    /// connection.
+    async fn reply(&mut self, message: String) -> Open {
+        let limit = Instant::now() + SEND_TIME;
+        if send(self.ws, self.state, self.admission, message, limit).await {
+            Ok(())
+        } else {
+            Err(End::Silent)
+        }
+    }
+
+    async fn fail(&mut self, id: u32, code: &'static str) -> Open {
+        self.reply(error(id, code)).await
+    }
+
+    async fn message(
+        &mut self,
+        message: Option<tungstenite::Result<Message>>,
+        last: &mut u32,
+        now: Instant,
+    ) -> Open {
+        let text = match message {
+            Some(Ok(Message::Text(text))) => text,
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
+                if self.ws.get_ref().control_started {
+                    self.ws.get_mut().finish();
+                }
+                let limit = now + SEND_TIME;
+                let started = self.ws.get_ref().started;
+                let limit = started.map_or(limit, |first| limit.min(first + FRAME_TIME));
+                return if flush_now(self.ws, limit).await {
+                    Ok(())
+                } else {
+                    Err(End::Silent)
+                };
+            }
+            Some(Ok(Message::Close(_))) => return Err(End::Answer),
+            Some(Ok(_)) | Some(Err(tungstenite::Error::Protocol(_))) => {
+                return Err(End::Close(CloseCode::Protocol))
+            }
+            Some(Err(tungstenite::Error::Capacity(_))) => return Err(End::Close(CloseCode::Size)),
+            Some(Err(tungstenite::Error::Utf8(_))) => return Err(End::Close(CloseCode::Invalid)),
+            _ => return Err(End::Silent),
+        };
+        let first = self.ws.get_mut().finish();
+        let extensions = Extensions::of(self.admission, true);
+        match request(text.as_str(), first, last, extensions).map_err(End::Close)? {
+            Frame::Cancel(id) => {
+                // Without effect once the player has the command.
+                if self.flight.cancel(id) {
+                    self.fail(id, "cancelled").await?;
+                }
+                Ok(())
+            }
+            Frame::Request(Request {
+                id,
+                deadline,
+                operation,
+            }) => match operation {
+                Err(code) => self.fail(id, code).await,
+                Ok(AppOperation::Player(operation)) => self.admit(id, deadline, operation).await,
+                Ok(operation) => self.admit_base(id, deadline, operation).await,
+            },
+            // No watch exists yet that they could name.
+            Frame::Ack(..) | Frame::Close(_) => Err(End::Close(CloseCode::Protocol)),
+        }
+    }
+
+    /// An operation of the base protocol. This controller may only read its
+    /// capabilities, so the answer is always a finished reply.
+    async fn admit_base(&mut self, id: u32, deadline: Instant, operation: AppOperation) -> Open {
+        let memory = self.flight.reserve(Place::Other);
+        if !self.flight.is_free(Place::Other) || memory.is_none() {
+            return self.fail(id, "rate_limited").await;
+        }
+        let request = Request {
+            id,
+            deadline,
+            operation: Ok(operation),
+        };
+        let work = execute(self.state, self.admission, request, None);
+        let work = async move {
+            match work.await {
+                Some(Ready::Reply(reply)) => Some(reply),
+                _ => None,
+            }
+        };
+        let job = Job {
+            id,
+            deadline,
+            number: 0,
+            stage: Stage::Base(Box::pin(work)),
+            memory,
+        };
+        self.flight.put(Place::Other, job);
+        Ok(())
+    }
+
+    /// The body is valid. Then come the right, the permission and the limits.
+    async fn admit(&mut self, id: u32, deadline: Instant, operation: flight::Operation) -> Open {
+        let needed = match operation {
+            flight::Operation::Command(..) => Operation::ControlLocalPlayer,
+            flight::Operation::Watch | flight::Operation::Browse(_) => Operation::ReadLocalPlayer,
+        };
+        let allowed = self.admission.authorized(self.state, |user| {
+            user.authorize(needed).map_err(Problem::from)
+        });
+        match allowed {
+            Ok(_) => {}
+            Err(Problem::Unauthenticated) => return Err(End::Silent),
+            Err(problem) => return self.fail(id, problem_code(problem)).await,
+        }
+        match operation {
+            flight::Operation::Watch => {
+                let memory = self.flight.reserve(Place::Other);
+                if !self.flight.is_free(Place::Other) || memory.is_none() {
+                    return self.fail(id, "rate_limited").await;
+                }
+                let job = Job {
+                    id,
+                    deadline,
+                    number: 0,
+                    stage: Stage::Reading(self.player.watch()),
+                    memory,
+                };
+                self.flight.put(Place::Other, job);
+                Ok(())
+            }
+            flight::Operation::Browse(body) => self.admit_browse(id, deadline, body).await,
+            flight::Operation::Command(flight::Kind::Stop, body) => {
+                self.admit_stop(id, deadline, body).await
+            }
+            flight::Operation::Command(kind, body) => {
+                self.admit_command(id, deadline, kind, body).await
+            }
+        }
+    }
+
+    async fn admit_browse(&mut self, id: u32, deadline: Instant, body: Box<str>) -> Open {
+        let number = self.flight.orders().number();
+        let memory = self.flight.reserve(Place::Browse);
+        let call = if memory.is_some() && self.flight.is_free(Place::Browse) {
+            self.flight.call(Slot::Browse, number)
+        } else {
+            None
+        };
+        let Some(call) = call else {
+            return self.fail(id, "rate_limited").await;
+        };
+        let job = Job {
+            id,
+            deadline,
+            number,
+            stage: Stage::Reading(self.player.browse(body, call)),
+            memory,
+        };
+        self.flight.put(Place::Browse, job);
+        Ok(())
+    }
+
+    async fn admit_stop(&mut self, id: u32, deadline: Instant, body: Box<str>) -> Open {
+        // First, and not undone if the `stop` itself then fails.
+        let number = self.flight.orders().stop();
+        let dropped = self.flight.drop_play();
+        let failure = if Instant::now() + flight::HANDOVER_TIME > deadline {
+            Some("deadline_exceeded")
+        } else if let Some(place) = self.flight.place_for_stop() {
+            let command = self.player.command(flight::Kind::Stop, body);
+            let job = Job {
+                id,
+                deadline,
+                number,
+                stage: Stage::Waiting(command),
+                memory: None,
+            };
+            self.flight.put(place, job);
+            self.hand_over_stops().await?;
+            None
+        } else {
+            Some("rate_limited")
+        };
+        // Only now, so that a peer that does not read cannot keep the `stop` back.
+        if let Some(play) = dropped {
+            self.fail(play, "cancelled").await?;
+        }
+        match failure {
+            Some(code) => self.fail(id, code).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn admit_command(
+        &mut self,
+        id: u32,
+        deadline: Instant,
+        kind: flight::Kind,
+        body: Box<str>,
+    ) -> Open {
+        if Instant::now() + flight::HANDOVER_TIME > deadline {
+            return self.fail(id, "deadline_exceeded").await;
+        }
+        let memory = self.flight.reserve(Place::Command);
+        if self.flight.command_waits() || memory.is_none() {
+            return self.fail(id, "rate_limited").await;
+        }
+        let number = self.flight.orders().number();
+        let job = |stage| Job {
+            id,
+            deadline,
+            number,
+            stage,
+            memory,
+        };
+        if kind != flight::Kind::Play {
+            let job = job(Stage::Waiting(self.player.command(kind, body)));
+            return self.hand_over_command(job).await;
+        }
+        let Some(call) = self.flight.call(Slot::Play, number) else {
+            return self.fail(id, "rate_limited").await;
+        };
+        let job = job(Stage::Preparing(self.player.prepare(body, call)));
+        self.flight.put(Place::Command, job);
+        Ok(())
+    }
+
+    /// The last check and the handover are one step under the authority lock, so
+    /// nothing reaches the player after a revocation or a newer `stop`. Whatever
+    /// is refused comes back out and is dropped without a lock.
+    fn hand_over(&self, slot: Slot, mut job: Job<'a>) -> Result<Job<'a>, NotHanded<'a>> {
+        enum Step {
+            Taken(flight::Answer),
+            Refused(flight::NotTaken),
+            Late,
+            Denied(Denied),
+        }
+        let Stage::Waiting(command) = job.stage else {
+            unreachable!("only a waiting command is handed over");
+        };
+        let mut command = Some(command);
+        let step = self.admission.authorized_at(self.state, |user, now| {
+            user.authorize(Operation::ControlLocalPlayer)?;
+            if now.monotonic + flight::HANDOVER_TIME > job.deadline.into_std() {
+                return Ok(Step::Late);
+            }
+            let held = match self.flight.orders().open(slot, job.number) {
+                Ok(held) => held,
+                Err(denied) => return Ok(Step::Denied(denied)),
+            };
+            let command = command.take().expect("handed over once");
+            Ok(match command.hand_over(held.into()) {
+                Ok(answer) => Step::Taken(answer),
+                Err(refused) => Step::Refused(refused),
+            })
+        });
+        let code = match step {
+            Ok(Step::Taken(answer)) => {
+                job.stage = Stage::Handed(answer);
+                return Ok(job);
+            }
+            Ok(Step::Denied(Denied::Busy)) if slot == Slot::Stop => {
+                job.stage = Stage::Waiting(command.expect("not handed over"));
+                return Err(NotHanded::Waits(job));
+            }
+            Ok(Step::Denied(Denied::Busy)) => "rate_limited",
+            Ok(Step::Denied(Denied::Stopped)) => "cancelled",
+            Ok(Step::Late) => "deadline_exceeded",
+            Ok(Step::Refused(refused)) => refused.code,
+            Err(Problem::Unauthenticated) => return Err(NotHanded::Ended),
+            Err(problem) => problem_code(problem),
+        };
+        Err(NotHanded::Failed(job.id, code))
+    }
+
+    async fn hand_over_command(&mut self, job: Job<'a>) -> Open {
+        match self.hand_over(Slot::Command, job) {
+            Ok(job) => {
+                self.flight.put(Place::Command, job);
+                Ok(())
+            }
+            Err(NotHanded::Failed(id, code)) => self.fail(id, code).await,
+            Err(NotHanded::Waits(_) | NotHanded::Ended) => Err(End::Silent),
+        }
+    }
+
+    /// In the order in which they came. At most one is with the player, so this
+    /// ends after two steps.
+    async fn hand_over_stops(&mut self) -> Open {
+        while let Some((place, job)) = self.flight.take_stop() {
+            match self.hand_over(Slot::Stop, job) {
+                Ok(job) => self.flight.put(place, job),
+                Err(NotHanded::Waits(job)) => {
+                    self.flight.put(place, job);
+                    break;
+                }
+                Err(NotHanded::Failed(id, code)) => self.fail(id, code).await?,
+                Err(NotHanded::Ended) => return Err(End::Silent),
+            }
+        }
+        Ok(())
+    }
+
+    async fn expire(&mut self) -> Open {
+        match self.flight.expire(Instant::now()).await {
+            Some((id, Done::Answered(outcome))) => self.outcome(id, outcome).await,
+            Some((id, _)) => self.fail(id, "deadline_exceeded").await,
+            None => Ok(()),
+        }
+    }
+
+    async fn finish(&mut self, mut job: Job<'a>, done: Done) -> Open {
+        let late = Instant::now() >= job.deadline;
+        match done {
+            Done::Base(None) => Err(End::Silent),
+            Done::Base(Some(_)) | Done::Read(_) if late => {
+                self.fail(job.id, "deadline_exceeded").await
+            }
+            Done::Base(Some(reply)) => self.reply(reply).await,
+            Done::Read(Ok(body)) => self.reply(result_in_place(job.id, body)).await,
+            Done::Read(Err(code)) | Done::Prepared(Err(Refusal::Error(code))) => {
+                self.fail(job.id, code).await
+            }
+            Done::Prepared(Err(Refusal::Rejected(reason))) => {
+                self.outcome(job.id, Outcome::Rejected(reason)).await
+            }
+            Done::Prepared(Ok(command)) => {
+                job.stage = Stage::Waiting(command);
+                self.hand_over_command(job).await
+            }
+            Done::Answered(outcome) => self.outcome(job.id, outcome).await,
+        }
+    }
+
+    /// Also after the deadline, because every command gets one final reply.
+    async fn outcome(&mut self, id: u32, outcome: Outcome) -> Open {
+        let body = match outcome {
+            Outcome::Accepted => json!({"outcome":"accepted"}),
+            Outcome::Rejected(reason) => json!({"outcome":"rejected","reason":reason}),
+            Outcome::Unknown => json!({"outcome":"unknown"}),
+        };
+        let reply = serde_json::to_string(&Reply::Result { id, body }).expect("fixed outcome");
+        self.reply(reply).await
+    }
+}
+
+/// Makes a page a message without a second copy of it.
+fn result_in_place(id: u32, mut body: String) -> String {
+    if body.len() > MAX_RESULT_BODY {
+        return error(id, "unavailable");
+    }
+    body.insert_str(0, &format!(r#"{{"type":"result","id":{id},"body":"#));
+    body.push('}');
+    body
+}
+
 async fn send<S: AsyncRead + AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<Timed<'_, S>>,
     state: &State,
