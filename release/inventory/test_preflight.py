@@ -305,7 +305,7 @@ class GateTests(unittest.TestCase):
     def test_evidence_fifo_is_refused_without_waiting_for_writer(self):
         with TemporaryDirectory() as tmp:
             os.mkfifo(Path(tmp) / HEX)
-            result = subprocess.run([sys.executable, "-c", """
+            result = subprocess.run([sys.executable, "-B", "-c", """
 from pathlib import Path
 import sys
 from release.inventory import preflight as gate

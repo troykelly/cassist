@@ -237,7 +237,7 @@ fn watchdog_keeps_expiry_invalidation_after_request_side_retirement() {
 }
 
 #[test]
-fn expired_bearer_gets_exact_app_upgrade_denial() {
+fn expired_bearer_and_lost_authority_get_exact_app_upgrade_refusals() {
     use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 
     let service = service();
@@ -289,6 +289,22 @@ fn expired_bearer_gets_exact_app_upgrade_denial() {
     let (admitted, response) = exchange();
     assert!(!admitted);
     assert_eq!(response, shared["response"].as_str().unwrap());
+
+    // A panic while holding the authority makes it unavailable for good. That
+    // must not read as a rejected credential.
+    let authority = &service.state.authority;
+    let poisoned = thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let _held = authority.lock().unwrap();
+                panic!("synthetic authority poison");
+            })
+            .join()
+    });
+    assert!(poisoned.is_err());
+    let (admitted, response) = exchange();
+    assert!(!admitted);
+    assert_eq!(response, shared["unavailable"].as_str().unwrap());
 }
 
 #[test]

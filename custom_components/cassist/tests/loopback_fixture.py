@@ -29,10 +29,20 @@ HELLO = {
     "type": "hello", "version": 1, "engineInstance": INSTANCE,
     "connectionId": b64(b"c" * 16), "binding": "direct_tls", "maxInFlight": 1,
 }
-# The engine's lan_service test asserts these exact bytes against real output.
-UPGRADE_DENIAL = json.loads(
+# The engine's lan_service tests assert these exact bytes against real output.
+_REFUSALS = json.loads(
     Path(__file__).with_name("upgrade_denial.json").read_text(encoding="ascii"),
-)["response"].encode("ascii")
+)
+UPGRADE_DENIAL = _REFUSALS["response"].encode("ascii")
+UPGRADE_RATE_LIMITED = _REFUSALS["rate_limited"].encode("ascii")
+UPGRADE_UNAVAILABLE = _REFUSALS["unavailable"].encode("ascii")
+
+
+def alternative_name(san):
+    try:
+        return x509.IPAddress(ipaddress.ip_address(san))
+    except ValueError:
+        return x509.DNSName(san)
 
 
 def leaf(key, san, expired):
@@ -43,7 +53,7 @@ def leaf(key, san, expired):
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - timedelta(days=2))
         .not_valid_after(now + timedelta(days=-1 if expired else 1))
-        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address(san))]), critical=False)
+        .add_extension(x509.SubjectAlternativeName([alternative_name(san)]), critical=False)
         .sign(key, hashes.SHA256())
     )
 

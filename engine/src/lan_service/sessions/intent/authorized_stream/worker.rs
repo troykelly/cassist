@@ -454,6 +454,7 @@ pub(super) struct FixtureSchedule {
     origin: u64,
     loan: std::cell::Cell<bool>,
     early_alarms: std::cell::Cell<u8>,
+    late_wake: std::cell::Cell<u64>,
     event_timeout: Duration,
     seek_ready: bool,
 }
@@ -470,6 +471,7 @@ impl FixtureSchedule {
             origin,
             loan: false.into(),
             early_alarms: 0.into(),
+            late_wake: 0.into(),
             event_timeout,
             seek_ready: false,
         }
@@ -477,6 +479,12 @@ impl FixtureSchedule {
 
     pub(super) fn with_early_alarms(self, count: u8) -> Self {
         self.early_alarms.set(count);
+        self
+    }
+
+    /// The first alarm still in the future wakes no earlier than `at`.
+    pub(super) fn with_late_wake(self, at: u64) -> Self {
+        self.late_wake.set(at);
         self
     }
 
@@ -529,10 +537,12 @@ impl Schedule for FixtureSchedule {
             // An already due alarm retains its priority. With a loan pending,
             // choose completion before advancing to a future logical alarm.
             _ = std::future::ready(()), if alarm <= self.now.get() || !self.loan.get() => {
-                if alarm > self.now.get() && self.early_alarms.get() != 0 {
+                let future = alarm > self.now.get();
+                if future && self.early_alarms.get() != 0 {
                     self.early_alarms.set(self.early_alarms.get() - 1);
                 } else {
-                    self.now.set(self.now.get().max(alarm));
+                    let late = if future { self.late_wake.replace(0) } else { 0 };
+                    self.now.set(self.now.get().max(alarm).max(late));
                 }
                 Wake::Alarm
             },

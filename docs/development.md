@@ -256,7 +256,7 @@ and `None` on Core 2026.11 and later. The tests supply temporary Core loader
 and migration metadata and injected volatile storage; they do not qualify a production
 config flow, manifest, persistent credential provider or Marketplace install.
 
-Each hosted profile runs four resolver checks, 24 direct-client tests, seven
+Each hosted profile runs four resolver checks, 27 direct-client tests, eight
 low-level lifecycle tests and two manager cases, each in a fresh interpreter.
 The manager fixture copies the unmodified hooks and client into a temporary
 config directory and writes its own private manifest and minimal flow there.
@@ -277,9 +277,11 @@ On a pinned stream, only a complete, well-framed v1 authentication denial
 marks the bearer rejected; truncated or malformed denials, protected-store
 failures and corrupt stored records fail verification without requesting
 reauthentication. Missing scoped approval has its own fixed reason and also
-cannot request reauthentication. The client tests take the denial from one
+cannot request reauthentication. An equally exact `429` or `503` refusal means
+the engine is unavailable, with no automatic retry. The client tests take all
+three responses from one
 [synthetic fixture](../custom_components/cassist/tests/upgrade_denial.json)
-that an engine test compares with its real `/v1/app` output. The manager
+that engine tests compare with real `/v1/app` output. The manager
 fixture observes the native Core reauth decision without installing a reauth
 step, and cancels a pending Upgrade to check peer retirement and absence of
 retained runtime state.

@@ -898,21 +898,23 @@ fn app_wss_rejects_wrong_upgrade_and_wire_data() {
 #[test]
 fn app_upgrade_denial_matches_shared_client_fixture() {
     // The Home Assistant client tests consume this file. Changing these bytes
-    // changes when that client treats its stored credential as rejected.
+    // changes when that client treats its stored credential as rejected, or
+    // the engine as temporarily unavailable.
     let shared: Value = serde_json::from_str(include_str!(
         "../../custom_components/cassist/tests/upgrade_denial.json"
     ))
     .unwrap();
     let f = setup("127.0.0.1", "127.0.0.1:0");
-    let denied = |case: &str, head: &str| {
+    let refused = |key: &str, case: &str, head: &str| {
         let mut tls = f.peer("127.0.0.1", &leaf_pin(&f.leaf)).unwrap();
         let response = f.exchange_raw("127.0.0.1", head, &[], &mut tls);
         assert_eq!(
             std::str::from_utf8(&response).unwrap(),
-            shared["response"].as_str().unwrap(),
+            shared[key].as_str().unwrap(),
             "{case} bearer"
         );
     };
+    let denied = |case: &str, head: &str| refused("response", case, head);
     let (receipt, grant) = app_pair(&f);
     let token = &receipt["accessToken"];
     let live = app_head(token);
@@ -921,6 +923,7 @@ fn app_upgrade_denial_matches_shared_client_fixture() {
     // a wrongly accepted bearer then gets a prompt 429, not a second upgrade.
     let mut active = app_connect(&f, token);
     assert_eq!(app_read(&mut active)["type"], "hello");
+    refused("rate_limited", "already connected live", &live);
     denied("wrong-scheme live", &live.replace("Bearer ", "Basic "));
     let authorization = format!("Authorization: Bearer {}\r\n", token.as_str().unwrap());
     denied(

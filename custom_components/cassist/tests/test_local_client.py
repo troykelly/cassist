@@ -6,6 +6,7 @@ import json
 import traceback
 import unittest
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import h11
@@ -21,12 +22,14 @@ from cryptography.hazmat.primitives.serialization import (
 from wsproto import ConnectionType, WSConnection, events
 
 from custom_components.cassist import client
-from custom_components.cassist._local_transport import _raw_spki
+from custom_components.cassist._local_transport import _raw_spki, _verify_peer
 from custom_components.cassist.tests.loopback_fixture import (
     HELLO,
     INSTANCE,
     TOKEN,
     UPGRADE_DENIAL,
+    UPGRADE_RATE_LIMITED,
+    UPGRADE_UNAVAILABLE,
     b64,
     leaf,
     server_context,
@@ -230,16 +233,50 @@ class LocalClientTest(unittest.IsolatedAsyncioTestCase):
                      + wire.send(h11.Data(data=payload)) + wire.send(h11.EndOfMessage()))
         await writer.drain()
 
-    async def test_presecret_failure_for_wrong_pin_san_and_expired_leaf(self):
-        for mismatch in ("pin", "san", "expiry"):
+    async def test_presecret_failure_for_wrong_pin_san_alpn_and_expired_leaf(self):
+        for mismatch in ("pin", "san", "alpn", "expiry"):
             with self.subTest(mismatch=mismatch):
                 self.context, self.pin = self.certificate(
                     san="127.0.0.2" if mismatch == "san" else "127.0.0.1", expired=mismatch == "expiry",
                 )
+                if mismatch == "alpn":
+                    self.context.set_alpn_protocols(["h2"])
                 origin, expect_mismatch, _ = await self.observe_application_bytes()
                 pin = b64(b"X" * 32) if mismatch == "pin" else self.pin
                 await expect_mismatch(self.envelope(origin, pin))
         self.assertIsNone(self.store.record)
+
+    @staticmethod
+    def verify_leaf(san="engine.invalid", *, version="TLSv1.3", alpn="http/1.1", reused=False):
+        """Check a valid, correctly pinned leaf from a synthetic handshake."""
+        der = leaf(standard_key(), san, False).public_bytes(Encoding.DER)
+        tls = SimpleNamespace(
+            version=lambda: version, session_reused=reused,
+            selected_alpn_protocol=lambda: alpn, getpeercert=lambda binary_form: der,
+        )
+        _verify_peer(tls, client._origin("https://engine.invalid"), hashlib.sha256(_raw_spki(der)).digest())
+
+    async def test_peer_requires_modern_tls_exact_alpn_and_full_handshake(self):
+        # The context already refuses old versions, so no real handshake can
+        # show that the check on the negotiated version still exists.
+        for version in ("TLSv1.2", "TLSv1.3"):
+            self.verify_leaf(version=version)
+        for name, handshake in (
+            ("TLS 1.1", {"version": "TLSv1.1"}),
+            ("no TLS version", {"version": None}),
+            ("no ALPN", {"alpn": None}),
+            ("other ALPN", {"alpn": "h2"}),
+            ("resumed session", {"reused": True}),
+        ):
+            with self.subTest(name=name), self.assertRaises(client.IdentityMismatch):
+                self.verify_leaf(**handshake)
+
+    async def test_dns_origin_requires_exact_dns_san(self):
+        for san in ("engine.invalid", "ENGINE.invalid"):
+            self.verify_leaf(san)
+        for san in ("other.invalid", "sub.engine.invalid", "*.invalid", "127.0.0.1"):
+            with self.subTest(san=san), self.assertRaises(client.IdentityMismatch):
+                self.verify_leaf(san)
 
     async def test_success_sends_once_and_saves_handle(self):
         origin = await self.serve(self.exchange)
@@ -487,9 +524,60 @@ class LocalClientTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotEqual(malformed, UPGRADE_DENIAL)
                 await self.assert_pinned_denial([malformed], client.ProtocolFailure)
 
+    async def test_pinned_upgrade_429_and_503_are_unavailable_without_retry(self):
+        _, unauthenticated = self.split_denial()
+        for status, refusal, other in (
+            (429, UPGRADE_RATE_LIMITED, UPGRADE_UNAVAILABLE),
+            (503, UPGRADE_UNAVAILABLE, UPGRADE_RATE_LIMITED),
+        ):
+            head, body = self.split_denial(refusal)
+            _, other_body = self.split_denial(other)
+            length = b"Content-Length: " + str(len(body)).encode("ascii")
+            retry = b"Retry-After: 1\r\n"
+            problem = json.loads(body)
+            longest = head.replace(retry, b"Retry-After: 86400\r\n")
+            for name, steps in (
+                ("exact", [refusal]),
+                ("split", [head[:7], head[7:], body[:20], body[20:]]),
+                ("longest delay", [longest + body]),
+            ):
+                with self.subTest(status=status, name=name):
+                    await self.assert_pinned_denial(steps, client.Unavailable)
+            for name, malformed in (
+                ("missing delay", head.replace(retry, b"") + body),
+                ("zero delay", head.replace(retry, b"Retry-After: 0\r\n") + body),
+                ("padded delay", head.replace(retry, b"Retry-After: 01\r\n") + body),
+                ("excessive delay", head.replace(retry, b"Retry-After: 86401\r\n") + body),
+                ("date delay", head.replace(retry, b"Retry-After: Thu, 01 Jan 1970 00:00:00 GMT\r\n") + body),
+                ("duplicate delay", head.replace(retry, retry * 2) + body),
+                ("challenge", head.replace(retry, retry + b'WWW-Authenticate: Bearer realm="cassist-local"\r\n') + body),
+                ("missing cache control", head.replace(b"Cache-Control: no-store\r\n", b"") + body),
+                ("extra header", head.replace(retry, retry + b"Date: synthetic\r\n") + body),
+                ("HTTP/1.0", head.replace(b"HTTP/1.1", b"HTTP/1.0") + body),
+                ("ambiguous framing", head.replace(length, b"Transfer-Encoding: chunked\r\n" + length) + body),
+                ("trailing bytes", refusal + b"x"),
+                *(
+                    (name, head.replace(length, b"Content-Length: " + str(len(wrong)).encode("ascii")) + wrong)
+                    for name, wrong in (
+                        # Correctly framed, with exactly one wrong member each.
+                        ("wrong type", client._encode({**problem, "type": "/problems/replay_capacity"})),
+                        ("wrong title", client._encode({**problem, "title": "Synthetic"})),
+                        ("wrong status", client._encode({**problem, "status": 500})),
+                        ("other refusal", other_body),
+                        ("credential denial", unauthenticated),
+                        ("extra member", body[:-1] + b',"detail":"synthetic"}'),
+                    )
+                ),
+            ):
+                with self.subTest(status=status, name=name):
+                    self.assertNotEqual(malformed, refusal)
+                    await self.assert_pinned_denial([malformed], client.ProtocolFailure)
+            with self.subTest(status=status, name="truncated body"):
+                await self.assert_pinned_denial([head, body[:-1], EOF], client.ProtocolFailure)
+
     @staticmethod
-    def split_denial():
-        head, separator, body = UPGRADE_DENIAL.partition(b"\r\n\r\n")
+    def split_denial(response=UPGRADE_DENIAL):
+        head, separator, body = response.partition(b"\r\n\r\n")
         return head + separator, body
 
     async def test_split_denial_requires_reauthentication(self):
