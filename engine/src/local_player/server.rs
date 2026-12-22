@@ -2,7 +2,7 @@
 //! Same-user control server on a private Unix socket. It never uses a network.
 
 use super::{
-    audio::{Error, Opener, Player, State},
+    audio::{Command, Error, Opener, Player, State},
     library::{Library, Selection},
     protocol::{
         current_user, socket_directory, Request, Response, Skipped, StatusReport, COMMAND_LIMIT,
@@ -33,11 +33,15 @@ const MAX_CONNECTIONS: usize = 8;
 /// Library calls at once. Fewer than the connections, so that hung storage
 /// always leaves room for commands that do not touch it.
 const LIBRARY_CALLS: usize = 4;
+/// How long a client waits for the player to finish its command. After that the
+/// command may still take effect.
+const ANSWER_LIMIT: Duration = Duration::from_secs(4);
 
 struct Shared {
     library: Arc<Library>,
     library_calls: Arc<Semaphore>,
-    /// Empty once shutdown has begun.
+    /// Empty once shutdown has begun. Locked only to hand over a command or to
+    /// read the status, neither of which waits.
     player: Mutex<Option<Player>>,
     user: u32,
 }
@@ -107,10 +111,11 @@ async fn serve(
         Err(error) => Err(error),
     };
 
-    // A command still running finishes first; later ones find no player.
+    // A command still running finishes first; those behind it never run. The
+    // lock is free again before the player is dropped, which can take long.
     let stop = spawn_blocking(move || {
-        let mut player = lock_player(&shared);
-        *player = None;
+        let player = lock_player(&shared).take();
+        drop(player);
     });
     match timeout(COMMAND_LIMIT, stop).await {
         Ok(Ok(())) => result,
@@ -252,7 +257,8 @@ async fn execute(
     permit: &Arc<OwnedSemaphorePermit>,
     request: Request,
 ) -> Result<Response, &'static str> {
-    let command: fn(&Player) -> Result<Response, &'static str> = match request {
+    let mut listing = None;
+    let command = match request {
         Request::List { path } => {
             let list = move |library: &Library| library.list(path.as_deref());
             return Ok(Response {
@@ -260,45 +266,71 @@ async fn execute(
                 ..Response::default()
             });
         }
+        Request::Status {} => {
+            let player = lock_player(shared);
+            return Ok(Response {
+                status: Some(report(player.as_ref().ok_or("shutting_down")?)),
+                ..Response::default()
+            });
+        }
         Request::Play { path } => {
             // If this wait is given up, the choice is dropped, not played late.
-            let selection = library_call(shared, move |library| library.select(&path)).await?;
-            return player_call(shared, permit, |player| match selection {
-                Selection::Track(track) => accepted(player.play(track)),
-                Selection::Folder(folder, listing) => {
-                    accepted(player.play_folder(folder)).map(|response| Response {
-                        listing,
-                        ..response
-                    })
+            match library_call(shared, move |library| library.select(&path)).await? {
+                Selection::Track(track) => Command::Play(track),
+                Selection::Folder(folder, left_out) => {
+                    listing = left_out;
+                    Command::PlayFolder(folder)
                 }
-            })
-            .await;
+            }
         }
-        Request::Seek { milliseconds } => {
-            return player_call(shared, permit, move |player| {
-                accepted(player.seek(milliseconds))
-            })
-            .await;
-        }
-        Request::Pause {} => |player: &Player| accepted(player.pause()),
-        Request::Resume {} => |player: &Player| accepted(player.resume()),
-        Request::Stop {} => |player: &Player| accepted(player.stop()),
-        Request::Next {} => |player: &Player| accepted(player.next()),
-        Request::Previous {} => |player: &Player| accepted(player.previous()),
-        Request::Status {} => |player: &Player| {
-            Ok(Response {
-                status: Some(report(player)),
-                ..Response::default()
-            })
+        Request::Next {} => Command::Next,
+        Request::Previous {} => Command::Previous,
+        Request::Pause {} => Command::Pause,
+        Request::Resume {} => Command::Resume,
+        Request::Stop {} => Command::Stop,
+        Request::Seek { milliseconds } => Command::Seek {
+            position_ms: milliseconds,
+            instance: None,
         },
     };
-    player_call(shared, permit, command).await
+    carry_out(shared, permit, command)
+        .await
+        .map_err(|error| error.category())?;
+    Ok(Response {
+        listing,
+        ..Response::default()
+    })
 }
 
-fn accepted(result: Result<(), Error>) -> Result<Response, &'static str> {
-    result
-        .map(|()| Response::default())
-        .map_err(|error| error.category())
+async fn carry_out(
+    shared: &Shared,
+    permit: &Arc<OwnedSemaphorePermit>,
+    command: Command,
+) -> Result<(), Error> {
+    let handed = match lock_player(shared).as_ref() {
+        Some(player) => player
+            .hand_over(command)
+            .map_err(|refused| (Error::from(refused.refusal), refused.command)),
+        None => Err((Error::ShuttingDown, command)),
+    };
+    let mut completion = match handed {
+        Ok(completion) => completion,
+        Err((error, command)) => {
+            // It may hold a file, and closing that may never return. It keeps
+            // the connection's permit, which limits how many threads that takes.
+            let permit = Arc::clone(permit);
+            drop(spawn_blocking(move || {
+                let _permit = permit;
+                drop(command);
+            }));
+            return Err(error);
+        }
+    };
+    match timeout(ANSWER_LIMIT, completion.finished()).await {
+        Ok(Some(result)) => result,
+        Ok(None) => Err(Error::Unavailable),
+        Err(_) => Err(Error::Busy),
+    }
 }
 
 /// Storage can hang without limit. Each call keeps its slot until it really
@@ -314,23 +346,6 @@ async fn library_call<T: Send + 'static>(
     spawn_blocking(move || {
         let _slot = slot;
         call(&shared.library)
-    })
-    .await
-    .map_err(|_| "server_io")?
-}
-
-/// Keeps the connection's permit until the player answers, for the same reason.
-async fn player_call(
-    shared: &Arc<Shared>,
-    permit: &Arc<OwnedSemaphorePermit>,
-    call: impl FnOnce(&Player) -> Result<Response, &'static str> + Send + 'static,
-) -> Result<Response, &'static str> {
-    let shared = Arc::clone(shared);
-    let permit = Arc::clone(permit);
-    spawn_blocking(move || {
-        let _permit = permit;
-        let player = lock_player(&shared);
-        call(player.as_ref().ok_or("shutting_down")?)
     })
     .await
     .map_err(|_| "server_io")?
@@ -370,7 +385,7 @@ mod tests {
     use super::*;
     use crate::local_player::{audio::Config, Scratch};
     use serde_json::{json, Value};
-    use std::path::Path;
+    use std::{future::Future, path::Path};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     async fn send(socket: &Path, request: &Value) -> UnixStream {
@@ -386,11 +401,10 @@ mod tests {
         serde_json::from_str(&line).unwrap()
     }
 
-    #[test]
-    fn hung_storage_leaves_the_player_controllable() {
-        let scratch = Scratch::new();
+    /// Its tools do not exist, so nothing can be played.
+    fn idle(scratch: &Scratch) -> Arc<Shared> {
         let library = Arc::new(Library::open(&scratch.0).unwrap());
-        let shared = Arc::new(Shared {
+        Arc::new(Shared {
             library: Arc::clone(&library),
             library_calls: Arc::new(Semaphore::new(LIBRARY_CALLS)),
             // Never started: no request here reaches `play`.
@@ -406,7 +420,27 @@ mod tests {
                 .unwrap(),
             )),
             user: current_user().unwrap(),
-        });
+        })
+    }
+
+    fn serve_while(path: &Path, shared: &Arc<Shared>, body: impl Future<Output = ()>) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = UnixListener::bind(path).unwrap();
+                tokio::select! {
+                    () = accept(&listener, shared) => panic!("server stopped"),
+                    done = timeout(Duration::from_secs(20), body) => done.unwrap(),
+                }
+            });
+    }
+
+    #[test]
+    fn hung_storage_leaves_the_player_controllable() {
+        let scratch = Scratch::new();
+        let shared = idle(&scratch);
         let path = scratch.0.join(SOCKET);
         let list = json!({ "command": "list", "path": null });
         let play = json!({ "command": "play", "path": "missing.flac" });
@@ -449,16 +483,52 @@ mod tests {
             let listed = answer(send(&path, &list).await).await;
             assert_eq!(listed["listing"]["entries"], json!([]));
         };
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let listener = UnixListener::bind(&path).unwrap();
-                tokio::select! {
-                    () = accept(&listener, &shared) => panic!("server stopped"),
-                    done = timeout(Duration::from_secs(20), body) => done.unwrap(),
-                }
-            });
+        serve_while(&path, &shared, body);
+    }
+
+    /// Neither the lock nor a thread is kept while a client waits.
+    #[test]
+    fn a_busy_player_keeps_answering_what_it_can() {
+        let scratch = Scratch::new();
+        let shared = idle(&scratch);
+        let path = scratch.0.join(SOCKET);
+        let body = async {
+            let (running, is_running) = std::sync::mpsc::channel();
+            let (held, release) = std::sync::mpsc::channel::<()>();
+            let hand_over = |command| {
+                let player = lock_player(&shared);
+                player.as_ref().unwrap().hand_over(command).is_ok()
+            };
+            assert!(hand_over(Command::Hold { running, release }));
+            is_running.recv_timeout(Duration::from_secs(20)).unwrap();
+
+            let busy = json!({ "error": "player_busy" });
+            let mut waiting = send(&path, &json!({ "command": "pause" })).await;
+            // Its answer cannot come yet, and it has the first of four places.
+            let mut byte = [0];
+            let early = timeout(Duration::from_millis(500), waiting.read(&mut byte)).await;
+            assert!(early.is_err());
+            for _ in 0..3 {
+                assert!(hand_over(Command::Pause));
+            }
+            let started = std::time::Instant::now();
+            let refused = answer(send(&path, &json!({ "command": "resume" })).await).await;
+            assert_eq!(refused, busy);
+            let status = answer(send(&path, &json!({ "command": "status" })).await).await;
+            assert_eq!(status["status"]["state"], "stopped");
+            assert!(started.elapsed() < ANSWER_LIMIT / 2);
+            // A stop is taken, although the queue is full, and waited for.
+            let stop = answer(send(&path, &json!({ "command": "stop" })).await).await;
+            assert_eq!(stop, busy);
+            assert!(started.elapsed() >= ANSWER_LIMIT);
+            assert_eq!(answer(waiting).await, busy);
+
+            drop(held);
+            let stop = answer(send(&path, &json!({ "command": "stop" })).await).await;
+            assert_eq!(stop, json!({}));
+            let pause = answer(send(&path, &json!({ "command": "pause" })).await).await;
+            assert_eq!(pause, json!({ "error": "not_active" }));
+        };
+        serve_while(&path, &shared, body);
     }
 }

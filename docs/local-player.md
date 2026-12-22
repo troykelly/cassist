@@ -189,6 +189,12 @@ conversion, such as an alias for a raw device, cannot be detected.
 `player_busy` or `timed_out` means the outcome is unknown: check `status` before
 trying again.
 
+A command that is not finished after 4 seconds gets `player_busy`, also if it only
+waited behind others. Before, some of those got `timed_out` after 10 seconds. At most
+four commands wait while the player is busy with another, and further ones get
+`player_busy` at once. `stop` is never refused because the queue is full, but it keeps
+its turn behind what is already waiting.
+
 `library_busy` means four `list` or `play` requests are already waiting for
 storage. The other commands still work.
 
@@ -200,7 +206,10 @@ storage. The other commands still work.
   [Folders](#folders). The first audio after a seek may take 30 seconds, except that
   a seek to 0 has the ordinary 15 second limit. MP3 is decoded from the start to
   find the position, so it gets a further twentieth of the position, up to 5 minutes
-  in total. Until then the output is silent.
+  in total. Until then the output is silent. A pause ends a stall that has not
+  failed yet, and after the resume the decoder gets its full time again. So
+  alternating `pause` and `resume` can postpone the failure. Repeating `resume`
+  alone changes nothing.
 - **Damaged files:** A file with no decodable audio, or an MP4 whose index is
   missing, fails. `ffmpeg` skips damaged parts and reports success for most
   truncated FLAC, MP3, AAC, WAV and MP4 files, so these can end early and look
@@ -249,6 +258,14 @@ with their conditional commands. Here one user on one machine asks one process t
 play a folder. The queue is a list of names in memory, has no entry IDs or revisions,
 is not stored, and is not visible to any v1 session. It must not become a way around
 the v1 contract.
+
+**Watchers are told when the position leaves its line.** Code inside the server can
+wait for changes and work out the position in between, so a position that moves in real
+time wakes nobody. Each seek, pause and resume is counted. So is a position more than 1
+second ahead or behind, once content is rendered again: waits and clock drift add up,
+and time that is caught up does not count. A device that does not play in real time,
+such as ALSA `null`, runs ahead and causes about one such change a second. The counts
+are not part of `status`.
 
 **The CLI is outside the app WSS rule.** The [app transport decision](ws-routing.md)
 governs how apps choose between verified local WSS and the remote path. This CLI is

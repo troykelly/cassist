@@ -6,7 +6,7 @@ use std::{
     io::{self, Read},
     num::{NonZeroU32, NonZeroUsize},
     sync::{
-        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
+        mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
         Arc,
     },
     thread::{self, JoinHandle},
@@ -22,7 +22,9 @@ use nix::{
 };
 
 use super::{
+    anchor::Anchor,
     board::{Board, Changes, View},
+    handover::{Command, Completion, Handover, Place, Refused, Taken},
     length,
     process::{Decoder, Output, DECODER_TOKEN, OUTPUT_TOKEN},
     queue::Queue,
@@ -34,7 +36,7 @@ use crate::{
 };
 
 const WAKE_TOKEN: u64 = 0;
-const SAMPLE_RATE: u32 = 48_000;
+pub(super) const SAMPLE_RATE: u32 = 48_000;
 const FRAMES_PER_MS: u64 = SAMPLE_RATE as u64 / 1000;
 const CHANNELS: usize = 2;
 /// 21 ms. As S16 stereo this is exactly one 4 KiB pipe write.
@@ -47,7 +49,8 @@ const REFILL_BYTES: usize = 16 * 1024;
 /// Blocks written before looking at commands again.
 const BLOCKS_PER_TURN: usize = 8;
 
-const COMMAND_LIMIT: Duration = Duration::from_secs(4);
+/// Wait for the owner thread to end when the player is dropped.
+const END_LIMIT: Duration = Duration::from_secs(4);
 const DECODER_EXIT_LIMIT: Duration = Duration::from_secs(2);
 const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 /// Rendering may run ahead of its speed limit by this much, to fill buffers.
@@ -86,6 +89,8 @@ pub(super) struct Timing {
     /// Multiple of real time. A sound card is slower; a device that does not
     /// pace at all, such as `null`, must not keep the processor busy.
     pub(super) speed: u32,
+    /// Most that the position may differ from real time without a notice.
+    pub(super) clock_break: Duration,
     /// Looks at a decoder only once it has exited. Its end is then always
     /// noticed by `next_block`, never by an event before `prepare`.
     #[cfg(test)]
@@ -93,6 +98,9 @@ pub(super) struct Timing {
     /// Lengths are not read while this is set.
     #[cfg(test)]
     pub(super) hold_lengths: Option<&'static std::sync::atomic::AtomicBool>,
+    /// Seconds by which the position is compared with a later time.
+    #[cfg(test)]
+    pub(super) clock_ahead: Option<&'static std::sync::atomic::AtomicU64>,
 }
 
 impl Timing {
@@ -103,11 +111,21 @@ impl Timing {
         first_audio_limit: Duration::from_secs(5 * 60),
         output_stall: Duration::from_secs(10),
         speed: 2,
+        clock_break: Duration::from_secs(1),
         #[cfg(test)]
         late_look: false,
         #[cfg(test)]
         hold_lengths: None,
+        #[cfg(test)]
+        clock_ahead: None,
     };
+
+    #[cfg(test)]
+    fn moved_forward(self, now: Instant) -> Instant {
+        self.clock_ahead.map_or(now, |seconds| {
+            now + Duration::from_secs(seconds.load(std::sync::atomic::Ordering::SeqCst))
+        })
+    }
 
     /// How long the first audio may take when starting at `position_ms`.
     pub(super) fn first_audio(self, format: Format, position_ms: u64) -> Duration {
@@ -122,30 +140,9 @@ impl Timing {
     }
 }
 
-enum Request {
-    Play(Track),
-    PlayFolder(Folder),
-    Next,
-    Previous,
-    Pause,
-    Resume,
-    Stop,
-    Seek {
-        position_ms: u64,
-        /// Refuse unless this is still the current playback.
-        instance: Option<u64>,
-    },
-}
-
-struct Command {
-    request: Request,
-    reply: SyncSender<Result<(), Error>>,
-}
-
 /// Handle to the owner thread. Dropping it stops playback and reaps children.
 pub(in crate::local_player) struct Player {
-    commands: Option<SyncSender<Command>>,
-    wake: Arc<EventFd>,
+    handover: Arc<Handover>,
     board: Arc<Board>,
     finished: Receiver<()>,
     owner: Option<JoinHandle<()>>,
@@ -174,7 +171,7 @@ impl Player {
         let wake = Arc::new(wake);
         let board = Arc::new(Board::new());
         let now = Instant::now();
-        let (commands, receiver) = mpsc::sync_channel(4);
+        let handover = Arc::new(Handover::new(Arc::clone(&wake)));
         let (finish, finished) = mpsc::sync_channel::<()>(0);
         let owner = Owner {
             session: Session::new(limits(), 0).map_err(|_| Error::Internal)?,
@@ -182,10 +179,11 @@ impl Player {
             timing,
             paced: now.checked_sub(BURST).unwrap_or(now),
             epoll: Arc::new(epoll),
-            wake: Arc::clone(&wake),
-            commands: receiver,
+            wake,
+            handover: Arc::clone(&handover),
             board: Arc::clone(&board),
             instances: 0,
+            anchor: Anchor { at: now, frame: 0 },
             measured: 0,
             measurers: Arc::new(()),
             active: None,
@@ -207,65 +205,24 @@ impl Player {
             })
             .map_err(|_| Error::Unavailable)?;
         Ok(Self {
-            commands: Some(commands),
-            wake,
+            handover,
             board,
             finished,
             owner: Some(owner),
         })
     }
 
-    /// Accepts a track. Later tool, file or device trouble is in `status`.
-    pub(in crate::local_player) fn play(&self, track: Track) -> Result<(), Error> {
-        self.request(Request::Play(track))
-    }
-
-    /// Accepts the tracks of a folder, to be opened one at a time.
-    pub(in crate::local_player) fn play_folder(&self, folder: Folder) -> Result<(), Error> {
-        self.request(Request::PlayFolder(folder))
-    }
-
-    /// After the last track, or after a single one, this ends playback.
-    pub(in crate::local_player) fn next(&self) -> Result<(), Error> {
-        self.request(Request::Next)
-    }
-
-    /// Restarts a track that is more than three seconds in, or is the first.
-    pub(in crate::local_player) fn previous(&self) -> Result<(), Error> {
-        self.request(Request::Previous)
-    }
-
-    pub(in crate::local_player) fn pause(&self) -> Result<(), Error> {
-        self.request(Request::Pause)
-    }
-
-    pub(in crate::local_player) fn resume(&self) -> Result<(), Error> {
-        self.request(Request::Resume)
-    }
-
-    pub(in crate::local_player) fn stop(&self) -> Result<(), Error> {
-        self.request(Request::Stop)
-    }
-
-    pub(in crate::local_player) fn seek(&self, position_ms: u64) -> Result<(), Error> {
-        self.request(Request::Seek {
-            position_ms,
-            instance: None,
-        })
-    }
-
-    /// Refused with `TrackChanged` if another playback has begun since the
-    /// status with this instance was read.
-    #[cfg_attr(not(test), allow(dead_code, reason = "for later remote control"))]
-    pub(in crate::local_player) fn seek_instance(
+    /// Never waits: the command is taken in this step, or not at all.
+    pub(in crate::local_player) fn hand_over(
         &self,
-        position_ms: u64,
-        instance: u64,
-    ) -> Result<(), Error> {
-        self.request(Request::Seek {
-            position_ms,
-            instance: Some(instance),
-        })
+        command: Command,
+    ) -> Result<Completion, Refused> {
+        self.handover.hand_over(command)
+    }
+
+    #[cfg(test)]
+    pub(super) fn poison_handover(&self) {
+        self.handover.poison();
     }
 
     /// Subscribe before reading the status that the first wait starts from.
@@ -277,37 +234,17 @@ impl Player {
     pub(in crate::local_player) fn status(&self) -> Status {
         self.board.status(FRAMES_PER_MS)
     }
-
-    /// `Busy` after the time limit means the outcome is unknown.
-    fn request(&self, request: Request) -> Result<(), Error> {
-        let commands = self.commands.as_ref().ok_or(Error::Unavailable)?;
-        let (reply, answer) = mpsc::sync_channel(1);
-        commands
-            .try_send(Command { request, reply })
-            .map_err(|error| match error {
-                TrySendError::Full(_) => Error::Busy,
-                TrySendError::Disconnected(_) => Error::Unavailable,
-            })?;
-        self.wake();
-        answer
-            .recv_timeout(COMMAND_LIMIT)
-            .map_err(|error| match error {
-                RecvTimeoutError::Timeout => Error::Busy,
-                RecvTimeoutError::Disconnected => Error::Unavailable,
-            })?
-    }
-
-    fn wake(&self) {
-        // A full counter is already readable.
-        let _ = self.wake.write(1);
-    }
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
-        self.commands = None;
-        self.wake();
-        if self.finished.recv_timeout(COMMAND_LIMIT) == Err(RecvTimeoutError::Disconnected) {
+        let dropped = self.handover.close();
+        if !dropped.is_empty() {
+            let _ = thread::Builder::new()
+                .name("local-player-drop".into())
+                .spawn(move || drop(dropped));
+        }
+        if self.finished.recv_timeout(END_LIMIT) == Err(RecvTimeoutError::Disconnected) {
             if let Some(owner) = self.owner.take() {
                 let _ = owner.join();
             }
@@ -520,10 +457,13 @@ struct Owner {
     paced: Instant,
     epoll: Arc<Epoll>,
     wake: Arc<EventFd>,
-    commands: Receiver<Command>,
+    handover: Arc<Handover>,
     board: Arc<Board>,
     /// Playbacks begun so far; the number of the latest one.
     instances: u64,
+    /// What the position is compared with. Set whenever a playback begins, and
+    /// with every seek, pause, resume and break.
+    anchor: Anchor,
     /// The latest playback whose length was looked for, or 0.
     measured: u64,
     /// Shared with every thread that is reading a length, to count them.
@@ -551,6 +491,9 @@ impl Drop for Owner {
                 shown.view.error = Some(Error::Internal);
             });
         }
+        // Last, so that those who wait for a command behind this one find the
+        // final status.
+        drop(self.handover.close());
     }
 }
 
@@ -587,13 +530,17 @@ impl Owner {
                 // A thread that reads lengths may have ended.
                 self.measure();
                 loop {
-                    match self.commands.try_recv() {
-                        Ok(command) => {
-                            let result = self.handle(command.request);
-                            let _ = command.reply.try_send(result);
+                    match self.handover.take() {
+                        Taken::Next(Place { command, answer }) => {
+                            let result = self.handle(command);
+                            answer.send_replace(Some(result));
                         }
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => return,
+                        Taken::Nothing => break,
+                        Taken::Closed => return,
+                        Taken::Broken => {
+                            self.fail(Error::Internal);
+                            return;
+                        }
                     }
                 }
             }
@@ -608,28 +555,36 @@ impl Owner {
         }
     }
 
-    fn handle(&mut self, request: Request) -> Result<(), Error> {
-        match request {
-            Request::Play(track) => {
+    fn handle(&mut self, command: Command) -> Result<(), Error> {
+        match command {
+            Command::Play(track) => {
                 self.play(track);
                 Ok(())
             }
-            Request::PlayFolder(folder) => {
+            Command::PlayFolder(folder) => {
                 self.play_folder(folder);
                 Ok(())
             }
-            Request::Next => self.next(),
-            Request::Previous => self.previous(),
-            Request::Pause => self.set_paused(true),
-            Request::Resume => self.set_paused(false),
-            Request::Stop => {
+            Command::Next => self.next(),
+            Command::Previous => self.previous(),
+            Command::Pause => self.set_paused(true),
+            Command::Resume => self.set_paused(false),
+            Command::Stop => {
                 self.stop();
                 Ok(())
             }
-            Request::Seek {
+            Command::Seek {
                 position_ms,
                 instance,
             } => self.seek(position_ms, instance),
+            #[cfg(test)]
+            Command::Hold { running, release } => {
+                let _ = running.send(());
+                let _ = release.recv();
+                Ok(())
+            }
+            #[cfg(test)]
+            Command::Panic => panic!("ends the owner on purpose"),
         }
     }
 
@@ -658,13 +613,14 @@ impl Owner {
 
     /// Starts `status` afresh for a new file or folder.
     fn show(&mut self, label: &str, queue: Option<QueueStatus>) {
-        let instance = self.new_instance();
+        let instance = self.new_instance(0);
         self.board.update(|shown| {
             shown.view = View {
                 state: State::Playing,
                 track: Some(label.to_owned()),
                 instance,
                 seeks: shown.view.seeks,
+                clock_breaks: shown.view.clock_breaks,
                 queue,
                 ..View::STOPPED
             };
@@ -672,10 +628,19 @@ impl Owner {
         });
     }
 
-    /// Call whenever another playback becomes the one that `status` shows.
-    fn new_instance(&mut self) -> Option<u64> {
+    /// Call whenever another playback becomes the one that `status` shows, with
+    /// the position it starts from.
+    fn new_instance(&mut self, frame: u64) -> Option<u64> {
         self.instances += 1;
+        self.set_anchor(frame);
         Some(self.instances)
+    }
+
+    fn set_anchor(&mut self, frame: u64) {
+        let at = Instant::now();
+        #[cfg(test)]
+        let at = self.timing.moved_forward(at);
+        self.anchor = Anchor { at, frame };
     }
 
     fn next(&mut self) -> Result<(), Error> {
@@ -703,7 +668,7 @@ impl Owner {
         } else if let Some(source) = active.source.take() {
             let Source { track, decoder, .. } = source;
             drop(decoder);
-            let instance = self.new_instance();
+            let instance = self.new_instance(0);
             self.board.update(|shown| {
                 shown.view.instance = instance;
                 shown.view.duration_ms = None;
@@ -753,6 +718,7 @@ impl Owner {
         let Some(mut active) = self.active.take() else {
             return Err(Error::NotActive);
         };
+        self.set_anchor(position_ms * FRAMES_PER_MS);
         self.board.update(|shown| {
             shown.frame = position_ms * FRAMES_PER_MS;
             shown.view.seeks += 1;
@@ -982,7 +948,12 @@ impl Owner {
             } = prepared;
             // With no track before it, this one was shown while it was opened.
             let fresh = matches!(&self.active, Some(active) if active.source.is_some());
-            let instance = if fresh { self.new_instance() } else { None };
+            let start_frame = start_ms * FRAMES_PER_MS;
+            let instance = if fresh {
+                self.new_instance(start_frame)
+            } else {
+                None
+            };
             if let Some(queue) = &mut self.queue {
                 queue.arrive(index);
                 if start_ms > 0 {
@@ -996,7 +967,7 @@ impl Owner {
                     }
                     shown.view.track = Some(track.label.clone());
                     shown.view.queue = Some(queue.status());
-                    shown.frame = start_ms * FRAMES_PER_MS;
+                    shown.frame = start_frame;
                 });
             }
             self.attach(track, decoder, start_ms)?;
@@ -1117,7 +1088,8 @@ impl Owner {
     /// Makes `index` the current track before it has a decoder. This begins a
     /// new playback, also of the track that was current until now.
     fn show_current(&mut self, index: usize) {
-        let instance = self.new_instance();
+        let start_frame = self.start_ms * FRAMES_PER_MS;
+        let instance = self.new_instance(start_frame);
         if let Some(queue) = &mut self.queue {
             queue.current = index;
             queue.reached = false;
@@ -1126,7 +1098,7 @@ impl Owner {
                 shown.view.instance = instance;
                 shown.view.duration_ms = None;
                 shown.view.queue = Some(queue.status());
-                shown.frame = self.start_ms * FRAMES_PER_MS;
+                shown.frame = start_frame;
             });
         }
     }
@@ -1144,21 +1116,28 @@ impl Owner {
 
     /// Once the last frame is rendered there is nothing left to hold back, so
     /// a pause during the final drain is accepted and the track still ends.
+    /// Asking for what is already so changes nothing: above all, it gives a
+    /// decoder that stalls no more time.
     fn set_paused(&mut self, paused: bool) -> Result<(), Error> {
         let active = self.active.as_mut().ok_or(Error::NotActive)?;
-        if active.draining.is_none() {
-            active.paused = paused;
-            active.gap = None;
-            if let Some(source) = &mut active.source {
-                source.starved = None;
-            }
-            let state = if paused {
+        if active.draining.is_some() || active.paused == paused {
+            return Ok(());
+        }
+        active.paused = paused;
+        active.gap = None;
+        if let Some(source) = &mut active.source {
+            source.starved = None;
+        }
+        let frame = self.board.lock().frame;
+        self.set_anchor(frame);
+        self.board.update(|shown| {
+            shown.view.state = if paused {
                 State::Paused
             } else {
                 State::Playing
             };
-            self.board.update(|shown| shown.view.state = state);
-        }
+            shown.view.clock_breaks += 1;
+        });
         Ok(())
     }
 
@@ -1185,6 +1164,7 @@ impl Owner {
                 skipped: shown.view.skipped,
                 last_skipped: shown.view.last_skipped.take(),
                 seeks: shown.view.seeks,
+                clock_breaks: shown.view.clock_breaks,
                 ..View::STOPPED
             };
             shown.frame = 0;
@@ -1453,7 +1433,18 @@ impl Owner {
             self.paced.max(now.checked_sub(BURST).unwrap_or(now)) + length / self.timing.speed;
         if let Some(source) = source.filter(|_| rendered.primary_frames > 0) {
             source.next_frame += rendered.primary_frames;
-            self.board.lock().frame = source.next_frame;
+            let frame = source.next_frame;
+            #[cfg(test)]
+            let now = self.timing.moved_forward(now);
+            if self.anchor.is_off(now, frame, self.timing.clock_break) {
+                self.anchor = Anchor { at: now, frame };
+                self.board.update(|shown| {
+                    shown.frame = frame;
+                    shown.view.clock_breaks += 1;
+                });
+            } else {
+                self.board.lock().frame = frame;
+            }
         }
         Ok(Next::Ready)
     }

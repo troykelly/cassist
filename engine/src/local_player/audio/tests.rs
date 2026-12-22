@@ -9,8 +9,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        mpsc, Arc,
     },
     time::{Duration, Instant},
 };
@@ -25,8 +25,12 @@ use nix::{
 };
 
 use super::{
-    board::Changes, length, linux::Timing, process::decoder_command, Config, Error, Folder, Format,
-    Opener, Player, State, Status, Track,
+    board::Changes,
+    handover::{Command as Order, Completion, Refusal},
+    length,
+    linux::Timing,
+    process::decoder_command,
+    Config, Error, Folder, Format, Opener, Player, State, Status, Track,
 };
 
 /// Only reached by a broken build; no test passes by waiting this long.
@@ -47,8 +51,10 @@ const STEADY: Timing = Timing {
     first_audio_limit: Duration::from_secs(600),
     output_stall: Duration::from_secs(60),
     speed: 1_000_000,
+    clock_break: Duration::from_secs(1_000_000),
     late_look: false,
     hold_lengths: None,
+    clock_ahead: None,
 };
 /// Silence soon follows when the decoder has nothing.
 const EAGER: Timing = Timing {
@@ -473,6 +479,106 @@ fn describe(player: &Player) -> String {
     )
 }
 
+/// Most tests give a command and wait until it is finished.
+impl Player {
+    fn order(&self, command: Order) -> Result<Completion, Refusal> {
+        self.hand_over(command).map_err(|refused| refused.refusal)
+    }
+
+    fn wait(&self, command: Order) -> Result<(), Error> {
+        let mut completion = self.order(command)?;
+        finish(&mut completion).unwrap_or(Err(Error::Unavailable))
+    }
+
+    fn play(&self, track: Track) -> Result<(), Error> {
+        self.wait(Order::Play(track))
+    }
+
+    fn play_folder(&self, folder: Folder) -> Result<(), Error> {
+        self.wait(Order::PlayFolder(folder))
+    }
+
+    fn next(&self) -> Result<(), Error> {
+        self.wait(Order::Next)
+    }
+
+    fn previous(&self) -> Result<(), Error> {
+        self.wait(Order::Previous)
+    }
+
+    fn pause(&self) -> Result<(), Error> {
+        self.wait(Order::Pause)
+    }
+
+    fn resume(&self) -> Result<(), Error> {
+        self.wait(Order::Resume)
+    }
+
+    fn stop(&self) -> Result<(), Error> {
+        self.wait(Order::Stop)
+    }
+
+    fn seek(&self, position_ms: u64) -> Result<(), Error> {
+        self.wait(seek_to(position_ms))
+    }
+
+    fn seek_instance(&self, position_ms: u64, instance: u64) -> Result<(), Error> {
+        self.wait(Order::Seek {
+            position_ms,
+            instance: Some(instance),
+        })
+    }
+
+    /// Keeps the owner thread from doing anything until the result is dropped.
+    fn hold(&self) -> mpsc::Sender<()> {
+        let (held, is_running) = self.queue_hold();
+        is_running.recv_timeout(HANG).unwrap();
+        held
+    }
+
+    /// The same, right after `command`: nothing is rendered in between, because
+    /// the owner carries out all that waits before it renders.
+    fn hold_after(&self, command: Order) -> mpsc::Sender<()> {
+        let earlier = self.hold();
+        drop(self.order(command).unwrap());
+        let (held, is_running) = self.queue_hold();
+        drop(earlier);
+        is_running.recv_timeout(HANG).unwrap();
+        held
+    }
+
+    fn queue_hold(&self) -> (mpsc::Sender<()>, mpsc::Receiver<()>) {
+        let (running, is_running) = mpsc::channel();
+        let (held, release) = mpsc::channel();
+        self.order(Order::Hold { running, release }).unwrap();
+        (held, is_running)
+    }
+}
+
+fn seek_to(position_ms: u64) -> Order {
+    Order::Seek {
+        position_ms,
+        instance: None,
+    }
+}
+
+fn finish_within(
+    completion: &mut Completion,
+    limit: Duration,
+) -> Option<Option<Result<(), Error>>> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async { tokio::time::timeout(limit, completion.finished()).await })
+        .ok()
+}
+
+/// `None` if the owner thread ended first.
+fn finish(completion: &mut Completion) -> Option<Result<(), Error>> {
+    finish_within(completion, HANG).expect("no answer")
+}
+
 /// Whether a wait ends at once. This uses up any earlier wake-up.
 fn woken(changes: &mut Changes) -> bool {
     tokio::runtime::Builder::new_current_thread()
@@ -672,6 +778,39 @@ fn stop_and_drop_leave_no_child() {
     player.play(rig.track(480_000)).unwrap();
     speaker.expect(0..1);
     drop(player);
+    rig.assert_no_children();
+}
+
+#[test]
+fn repeated_resumes_do_not_postpone_a_stall_failure() {
+    let rig = Rig::new();
+    let player = rig.player(Timing {
+        decoder_stall: Duration::from_secs(3),
+        ..EAGER
+    });
+    rig.mode("decoder", "stall");
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(480_000)).unwrap();
+    speaker.expect(0..PARTIAL);
+    let deadline = Instant::now() + HANG;
+    let mut resumes = 0;
+    while player.resume().is_ok() {
+        resumes += 1;
+        let state = describe(&player);
+        assert!(Instant::now() < deadline, "postponed: {state}");
+        // The stall is only noticed while the output takes silence. That comes
+        // without end, so read a limited part of it each time.
+        for _ in 0..16 {
+            speaker.receive();
+            speaker.start = speaker.bytes.len();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(resumes > 1);
+    let status = player.status();
+    assert_eq!(status.state, State::Failed);
+    assert_eq!(status.error, Some(Error::DecoderFailed.category()));
+    assert_eq!(status.clock_breaks, 0);
     rig.assert_no_children();
 }
 
@@ -1771,6 +1910,287 @@ fn a_watcher_is_woken_for_changes_but_not_for_the_position() {
     assert_eq!(player.status().seeks, 3);
     player.play(rig.track(1_000)).unwrap();
     assert_eq!(player.status().seeks, 3);
+}
+
+#[test]
+fn a_late_answer_still_arrives_and_nothing_else_waits_for_it() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(480_000)).unwrap();
+    speaker.expect(0..5_000);
+    let held = player.hold();
+    let mut pause = player.order(Order::Pause).unwrap();
+    // Nobody waits for this one, but it runs all the same.
+    drop(player.order(seek_to(2_000)).unwrap());
+    // Given up on once, as after a time limit, and then waited for again.
+    assert_eq!(finish_within(&mut pause, Duration::from_millis(50)), None);
+    // The status can be read and commands handed over meanwhile.
+    assert_eq!(player.status().state, State::Playing);
+    let mut seek = player.order(seek_to(3_000)).unwrap();
+    drop(held);
+    assert_eq!(finish(&mut seek), Some(Ok(())));
+    let status = player.status();
+    assert_eq!((status.state, status.seeks), (State::Paused, 2));
+    assert_eq!(status.rendered_position_ms, 3_000);
+    // The answer to the earlier one was not lost.
+    assert_eq!(finish(&mut pause), Some(Ok(())));
+    player.stop().unwrap();
+    rig.assert_no_children();
+}
+
+#[test]
+fn a_refused_command_never_runs() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(480_000)).unwrap();
+    speaker.expect(0..5_000);
+    let held = player.hold();
+    let mut last = None;
+    for _ in 0..4 {
+        last = Some(player.order(seek_to(2_000)).unwrap());
+    }
+    assert_eq!(player.order(seek_to(9_000)).err(), Some(Refusal::Full));
+    assert_eq!(player.order(Order::Pause).err(), Some(Refusal::Full));
+    drop(held);
+    assert_eq!(finish(&mut last.unwrap()), Some(Ok(())));
+    let status = player.status();
+    assert_eq!((status.state, status.seeks), (State::Playing, 4));
+    // With the queue full again, two stops are still taken, and run once.
+    let held = player.hold();
+    for _ in 0..4 {
+        player.order(Order::Pause).unwrap();
+    }
+    let mut stops = [Order::Stop, Order::Stop].map(|stop| player.order(stop).unwrap());
+    drop(held);
+    for stop in &mut stops {
+        assert_eq!(finish(stop), Some(Ok(())));
+    }
+    assert_eq!(player.status().state, State::Stopped);
+    rig.assert_no_children();
+}
+
+/// The owner thread ends in three ways, and no wait outlives it.
+#[test]
+fn the_end_of_the_owner_ends_every_wait() {
+    for way in ["panic", "broken lock", "drop"] {
+        let rig = Rig::new();
+        let player = rig.player(STEADY);
+        let mut speaker = Speaker::open(&rig);
+        player.play(rig.track(480_000)).unwrap();
+        speaker.expect(0..5_000);
+        let held = player.hold();
+        if way == "panic" {
+            player.order(Order::Panic).unwrap();
+        }
+        let mut waiting = [Order::Pause, Order::Stop].map(|order| player.order(order).unwrap());
+        if way == "drop" {
+            let ending = std::thread::spawn(move || drop(player));
+            // Even before the owner is free again.
+            for completion in &mut waiting {
+                assert_eq!(finish(completion), None);
+            }
+            drop(held);
+            ending.join().unwrap();
+        } else {
+            if way == "broken lock" {
+                player.poison_handover();
+                let refused = player.order(Order::Pause).err();
+                assert_eq!(refused, Some(Refusal::Unavailable));
+            }
+            drop(held);
+            for completion in &mut waiting {
+                assert_eq!(finish(completion), None, "{way}");
+            }
+            let status = player.status();
+            assert_eq!(status.state, State::Failed, "{way}");
+            assert_eq!(status.error, Some("internal"), "{way}");
+            let refused = player.order(Order::Stop).err();
+            assert_eq!(refused, Some(Refusal::Unavailable), "{way}");
+        }
+        rig.assert_no_children();
+    }
+}
+
+/// Noticed as one, they leave everything as it was except for the count.
+#[test]
+fn each_real_pause_and_resume_is_counted() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    let mut changes = player.changes();
+    player.play(rig.track(480_000)).unwrap();
+    speaker.expect(0..5_000);
+    assert!(woken(&mut changes));
+    player.resume().unwrap();
+    assert!(!woken(&mut changes));
+    assert_eq!(player.status().clock_breaks, 0);
+    player.pause().unwrap();
+    player.pause().unwrap();
+    player.resume().unwrap();
+    player.resume().unwrap();
+    assert!(woken(&mut changes));
+    assert!(!woken(&mut changes));
+    let status = player.status();
+    assert_eq!((status.state, status.clock_breaks), (State::Playing, 2));
+    player.stop().unwrap();
+    assert_eq!(player.pause(), Err(Error::NotActive));
+    assert_eq!(player.status().clock_breaks, 2);
+}
+
+/// Moves the owner's clock forward, but only as far as the position is compared
+/// with it. Leaked, because the owner may look at it after the test.
+struct Clock(&'static AtomicU64);
+
+impl Clock {
+    fn new() -> Self {
+        Self(Box::leak(Box::new(AtomicU64::new(0))))
+    }
+
+    /// A limit far beyond what a slow machine adds to the seconds made up here.
+    fn timing(&self) -> Timing {
+        Timing {
+            clock_break: Duration::from_secs(100),
+            clock_ahead: Some(self.0),
+            ..STEADY
+        }
+    }
+
+    fn forward(&self, seconds: u64) {
+        self.0.fetch_add(seconds, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_late_beginning_counts_from_the_last_seek_or_resume() {
+    let rig = Rig::new();
+    for (case, start, expected) in [
+        ("play", 0, 1),
+        ("seek", 480, 0),
+        // Only the pause and the resume themselves.
+        ("resume", 0, 2),
+    ] {
+        let clock = Clock::new();
+        let player = rig.player(clock.timing());
+        let mut speaker = Speaker::open(&rig);
+        let mut changes = player.changes();
+        // The track is accepted, but nothing of it can be rendered yet.
+        let held = player.hold_after(Order::Play(rig.track(PARTIAL)));
+        assert!(woken(&mut changes));
+        clock.forward(200);
+        // Nothing is said until there is content.
+        assert!(!woken(&mut changes));
+        assert_eq!(player.status().clock_breaks, 0);
+        match case {
+            "seek" => drop(player.order(seek_to(10)).unwrap()),
+            "resume" => {
+                drop(player.order(Order::Pause).unwrap());
+                drop(player.order(Order::Resume).unwrap());
+            }
+            _ => {}
+        }
+        drop(held);
+        if expected > 0 {
+            watch_until(&player, &mut changes, |status| {
+                status.clock_breaks == expected
+            });
+        }
+        let heard = speaker.until(&player, State::Stopped);
+        assert_heard(&heard, start..PARTIAL, case);
+        assert_eq!(player.status().clock_breaks, expected, "{case}");
+        rig.assert_no_children();
+    }
+}
+
+/// Neither wait is long enough by itself.
+#[test]
+fn output_waits_add_up() {
+    const MORE: u64 = BEYOND_BUFFERS as u64;
+    let rig = Rig::new();
+    let clock = Clock::new();
+    let player = rig.player(clock.timing());
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(480_000)).unwrap();
+    speaker.expect(0..5_000);
+    clock.forward(60);
+    // So much is heard that some of it was rendered after the wait.
+    speaker.expect(5_000..5_000 + MORE);
+    assert_eq!(player.status().clock_breaks, 0);
+    clock.forward(60);
+    speaker.expect(5_000 + MORE..5_000 + 2 * MORE);
+    assert_eq!(player.status().clock_breaks, 1);
+    let heard = speaker.until(&player, State::Stopped);
+    assert_heard(&heard, 5_000 + 2 * MORE..480_000, "rest");
+    assert_eq!(player.status().clock_breaks, 1);
+    rig.assert_no_children();
+}
+
+/// The wait belongs to the file before, whose position no longer matters. Once
+/// on made-up time, and once for real: two seconds more than the limit, with
+/// three seconds to spare for a slow machine.
+#[test]
+fn a_wait_between_files_is_not_counted() {
+    let rig = Rig::new();
+    for real in [false, true] {
+        let clock = Clock::new();
+        let mut timing = clock.timing();
+        if real {
+            timing.clock_break = Duration::from_secs(3);
+        }
+        let stuck = Stuck::new(&rig);
+        let opener = Arc::clone(&stuck.opener);
+        let player = Player::start_with(rig.config("default"), opener, timing).unwrap();
+        let mut speaker = Speaker::open(&rig);
+        let mut album = rig.album(&[Some(5_000), Some(6_000)]);
+        rig.spoil(&mut album, 1, "stuck");
+        player.play_folder(album).unwrap();
+        speaker.expect(0..5_000);
+        Stuck::wait("not opened", || stuck.entered.load(Ordering::Relaxed) == 1);
+        if real {
+            std::thread::sleep(Duration::from_secs(5));
+        } else {
+            clock.forward(200);
+        }
+        stuck.release();
+        let heard = speaker.until(&player, State::Stopped);
+        assert_heard(&heard, 0..6_000, "second");
+        assert_eq!(player.status().clock_breaks, 0, "real: {real}");
+        rig.assert_no_children();
+    }
+}
+
+/// On the real clock. A slow machine only makes these waits longer, and could
+/// at worst add another count.
+#[test]
+fn real_waits_for_the_decoder_and_the_output_count() {
+    // Less than the limit, so running ahead never counts, but more than the
+    // pipes and `cat` hold.
+    const LENGTH: u64 = 90_000;
+    let rig = Rig::new();
+    let player = rig.player(Timing {
+        clock_break: Duration::from_secs(2),
+        ..STEADY
+    });
+    // The first audio takes at least four seconds.
+    rig.mode("decoder", "late-start");
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(PARTIAL)).unwrap();
+    let heard = speaker.until(&player, State::Stopped);
+    assert_heard(&heard, 0..PARTIAL, "decoder");
+    let decoder = player.status().clock_breaks;
+    assert!(decoder >= 1);
+    rig.assert_no_children();
+    drop(speaker);
+
+    rig.mode("decoder", "normal");
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(LENGTH)).unwrap();
+    std::thread::sleep(Duration::from_secs(6));
+    let heard = speaker.until(&player, State::Stopped);
+    assert_heard(&heard, 0..LENGTH, "output");
+    assert!(player.status().clock_breaks > decoder);
+    rig.assert_no_children();
 }
 
 /// Only wake-ups are followed, so a lost one would end this at `HANG`.
