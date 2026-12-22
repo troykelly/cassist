@@ -31,7 +31,10 @@ use std::{
     os::{fd::OwnedFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
     pin::pin,
-    sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        mpsc, Arc, Mutex, MutexGuard, PoisonError,
+    },
     time::Duration,
 };
 use tokio::{
@@ -46,6 +49,8 @@ mod tests;
 const ADDRESS_MISSING: &str = "lan_address_missing";
 const PORT_IN_USE: &str = "lan_port_in_use";
 const LISTENER_FAILED: &str = "lan_listener_failed";
+/// Also a note in the list of pairings.
+const ADDRESS_CHANGED: &str = "address_changed";
 const NOT_PROTECTED: &str = "lan_process_not_protected";
 const SERVICE_ENDED: &str = "lan_service_ended";
 const STORAGE_SLOW: &str = "lan_storage_slow";
@@ -189,6 +194,9 @@ pub(super) struct Lan {
     /// The grant of the code that was issued last, however often the service
     /// starts.
     latest_code: Mutex<Option<GrantId>>,
+    /// Pairings up to this number may look for an earlier address, or 0. Known
+    /// only to the start that changed it, so it is kept until the player ends.
+    moved_with: Arc<AtomicU32>,
     /// Locked only for steps that never wait for the disk.
     phase: Mutex<Phase>,
 }
@@ -209,6 +217,17 @@ struct Running {
 }
 
 impl Running {
+    /// Why the service cannot be used, until it has started again.
+    fn trouble(&self) -> Option<&'static str> {
+        if self.service.is_terminated() {
+            Some(SERVICE_ENDED)
+        } else if !self.service.certificate_fits() {
+            Some(CLOCK_WRONG)
+        } else {
+            None
+        }
+    }
+
     /// Blocks for a few seconds at most, unless the service itself hangs.
     fn shut_down(self, log: &Log) {
         let Some(service) = Arc::into_inner(self.service) else {
@@ -316,6 +335,7 @@ impl Lan {
             system,
             log,
             latest_code: Mutex::default(),
+            moved_with: Arc::default(),
             phase: Mutex::new(Phase::Starting),
         }
     }
@@ -327,10 +347,7 @@ impl Lan {
         loop {
             let begun = Instant::now();
             let category = match self.start(&player).await {
-                Ok(running) => {
-                    self.watch(running).await;
-                    SERVICE_ENDED
-                }
+                Ok(running) => self.watch(running).await,
                 Err(category) => category,
             };
             self.fail(category);
@@ -386,15 +403,29 @@ impl Lan {
             given.recv().map_err(|_| gone())?
         };
         let (state, owner, system) = (self.state.clone(), self.owner, self.system);
-        let log = self.log.clone();
+        let (log, moved_with) = (self.log.clone(), Arc::clone(&self.moved_with));
         // The thread can stay behind if the disk hangs.
         let player = Arc::clone(player);
         let mut started = pin!(on_a_thread(move || {
             (system.protect)().map_err(|_| NOT_PROTECTED)?;
-            // systemd can listen on an address that this computer lacks.
-            if passed && is_ours(address.ip()) == Some(false) {
+            // Before the store saves the address. It may be mistyped, or systemd
+            // can listen on one that this computer lacks.
+            if is_ours(address.ip()) == Some(false) {
                 return Err(ADDRESS_MISSING);
             }
+            // Nor may a start that finds the port in use change what is stored.
+            // The port is taken for good only once the disk has answered.
+            if !passed {
+                let free = TcpListener::bind(address).map(drop);
+                free.map_err(|error| start_category(&error.into()))?;
+            }
+            let listener = |moved: Option<u32>| {
+                if let Some(number) = moved {
+                    moved_with.store(number, Ordering::Relaxed);
+                    log.say(ADDRESS_CHANGED);
+                }
+                listener()
+            };
             open(&state, owner, address, system.now, &player, listener, &log)
         }));
         let mut patience = pin!(sleep(self.timing.patience));
@@ -421,18 +452,23 @@ impl Lan {
         }
     }
 
-    /// Returns once the service has ended by itself, and is shut down.
-    async fn watch(&self, running: Running) {
+    /// Returns why the service has to start again, once it is shut down.
+    async fn watch(&self, running: Running) -> &'static str {
         let service = Arc::clone(&running.service);
         *self.lock() = Phase::Running(running);
-        service.terminated().await;
+        let category = tokio::select! {
+            () = service.terminated() => SERVICE_ENDED,
+            // The clock was changed after the certificate was made.
+            () = service.certificate_unfit() => CLOCK_WRONG,
+        };
         drop(service);
-        let phase = std::mem::replace(&mut *self.lock(), Phase::Failed(SERVICE_ENDED));
+        let phase = std::mem::replace(&mut *self.lock(), Phase::Failed(category));
         if let Phase::Running(running) = phase {
-            self.log.say(SERVICE_ENDED);
+            self.log.say(category);
             let log = self.log.clone();
             let _ = on_a_thread(move || running.shut_down(&log)).await;
         }
+        category
     }
 
     /// Shows a failure, and logs it unless it is the same as before.
@@ -497,10 +533,10 @@ impl Lan {
         let (state, reason) = match &*self.lock() {
             Phase::Starting => ("starting", None),
             Phase::Failed(category) => ("failed", Some((*category).to_owned())),
-            Phase::Running(running) if running.service.is_terminated() => {
-                ("failed", Some(SERVICE_ENDED.to_owned()))
-            }
-            Phase::Running(_) => ("running", None),
+            Phase::Running(running) => match running.trouble() {
+                Some(category) => ("failed", Some(category.to_owned())),
+                None => ("running", None),
+            },
             Phase::Stopped => return None,
         };
         Some(LanReport {
@@ -519,10 +555,10 @@ impl Lan {
             Phase::Starting => Err("lan_starting".into()),
             Phase::Failed(category) => Err(Refusal::failed(category)),
             Phase::Stopped => Err("shutting_down".into()),
-            Phase::Running(running) if running.service.is_terminated() => {
-                Err(Refusal::failed(SERVICE_ENDED))
-            }
-            Phase::Running(running) => work(running),
+            Phase::Running(running) => match running.trouble() {
+                Some(category) => Err(Refusal::failed(category)),
+                None => work(running),
+            },
         }
     }
 
@@ -594,8 +630,13 @@ impl Lan {
         respond(self.with_service(|running| {
             let controllers = running.service.paired_controllers().map_err(refusal)?;
             let health = running.service.pairing_health().map_err(refusal)?;
+            let mut health = health_names(&health, controllers.len(), stuck);
+            let moved_with = self.moved_with.load(Ordering::Relaxed);
+            if controllers.iter().any(|entry| entry.number <= moved_with) {
+                health.push(ADDRESS_CHANGED.to_owned());
+            }
             Ok(LanAnswer::Paired {
-                health: health_names(&health, controllers.len(), stuck),
+                health,
                 pairings: controllers
                     .iter()
                     .map(|controller| PairingEntry {
@@ -750,7 +791,7 @@ fn open(
     address: SocketAddr,
     now: fn() -> Option<u64>,
     player: &PlayerLink,
-    listener: impl FnOnce() -> io::Result<TcpListener>,
+    listener: impl FnOnce(Option<u32>) -> io::Result<TcpListener>,
     log: &Log,
 ) -> Result<Running, &'static str> {
     let folder = Folder::open(state, owner).map_err(identity::Error::category)?;

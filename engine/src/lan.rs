@@ -1404,6 +1404,8 @@ mod durable {
     /// not report whether that was saved.
     pub struct PairingStore {
         instance: [u8; 16],
+        /// See `moved_with`.
+        moved_with: Option<u32>,
         disk: Mutex<Box<dyn Disk>>,
     }
 
@@ -1411,6 +1413,10 @@ mod durable {
         /// Restores the controllers stored in `dir`, a private directory. The
         /// content is saved once before this returns, as only that proves that
         /// it is durable.
+        ///
+        /// They belong to `pin`: with another one this fails. Another `origin`
+        /// is taken over with that first save, so a crash leaves the old or the
+        /// new one. No client learns the new one from this.
         pub fn open(
             dir: OwnedFd,
             origin: &str,
@@ -1439,8 +1445,17 @@ mod durable {
                 records: Vec::new(),
                 wall_high_water: 0,
                 next_number: 1,
+                moved: false,
             };
             LanAuthority::start_persistent(now, store, empty)
+        }
+
+        /// If this start changed the stored origin while there were controllers:
+        /// the highest number given out by then. The clients of those up to it
+        /// may look for another origin. This is a hint, not a record: no later
+        /// start repeats it, not even if this one fails after its first save.
+        pub fn moved_with(&self) -> Option<u32> {
+            self.moved_with
         }
 
         /// Random per start, so clients can tell a restart.
@@ -1963,6 +1978,8 @@ mod durable {
             authority.saved_wall = now.unix_seconds;
             let store = PairingStore {
                 instance,
+                moved_with: (loaded.moved && !authority.controllers.is_empty())
+                    .then(|| authority.last_pairing_number()),
                 disk: Mutex::new(disk),
             };
             Ok((authority, store))

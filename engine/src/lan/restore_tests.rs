@@ -108,6 +108,7 @@ impl Fake {
                 records: content.records.clone(),
                 wall_high_water: content.wall,
                 next_number: content.next_number.max(1),
+                moved: false,
             }
         };
         let now = ClockSample {

@@ -150,8 +150,8 @@ then, or is behind now. A pairing that has ended leaves the list.
 If the player says that the clock is wrong although it is right, the clock was far ahead
 before, and the saved pairings hold that time. This does not end by itself while the
 player runs, and a short stop does not help. Begin a new list of pairings, as described
-below for a new address. Pairings made after such a clock was corrected can also end
-earlier than the list says, by up to 23 days.
+below. Pairings made after such a clock was corrected can also end earlier than the list
+says, by up to 23 days.
 
 A pairing keeps its ID, and no other pairing gets it while the saved pairings exist.
 IDs start again after the state folder is emptied or an older copy of it is restored.
@@ -212,23 +212,35 @@ There is no free place for another device: 32 are paired.
 Remove one first. To see them, run: cassist-engine player paired
 ```
 
-Keep this computer's address the same, for example with a reservation in your router. The
-saved pairings belong to one address, port and key. With another address or port, network
-control does not start, even if no device was ever paired. There are two ways out:
+Keep this computer's address the same, for example with a reservation in your router. If
+it changes, start the player with the new one. All pairings stay valid, because they
+belong to the player's key and not to its address. But no device follows by itself.
+Enter the new address on each one that lets you change it, and pair the others again. In
+Home Assistant, that is **Reconfigure** with a new code. Each new code makes another
+pairing, so remove the old one with `unpair` afterwards.
 
-1. Give this computer its old address again, and start the player with it. All pairings
-   work again. If the player still runs with the old address, it turns network control on
-   by itself.
-2. Only if you cannot do that, begin a new list of pairings. Stop the player, rename the
-   folder `pairings` in its state folder, start the player with the new address, and pair
-   every device again. IDs start at 1 again. With the state folder from the example above:
+After an address change, `paired` shows a note about it until the player stops. No later
+start repeats it, and it can be missing if a start was interrupted or failed.
 
-   ```sh
-   mv -T "$HOME/cassist-state/pairings" "$HOME/cassist-state/pairings-old"
-   ```
+Never run two players with copies of the same state folder. They have the same key, so a
+device cannot tell them apart, and a device that you remove from one stays paired with the
+other.
 
-   If `pairings-old` already exists, use another unused name. Change nothing else in the
-   state folder. Its folder `identity` holds the player's key.
+Some messages ask you to begin a new list of pairings. Every device must then be paired
+again, and IDs start at 1 again. Stop the player, rename the folder `pairings` in its state
+folder, and start the player. With the state folder from the example above:
+
+```sh
+mv -T "$HOME/cassist-state/pairings" "$HOME/cassist-state/pairings-old"
+```
+
+If `pairings-old` already exists, use another unused name. Change nothing else in the
+state folder. Its folder `identity` holds the player's key.
+
+An older version of the player, for example after a rollback, accepts the pairings only
+at the address that was saved last. At any other one, its network control does not
+start, and it says `pairing_store_other_identity` or that the pairings belong to another
+address.
 
 Network control never holds up the music. If it fails, the player plays on, says why in
 `status` and in its log, and tries again by itself if waiting can help. With network

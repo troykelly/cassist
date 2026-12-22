@@ -256,6 +256,8 @@ impl State {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let refresh = self.maintain_locked(&mut authority, output_alarm, ClockSample::now());
         drop(authority);
+        #[cfg(target_os = "linux")]
+        pairing::check_certificate(self);
         // Also frees what a stored revocation has removed since the last time.
         self.app.identifiers().sweep();
         refresh
