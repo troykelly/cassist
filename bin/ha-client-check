@@ -192,7 +192,9 @@ SUITES = (
 )
 # Run further down, each in its own way.
 SEPARATE = {"test_core_manager.py", "test_plugin_setup.py"}
-found = {path.name for path in Path("custom_components/cassist/tests").rglob("test*.py")}
+tests = Path("custom_components/cassist/tests")
+# With their folders: a file in a folder, or named *_test.py, would never run.
+found = {path.relative_to(tests).as_posix() for name in ("test*.py", "*_test.py") for path in tests.rglob(name)}
 if found != SEPARATE | {pattern for pattern, _ in SUITES}:
     raise SystemExit("each HA test file must be listed here with its minimum count")
 for pattern, minimum in SUITES:
