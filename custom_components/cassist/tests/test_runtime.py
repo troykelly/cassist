@@ -509,6 +509,8 @@ class ConnectionTest(RuntimeCase):
             with self.subTest(problem=problem):
                 player = await self.failed_unload()
                 forever = asyncio.Event()
+                # Also if this test fails: Core waits minutes for an open task.
+                self.addCleanup(forever.set)
 
                 async def broken(problem=problem, forever=forever):
                     if problem == "fails":
