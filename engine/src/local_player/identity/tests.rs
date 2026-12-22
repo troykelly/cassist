@@ -1,0 +1,704 @@
+// SPDX-License-Identifier: Apache-2.0
+use super::super::{protocol::current_user, Scratch};
+use super::*;
+use crate::lan_service::{LocalService, RevocationSave};
+use fault::Fault;
+use nix::unistd::mkfifo;
+use std::{
+    fs::{self, Permissions},
+    os::unix::fs::{symlink, MetadataExt, PermissionsExt},
+    sync::Barrier,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use x509_parser::{extensions::GeneralName, x509::X509Version};
+
+/// Makes one chosen system call of this thread fail, or be the last one.
+pub(super) mod fault {
+    use super::super::Step;
+    use nix::errno::Errno;
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, Debug)]
+    pub(in super::super) enum Fault {
+        /// The call has no effect and fails.
+        Fail(Errno),
+        /// The call takes effect, but reports a failure.
+        FailAfter(Errno),
+        /// A signal arrives first.
+        Interrupt,
+        /// The process ends just before the call: nothing later has an effect.
+        DieBefore,
+        /// The process ends just after the call.
+        DieAfter,
+    }
+
+    #[derive(Default)]
+    struct State {
+        plan: Option<(usize, Fault)>,
+        dead: bool,
+        trace: Vec<Step>,
+    }
+
+    thread_local! {
+        static STATE: RefCell<State> = RefCell::default();
+    }
+
+    pub(in super::super) fn start(plan: Option<(usize, Fault)>) {
+        STATE.set(State {
+            plan,
+            ..State::default()
+        });
+    }
+
+    /// Ends the fault, and returns every call tried since `start`.
+    pub(in super::super) fn finish() -> Vec<Step> {
+        STATE.take().trace
+    }
+
+    pub(in super::super) fn run<T>(
+        step: Step,
+        call: &mut impl FnMut() -> nix::Result<T>,
+    ) -> nix::Result<T> {
+        let fault = STATE.with_borrow_mut(|state| {
+            let index = state.trace.len();
+            state.trace.push(step);
+            if state.dead {
+                return Some(Fault::DieBefore);
+            }
+            let fault = state.plan.filter(|(at, _)| *at == index);
+            let fault = fault.map(|(_, fault)| fault);
+            state.dead = matches!(fault, Some(Fault::DieBefore | Fault::DieAfter));
+            fault
+        });
+        match fault {
+            None => call(),
+            Some(Fault::Fail(error)) => Err(error),
+            Some(Fault::Interrupt) => Err(Errno::EINTR),
+            Some(Fault::DieBefore) => Err(Errno::EIO),
+            Some(Fault::FailAfter(error)) => {
+                let _ = call();
+                Err(error)
+            }
+            Some(Fault::DieAfter) => {
+                let _ = call();
+                Err(Errno::EIO)
+            }
+        }
+    }
+}
+
+const ADDRESS: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+/// 1 July 2026.
+const NOW: i64 = 1_782_864_000;
+
+/// A synthetic state directory.
+struct Synthetic {
+    root: Scratch,
+}
+
+impl Synthetic {
+    fn new() -> Self {
+        let state = Self {
+            root: Scratch::new(),
+        };
+        fs::create_dir(state.path("")).unwrap();
+        state.mode("", 0o700);
+        state
+    }
+
+    /// Already holds a key and certificate, and an empty pairing folder.
+    fn seeded() -> Self {
+        let state = Self::new();
+        state.start(NOW).unwrap();
+        state
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.0.join("state").join(name)
+    }
+
+    fn mode(&self, name: &str, mode: u32) {
+        fs::set_permissions(self.path(name), Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn open(&self) -> Result<Folder, Error> {
+        Folder::open(&self.path(""), current_user().unwrap())
+    }
+
+    /// What a player does at its start.
+    fn start_at(&self, address: IpAddr, now: i64) -> Result<Identity, Error> {
+        let folder = self.open()?;
+        let identity = folder.load(address, now.try_into().unwrap())?;
+        folder.pairings()?;
+        Ok(identity)
+    }
+
+    fn start(&self, now: i64) -> Result<Identity, Error> {
+        self.start_at(ADDRESS, now)
+    }
+
+    fn key(&self) -> Option<Vec<u8>> {
+        fs::read(self.path("identity/key.der")).ok()
+    }
+
+    fn certificate(&self) -> Vec<u8> {
+        fs::read(self.path("identity/certificate.der")).unwrap()
+    }
+
+    /// As the pairing store leaves it, readable or not.
+    fn pair(&self) {
+        fs::write(self.path("pairings/controllers.json"), "synthetic").unwrap();
+    }
+
+    fn fails(&self, error: Error) {
+        assert_eq!(self.start(NOW).unwrap_err(), error);
+    }
+}
+
+fn validity(leaf: &[u8]) -> (i64, i64) {
+    let (_, certificate) = parse_x509_certificate(leaf).unwrap();
+    let validity = certificate.validity();
+    (
+        validity.not_before.timestamp(),
+        validity.not_after.timestamp(),
+    )
+}
+
+#[test]
+fn makes_one_private_key_and_certificate_and_keeps_them() {
+    let state = Synthetic::new();
+    let first = state.start(NOW).unwrap();
+    assert_eq!(first.not_renewed, None);
+    assert!(first.created);
+    assert_eq!(validity(&first.leaf), (NOW - BACKDATED, NOW + LIFETIME));
+    for (name, mode) in [
+        ("identity", 0o700),
+        ("pairings", 0o700),
+        ("identity/key.der", 0o600),
+        ("identity/certificate.der", 0o600),
+    ] {
+        let found = fs::symlink_metadata(state.path(name)).unwrap();
+        assert_eq!(found.mode() & 0o7777, mode, "{name}");
+    }
+    assert_eq!(fs::read_dir(state.path("identity")).unwrap().count(), 2);
+    assert_eq!(state.key().unwrap(), first.key().secret_der());
+    assert_eq!(state.certificate(), first.leaf.to_vec());
+
+    state.pair();
+    let second = state.start(NOW + DAY).unwrap();
+    assert!(!second.created);
+    assert_eq!(second.leaf, first.leaf);
+    assert_eq!(second.key(), first.key());
+}
+
+#[test]
+fn a_new_key_is_reported_again_if_its_first_start_failed() {
+    let steps = steps();
+    let written = steps.iter().rposition(|&s| s == Step::WriteTemporary);
+    let state = Synthetic::new();
+    // The key is there, but the disk is full for the certificate.
+    fault::start(Some((written.unwrap(), Fault::Fail(Errno::ENOSPC))));
+    let failed = state.start(NOW);
+    fault::finish();
+    assert_eq!(failed.unwrap_err(), Error::NoSpace);
+    let key = state.key().unwrap();
+    let second = state.start(NOW).unwrap();
+    assert!(second.created);
+    assert_eq!(second.key().secret_der(), key);
+    assert!(!state.start(NOW).unwrap().created);
+
+    // Pairings show that the key was in use.
+    state.pair();
+    fs::remove_file(state.path("identity/certificate.der")).unwrap();
+    assert!(!state.start(NOW).unwrap().created);
+}
+
+#[test]
+fn every_player_makes_its_own_key() {
+    let [first, second] = [(); 2].map(|()| Synthetic::new().start(NOW).unwrap());
+    assert_ne!(first.key(), second.key());
+}
+
+#[test]
+fn a_missing_key_is_never_replaced_if_there_was_one() {
+    // Anything the pairing store may have left counts, also a temporary file.
+    for left in ["controllers.json", "controllers.json.tmp", "unknown"] {
+        let state = Synthetic::seeded();
+        fs::write(state.path("pairings").join(left), "").unwrap();
+        fs::remove_dir_all(state.path("identity")).unwrap();
+        for _ in 0..2 {
+            state.fails(Error::KeyMissing);
+            assert_eq!(state.key(), None);
+        }
+    }
+    let state = Synthetic::seeded();
+    fs::remove_file(state.path("identity/key.der")).unwrap();
+    state.fails(Error::KeyMissing);
+    assert_eq!(state.key(), None);
+}
+
+#[test]
+fn a_pairing_folder_that_cannot_be_checked_leads_to_no_key() {
+    let state = Synthetic::seeded();
+    fs::remove_dir_all(state.path("identity")).unwrap();
+    state.mode("pairings", 0o750);
+    state.fails(Error::UnsafeDirectory);
+    assert_eq!(state.key(), None);
+}
+
+#[test]
+fn a_damaged_key_is_never_replaced() {
+    let good = Synthetic::seeded().key().unwrap();
+    let mut damaged = vec![Vec::new(), vec![0; good.len()], vec![0; MAX_FILE + 9]];
+    damaged.push(good[..good.len() - 1].to_vec());
+    damaged.push([&good[..], &[0]].concat());
+    // The private and the public half no longer belong together.
+    for at in [40, good.len() - 1] {
+        let mut key = good.clone();
+        key[at] ^= 1;
+        damaged.push(key);
+    }
+    for key in damaged {
+        let state = Synthetic::seeded();
+        fs::write(state.path("identity/key.der"), &key).unwrap();
+        state.fails(Error::KeyDamaged);
+        assert_eq!(state.key().unwrap(), key);
+    }
+}
+
+#[test]
+fn renews_the_certificate_from_the_same_key() {
+    let state = Synthetic::seeded();
+    let first = state.start(NOW).unwrap();
+    let last = NOW + LIFETIME - RENEW_BEFORE;
+    assert_eq!(state.start(last).unwrap().leaf, first.leaf);
+    // Shortly before the end, after it, and once the clock was corrected.
+    let mut earlier = first.leaf.clone();
+    for now in [last + 1, NOW + 2 * LIFETIME, NOW] {
+        let renewed = state.start(now).unwrap();
+        assert_ne!(renewed.leaf, earlier);
+        assert_eq!(renewed.key(), first.key());
+        assert_eq!(validity(&renewed.leaf), (now - BACKDATED, now + LIFETIME));
+        assert_eq!(state.certificate(), renewed.leaf.to_vec());
+        earlier = renewed.leaf;
+    }
+}
+
+#[test]
+fn replaces_a_certificate_that_does_not_fit() {
+    let foreign = Synthetic::seeded().certificate();
+    let state = Synthetic::seeded();
+    let mut forged = state.certificate();
+    *forged.last_mut().unwrap() ^= 1;
+    for der in [vec![], foreign, forged, vec![0x30; MAX_FILE + 9]] {
+        let key = state.key();
+        fs::write(state.path("identity/certificate.der"), &der).unwrap();
+        let identity = state.start(NOW).unwrap();
+        assert_ne!(identity.leaf.to_vec(), der);
+        assert_eq!(state.key(), key);
+    }
+    fs::remove_file(state.path("identity/certificate.der")).unwrap();
+    state.start(NOW).unwrap();
+}
+
+#[test]
+fn the_certificate_names_only_the_address() {
+    let state = Synthetic::seeded();
+    let key = state.key();
+    let addresses =
+        ["192.168.1.20", "192.168.1.21", "fd00::1"].map(|ip| ip.parse::<IpAddr>().unwrap());
+    for address in addresses {
+        let identity = state.start_at(address, NOW).unwrap();
+        let end = webpki::EndEntityCert::try_from(&identity.leaf).unwrap();
+        for other in addresses {
+            let named = end.verify_is_valid_for_subject_name(&ServerName::from(other));
+            assert_eq!(named.is_ok(), other == address);
+        }
+        assert_eq!(state.key(), key);
+    }
+}
+
+#[test]
+fn the_certificate_only_serves_tls_and_is_no_authority() {
+    let state = Synthetic::seeded();
+    let mut serials = Vec::new();
+    for _ in 0..2 {
+        let leaf = state.start(NOW).unwrap().leaf;
+        let (_, certificate) = parse_x509_certificate(&leaf).unwrap();
+        assert_eq!(certificate.version(), X509Version::V3);
+        assert_eq!(validity(&leaf), (NOW - BACKDATED, NOW + LIFETIME));
+        // Only the address and the two uses.
+        assert_eq!(certificate.extensions().len(), 3);
+        let names = certificate.subject_alternative_name().unwrap().unwrap();
+        assert_eq!(
+            names.value.general_names,
+            [GeneralName::IPAddress(&[127, 0, 0, 1])]
+        );
+        // The first bit: digital signatures.
+        assert_eq!(certificate.key_usage().unwrap().unwrap().value.flags, 1);
+        let uses = certificate.extended_key_usage().unwrap().unwrap().value;
+        assert!(uses.server_auth && !uses.any && !uses.client_auth && uses.other.is_empty());
+        assert!(certificate.basic_constraints().unwrap().is_none());
+        assert_eq!(certificate.subject().to_string(), "CN=Cassist player");
+        let serial = certificate.raw_serial();
+        assert_eq!(serial.len(), 16);
+        assert!((0x40..0x80).contains(&serial[0]));
+        serials.push(serial.to_vec());
+        fs::remove_file(state.path("identity/certificate.der")).unwrap();
+    }
+    assert_ne!(serials[0], serials[1]);
+}
+
+#[test]
+fn makes_nothing_with_a_clock_that_was_never_set() {
+    let state = Synthetic::new();
+    for now in [0, EARLIEST_CLOCK - 1] {
+        state.start(now).map(drop).unwrap_err();
+        assert_eq!(state.key(), None);
+    }
+    state.start(EARLIEST_CLOCK).unwrap();
+    assert_eq!(state.start(0).unwrap_err(), Error::Clock);
+    let far = state.open().unwrap().load(ADDRESS, u64::MAX);
+    assert_eq!(far.unwrap_err(), Error::Clock);
+}
+
+#[test]
+fn refuses_folders_that_are_not_private() {
+    for name in ["", "identity", "pairings"] {
+        for mode in [0o755, 0o750, 0o701, 0o1700, 0o000] {
+            let state = Synthetic::seeded();
+            state.mode(name, mode);
+            state.fails(Error::UnsafeDirectory);
+            state.mode(name, 0o700);
+        }
+        let state = Synthetic::seeded();
+        let moved = state.root.0.join("moved");
+        let path: PathBuf = state.path(name).components().collect();
+        fs::rename(&path, &moved).unwrap();
+        symlink(&moved, &path).unwrap();
+        state.fails(Error::UnsafeDirectory);
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "").unwrap();
+        state.fails(Error::UnsafeDirectory);
+    }
+}
+
+#[test]
+fn only_the_owner_of_the_state_directory_sets_its_mode() {
+    let state = Synthetic::seeded();
+    state.mode("", 0o500);
+    state.fails(Error::UnsafeDirectory);
+    state.mode("", 0o700); // Or it could not be removed.
+}
+
+/// A crash can leave this behind if the umask removes bits of the owner.
+#[test]
+fn completes_a_folder_that_lacks_bits_of_its_owner() {
+    for name in ["identity", "pairings"] {
+        for mode in [0o600, 0o500, 0o400] {
+            let state = Synthetic::new();
+            fs::create_dir(state.path(name)).unwrap();
+            state.mode(name, mode);
+            state.start(NOW).unwrap();
+            let found = fs::symlink_metadata(state.path(name)).unwrap();
+            assert_eq!(found.mode() & 0o7777, 0o700, "{name} {mode:o}");
+        }
+    }
+    // Not once it holds something.
+    for name in ["identity", "pairings"] {
+        let state = Synthetic::seeded();
+        state.pair();
+        state.mode(name, 0o600);
+        state.fails(Error::UnsafeDirectory);
+        let found = fs::symlink_metadata(state.path(name)).unwrap();
+        assert_eq!(found.mode() & 0o7777, 0o600, "{name}");
+        state.mode(name, 0o700); // Or it could not be removed.
+    }
+}
+
+#[test]
+fn never_makes_the_state_directory() {
+    let state = Synthetic::new();
+    fs::remove_dir(state.path("")).unwrap();
+    state.fails(Error::StateMissing);
+    assert!(!state.path("").exists());
+}
+
+#[test]
+fn refuses_folders_and_files_of_another_user() {
+    let state = Synthetic::seeded();
+    let other = current_user().unwrap() + 1;
+    let folder = Folder::open(&state.path(""), other);
+    assert_eq!(folder.map(drop).unwrap_err(), Error::UnsafeDirectory);
+    let mut folder = state.open().unwrap();
+    folder.owner = other;
+    let identity = folder.load(ADDRESS, NOW.try_into().unwrap());
+    assert_eq!(identity.unwrap_err(), Error::UnsafeFile);
+}
+
+#[test]
+fn refuses_files_that_are_not_private() {
+    for name in ["identity/key.der", "identity/certificate.der"] {
+        for mode in [0o644, 0o640, 0o400, 0o700, 0o000] {
+            let state = Synthetic::seeded();
+            state.mode(name, mode);
+            state.fails(Error::UnsafeFile);
+        }
+        let state = Synthetic::seeded();
+        let (path, moved) = (state.path(name), state.root.0.join("moved"));
+        fs::hard_link(&path, &moved).unwrap();
+        state.fails(Error::UnsafeFile);
+        fs::remove_file(&path).unwrap();
+        symlink(&moved, &path).unwrap();
+        state.fails(Error::UnsafeFile);
+        fs::remove_file(&path).unwrap();
+        mkfifo(&path, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        state.fails(Error::UnsafeFile);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        state.fails(Error::UnsafeFile);
+    }
+}
+
+#[test]
+fn removes_only_its_own_temporary_file() {
+    let state = Synthetic::seeded();
+    let path = state.path("identity/new.tmp");
+    for mode in [0o600, 0o200, 0o000] {
+        fs::write(&path, "half a key").unwrap();
+        state.mode("identity/new.tmp", mode);
+        state.start(NOW).unwrap();
+        assert!(!path.exists());
+    }
+    let target = state.root.0.join("target");
+    fs::write(&target, "keep").unwrap();
+    symlink(&target, &path).unwrap();
+    state.fails(Error::UnsafeFile);
+    assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    assert!(path.is_symlink());
+}
+
+/// The calls of a start that makes everything.
+fn steps() -> Vec<Step> {
+    let state = Synthetic::new();
+    fault::start(None);
+    state.start(NOW).unwrap();
+    fault::finish()
+}
+
+/// One file, durable before anything after it.
+const REPLACE: [Step; 7] = [
+    Step::StatTemporary,
+    Step::CreateTemporary,
+    Step::SetTemporaryMode,
+    Step::WriteTemporary,
+    Step::SyncTemporary,
+    Step::Rename,
+    Step::SyncDirectory,
+];
+
+#[test]
+fn everything_is_durable_before_it_is_used() {
+    let folder = [Step::MakeFolder, Step::SyncState];
+    let none = [Step::OpenFile];
+    let expected = [
+        &folder[..],
+        &[Step::StatTemporary],
+        // Neither a key nor a certificate.
+        &none,
+        &none,
+        &REPLACE,
+        &none,
+        &REPLACE,
+        &folder,
+    ];
+    assert_eq!(steps(), expected.concat());
+}
+
+#[test]
+fn what_an_earlier_player_left_is_durable_before_it_is_used() {
+    let state = Synthetic::seeded();
+    fault::start(None);
+    state.start(NOW).unwrap();
+    let file = [Step::OpenFile, Step::ReadFile, Step::ReadFile];
+    let expected = [
+        &[Step::SyncState, Step::StatTemporary][..],
+        &file,
+        &[Step::SyncDirectory],
+        &file,
+        &[Step::SyncState],
+    ];
+    assert_eq!(fault::finish(), expected.concat());
+}
+
+#[test]
+fn a_crash_at_any_step_leaves_one_key() {
+    for at in 0..steps().len() {
+        for fault in [Fault::DieBefore, Fault::DieAfter] {
+            let state = Synthetic::new();
+            fault::start(Some((at, fault)));
+            let crashed = state.start(NOW);
+            fault::finish();
+            assert!(crashed.is_err(), "{at} {fault:?}");
+            let left = state.key();
+            let started = state.start(NOW).unwrap();
+            assert_eq!(started.key().secret_der(), state.key().unwrap());
+            if let Some(left) = left {
+                assert_eq!(state.key().unwrap(), left, "{at} {fault:?}");
+            }
+            assert!(!state.path("identity/new.tmp").exists());
+        }
+    }
+}
+
+#[test]
+fn a_crash_while_renewing_keeps_the_key_and_the_pairings() {
+    let now = NOW + LIFETIME;
+    let state = Synthetic::seeded();
+    fault::start(None);
+    state.start(now).unwrap();
+    for at in 0..fault::finish().len() {
+        for fault in [Fault::DieBefore, Fault::DieAfter] {
+            let state = Synthetic::seeded();
+            state.pair();
+            let key = state.key();
+            fault::start(Some((at, fault)));
+            let _ = state.start(now);
+            fault::finish();
+            assert_eq!(state.key(), key);
+            let started = state.start(now).unwrap();
+            assert_eq!(started.not_renewed, None);
+            assert_eq!(state.key(), key);
+        }
+    }
+}
+
+#[test]
+fn a_failure_at_any_step_is_reported_and_can_be_repeated() {
+    for at in 0..steps().len() {
+        for (fault, expected) in [
+            (Fault::Fail(Errno::EIO), Error::Unavailable(Errno::EIO)),
+            (Fault::FailAfter(Errno::EIO), Error::Unavailable(Errno::EIO)),
+            (Fault::Fail(Errno::ENOSPC), Error::NoSpace),
+        ] {
+            let state = Synthetic::new();
+            fault::start(Some((at, fault)));
+            let failed = state.start(NOW);
+            fault::finish();
+            assert_eq!(failed.unwrap_err(), expected, "{at} {fault:?}");
+            let left = state.key();
+            state.start(NOW).unwrap();
+            assert!(left.is_none() || left == state.key());
+        }
+        let state = Synthetic::new();
+        fault::start(Some((at, Fault::Interrupt)));
+        let interrupted = state.start(NOW);
+        fault::finish();
+        interrupted.unwrap();
+    }
+}
+
+#[test]
+fn a_certificate_that_is_still_valid_is_used_if_the_disk_is_full() {
+    let state = Synthetic::seeded();
+    let old = state.certificate();
+    let now = NOW + LIFETIME - DAY;
+    let folder = state.open().unwrap();
+    fault::start(None);
+    folder.load(ADDRESS, now.try_into().unwrap()).unwrap();
+    let steps = fault::finish();
+    let write = steps.iter().position(|&s| s == Step::WriteTemporary);
+    fs::write(state.path("identity/certificate.der"), &old).unwrap();
+
+    let full = Some((write.unwrap(), Fault::Fail(Errno::ENOSPC)));
+    fault::start(full);
+    let identity = folder.load(ADDRESS, now.try_into().unwrap());
+    fault::finish();
+    let identity = identity.unwrap();
+    assert_eq!(identity.leaf.to_vec(), old);
+    assert_eq!(identity.not_renewed, Some(Error::NoSpace));
+
+    // It cannot stand in for one with another address.
+    fault::start(full);
+    let other = folder.load("192.168.1.20".parse().unwrap(), now.try_into().unwrap());
+    fault::finish();
+    assert_eq!(other.unwrap_err(), Error::NoSpace);
+}
+
+#[test]
+fn a_second_player_waits_for_the_first() {
+    let state = Synthetic::new();
+    let folder = state.open().unwrap();
+    state.fails(Error::InUse);
+    assert_eq!(state.key(), None);
+    drop(folder);
+    state.start(NOW).unwrap();
+}
+
+#[test]
+fn players_that_start_together_share_one_key() {
+    let state = Synthetic::new();
+    let together = Barrier::new(8);
+    let start = || {
+        together.wait();
+        for _ in 0..5_000 {
+            match state.start(NOW) {
+                Err(Error::InUse) => std::thread::sleep(Duration::from_millis(2)),
+                other => return other.unwrap().key(),
+            }
+        }
+        panic!("the state stayed in use");
+    };
+    std::thread::scope(|scope| {
+        let players = [(); 8].map(|()| scope.spawn(start));
+        for player in players {
+            let key = player.join().unwrap();
+            assert_eq!(key.secret_der(), state.key().unwrap());
+        }
+    });
+}
+
+#[test]
+fn nothing_printed_holds_the_key() {
+    let state = Synthetic::seeded();
+    let identity = state.start(NOW).unwrap();
+    assert_eq!(format!("{identity:?}"), "Identity([REDACTED])");
+    fs::write(state.path("identity/key.der"), "synthetic secret").unwrap();
+    let error = state.start(NOW).unwrap_err();
+    assert_eq!(format!("{error:?}"), "KeyDamaged");
+    assert_eq!(error.category(), "identity_key_damaged");
+}
+
+/// The LAN service and its pairing store take the key, and take it again with
+/// another certificate.
+#[test]
+fn a_new_certificate_keeps_the_pairing_store() {
+    let state = Synthetic::new();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let mut leaves = Vec::new();
+    let probe = std::net::TcpListener::bind((ADDRESS, 0)).unwrap();
+    let address = probe.local_addr().unwrap();
+    drop(probe);
+    for _ in 0..2 {
+        let folder = state.open().unwrap();
+        let identity = folder.load(ADDRESS, now.as_secs()).unwrap();
+        let pairings = folder.pairings().unwrap();
+        let service = LocalService::bind_with_pairings(
+            address,
+            &format!("https://{address}"),
+            identity.leaf.clone(),
+            identity.key().clone_key(),
+            pairings,
+        )
+        .unwrap();
+        // Only a file that names the key can refuse another one.
+        let reopened = folder.pairings().unwrap();
+        let save = service.save_pairings(move || Ok(reopened)).unwrap();
+        let saved = save.wait(Duration::from_secs(20)).unwrap();
+        assert_eq!(saved, RevocationSave::Saved);
+        service.shutdown().unwrap();
+        leaves.push(identity.leaf);
+        fs::remove_file(state.path("identity/certificate.der")).unwrap();
+    }
+    assert_ne!(leaves[0], leaves[1]);
+}
