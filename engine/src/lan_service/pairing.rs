@@ -465,10 +465,21 @@ impl LocalService {
         Ok(self.state.authority()?.last_pairing_number())
     }
 
-    /// Until the result is dropped, the disk seems to hang.
+    /// Until the result is dropped, the disk seems to hang, as for a thread that
+    /// waits for it. Keeps no reference to the service itself.
     #[cfg(test)]
-    pub(crate) fn hold_disk(&self) -> impl Sized + '_ {
-        self.state.pairings.as_ref().unwrap().store.hold_disk()
+    pub(crate) fn hang_disk(&self) -> mpsc::Sender<()> {
+        let state = Arc::clone(&self.state);
+        let (hangs, is_hanging) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        thread::spawn(move || {
+            let held = state.pairings.as_ref().unwrap().store.hold_disk();
+            hangs.send(()).unwrap();
+            let _ = released.recv();
+            drop(held);
+        });
+        is_hanging.recv_timeout(Duration::from_secs(20)).unwrap();
+        release
     }
 
     /// Makes the service end by itself, with an error, within about a second.

@@ -47,7 +47,7 @@ const SHUTDOWN_LIMIT: Duration = Duration::from_secs(10);
 const LAN_SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 /// Holds an answer with a pairing code without growing, which would leave a
 /// copy of the code behind.
-const ANSWER_ROOM: usize = 4_096;
+pub(super) const ANSWER_ROOM: usize = 4_096;
 
 pub(super) struct Shared {
     pub(super) library: Arc<Library>,

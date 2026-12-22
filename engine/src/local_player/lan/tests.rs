@@ -1,0 +1,882 @@
+// SPDX-License-Identifier: Apache-2.0
+use super::super::{protocol::current_user, Scratch};
+use super::*;
+use nix::errno::Errno;
+use rustls::{pki_types::ServerName, ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use serde_json::{json, Value};
+use std::{
+    fs::{self, Permissions},
+    future::Future,
+    io::Read,
+    net::{Ipv4Addr, TcpStream},
+    os::unix::fs::PermissionsExt,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+const LONG: Duration = Duration::from_secs(20);
+/// Short pauses, and patience that no healthy start here uses up.
+const QUICK: Timing = Timing {
+    first_pause: Duration::from_millis(20),
+    longest_pause: Duration::from_millis(100),
+    patience: Duration::from_secs(20),
+};
+const IMPATIENT: Timing = Timing {
+    patience: Duration::from_millis(100),
+    ..QUICK
+};
+
+/// What a full disk, a closed pipe or a reader sees of the log.
+#[derive(Clone, Default)]
+struct Said(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Said {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Said {
+    fn lines(&self) -> Vec<String> {
+        let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        text.lines().map(str::to_owned).collect()
+    }
+}
+
+struct Closed;
+
+impl Write for Closed {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::BrokenPipe.into())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Err(io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+/// One computer: its state directory and the listener that systemd holds.
+struct Home {
+    scratch: Scratch,
+    held: TcpListener,
+    owner: u32,
+    said: Said,
+}
+
+impl Home {
+    /// Not to be called inside a runtime: finding the user makes one.
+    fn new() -> Self {
+        let scratch = Scratch::new();
+        fs::set_permissions(&scratch.0, Permissions::from_mode(0o700)).unwrap();
+        Self {
+            scratch,
+            held: TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+            owner: current_user().unwrap(),
+            said: Said::default(),
+        }
+    }
+
+    fn address(&self) -> SocketAddr {
+        self.held.local_addr().unwrap()
+    }
+
+    fn origin(&self) -> String {
+        format!("https://{}", self.address())
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.scratch.0.join(name)
+    }
+
+    fn passed(&self) -> Source {
+        Source::Passed(self.held.try_clone().unwrap())
+    }
+
+    fn lan(&self, source: Source, timing: Timing) -> Arc<Lan> {
+        self.logging_to(source, timing, self.said.clone())
+    }
+
+    fn logging_to(
+        &self,
+        source: Source,
+        timing: Timing,
+        output: impl Write + Send + 'static,
+    ) -> Arc<Lan> {
+        let state = self.scratch.0.clone();
+        let log = Log::start(output);
+        Arc::new(Lan::with(source, state, self.owner, timing, || Ok(()), log))
+    }
+
+    /// The file that the pairings are saved to.
+    fn stored(&self) -> String {
+        fs::read_to_string(self.path("pairings/controllers.json")).unwrap()
+    }
+}
+
+fn block_on<T>(work: impl Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async { timeout(LONG * 3, work).await.expect("test timed out") })
+}
+
+/// Like the player: runs it, and stops it in the same order.
+async fn with_running<T>(lan: &Arc<Lan>, work: impl Future<Output = T>) -> T {
+    let task = tokio::spawn(Arc::clone(lan).run());
+    let result = work.await;
+    task.abort();
+    let _ = task.await;
+    lan.stop(LONG).await;
+    result
+}
+
+async fn until(what: &str, ready: impl Fn() -> bool) {
+    let limit = Instant::now() + LONG;
+    while !ready() {
+        assert!(Instant::now() < limit, "timed out: {what}");
+        sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn until_running(lan: &Lan) {
+    until("running", || state(lan) == "running").await;
+}
+
+async fn until_failed(lan: &Lan, category: &str) {
+    until(category, || reason(lan).as_deref() == Some(category)).await;
+}
+
+fn state(lan: &Lan) -> String {
+    lan.report().unwrap().state
+}
+
+fn reason(lan: &Lan) -> Option<String> {
+    lan.report().unwrap().reason
+}
+
+fn service(lan: &Lan) -> Arc<LocalService> {
+    match &*lan.lock() {
+        Phase::Running(running) => Arc::clone(&running.service),
+        _ => panic!("not running"),
+    }
+}
+
+/// As the client receives it.
+fn seen(response: &Response) -> Value {
+    serde_json::to_value(response).unwrap()
+}
+
+/// What a device reads from the code, exactly as Home Assistant decodes it.
+fn decoded(answer: &Value) -> Value {
+    let code = answer["lan"]["pair"]["code"].as_str().unwrap();
+    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(code).unwrap()).unwrap()
+}
+
+fn grant(answer: &Value) -> String {
+    decoded(answer)["grant"].as_str().unwrap().to_owned()
+}
+
+/// One request over real TLS, by a device that trusts this player's key.
+fn request(home: &Home, text: &str) -> (u16, String) {
+    let leaf = fs::read(home.path("identity/certificate.der")).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(leaf.into()).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = ServerName::try_from("127.0.0.1").unwrap();
+    let client = ClientConnection::new(Arc::new(config), name).unwrap();
+    let socket = TcpStream::connect(home.address()).unwrap();
+    socket.set_read_timeout(Some(LONG)).unwrap();
+    let mut tls = StreamOwned::new(client, socket);
+    tls.write_all(text.as_bytes()).unwrap();
+    let mut response = String::new();
+    tls.read_to_string(&mut response).unwrap();
+    let status = response.split(' ').nth(1).unwrap().parse().unwrap();
+    let (_, body) = response.split_once("\r\n\r\n").unwrap();
+    (status, body.to_owned())
+}
+
+fn redeem_text(home: &Home, grant: &str) -> String {
+    let nonce = URL_SAFE_NO_PAD.encode([7; 32]);
+    let body = json!({"grant": grant, "retryNonce": nonce}).to_string();
+    format!(
+        "POST /v1/pairing HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        home.address(),
+        body.len()
+    )
+}
+
+/// Pairs a device with a new code, and returns its token.
+fn pair_device(home: &Home, lan: &Lan, view_only: bool) -> String {
+    let answer = seen(&lan.pair(view_only));
+    let (status, body) = request(home, &redeem_text(home, &grant(&answer)));
+    assert_eq!(status, 201, "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    body["accessToken"].as_str().unwrap().to_owned()
+}
+
+/// 200 if the device is still paired, else 401.
+fn ask(home: &Home, token: &str) -> u16 {
+    let host = home.address();
+    let text = format!(
+        "GET /v1/capabilities HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"
+    );
+    request(home, &text).0
+}
+
+/// Whether a connection is closed at once, without a word.
+fn is_turned_away(home: &Home) -> bool {
+    let mut socket = TcpStream::connect(home.address()).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut byte = [0];
+    match socket.read(&mut byte) {
+        Ok(read) => read == 0,
+        Err(error) => error.kind() == io::ErrorKind::ConnectionReset,
+    }
+}
+
+/// Runs what waits for the network, while the player goes on.
+async fn aside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    on_a_thread(work).await.expect("a device failed")
+}
+
+async fn paired_device(home: &Arc<Home>, lan: &Arc<Lan>, view_only: bool) -> String {
+    let (home, lan) = (Arc::clone(home), Arc::clone(lan));
+    aside(move || pair_device(&home, &lan, view_only)).await
+}
+
+async fn asked(home: &Arc<Home>, token: &str) -> u16 {
+    let (home, token) = (Arc::clone(home), token.to_owned());
+    aside(move || ask(&home, &token)).await
+}
+
+async fn turned_away(home: &Arc<Home>) -> bool {
+    let home = Arc::clone(home);
+    aside(move || is_turned_away(&home)).await
+}
+
+fn removal(number: Option<u32>, found: bool, saved: &str) -> Value {
+    let mut answer = json!({"found": found, "saved": saved});
+    if let Some(number) = number {
+        answer["number"] = number.into();
+    }
+    json!({"lan": {"unpair": answer}})
+}
+
+fn numbers(lan: &Lan) -> Vec<u64> {
+    let answer = seen(&lan.paired());
+    let pairings = answer["lan"]["paired"]["pairings"].as_array().unwrap();
+    let number = |entry: &Value| entry["number"].as_u64().unwrap();
+    pairings.iter().map(number).collect()
+}
+
+fn health(lan: &Lan) -> Value {
+    seen(&lan.paired())["lan"]["paired"]["health"].clone()
+}
+
+#[test]
+fn a_code_pairs_one_device_that_stays_paired_after_a_restart() {
+    let home = Arc::new(Home::new());
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        assert_eq!(state(&lan), "starting");
+        assert_eq!(seen(&lan.pair(false)), json!({"error": "lan_starting"}));
+        let token = with_running(&lan, async {
+            until_running(&lan).await;
+            let answer = seen(&lan.pair(false));
+            let pair = &answer["lan"]["pair"];
+            assert_eq!(pair["address"], home.origin());
+            assert_eq!(pair["expiresInSeconds"], 300);
+            assert_eq!(pair["newKey"], true);
+            assert_eq!(pair["clockWarning"], false);
+            // The address, the key and the grant. Above all, no nonce.
+            let envelope = decoded(&answer);
+            let mut fields: Vec<_> = envelope.as_object().unwrap().keys().collect();
+            fields.sort();
+            assert_eq!(fields, ["grant", "origin", "spkiSha256", "version"]);
+            assert_eq!(envelope["origin"], pair["address"]);
+
+            let first = paired_device(&home, &lan, false).await;
+            let second = paired_device(&home, &lan, true).await;
+            assert_ne!(first, second);
+            let list = seen(&lan.paired());
+            let list = &list["lan"]["paired"];
+            assert_eq!(list["health"], json!([]));
+            let shown = |index: usize| {
+                let entry = &list["pairings"][index];
+                (&entry["number"], &entry["control"], &entry["latestCode"])
+            };
+            assert_eq!(shown(0), (&json!(2), &json!(false), &json!(true)));
+            assert_eq!(shown(1), (&json!(1), &json!(true), &json!(false)));
+            assert_eq!(seen(&lan.pair(false))["lan"]["pair"]["newKey"], false);
+            // The last code is unused now, so it belongs to none of them.
+            let list = seen(&lan.paired());
+            assert_eq!(list["lan"]["paired"]["pairings"][0]["latestCode"], false);
+            first
+        })
+        .await;
+        assert!(lan.report().is_none());
+        assert_eq!(seen(&lan.paired()), json!({"error": "shutting_down"}));
+
+        let again = home.lan(home.passed(), QUICK);
+        with_running(&again, async {
+            until_running(&again).await;
+            assert_eq!(asked(&home, &token).await, 200);
+            assert_eq!(numbers(&again), [2, 1]);
+            assert_eq!(seen(&again.pair(false))["lan"]["pair"]["newKey"], false);
+        })
+        .await;
+    });
+    // The key was new only once, and no secret is in the log.
+    assert_eq!(home.said.lines(), ["identity_key_created"]);
+}
+
+#[test]
+fn a_code_is_held_without_a_growing_buffer() {
+    let home = Home::new();
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let answer = serde_json::to_vec(&lan.pair(true)).unwrap();
+            assert!(answer.len() < super::super::server::ANSWER_ROOM / 2);
+        })
+        .await;
+    });
+}
+
+#[test]
+fn unpairing_ends_access_and_can_be_repeated() {
+    let home = Arc::new(Home::new());
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let tokens = [
+                paired_device(&home, &lan, false).await,
+                paired_device(&home, &lan, false).await,
+            ];
+            assert_eq!(
+                seen(&lan.unpair("1").await),
+                removal(Some(1), true, "saved")
+            );
+            assert_eq!(asked(&home, &tokens[0]).await, 401);
+            assert_eq!(asked(&home, &tokens[1]).await, 200);
+            assert_eq!(numbers(&lan), [2]);
+            // Twice does no harm, and saves again.
+            assert_eq!(
+                seen(&lan.unpair("1").await),
+                removal(Some(1), false, "saved")
+            );
+            // Never given to anybody, so nothing is claimed about these.
+            for unknown in ["0", "3", "4294967295", "4294967296", "9999999999"] {
+                assert_eq!(
+                    seen(&lan.unpair(unknown).await),
+                    removal(None, false, "removed_before"),
+                    "{unknown}"
+                );
+            }
+            for wrong in ["", "-1", "1 ", "one", "12345678901", "+2"] {
+                let refused = json!({"error": "malformed_request"});
+                assert_eq!(seen(&lan.unpair(wrong).await), refused, "{wrong}");
+            }
+            assert_eq!(numbers(&lan), [2]);
+
+            let id = service(&lan).paired_controllers().unwrap()[0].grant_id;
+            assert!(home.stored().contains(&id.wire()));
+            let removed = seen(&lan.unpair(&id.wire()).await);
+            assert_eq!(removed, removal(Some(2), true, "saved"));
+            assert!(!home.stored().contains(&id.wire()));
+            let removed = seen(&lan.unpair(&id.wire()).await);
+            assert_eq!(removed, removal(None, false, "saved"));
+            assert_eq!(asked(&home, &tokens[1]).await, 401);
+            // Its number is not given to the next one.
+            paired_device(&home, &lan, false).await;
+            assert_eq!(numbers(&lan), [3]);
+        })
+        .await;
+    });
+}
+
+#[test]
+fn a_hanging_disk_delays_neither_answers_nor_other_commands() {
+    let home = Arc::new(Home::new());
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let token = paired_device(&home, &lan, false).await;
+            let held = service(&lan).hang_disk();
+            let begun = Instant::now();
+            let (removed, ()) = tokio::join!(lan.unpair("1"), async {
+                sleep(Duration::from_millis(50)).await;
+                assert_eq!(numbers(&lan), [0_u64; 0]);
+                assert_eq!(state(&lan), "running");
+                assert!(seen(&lan.pair(false))["lan"]["pair"].is_object());
+            });
+            assert_eq!(seen(&removed), removal(Some(1), true, "still_saving"));
+            assert!(begun.elapsed() < super::super::protocol::COMMAND_LIMIT);
+            assert_eq!(health(&lan), json!(["unsaved_removal"]));
+            assert_eq!(asked(&home, &token).await, 401);
+            drop(held);
+            let repeated = seen(&lan.unpair("1").await);
+            assert_eq!(repeated, removal(Some(1), false, "saved"));
+            assert_eq!(health(&lan), json!([]));
+        })
+        .await;
+    });
+}
+
+/// The file system refuses the new file, as it would without any space.
+#[test]
+fn a_removal_that_was_not_saved_says_so_until_it_is() {
+    let home = Arc::new(Home::new());
+    let token = block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let token = paired_device(&home, &lan, false).await;
+            let folder = home.path("pairings");
+            let obstacle = folder.join("controllers.json.tmp");
+            fs::create_dir(&obstacle).unwrap();
+            let removed = seen(&lan.unpair("1").await);
+            assert_eq!(removed, removal(Some(1), true, "not_saved"));
+            assert_eq!(health(&lan), json!(["unsaved_removal", "save_failed"]));
+            assert_eq!(asked(&home, &token).await, 401);
+            let repeated = seen(&lan.unpair("1").await);
+            assert_eq!(repeated, removal(Some(1), false, "not_saved"));
+            fs::remove_dir(&obstacle).unwrap();
+            let repeated = seen(&lan.unpair("1").await);
+            assert_eq!(repeated, removal(Some(1), false, "saved"));
+            assert_eq!(health(&lan), json!([]));
+
+            // Saved, but where no restart will look.
+            fs::rename(&folder, home.path("moved")).unwrap();
+            fs::create_dir(&folder).unwrap();
+            let repeated = seen(&lan.unpair("1").await);
+            assert_eq!(repeated, removal(Some(1), false, "directory_replaced"));
+            fs::remove_dir(&folder).unwrap();
+            fs::rename(home.path("moved"), &folder).unwrap();
+            token
+        })
+        .await
+    });
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            assert_eq!(asked(&home, &token).await, 401);
+            // The number is known after a restart too.
+            let repeated = seen(&lan.unpair("1").await);
+            assert_eq!(repeated, removal(Some(1), false, "saved"));
+        })
+        .await;
+    });
+}
+
+#[test]
+fn refuses_a_code_when_every_place_is_taken() {
+    let home = Arc::new(Home::new());
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            for _ in 0..MAX_PAIRINGS {
+                paired_device(&home, &lan, false).await;
+            }
+            let full = json!({"error": "pairing_no_place"});
+            assert_eq!(seen(&lan.pair(false)), full);
+            assert_eq!(health(&lan), json!(["pairing_no_place"]));
+            let answer = serde_json::to_vec(&lan.paired()).unwrap();
+            assert!((answer.len() as u64) < super::super::protocol::MAX_RESPONSE / 2);
+            assert_eq!(
+                seen(&lan.unpair("7").await),
+                removal(Some(7), true, "saved")
+            );
+            assert!(seen(&lan.pair(false))["lan"]["pair"].is_object());
+            assert_eq!(health(&lan), json!([]));
+        })
+        .await;
+    });
+}
+
+#[test]
+fn a_service_that_ends_by_itself_starts_again_with_its_pairings() {
+    let home = Arc::new(Home::new());
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let token = paired_device(&home, &lan, false).await;
+            // Without keeping it, or it could not be shut down.
+            service(&lan).fail_soon();
+            until("the end of the first one", || {
+                home.said.lines().contains(&SERVICE_ENDED.to_owned())
+            })
+            .await;
+            until_running(&lan).await;
+            // Nobody else accepts: every connection reaches the new service.
+            for _ in 0..8 {
+                assert_eq!(asked(&home, &token).await, 200);
+                sleep(Duration::from_millis(50)).await;
+            }
+            let list = seen(&lan.paired());
+            // Also what the player remembers beside the store.
+            assert_eq!(list["lan"]["paired"]["pairings"][0]["latestCode"], true);
+        })
+        .await;
+    });
+    let said = home.said.lines();
+    let expected = ["identity_key_created", SERVICE_ENDED, "lan_service_failed"];
+    assert_eq!(said, expected);
+}
+
+#[test]
+fn turns_clients_away_while_the_owner_is_needed() {
+    let home = Arc::new(Home::new());
+    fs::create_dir(home.path("identity")).unwrap();
+    fs::set_permissions(home.path("identity"), Permissions::from_mode(0o755)).unwrap();
+    fs::write(home.path("identity/other"), "").unwrap();
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        with_running(&lan, async {
+            until_failed(&lan, "identity_unsafe_directory").await;
+            let begun = std::time::Instant::now();
+            for _ in 0..5 {
+                assert!(turned_away(&home).await);
+            }
+            assert!(begun.elapsed() >= TURN_AWAY_PAUSE * 4);
+            assert!(TURN_AWAY_PAUSE * 32 > Duration::from_secs(1));
+            let failed = json!({"error": "lan_failed", "reason": "identity_unsafe_directory"});
+            assert_eq!(seen(&lan.pair(false)), failed);
+            assert_eq!(seen(&lan.paired()), failed);
+            assert_eq!(seen(&lan.unpair("1").await), failed);
+            let report = lan.report().unwrap();
+            assert_eq!(report.address, Some(home.origin()));
+        })
+        .await;
+    });
+    // Not tried again, and said once.
+    assert_eq!(home.said.lines(), ["identity_unsafe_directory"]);
+    assert!(!home.path("identity/key.der").exists());
+}
+
+#[test]
+fn waits_for_an_earlier_player_without_calling_that_a_failure() {
+    for (timing, shown) in [(QUICK, "starting"), (IMPATIENT, "failed")] {
+        let home = Arc::new(Home::new());
+        let earlier = Folder::open(&home.scratch.0, home.owner).unwrap();
+        block_on(async {
+            let lan = home.lan(home.passed(), timing);
+            with_running(&lan, async {
+                sleep(Duration::from_millis(400)).await;
+                assert_eq!(state(&lan), shown);
+                let expected = (shown == "failed").then(|| IDENTITY_IN_USE.to_owned());
+                assert_eq!(reason(&lan), expected);
+                assert!(turned_away(&home).await);
+                drop(earlier);
+                until_running(&lan).await;
+            })
+            .await;
+        });
+        let said = home.said.lines();
+        assert_eq!(
+            said.contains(&IDENTITY_IN_USE.to_owned()),
+            shown == "failed"
+        );
+    }
+}
+
+#[test]
+fn takes_a_port_as_soon_as_it_is_free() {
+    let home = Home::new();
+    let address = home.address();
+    block_on(async {
+        let lan = home.lan(Source::Address(address), QUICK);
+        with_running(&lan, async {
+            until_failed(&lan, PORT_IN_USE).await;
+            sleep(QUICK.longest_pause * 3).await;
+            assert_eq!(state(&lan), "failed");
+        })
+        .await;
+    });
+    // Said once, although it was tried often.
+    let said = home.said.lines();
+    assert_eq!(said, ["identity_key_created", PORT_IN_USE]);
+
+    let Home {
+        scratch,
+        held,
+        owner,
+        said,
+    } = home;
+    drop(held);
+    block_on(async {
+        let state_directory = scratch.0.clone();
+        let log = Log::start(said);
+        let source = Source::Address(address);
+        let lan = Lan::with(source, state_directory, owner, QUICK, || Ok(()), log);
+        let lan = Arc::new(lan);
+        with_running(&lan, until_running(&lan)).await;
+    });
+}
+
+#[test]
+fn an_unusable_listener_needs_a_restart() {
+    let home = Home::new();
+    block_on(async {
+        let lan = home.lan(Source::Unusable("lan_listener_not_passed"), QUICK);
+        with_running(&lan, async {
+            until_failed(&lan, "lan_listener_not_passed").await;
+            sleep(QUICK.longest_pause * 2).await;
+            assert_eq!(lan.report().unwrap().address, None);
+        })
+        .await;
+    });
+    assert_eq!(home.said.lines(), ["lan_listener_not_passed"]);
+    assert!(!home.path("identity").exists());
+}
+
+#[test]
+fn makes_no_key_in_a_process_that_could_leak_it() {
+    let home = Arc::new(Home::new());
+    block_on(async {
+        let lan = Arc::new(Lan::with(
+            home.passed(),
+            home.scratch.0.clone(),
+            home.owner,
+            QUICK,
+            || Err(Errno::EPERM),
+            Log::start(home.said.clone()),
+        ));
+        with_running(&lan, async {
+            until_failed(&lan, NOT_PROTECTED).await;
+            assert!(turned_away(&home).await);
+        })
+        .await;
+    });
+    assert!(!home.path("identity").exists());
+}
+
+/// Its thread stays behind, as with a disk that never answers.
+#[test]
+fn storage_that_hangs_at_the_start_is_shown_and_does_not_stop_the_end() {
+    static HANGS: AtomicBool = AtomicBool::new(true);
+    let home = Arc::new(Home::new());
+    let hang = || {
+        while HANGS.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    };
+    let lan = || {
+        let state = home.scratch.0.clone();
+        let log = Log::start(home.said.clone());
+        Arc::new(Lan::with(
+            home.passed(),
+            state,
+            home.owner,
+            IMPATIENT,
+            hang,
+            log,
+        ))
+    };
+    block_on(async {
+        let first = lan();
+        with_running(&first, async {
+            until_failed(&first, STORAGE_SLOW).await;
+            assert!(turned_away(&home).await);
+            // It answers after all, and nothing has to be started again.
+            HANGS.store(false, Ordering::Relaxed);
+            until_running(&first).await;
+        })
+        .await;
+
+        HANGS.store(true, Ordering::Relaxed);
+        let second = lan();
+        let begun = with_running(&second, async {
+            until_failed(&second, STORAGE_SLOW).await;
+            Instant::now()
+        })
+        .await;
+        assert!(begun.elapsed() < Duration::from_secs(2));
+        HANGS.store(false, Ordering::Relaxed);
+    });
+}
+
+/// The service gives up after 3 seconds, and says what remains.
+#[test]
+fn a_disk_that_hangs_at_the_end_is_left_behind_in_time() {
+    let home = Home::new();
+    let lan = home.lan(home.passed(), QUICK);
+    let held = block_on(async {
+        let task = tokio::spawn(Arc::clone(&lan).run());
+        until_running(&lan).await;
+        let held = service(&lan).hang_disk();
+        task.abort();
+        let _ = task.await;
+        let begun = Instant::now();
+        lan.stop(Duration::from_secs(5)).await;
+        assert!(begun.elapsed() < Duration::from_secs(5));
+        held
+    });
+    let expected = [
+        "identity_key_created",
+        "pairing_save_unconfirmed",
+        "pairing_directory_in_use",
+    ];
+    assert_eq!(home.said.lines(), expected);
+    drop(held);
+}
+
+#[test]
+fn works_without_a_log() {
+    let home = Home::new();
+    block_on(async {
+        let lan = home.logging_to(home.passed(), QUICK, Closed);
+        with_running(&lan, until_running(&lan)).await;
+    });
+}
+
+/// A full pipe stops the thread of the log, and nothing else.
+#[test]
+fn a_log_that_hangs_stops_nothing() {
+    struct Hangs(mpsc::Receiver<()>);
+    impl Write for Hangs {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let _ = self.0.recv();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let home = Home::new();
+    let (release, hangs) = mpsc::channel();
+    block_on(async {
+        let lan = home.logging_to(home.passed(), QUICK, Hangs(hangs));
+        for _ in 0..LOG_LINES * 2 {
+            lan.log.say("synthetic");
+        }
+        let task = tokio::spawn(Arc::clone(&lan).run());
+        until_running(&lan).await;
+        task.abort();
+        let _ = task.await;
+        let begun = Instant::now();
+        lan.stop(LONG).await;
+        assert!(begun.elapsed() < Duration::from_secs(4));
+    });
+    drop(release);
+}
+
+#[test]
+fn finds_its_own_addresses_among_routes() {
+    const TABLE: &str = "\
+Main:
+  +-- 0.0.0.0/0 3 0 5
+     |-- 0.0.0.0
+        /0 universe UNICAST
+        +-- 127.0.0.0/31 1 0 0
+           |-- 127.0.0.0
+              /8 host LOCAL
+           |-- 127.0.0.1
+              /32 host LOCAL
+           |-- 192.168.1.0
+              /24 link UNICAST
+           |-- 192.168.1.20
+              /32 host LOCAL
+        |-- 192.168.1.255
+           /32 link BROADCAST
+        |-- 192.168.1.30
+           /24 link UNICAST
+           /32 host LOCAL
+";
+    for (address, ours) in [
+        ("127.0.0.1", true),
+        ("192.168.1.20", true),
+        ("192.168.1.30", true),
+        ("192.168.1.2", false),
+        ("192.168.1.0", false),
+        ("192.168.1.255", false),
+        ("127.0.0.0", false),
+    ] {
+        assert_eq!(lists_v4(TABLE, address), Some(ours), "{address}");
+    }
+    assert_eq!(lists_v4("", "192.168.1.20"), None);
+    assert_eq!(lists_v4("another format", "192.168.1.20"), None);
+    assert_eq!(is_ours("::1".parse().unwrap()), Some(true));
+    // Reserved for documentation, so no computer has it.
+    assert_eq!(is_ours("192.0.2.77".parse().unwrap()), Some(false));
+}
+
+#[test]
+fn start_errors_keep_their_meaning() {
+    let of = |errno: Errno| {
+        let error = io::Error::from_raw_os_error(errno as i32);
+        start_category(&PairingStartError::Listener(error))
+    };
+    assert_eq!(of(Errno::EADDRNOTAVAIL), ADDRESS_MISSING);
+    assert_eq!(of(Errno::EADDRINUSE), PORT_IN_USE);
+    assert_eq!(of(Errno::EMFILE), LISTENER_FAILED);
+    let other = PairingStartError::Listener(io::Error::other("synthetic"));
+    assert_eq!(start_category(&other), UNAVAILABLE);
+    assert!(!may_pass(UNAVAILABLE));
+    // Never tried again: only the owner can decide about these.
+    for category in ["pairing_store_other_identity", "identity_key_missing"] {
+        assert!(!may_pass(category));
+    }
+}
+
+#[test]
+fn names_every_health_problem_once() {
+    const HEALTHY: PairingHealth = PairingHealth {
+        unsaved_removal: false,
+        save_error: None,
+        saving_for: None,
+        restart_needed: false,
+        waiting: 0,
+        clock_behind: false,
+        failed_pairing: None,
+    };
+    let none: [&str; 0] = [];
+    assert_eq!(health_names(&HEALTHY, 0), none);
+    let quick = PairingHealth {
+        saving_for: Some(Duration::from_secs(1)),
+        waiting: 1,
+        ..HEALTHY
+    };
+    assert_eq!(health_names(&quick, 31), none);
+    let bad = PairingHealth {
+        unsaved_removal: true,
+        saving_for: Some(SLOW_SAVE),
+        restart_needed: true,
+        clock_behind: true,
+        failed_pairing: Some(RedeemError::Pairing(PairingError::Unavailable)),
+        ..HEALTHY
+    };
+    let expected = [
+        "restart_needed",
+        "unsaved_removal",
+        "storage_slow",
+        "clock_behind",
+        "pairing_no_place",
+        "pairing_failed",
+    ];
+    assert_eq!(health_names(&bad, MAX_PAIRINGS), expected);
+    // Told by what is true now, not by an old attempt.
+    let place = PairingHealth {
+        failed_pairing: Some(RedeemError::NoPlace),
+        ..HEALTHY
+    };
+    assert_eq!(health_names(&place, 31), none);
+}
