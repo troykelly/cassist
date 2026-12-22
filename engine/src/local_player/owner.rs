@@ -353,8 +353,8 @@ Restart the player, check this list, and remove devices again if needed."
         "clock_behind" => return clock_wrong(zone, now).into(),
         "pairing_no_place" => {
             "\
-The last device could not be paired, because there was no free place.
-Remove a pairing first. Then run: cassist-engine player pair"
+There is no free place for another device: 32 are paired.
+To pair another one, remove a pairing first."
         }
         "pairing_failed" => {
             "\
@@ -379,18 +379,21 @@ fn unpair_text(
     found: bool,
     saved: &RemovalSave,
 ) -> Result<String, String> {
+    // Always so for a number that was never given out. It may be a typing error,
+    // so do not say that it was ever paired.
+    if !found && number.is_none() && matches!(saved, RemovalSave::RemovedBefore) {
+        return Err("\
+There is no pairing with this ID. Nothing was removed.
+To see the pairings, run: cassist-engine player paired"
+            .into());
+    }
     let id = number.map_or_else(|| given.to_owned(), |number| number.to_string());
     let which = which.map_or_else(String::new, |which| format!(" ({which})"));
     let done = match (found, number) {
         (true, _) => format!("Pairing {id}{which} is removed."),
         (false, Some(_)) => format!("Pairing {id} is no longer paired."),
-        // It may be a typing error. So do not say that it was ever paired.
-        (false, None) => {
-            return Err("\
-There is no pairing with this ID. Nothing was removed.
-To see the pairings, run: cassist-engine player paired"
-                .into())
-        }
+        // A whole grant ID, which the player keeps no trace of.
+        (false, None) => "No device is paired with this ID now.".into(),
     };
     let again = format!("cassist-engine player unpair {id}");
     let problem = match saved {
@@ -460,7 +463,9 @@ The player is stopping.
 Start it again. Then run this again."
                 .into()
         }
-        "busy" => return "The player is busy. Wait a few seconds. Then run this again.".into(),
+        "busy" | "request_timed_out" => {
+            return "The player is busy. Wait a few seconds. Then run this again.".into()
+        }
         "malformed_request" => {
             return "\
 The player did not understand this command. It may be an older version.
@@ -558,6 +563,10 @@ devices that you removed since that backup may be paired again.";
             "The player could not open its port on the network.",
             Retries("Check the network of this computer."),
         ),
+        "lan_storage_slow" => (
+            "The disk with the player's state folder takes long to answer.",
+            Retries("If this stays, check that disk."),
+        ),
         "lan_service_ended" => ("It stopped by itself.", Retries("Wait a few seconds.")),
         "lan_process_not_protected" => (
             "The system did not let the player protect its key in memory.",
@@ -638,4 +647,119 @@ The systemd socket needs exactly one ListenStream= with an address and a port.",
         _ => return None,
     };
     Some((cause.into(), step))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// All that can stop the network part.
+    const REASONS: [&str; 38] = [
+        "lan_address_missing",
+        "lan_port_in_use",
+        "lan_listener_failed",
+        "lan_storage_slow",
+        "lan_service_ended",
+        "lan_process_not_protected",
+        "lan_unavailable",
+        "lan_listener_not_passed",
+        "lan_listener_invalid",
+        "lan_address_not_private",
+        "lan_port_refused",
+        "state_directory_missing",
+        "state_directory_refused",
+        "identity_unsafe_directory",
+        "identity_unsafe_file",
+        "identity_in_use",
+        "identity_key_missing",
+        "identity_key_damaged",
+        "identity_clock_wrong",
+        "identity_no_space",
+        "identity_unavailable",
+        "identity_failed",
+        "pairing_store_unsafe_directory",
+        "pairing_store_unsafe_file",
+        "pairing_store_in_use",
+        "pairing_store_damaged",
+        "pairing_store_too_large",
+        "pairing_store_invalid_identity",
+        "pairing_store_unsupported_version",
+        "pairing_store_other_identity",
+        "pairing_store_unavailable",
+        "pairing_clock_ahead",
+        "pairing_stored_clock_ahead",
+        "pairing_save_unknown",
+        "pairing_save_failed",
+        "pairing_save_invalid",
+        "pairing_save_too_large",
+        "pairing_save_no_space",
+    ];
+
+    #[test]
+    fn every_reason_has_a_text_and_a_next_step() {
+        for reason in REASONS {
+            let text = lan_failed(reason);
+            assert!(!text.contains(reason), "{text}");
+            assert!(!text.contains("does not know"), "{text}");
+            assert!(text.lines().count() >= 3, "{text}");
+            assert!(text.contains("estart the player") || text.contains("tries again by itself"));
+            assert!(text.lines().all(|line| line.len() <= 80), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_new_reason_is_shown_and_not_guessed() {
+        assert!(lan_failed("quantum_flux").contains("does not know: quantum_flux\n"));
+        for unsafe_name in ["", "a b", "\u{1b}[2J", "NAME", &"a".repeat(65)] {
+            assert!(
+                lan_failed(unsafe_name).contains("does not know: a name that cannot be shown\n")
+            );
+        }
+    }
+
+    #[test]
+    fn another_user_behind_the_socket_is_not_this_users_player() {
+        for command in [Command::Pair, Command::Paired, Command::Unpair] {
+            assert_eq!(refused(command, "wrong_user"), NO_PLAYER);
+        }
+    }
+
+    #[test]
+    fn a_lost_answer_leaves_a_removal_unknown() {
+        for error in [
+            "timed_out",
+            "client_io",
+            "invalid_response",
+            "server_io",
+            "new_name",
+        ] {
+            assert!(refused(Command::Unpair, error).ends_with(REMOVAL_UNKNOWN));
+            assert!(!refused(Command::Pair, error).contains("removed"));
+        }
+    }
+
+    #[test]
+    fn a_code_never_moves_while_its_text_grows() {
+        let code = PairCode::new(Zeroizing::new("x".repeat(1_024))).unwrap();
+        let clock = Some(clock_wrong(&Zone::Utc, u64::MAX));
+        let text = pair_text(false, "https://192.168.1.20:8443", &code, 300, true, clock);
+        assert!(text.capacity() == 4 * 1024, "{}", text.len());
+    }
+
+    #[test]
+    fn accepts_only_plain_addresses_and_codes() {
+        assert!(is_address("https://192.168.1.20:8443"));
+        assert!(is_address("https://[fd00::1]:8443"));
+        for address in [
+            "http://192.168.1.20:8443",
+            "https://192.168.1.20",
+            "https://a:1",
+            "",
+        ] {
+            assert!(!is_address(address), "{address}");
+        }
+        for code in ["", "a b", "a\n", "a=", "\u{1b}[2J", &"a".repeat(1_025)] {
+            assert!(PairCode::new(Zeroizing::new(code.into())).is_none());
+        }
+    }
 }

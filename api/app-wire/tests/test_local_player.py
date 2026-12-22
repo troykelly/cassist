@@ -61,7 +61,7 @@ OUTCOMES = {
         'identity_clock_wrong', 'identity_failed', 'identity_in_use', 'identity_no_space',
         'identity_unavailable', 'identity_key_damaged', 'identity_key_missing',
         'identity_unsafe_directory', 'identity_unsafe_file',
-        'lan_address_missing', 'lan_listener_failed', 'lan_port_in_use', 'lan_process_not_protected', 'lan_service_ended',
+        'lan_address_missing', 'lan_storage_slow', 'lan_listener_failed', 'lan_port_in_use', 'lan_process_not_protected', 'lan_service_ended',
         'lan_failed', 'lan_off', 'lan_starting',
         'pairing_store_damaged', 'pairing_store_in_use', 'pairing_store_invalid_identity', 'pairing_store_other_identity', 'pairing_store_too_large',
         'pairing_store_unavailable', 'pairing_store_unsafe_directory', 'pairing_store_unsafe_file', 'pairing_store_unsupported_version', 'pairing_stored_clock_ahead',
@@ -310,6 +310,7 @@ class LocalPlayer(unittest.TestCase):
             if path.name != 'tests.rs':
                 source = path.read_text().split('mod tests {')[0]
                 used |= set(re.findall(r'"([a-z]+(?:_[a-z]+)+|busy|internal)"', source))
+        used.remove('snake_case')  # An instruction to serde.
         stated = {}
         for names, *outcome in table('### Player error names'):
             for name in re.findall(r'`(\w+)`', names):

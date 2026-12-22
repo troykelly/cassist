@@ -513,7 +513,7 @@ client, the private socket or startup, and must not reach the wire.
 | `state_directory_missing`, `state_directory_refused`, `state_option_missing` | never | never | never |
 | `identity_clock_wrong`, `identity_failed`, `identity_in_use`, `identity_no_space`, `identity_unavailable` | never | never | never |
 | `identity_key_damaged`, `identity_key_missing`, `identity_unsafe_directory`, `identity_unsafe_file` | never | never | never |
-| `lan_address_missing`, `lan_listener_failed`, `lan_port_in_use`, `lan_process_not_protected`, `lan_service_ended` | never | never | never |
+| `lan_address_missing`, `lan_storage_slow`, `lan_listener_failed`, `lan_port_in_use`, `lan_process_not_protected`, `lan_service_ended` | never | never | never |
 | `lan_failed`, `lan_off`, `lan_starting` | never | never | never |
 | `pairing_store_damaged`, `pairing_store_in_use`, `pairing_store_invalid_identity`, `pairing_store_other_identity`, `pairing_store_too_large` | never | never | never |
 | `pairing_store_unavailable`, `pairing_store_unsafe_directory`, `pairing_store_unsafe_file`, `pairing_store_unsupported_version`, `pairing_stored_clock_ahead` | never | never | never |

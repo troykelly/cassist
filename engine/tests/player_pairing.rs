@@ -1,0 +1,686 @@
+// SPDX-License-Identifier: Apache-2.0
+//! What the owner sees of `pair`, `paired` and `unpair`: the real command, and
+//! a stand-in for the player behind its private socket.
+#![cfg(target_os = "linux")]
+
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    os::unix::{fs::DirBuilderExt, net::UnixListener},
+    path::PathBuf,
+    process::{Command, Output, Stdio},
+    sync::atomic::{AtomicU32, Ordering},
+    thread::JoinHandle,
+};
+
+/// Central European time, without any zone file.
+const EUROPE: &str = "CET-1CEST,M3.5.0,M10.5.0/3";
+const ADDRESS: &str = "https://192.168.1.20:8443";
+/// 22 December 2026, 19:14 UTC.
+const WINTER: u64 = 1_797_966_840;
+const DAY: u64 = 24 * 60 * 60;
+/// Long past every run of this test.
+const FUTURE: u64 = 4_000_000_000;
+const NO_PLAYER: &str = "\
+No player is running for this user.
+Run this as the user who started it.
+";
+
+static NEXT: AtomicU32 = AtomicU32::new(0);
+
+struct Home(PathBuf);
+
+impl Home {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "cassist-pairing-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut private = fs::DirBuilder::new();
+        private.mode(0o700);
+        private.create(&root).unwrap();
+        private.create(root.join("cassist")).unwrap();
+        Self(root)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cassist-engine"));
+        command
+            .arg("player")
+            .args(args)
+            .env("XDG_RUNTIME_DIR", &self.0)
+            .env("TZ", EUROPE)
+            .stdin(Stdio::null());
+        command
+    }
+
+    /// Answers one request with each of these lines, and returns the requests.
+    /// An empty line stands for a player that ends without an answer.
+    fn player(&self, answers: Vec<String>) -> JoinHandle<Vec<Value>> {
+        let listener = UnixListener::bind(self.0.join("cassist/player.sock")).unwrap();
+        std::thread::spawn(move || {
+            let answer = |answer: String| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                // The command may have ended already.
+                let _ = stream.write_all(answer.as_bytes());
+                serde_json::from_str(&line).unwrap()
+            };
+            answers.into_iter().map(answer).collect()
+        })
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn line(answer: &Value) -> String {
+    format!("{answer}\n")
+}
+
+fn text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap()
+}
+
+/// Exit status, standard output and standard error.
+fn shown(output: Output) -> (Option<i32>, String, String) {
+    (
+        output.status.code(),
+        text(output.stdout),
+        text(output.stderr),
+    )
+}
+
+fn run_raw(args: &[&str], answers: Vec<String>) -> (Option<i32>, String, String) {
+    let home = Home::new();
+    let count = answers.len();
+    let player = home.player(answers);
+    let output = home.command(args).output().unwrap();
+    assert_eq!(player.join().unwrap().len(), count);
+    shown(output)
+}
+
+fn run(args: &[&str], answer: &Value) -> (Option<i32>, String, String) {
+    run_raw(args, vec![line(answer)])
+}
+
+fn accepted(args: &[&str], answer: &Value) -> String {
+    let (code, stdout, stderr) = run(args, answer);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""), "{stdout}");
+    stdout
+}
+
+fn failed(stderr: &str) -> (Option<i32>, String, String) {
+    (Some(1), String::new(), stderr.into())
+}
+
+fn code() -> String {
+    "Synthetic-code_".repeat(15)
+}
+
+fn pair(new_key: bool, clock_warning: bool) -> Value {
+    json!({"lan": {"pair": {
+        "address": ADDRESS, "code": code(), "expiresInSeconds": 300,
+        "newKey": new_key, "clockWarning": clock_warning,
+    }}})
+}
+
+fn entry(number: u32, control: bool, paired_at: u64, expires_at: u64, latest: bool) -> Value {
+    json!({
+        "number": number, "control": control, "pairedAt": paired_at,
+        "expiresAt": expires_at, "latestCode": latest,
+    })
+}
+
+fn paired(pairings: &[Value], health: &[&str]) -> Value {
+    json!({"lan": {"paired": {"pairings": pairings, "health": health}}})
+}
+
+fn removal(number: Option<u32>, found: bool, saved: &str) -> Value {
+    let mut answer = json!({"found": found, "saved": saved});
+    if let Some(number) = number {
+        answer["number"] = number.into();
+    }
+    json!({"lan": {"unpair": answer}})
+}
+
+/// `unpair` first asks for the list, to say which pairing it was.
+fn unpair(id: &str, answer: &Value) -> (Option<i32>, String, String) {
+    let list = paired(&[entry(3, true, WINTER, FUTURE, false)], &[]);
+    run_raw(&["unpair", id], vec![line(&list), line(answer)])
+}
+
+#[test]
+fn pair_says_what_is_shared_before_the_code() {
+    let expected = |control: &str| {
+        format!(
+            "\
+A device that you pair sees the names of your music folders and files.
+{control}
+
+Enter this address on the device:
+
+{ADDRESS}
+
+Then enter this code. It is one code, even if it fills several lines:
+
+{}
+
+The code works once, within 5 minutes. Do not share it with anyone else.
+",
+            code()
+        )
+    };
+    let answer = pair(false, false);
+    assert_eq!(
+        accepted(&["pair"], &answer),
+        expected("It can also control the player.")
+    );
+    assert_eq!(
+        accepted(&["pair", "--view-only"], &answer),
+        expected("It cannot control the player.")
+    );
+}
+
+#[test]
+fn pair_warns_about_a_new_key_and_a_wrong_clock() {
+    let stdout = accepted(&["pair"], &pair(true, true));
+    let clock = stdout.find("This computer's clock seems to be wrong. It says ");
+    let key = stdout.find(
+        "\
+No device has been paired with this player's current key.
+If you paired devices before, the player's state folder may be missing or empty.
+Check that first, or pair them all again.
+",
+    );
+    let secret = stdout.find(&code());
+    assert!(clock.is_some() && clock < key && key < secret, "{stdout}");
+    assert!(stdout.contains("\nCorrect it before you pair a device.\n"));
+}
+
+#[test]
+fn requests_say_what_was_asked() {
+    for (args, request) in [
+        (&["pair"][..], json!({"command": "pair", "viewOnly": false})),
+        (
+            &["pair", "--view-only"],
+            json!({"command": "pair", "viewOnly": true}),
+        ),
+        (&["paired"], json!({"command": "paired"})),
+    ] {
+        let home = Home::new();
+        let player = home.player(vec![line(&json!({"error": "lan_off"}))]);
+        home.command(args).output().unwrap();
+        assert_eq!(player.join().unwrap(), [request]);
+    }
+    // The second one begins with a dash, as a whole grant ID can.
+    for id in ["3", "-AAAAAAAAAAAAAAAAAAAAA"] {
+        let home = Home::new();
+        let off = line(&json!({"error": "lan_off"}));
+        let player = home.player(vec![off.clone(), off]);
+        home.command(&["unpair", id]).output().unwrap();
+        assert_eq!(
+            player.join().unwrap(),
+            [
+                json!({"command": "paired"}),
+                json!({"command": "unpair", "pairing": id}),
+            ]
+        );
+    }
+}
+
+#[test]
+fn paired_lists_in_local_time() {
+    let list = paired(
+        &[
+            entry(12, true, WINTER, FUTURE, true),
+            // Before the change to winter time.
+            entry(3, false, WINTER - 60 * DAY, 1_000_000_000, false),
+        ],
+        &[],
+    );
+    assert_eq!(
+        accepted(&["paired"], &list),
+        "\
+Pairings, newest first. Times are in local time.
+
+ID  Access     Paired            Ends
+12  control    2026-12-22 20:14  2096-10-02 09:06
+3   view only  2026-10-23 21:14  2001-09-09 03:46 (ended)
+
+ID 12 was paired with the newest code.
+To remove a pairing, use its ID. For ID 12, run:
+cassist-engine player unpair 12
+"
+    );
+}
+
+#[test]
+fn paired_says_if_only_utc_is_known() {
+    let home = Home::new();
+    let list = paired(&[entry(3, true, WINTER, u64::MAX, false)], &[]);
+    let player = home.player(vec![line(&list)]);
+    let output = home.command(&["paired"]).env("TZ", "").output().unwrap();
+    player.join().unwrap();
+    let (code, stdout, _) = shown(output);
+    assert_eq!(code, Some(0));
+    assert!(stdout.starts_with("Pairings, newest first. Times are in UTC, not local time.\n"));
+    assert!(stdout.contains("\n3   control    2026-12-22 19:14  unknown\n"));
+}
+
+#[test]
+fn paired_shows_none_and_thirty_two() {
+    assert_eq!(
+        accepted(&["paired"], &paired(&[], &[])),
+        "No device is paired.\nTo pair one, run: cassist-engine player pair\n"
+    );
+    let highest = u32::MAX;
+    let all: Vec<_> = (0..32)
+        .map(|index| entry(highest - index, true, WINTER, FUTURE, false))
+        .collect();
+    let stdout = accepted(&["paired"], &paired(&all, &["pairing_no_place"]));
+    let rows = |line: &&str| line.contains("  control    2026-12-22 20:14  ");
+    assert_eq!(stdout.lines().filter(rows).count(), 32);
+    assert!(stdout.ends_with(
+        "
+There is no free place for another device: 32 are paired.
+To pair another one, remove a pairing first.
+"
+    ));
+}
+
+#[test]
+fn paired_explains_each_problem() {
+    for (name, expected) in [
+        (
+            "unsaved_removal",
+            "\
+A removal is not saved. If the player restarts, the device may be paired again.
+Run this again in a minute. If this note stays, remove the device
+again with its old ID: cassist-engine player unpair ID",
+        ),
+        (
+            "storage_full",
+            "\
+The disk is full, so the pairings could not be saved.
+Free some space on the disk with the player's state folder.",
+        ),
+        (
+            "save_failed",
+            "\
+The pairings could not be saved the last time.
+Check the disk with the player's state folder.",
+        ),
+        (
+            "storage_slow",
+            "\
+The player is still saving, and the disk takes long to answer.
+Run this again in a minute. If this note stays, check the disk.",
+        ),
+        (
+            "restart_needed",
+            "\
+Pairings can no longer be saved. A removed device may be paired again later.
+Restart the player, check this list, and remove devices again if needed.",
+        ),
+        (
+            "pairing_failed",
+            "\
+The player could not finish the last pairing.
+To try again with a new code, run: cassist-engine player pair",
+        ),
+        (
+            "new_problem",
+            "The player reports something this command does not know: new_problem",
+        ),
+        (
+            "\u{1b}[2J",
+            "The player reports something this command does not know: a name that cannot be shown",
+        ),
+    ] {
+        let stdout = accepted(&["paired"], &paired(&[], &[name]));
+        let (_, problem) = stdout.split_once("\n\n").unwrap();
+        assert_eq!(problem, format!("{expected}\n"), "{name}");
+    }
+    let stdout = accepted(&["paired"], &paired(&[], &["clock_behind"]));
+    assert!(stdout.contains("\nThis computer's clock seems to be wrong. It says "));
+    // Repeating the removal does not help before the restart.
+    let both = ["unsaved_removal", "restart_needed"];
+    let stdout = accepted(&["paired"], &paired(&[], &both));
+    assert!(!stdout.contains("A removal is not saved."));
+}
+
+#[test]
+fn unpair_succeeds_only_if_saved() {
+    const WHICH: &str = "Pairing 3 (control, paired 2026-12-22 20:14) is removed.\n";
+    let saved = |text: String| (Some(0), text, String::new());
+    assert_eq!(
+        unpair("3", &removal(Some(3), true, "saved")),
+        saved(format!("{WHICH}This is saved.\n"))
+    );
+    // Repeated after it was not saved.
+    assert_eq!(
+        unpair("7", &removal(Some(7), false, "saved")),
+        saved("Pairing 7 is no longer paired.\nThis is saved.\n".into())
+    );
+    assert_eq!(
+        unpair("AAAAAAAAAAAAAAAAAAAAAA", &removal(None, false, "saved")),
+        saved("No device is paired with this ID now.\nThis is saved.\n".into())
+    );
+    for (state, problem) in [
+        (
+            "not_saved",
+            "\
+But this is not saved. If the player restarts, the device may be paired again.
+Run this again:
+cassist-engine player unpair 3
+If that does not help, this shows more: cassist-engine player paired
+",
+        ),
+        (
+            "still_saving",
+            "\
+But the player is still saving this. If it restarts too early, the device may be
+paired again. To check that it is saved, run this again:
+cassist-engine player unpair 3
+",
+        ),
+        (
+            "directory_replaced",
+            "\
+But a restart of the player may bring the device back: the player's state folder
+was replaced, or could not be checked. Check that folder. Then run this again:
+cassist-engine player unpair 3
+",
+        ),
+        (
+            "half_saved",
+            "\
+The player's answer about saving this is new to this command: half_saved
+So it is not known whether this is saved.
+To see the pairings, run: cassist-engine player paired
+",
+        ),
+    ] {
+        assert_eq!(
+            unpair("3", &removal(Some(3), true, state)),
+            failed(&format!("{WHICH}{problem}"))
+        );
+    }
+}
+
+#[test]
+fn unpair_does_not_say_that_an_unknown_id_was_paired() {
+    for id in ["0", "4294967296", "9999999999"] {
+        assert_eq!(
+            unpair(id, &removal(None, false, "removed_before")),
+            failed(
+                "\
+There is no pairing with this ID. Nothing was removed.
+To see the pairings, run: cassist-engine player paired
+"
+            )
+        );
+    }
+}
+
+#[test]
+fn unpair_goes_on_without_the_list() {
+    let answers = vec![
+        line(&json!({"error": "timed_out"})),
+        line(&removal(Some(3), true, "saved")),
+    ];
+    assert_eq!(
+        run_raw(&["unpair", "3"], answers),
+        (
+            Some(0),
+            "Pairing 3 is removed.\nThis is saved.\n".into(),
+            String::new()
+        )
+    );
+}
+
+#[test]
+fn refusals_say_what_to_do_next() {
+    for (answer, expected) in [
+        (
+            json!({"error": "lan_off"}),
+            "\
+Network control of this player is off, so it cannot be used from other devices.
+To turn it on, start the player with the options --state and --lan-address.
+",
+        ),
+        (
+            json!({"error": "lan_starting"}),
+            "\
+Network control of this player is still starting.
+Wait a few seconds. Then run this again.
+",
+        ),
+        (
+            json!({"error": "lan_failed", "reason": "lan_port_in_use"}),
+            "\
+Network control of this player is not running.
+Another program uses the player's port.
+Stop that program.
+The player tries again by itself. To check, run: cassist-engine player status
+",
+        ),
+        (
+            json!({"error": "lan_failed", "reason": "identity_no_space"}),
+            "\
+Network control of this player is not running.
+The disk with the player's state folder is full.
+Free some space there.
+Then restart the player.
+",
+        ),
+        (
+            json!({"error": "lan_failed", "reason": "new_reason"}),
+            "\
+Network control of this player is not running.
+For a reason this command does not know: new_reason
+Restart the player. If this stays, look at the player's own messages.
+",
+        ),
+        (
+            json!({"error": "pairing_no_place"}),
+            "\
+There is no free place for another device: 32 are paired.
+Remove one first. To see them, run: cassist-engine player paired
+",
+        ),
+        (
+            json!({"error": "pairing_capacity"}),
+            "\
+Too many codes were made in the last few minutes, and not used.
+Wait 5 minutes. Then run this again.
+",
+        ),
+        (
+            json!({"error": "clock_not_set"}),
+            "\
+This computer's clock is not set, so no device can be paired.
+Correct the date and time. Then run this again.
+",
+        ),
+        (
+            json!({"error": "shutting_down"}),
+            "\
+The player is stopping.
+Start it again. Then run this again.
+",
+        ),
+        (
+            json!({"error": "malformed_request"}),
+            "\
+The player did not understand this command. It may be an older version.
+Restart the player. Then run this again.
+",
+        ),
+        (
+            json!({"error": "timed_out"}),
+            "\
+The player did not answer in time.
+Wait a few seconds. Then run this again.
+",
+        ),
+        (
+            json!({"error": "new_error"}),
+            "\
+The player refused this for a reason this command does not know: new_error
+Wait a few seconds. Then run this again.
+",
+        ),
+    ] {
+        assert_eq!(run(&["pair"], &answer), failed(expected), "{answer}");
+    }
+}
+
+#[test]
+fn a_player_that_ends_or_answers_nonsense_is_reported() {
+    const UNUSABLE: &str = "\
+The player gave no answer that this command can use.
+It may have stopped, or it may be another version than this command.
+To check the player, run: cassist-engine player status
+";
+    let whole = line(&pair(false, false));
+    let mut other_address = pair(false, false);
+    other_address["lan"]["pair"]["address"] = json!("https://192.168.1.20:8443\u{1b}[2J");
+    let mut new_field = pair(false, false);
+    new_field["lan"]["pair"]["more"] = json!(1);
+    let mut bad_code = pair(false, false);
+    bad_code["lan"]["pair"]["code"] = json!(format!("{}\n", code()));
+    for answer in [
+        String::new(),
+        whole[..whole.len() / 2].into(),
+        // Whole, but without its end.
+        whole.trim_end().into(),
+        line(&other_address),
+        line(&new_field),
+        line(&bad_code),
+        line(&json!({})),
+        line(&paired(&[], &[])),
+    ] {
+        // No part of a code either.
+        assert_eq!(run_raw(&["pair"], vec![answer]), failed(UNUSABLE));
+    }
+    assert_eq!(
+        run_raw(&["unpair", "3"], vec![String::new(), String::new()]),
+        failed(&format!(
+            "{UNUSABLE}\
+It is not known whether the pairing was removed.
+To check, run: cassist-engine player paired
+"
+        ))
+    );
+}
+
+#[test]
+fn without_a_player_it_claims_no_cause() {
+    let home = Home::new();
+    for args in [&["pair"][..], &["paired"], &["unpair", "3"]] {
+        let output = home.command(args).output().unwrap();
+        assert_eq!(shown(output), failed(NO_PLAYER));
+        let output = home.command(args).env_remove("XDG_RUNTIME_DIR").output();
+        assert_eq!(
+            shown(output.unwrap()),
+            failed(
+                "\
+This command cannot look for a player: this login has no private runtime folder.
+Log in directly as the user who started the player, without sudo or su.
+Then run this again.
+"
+            )
+        );
+    }
+}
+
+#[test]
+fn wrong_arguments_show_the_right_ones() {
+    let home = Home::new();
+    for (cases, expected) in [
+        (
+            &[&["pair", "--view"][..], &["pair", "--view-only", "x"]][..],
+            "\
+This command takes no other options than --view-only. Run one of these:
+cassist-engine player pair
+cassist-engine player pair --view-only
+",
+        ),
+        (
+            &[&["paired", "x"]],
+            "\
+This command takes no options. Run:
+cassist-engine player paired
+",
+        ),
+        (
+            &[
+                &["unpair"],
+                &["unpair", ""],
+                &["unpair", "+3"],
+                &["unpair", "12345678901"],
+                &["unpair", "AAAAAAAAAAAAAAAAAAAAA"],
+                &["unpair", "3", "4"],
+            ],
+            "\
+This command takes one ID from the list of pairings. To see the list, run:
+cassist-engine player paired
+To remove the pairing with ID 3, for example, run:
+cassist-engine player unpair 3
+",
+        ),
+    ] {
+        for args in cases {
+            let output = home.command(args).output().unwrap();
+            assert_eq!(shown(output), failed(expected), "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn an_output_that_nobody_reads_is_an_error_without_a_panic() {
+    let home = Home::new();
+    let closed = || {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        writer
+    };
+    let player = home.player(vec![line(&pair(false, false)); 2]);
+    let output = home.command(&["pair"]).stdout(closed()).output().unwrap();
+    let expected = failed("The answer could not be shown. Run this again.\n");
+    assert_eq!(shown(output), expected);
+    let mut command = home.command(&["pair"]);
+    let status = command.stdout(closed()).stderr(closed()).status().unwrap();
+    // 101 would be a panic.
+    assert_eq!(status.code(), Some(1));
+    player.join().unwrap();
+    for args in [&["paired", "x"][..], &["unknown"]] {
+        let status = home.command(args).stderr(closed()).status().unwrap();
+        assert_eq!(status.code(), Some(1));
+    }
+}
+
+#[test]
+fn other_commands_keep_their_short_errors() {
+    for error in ["lan_unavailable", "not_active"] {
+        let answer = json!({ "error": error });
+        assert_eq!(run(&["next"], &answer), failed(&format!("{error}\n")));
+    }
+    let home = Home::new();
+    for (args, error) in [
+        (&["next"][..], "not_running\n"),
+        (&["unknown"], "invalid_arguments\n"),
+        (&[], "invalid_arguments\n"),
+    ] {
+        let output = home.command(args).output().unwrap();
+        assert_eq!(shown(output), failed(error));
+    }
+}
