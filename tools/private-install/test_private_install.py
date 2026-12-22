@@ -208,7 +208,9 @@ class PrivateInstallTest(unittest.TestCase):
         cls.root = cls.data / 'cassist-private-player'
         cls.unit = cls.home / '.config/systemd/user' / UNIT
         cls.link = cls.unit.parent / 'default.target.wants' / UNIT
-        cls.env = {'HOME': str(cls.home), 'PATH': str(cls.stubs), 'XDG_RUNTIME_DIR': str(cls.world / 'run'),
+        cls.command = cls.home / '.local/bin/cassist-engine'
+        cls.env = {'HOME': str(cls.home), 'PATH': f'{cls.stubs}:{cls.command.parent}',
+                   'XDG_RUNTIME_DIR': str(cls.world / 'run'),
                    'XDG_CONFIG_HOME': str(cls.home / '.config'), 'RUSTFLAGS': '--bad', 'GIT_DIR': '/nonexistent'}
         for tool in TOOLS:
             (cls.stubs / tool).symlink_to(shutil.which(tool))
@@ -539,6 +541,173 @@ class PrivateInstallTest(unittest.TestCase):
         source = Path(private_install.__file__).read_text()
         self.assertNotRegex(source, r"\[[^\]]*'(sudo|enable-linger)'")
 
+    # The command
+
+    def assert_command(self, label):
+        """The link leads to the program of this version, and works when started through it."""
+        self.assertEqual(os.readlink(self.command), str(self.root / 'current/cassist-engine'))
+        self.assertIn(f'# {label}\n', self.command.read_text())
+        for program in (str(self.command), 'cassist-engine'):
+            answer = subprocess.run([program, 'player', 'status'], env=self.env, cwd='/', capture_output=True,
+                                    timeout=LIMIT)
+            self.assertEqual((answer.returncode, json.loads(answer.stdout)['state']), (0, 'stopped'))
+
+    def test_the_command_follows_the_current_version(self):
+        text = '\n'.join(self.install().output)
+        self.assertIn('To control the player, run: cassist-engine player status', text)
+        self.assert_command('one')
+        before = self.command.lstat()
+        self.upgrade_to('two')
+        self.assert_command('two')
+        self.installer().rollback()
+        self.assert_command('one')
+        self.assertEqual(self.command.lstat(), before)  # Never replaced.
+        self.command.unlink()
+        self.assertIn('There is no command', '\n'.join(self.healthy_output()))
+        self.use('one')
+        self.install()  # Puts it back, though there is nothing else to do.
+        self.assert_command('one')
+        self.command.unlink()
+        self.installer().rollback()
+        self.assert_command('two')
+
+    def test_a_foreign_command_is_never_touched(self):
+        def file():
+            self.command.write_text('mine')
+
+        def link(target):
+            return lambda: self.command.symlink_to(target)
+        self.save_world('no command')
+        current = 'cassist-private-player/current/cassist-engine'
+        for make in (file, self.command.mkdir, link('/bin/true'), link('/nonexistent'), link(self.command.name),
+                     link(f'/elsewhere/{current}'), link(f'../share/{current}'),
+                     link(self.root / 'versions/x/cassist-engine')):
+            self.load_world('no command')
+            self.command.parent.mkdir(parents=True)
+            make()
+            before = self.tree(self.command.parent)
+            tool = self.install()
+            text = '\n'.join(tool.output)
+            with self.subTest(before):
+                self.assertIn(f'{self.command} already exists and was not created by this tool', text)
+                self.assertIn(f"use the full path: '{self.root}/current/cassist-engine' player status", text)
+                self.assert_running('one')
+                self.upgrade_to('two')
+                self.installer().rollback()
+                self.assertIn('already exists', '\n'.join(self.healthy_output()))
+                self.assertIn(f'Left {self.command}: this tool did not create it.', self.uninstall_output())
+                self.assertEqual(self.tree(self.command.parent), before)
+                self.assertFalse(self.root.exists() or self.unit.exists())
+
+    def test_a_relative_link_is_foreign_from_every_folder(self):
+        self.install()
+        self.command.unlink()
+        self.command.symlink_to('../share/cassist-private-player/current/cassist-engine')
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.command.parent)  # Where the link would lead to the program.
+        self.assertIs(self.installer().our_command(), False)
+
+    def test_a_command_made_or_changed_meanwhile_is_left(self):
+        def replace():
+            self.command.unlink(missing_ok=True)
+            self.command.parent.mkdir(exist_ok=True)
+            self.command.write_text('mine')
+        tool = self.at('add command', replace)
+        self.install(tool)
+        self.assertIn('already exists', '\n'.join(tool.output))
+        self.assertEqual(self.command.read_text(), 'mine')
+        self.command.unlink()
+        self.install()
+        self.assert_command('one')
+        tool = self.at('remove command', replace)
+        tool.uninstall()
+        self.assertIn(f'Left {self.command}', '\n'.join(tool.output))
+        self.assertEqual(self.command.read_text(), 'mine')
+
+    def test_a_failed_first_install_leaves_no_command(self):
+        self.use('unhealthy')
+        self.command.parent.mkdir(parents=True)
+        self.command.symlink_to(self.root / 'current/cassist-engine')  # Left when the data was deleted by hand.
+        with self.assertRaisesRegex(Failed, 'no earlier version'):
+            self.install()
+        self.assertFalse(self.command.is_symlink())
+        self.command.write_text('mine')
+        with self.assertRaisesRegex(Failed, 'no earlier version'):
+            self.install()
+        self.assertEqual(self.command.read_text(), 'mine')
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can write everywhere')
+    def test_a_link_that_cannot_be_removed_does_not_block_the_next_install(self):
+        self.command.parent.mkdir(parents=True)
+        self.command.symlink_to(self.root / 'current/cassist-engine')
+        self.command.parent.chmod(0o500)
+        try:
+            self.use('unhealthy')
+            with self.assertRaisesRegex(Failed, 'so the service was removed'):
+                self.install()
+            self.use('one')
+            self.install()
+        finally:
+            self.command.parent.chmod(0o700)
+        self.assert_running('one')
+        self.assert_command('one')
+
+    def test_the_full_path_is_given_when_the_command_is_not_on_path(self):
+        env = {**self.env, 'PATH': str(self.stubs)}
+        profile = self.home / '.profile'
+        profile.write_text('mine')
+        for tool in (self.install(self.installer(env=env)), self.installer(env=env)):
+            if not tool.output:
+                tool.status()
+            text = '\n'.join(tool.output)
+            self.assertIn(f'{self.command.parent} is not on your PATH, so cassist-engine alone is not found.', text)
+            self.assertIn(f"use the full path: '{self.command}' player status", text)
+        self.assertEqual(profile.read_text(), 'mine')
+        other = self.stubs / 'cassist-engine'  # Found first.
+        other.symlink_to(shutil.which('true'))
+        text = '\n'.join(self.healthy_output())
+        self.assertIn(f'runs another program, {other}', text)
+        self.assertIn(f"use the full path: '{self.command}'", text)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can write everywhere')
+    def test_an_install_works_without_a_place_for_the_command(self):
+        folder = self.command.parent
+        folder.mkdir(parents=True)
+        folder.chmod(0o500)
+        try:
+            text = '\n'.join(self.install().output)
+        finally:
+            folder.chmod(0o700)
+        self.assertIn(f'The command was not added. {self.command} could not be changed', text)
+        self.assertIn(f"use the full path: '{self.root}/current/cassist-engine'", text)
+        self.assert_running('one')
+        folder.rmdir()
+        folder.write_text('a file')
+        self.assertIn('The command was not added', '\n'.join(self.install().output))
+        folder.unlink()
+        folder.symlink_to(self.music)  # Nothing is ever written to the music folder.
+        self.assertIn('is in the music folder', '\n'.join(self.install().output))
+        self.assert_running('one')
+        folder.unlink()
+        self.install()
+        self.assert_command('one')
+        folder.chmod(0o500)
+        try:
+            with self.assertRaisesRegex(Failed, 'uninstall is not finished.*chmod'):
+                self.installer().uninstall()
+        finally:
+            folder.chmod(0o700)
+        self.installer().uninstall()
+        self.assert_removed()
+
+    def test_a_command_left_alone_is_reported_and_removed(self):
+        self.command.parent.mkdir(parents=True)
+        self.command.symlink_to(self.root / 'current/cassist-engine')
+        self.assertIn(f'the command {self.command} is still there. Run uninstall', self.status_output())
+        self.installer().uninstall()
+        self.assert_removed()
+        self.assertIn('Nothing to remove', self.uninstall_output())
+
     # Interrupted work
 
     def stopped_during_upgrade(self):
@@ -590,7 +759,7 @@ class PrivateInstallTest(unittest.TestCase):
         tool = self.installer()
         tool.rollback()
         self.assert_running('one', 'two')
-        self.assertIn('rollback cannot undo this', tool.output[-1])
+        self.assertIn('rollback cannot undo this', '\n'.join(tool.output))
         self.refuse('check out that commit and run install', lambda: self.installer().rollback())
         self.load_world('fresh')
         self.stopped_during_upgrade()
@@ -1138,6 +1307,7 @@ class PrivateInstallTest(unittest.TestCase):
         self.unit.unlink()
         steps = self.refuse('No service file proves', lambda: self.installer().uninstall())[-1]
         for step in (f'systemctl --user stop {UNIT}', f'rm -- {shlex.quote(str(self.link))}',
+                     f'rm -- {shlex.quote(str(self.command))}',
                      f'rm -r --one-file-system -- {quoted}'):
             self.assertIn(f'\n    {step}', steps)
         self.assertTrue((self.state / 'active').exists())
@@ -1761,7 +1931,11 @@ class PrivateInstallTest(unittest.TestCase):
                 self.assert_running('one')
             else:
                 self.assertFalse(self.unit.exists() or (self.state / 'active').exists())
-        self.each_step('fresh', self.install, lambda: self.assert_running('one'), settled)
+
+        def check():
+            self.assert_running('one')
+            self.assert_command('one')
+        self.each_step('fresh', self.install, check, settled)
 
     def test_interrupted_upgrade(self):
         self.install()

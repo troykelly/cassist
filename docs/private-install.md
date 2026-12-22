@@ -67,11 +67,32 @@ tools/private-install/private_install.py uninstall
   an edited service file and any other file that changes the service. Such a file
   makes `status` fail only if it clearly removes protection. Settings that the
   tool does not know are reported as not confirmed.
-- **uninstall** removes the service and files this tool created, and nothing else.
+- **uninstall** removes the service, command and files this tool created, and
+  nothing else.
 
 Exit codes: 0 success, 1 failed or unhealthy, 2 refused, 130 interrupted. A
 refusal comes before the requested change, but a run that has already passed its
 checks may first repair what an interrupted run left behind.
+
+## Controlling the player
+
+`install` adds the command `~/.local/bin/cassist-engine`, a link to the installed
+program, so the commands in [the player guide](local-player.md) work as written:
+
+```sh
+cassist-engine player status
+```
+
+The link always leads to the current version, also after `upgrade` and `rollback`.
+Both put it back if it is missing. If something else has that name, the tool
+leaves it alone, finishes the install and prints the full path to use. It does
+the same if it cannot add the link. A link with the full path of this install's
+`current` program counts as the tool's own, even if you made it, so `uninstall`
+removes it.
+
+If `~/.local/bin` is not on your `PATH`, or another program with that name comes
+first, the tool says so and prints the full path. It never edits shell profiles.
+`status` repeats this advice.
 
 ## If something goes wrong
 
@@ -140,6 +161,7 @@ the player runs needs a service restart after it returns.
 | --- | --- |
 | Versions, settings and lock | `~/.local/share/cassist-private-player/` |
 | Service | `~/.config/systemd/user/cassist-player.service` |
+| Command | `~/.local/bin/cassist-engine`, a link to `current/cassist-engine` in the data folder |
 
 `XDG_DATA_HOME` and `XDG_CONFIG_HOME` are respected. The service file names the
 data folder that owns it. A run with another data folder is refused, as is any

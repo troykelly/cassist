@@ -281,6 +281,7 @@ class Installer:
         self.lock_file = self.root / 'lock'
         self.unit = self.base('XDG_CONFIG_HOME', '.config') / 'systemd/user' / UNIT
         self.default_unit = self.unit
+        self.command = Path(self.home or '/') / '.local/bin' / BINARY
         self.removing = False
         self.proven = False  # Whether a service file of ours names this install folder.
         self.lock_fd = None
@@ -1321,6 +1322,7 @@ class Installer:
         self.manage('daemon-reload')
         self.confirm_stopped()
         self.systemctl('reset-failed', UNIT)
+        self.remove_command()
         self.step('remove current')
         self.unlink(self.root / '.current.tmp')
         if self.current.is_symlink():
@@ -1357,6 +1359,92 @@ class Installer:
             if not link.is_symlink() or real(link) not in (real(unit), real(self.unit)):
                 raise Refused(f'{shown(str(link))} enables another {UNIT}, which this tool did not create.')
         return found
+
+    # The command: a link in ~/.local/bin to the current program, for typing by hand.
+
+    def our_command(self):
+        """True for our link, False for anything else there, None for nothing.
+
+        A link is ours if it leads to this install's current program.
+        """
+        try:
+            target = Path(os.readlink(self.command))
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as error:
+            if error.errno == errno.EINVAL:  # Not a link.
+                return False
+            raise
+        return (target.is_absolute() and target.parts[-2:] == ('current', BINARY)
+                and real(target.parent.parent) == real(self.root))
+
+    def left_command(self):
+        """[our link] if it can be seen, else []."""
+        try:
+            return [self.command] if self.our_command() else []
+        except OSError:
+            return []
+
+    def add_command(self, entry):
+        """Add the link unless something is there. The player works without it, so this never fails a run."""
+        try:
+            if self.our_command() is None:
+                if self.within(self.command.parent, entry['library'], self.mounts()):
+                    self.say(f'{shown(str(self.command.parent))} is in the music folder, where nothing is written.')
+                else:
+                    self.step('add command')
+                    self.command.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        os.symlink(self.current / BINARY, self.command)  # Never replaces anything.
+                    except FileExistsError:
+                        pass  # Someone was faster; command_help() says what is there.
+                    except OSError as error:
+                        error.filename = str(self.command)  # Otherwise it names the program.
+                        raise
+                    sync_directory(self.command.parent)
+        except Refused as error:
+            self.say(f'The command was not added. {error}')
+        except OSError as error:
+            self.say(f'The command was not added. {self.blocked(error)}')
+        self.say(self.command_help())
+
+    def command_help(self):
+        """How to control the player from this shell."""
+        program = self.current / BINARY
+        use = f'To control the player, use the full path: {shlex.quote(str(program))} player status'
+        try:
+            ours = self.our_command()
+        except OSError as error:
+            return f'{shown(str(self.command))} could not be checked: {error.strerror}. {use}'
+        if ours is None:
+            return f'There is no command {shown(str(self.command))}. {use}'
+        if not ours:
+            return (f'{shown(str(self.command))} already exists and was not created by this tool, so it was left '
+                    f'alone. It may be another program. {use}')
+        use = f'To control the player, use the full path: {shlex.quote(str(self.command))} player status'
+        path = self.env.get('PATH', '')
+        found = shutil.which(BINARY, path=path)
+        if found and real(found) != real(program):
+            return f'In this shell, {BINARY} runs another program, {shown(found)}. {use}'
+        if not found and real(self.command.parent) not in [real(place) for place in path.split(os.pathsep)
+                                                           if os.path.isabs(place)]:
+            return (f'{shown(str(self.command.parent))} is not on your PATH, so {BINARY} alone is not found. '
+                    f'Some systems add it at the next login. {use}')
+        return f'To control the player, run: {BINARY} player status'
+
+    def remove_command(self):
+        """Remove our link. Anything else in its place stays."""
+        try:
+            if self.our_command():
+                self.step('remove command')
+                if self.our_command() and self.unlink(self.command):  # Still there, and still ours.
+                    sync_directory(self.command.parent)
+        except OSError as error:
+            if self.removing:
+                raise
+            self.say(self.blocked(error))  # A leftover link must not block the next install.
+        if self.removing and self.our_command() is False:
+            self.say(f'Left {shown(str(self.command))}: this tool did not create it.')
 
     def confirm_stopped(self):
         service = self.service()
@@ -1490,6 +1578,7 @@ class Installer:
                          f'Sound from the service was not tested: play a track to check it. {self.sound_help(entry)}')
             if changed:
                 self.say(changed)
+            self.add_command(entry)
         self.explain_linger()
 
     def renew(self, entry):
@@ -1588,6 +1677,7 @@ class Installer:
             changed, _ = self.drop_ins()
             if changed:
                 self.say(changed)
+            self.add_command(target)
 
     def advice(self, state):
         if state['pending'] == UNINSTALL:
@@ -1628,8 +1718,9 @@ class Installer:
         if not active:
             running = self.service().get('ActiveState', 'inactive') not in ('inactive', 'failed')
             left = present or running or self.links(self.unit)
-            self.say('Not installed, but a service is still there. Run uninstall to remove it.' if left
-                     else 'Not installed.')
+            self.say('Not installed, but a service is still there. Run uninstall to remove it.' if left else
+                     f'Not installed, but the command {shown(str(self.command))} is still there. '
+                     'Run uninstall to remove it.' if self.left_command() else 'Not installed.')
             return False
         self.say(f'Active version: {active["commit"]}')
         self.say('Rollback version: ' + (state['previous']['commit'] if state['previous'] else 'none'))
@@ -1676,6 +1767,7 @@ class Installer:
                 problems.append('The player runs, but the last playback failed.')
                 if player.get('error') in ('output_unavailable', 'output_failed'):
                     problems.append(self.sound_help(active))
+            self.say(self.command_help())
             self.explain_linger()
         for problem in problems:
             self.say(problem)
@@ -1709,7 +1801,8 @@ class Installer:
         units = self.guard(removing=True)
         links = [link for unit in (self.unit, self.default_unit, *units) for link in self.links(unit)]
         service = self.service()
-        if not self.root.exists() and not units and not links and service.get('LoadState') == 'not-found':
+        if (not self.root.exists() and not units and not links and not self.left_command()
+                and service.get('LoadState') == 'not-found'):
             self.say('Nothing to remove.')
             return
         try:
@@ -1752,7 +1845,8 @@ class Installer:
             raise Refused(what, *problems, 'So nothing was removed, and a player may still be running. '
                           'Log in normally as this user and run uninstall again.')
         root = shlex.quote(str(self.root))
-        steps += [f'ls -lR -- {root}', f'rm -r --one-file-system -- {root}']
+        steps += [f'ls -lR -- {root}', *(f'rm -- {shlex.quote(str(path))}' for path in self.left_command()),
+                  f'rm -r --one-file-system -- {root}']
         raise Refused(what, *reasons, 'So nothing was removed. If the listing shows only files you do not need, you '
                       'can finish by hand with these commands:\n    ' + '\n    '.join(steps))
 
@@ -1766,7 +1860,7 @@ class Installer:
             removed = self.remove_links(units)
         start = ('Its start link was removed, so the player will not start by itself again.' if removed else
                  'No link that starts the player by itself was found.')
-        left = ', '.join(shown(str(path)) for path in (*units, self.root))
+        left = ', '.join(shown(str(path)) for path in (*units, *self.left_command(), self.root))
         raise Failed(f'The uninstall is not finished. {" ".join(problems)} {start} '
                      f'A player that is running was not stopped. Still there: {left}. To finish, log in normally '
                      'as this user and run uninstall again.')
