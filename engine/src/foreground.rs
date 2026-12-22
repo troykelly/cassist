@@ -391,7 +391,10 @@ mod lifetime_tests {
     };
 
     fn foreground() -> Foreground {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        foreground_on(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
+    }
+
+    fn foreground_on(listener: TcpListener) -> Foreground {
         let origin = format!("https://{}", listener.local_addr().unwrap());
         let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
         let service = LocalService::start(
@@ -483,6 +486,43 @@ mod lifetime_tests {
                 // death; exercise the same consuming join explicitly.
                 foreground.service.shutdown().unwrap();
             }
+        });
+    }
+
+    // Linux only: shutting down a duplicate makes the listener itself fail,
+    // so the real worker exits. That is not portable to macOS.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_worker_exit_ends_idle_supervised_commands() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let duplicate = listener.try_clone().unwrap();
+            // The manager stays connected and silent: only the service's own
+            // terminal notification can end this exchange.
+            let (_manager, mut input) = duplex(8);
+            let (mut output, mut replies) = duplex(8);
+            let work = supervise_commands::<false>(
+                &mut input,
+                &mut output,
+                foreground_on(listener),
+                std::future::pending(),
+            );
+            let fail = async {
+                let mut ready = [0; 3];
+                replies.read_exact(&mut ready).await.unwrap();
+                assert_eq!(ready, [0, 1, 0x80]);
+                socket2::SockRef::from(&duplicate)
+                    .shutdown(std::net::Shutdown::Both)
+                    .unwrap();
+            };
+            let (result, ()) = timeout(DEADLINE, async { tokio::join!(work, fail) })
+                .await
+                .expect("worker exit was not observed");
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
         });
     }
 

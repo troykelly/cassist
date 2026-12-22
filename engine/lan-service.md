@@ -92,7 +92,7 @@ worker activation or new LAN command is installed by this integration.
 
 One control thread and one current-thread reactor run off the render path. At
 most eight accepted connections can have application work concurrently, and at
-most 32 are accepted in any rolling second. Excess demand waits in the bounded
+most 32 accept attempts are made in any rolling second. Excess demand waits in the bounded
 OS listen backlog; transport errors/timeouts are possible without an HTTP
 reply. There is no unbounded application accept queue. A five-second monotonic
 deadline covers TLS and HTTP including the upgrade response; ordinary HTTP also
@@ -100,6 +100,21 @@ finishes its response and TLS shutdown in this budget. Idle authority maintenanc
 per second. Shutdown stops accept, drops the listener, cancels the connection
 tasks, and joins the worker. Time limits bound application work; they are not
 real-time OS scheduling guarantees or upstream network protections.
+
+Accept can fail for one connection. Such a failure drops that connection and
+counts as an attempt, exactly like a connection that succeeds, so it gives a
+peer no cheaper way to use up the limit. When descriptors or memory run out, the
+next attempt waits 250 ms. Neither wait delays shutdown, expiry, revocation or
+connections already accepted, and an idle listener has no retry timer. Only an
+accept error that describes the listener itself ends the service. Separately, an
+unexpected internal failure of a connection task still ends it. The per-platform
+classification is in `src/lan_service/accept.rs`. Unknown OS errors are treated
+as belonging to one connection.
+
+The limits are shared by all peers, not kept per peer. One host can still delay
+others by using all 32 attempts each second or by holding all eight connections
+until their deadlines. While a resource shortage or an unrecognised error lasts,
+the service stays alive but may accept nobody; the owner is not notified.
 
 Rustls offers TLS 1.3/1.2 with a full handshake on each connection, no session
 storage, tickets, or early data. HTTP/1.1 uses one request per connection. No
