@@ -47,21 +47,60 @@ terminal generation after EOF, error or drop (never reports presentation).
 The private worker now drives that publication with a single scoped decoder,
 one loan and one completion slot. It sleeps on a capture, completion, drain
 event or one absolute packet/observation deadline. No repeating render timer,
-catch-up burst, alternate clock, network retry or detached decoder is used.
+unspaced burst, alternate clock, network retry or detached decoder is used.
+
+Packets are paced from their schedule, not from the previous actual send. The
+first send starts the schedule, each later due time is 950,000 ns after the
+previous due time, and no packet leaves before its due time or its packet
+window opens. Media periods are 999,000 to 1,001,002 ns over the accepted clock
+rates, so the schedule always gains on the media and the window's opening edge
+then sets the long-term rate. A packet that wakes late is sent at once if its
+window is still open. Later packets then catch up in order, with `min_gap_ns`
+as the least time between send admissions. The gap must be 250,000 to
+500,000 ns; `start_stream` refuses anything else as `InvalidCadence`, since a
+gap near the period cannot recover wake latency.
+
+With gap `g` and constant wake latency below about `1 ms - g`, lateness does not
+accumulate. At the nominal rate, a stall that leaves a packet `D` late makes at
+most `D / (1 ms - g - wake latency) + 1` packets run closer than 950,000 ns.
+There is no separate cap: `D` is limited only by the packet window, so a wider
+window permits a longer catch-up run. A late first send does not cause such a
+run. It is worked off at 49 to 51 µs per packet, depending on the clock rate,
+and until then that much less of the window is left to absorb a stall. Beyond
+the window the stream still ends as `Late`, with no skipped, repeated or
+reordered packet. Seek and URL-switch boundaries keep the same schedule and gap.
+These bounds cover send admission only, with no claim about wire spacing or
+presentation accuracy.
+
+One measurement, as evidence and not a promise: a single 5 s release run of
+`kernel_timer_paces_a_sustained_loopback_stream` with a 500,000 ns gap, on an
+idle aarch64 virtual machine (Linux 7.0.14-linuxkit, 24 CPUs) over loopback.
+All 5,000 packets were sent and received.
+
+| Lateness | p50 | p99 | p99.9 | max |
+| --- | --- | --- | --- | --- |
+| Alarm | 0.315 ms | 0.379 ms | 0.457 ms | 0.900 ms |
+| Send after its window opened | 0.354 ms | 0.464 ms | 0.589 ms | 0.992 ms |
+
+Typical lateness left little room under the 0.5 ms (`1 ms - g`) condition for
+lateness not to accumulate. Rare worse wakes were absorbed. Target hardware,
+behaviour under load, wire spacing and audible output are unmeasured.
+
 The private Linux composition reads checked `CLOCK_MONOTONIC` in the
 collector's time namespace for semantic checks, including the recheck before
-handoff. A bounded (50 µs maximum) monotonic/`Instant` bracket converts the
-next absolute sleep or the existing authority preparation deadline, not media
-timestamps. The lower edge makes the sleep no earlier than the logical target
-and the preparation cutoff no later than the authority deadline. A timer wake
-does not authorize egress: the owner rechecks the clock and packet window.
+handoff. The worker sleeps on one reusable `CLOCK_MONOTONIC` timer descriptor
+per stream, armed at the exact absolute deadline. Its runtime must have Tokio
+I/O enabled. A failure to create, arm or read the timer ends the stream; there
+is no coarser fallback. Other platforms have no production schedule. A timer
+wake does not authorize egress: the owner rechecks the clock and packet window.
+A bounded (50 µs maximum) monotonic/`Instant` bracket still converts the
+authority preparation deadline, not packet alarms or media timestamps. Its
+lower edge makes the preparation cutoff no later than the authority deadline.
 Regression, failed reads or unusable brackets cannot produce a send right.
-This adds no timer, queue, allocation, clock device or network I/O. Each
-converted sleep samples the system's monotonic clock twice around one `Instant`
-read. Each event wake and timing handoff uses a checked direct monotonic read.
 The 50 µs cutoff deliberately trades availability for bounded conversion:
 preemption can retire an otherwise healthy route. The historical synthetic
-clock cost probe does not measure these Linux clock calls or scheduling latency.
+clock cost probe measures neither these Linux clock and timer calls nor
+scheduling latency.
 Linux `CLOCK_MONOTONIC` and `Instant` do not measure suspended time;
 the trusted owner and collector still have to fence on suspend/resume,
 namespace or scheduler replacement, and stale or lost qualified captures.
@@ -175,7 +214,7 @@ configuration and binds the nonblocking sink once. Only engine callers may
 integrate it; there is no new LAN command or advertised capability. Each
 `poll` does at most one render and synchronous handoff. A refreshed clock
 observation changes the next advisory wake; sample the same trusted monotonic
-domain again just before the atomic send permit. The admission spacing floor
+domain again just before the atomic send permit. The minimum admission gap
 also applies when checked windows overlap. `NeedsRefresh` requires a clock
 event or expiry wake, not polling. The command deadline governs start only;
 active authority loss must revoke the fence. The sink's contract forbids
@@ -190,7 +229,7 @@ blocking file read. A shared reservation retains the physical slot until
 both local cleanup and outstanding worker/completion teardown finish.
 
 Clock loss, a missed window, missing input, revocation or transport backpressure
-retires the RTP cursor without retry or catch-up. EOF discards a final non-full
+retires the RTP cursor without retry. EOF discards a final non-full
 packet without padding. Graph/output borrows remain exclusive, and only
 authenticated presentation evidence may advance a checkpoint. Synthetic clock
 and loopback tests prove mechanics only; the owner does not qualify a PHC/NIC,

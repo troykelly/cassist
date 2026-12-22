@@ -10,21 +10,29 @@ use crate::{
     },
     url_source::FixedHttpsWave,
 };
-use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
-    },
-    time::Duration,
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, OnceLock,
 };
+#[cfg(test)]
+use std::time::Duration;
 use tokio::sync::mpsc;
 
-/// Linux semantic checks read the capture's actual CLOCK_MONOTONIC domain.
-/// Instant is only a sleep/authority-deadline conversion, never a clock input.
+#[cfg(target_os = "linux")]
+mod timer;
+
+/// Linux semantic checks read the capture's actual CLOCK_MONOTONIC domain, and
+/// packet alarms wait in it. Instant is only an authority-deadline conversion,
+/// never a clock input.
+///
+/// No other platform has a production schedule. Their fixtures use Tokio's
+/// timer, whose whole-millisecond rounding cannot pace 1 ms packets.
 #[cfg(target_os = "linux")]
 pub(super) struct Monotonic {
     // None is sticky loss. Zero is a valid first sample or initial baseline.
     last: std::cell::Cell<Option<u64>>,
+    // One descriptor per stream, closed with this owner after the paced loop.
+    timer: std::cell::OnceCell<timer::Timer>,
 }
 
 /// A local scheduling conversion, not a PHC or programme correlation. Reject
@@ -48,7 +56,14 @@ impl Monotonic {
     pub(super) fn new() -> Self {
         Self {
             last: Some(0).into(),
+            timer: std::cell::OnceCell::new(),
         }
+    }
+
+    async fn expired(&self, deadline: u64) -> io::Result<()> {
+        let timer = self.timer.get().ok_or(io::ErrorKind::NotConnected)?;
+        let now = self.now().ok_or(io::ErrorKind::Other)?;
+        timer.expired(now, deadline).await
     }
 
     fn checked(&self, value: Option<u64>) -> Option<u64> {
@@ -76,6 +91,11 @@ impl ProbeSchedule {
 // a fixture can choose event readiness in a synthetic time domain.
 pub(super) trait Schedule {
     type Alarm: Copy;
+    /// Acquire the alarm inside the worker's runtime, before the first packet.
+    /// Failure ends the stream; there is no coarser fallback.
+    fn open(&self) -> io::Result<()> {
+        Ok(())
+    }
     fn now(&self) -> Option<u64>;
     fn sample(&self) -> Option<(Instant, u64, u64)>;
     fn at(&self, value: u64) -> Option<Self::Alarm>;
@@ -126,7 +146,15 @@ pub(super) trait Schedule {
 
 #[cfg(target_os = "linux")]
 impl Schedule for Monotonic {
-    type Alarm = tokio::time::Instant;
+    /// Absolute CLOCK_MONOTONIC nanoseconds, exactly as the stream asked.
+    type Alarm = u64;
+
+    fn open(&self) -> io::Result<()> {
+        if self.timer.get().is_none() {
+            let _ = self.timer.set(timer::Timer::new()?);
+        }
+        Ok(())
+    }
 
     fn now(&self) -> Option<u64> {
         self.checked(crate::broadcast_clock::ptp::linux::sample::monotonic_ns().ok())
@@ -141,14 +169,7 @@ impl Schedule for Monotonic {
     }
 
     fn at(&self, value: u64) -> Option<Self::Alarm> {
-        let (anchor, lower, _) = self.sample()?;
-        // Lower edge gives a conservative not-before sleep. Every wake is
-        // rechecked in CLOCK_MONOTONIC; this conversion grants no send right.
-        Some(
-            anchor
-                .checked_add(Duration::from_nanos(value.saturating_sub(lower)))?
-                .into(),
-        )
+        Some(value)
     }
 
     async fn wait<'a>(
@@ -158,7 +179,7 @@ impl Schedule for Monotonic {
         decoded: &mut mpsc::Receiver<Decoded<'a>>,
         alarm: Self::Alarm,
     ) -> Wake<'a> {
-        wait(fence, captures, decoded, alarm).await
+        wait(fence, captures, decoded, self.expired(alarm)).await
     }
 }
 
@@ -190,7 +211,11 @@ impl Schedule for ProbeSchedule {
         decoded: &mut mpsc::Receiver<Decoded<'a>>,
         alarm: Self::Alarm,
     ) -> Wake<'a> {
-        wait(fence, captures, decoded, alarm).await
+        wait(fence, captures, decoded, async {
+            tokio::time::sleep_until(alarm).await;
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -398,6 +423,7 @@ pub(super) enum Wake<'a> {
     Retired,
     Capture(Option<Capture>),
     Alarm,
+    AlarmLost,
     Decode(Option<Decoded<'a>>),
 }
 
@@ -407,13 +433,13 @@ async fn wait<'a>(
     fence: &HandoffFence,
     captures: &mut ClockInbox,
     decoded: &mut mpsc::Receiver<Decoded<'a>>,
-    alarm: tokio::time::Instant,
+    alarm: impl std::future::Future<Output = io::Result<()>>,
 ) -> Wake<'a> {
     tokio::select! {
         biased;
         _ = fence.drained() => Wake::Retired,
         capture = captures.events.recv() => Wake::Capture(capture),
-        _ = tokio::time::sleep_until(alarm) => Wake::Alarm,
+        expiry = alarm => expiry.map_or(Wake::AlarmLost, |()| Wake::Alarm),
         completion = decoded.recv() => Wake::Decode(completion),
     }
 }
@@ -580,6 +606,8 @@ pub(super) fn run_with_decoder<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
     )
 }
 
+/// The serialized owner loop, with at most one authorized change.
+/// `runtime` must have I/O enabled: the Linux packet alarm is a descriptor.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_owner<'a, Sink, Commit>(
     owner: &mut Published<'a, '_, Sink>,
@@ -745,6 +773,9 @@ where
             Some((seek.programme, result, seek.commit))
         });
         let result = runtime.block_on(async {
+            if monotonic.open().is_err() {
+                return End::InvalidAlarm;
+            }
             let Some(mut now) = monotonic.now() else {
                 return End::MonotonicLost;
             };
@@ -782,6 +813,7 @@ where
                 now = woke_at;
                 match wake {
                     Wake::Retired => break End::Retired,
+                    Wake::AlarmLost => break End::InvalidAlarm,
                     Wake::Capture(event) => match event {
                         Some(sample) => {
                             if admission.submit(clock, now, sample).is_err() {
@@ -973,7 +1005,7 @@ fn idle_wait_is_pending_with_no_self_wake_until_fence_or_alarm() {
         }
     }
     let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
+        .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
@@ -983,24 +1015,18 @@ fn idle_wait_is_pending_with_no_self_wake_until_fence_or_alarm() {
         let count = Arc::new(Count(0.into()));
         let waker = Waker::from(Arc::clone(&count));
         let mut cx = Context::from_waker(&waker);
-        // A healthy kernel can preempt an individual bracket. Test bounded
-        // fresh attempts, never retry inside the live production schedule.
         #[cfg(target_os = "linux")]
-        let real_alarm = |delay| {
-            (0..32)
-                .find_map(|_| {
-                    let schedule = Monotonic::new();
-                    let absolute = schedule.now()?.checked_add(delay)?;
-                    let alarm = schedule.at(absolute)?;
-                    Some((schedule, absolute, alarm))
-                })
-                .expect("no acceptable Linux monotonic bracket in bounded fixture attempts")
-        };
-        #[cfg(target_os = "linux")]
-        let (_, _, idle_alarm) = real_alarm(5_000_000_000);
+        let schedule = Monotonic::new();
         #[cfg(not(target_os = "linux"))]
-        let idle_alarm = tokio::time::Instant::now() + Duration::from_secs(5);
-        let mut idle = std::pin::pin!(wait(&fence, &mut captures, &mut decoded, idle_alarm));
+        let schedule = ProbeSchedule::new(Instant::now(), 0);
+        schedule.open().unwrap();
+        let after = |delay| {
+            let absolute = schedule.now().unwrap() + delay;
+            (absolute, schedule.at(absolute).unwrap())
+        };
+        let (_, idle_alarm) = after(3_600_000_000_000);
+        let mut idle =
+            std::pin::pin!(schedule.wait(&fence, &mut captures, &mut decoded, idle_alarm));
         assert!(idle.as_mut().poll(&mut cx).is_pending());
         tokio::time::sleep(Duration::from_millis(12)).await;
         assert_eq!(count.0.load(Ordering::Relaxed), 0);
@@ -1010,20 +1036,48 @@ fn idle_wait_is_pending_with_no_self_wake_until_fence_or_alarm() {
             idle.as_mut().poll(&mut cx),
             Poll::Ready(Wake::Retired)
         ));
+        // The same schedule re-arms from the abandoned far deadline.
         let fresh = Arc::new(HandoffFence::default());
         let (_provider, mut captures) = clock_slot(&fresh);
         let (_decoder, mut decoded) = mpsc::channel(1);
-        #[cfg(target_os = "linux")]
-        let (schedule, absolute, expiry) = real_alarm(2_000_000);
-        #[cfg(not(target_os = "linux"))]
-        let expiry = tokio::time::Instant::now() + Duration::from_millis(2);
+        let (absolute, expiry) = after(2_000_000);
         assert!(matches!(
-            wait(&fresh, &mut captures, &mut decoded, expiry).await,
+            schedule
+                .wait(&fresh, &mut captures, &mut decoded, expiry)
+                .await,
             Wake::Alarm
         ));
-        assert!(tokio::time::Instant::now() >= expiry);
-        #[cfg(target_os = "linux")]
         assert!(schedule.now().unwrap() >= absolute);
+        // A stop outranks an alarm that is already due.
+        let (_, due) = after(0);
+        fresh.revoke();
+        assert!(matches!(
+            schedule
+                .wait(&fresh, &mut captures, &mut decoded, due)
+                .await,
+            Wake::Retired
+        ));
+    });
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn missing_alarm_ends_the_wait_instead_of_falling_back() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let fence = Arc::new(HandoffFence::default());
+        let (_provider, mut captures) = clock_slot(&fence);
+        let (_decoder, mut decoded) = mpsc::channel(1);
+        let schedule = Monotonic::new();
+        let alarm = schedule.now().unwrap() + 1_000_000;
+        assert!(matches!(
+            schedule
+                .wait(&fence, &mut captures, &mut decoded, alarm)
+                .await,
+            Wake::AlarmLost
+        ));
     });
 }
 

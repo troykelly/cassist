@@ -1,5 +1,7 @@
 //! Serialized continuous owner with one loaned 48-frame decode slot.
 #[cfg(all(test, target_os = "linux"))]
+mod pacing;
+#[cfg(all(test, target_os = "linux"))]
 mod seek_successor;
 use super::{
     first_block::{render_direct, ArmedFence, FRAMES},
@@ -35,12 +37,27 @@ use std::{
 
 const SAMPLES: usize = FRAMES * 2;
 pub(crate) type SeekApply<'a> = dyn FnMut(Instant, &dyn Fn() -> Instant) -> bool + 'a;
-// 48 frames at 48 kHz, rounded up at the maximum clock rate accepted by
-// BroadcastClock (nominal * 1.001). Overlapping windows cannot permit bursts.
-const MIN_GAP_NS: u64 = 999_001;
+// 48 frames at 48 kHz, rounded down at the maximum clock rate accepted by
+// BroadcastClock (nominal * 1.001): the least media period.
+#[cfg(any(target_os = "linux", test))] // same gate as its only user, least_ns
+const LEAST_PERIOD_NS: u64 = 999_000;
+// Scheduled due times step by this, about 5% faster than the media at every
+// accepted rate. A late first send therefore regains its stall margin at about
+// 50 us per packet instead of keeping it or bursting. The opening edge of the
+// packet window supplies the exact rate once the schedule meets it.
+const SCHEDULE_STEP_NS: u64 = 950_000;
+// Catch-up spacing. The floor caps catch-up at four packets per millisecond.
+// The ceiling leaves almost half of every period to recover lateness: a gap
+// near the period loses ordinary wake latency until the window is missed.
+const MIN_GAP_NS: u64 = 250_000;
+const MAX_GAP_NS: u64 = 500_000;
 
-/// Configured off the hot path by an authorized route owner. A spacing floor
-/// is an admission policy, not a claim about physical wire spacing.
+/// Configured off the hot path by an authorized route owner.
+///
+/// `min_gap_ns` is the least time between consecutive send admissions, reached
+/// only while late packets catch up; on-time packets follow the media period.
+/// `start_stream` refuses values outside 250,000..=500,000 ns. It is an
+/// admission policy, not a claim about physical wire spacing.
 pub struct StreamStart<'a> {
     pub fence: &'a HandoffFence,
     pub budget: Budget,
@@ -336,6 +353,9 @@ struct Active<'a, 'o, 'p, Sink> {
     programme: u64,
     content: u64,
     last_admitted: Option<u64>,
+    // Least time for the next packet, stepped from the previous due time and
+    // not from the actual send, so wake latency cannot accumulate.
+    due: Option<u64>,
     slot: Slot,
     // Keep the target through sink teardown as well as adapter abandonment.
     run: Arc<Run<'a>>,
@@ -358,7 +378,7 @@ impl<'a, 'p> Ready<'a, 'p> {
         sink: Sink,
     ) -> Result<Stream<'a, 'o, 'p, Sink>, StreamError> {
         let commit = StreamError::Commit;
-        if config.min_gap_ns.get() < MIN_GAP_NS {
+        if !(MIN_GAP_NS..=MAX_GAP_NS).contains(&config.min_gap_ns.get()) {
             return Err(StreamError::InvalidCadence);
         }
         self.validate(
@@ -445,6 +465,7 @@ impl<'a, 'p> Ready<'a, 'p> {
                 programme,
                 content,
                 last_admitted: None,
+                due: None,
                 slot: Slot::Free([0.; SAMPLES]),
             }),
         })
@@ -479,8 +500,7 @@ impl<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>> Stream<'a, '_, '_, Sink> {
 
     /// Only a sealed local source may be replaced. Refuse before the caller can
     /// start a helper, open a socket or consume the one-shot policy. Also
-    /// returns the least time to the boundary: the owner enforces its minimum
-    /// gap between packets. That is a lower bound, not a forecast.
+    /// returns the least time to the boundary, a lower bound and not a forecast.
     #[cfg(any(target_os = "linux", test))] // same gate as the only composed caller
     pub(crate) fn switch_work(
         &self,
@@ -496,7 +516,7 @@ impl<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>> Stream<'a, '_, '_, Sink> {
         let work = self.mapping_work(programme, frame)?;
         // `state.programme` is unsent, so this many whole gaps must follow it.
         let packets = programme.checked_sub(state.programme)? / FRAMES as u64;
-        let least = packets.checked_mul(state.min_gap_ns.get())?;
+        let least = least_ns(packets, state.min_gap_ns.get(), state.budget.max_lead_ns)?;
         Some((
             SwitchWork { work, gate },
             std::time::Duration::from_nanos(least),
@@ -579,7 +599,9 @@ impl<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>> Stream<'a, '_, '_, Sink> {
         Ok(())
     }
 
-    /// Exactly one decision per call. Never reread, catch up or queue a datagram.
+    /// Exactly one decision per call. Never reread, skip or queue a datagram.
+    /// A late packet is sent at once if its window is still open; those after
+    /// it catch up in order, no closer than the configured minimum gap.
     /// The caller samples the same trusted CLOCK_MONOTONIC domain used by #125.
     pub fn poll(
         &mut self,
@@ -627,6 +649,21 @@ impl<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>> Stream<'a, '_, '_, Sink> {
     pub fn stop(&mut self) {
         self.state.take();
     }
+}
+
+/// Least time from now, with a packet still unsent, to the send `packets` later.
+/// Every packet between them takes the minimum gap. Separately, now is no later
+/// than the unsent packet's window close, and the later send no earlier than its
+/// own window opening. Those openings are at least `LEAST_PERIOD_NS` apart per
+/// packet, and a window is shorter than `max_lead_ns` by more than the clock can
+/// drift over one observation age. If now is past the close, the stream ends and
+/// never reaches the later packet.
+#[cfg(any(target_os = "linux", test))] // same gate as its only caller
+fn least_ns(packets: u64, min_gap_ns: u64, max_lead_ns: u64) -> Option<u64> {
+    let paced = packets
+        .checked_mul(LEAST_PERIOD_NS)?
+        .saturating_sub(max_lead_ns);
+    Some(packets.checked_mul(min_gap_ns)?.max(paced))
 }
 
 fn decode_position_matches(
@@ -689,6 +726,7 @@ impl<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>> Active<'a, '_, '_, Sink> {
             })
             .transpose()?
             .unwrap_or(now)
+            .max(self.due.unwrap_or(now))
             .max(window.earliest_ns());
         if earliest > window.latest_ns() {
             return Err(StreamError::MissedCadence);
@@ -841,6 +879,11 @@ impl<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>> Active<'a, '_, '_, Sink> {
         {
             return Err(commit(FirstBlockError::Block));
         }
+        let due = self.due.or(sent).ok_or(StreamError::MissedCadence)?;
+        self.due = Some(
+            due.checked_add(SCHEDULE_STEP_NS)
+                .ok_or(StreamError::MissedCadence)?,
+        );
         self.last_admitted = sent;
         self.programme = self
             .programme
