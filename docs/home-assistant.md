@@ -127,8 +127,8 @@ Home Assistant, in writing and for one exact commit. There are no automatic upda
   network control is possible, but **not recommended**, because it then runs without the
   protection of that service. A damaged or hostile music file that takes over the player,
   or the program that decodes your music, could then change your files and use the network
-  as you. It could also read the player's secret key, as every other program of your user
-  can. Read the security limit in the [player's guide](local-player.md#pairing-devices)
+  as you. It could also read or change the player's secret key and its pairings, and pair a
+  device of its own. Read the security limit in the [player's guide](local-player.md#pairing-devices)
   first.
 - If you do it anyway: only one player can run for your user. So stop the service with
   `systemctl --user stop cassist-player`, and start the player by hand as that guide
@@ -136,9 +136,10 @@ Home Assistant, in writing and for one exact commit. There are no automatic upda
   `systemctl --user start cassist-player`. The service also starts by itself at your next
   login or restart.
 - The player must come from the same commit. If you use the installer, update it from that
-  commit first.
-- Home Assistant needs the internet at the first start with Cassist, because it downloads
-  the Python packages that Cassist needs.
+  commit before you stop its service, because an update starts the service again.
+- Home Assistant needs the internet when you first add Cassist, because it then downloads
+  the Python packages that Cassist needs. It needs them again in a new container, and
+  after an update of Home Assistant on Operating System.
 
 ### Install or update
 
@@ -148,21 +149,28 @@ Run this in the configuration folder of Home Assistant, the one with
 ```sh
 COMMIT=PUT-THE-COMMIT-HERE
 test -f configuration.yaml &&
+echo "$COMMIT" | grep -Eqx '[0-9a-f]{64}' &&
 mkdir cassist-new &&
 curl -fL -o cassist-new/cassist.tar.gz "https://github.com/troykelly/cassist/archive/$COMMIT.tar.gz" &&
 tar -xzf cassist-new/cassist.tar.gz -C cassist-new &&
 rm -r "cassist-new/cassist-$COMMIT/custom_components/cassist/tests" &&
 echo "$COMMIT" > "cassist-new/cassist-$COMMIT/custom_components/cassist/installed-commit.txt" &&
 mkdir -p custom_components &&
-rm -rf custom_components/cassist &&
+{ test ! -e custom_components/cassist || mv custom_components/cassist cassist-new/old; } &&
 mv "cassist-new/cassist-$COMMIT/custom_components/cassist" custom_components/ &&
 rm -r cassist-new && echo "Installed $COMMIT"
 ```
 
 It replaces the old files only after the new ones have arrived. If it does not end with
-`Installed`, do not restart Home Assistant. Check that you are in the right folder, delete
-the folder `cassist-new`, and run all the lines again, until you see `Installed`. Then
-restart Home Assistant completely. An update keeps your pairing.
+`Installed`, do not restart Home Assistant:
+
+1. Check that you are in the right folder, and that `COMMIT` is the whole number, 64
+   digits and letters from a to f.
+2. If there is a folder `cassist-new/old` and no `custom_components/cassist`, put the old
+   files back: `mv cassist-new/old custom_components/cassist`
+3. Delete the folder `cassist-new`, and run all the lines again.
+
+After `Installed`, restart Home Assistant completely. An update keeps your pairing.
 
 To see which commit is installed, run `cat custom_components/cassist/installed-commit.txt`
 in the same folder. Home Assistant shows version 0.0.0 for every commit.
@@ -180,7 +188,8 @@ the title and status look right, [pair again](#pair-again) with control.
 
 ### Remove
 
-**Remove the player first, then the files.** Only Cassist itself can delete its key.
+**Remove the player first, then the files.** Home Assistant deletes the key only while
+Cassist is installed.
 
 1. Go to **Settings > Devices & services > Cassist**, open the three dots next to the
    player and select **Delete**. Do this for every Cassist player.
