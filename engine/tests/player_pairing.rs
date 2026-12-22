@@ -520,11 +520,13 @@ Usually, this computer has got a new address.
             "\
 Network control of this player is not running.
 The time in the saved pairings is far ahead of this computer's clock.
-Correct the date and time, then restart the player. Only if this message stays,
-the clock was far ahead before, and every device must be paired again: stop the
-player. In the folder that the option --state names, rename the folder
-\"pairings\" to an unused name, such as \"pairings-old\". Change nothing else
-there. Then start the player.
+Correct the date and time. The player then tries again by itself. If it does
+not, restart it. To check, run: cassist-engine player status
+Only if the date and time are right and this message stays, the clock was far
+ahead before, and every device must be paired again: stop the player. In the
+folder that the option --state names, rename the folder \"pairings\" to an
+unused name, such as \"pairings-old\". Change nothing else there. Then start
+the player.
 ",
         ),
         (
