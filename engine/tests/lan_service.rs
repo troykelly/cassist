@@ -193,6 +193,19 @@ impl Peer {
         body: &[u8],
         tls: &mut StreamOwned<ClientConnection, CountedSocket>,
     ) -> Reply {
+        let response = self.exchange_raw(host, head, body, tls);
+        let mut reply = Reply::parse(&response);
+        reply.tls_bytes = (tls.sock.bytes_out, tls.sock.bytes_in);
+        reply
+    }
+
+    fn exchange_raw(
+        &self,
+        host: &str,
+        head: &str,
+        body: &[u8],
+        tls: &mut StreamOwned<ClientConnection, CountedSocket>,
+    ) -> Vec<u8> {
         let head = head.replace("@host", &format!("{host}:{}", self.address.port()));
         let mut request = head.into_bytes();
         request.extend_from_slice(body);
@@ -200,9 +213,7 @@ impl Peer {
         tls.flush().unwrap();
         let mut response = Vec::new();
         tls.read_to_end(&mut response).unwrap();
-        let mut reply = Reply::parse(&response);
-        reply.tls_bytes = (tls.sock.bytes_out, tls.sock.bytes_in);
-        reply
+        response
     }
 }
 
@@ -882,6 +893,41 @@ fn app_wss_rejects_wrong_upgrade_and_wire_data() {
     assert!(
         matches!(ws.read().unwrap(),Message::Close(Some(reason)) if reason.code==CloseCode::Protocol)
     );
+}
+
+#[test]
+fn app_upgrade_denial_matches_shared_client_fixture() {
+    // The Home Assistant client tests consume this file. Changing these bytes
+    // changes when that client treats its stored credential as rejected.
+    let shared: Value = serde_json::from_str(include_str!(
+        "../../custom_components/cassist/tests/upgrade_denial.json"
+    ))
+    .unwrap();
+    let f = setup("127.0.0.1", "127.0.0.1:0");
+    let (receipt, grant) = app_pair(&f);
+    assert!(f.service.revoke_grant(grant).unwrap());
+    let unknown = app_head(&json!(NONCE));
+    for (case, head) in [
+        ("missing", format!("{UPGRADE}\r\n")),
+        ("malformed", unknown.replace("Bearer ", "Basic ")),
+        (
+            "duplicate",
+            unknown.replace(
+                "\r\n\r\n",
+                &format!("\r\nAuthorization: Bearer {NONCE}\r\n\r\n"),
+            ),
+        ),
+        ("unknown", unknown),
+        ("revoked", app_head(&receipt["accessToken"])),
+    ] {
+        let mut tls = f.peer("127.0.0.1", &leaf_pin(&f.leaf)).unwrap();
+        let response = f.exchange_raw("127.0.0.1", &head, &[], &mut tls);
+        assert_eq!(
+            std::str::from_utf8(&response).unwrap(),
+            shared["response"].as_str().unwrap(),
+            "{case} bearer"
+        );
+    }
 }
 
 #[test]

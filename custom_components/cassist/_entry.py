@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
 DOMAIN = "cassist"
+APPROVAL_REQUIRED = "Cassist setup was not explicitly approved"
 AUTH_REQUIRED = "Fresh Cassist approval is required"
 VERIFICATION_FAILED = "Cassist verification failed"
 # Core 2026.10 requires boolean success; 2026.11 switches entry hooks to
@@ -66,11 +67,11 @@ async def async_verify_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         raise ConfigEntryError(VERIFICATION_FAILED)
     approval = _APPROVAL.get()
     if approval is None or approval.binding is None:
-        raise ConfigEntryError(AUTH_REQUIRED)
+        raise ConfigEntryError(APPROVAL_REQUIRED)
     authorized_hass, authorized_entry, owner, handle, store = approval.binding
     if authorized_hass is not hass or authorized_entry is not entry or owner is not asyncio.current_task():
         del handle, store
-        raise ConfigEntryError(AUTH_REQUIRED)
+        raise ConfigEntryError(APPROVAL_REQUIRED)
     approval.binding = None
     del authorized_hass, authorized_entry, owner
     error = None

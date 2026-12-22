@@ -2,6 +2,7 @@
 
 import base64
 import ipaddress
+import json
 import ssl
 import tempfile
 from datetime import UTC, datetime, timedelta
@@ -28,6 +29,10 @@ HELLO = {
     "type": "hello", "version": 1, "engineInstance": INSTANCE,
     "connectionId": b64(b"c" * 16), "binding": "direct_tls", "maxInFlight": 1,
 }
+# The engine's lan_service test asserts these exact bytes against real output.
+UPGRADE_DENIAL = json.loads(
+    Path(__file__).with_name("upgrade_denial.json").read_text(encoding="ascii"),
+)["response"].encode("ascii")
 
 
 def leaf(key, san, expired):

@@ -158,7 +158,7 @@ cd -- "$repo"
 "${clean[@]}" "$py" -B - <<'PY'
 import unittest
 
-for pattern, minimum in (("test_local_client.py", 20), ("test_core_lifecycle.py", 7)):
+for pattern, minimum in (("test_local_client.py", 24), ("test_core_lifecycle.py", 7)):
     suite = unittest.defaultTestLoader.discover("custom_components/cassist/tests", pattern)
     if suite.countTestCases() < minimum:
         raise SystemExit("expected HA test suite missing")
