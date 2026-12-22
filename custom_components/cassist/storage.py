@@ -206,9 +206,8 @@ class PairingFile:
         those it replaced go. Their attempts need no proof: the owner has
         removed what they led to.
         """
-        saved = await self._saved_handles()
 
-        def change(data: dict[str, Any]) -> bool:
+        def change(data: dict[str, Any], saved: set[str] | None) -> bool:
             pairings = data["pairings"]
             own = set(_lineage(pairings, handle)) - (remaining or set())
             ended = _bound(data, own | {handle})
@@ -221,7 +220,7 @@ class PairingFile:
             )
             return bool(ended or gone or rest)
 
-        await self._change(change, may_wait=True)
+        await self._change_knowing_entries(change)
 
     async def delete(self, handle: str) -> None:
         """Forget the token of a removed entry, and the attempt it came from."""
@@ -360,16 +359,22 @@ class PairingFile:
         Core sets up a new one, Core does not plan to save it, and it is gone
         after a restart. The attempt is then the only trace of the pairing.
         """
-        if (saved := await self._saved_handles()) is None:
-            raise StorageFailed
-        await self._change(lambda data: self._drop_unused(data, used, saved), may_wait=True)
+
+        def change(data: dict[str, Any], saved: set[str] | None) -> bool:
+            if saved is None:
+                raise StorageFailed
+            return self._drop_unused(data, used, saved)
+
+        await self._change_knowing_entries(change)
 
     def _drop_unused(self, data: dict[str, Any], used: set[str], saved: set[str]) -> bool:
         """Keep attempts without a saved entry: each still needs its repair."""
         proven = used & saved
         ended = _bound(data, _with_replaced(data, proven))
-        # Core's file can still name an older token, which counts after a crash.
-        keep = saved | _with_replaced(data, used - proven)
+        # Core's file can still name an older token, which counts after a crash,
+        # or an entry that is just being removed. Whatever is in only one of
+        # the two keeps what it replaced, so that remove() finds it.
+        keep = saved | _with_replaced(data, used ^ saved)
         for attempt in ended:
             self._forget(data, attempt)
         keep |= set(self._open.values())
@@ -483,6 +488,18 @@ class PairingFile:
         """
         await self._finish(self._change_locked(change, may_wait))
 
+    async def _change_knowing_entries(
+        self, change: Callable[[dict[str, Any], set[str] | None], bool]
+    ) -> None:
+        """Read Core's entries under the same lock, and also if cancelled."""
+
+        async def work() -> None:
+            async with self._lock:
+                saved = await self._saved_handles()
+                await self._change_now(lambda data: change(data, saved), may_wait=True)
+
+        await self._finish(work())
+
     async def _finish[T](self, work: Coroutine[Any, Any, T]) -> T:
         task = self._hass.async_create_task(work, "cassist pairing file")
         task.add_done_callback(lambda done: done.cancelled() or done.exception())
@@ -493,15 +510,20 @@ class PairingFile:
         self, change: Callable[[dict[str, Any]], bool], may_wait: bool
     ) -> None:
         async with self._lock:
-            data = await self._read(self._store)
-            if self._hass.state is CoreState.stopping and not may_wait:
-                raise StorageFailed
-            ended = self._apply_ended(data)
-            if not change(data) and not ended:
-                return
-            await self._save(data)
-            for attempt in ended:
-                self._ended.pop(attempt, None)
+            await self._change_now(change, may_wait)
+
+    async def _change_now(
+        self, change: Callable[[dict[str, Any]], bool], may_wait: bool
+    ) -> None:
+        data = await self._read(self._store)
+        if self._hass.state is CoreState.stopping and not may_wait:
+            raise StorageFailed
+        ended = self._apply_ended(data)
+        if not change(data) and not ended:
+            return
+        await self._save(data)
+        for attempt in ended:
+            self._ended.pop(attempt, None)
 
     async def _save(self, data: dict[str, Any]) -> None:
         # While it stops, Core only queues the write for its last moment.

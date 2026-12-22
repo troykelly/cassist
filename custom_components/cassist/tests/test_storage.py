@@ -371,6 +371,52 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.disk()["attempts"], {})
         self.assertNotIn(stray, self.disk()["pairings"])
 
+    async def test_cancelled_removal_still_deletes_the_token(self):
+        handle = await self.file.save(credentials())
+        self.core_saves()
+        gate, read = asyncio.Event(), self.file._saved_handles
+
+        async def slow():
+            await gate.wait()
+            return await read()
+
+        with patch.object(self.file, "_saved_handles", slow):
+            removing = asyncio.create_task(self.file.remove(handle, set()))
+            await asyncio.sleep(0)
+            removing.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await removing
+            gate.set()
+            await self.hass.async_block_till_done()
+        self.assertEqual(self.disk()["pairings"], {})
+
+    async def test_cores_file_is_read_after_earlier_changes(self):
+        attempt = await self.file.begin_attempt(None)
+        handle = await self.file.save(credentials(), attempt=attempt)
+        self.core_saves(handle)
+        await self.file._lock.acquire()
+        tidying = asyncio.create_task(self.file.tidy({handle}))
+        for _ in range(5):
+            await asyncio.sleep(0.01)
+        self.core_saves()  # the entry is gone by the time it is tidy's turn
+        self.file._lock.release()
+        await tidying
+        self.assertEqual(self.disk()["attempts"].keys(), {attempt})
+
+    async def test_tidy_during_a_removal_leaves_no_false_repair(self):
+        first = await self.file.begin_attempt(None)
+        old = await self.file.save(credentials(), attempt=first)
+        other = await self.file.save(credentials())
+        self.file = self.restarted()
+        new = await self.replaced(old)
+        self.core_saves(new, other)
+        # Core has taken the entry off its list, but not yet called remove().
+        await self.file.tidy({other})
+        self.assertEqual(self.disk()["pairings"].keys(), {old, new, other})
+        await self.file.remove(new, {other})
+        self.assertEqual((self.disk()["pairings"].keys(), self.disk()["attempts"]), ({other}, {}))
+        self.assertEqual(await self.restarted().leftovers({other}), [])
+
     async def test_remove_takes_only_its_own_if_cores_file_is_unclear(self):
         stray = await self.file.save(credentials())
         new = await self.replaced(await self.file.save(credentials()))
