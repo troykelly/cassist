@@ -52,9 +52,13 @@ What remains:
 
 ### The list of paired controllers
 
-`paired_controllers` lists the stored controllers from memory, newest first: controller ID, grant ID, permission, time of pairing and expiry, never a token or digest. The time of pairing is the expiry minus 30 days, so it is right only while every pairing lasts 30 days, and wrong if the clock was wrong when pairing. Two devices with the same permission, paired in the same minute, look alike: if in doubt, revoke both and pair again.
+`paired_controllers` lists the stored controllers from memory, newest first: number, name, controller ID, grant ID, permission, time of pairing and expiry, never a token or digest. The time of pairing is wrong if the clock was wrong at that moment.
 
-Possible later: a label that the owner gives, and a stored time of pairing. Both need a new version of the store.
+The number is the short ID for the owner. A controller keeps it for life, and no other one gets it: the next number is stored with the controllers and only rises. A pairing whose save failed uses one up, so numbers can have gaps. Numbers start again from an earlier point, so that an old number can then mean another device, after a reset, if `controllers.json` was deleted, in a new or empty directory, and if an older copy of the store was restored.
+
+The name is for a label that the owner gives. It is always empty, as nothing can set it yet. It holds at most 64 bytes, without control or text-direction characters. Before anything can set a name, rules for blank, invisible and duplicate names must be decided: the store accepts them today.
+
+This is version 2 of the store. Version 1 had no numbers, names or times of pairing. A file of version 1 is refused as `pairing_store_unsupported_version` and is not converted, because no player ever used that version.
 
 ### Locks and slow disks
 
@@ -66,7 +70,7 @@ Lock order: the store lock, then the authority lock. Each snapshot is taken with
 - Keep capacity for revocations apart from redemptions. Otherwise redemptions that wait for a slow disk can keep a revocation from starting.
 - The callback of a revocation runs with the authority locked. Close the sockets of revoked controllers there. Do not lock the authority, call the store, wait or panic.
 - Answer `NotSaved`, `ClockBehind` and `Unavailable` with `503`, never `401`. Otherwise a client gives up a valid grant or credential.
-- Answer `Capacity` like a rate limit, with `429` and `Retry-After`. If all 32 stored places are taken, only an expiry or a revocation helps.
+- Answer `Capacity` and `NoPlace` like a rate limit, with `429` and `Retry-After`. `NoPlace` means that all 32 stored places are taken: only an expiry or a revocation helps.
 - `stop` can wait forever, for a disk that hangs or for redemptions that wait before it. Stop new work first, and limit how long the shutdown waits for it. `clock_behind` never waits for the disk.
 - After a revocation was saved, open the directory path again and check it with `is_directory` before reporting it as saved.
 
