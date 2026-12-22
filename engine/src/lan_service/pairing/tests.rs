@@ -740,6 +740,23 @@ fn a_revoked_controller_loses_its_socket_while_the_disk_hangs() {
     assert_eq!(service.paired_controllers().unwrap().len(), 1);
 }
 
+/// A `Held` is all that the player keeps of this service for a call.
+#[test]
+fn a_command_that_the_player_still_has_does_not_keep_the_directory() {
+    use crate::lan_service::player::orders::Slot;
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    pair(&service, &player(&service));
+    let id = service.paired_controllers().unwrap()[0].controller_id;
+    let orders = service.state.app.controllers().get(id);
+    let command = orders.open(Slot::Command, orders.number()).ok().unwrap();
+    drop(orders);
+    service.shutdown().unwrap();
+    let again = fixture.start().unwrap();
+    assert_eq!(again.paired_controllers().unwrap().len(), 1);
+    drop(command);
+}
+
 #[test]
 fn a_shutdown_waits_for_a_pairing_that_is_being_saved() {
     let fixture = Fixture::new();
