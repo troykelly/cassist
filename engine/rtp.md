@@ -74,8 +74,10 @@ ingress and handles silence and skipped intervals as gaps. A late pull returns
 only the current interval; it never decodes or sends a burst to catch up. A
 stall at least one window long closes ingress and clears all buffered positions.
 An explicit rejoin drops queued datagrams and permits a new ingress sequence
-mapping without resetting the local deadlines. Clock errors are reported; the
-owner must stop serving the failed timing path.
+mapping without resetting the local deadlines. The first packet accepted after
+it waits a full preroll, rounded up to that grid, with silence until then; the
+window must therefore be at least two intervals longer than preroll. Clock
+errors are reported; the owner must stop serving the failed timing path.
 
 This is an unshared, free-running receive schedule. It adds no audio backend,
 sender authorization, discovery, clock recovery, or sync qualification. The

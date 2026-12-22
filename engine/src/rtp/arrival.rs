@@ -97,11 +97,21 @@ impl Timeline {
             );
             return Ok(());
         };
-        let lead = deadline
-            .checked_duration_since(now)
-            .ok_or_else(timing_error)?;
-        let ahead = u64::try_from(lead.as_nanos() * self.rate / self.period_numerator)
-            .map_err(|_| timing_error())?;
+        let previous = match (self.origin, self.next.checked_sub(1)) {
+            (Some(origin), Some(previous)) => origin.checked_add(self.offset(previous)?),
+            _ => None,
+        };
+        let ahead = if previous == Some(now) {
+            // Exactly on the grid. Compare the rounded deadline itself: at
+            // 44.1 kHz two can be a fraction of 1 ns less than a period apart.
+            1
+        } else {
+            let lead = deadline
+                .checked_duration_since(now)
+                .ok_or_else(timing_error)?;
+            u64::try_from(lead.as_nanos() * self.rate / self.period_numerator)
+                .map_err(|_| timing_error())?
+        };
         self.hold = self.preroll.saturating_sub(ahead);
         Ok(())
     }
@@ -136,7 +146,12 @@ impl Timeline {
 impl Arrival {
     /// Caller prequalifies the exact route independently. SSRC and peer are
     /// filters only; ordinary L16 multicast is not authenticated or encrypted.
-    /// Preroll must fit the fixed bounded reorder window.
+    ///
+    /// `window` must be at least `preroll + 2`. Rounding a rejoin up to the
+    /// local grid can add almost one interval to preroll. The remaining
+    /// `window - preroll - 1` intervals bound how much later than its successors
+    /// the first packet may arrive. With no such margin, a slightly late first
+    /// packet puts every later one outside the window until another rejoin.
     pub fn join(
         group: Group,
         peer: SocketAddr,
@@ -145,7 +160,7 @@ impl Arrival {
         preroll: usize,
         ssrc: u32,
     ) -> io::Result<Self> {
-        if preroll == 0 || preroll >= window {
+        if preroll == 0 || preroll > window.saturating_sub(2) {
             return Err(super::invalid("invalid arrival playout preroll"));
         }
         let receiver = Receiver::new(format, window, Some(ssrc))
@@ -262,9 +277,7 @@ impl Arrival {
     /// Explicit owner action; never triggered by a stray or reordered packet.
     /// A failed join leaves the ingress detached while deadlines continue. The
     /// next accepted packet plays at the first deadline at least one preroll
-    /// away. Due pulls before it return silence. Rounding up to the grid adds
-    /// up to one interval of delay, which reduces room for early packets. Use
-    /// a window of at least `preroll + 2` to keep one interval of that room.
+    /// away. Due pulls before it return silence.
     pub fn rejoin(&mut self) -> io::Result<()> {
         self.detach();
         self.ingress = Some(self.group.join(self.peer)?);
@@ -303,6 +316,7 @@ mod tests {
     }
 
     fn sized(format: L16, window: usize, preroll: usize) -> Arrival {
+        assert!(preroll + 2 <= window, "sizes refused by join");
         Arrival {
             group: group(9),
             peer: (Ipv4Addr::LOCALHOST, 10).into(),
@@ -427,32 +441,76 @@ mod tests {
     }
 
     #[test]
-    fn rejoin_holds_exact_silence_for_each_phase_and_smallest_window() {
-        for preroll in 1..=3 {
-            // A packet accepted exactly on the grid needs no rounding up.
-            for (phase, silent) in [(0, preroll - 1), (1, preroll), (999, preroll)] {
-                let (mut arrival, grid) = stalled(preroll + 1, preroll);
-                let first = grid + Duration::from_micros(phase);
-                let packets = wire(6);
-                let arrivals: Vec<_> = packets
-                    .iter()
-                    .enumerate()
-                    .map(|(index, bytes)| (first + index as u32 * INTERVAL, bytes.as_slice()))
-                    .collect();
-                let mut expected = vec![0.0; silent];
-                expected.extend((0..6).map(level));
-                assert_eq!(
-                    play(&mut arrival, &arrivals, silent + 6),
-                    expected,
-                    "preroll {preroll}, phase {phase} us"
-                );
+    fn smallest_window_holds_exact_silence_and_survives_a_late_first_packet() {
+        for preroll in [1, 2, 3, 62] {
+            for late in [0, 1] {
+                // A packet accepted exactly on the grid needs no rounding up.
+                for (phase, silent) in [(0, preroll - 1), (1, preroll), (5, preroll)] {
+                    let (mut arrival, grid) = stalled(preroll + 2, preroll);
+                    let first = grid + Duration::from_micros(phase);
+                    let packets = wire(20);
+                    // Later packets are `late` intervals early for the first.
+                    let arrivals: Vec<_> = packets
+                        .iter()
+                        .enumerate()
+                        .map(|(index, bytes)| {
+                            let at = first + index.saturating_sub(late) as u32 * INTERVAL;
+                            (at, bytes.as_slice())
+                        })
+                        .collect();
+                    let mut expected = vec![0.0; silent];
+                    expected.extend((0..20).map(level));
+                    assert_eq!(
+                        play(&mut arrival, &arrivals, silent + 20),
+                        expected,
+                        "preroll {preroll}, late {late}, phase {phase} us"
+                    );
+                }
             }
         }
     }
 
     #[test]
+    fn join_refuses_windows_without_rejoin_margin_before_opening_a_socket() {
+        let peer = (Ipv4Addr::LOCALHOST, 10).into();
+        for (window, preroll) in [
+            (0, 1),
+            (1, 1),
+            (2, 0),
+            (2, 1),
+            (4, 3),
+            (4, 4),
+            (64, 63),
+            (64, usize::MAX),
+            (usize::MAX, usize::MAX),
+        ] {
+            let refused = Arrival::join(group(9), peer, millisecond(), window, preroll, 7);
+            assert_eq!(
+                refused.err().map(|error| error.to_string()).as_deref(),
+                Some("invalid arrival playout preroll"),
+                "window {window}, preroll {preroll}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejoin_on_a_rounded_deadline_adds_no_interval() {
+        let sample = Instant::now();
+        let mut timeline = Timeline::new(L16::new(10, 44_100, 2, 1).unwrap(), 2);
+        timeline.anchor(sample).unwrap();
+        for _ in 0..441 {
+            let deadline = timeline.deadline().unwrap().unwrap();
+            assert_eq!(timeline.advance(deadline).unwrap(), 0);
+            timeline.anchor(deadline).unwrap();
+            assert_eq!(timeline.hold, 1);
+            timeline.anchor(deadline + Duration::from_nanos(1)).unwrap();
+            assert_eq!(timeline.hold, 2);
+        }
+    }
+
+    #[test]
     fn repeated_stalls_each_rebuild_preroll_and_count_skips() {
-        let (mut arrival, mut grid) = stalled(4, 3);
+        let (mut arrival, mut grid) = stalled(5, 3);
         let packets = wire(2);
         for _ in 0..3 {
             let first = grid + INTERVAL / 2;
@@ -481,9 +539,9 @@ mod tests {
 
     #[test]
     fn rejoin_reorder_keeps_the_first_accepted_packets_deadline() {
-        let (mut arrival, grid) = stalled(3, 2);
+        let (mut arrival, grid) = stalled(4, 2);
         let first = grid + INTERVAL / 2;
-        let packets = wire(4);
+        let packets = wire(5);
         let mut foreign = packets[0].clone();
         foreign[11] ^= 1;
         for (index, bytes, expected) in [
@@ -492,7 +550,7 @@ mod tests {
             (2, &packets[1], Receive::Dropped(Error::Duplicate)),
             (3, &packets[0], Receive::Accepted),
             (4, &packets[0], Receive::Dropped(Error::Duplicate)),
-            (5, &packets[3], Receive::Dropped(Error::ResyncRequired)),
+            (5, &packets[4], Receive::Dropped(Error::ResyncRequired)),
         ] {
             assert_eq!(
                 feed(&mut arrival, first, bytes),
@@ -503,10 +561,11 @@ mod tests {
         let arrivals = [
             (first + INTERVAL, packets[2].as_slice()),
             (first + 2 * INTERVAL, packets[3].as_slice()),
+            (first + 3 * INTERVAL, packets[4].as_slice()),
         ];
         assert_eq!(
-            play(&mut arrival, &arrivals, 5),
-            [0.0, level(0), level(1), level(2), level(3)]
+            play(&mut arrival, &arrivals, 6),
+            [0.0, level(0), level(1), level(2), level(3), level(4)]
         );
     }
 
