@@ -117,10 +117,12 @@ impl Table {
             (offset.abs() < 2 * DAY).then_some(offset)
         };
         let changes: Vec<_> = times
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .zip(kinds)
             .map(|(time, kind)| {
-                let time = i64::from_be_bytes(time.try_into().ok()?);
+                let time = i64::from_be_bytes(*time);
                 Some((time, offset(usize::from(*kind))?))
             })
             .collect::<Option<_>>()?;
@@ -206,7 +208,7 @@ struct Change {
 
 enum Day {
     /// From 1. Never counts 29 February.
-    WithoutLeapDay(i64),
+    OfCommonYear(i64),
     /// From 0.
     OfYear(i64),
     /// The fifth week means the last one. Weekday 0 is Sunday.
@@ -263,7 +265,7 @@ impl Change {
         let new_year = days(year, 1, 1);
         let day = match self.day {
             Day::OfYear(day) => new_year + day,
-            Day::WithoutLeapDay(day) => {
+            Day::OfCommonYear(day) => {
                 let leap = days(year, 3, 1) - days(year, 2, 1) == 29;
                 new_year + day - 1 + i64::from(leap && day >= 60)
             }
@@ -341,7 +343,7 @@ fn change(rest: &mut &str) -> Option<Change> {
             weekday,
         }
     } else if skip(rest, 'J') {
-        Day::WithoutLeapDay(number(rest, 1..=365)?)
+        Day::OfCommonYear(number(rest, 1..=365)?)
     } else {
         Day::OfYear(number(rest, 0..=365)?)
     };
