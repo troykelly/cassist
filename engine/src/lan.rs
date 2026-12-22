@@ -18,6 +18,11 @@ use std::{
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(target_os = "linux")]
+#[allow(dead_code)] // The errno values in its errors are read only by Debug.
+mod persist;
+#[cfg(all(test, target_os = "linux"))]
+mod restore_tests;
 #[cfg(test)]
 mod tests;
 
@@ -30,6 +35,9 @@ const MAX_ID_LEN: usize = 64;
 const GRANT_SECS: u64 = 300;
 const RECOVERY_SECS: u64 = 60;
 const CREDENTIAL_SECS: u64 = 30 * 24 * 60 * 60;
+/// A stored authority refuses a new pairing that would live for less than this.
+/// Its time never goes back, so a clock behind it shortens new pairings.
+const MIN_CREDENTIAL_SECS: u64 = 7 * 24 * 60 * 60;
 const MAX_WIRE_INTEGER: u64 = (1 << 53) - 1;
 type Hash = [u8; 32];
 
@@ -212,6 +220,7 @@ pub struct AccessList {
     graph_edits: Vec<Box<str>>,
     library_accounts: Vec<Box<str>>,
     local_wave: Option<[u8; 16]>,
+    local_player: bool,
 }
 impl AccessList {
     pub fn new(
@@ -227,6 +236,7 @@ impl AccessList {
             graph_edits: ids(graph_edits, 16)?,
             library_accounts: Vec::new(),
             local_wave: None,
+            local_player: false,
         };
         if !result
             .graph_edits
@@ -241,6 +251,9 @@ impl AccessList {
     /// Authorize only these locally provisioned provider account aliases.
     /// Not provider identifiers, URLs, or a session-sharing permission.
     pub fn with_library_accounts(mut self, accounts: &[&str]) -> Result<Self, InvalidScope> {
+        if self.local_player {
+            return Err(InvalidScope);
+        }
         self.library_accounts = ids(accounts, 16)?;
         Ok(self)
     }
@@ -253,6 +266,22 @@ impl AccessList {
             ..Self::new(&[], &[], &[], &[]).expect("empty ACL")
         }
     }
+
+    /// The player on this machine, and nothing else. The permission of the
+    /// grant decides between reading its state and controlling it.
+    pub fn for_local_player() -> Self {
+        Self {
+            local_player: true,
+            ..Self::new(&[], &[], &[], &[]).expect("empty ACL")
+        }
+    }
+
+    /// Whether this is exactly `for_local_player`. The store has no field for
+    /// any other right, so only such a grant may be stored.
+    fn only_local_player(&self) -> bool {
+        *self == Self::for_local_player()
+    }
+
     fn visible(&self, scope: Scope<'_>) -> bool {
         scope.targets.iter().all(|id| includes(&self.targets, id))
             && scope.sources.iter().all(|id| includes(&self.sources, id))
@@ -308,6 +337,9 @@ impl SessionAuthority {
 
 #[derive(Clone, Copy)]
 pub enum Operation<'a> {
+    /// Needs the `local_player` right, which allows none of the others.
+    ReadLocalPlayer,
+    ControlLocalPlayer,
     ReadEngine,
     ReadResources(Scope<'a>),
     CreateSession(Scope<'a>),
@@ -371,6 +403,19 @@ struct Controller {
     permission: Permission,
     acl: AccessList,
     binding_revision: u64,
+    /// Belongs in the store. True only for exactly the `local_player` right.
+    stored: bool,
+}
+/// Everything fallible about a redemption, made before the grant is consumed.
+struct Prepared {
+    id: ControllerId,
+    grant_digest: Hash,
+    nonce_digest: Hash,
+    key: Box<Zeroizing<Hash>>,
+    access_token: Secret,
+    verification: Hash,
+    deadline: Instant,
+    expires_at_unix_seconds: u64,
 }
 struct Recovery {
     grant_digest: Hash,
@@ -383,8 +428,13 @@ struct Recovery {
 
 /// Independent local state: no registration, entitlement, filesystem or network.
 /// Drop/restart discards all credentials and receipts; IDs are random per issue.
+/// The one exception, on Linux, is an authority that a `PairingStore` started:
+/// the store saves and restores its `local_player` controllers.
 pub struct LanAuthority {
     last: ClockSample,
+    /// The highest wall time read, and when. With a store, time runs on from
+    /// here even if the wall clock is behind, so that every lifetime ends.
+    anchor: ClockSample,
     // Deletions may leave a hint too early, never too late. Only a due hint
     // needs rebuilding; the one-shot output timer tracks its own deadlines.
     next_record_expiry: Option<Instant>,
@@ -397,6 +447,14 @@ pub struct LanAuthority {
     receipts: Vec<Recovery>,
     controllers: Vec<Controller>,
     outputs: RefCell<OutputIndex>,
+    /// The store that this authority belongs to, if any.
+    store: Option<[u8; 16]>,
+    /// The stored content may lack a removal made here.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    unsaved: bool,
+    /// The wall time in the last complete save.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    saved_wall: u64,
 }
 
 #[derive(Default)]
@@ -496,6 +554,7 @@ impl LanAuthority {
         }
         Ok(Self {
             last: now,
+            anchor: now,
             next_record_expiry: None,
             next_controller_wall_expiry: None,
             expired_binding: false,
@@ -506,6 +565,9 @@ impl LanAuthority {
             receipts: Vec::with_capacity(MAX_RECEIPTS),
             controllers: Vec::with_capacity(MAX_CONTROLLERS),
             outputs: RefCell::default(),
+            store: None,
+            unsaved: false,
+            saved_wall: 0,
         })
     }
 
@@ -536,11 +598,38 @@ impl LanAuthority {
             self.close_outputs();
             return Err(PairingError::Unavailable);
         }
+        let mut unix_seconds = now.unix_seconds.max(self.last.unix_seconds);
+        if self.store.is_some() {
+            // Always the whole time since the anchor, rounded down once: many
+            // small steps lose nothing and add nothing.
+            let ran = now.monotonic.duration_since(self.anchor.monotonic);
+            let expected = self.anchor.unix_seconds.saturating_add(ran.as_secs());
+            // Not at equality: that would drop the part of a second since then.
+            if now.unix_seconds > expected {
+                self.anchor = now;
+            }
+            unix_seconds = unix_seconds.max(expected.min(MAX_WIRE_INTEGER));
+        }
         self.last = ClockSample {
             monotonic: now.monotonic,
-            unix_seconds: now.unix_seconds.max(self.last.unix_seconds),
+            unix_seconds,
         };
         Ok(())
+    }
+
+    /// How far the wall clock of this accepted sample is behind our time.
+    fn gap(&self, now: ClockSample) -> u64 {
+        self.last.unix_seconds.saturating_sub(now.unix_seconds)
+    }
+
+    /// Whether the clock is too far behind to start a new pairing.
+    fn clock_behind(&self, now: ClockSample) -> bool {
+        let limit = if self.store.is_some() {
+            CREDENTIAL_SECS - MIN_CREDENTIAL_SECS
+        } else {
+            0
+        };
+        self.gap(now) > limit
     }
 
     fn records_due(&self) -> bool {
@@ -581,6 +670,7 @@ impl LanAuthority {
                     lower_expiry(&mut next_wall, controller.expires_at_unix_seconds);
                 }
             } else {
+                self.unsaved |= controller.stored;
                 for receipt in &mut self.receipts {
                     if receipt.controller == controller.id {
                         receipt.key = None;
@@ -706,102 +796,167 @@ impl LanAuthority {
         nonce: &Secret,
     ) -> Result<PairingReceipt, PairingError> {
         self.maintain(now)?;
-        let wall_clock_regressed = now.unix_seconds < self.last.unix_seconds;
-        let now = self.last;
         let digest = grant.digest();
-        if let Some(index) = find_digest(self.receipts.iter().map(|r| &r.grant_digest), &digest) {
-            let receipt = &self.receipts[index];
-            if !bool::from(receipt.nonce_digest.ct_eq(&nonce.digest())) {
-                return Err(PairingError::InvalidGrant);
-            }
-            let key = receipt.key.as_ref().ok_or(PairingError::InvalidGrant)?;
-            let controller = self
-                .controllers
-                .iter()
-                .find(|c| {
-                    c.id == receipt.controller && c.binding_revision == receipt.binding_revision
-                })
-                .ok_or(PairingError::InvalidGrant)?;
-            let access_token = token(key, grant, nonce, controller.id);
-            if !bool::from(controller.digest.ct_eq(&access_token.digest())) {
-                return Err(PairingError::InvalidGrant);
-            }
-            return Ok(PairingReceipt {
-                controller_id: controller.id,
-                access_token,
-                expires_at_unix_seconds: controller.expires_at_unix_seconds,
-                permission: controller.permission,
-            });
+        if let Some(receipt) = self.replay(&digest, grant, nonce)? {
+            return Ok(receipt);
         }
-        let index = find_digest(self.pending.iter().map(|g| &g.digest), &digest)
-            .ok_or(PairingError::InvalidGrant)?;
-        if wall_clock_regressed {
+        let index = self.pending_index(&digest)?;
+        if self.clock_behind(now) {
             return Err(PairingError::Unavailable);
         }
+        if self.store.is_some() && self.pending[index].acl.local_player {
+            // Only `PairingStore::redeem` can save this controller first.
+            return Err(PairingError::Unavailable);
+        }
+        let prepared = self.prepare(now, digest, grant, nonce)?;
+        self.commit(now, index, prepared, false)
+    }
+
+    fn pending_index(&self, digest: &Hash) -> Result<usize, PairingError> {
+        find_digest(self.pending.iter().map(|g| &g.digest), digest)
+            .ok_or(PairingError::InvalidGrant)
+    }
+
+    /// The same credential again, if this grant was redeemed with this nonce
+    /// and its receipt is still valid.
+    fn replay(
+        &self,
+        digest: &Hash,
+        grant: &Secret,
+        nonce: &Secret,
+    ) -> Result<Option<PairingReceipt>, PairingError> {
+        let Some(index) = find_digest(self.receipts.iter().map(|r| &r.grant_digest), digest) else {
+            return Ok(None);
+        };
+        let receipt = &self.receipts[index];
+        if !bool::from(receipt.nonce_digest.ct_eq(&nonce.digest())) {
+            return Err(PairingError::InvalidGrant);
+        }
+        let key = receipt.key.as_ref().ok_or(PairingError::InvalidGrant)?;
+        let controller = self
+            .controllers
+            .iter()
+            .find(|c| c.id == receipt.controller && c.binding_revision == receipt.binding_revision)
+            .ok_or(PairingError::InvalidGrant)?;
+        let access_token = token(key, grant, nonce, controller.id);
+        if !bool::from(controller.digest.ct_eq(&access_token.digest())) {
+            return Err(PairingError::InvalidGrant);
+        }
+        Ok(Some(PairingReceipt {
+            controller_id: controller.id,
+            access_token,
+            expires_at_unix_seconds: controller.expires_at_unix_seconds,
+            permission: controller.permission,
+        }))
+    }
+
+    fn has_room(&self) -> Result<(), PairingError> {
         if self.receipts.len() == MAX_RECEIPTS
             || self.controllers.len() == MAX_CONTROLLERS
             || self.consumed.len() == MAX_CONSUMED
         {
             return Err(PairingError::Capacity);
         }
-        let id = ControllerId(*random()?);
+        Ok(())
+    }
+
+    fn is_unique(&self, id: ControllerId, verification: &Hash) -> Result<(), PairingError> {
         if self.controllers.iter().any(|c| c.id == id)
             || self.receipts.iter().any(|r| r.controller == id)
+            || find_digest(self.controllers.iter().map(|c| &c.digest), verification).is_some()
         {
             return Err(PairingError::Unavailable);
         }
+        Ok(())
+    }
+
+    /// The expiry counts from the wall clock of this accepted sample, as that is
+    /// what a client compares it with. Our own time may be ahead, and still
+    /// ends the life at that expiry. So the gap shortens the life here.
+    fn prepare(
+        &self,
+        now: ClockSample,
+        grant_digest: Hash,
+        grant: &Secret,
+        nonce: &Secret,
+    ) -> Result<Prepared, PairingError> {
+        self.has_room()?;
+        let life = CREDENTIAL_SECS
+            .checked_sub(self.gap(now))
+            .ok_or(PairingError::Unavailable)?;
+        let id = ControllerId(*random()?);
         let mut key = Box::new(Zeroizing::new(Hash::default()));
         getrandom::fill(key.as_mut().as_mut()).map_err(|_| PairingError::Unavailable)?;
         let access_token = token(&key, grant, nonce, id);
         let verification = access_token.digest();
-        if find_digest(self.controllers.iter().map(|c| &c.digest), &verification).is_some() {
-            return Err(PairingError::Unavailable);
-        }
-        let expires_at_unix_seconds = now
-            .unix_seconds
-            .checked_add(CREDENTIAL_SECS)
-            .filter(|expiry| *expiry <= MAX_WIRE_INTEGER)
-            .ok_or(PairingError::Unavailable)?;
-        let credential_deadline = deadline(now, CREDENTIAL_SECS)?;
+        self.is_unique(id, &verification)?;
+        Ok(Prepared {
+            id,
+            grant_digest,
+            nonce_digest: nonce.digest(),
+            key,
+            access_token,
+            verification,
+            deadline: deadline(now, life)?,
+            expires_at_unix_seconds: now
+                .unix_seconds
+                .checked_add(CREDENTIAL_SECS)
+                .filter(|expiry| *expiry <= MAX_WIRE_INTEGER)
+                .ok_or(PairingError::Unavailable)?,
+        })
+    }
+
+    /// Consume the pending grant at `index`. An error changes nothing. Room is
+    /// checked again: a save may have run since `prepare`, without the lock.
+    fn commit(
+        &mut self,
+        now: ClockSample,
+        index: usize,
+        prepared: Prepared,
+        stored: bool,
+    ) -> Result<PairingReceipt, PairingError> {
+        self.has_room()?;
+        self.is_unique(prepared.id, &prepared.verification)?;
         let receipt_deadline = deadline(now, RECOVERY_SECS)?;
         let pending = self.pending.swap_remove(index);
         lower_expiry(
             &mut self.next_record_expiry,
             pending
                 .deadline
-                .min(credential_deadline)
+                .min(prepared.deadline)
                 .min(receipt_deadline),
         );
         lower_expiry(
             &mut self.next_controller_wall_expiry,
-            expires_at_unix_seconds,
+            prepared.expires_at_unix_seconds,
         );
         self.consumed.push(Consumed {
-            digest,
+            digest: prepared.grant_digest,
             deadline: pending.deadline,
         });
         self.controllers.push(Controller {
-            id,
+            id: prepared.id,
             grant: pending.id,
-            digest: verification,
-            deadline: credential_deadline,
-            expires_at_unix_seconds,
+            digest: prepared.verification,
+            deadline: prepared.deadline,
+            expires_at_unix_seconds: prepared.expires_at_unix_seconds,
             permission: pending.permission,
             acl: pending.acl,
             binding_revision: 0,
+            stored,
         });
         self.receipts.push(Recovery {
-            grant_digest: digest,
-            nonce_digest: nonce.digest(),
-            controller: id,
+            grant_digest: prepared.grant_digest,
+            nonce_digest: prepared.nonce_digest,
+            controller: prepared.id,
             deadline: receipt_deadline,
             binding_revision: 0,
-            key: Some(key),
+            key: Some(prepared.key),
         });
         Ok(PairingReceipt {
-            controller_id: id,
-            access_token,
-            expires_at_unix_seconds,
+            controller_id: prepared.id,
+            access_token: prepared.access_token,
+            expires_at_unix_seconds: prepared.expires_at_unix_seconds,
             permission: pending.permission,
         })
     }
@@ -845,7 +1000,11 @@ impl LanAuthority {
             }
         }
         let before = self.controllers.len();
-        self.controllers.retain(|controller| controller.id != id);
+        self.controllers.retain(|controller| {
+            let keep = controller.id != id;
+            self.unsaved |= !keep && controller.stored;
+            keep
+        });
         before != self.controllers.len()
     }
 
@@ -865,6 +1024,10 @@ impl LanAuthority {
             .find(|c| c.id == id)
             .ok_or(AccessError::NotFound)?;
         if c.permission != permission || c.acl != acl {
+            if c.stored || (self.store.is_some() && acl.local_player) {
+                // The change would not survive a restart. Revoke and pair again.
+                return Err(AccessError::Forbidden);
+            }
             c.binding_revision = c
                 .binding_revision
                 .checked_add(1)
@@ -911,6 +1074,650 @@ impl LanAuthority {
             .any(|c| c.id == id && c.binding_revision == revision)
     }
 }
+
+#[cfg(target_os = "linux")]
+mod durable {
+    //! Keeps the `local_player` controllers of one authority in a `Store`.
+    //!
+    //! Lock order: the store lock, then the authority lock. Only the store lock
+    //! is held during disk I/O. Each snapshot is taken with both held, so saves
+    //! happen in snapshot order.
+
+    use super::{
+        persist::{self, Identity, Loaded, Record, Store, MAX_RECORDS},
+        *,
+    };
+    use std::{
+        os::fd::OwnedFd,
+        sync::{Mutex, MutexGuard},
+    };
+
+    const YEAR_SECS: u64 = 366 * 24 * 60 * 60;
+    /// No player was off for longer than this: its clock is wrong.
+    const MAX_CLOCK_AHEAD_SECS: u64 = 10 * YEAR_SECS;
+    /// A stored time this far ahead came from a wrong clock.
+    const MAX_CLOCK_BEHIND_SECS: u64 = YEAR_SECS;
+    /// How old the stored time may get while nothing else needs a save.
+    const SAVE_TIME_SECS: u64 = 24 * 60 * 60;
+    /// The same while only the stored time shows how long the player ran.
+    const SAVE_TIME_BEHIND_SECS: u64 = 60 * 60;
+    /// A clock behind by no more than this was only corrected a little.
+    const SMALL_GAP_SECS: u64 = 60 * 60;
+    /// 2026-01-01. A clock before this was never set, as on a machine without
+    /// a battery-backed clock, and proves nothing about the stored time.
+    const CLOCK_WAS_SET: u64 = 1_767_225_600;
+
+    /// Why the store could not be opened or saved.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct StoreError(Failure);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Failure {
+        Store(persist::Error),
+        Authority,
+        ClockAhead,
+        StoredClockAhead,
+        OtherRight,
+    }
+
+    impl StoreError {
+        /// A stable name without private values, for logs and messages.
+        pub fn category(&self) -> &'static str {
+            match &self.0 {
+                Failure::Store(error) => error.category(),
+                Failure::Authority => "pairing_authority_unavailable",
+                // Correct the system clock. Only if it is right, reset.
+                Failure::ClockAhead => "pairing_clock_ahead",
+                // The clock was once far ahead, and that time was stored. If
+                // the clock is right now, `PairingStore::reset` is the way out.
+                Failure::StoredClockAhead => "pairing_stored_clock_ahead",
+                Failure::OtherRight => "pairing_right_not_storable",
+            }
+        }
+
+        /// Whether freeing disk space may help. The category cannot say so
+        /// while it is also unknown what the disk holds.
+        pub fn no_space(&self) -> bool {
+            matches!(
+                self.0,
+                Failure::Store(persist::Error::Save {
+                    cause: persist::Cause::NoSpace,
+                    ..
+                })
+            )
+        }
+    }
+
+    impl fmt::Display for StoreError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.category())
+        }
+    }
+    impl std::error::Error for StoreError {}
+    impl From<persist::Error> for StoreError {
+        fn from(error: persist::Error) -> Self {
+            Self(Failure::Store(error))
+        }
+    }
+    impl From<PairingError> for StoreError {
+        fn from(_: PairingError) -> Self {
+            Self(Failure::Authority)
+        }
+    }
+
+    /// What this module needs from `Store`, so that tests can fail or pause it.
+    pub(super) trait Disk: Send {
+        fn save(&mut self, records: &[Record], wall: u64) -> Result<(), persist::Error>;
+        fn is_directory(&self, dir: &OwnedFd) -> Result<bool, persist::Error>;
+    }
+    impl Disk for Store {
+        fn save(&mut self, records: &[Record], wall: u64) -> Result<(), persist::Error> {
+            Store::save(self, records, wall)
+        }
+        fn is_directory(&self, dir: &OwnedFd) -> Result<bool, persist::Error> {
+            Store::is_directory(self, dir)
+        }
+    }
+
+    /// Why a redemption returned no credential. The failed call consumed no
+    /// grant and gave nobody a token. An earlier call may have done both, if
+    /// this one repeats a redeemed grant, for example with another nonce.
+    ///
+    /// Only `InvalidGrant` is about the request. For `NotSaved`, `ClockBehind`
+    /// and `Unavailable`, answer 503, never 401: the client should try again.
+    /// Answer `Capacity` like a rate limit, with 429 and `Retry-After`. If all
+    /// 32 stored places are taken, only an expiry or a revocation helps.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum RedeemError {
+        Pairing(PairingError),
+        /// Unavailable, because the new controller could not be saved.
+        NotSaved(StoreError),
+        /// The clock is over 23 days behind our time, so that a new pairing
+        /// would last less than 7 days. Correct the clock. If it is right,
+        /// reset. In 1970, after a start without a clock battery, a reset does
+        /// not help: clients refuse an expiry that is long past for them.
+        ClockBehind,
+    }
+    impl RedeemError {
+        /// A stable name without private values, for logs and messages.
+        pub fn category(&self) -> &'static str {
+            match self {
+                Self::Pairing(PairingError::InvalidGrant) => "pairing_invalid_grant",
+                Self::Pairing(PairingError::Capacity) => "pairing_capacity",
+                Self::Pairing(PairingError::Unavailable) => "pairing_authority_unavailable",
+                Self::NotSaved(error) => error.category(),
+                Self::ClockBehind => "pairing_clock_behind",
+            }
+        }
+    }
+    impl From<PairingError> for RedeemError {
+        fn from(error: PairingError) -> Self {
+            Self::Pairing(error)
+        }
+    }
+    impl From<StoreError> for RedeemError {
+        fn from(error: StoreError) -> Self {
+            Self::NotSaved(error)
+        }
+    }
+
+    /// A revocation that is in effect now.
+    #[must_use]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Revocation {
+        /// Whether there was a grant or controller to revoke.
+        pub found: bool,
+        /// After an error, a restart may bring the controller back. Repeating
+        /// the revocation saves again, even if `found` is then false.
+        pub saved: Result<(), StoreError>,
+    }
+
+    struct Snapshot {
+        records: Vec<Record>,
+        wall: u64,
+        /// `LanAuthority::unsaved` before this snapshot.
+        unsaved: bool,
+    }
+
+    impl Snapshot {
+        /// Only with the store lock held, or an older one could be saved last.
+        fn take(authority: &mut LanAuthority) -> Result<Self, StoreError> {
+            Ok(Self {
+                records: records(authority)?,
+                wall: authority.last.unix_seconds,
+                // From here, a removal during the save sets it again.
+                unsaved: std::mem::take(&mut authority.unsaved),
+            })
+        }
+
+        fn save(&self, disk: &mut dyn Disk) -> Result<(), persist::Error> {
+            disk.save(&self.records, self.wall)
+        }
+
+        fn settle(&self, authority: &mut LanAuthority, result: Result<(), persist::Error>) {
+            match result {
+                Ok(()) => authority.saved_wall = self.wall,
+                Err(error) => authority.unsaved |= self.unsaved || !is_old(error),
+            }
+        }
+    }
+
+    /// Whether a failed save certainly left the previous content.
+    fn is_old(error: persist::Error) -> bool {
+        matches!(
+            error,
+            persist::Error::Save {
+                durable: persist::Durable::Old,
+                ..
+            }
+        )
+    }
+
+    fn lock(authority: &Mutex<LanAuthority>) -> Result<MutexGuard<'_, LanAuthority>, PairingError> {
+        authority.lock().map_err(|poison| {
+            poison.into_inner().close_outputs();
+            PairingError::Unavailable
+        })
+    }
+
+    /// The stored side of one authority. Dropping it releases the directory;
+    /// the authority then keeps working from memory, and saves nothing.
+    ///
+    /// Every method except `instance` and `clock_behind` may block on the disk,
+    /// without holding the authority lock.
+    /// Never call one from an async, render or output thread, or while holding
+    /// the authority lock. Limit the redemptions that may wait, and keep
+    /// separate capacity for revocations, so that these can always start.
+    ///
+    /// Revoke only through this type. `LanAuthority` can revoke too, but does
+    /// not report whether that was saved.
+    pub struct PairingStore {
+        instance: [u8; 16],
+        disk: Mutex<Box<dyn Disk>>,
+    }
+
+    impl PairingStore {
+        /// Restores the controllers stored in `dir`, a private directory. The
+        /// content is saved once before this returns, as only that proves that
+        /// it is durable.
+        pub fn open(
+            dir: OwnedFd,
+            origin: &str,
+            pin: [u8; 32],
+            now: ClockSample,
+        ) -> Result<(LanAuthority, Self), StoreError> {
+            let (store, loaded) = Store::open(dir, &identity(origin, pin))?;
+            LanAuthority::start_persistent(now, store, loaded)
+        }
+
+        /// Discards all stored controllers and the stored time. Only for an
+        /// explicit request by the owner. Drop the running `PairingStore` and
+        /// its authority first, and correct the clock: a running store makes
+        /// this fail as in use, and a wrong clock would be stored again.
+        ///
+        /// After an error, call `reset` again, never `open`: the old content
+        /// may still be there, and `open` would restore it.
+        pub fn reset(
+            dir: OwnedFd,
+            origin: &str,
+            pin: [u8; 32],
+            now: ClockSample,
+        ) -> Result<(LanAuthority, Self), StoreError> {
+            let store = Store::reset(dir, &identity(origin, pin))?;
+            let empty = Loaded {
+                records: Vec::new(),
+                wall_high_water: 0,
+            };
+            LanAuthority::start_persistent(now, store, empty)
+        }
+
+        /// Random per start, so clients can tell a restart.
+        pub fn instance(&self) -> [u8; 16] {
+            self.instance
+        }
+
+        /// Whether `dir` is the directory that this store saves to. Open the
+        /// path again and pass the result after a save, before reporting a
+        /// revocation as saved: a replaced directory never gets the save.
+        pub fn is_directory(&self, dir: &OwnedFd) -> Result<bool, StoreError> {
+            Ok(self.disk()?.is_directory(dir)?)
+        }
+
+        /// Redeems any grant of this authority. A `local_player` controller is
+        /// saved before it exists in memory and before its token is returned.
+        /// Replaying a receipt, and redeeming any other grant, needs no disk.
+        ///
+        /// `clock` is sampled with the authority locked. Bound the number of
+        /// concurrent calls: with a disk that hangs, each one waits.
+        pub fn redeem(
+            &self,
+            authority: &Mutex<LanAuthority>,
+            clock: impl Fn() -> Result<ClockSample, PairingError>,
+            grant: &Secret,
+            nonce: &Secret,
+        ) -> Result<PairingReceipt, RedeemError> {
+            let digest = grant.digest();
+            {
+                let mut authority = self.lock_own(authority)?;
+                let now = clock()?;
+                authority.maintain(now)?;
+                if let Some(receipt) = authority.replay(&digest, grant, nonce)? {
+                    return Ok(receipt);
+                }
+                let index = authority.pending_index(&digest)?;
+                if authority.clock_behind(now) {
+                    return Err(RedeemError::ClockBehind);
+                }
+                if !authority.pending[index].acl.local_player {
+                    return Ok(authority.redeem(now, grant, nonce)?);
+                }
+            }
+
+            let mut disk = self.disk()?;
+            let (snapshot, prepared) = {
+                let mut authority = self.lock_own(authority)?;
+                let now = clock()?;
+                authority.maintain(now)?;
+                // Another call may have redeemed it while this one waited.
+                if let Some(receipt) = authority.replay(&digest, grant, nonce)? {
+                    return Ok(receipt);
+                }
+                let index = authority.pending_index(&digest)?;
+                if authority.clock_behind(now) {
+                    return Err(RedeemError::ClockBehind);
+                }
+                if authority.controllers.iter().filter(|c| c.stored).count() >= MAX_RECORDS {
+                    return Err(PairingError::Capacity.into());
+                }
+                let prepared = authority.prepare(now, digest, grant, nonce)?;
+                let record = new_record(&authority.pending[index], &prepared)?;
+                let mut snapshot = Snapshot::take(&mut authority)?;
+                snapshot.records.push(record);
+                (snapshot, prepared)
+            };
+            let result = snapshot.save(disk.as_mut());
+
+            let mut locked = self.lock_own(authority)?;
+            snapshot.settle(&mut locked, result);
+            let redeemed: Result<_, RedeemError> = match result {
+                Err(error) if is_old(error) => return Err(StoreError::from(error).into()),
+                Err(error) => Err(StoreError::from(error).into()),
+                // The grant may have been revoked or have expired meanwhile.
+                Ok(()) => clock()
+                    .and_then(|now| {
+                        locked.maintain(now)?;
+                        let index = locked.pending_index(&digest)?;
+                        let now = locked.last;
+                        locked.commit(now, index, prepared, true)
+                    })
+                    .map_err(RedeemError::from),
+            };
+            if redeemed.is_err() {
+                // The disk may hold a controller that does not exist. Remove it
+                // now, or else at the next save, which `unsaved` makes due.
+                locked.unsaved = true;
+                drop(locked);
+                let _ = self.save(disk.as_mut(), authority);
+            }
+            redeemed
+        }
+
+        /// Revokes a grant, and the controller from it, at once in memory, and
+        /// then on disk. `revoked` runs in between, with the authority locked:
+        /// close the sockets of revoked controllers there. It must not lock the
+        /// authority, call this store, wait, or panic. A clock failure does not
+        /// prevent a revocation. An error means that the authority is unusable,
+        /// and that nothing was revoked.
+        ///
+        /// Before reporting it as saved, also check `is_directory`.
+        pub fn revoke_grant(
+            &self,
+            authority: &Mutex<LanAuthority>,
+            clock: impl Fn() -> Result<ClockSample, PairingError>,
+            id: GrantId,
+            revoked: impl FnOnce(&LanAuthority),
+        ) -> Result<Revocation, StoreError> {
+            self.revoke(authority, clock, revoked, |a| {
+                a.revoke_grant_immediately(id)
+            })
+        }
+
+        /// Like `revoke_grant`, for one controller.
+        pub fn revoke_controller(
+            &self,
+            authority: &Mutex<LanAuthority>,
+            clock: impl Fn() -> Result<ClockSample, PairingError>,
+            id: ControllerId,
+            revoked: impl FnOnce(&LanAuthority),
+        ) -> Result<Revocation, StoreError> {
+            self.revoke(authority, clock, revoked, |a| {
+                a.revoke_controller_immediately(id)
+            })
+        }
+
+        fn revoke(
+            &self,
+            authority: &Mutex<LanAuthority>,
+            clock: impl Fn() -> Result<ClockSample, PairingError>,
+            revoked: impl FnOnce(&LanAuthority),
+            remove: impl FnOnce(&mut LanAuthority) -> bool,
+        ) -> Result<Revocation, StoreError> {
+            let found = {
+                // Not behind the store lock, which a slow save may hold.
+                let mut authority = self.lock_own(authority)?;
+                let found = remove(&mut authority);
+                if let Ok(now) = clock() {
+                    let _ = authority.maintain(now);
+                }
+                revoked(&authority);
+                found
+            };
+            // Always a full save. The disk may hold a controller that is not in
+            // memory, after a save with an unknown result.
+            let saved = self
+                .disk()
+                .and_then(|mut disk| self.save(disk.as_mut(), authority));
+            Ok(Revocation { found, saved })
+        }
+
+        /// Saves if a removal is not saved yet, or if the stored time is a day
+        /// old, or an hour while the clock is over an hour behind and there is
+        /// a controller to expire. Returns whether it saved. Call it about once
+        /// a minute.
+        ///
+        /// A clock failure does not prevent the save, and is returned after it.
+        /// If the save fails too, its error is returned instead.
+        pub fn maintain(
+            &self,
+            authority: &Mutex<LanAuthority>,
+            clock: impl Fn() -> Result<ClockSample, PairingError>,
+        ) -> Result<bool, StoreError> {
+            let (clock, due) = {
+                let mut authority = self.lock_own(authority)?;
+                let clock = authority.observe(clock);
+                let hourly = clock.is_ok_and(|now| authority.gap(now) > SMALL_GAP_SECS)
+                    && authority.controllers.iter().any(|c| c.stored);
+                let limit = if hourly {
+                    SAVE_TIME_BEHIND_SECS
+                } else {
+                    SAVE_TIME_SECS
+                };
+                let age = authority.last.unix_seconds - authority.saved_wall;
+                (clock.map(|_| ()), authority.unsaved || age >= limit)
+            };
+            if due {
+                self.save(self.disk()?.as_mut(), authority)?;
+            } else if self.disk.is_poisoned() {
+                // A store that can no longer save must not look healthy.
+                return Err(StoreError(Failure::Authority));
+            }
+            clock?;
+            Ok(due)
+        }
+
+        /// Saves the current time, and any removal not saved yet. Call it last
+        /// in a clean shutdown: running time since the last save is lost
+        /// otherwise. Errors are as for `maintain`.
+        ///
+        /// This can wait forever, for a disk that hangs or for redemptions that
+        /// wait before it. Stop new work first, and limit how long the shutdown
+        /// waits for this.
+        pub fn stop(
+            &self,
+            authority: &Mutex<LanAuthority>,
+            clock: impl Fn() -> Result<ClockSample, PairingError>,
+        ) -> Result<(), StoreError> {
+            let mut disk = self.disk()?;
+            let clock = self.lock_own(authority)?.observe(clock).map(|_| ());
+            self.save(disk.as_mut(), authority)?;
+            clock?;
+            Ok(())
+        }
+
+        /// Whether new pairings are refused because the clock is too far behind,
+        /// so that the owner can be told before trying to pair. Never waits for
+        /// the disk: it takes only the authority lock.
+        pub fn clock_behind(
+            &self,
+            authority: &Mutex<LanAuthority>,
+            clock: impl Fn() -> Result<ClockSample, PairingError>,
+        ) -> Result<bool, StoreError> {
+            let mut authority = self.lock_own(authority)?;
+            let now = authority.observe(clock)?;
+            Ok(authority.clock_behind(now))
+        }
+
+        fn save(
+            &self,
+            disk: &mut dyn Disk,
+            authority: &Mutex<LanAuthority>,
+        ) -> Result<(), StoreError> {
+            let snapshot = {
+                let mut authority = self.lock_own(authority)?;
+                Snapshot::take(&mut authority)?
+            };
+            // Only the store lock is held here.
+            let result = snapshot.save(disk);
+            {
+                let mut authority = self.lock_own(authority)?;
+                snapshot.settle(&mut authority, result);
+            }
+            Ok(result?)
+        }
+
+        fn lock_own<'a>(
+            &self,
+            authority: &'a Mutex<LanAuthority>,
+        ) -> Result<MutexGuard<'a, LanAuthority>, PairingError> {
+            let authority = lock(authority)?;
+            if authority.store != Some(self.instance) {
+                return Err(PairingError::Unavailable);
+            }
+            Ok(authority)
+        }
+
+        /// A panic during a save leaves the content unknown: save no more.
+        fn disk(&self) -> Result<MutexGuard<'_, Box<dyn Disk>>, StoreError> {
+            self.disk.lock().map_err(|_| StoreError(Failure::Authority))
+        }
+    }
+
+    fn identity(origin: &str, pin: [u8; 32]) -> Identity {
+        Identity {
+            origin: origin.to_owned(),
+            pin,
+        }
+    }
+
+    /// Refuses a controller with any right that the store cannot express.
+    fn record(controller: &Controller) -> Result<Record, StoreError> {
+        if !controller.acl.only_local_player() {
+            return Err(StoreError(Failure::OtherRight));
+        }
+        Ok(Record {
+            controller_id: controller.id.wire(),
+            grant_id: controller.grant.wire(),
+            token_digest: controller.digest,
+            control: controller.permission == Permission::Control,
+            expires_at: controller.expires_at_unix_seconds,
+        })
+    }
+
+    /// The record of the controller that this grant would become.
+    fn new_record(pending: &Pending, prepared: &Prepared) -> Result<Record, StoreError> {
+        if !pending.acl.only_local_player() {
+            return Err(StoreError(Failure::OtherRight));
+        }
+        Ok(Record {
+            controller_id: prepared.id.wire(),
+            grant_id: pending.id.wire(),
+            token_digest: prepared.verification,
+            control: pending.permission == Permission::Control,
+            expires_at: prepared.expires_at_unix_seconds,
+        })
+    }
+
+    fn records(authority: &LanAuthority) -> Result<Vec<Record>, StoreError> {
+        let stored = authority.controllers.iter().filter(|c| c.stored);
+        stored.map(record).collect()
+    }
+
+    /// A record names no right, because only `local_player` is ever stored. So
+    /// a restored controller has exactly that one, to read or to control.
+    fn restore(record: &Record, now: ClockSample) -> Result<Controller, StoreError> {
+        let damaged = |_| StoreError::from(persist::Error::Damaged);
+        let left = record.expires_at.saturating_sub(now.unix_seconds);
+        Ok(Controller {
+            id: ControllerId::parse(&record.controller_id).map_err(damaged)?,
+            grant: GrantId::parse(&record.grant_id).map_err(damaged)?,
+            digest: record.token_digest,
+            deadline: deadline(now, left.min(CREDENTIAL_SECS))?,
+            expires_at_unix_seconds: record.expires_at,
+            permission: if record.control {
+                Permission::Control
+            } else {
+                Permission::Read
+            },
+            acl: AccessList::for_local_player(),
+            binding_revision: 0,
+            stored: true,
+        })
+    }
+
+    /// The higher of the current and the stored time, if both are plausible.
+    fn restored_wall(now: u64, stored: u64) -> Result<u64, StoreError> {
+        let latest = MAX_WIRE_INTEGER - CREDENTIAL_SECS;
+        if now > latest
+            || (stored >= CLOCK_WAS_SET && now > stored.saturating_add(MAX_CLOCK_AHEAD_SECS))
+        {
+            return Err(StoreError(Failure::ClockAhead));
+        }
+        if stored > latest
+            || (now >= CLOCK_WAS_SET && stored > now.saturating_add(MAX_CLOCK_BEHIND_SECS))
+        {
+            return Err(StoreError(Failure::StoredClockAhead));
+        }
+        Ok(now.max(stored))
+    }
+
+    impl LanAuthority {
+        /// Takes a clock sample, expires what is due, and returns the sample.
+        fn observe(
+            &mut self,
+            clock: impl Fn() -> Result<ClockSample, PairingError>,
+        ) -> Result<ClockSample, PairingError> {
+            let now = clock()?;
+            self.maintain_idle(now)?;
+            Ok(now)
+        }
+
+        /// Starts from stored controllers, with their original expiry. Grants
+        /// and receipts are never stored, so none exist after a restart.
+        pub(super) fn start_persistent(
+            now: ClockSample,
+            store: Store,
+            loaded: Loaded,
+        ) -> Result<(Self, PairingStore), StoreError> {
+            Self::start_with(now, Box::new(store), &loaded)
+        }
+
+        pub(super) fn start_with(
+            now: ClockSample,
+            mut disk: Box<dyn Disk>,
+            loaded: &Loaded,
+        ) -> Result<(Self, PairingStore), StoreError> {
+            let now = ClockSample {
+                monotonic: now.monotonic,
+                unix_seconds: restored_wall(now.unix_seconds, loaded.wall_high_water)?,
+            };
+            let mut authority = Self::start(now)?;
+            for stored in &loaded.records {
+                if stored.expires_at <= now.unix_seconds {
+                    continue;
+                }
+                let controller = restore(stored, now)?;
+                lower_expiry(&mut authority.next_record_expiry, controller.deadline);
+                lower_expiry(
+                    &mut authority.next_controller_wall_expiry,
+                    controller.expires_at_unix_seconds,
+                );
+                authority.controllers.push(controller);
+            }
+            let instance = *random()?;
+            authority.store = Some(instance);
+            // Opening does not prove that the content is durable. This does.
+            disk.save(&records(&authority)?, now.unix_seconds)?;
+            authority.saved_wall = now.unix_seconds;
+            let store = PairingStore {
+                instance,
+                disk: Mutex::new(disk),
+            };
+            Ok((authority, store))
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+pub use durable::{PairingStore, RedeemError, Revocation, StoreError};
 
 /// Valid only under the same authority lock and clock sample as authentication.
 pub(crate) struct Authenticated<'a>(&'a Controller, &'a RefCell<OutputIndex>);
@@ -1056,6 +1863,10 @@ impl Authenticated<'_> {
     pub(crate) fn authorize(&self, operation: Operation<'_>) -> Result<Authorized, AccessError> {
         let c = self.0;
         let (visible, write_allowed, write) = match operation {
+            Operation::ReadLocalPlayer => (c.acl.only_local_player(), false, false),
+            Operation::ControlLocalPlayer => (c.acl.only_local_player(), true, true),
+            // Otherwise an empty scope would be visible to this right too.
+            _ if c.acl.local_player => (false, false, false),
             Operation::ReadEngine => (true, false, false),
             Operation::ReadResources(scope) => (c.acl.visible(scope), false, false),
             Operation::CreateSession(scope) => (c.acl.visible(scope), true, true),
