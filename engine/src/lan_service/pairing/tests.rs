@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     lan::{AccessList, Permission, Secret},
     lan_service::{
-        http,
+        http, keepalive,
         player::{orders::Slot, remote::Connected, Linked},
         ws, PairingHandoff,
     },
@@ -1037,6 +1037,143 @@ fn a_device_can_pair_while_every_app_socket_is_taken() {
         tls.read_to_string(&mut response).await.unwrap();
         assert_eq!(status(&response), 201);
     });
+    service.shutdown().unwrap();
+}
+
+/// The kernel's timer of the service's own socket: its kind, and hundredths of a
+/// second until it ends. Kind 2 is that of keepalive.
+fn kernel_timer(service: &LocalService, client: SocketAddr) -> (u8, u32) {
+    let table = fs::read_to_string("/proc/net/tcp").unwrap();
+    let port = |address: &str| u16::from_str_radix(address.rsplit(':').next().unwrap(), 16);
+    let found = table.lines().skip(1).find_map(|line| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let ours =
+            port(fields[1]) == Ok(service.address.port()) && port(fields[2]) == Ok(client.port());
+        ours.then(|| {
+            let (kind, left) = fields[5].split_once(':').unwrap();
+            let number = |text| u32::from_str_radix(text, 16).unwrap();
+            (number(kind) as u8, number(left))
+        })
+    });
+    found.expect("the service's end of the connection")
+}
+
+/// On the very socket that the service accepted, with the real times.
+#[test]
+fn the_kernel_probes_a_connection_before_its_watch_can_be_silent() {
+    let real = RealPlayer::new();
+    let fixture = Fixture::new();
+    let service = fixture.start_with(real.given()).unwrap();
+    let token = pair(&service, &player(&service));
+    let other = pair(&service, &player(&service));
+    real.run(async {
+        let mut socket = player_socket(&service, &fixture, &token).await;
+        let client = socket.get_ref().get_ref().0.local_addr().unwrap();
+        // Before any watch. Data on its way has a timer of another kind.
+        let (kind, left) = loop {
+            let timer = kernel_timer(&service, client);
+            if timer.0 != 1 {
+                break timer;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert_eq!(kind, 2);
+        assert!((1..=1_500).contains(&left), "{left}");
+        assert_eq!(start_watch(&mut socket, 1).await["state"], "stopped");
+
+        // Without the offer there are neither probes nor a player watch.
+        let mut tls = connect_tls(service.address, &fixture).await;
+        let request = upgrade_request(&service, &other);
+        tls.write_all(request.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(tls.read_u8().await.unwrap());
+        }
+        let role = tokio_tungstenite::tungstenite::protocol::Role::Client;
+        let mut plain = Socket::from_raw_socket(tls, role, None).await;
+        assert_eq!(answer(&mut plain).await["maxInFlight"], 1);
+        ask(&mut plain, 1, "localplayer.watch", serde_json::json!({})).await;
+        assert_eq!(answer(&mut plain).await["code"], "capability_unsupported");
+        let client = plain.get_ref().get_ref().0.local_addr().unwrap();
+        while kernel_timer(&service, client).0 == 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(kernel_timer(&service, client).0, 0);
+    });
+    service.shutdown().unwrap();
+}
+
+/// The client's kernel drops whatever arrives, like a host without power. Only
+/// the times are shorter than the real ones, which the test before this checks:
+/// probes after 1 second and an end after 3, not 15 and 30.
+#[test]
+fn a_client_that_vanished_loses_its_connection_despite_its_watch() {
+    let real = RealPlayer::new();
+    let fixture = Fixture::new();
+    let service = fixture.start_with(real.given()).unwrap();
+    let token = pair(&service, &player(&service));
+    let id = service.paired_controllers().unwrap()[0].controller_id;
+    let origin = format!("https://{}", service.address);
+    let (_, tls) = Identity::configure(
+        service.address,
+        &origin,
+        fixture.leaf.clone(),
+        &fixture.key(),
+    )
+    .unwrap();
+    real.run(async {
+        // Accepted here and not by the service, to set the shorter times.
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let serve = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = tls.accept(socket).await.unwrap();
+            let admission = http::serve(&mut stream, &service.state).await.unwrap();
+            let socket = stream.get_ref().0;
+            assert_eq!(keepalive::configured(socket), Some(true));
+            let short = Duration::from_secs(1);
+            let socket = socket2::SockRef::from(socket);
+            socket.set_tcp_user_timeout(Some(3 * short)).unwrap();
+            let probes = socket2::TcpKeepalive::new()
+                .with_time(short)
+                .with_interval(short);
+            socket.set_tcp_keepalive(&probes).unwrap();
+            ws::serve(stream, &service.state, admission.unwrap()).await;
+            Instant::now()
+        };
+        let vanish = async {
+            let mut socket = player_socket_at(address, &service, &fixture, &token).await;
+            start_watch(&mut socket, 1).await;
+            // The answer shows that the acknowledgement has arrived.
+            ask(&mut socket, 2, "engine.capabilities", serde_json::json!({})).await;
+            assert_eq!(answer(&mut socket).await["id"], 2);
+            // Probes keep a client that is there, for longer than the limit.
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            ask(&mut socket, 3, "engine.capabilities", serde_json::json!({})).await;
+            assert_eq!(answer(&mut socket).await["id"], 3);
+            // Let the kernel acknowledge that. Only probes are left then.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            const RETURN: u16 = 0x06;
+            let nothing = [socket2::SockFilter::new(RETURN, 0, 0, 0)];
+            let client = socket2::SockRef::from(socket.get_ref().get_ref().0);
+            client.attach_filter(&nothing).unwrap();
+            (Instant::now(), socket)
+        };
+        let (ended, (vanished, _socket)) = tokio::join!(serve, vanish);
+        let took = ended.duration_since(vanished);
+        // Neither at once nor by the idle limit, which is 60 seconds.
+        assert!(took > Duration::from_secs(1), "{took:?}");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    });
+    // The device can connect again, and have a watch.
+    let bearer = Secret::parse(&token).unwrap();
+    assert!(ws::Admission::new(&service.state, bearer, false, false, false).is_ok());
+    let watches = service.state.app.player_watches();
+    let all: Vec<_> = std::iter::from_fn(|| watches.open(id)).collect();
+    assert_eq!(all.len(), 4);
+    drop(all);
     service.shutdown().unwrap();
 }
 
