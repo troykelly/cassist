@@ -84,6 +84,8 @@ pub struct LocalService {
     worker: Option<JoinHandle<io::Result<()>>>,
     terminal: watch::Receiver<()>,
     owner_release: Arc<Mutex<bool>>,
+    #[cfg(target_os = "linux")]
+    pairing_keeper: Option<pairing::Keeper>,
 }
 
 /// Closed technical projection of one independently verified immutable PCM16
@@ -447,6 +449,8 @@ impl LocalService {
             worker: Some(worker),
             terminal: terminated,
             owner_release,
+            #[cfg(target_os = "linux")]
+            pairing_keeper: None,
         })
     }
 
@@ -602,8 +606,19 @@ impl LocalService {
 
     /// Stop accepting, cancel partial handshakes/requests and join the worker.
     /// Dropping the service invalidates all grants, receipts and bearer tokens.
+    ///
+    /// Stored pairings stay valid for the next start. This then also saves them
+    /// a last time, and waits a few seconds at most until the directory is free
+    /// again. `TimedOut` means that the save is not confirmed and that the
+    /// directory may stay locked until this process ends. Dropping the service
+    /// instead neither saves nor waits.
     pub fn shutdown(mut self) -> io::Result<()> {
-        self.join()
+        let ended = self.join();
+        #[cfg(target_os = "linux")]
+        if let Some(keeper) = self.pairing_keeper.take() {
+            return ended.and(keeper.stop(&self.state));
+        }
+        ended
     }
 
     fn join(&mut self) -> io::Result<()> {

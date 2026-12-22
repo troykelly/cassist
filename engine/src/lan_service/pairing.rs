@@ -19,7 +19,7 @@ use std::{
         Arc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::{oneshot, Semaphore},
@@ -41,6 +41,76 @@ const REDEEM_WAIT: Duration = Duration::from_secs(3);
 /// Revocations that may wait for the disk at once. Kept apart, so that waiting
 /// redemptions cannot stop one from being saved.
 const REVOKE_SLOTS: usize = 2;
+
+/// How often to look for a removal or a time that is not saved yet.
+const KEEP_INTERVAL: Duration = Duration::from_secs(60);
+/// How long a shutdown waits for the last save and for the directory to be
+/// free. Well inside the ten seconds that the player has to shut down.
+const STOP_WAIT: Duration = Duration::from_secs(3);
+
+/// The thread that retries unsaved removals and makes the last save. It is the
+/// only one to do either, so at most one such save waits for the disk.
+/// Dropping this ends the thread without a save.
+pub(super) struct Keeper {
+    stop: mpsc::Sender<()>,
+    stopped: mpsc::Receiver<Result<(), StoreError>>,
+}
+
+impl Keeper {
+    fn start(state: &Arc<State>, interval: Duration) -> io::Result<Self> {
+        let state = Arc::clone(state);
+        let (stop, stopping) = mpsc::channel();
+        let (result, stopped) = mpsc::channel();
+        thread::Builder::new()
+            .name("cassist-pairing-keeper".into())
+            .spawn(move || {
+                let Some(pairings) = &state.pairings else {
+                    return;
+                };
+                let store = &pairings.store;
+                loop {
+                    match stopping.recv_timeout(interval) {
+                        // A failure stays due, and the next pass tries again.
+                        Err(RecvTimeoutError::Timeout) => {
+                            let _ = store.maintain(&state.authority, ClockSample::now);
+                        }
+                        Err(RecvTimeoutError::Disconnected) => return,
+                        Ok(()) => break,
+                    }
+                }
+                let _ = result.send(store.stop(&state.authority, ClockSample::now));
+            })?;
+        Ok(Self { stop, stopped })
+    }
+
+    /// Makes the last save, and waits until nothing else uses the directory.
+    /// `state` must be the only other use that remains, and end after this.
+    pub(super) fn stop(self, state: &Arc<State>) -> io::Result<()> {
+        let end = Instant::now() + STOP_WAIT;
+        let timed_out = || {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the last save of the pairings is not confirmed",
+            )
+        };
+        let _ = self.stop.send(());
+        let saved = match self.stopped.recv_timeout(STOP_WAIT) {
+            Ok(saved) => saved.map_err(io::Error::other),
+            Err(RecvTimeoutError::Timeout) => return Err(timed_out()),
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("the pairing thread failed"));
+            }
+        };
+        // Threads that still redeem, revoke or end keep the directory locked.
+        while Arc::strong_count(state) > 1 {
+            if Instant::now() >= end {
+                return saved.and(Err(timed_out()));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        saved
+    }
+}
 
 pub(super) struct Pairings {
     store: PairingStore,
@@ -193,7 +263,8 @@ impl LocalService {
     /// another one, the store refuses to open.
     ///
     /// This blocks on the disk, without a limit. Call it on a thread that may
-    /// wait, and do not call it again while an earlier call still runs.
+    /// wait, and do not call it again while an earlier call still runs. End the
+    /// service with `shutdown`, or a restart may find the directory in use.
     pub fn bind_with_pairings(
         address: SocketAddr,
         origin: &str,
@@ -261,13 +332,16 @@ impl LocalService {
     }
 
     /// Repeats the revocation through the store, which always saves in full.
-    fn save_revocation(
+    fn save_revocation<R>(
         &self,
         pairings: &Pairings,
         found: bool,
         reopen: impl FnOnce() -> io::Result<OwnedFd> + Send + 'static,
-        revoke: impl FnOnce(&State, &PairingStore) -> Result<Revocation, StoreError> + Send + 'static,
-    ) -> PairingRevocation {
+        revoke: R,
+    ) -> PairingRevocation
+    where
+        R: FnOnce(&State, &PairingStore) -> Result<Revocation, StoreError> + Send + 'static,
+    {
         let (result, save) = mpsc::channel();
         // If this does not start, it drops `result`, and `wait` reports that.
         let _ = run(&self.state, &pairings.revokes, move |state, pairings| {
@@ -291,7 +365,9 @@ impl LocalService {
         tls: TlsAcceptor,
     ) -> Result<Self, PairingStartError> {
         let address = listener.local_addr()?;
-        Ok(Self::listen(listener, address, state, tls)?)
+        let mut service = Self::listen(listener, address, Arc::clone(&state), tls)?;
+        service.pairing_keeper = Some(Keeper::start(&state, KEEP_INTERVAL)?);
+        Ok(service)
     }
 }
 
