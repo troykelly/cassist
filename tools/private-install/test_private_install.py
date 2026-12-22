@@ -83,7 +83,7 @@ pairing_capacity pairing_clock_ahead pairing_failed pairing_no_place pairing_sav
 pairing_save_invalid pairing_save_no_space pairing_save_too_large pairing_save_unknown
 clock_behind clock_not_set restart_needed save_failed storage_full
 storage_slow unsaved_removal
-identity_key_created lan_service_failed pairing_directory_in_use pairing_save_unconfirmed
+address_changed identity_key_created lan_service_failed pairing_directory_in_use pairing_save_unconfirmed
 '''.split())
 # Found by the same search, but not error names: states, a warning from "list", an
 # instruction to serde, and two words in the list of pairings.

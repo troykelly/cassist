@@ -31,7 +31,10 @@ use std::{
     os::{fd::OwnedFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
     pin::pin,
-    sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex, MutexGuard, PoisonError,
+    },
     time::Duration,
 };
 use tokio::{
@@ -46,6 +49,8 @@ mod tests;
 const ADDRESS_MISSING: &str = "lan_address_missing";
 const PORT_IN_USE: &str = "lan_port_in_use";
 const LISTENER_FAILED: &str = "lan_listener_failed";
+/// Also a note in the list of pairings.
+const ADDRESS_CHANGED: &str = "address_changed";
 const NOT_PROTECTED: &str = "lan_process_not_protected";
 const SERVICE_ENDED: &str = "lan_service_ended";
 const STORAGE_SLOW: &str = "lan_storage_slow";
@@ -188,11 +193,14 @@ pub(super) struct Lan {
     /// The grant of the code that was issued last, however often the service
     /// starts.
     latest_code: Mutex<Option<GrantId>>,
+    /// Whether paired devices look for an earlier address. Known only to the
+    /// start that changed it, so it is kept until the player ends.
+    moved: Arc<AtomicBool>,
     /// Locked only for steps that never wait for the disk.
     phase: Mutex<Phase>,
     /// Tests of pairing set this, as the service has no player yet.
     #[cfg(test)]
-    pretend_offered: std::sync::atomic::AtomicBool,
+    pretend_offered: AtomicBool,
 }
 
 enum Phase {
@@ -329,6 +337,7 @@ impl Lan {
             system,
             log,
             latest_code: Mutex::default(),
+            moved: Arc::default(),
             phase: Mutex::new(Phase::Starting),
             #[cfg(test)]
             pretend_offered: true.into(),
@@ -393,7 +402,7 @@ impl Lan {
             given.recv().map_err(|_| gone())?
         };
         let (state, owner, system) = (self.state.clone(), self.owner, self.system);
-        let log = self.log.clone();
+        let (log, has_moved) = (self.log.clone(), Arc::clone(&self.moved));
         // PLAYER LINK: `run` gets the only one, and lends it to each start here.
         let mut started = pin!(on_a_thread(move || {
             (system.protect)().map_err(|_| NOT_PROTECTED)?;
@@ -401,6 +410,12 @@ impl Lan {
             if passed && is_ours(address.ip()) == Some(false) {
                 return Err(ADDRESS_MISSING);
             }
+            let listener = |moved: bool| {
+                if moved && !has_moved.swap(true, Ordering::Relaxed) {
+                    log.say(ADDRESS_CHANGED);
+                }
+                listener()
+            };
             open(&state, owner, address, system.now, listener, &log)
         }));
         let mut patience = pin!(sleep(self.timing.patience));
@@ -543,10 +558,7 @@ impl Lan {
 
     fn is_offered(&self, service: &LocalService) -> bool {
         #[cfg(test)]
-        if self
-            .pretend_offered
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if self.pretend_offered.load(Ordering::Relaxed) {
             return true;
         }
         service.offers_player()
@@ -616,8 +628,12 @@ impl Lan {
         respond(self.with_service(|running| {
             let controllers = running.service.paired_controllers().map_err(refusal)?;
             let health = running.service.pairing_health().map_err(refusal)?;
+            let mut health = health_names(&health, controllers.len(), stuck);
+            if self.moved.load(Ordering::Relaxed) && !controllers.is_empty() {
+                health.push(ADDRESS_CHANGED.to_owned());
+            }
             Ok(LanAnswer::Paired {
-                health: health_names(&health, controllers.len(), stuck),
+                health,
                 pairings: controllers
                     .iter()
                     .map(|controller| PairingEntry {
@@ -771,7 +787,7 @@ fn open(
     owner: u32,
     address: SocketAddr,
     now: fn() -> Option<u64>,
-    listener: impl FnOnce() -> io::Result<TcpListener>,
+    listener: impl FnOnce(bool) -> io::Result<TcpListener>,
     log: &Log,
 ) -> Result<Running, &'static str> {
     let folder = Folder::open(state, owner).map_err(identity::Error::category)?;
