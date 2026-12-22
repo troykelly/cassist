@@ -361,8 +361,8 @@ class LocalPlayer(unittest.TestCase):
         for path, sentence in (
             ('engine/lan-service.md', 'on every connection that negotiated that header, from the first '
              'one on and with or without a watch.'),
-            ('engine/lan-service.md', 'If all of this could be set, the engine echoes the offer, also '
-             'without a player and for a controller without the right.'),
+            ('engine/lan-service.md', 'If all of this could be set, an engine on Linux echoes the offer, '
+             'also without a player and for a controller without the right.'),
             ('api/app-wire/README.md', 'while it is loading them or cannot read them, it answers the '
              '`503` below instead, never this `401`.'),
             ('docs/ws-routing.md', 'has ended: one whose trigger is unknown, and one triggered by the '

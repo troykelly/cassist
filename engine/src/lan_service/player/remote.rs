@@ -35,7 +35,7 @@ struct Connected {
 ///
 /// The service cannot make one, since it never sees a `RemotePlayer`. This is not
 /// `Clone`, so that its owner does not take a copy for a new one either.
-pub(crate) struct PlayerLink(Linked);
+pub struct PlayerLink(Linked);
 
 impl PlayerLink {
     /// `runtime` must run for as long as the player.

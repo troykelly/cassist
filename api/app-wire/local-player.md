@@ -4,7 +4,7 @@ This extends the [app WebSocket protocol](README.md) so that a paired client, su
 as Home Assistant, can browse, watch and control the engine's private
 [local player](../../docs/local-player.md). It is a contract with offline tests.
 The [LAN service](../../engine/lan-service.md#player-controllers) echoes its header. See
-also [what is still missing](#what-the-player-cannot-provide-today).
+also the [known gaps](#known-gaps).
 
 The [schema](local-player.schema.json) defines every message. The
 [examples](local-player.examples.json) hold valid and invalid frames for each.
@@ -661,7 +661,7 @@ exception for this extension:
 The exceptions apply only to a client and an engine that negotiated
 `Cassist-Local-Player: 1`. Every other client and extension keeps the rule itself. An
 engine may echo it only with
-[everything the contract asks for](#what-the-player-cannot-provide-today).
+[everything the contract asks for](#what-an-engine-needs-before-it-may-echo).
 
 The [v1 API](../v1/README.md#bootstrap-and-authority) also lets any client save a mark
 before it sends a pairing grant. The mark holds no grant, nonce or token and only leads
@@ -684,7 +684,7 @@ reconnecting.
 | Does not offer | Does not know the operation | `unsupported_operation` |
 | Offers | Supports it, no player or no right | Echo, then `not_found` |
 
-## What the player cannot provide today
+## What an engine needs before it may echo
 
 An engine may echo the header only if it has all of these, complete and working
 together:
@@ -699,24 +699,9 @@ together:
 - **Four requests in progress** on one connection, the rules for cancelled commands and
   for `stop`, and TCP keepalive.
 
-An engine that has all of this but no configured player still echoes the header, and
-answers `not_found`.
-
-These gaps do not block the contract, but clients should know them:
-
-- **An automation cannot start a chosen folder yet.** Identifiers cannot be stored, and
-  version 1 has no lasting reference to a folder or favourite. A user has to browse.
-- There is no volume or mute, no artwork, and no artist, album or other tag. A track has
-  only the title from its file name.
-- `durationMs` stays null for files that state no length, such as raw AAC.
-- A wait for storage or decoding is not shown while it lasts, and neither are names left
-  out of a listing.
-- An engine forgets all pairings when it restarts, unless it was started with a store
-  for them. The player's own process does not use such a store yet. Without one, a
-  client gets `401` after a restart, stops and must be paired again. Stored pairings
-  must follow the `503` rule [above](#reconnection), and keep the local-player right
-  too: a restored pairing without it gets `not_found`, which also stops the client. Only
-  then does reconnection survive an engine restart.
+This is about the software, not about one installation. So an engine that has all of this
+but no configured player still echoes the header, and answers `not_found`. A build for a
+system on which the player cannot run does not echo it.
 
 ### What the player must signal
 
@@ -765,6 +750,24 @@ The player's interface inside the engine process signals all four rows.
 The player's interface inside the engine process works like this. Its private socket for
 the command line does not tell as much: it waits 4 seconds for the end of a command and
 then reports `player_busy`, which it also reports for a full queue.
+
+## Known gaps
+
+These do not block the contract, but clients should know them:
+
+- **An automation cannot start a chosen folder yet.** Identifiers cannot be stored, and
+  version 1 has no lasting reference to a folder or favourite. A user has to browse.
+- There is no volume or mute, no artwork, and no artist, album or other tag. A track has
+  only the title from its file name.
+- `durationMs` stays null for files that state no length, such as raw AAC.
+- A wait for storage or decoding is not shown while it lasts, and neither are names left
+  out of a listing.
+- An engine forgets all pairings when it restarts, unless it was started with a store
+  for them. The player's own process does not use such a store yet. Without one, a
+  client gets `401` after a restart, stops and must be paired again. Stored pairings
+  must follow the `503` rule [above](#reconnection), and keep the local-player right
+  too: a restored pairing without it gets `not_found`, which also stops the client. Only
+  then does reconnection survive an engine restart.
 
 ## Verification
 

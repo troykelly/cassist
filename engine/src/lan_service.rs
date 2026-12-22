@@ -33,6 +33,8 @@ pub use pairing::{
     PairingHealth, PairingRevocation, PairingShutdownError, PairingStartError, RevocationSave,
     ShutdownSaveError,
 };
+#[cfg(target_os = "linux")]
+pub use player::remote::PlayerLink;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Serialize;
 pub use sessions::SessionCatalog;
@@ -177,7 +179,7 @@ impl State {
             .and_then(LanAuthority::start)
             .map_err(|_| io::Error::other("local authority initialization failed"))?;
         // Player controllers need stored pairings, so there is no player here.
-        let player = ws::LocalPlayer::On(None);
+        let player = ws::LocalPlayer::none();
         Self::with_authority(
             identity, instance, authority, catalog, library, local_wave, player,
         )

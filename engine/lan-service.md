@@ -99,7 +99,7 @@ directory, so their tokens survive a restart. Every other constructor keeps all
 state in memory. Grants, receipts and controllers with other rights are never
 stored. A player token can open the app socket and read its own capabilities,
 which name no session, target or library. Every other route answers `404`, and
-[the socket](#player-controllers) offers nothing else yet. An invalid token gets
+[the socket](#player-controllers) otherwise offers only the player. An invalid token gets
 `401`. The [authority notes](lan.md#stored-controller-records) describe the
 store, its clock rules and its failures.
 
@@ -244,7 +244,7 @@ reuse) never replay a receipt. If an accepted edit loses its receipt to an
 expiry, revocation, disconnect or backpressure, treat the outcome as unknown.
 
 Nine sockets globally and one per controller can be upgraded, with one active
-request per socket. That is enough for four player devices that each pair again,
+request per socket, or four with the player extension. That is enough for four player devices that each pair again,
 which makes each a new controller while its old one can still be connected, and one
 more. At most eight sockets can have a watch, of sessions or of the player, because
 only a socket with a watch may stay silent. So a silent client cannot hold the last
@@ -296,8 +296,9 @@ changed binding or this process. At a limit the longest unused goes first.
 A socket whose upgrade offers exactly `Cassist-Local-Player: 1` gets TCP keepalive:
 a probe after 15 seconds without traffic, then every 5 seconds, and a failure
 after three. Linux also limits unacknowledged data to 30 seconds. If all
-of this could be set, the engine echoes the offer, also without a player and for a
-controller without the right. Other sockets are unchanged.
+of this could be set, an engine on Linux echoes the offer, also without a player and for
+a controller without the right. On other systems the player cannot run, and nothing is
+echoed. Other sockets are unchanged.
 
 On a socket without that echo, a player controller gets these answers:
 

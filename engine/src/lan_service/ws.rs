@@ -134,8 +134,7 @@ impl Handshake {
     pub(super) fn local_wave_offered(&self) -> bool {
         self.4
     }
-    /// Exactly one header with exactly this value. Not echoed yet, so nothing is
-    /// negotiated and no client may use the extension.
+    /// Exactly one header with exactly this value.
     pub(super) fn local_player_offered(&self) -> bool {
         self.5
     }
@@ -1429,14 +1428,23 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
 /// Whether this engine negotiates the player extension with those who offer it,
 /// and its player. `State` has the only one.
 pub(super) enum LocalPlayer {
-    /// As an engine that does not know the extension.
-    #[cfg(test)]
+    /// The player cannot run on this system, so nothing is echoed.
+    #[cfg(any(test, not(target_os = "linux")))]
     Off,
     /// `None` if the engine has no player. The client cannot tell.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     On(Option<Linked>),
 }
 
 impl LocalPlayer {
+    /// For a service that gets no player.
+    pub(super) fn none() -> Self {
+        #[cfg(target_os = "linux")]
+        return Self::On(None);
+        #[cfg(not(target_os = "linux"))]
+        return Self::Off;
+    }
+
     /// An empty registry, but with what the controllers still have open.
     pub(super) fn registry(&self) -> Registry {
         let mut registry = Registry::default();
@@ -1453,7 +1461,7 @@ impl LocalPlayer {
 
     fn extension(&self) -> Extension<'_> {
         match self {
-            #[cfg(test)]
+            #[cfg(any(test, not(target_os = "linux")))]
             Self::Off => Extension::Off,
             Self::On(linked) => Extension::On(linked.as_ref().map(Linked::player)),
         }
@@ -1462,7 +1470,7 @@ impl LocalPlayer {
 
 /// The same for one connection.
 pub(super) enum Extension<'a> {
-    #[cfg(test)]
+    #[cfg(any(test, not(target_os = "linux")))]
     Off,
     On(Option<&'a dyn flight::Player>),
 }

@@ -60,15 +60,11 @@ impl Fixture {
     /// Hands over a copy of the bound listener. Binding the port again could
     /// fail while a process that another test starts still holds a copy.
     fn start(&self) -> Result<LocalService, PairingStartError> {
-        self.start_with(ws::LocalPlayer::Off)
-    }
-
-    fn start_with(&self, player: ws::LocalPlayer) -> Result<LocalService, PairingStartError> {
         let address = self.address();
         let origin = format!("https://{address}");
         let (identity, tls) =
             Identity::configure(address, &origin, self.leaf.clone(), &self.key()).unwrap();
-        let state = open(identity, self.directory(), player)?;
+        let state = open(identity, self.directory(), given(None))?;
         LocalService::listen_with_pairings(self.listener.try_clone().unwrap(), state, tls)
     }
 }
@@ -130,6 +126,7 @@ fn a_store_failure_keeps_its_category_and_leaves_no_lock() {
         fixture.leaf.clone(),
         fixture.key(),
         fixture.directory(),
+        None,
     );
     assert_eq!(category(result), "pairing_store_unsafe_directory");
     fs::set_permissions(&fixture.path, Permissions::from_mode(0o700)).unwrap();
@@ -916,8 +913,16 @@ impl RealPlayer {
         }
     }
 
-    fn given(&self) -> ws::LocalPlayer {
-        self.link.lend()
+    /// As the process with the player does it.
+    fn start(&self, fixture: &Fixture) -> Result<LocalService, PairingStartError> {
+        LocalService::start_with_pairings(
+            fixture.listener.try_clone().unwrap(),
+            &format!("https://{}", fixture.address()),
+            fixture.leaf.clone(),
+            fixture.key(),
+            fixture.directory(),
+            Some(&self.link),
+        )
     }
 
     fn run<T>(&self, steps: impl std::future::Future<Output = T>) -> T {
@@ -931,7 +936,7 @@ impl RealPlayer {
 fn a_device_plays_stops_and_sees_the_end_of_the_real_player() {
     let real = RealPlayer::new();
     let fixture = Fixture::new();
-    let service = fixture.start_with(real.given()).unwrap();
+    let service = real.start(&fixture).unwrap();
     let token = pair(&service, &player(&service));
     real.run(async {
         let mut socket = player_socket(&service, &fixture, &token).await;
@@ -974,7 +979,7 @@ fn a_device_plays_stops_and_sees_the_end_of_the_real_player() {
 fn a_service_that_starts_again_still_knows_the_command_without_an_answer() {
     let real = RealPlayer::new();
     let fixture = Fixture::new();
-    let service = fixture.start_with(real.given()).unwrap();
+    let service = real.start(&fixture).unwrap();
     let token = pair(&service, &player(&service));
     let id = service.paired_controllers().unwrap()[0].controller_id;
     let hold = real.fixture.hold();
@@ -987,7 +992,7 @@ fn a_service_that_starts_again_still_knows_the_command_without_an_answer() {
     });
     service.shutdown().unwrap();
 
-    let service = fixture.start_with(real.given()).unwrap();
+    let service = real.start(&fixture).unwrap();
     real.run(async {
         let mut socket = player_socket(&service, &fixture, &token).await;
         command(&mut socket, 1, "resume").await;
@@ -1009,7 +1014,7 @@ fn a_service_that_starts_again_still_knows_the_command_without_an_answer() {
 fn a_call_that_never_began_may_be_dropped_with_the_authority_locked() {
     let real = RealPlayer::new();
     let fixture = Fixture::new();
-    let service = fixture.start_with(real.given()).unwrap();
+    let service = real.start(&fixture).unwrap();
     pair(&service, &player(&service));
     let id = service.paired_controllers().unwrap()[0].controller_id;
     let orders = real.link.linked().controllers().get(id);
@@ -1033,7 +1038,7 @@ fn a_call_that_never_began_may_be_dropped_with_the_authority_locked() {
 fn a_device_can_pair_while_every_app_socket_is_taken() {
     let real = RealPlayer::new();
     let fixture = Fixture::new();
-    let service = fixture.start_with(real.given()).unwrap();
+    let service = real.start(&fixture).unwrap();
     let mut tokens: Vec<_> = (0..=ws::MAX_SOCKETS)
         .map(|_| pair(&service, &player(&service)))
         .collect();
@@ -1078,7 +1083,7 @@ fn kernel_timer(service: &LocalService, client: SocketAddr) -> (u8, u32) {
 fn the_kernel_probes_a_connection_before_its_watch_can_be_silent() {
     let real = RealPlayer::new();
     let fixture = Fixture::new();
-    let service = fixture.start_with(real.given()).unwrap();
+    let service = real.start(&fixture).unwrap();
     let token = pair(&service, &player(&service));
     let other = pair(&service, &player(&service));
     real.run(async {
@@ -1125,7 +1130,7 @@ fn the_kernel_probes_a_connection_before_its_watch_can_be_silent() {
 fn a_client_that_vanished_loses_its_connection_despite_its_watch() {
     let real = RealPlayer::new();
     let fixture = Fixture::new();
-    let service = fixture.start_with(real.given()).unwrap();
+    let service = real.start(&fixture).unwrap();
     let token = pair(&service, &player(&service));
     let id = service.paired_controllers().unwrap()[0].controller_id;
     let origin = format!("https://{}", service.address);
@@ -1197,7 +1202,7 @@ fn a_client_that_vanished_loses_its_connection_despite_its_watch() {
 fn a_shutdown_does_not_wait_for_the_real_player_or_its_storage() {
     let real = RealPlayer::new();
     let fixture = Fixture::new();
-    let service = fixture.start_with(real.given()).unwrap();
+    let service = real.start(&fixture).unwrap();
     let token = pair(&service, &player(&service));
     let hang = real.fixture.hang_storage();
     let hold = real.fixture.hold();
@@ -1586,6 +1591,7 @@ fn a_passed_listener_serves_again_after_a_shutdown() {
             fixture.leaf.clone(),
             fixture.key(),
             fixture.directory(),
+            None,
         )
     };
     let origin = format!("https://{}", fixture.address());

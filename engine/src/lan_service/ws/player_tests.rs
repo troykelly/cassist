@@ -1743,9 +1743,11 @@ fn one_value_of_the_service_decides_whether_the_extension_is_negotiated() {
         assert_eq!(extension.negotiated(&admission).is_some(), negotiated);
         assert_eq!(player.echoes(&admission), negotiated);
     }
-    // An engine without a player says that it knows the extension.
-    let state = &rig.service.state;
-    assert!(matches!(state.local_player, LocalPlayer::On(None)));
+    // An engine without a player says that it knows the extension, if it could
+    // have one.
+    let admission = rig.admission(true);
+    let echoes = rig.service.state.local_player.echoes(&admission);
+    assert_eq!(echoes, cfg!(target_os = "linux"));
 }
 
 /// The player loop gives such a controller nothing but its own operations.

@@ -2,7 +2,7 @@
 
 use super::{
     http::{PairingRequest, Problem},
-    ws, Identity, LocalService, State, CONNECTION_DEADLINE,
+    ws, Identity, LocalService, PlayerLink, State, CONNECTION_DEADLINE,
 };
 use crate::lan::{
     ClockSample, ControllerId, GrantId, LanAuthority, PairedController, PairingError, PairingStore,
@@ -417,17 +417,20 @@ impl LocalService {
     /// This blocks on the disk, without a limit. Call it on a thread that may
     /// wait, and do not call it again while an earlier call still runs. End the
     /// service with `shutdown`, or a restart may find the directory in use.
+    ///
+    /// Without `player` the service works, and has no player to show. Lend the same
+    /// link again if the service is started again in this process.
     pub fn bind_with_pairings(
         address: SocketAddr,
         origin: &str,
         leaf: CertificateDer<'static>,
         key: PrivateKeyDer<'static>,
         directory: OwnedFd,
+        player: Option<&PlayerLink>,
     ) -> Result<Self, PairingStartError> {
         let key = Zeroizing::new(key);
         let (identity, tls) = Identity::configure(address, origin, leaf, &key)?;
-        // The process that has the player will give it here.
-        let state = open(identity, directory, ws::LocalPlayer::On(None))?;
+        let state = open(identity, directory, given(player))?;
         let listener = TcpListener::bind(address)?;
         Self::listen_with_pairings(listener, state, tls)
     }
@@ -440,11 +443,11 @@ impl LocalService {
         leaf: CertificateDer<'static>,
         key: PrivateKeyDer<'static>,
         directory: OwnedFd,
+        player: Option<&PlayerLink>,
     ) -> Result<Self, PairingStartError> {
         let key = Zeroizing::new(key);
         let (identity, tls) = Identity::configure(listener.local_addr()?, origin, leaf, &key)?;
-        // The process that has the player gives it here, with the echo.
-        let state = open(identity, directory, ws::LocalPlayer::Off)?;
+        let state = open(identity, directory, given(player))?;
         Self::listen_with_pairings(listener, state, tls)
     }
 
@@ -585,6 +588,10 @@ impl LocalService {
         service.pairing_keeper = Some(Keeper::start(&state, KEEP_INTERVAL)?);
         Ok(service)
     }
+}
+
+fn given(player: Option<&PlayerLink>) -> ws::LocalPlayer {
+    player.map_or_else(ws::LocalPlayer::none, PlayerLink::lend)
 }
 
 fn close_sockets(state: &State, authority: &LanAuthority) {

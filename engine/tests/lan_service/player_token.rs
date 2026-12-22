@@ -203,10 +203,12 @@ fn only_an_exact_local_player_offer_is_echoed() {
                 assert!(Instant::now() < limit, "the slot stays taken");
                 thread::sleep(Duration::from_millis(20));
             };
-            // Whether or not the controller has the right. This engine has no player.
-            let echo = if offer == one { one } else { "" };
+            // Whether or not the controller has the right. This engine has no player,
+            // but on Linux it could have one.
+            let negotiated = offer == one && cfg!(target_os = "linux");
+            let echo = if negotiated { one } else { "" };
             assert_eq!(reply, format!("{UPGRADED}{echo}\r\n"), "{offer:?}");
-            let (places, answers) = if offer == one {
+            let (places, answers) = if negotiated {
                 (4, ["not_found", "not_found", "invalid_request"])
             } else {
                 (1, ["capability_unsupported"; 3])
