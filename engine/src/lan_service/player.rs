@@ -7,32 +7,84 @@
 
 use crate::lan::ControllerId;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     hash::Hash,
     sync::{Arc, Mutex, MutexGuard},
 };
 
+pub(super) mod flight;
+pub(super) mod orders;
+pub(super) mod pages;
+#[cfg(target_os = "linux")]
+mod remote;
 #[cfg(test)]
 pub(super) mod tests;
+pub(super) mod watch;
 
 const MAX_CONTROLLERS: usize = 4;
 const MAX_IDENTIFIERS: usize = 4096;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 
-/// Stands in for the player's own type, which comes later. Nothing can be
-/// stored until then.
-#[cfg(not(test))]
+/// A name in the library of the player. The player exists only on Linux, but the
+/// service on other systems too.
 #[derive(PartialEq, Eq, Hash)]
-pub(super) enum Entry {}
-#[cfg(not(test))]
+pub(super) enum Entry {
+    #[cfg(target_os = "linux")]
+    Player(crate::local_player::remote::Entry),
+    #[cfg(test)]
+    Test(tests::Item),
+    /// Nothing makes one. An empty type would make code that uses it unreachable.
+    #[cfg(not(any(target_os = "linux", test)))]
+    Absent,
+}
+
 impl Stored for Entry {
     fn memory(&self) -> Memory {
-        match *self {}
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Player(entry) => Memory {
+                own: entry.own_bytes(),
+                shared: Some(Shared {
+                    id: entry.path_id(),
+                    bytes: entry.path_bytes(),
+                }),
+            },
+            #[cfg(test)]
+            Self::Test(item) => item.memory(),
+            #[cfg(not(any(target_os = "linux", test)))]
+            Self::Absent => Memory {
+                own: 0,
+                shared: None,
+            },
+        }
     }
 }
-#[cfg(test)]
-pub(super) use tests::Item as Entry;
+
+impl Named for Entry {
+    fn title(&self) -> Option<&str> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Player(entry) => entry.title(),
+            #[cfg(test)]
+            Self::Test(item) => item.title(),
+            #[cfg(not(any(target_os = "linux", test)))]
+            Self::Absent => None,
+        }
+    }
+
+    fn is_folder(&self) -> bool {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Player(entry) => entry.kind() == crate::local_player::remote::EntryKind::Folder,
+            #[cfg(test)]
+            Self::Test(item) => item.is_folder(),
+            #[cfg(not(any(target_os = "linux", test)))]
+            Self::Absent => true,
+        }
+    }
+}
 
 /// The memory that a value keeps alive for as long as it is stored.
 #[derive(Clone, Copy)]
@@ -46,7 +98,8 @@ pub(super) struct Memory {
 #[derive(Clone, Copy)]
 pub(super) struct Shared {
     /// The same for two values exactly if they share this memory. Its address
-    /// will do, since a stored value keeps it alive.
+    /// will do, since a stored value keeps it alive. So forget it before the last
+    /// value that has it is dropped: the address can then mean something else.
     pub(super) id: usize,
     pub(super) bytes: usize,
 }
@@ -56,6 +109,13 @@ pub(super) struct Shared {
 /// in bytes covers what `memory` reports, not the small fixed cost of an entry.
 pub(super) trait Stored: Eq + Hash {
     fn memory(&self) -> Memory;
+}
+
+/// What a client may see of a value.
+pub(super) trait Named {
+    /// `None` only for the root of the library.
+    fn title(&self) -> Option<&str>;
+    fn is_folder(&self) -> bool;
 }
 
 /// 128 random bits. It says nothing about the value.
@@ -72,6 +132,19 @@ impl Identifier {
         let mut id = [0; 16];
         (text.len() == 22 && URL_SAFE_NO_PAD.decode_slice(text, &mut id).ok() == Some(16))
             .then_some(Self(id))
+    }
+}
+
+impl<'de> Deserialize<'de> for Identifier {
+    fn deserialize<D: Deserializer<'de>>(text: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(text)?;
+        Self::parse(&text).ok_or_else(|| D::Error::custom("identifier"))
+    }
+}
+
+impl Serialize for Identifier {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(&self.wire())
     }
 }
 

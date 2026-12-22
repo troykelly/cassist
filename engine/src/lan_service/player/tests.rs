@@ -20,6 +20,12 @@ impl Item {
     }
 }
 
+impl Entry {
+    pub(in crate::lan_service) fn new(name: &str, on_drop: Option<OnDrop>) -> Self {
+        Self::Test(Item::new(name, on_drop))
+    }
+}
+
 impl Drop for Item {
     fn drop(&mut self) {
         if let Some(on_drop) = &self.on_drop {
@@ -48,6 +54,17 @@ impl Stored for Item {
                 bytes: self.folder.len(),
             }),
         }
+    }
+}
+
+/// No name is the root, and a folder ends with a slash.
+impl Named for Item {
+    fn title(&self) -> Option<&str> {
+        let name = self.name.trim_end_matches('/');
+        (!name.is_empty()).then_some(name)
+    }
+    fn is_folder(&self) -> bool {
+        self.name.is_empty() || self.name.ends_with('/')
     }
 }
 
@@ -82,6 +99,14 @@ fn one(items: &Items, controller: ControllerId, name: &str) -> Identifier {
 
 fn known(items: &Items, controller: ControllerId, id: Identifier) -> bool {
     items.resolve(controller, 1, id).is_some()
+}
+
+impl<V: Stored> Identifiers<V> {
+    /// Whether anything is stored for this controller, under any revision.
+    pub(in crate::lan_service) fn holds(&self, controller: ControllerId) -> bool {
+        let table = self.lock();
+        table.sets.iter().any(|set| set.controller == controller)
+    }
 }
 
 /// Identifiers and bytes of the only controller.

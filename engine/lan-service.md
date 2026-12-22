@@ -304,6 +304,33 @@ The engine does not echo its offers of session watches or commands, because that
 would reveal whether sessions exist. The `localplayer` operations are known, but
 not negotiated yet, so every controller gets the same answer to them.
 
+The engine can already serve the extension, but does not negotiate it yet, so every
+socket still has one request at a time. Once negotiated, for any controller and
+whether or not the engine has a player:
+
+- There are four places: one browse, one command, one `stop`, and one other request,
+  which can be a second `stop`. More gets `rate_limited`.
+- A `stop` drops every earlier `play` of its controller that the player does not have
+  yet, also one of an earlier connection. It never waits for storage. It waits only
+  for the answer to an earlier `stop`.
+- Unfinished storage calls and unanswered commands count until they really end, also
+  after a reconnect. Nothing else is kept after the connection.
+- Requests of the base protocol work as on any other socket, one at a time. Without
+  the `local_player` right, or without a player, the player operations answer
+  `not_found`.
+- A connection keeps the list of the last folder for five minutes, or until its next
+  browse without a cursor. Further pages come from that list, not from storage.
+- A connection can have one player watch. Nothing polls: the player wakes it. It sends
+  at most one event per second, and none before the last one is acknowledged. After 10
+  seconds without that it ends. An open watch turns off the idle limit.
+- The player right is checked when a snapshot or page is made, and again when it is
+  written.
+- Every command gets one final reply while the connection and the authority last.
+- Payloads have a budget of 512 KiB for each connection, reserved before the work
+  starts. Room for two `stop` commands is always kept.
+- The right, the time left and a newer `stop` are checked in the same step that gives
+  a command to the player, with the authority locked.
+
 ## Opt-in provider reads (internal increment)
 
 `start_with_catalogs` can take a process-local `LibraryCatalog` of at most 16
