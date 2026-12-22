@@ -189,8 +189,9 @@ conversion, such as an alias for a raw device, cannot be detected.
 `player_busy` or `timed_out` means the outcome is unknown: check `status` before
 trying again.
 
-A command that is not finished after 4 seconds gets `player_busy`, also if it only
-waited behind others. Before, some of those got `timed_out` after 10 seconds. At most
+A command that the player has not finished 4 seconds after taking it gets
+`player_busy`, also if it only waited behind others. `list`, and a `play` that still
+waits for storage, get `timed_out` after 10 seconds. At most
 four commands wait while the player is busy with another, and further ones get
 `player_busy` at once. `stop` is never refused because the queue is full, but it keeps
 its turn behind what is already waiting.
