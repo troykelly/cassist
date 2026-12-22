@@ -479,12 +479,10 @@ class PairingFile:
         if not pairings:
             return False
         path = self._hass.config.path(STORAGE_DIR, ENTRIES_KEY)
-        lost = await self._hass.async_add_executor_job(_lost_handles, path, set(pairings))
-        gone = pairings.keys() - lost
-        if not gone:
+        if await self._hass.async_add_executor_job(_list_was_lost, path):
             return False
-        for handle in gone:
-            del pairings[handle]
+        gone = set(pairings)
+        pairings.clear()
         for record in data["attempts"].values():
             if record.get("handle") in gone:
                 gone.discard(record["handle"])
@@ -647,24 +645,19 @@ def _read_entries(path: str) -> tuple[set[str] | None, bool]:
         return None, False
 
 
-def _lost_handles(path: str, handles: set[str]) -> set[str]:
-    """Those that a damaged list of entries still names; runs in the executor.
+def _list_was_lost(path: str) -> bool:
+    """Whether Core has ever set a damaged list aside; runs in the executor.
 
-    Core sets such a list aside and starts an empty one. Then nobody has
-    removed the player, and the owner can still restore the list.
+    It then starts an empty list, although nobody has removed a player, and the
+    owner can still restore the old one. What the copy does not name proves
+    nothing: it can be cut off or empty. So no key goes while a copy is there.
     """
-    lost: set[str] = set()
     folder, name = os.path.split(path)
     try:
         with os.scandir(folder) as files:
-            for one in files:
-                if one.name.startswith(f"{name}.corrupt."):
-                    with open(one.path, "rb") as file:
-                        raw = file.read()
-                    lost |= {handle for handle in handles if handle.encode() in raw}
+            return any(one.name.startswith(f"{name}.corrupt.") for one in files)
     except OSError:
-        return handles  # unclear
-    return lost
+        return True  # unclear
 
 
 def _usable(data: object) -> bool:

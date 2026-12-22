@@ -933,17 +933,28 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.restarted().recover()).orphaned, [])
         self.assertEqual(self.path.read_bytes(), before)
 
-    async def test_key_named_in_a_damaged_list_of_entries_stays(self):
-        kept, _ = await self.orphan(2)
+    async def test_keys_stay_while_core_has_a_damaged_list(self):
+        (handle,) = await self.orphan()
+        whole = json.dumps({"data": {"entries": [{"domain": "cassist", "data": {"pairing": handle}}]}}).encode()
         copy = self.path.with_name("core.config_entries.corrupt.2026-12-22T19:38:17+00:00")
-        copy.write_text(f'{{"data": {{"entries": [{{"data": {{"pairing": "{kept}"', encoding="utf-8")
-        with patch.object(storage, "open", side_effect=OSError, create=True):
-            self.assertEqual(storage._lost_handles(str(self.path.with_name("core.config_entries")), {kept}), {kept})
-        self.assertEqual(len((await self.file.recover()).orphaned), 1)
-        self.assertEqual(self.disk()["pairings"].keys(), {kept})
-        with patch(WRITE) as write:
-            await self.file.recover()
-        write.assert_not_called()
+        before = self.path.read_bytes()
+        at = whole.index(handle.encode())
+        for name, content in (
+            ("empty", b""), ("zero bytes", bytes(len(whole))), ("cut before the key", whole[:at]),
+            ("cut inside the key", whole[:at + 5]), ("names the key", whole[:-3]), ("complete", whole),
+        ):
+            copy.write_bytes(content)
+            with self.subTest(name):
+                self.assertEqual(await self.restarted().recover(), storage.Recovery([], None))
+                self.assertEqual(self.path.read_bytes(), before)
+        copy.unlink()
+        self.path.with_name("core.config_entries2.corrupt.other").touch()  # not Core's list
+        self.assertEqual(len((await self.restarted().recover()).orphaned), 1)
+        self.assertEqual(self.disk()["pairings"], {})
+
+    async def test_unreadable_folder_is_no_proof(self):
+        with patch.object(storage.os, "scandir", side_effect=OSError(errno.EIO, "synthetic")):
+            self.assertTrue(storage._list_was_lost(str(self.path.with_name("core.config_entries"))))
 
     async def test_keys_stay_while_a_window_needs_one(self):
         (old,) = await self.orphan()
