@@ -6,7 +6,7 @@ use super::{
         flight::{self, Control, Done, Flight, Job, Outcome, Place, Refusal, Stage},
         orders::{Controllers, Denied, Slot},
         pages::Pages,
-        watch::{Event, Shown, Watch, Watches},
+        watch::{Event, Place as WatchPlace, Shown, Watch, Watches},
         Entry as PlayerEntry, Identifier, Identifiers, Linked,
     },
     sessions::watch::{self, ReleaseFence, Subscription, WatchScope},
@@ -250,7 +250,7 @@ pub(super) struct Registry(
     Mutex<[Option<Entry>; MAX_SOCKETS]>,
     Identifiers<PlayerEntry>,
     std::sync::Arc<Controllers>,
-    Watches,
+    std::sync::Arc<Watches>,
     #[cfg(test)] std::sync::atomic::AtomicUsize,
 );
 struct Entry {
@@ -281,7 +281,8 @@ impl Registry {
         &self.2
     }
 
-    pub(super) fn player_watches(&self) -> &Watches {
+    /// The connections with a watch of either kind.
+    pub(super) fn watches(&self) -> &std::sync::Arc<Watches> {
         &self.3
     }
 
@@ -289,6 +290,7 @@ impl Registry {
     /// `identifiers().sweep()` once the authority is no longer locked.
     pub(super) fn invalidate(&self, mut affected: impl FnMut(ControllerId, u64) -> bool) -> bool {
         self.1.retain(|id, revision| !affected(id, revision));
+        self.3.end(&mut affected);
         let Ok(entries) = self.0.lock() else {
             return false;
         };
@@ -507,6 +509,7 @@ struct ActiveWatch {
     digest: [u8; 32],
     due: Option<Instant>,
     last_release: Instant,
+    place: WatchPlace,
 }
 impl ActiveWatch {
     fn encode_id(&self) -> String {
@@ -522,6 +525,10 @@ impl ActiveWatch {
     ) -> Result<(Self, Value), Problem> {
         let mut id = [0; 16];
         getrandom::fill(&mut id).map_err(|_| Problem::Unavailable)?;
+        let watches = state.app.watches();
+        let place = watches
+            .open(admission.controller, admission.revision)
+            .ok_or(Problem::RateLimited)?;
         let (subscription, snapshot) = admission.authorized(state, |user| {
             watch::register(state, user, admission.controller, scope)
         })?;
@@ -533,6 +540,7 @@ impl ActiveWatch {
                 digest: snapshot_digest(&snapshot),
                 due: None,
                 last_release: Instant::now(),
+                place,
             },
             snapshot,
         ))
@@ -1433,7 +1441,7 @@ impl LocalPlayer {
     pub(super) fn registry(&self) -> Registry {
         let mut registry = Registry::default();
         if let Self::On(Some(linked)) = self {
-            registry.2 = std::sync::Arc::clone(&linked.controllers);
+            registry.2 = std::sync::Arc::clone(linked.controllers());
         }
         registry
     }
@@ -1447,7 +1455,7 @@ impl LocalPlayer {
         match self {
             #[cfg(test)]
             Self::Off => Extension::Off,
-            Self::On(linked) => Extension::On(linked.as_ref().map(|linked| &*linked.player)),
+            Self::On(linked) => Extension::On(linked.as_ref().map(Linked::player)),
         }
     }
 }
@@ -1866,6 +1874,7 @@ impl<'a> Base<'a> {
                 return false;
             }
             ws.get_mut().watch_fence = None;
+            watch.place.start();
             watch.last_release = Instant::now();
             watch.due = Some(watch.last_release + ACK_TIME);
             self.watches[index] = Some(watch);
@@ -1997,7 +2006,7 @@ struct PlayerSocket<'s, 'a, S> {
     base: Base<'a>,
     /// The list whose pages the client can still ask for.
     pages: Option<Pages>,
-    watch: Option<Watch<'a>>,
+    watch: Option<Watch>,
 }
 
 impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
@@ -2222,8 +2231,12 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
         if self.watch.is_some() {
             return self.fail(id, "rate_limited").await;
         }
-        let watches = self.state.app.player_watches();
-        let Some(place) = watches.open(self.admission.controller) else {
+        let Admission {
+            controller,
+            revision,
+            ..
+        } = *self.admission;
+        let Some(place) = self.state.app.watches().open(controller, revision) else {
             return self.fail(id, "rate_limited").await;
         };
         let mut watch_id = [0; 16];
@@ -2648,7 +2661,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
     }
 }
 
-async fn player_changed(watch: &mut Option<Watch<'_>>) {
+async fn player_changed(watch: &mut Option<Watch>) {
     match watch {
         Some(watch) => watch.ready().await,
         None => std::future::pending().await,

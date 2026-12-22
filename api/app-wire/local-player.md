@@ -384,7 +384,7 @@ An identifier is 128 random bits in unpadded base64url. It stands for a name in 
 library, not for the contents of a file. It carries no meaning and grants nothing.
 
 - It belongs to one controller and one run of the player. It survives a reconnect
-  within that run. For anyone else, and after a restart, it is unknown. Clients must
+  within that run, unless it was forgotten meanwhile. For anyone else, and after a restart, it is unknown. Clients must
   not store it, for example in an automation.
 - The engine keeps at most 4,096 per controller. When full, it forgets the one that
   this controller has not received or used for longest. An entry keeps its identifier
@@ -394,8 +394,10 @@ library, not for the contents of a file. It carries no meaning and grants nothin
 - Identifiers are kept for at most nine controllers, one for each connection, and take at
   most 12 MiB for all of them. To make room, the engine first forgets those of a
   controller without a connection, longest unused first. If that is not enough, connected
-  controllers lose the ones that they have not received or used for longest. Each of them
-  still keeps the newest 1 MiB of its own. A whole list, 1,024 entries, takes less.
+  controllers lose the ones that they have not received or used for longest, but not from
+  the newest 1 MiB of each. So each keeps at least the whole list that it received last,
+  unless it has used many older ones since. The limits of 1 MiB and 12 MiB include
+  the engine's own memory for each identifier.
 - So other controllers never make a browse fail with `unavailable`. They can only make an
   older identifier unknown.
 - An unknown or forgotten identifier gets `not_found`, exactly like a missing file. So
@@ -469,7 +471,7 @@ The [base bounds](README.md#bounds-and-lifecycle) apply. In addition:
 | Time left at handover | 500 ms or more |
 | Identifiers | 4,096 per controller, for nine controllers, and 12 MiB in total |
 | Names stored with identifiers | 2 MiB per controller |
-| App connections | 9 per engine, at most 8 of them with a player watch |
+| App connections | 9 per engine, at most 8 of them with a watch of any kind |
 | Held lists | One per connection, 320 KiB, for 5 minutes |
 
 All numbers are plain unsigned decimal integers, without fraction or exponent. A
@@ -549,13 +551,20 @@ A controller has one connection. While it is registered, another upgrade gets th
 A new connection never takes over from an old one, because two clients that shared a
 credential would then disconnect each other forever.
 
-An engine has places for nine connections, and at most eight of them can have a player
-watch. A further watch gets `rate_limited`, but that client can still browse and command.
-This keeps silent clients from holding the last place: without a watch, a connection
-closes after 60 seconds without application traffic. If all nine places are taken, an
-upgrade gets `429`. A place is then free again after about a minute, or later if every
-client without a watch keeps sending. Pairing needs no such place. A client that is
-already connected can always send `stop`.
+An engine has places for nine connections, and at most eight of them can have a watch,
+of the player or of [sessions](session-watch.md). A further watch gets `rate_limited`,
+but a client without a watch can still browse and command, except while an
+[unknown outcome](#unknown-outcomes) blocks it. This keeps silent clients from holding
+the last place: without a watch, a connection closes after 60 seconds without application
+traffic. If all nine places are taken, an upgrade gets `429`. A place is then free again
+after about a minute, or later if every client without a watch keeps sending. Pairing
+needs no such place. A client that is already connected can always send `stop`.
+
+When the watch of a client ends, the engine keeps its seat among the eight for 5 seconds,
+also after a lost connection. So the client can register again at once, as after an
+unknown outcome, or with its first attempt to reconnect. Later attempts can find the seat
+taken. Then it gets `rate_limited`, follows the [delays](#reconnection), and a block after
+an unknown outcome lasts until it has a watch again.
 
 A client can vanish without closing, for example by losing power. An idle watch sends
 nothing, so neither side would notice, and the controller would stay locked out.

@@ -3,7 +3,7 @@ use crate::{
     lan::{AccessList, Permission, Secret},
     lan_service::{
         http, keepalive,
-        player::{orders::Slot, remote::Connected, Linked},
+        player::{orders::Slot, remote::PlayerLink},
         ws, PairingHandoff,
     },
 };
@@ -434,7 +434,7 @@ fn a_revocation_closes_sockets_while_the_disk_hangs() {
         .unwrap();
     assert!(open.is_invalidated());
     assert_eq!(slots.available_permits(), 0);
-    drop(open); // Only two sockets fit.
+    drop(open);
     assert!(!player_socket.is_invalidated());
 
     // No slot is left. Only the save is missing.
@@ -897,7 +897,7 @@ async fn outcome_and_state(socket: &mut Socket, id: u32, state: &str) -> Value {
 struct RealPlayer {
     fixture: crate::local_player::fixture::Fixture,
     runtime: tokio::runtime::Runtime,
-    linked: Linked,
+    link: PlayerLink,
 }
 
 impl RealPlayer {
@@ -908,16 +908,16 @@ impl RealPlayer {
             .unwrap();
         let fixture = crate::local_player::fixture::Fixture::new();
         fixture.file("synthetic.flac");
-        let player = Connected::new(fixture.player(), runtime.handle().clone());
+        let link = PlayerLink::new(fixture.player(), runtime.handle().clone());
         Self {
             fixture,
             runtime,
-            linked: Linked::new(player),
+            link,
         }
     }
 
     fn given(&self) -> ws::LocalPlayer {
-        ws::LocalPlayer::On(Some(self.linked.clone()))
+        self.link.lend()
     }
 
     fn run<T>(&self, steps: impl std::future::Future<Output = T>) -> T {
@@ -993,7 +993,7 @@ fn a_service_that_starts_again_still_knows_the_command_without_an_answer() {
         command(&mut socket, 1, "resume").await;
         assert_eq!(answer(&mut socket).await["code"], "rate_limited");
         drop(hold);
-        let orders = real.linked.controllers.get(id);
+        let orders = real.link.linked().controllers().get(id);
         while orders.is_open(Slot::Command) {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
@@ -1012,11 +1012,15 @@ fn a_call_that_never_began_may_be_dropped_with_the_authority_locked() {
     let service = fixture.start_with(real.given()).unwrap();
     pair(&service, &player(&service));
     let id = service.paired_controllers().unwrap()[0].controller_id;
-    let orders = real.linked.controllers.get(id);
+    let orders = real.link.linked().controllers().get(id);
     let call = |slot| orders.open(slot, orders.number()).ok().unwrap().into();
-    let root = real.linked.player.root();
-    let browsing = real.linked.player.browse(&root, call(Slot::Browse));
-    let preparing = real.linked.player.prepare(&root, call(Slot::Play));
+    let root = real.link.linked().player().root();
+    let browsing = real
+        .link
+        .linked()
+        .player()
+        .browse(&root, call(Slot::Browse));
+    let preparing = real.link.linked().player().prepare(&root, call(Slot::Play));
     let authority = service.state.authority().unwrap();
     drop(browsing);
     drop(preparing);
@@ -1181,8 +1185,8 @@ fn a_client_that_vanished_loses_its_connection_despite_its_watch() {
     // The device can connect again, and have a watch.
     let bearer = Secret::parse(&token).unwrap();
     assert!(ws::Admission::new(&service.state, bearer, false, false, false).is_ok());
-    let watches = service.state.app.player_watches();
-    let all: Vec<_> = std::iter::from_fn(|| watches.open(id)).collect();
+    let watches = service.state.app.watches();
+    let all: Vec<_> = std::iter::from_fn(|| watches.open(id, 0)).collect();
     assert_eq!(all.len(), 4);
     drop(all);
     service.shutdown().unwrap();

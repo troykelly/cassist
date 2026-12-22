@@ -10,8 +10,9 @@ use super::{
         Refusal,
     },
     watch::{self, Changes},
-    Entry,
+    Entry, Linked,
 };
+use crate::lan_service::ws::LocalPlayer;
 use crate::local_player::remote::{
     self, FolderList, Handed, LibraryError, RemoteChanges, RemotePlayer, RemoteState,
 };
@@ -22,15 +23,33 @@ mod tests;
 
 /// The player with the runtime of its own process side. Tasks that wait for an
 /// answer run there, because the runtime of the local service can end before.
-pub(in crate::lan_service) struct Connected {
+struct Connected {
     player: RemotePlayer,
     runtime: Handle,
 }
 
-impl Connected {
+/// What connects the local service to the player. It remembers the commands that the
+/// player has not answered, so it must outlive the service: make one with the player,
+/// and lend it to every service that is started in this process. With a second one, a
+/// controller's next command could be taken too early.
+///
+/// The service cannot make one, since it never sees a `RemotePlayer`. This is not
+/// `Clone`, so that its owner does not take a copy for a new one either.
+pub(crate) struct PlayerLink(Linked);
+
+impl PlayerLink {
     /// `runtime` must run for as long as the player.
-    pub(in crate::lan_service) fn new(player: RemotePlayer, runtime: Handle) -> Self {
-        Self { player, runtime }
+    pub(crate) fn new(player: RemotePlayer, runtime: Handle) -> Self {
+        Self(Linked::new(Connected { player, runtime }))
+    }
+
+    pub(in crate::lan_service) fn lend(&self) -> LocalPlayer {
+        LocalPlayer::On(Some(self.0.clone()))
+    }
+
+    #[cfg(test)]
+    pub(in crate::lan_service) fn linked(&self) -> &Linked {
+        &self.0
     }
 }
 

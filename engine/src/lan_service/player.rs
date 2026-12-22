@@ -35,8 +35,10 @@ const FIXED_COST: usize = 400;
 /// full tables need about as much.
 const MAX_TOTAL: usize = 12 * 1024 * 1024;
 /// A controller does not lose its newest identifiers to others as long as it has
-/// no more than this. The longest list, 1,024 names of 255 bytes, needs less.
+/// no more than this. The longest list needs less, with its folder and their paths.
 const KEPT: usize = 1024 * 1024;
+const LONGEST_LIST: usize = (1024 + 1) * (64 + 255 + FIXED_COST) + 2 * (4096 + 16);
+const _: () = assert!(LONGEST_LIST <= KEPT);
 // So there is always room for one full controller beside all others.
 const _: () =
     assert!((MAX_CONTROLLERS - 1) * KEPT + MAX_BYTES + MAX_IDENTIFIERS * FIXED_COST <= MAX_TOTAL);
@@ -100,22 +102,34 @@ impl Named for Entry {
     }
 }
 
-/// The player, and what its controllers have open. It outlives the local service:
-/// if that ends and starts again in this process, give it a clone of the same
-/// one. Otherwise a command without an answer would be forgotten, and the
-/// controller's next one taken too early.
+/// The player, and what its controllers have open. A clone shares both. The service
+/// can only get a clone of the one in `remote::PlayerLink`, which outlives it: the
+/// fields and `new` are private to this module.
 #[derive(Clone)]
 pub(super) struct Linked {
-    pub(super) player: Arc<dyn flight::Player>,
-    pub(super) controllers: Arc<orders::Controllers>,
+    player: Arc<dyn flight::Player>,
+    controllers: Arc<orders::Controllers>,
 }
 
 impl Linked {
-    pub(super) fn new(player: impl flight::Player + 'static) -> Self {
+    fn new(player: impl flight::Player + 'static) -> Self {
         Self {
             player: Arc::new(player),
             controllers: Arc::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(player: impl flight::Player + 'static) -> Self {
+        Self::new(player)
+    }
+
+    pub(super) fn player(&self) -> &dyn flight::Player {
+        &*self.player
+    }
+
+    pub(super) fn controllers(&self) -> &Arc<orders::Controllers> {
+        &self.controllers
     }
 }
 
@@ -413,7 +427,7 @@ impl<V: Stored> Identifiers<V> {
         })
     }
 
-    /// While connected, a controller does not lose its identifiers to another.
+    /// While connected, a controller keeps its newest identifiers, see `KEPT`.
     pub(super) fn connect(&self, controller: ControllerId) {
         self.lock().connected.push(controller);
     }

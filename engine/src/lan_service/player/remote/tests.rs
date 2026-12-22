@@ -20,7 +20,10 @@ fn run<T: Future<Output = ()>>(test: impl FnOnce(Fixture, Connected, Arc<Orders>
         .build()
         .unwrap();
     let fixture = Fixture::new();
-    let player = Connected::new(fixture.player(), runtime.handle().clone());
+    let player = Connected {
+        player: fixture.player(),
+        runtime: runtime.handle().clone(),
+    };
     let test = test(fixture, player, Arc::default());
     runtime.block_on(async { timeout(LIMIT, test).await.unwrap() });
 }
