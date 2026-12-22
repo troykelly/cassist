@@ -459,7 +459,10 @@ fn a_full_table_keeps_its_size_from_page_to_page() {
         let set = &table.sets[0];
         (set.slots.len(), set.slots.capacity(), set.names.capacity())
     };
-    let (count, ..) = (0..70).map(&page).last().unwrap();
+    let mut count = 0;
+    for n in 0..70 {
+        count = page(n).0;
+    }
     assert!((3_520..3_584).contains(&count), "{count}");
     let sizes: HashSet<_> = (70..90).map(page).collect();
     assert_eq!(sizes.len(), 1, "{sizes:?}");
