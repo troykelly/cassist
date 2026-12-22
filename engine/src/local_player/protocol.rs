@@ -9,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use zeroize::Zeroizing;
 
 /// Largest request, including its newline.
 pub(super) const MAX_REQUEST: usize = 4_096;
@@ -21,18 +22,38 @@ pub(super) const COMMAND_LIMIT: Duration = Duration::from_secs(10);
 pub(super) const SOCKET: &str = "player.sock";
 
 #[derive(Deserialize, Serialize)]
-#[serde(tag = "command", rename_all = "lowercase", deny_unknown_fields)]
+#[serde(
+    tag = "command",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 pub(super) enum Request {
     // Braces make serde refuse unknown fields here too.
-    List { path: Option<String> },
-    Play { path: String },
+    List {
+        path: Option<String>,
+    },
+    Play {
+        path: String,
+    },
     Pause {},
     Resume {},
     Stop {},
     Next {},
     Previous {},
     Status {},
-    Seek { milliseconds: u64 },
+    Seek {
+        milliseconds: u64,
+    },
+    /// Asks for a one-time code that pairs one device over the network.
+    Pair {
+        view_only: bool,
+    },
+    Paired {},
+    /// `pairing` is a number of up to 10 digits, or a whole grant ID.
+    Unpair {
+        pairing: String,
+    },
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -40,11 +61,110 @@ pub(super) enum Request {
 pub(super) struct Response {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) error: Option<String>,
+    /// Only with `lan_failed`: the category of what went wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) reason: Option<String>,
+    /// Only for `pair`, `paired` and `unpair`: older clients refuse it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) lan: Option<LanAnswer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) status: Option<StatusReport>,
     /// For `play`, holds no entries: it only reports what a queue left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) listing: Option<Listing>,
+}
+
+/// The answer to `pair`, `paired` or `unpair`, under the name of that command.
+/// It can hold a pairing code, so it must never get a derived `Debug`.
+#[derive(Deserialize, Serialize)]
+#[serde(
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(super) enum LanAnswer {
+    Pair {
+        /// `https://ADDRESS:PORT`, exactly as the code holds it.
+        address: String,
+        code: PairCode,
+        expires_in_seconds: u64,
+        /// The player made a new key, so every device must be paired again.
+        new_key: bool,
+        clock_warning: bool,
+    },
+    Paired {
+        /// Newest first.
+        pairings: Vec<PairingEntry>,
+        /// Fixed names of what the owner should know. Empty if all is well.
+        health: Vec<String>,
+    },
+    Unpair {
+        /// Absent if the player does not know it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        number: Option<u32>,
+        /// Whether this request removed a pairing.
+        found: bool,
+        saved: RemovalSave,
+    },
+}
+
+/// Times are in Unix seconds, by the clock of the player.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct PairingEntry {
+    pub(super) number: u32,
+    /// Whether it may control the player, or only view it.
+    pub(super) control: bool,
+    pub(super) paired_at: u64,
+    pub(super) expires_at: u64,
+    /// Paired with the code that was issued last.
+    pub(super) latest_code: bool,
+}
+
+/// Whether a removal will survive a restart.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RemovalSave {
+    /// Also if the pairing was gone already and everything was saved again.
+    Saved,
+    NotSaved,
+    StillSaving,
+    DirectoryReplaced,
+    /// The pairing was gone already, and nothing was saved now.
+    RemovedBefore,
+    /// From a newer player. The client reports it and does not guess.
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+/// A pairing code: a secret until it is used or expires. Wiped when dropped.
+pub(super) struct PairCode(Zeroizing<String>);
+
+impl PairCode {
+    /// Longest accepted code. A real one has about 220 characters.
+    const MAX: usize = 1_024;
+
+    /// Takes unpadded base64url only, so printing it cannot control a terminal.
+    pub(super) fn new(code: Zeroizing<String>) -> Option<Self> {
+        let plain = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
+        ((1..=Self::MAX).contains(&code.len()) && code.bytes().all(plain)).then_some(Self(code))
+    }
+}
+
+impl Serialize for PairCode {
+    fn serialize<S: serde::Serializer>(&self, target: S) -> Result<S::Ok, S::Error> {
+        target.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for PairCode {
+    /// Borrows from the received line, so no other copy is made. The error does
+    /// not repeat the code.
+    fn deserialize<D: serde::Deserializer<'de>>(source: D) -> Result<Self, D::Error> {
+        let refused = || -> D::Error { serde::de::Error::custom("pairing code refused") };
+        let code = <&str>::deserialize(source).map_err(|_| refused())?;
+        Self::new(Zeroizing::new(code.to_owned())).ok_or_else(refused)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
