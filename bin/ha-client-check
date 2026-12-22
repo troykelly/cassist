@@ -187,7 +187,7 @@ SUITES = (
     ("test_player_wire.py", 9), ("test_player_link.py", 74),
     ("test_texts.py", 8), ("test_media_player.py", 26), ("test_sensor.py", 8),
     ("test_guard.py", 13), ("test_runtime.py", 71), ("test_repairs.py", 38),
-    ("test_storage.py", 61), ("test_config_flow.py", 54), ("test_end_to_end.py", 10),
+    ("test_storage.py", 61), ("test_config_flow.py", 55), ("test_end_to_end.py", 10),
     ("test_interruptions.py", 17), ("test_pairing_again.py", 9),
     ("test_unreadable_file.py", 4),
 )

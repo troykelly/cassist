@@ -238,10 +238,15 @@ class CrashTest(InterruptedCase):
         self.assertEqual((self.engine.upgrades, self.engine.pairings), (upgrades, 1))
 
         # Core asks for a new code by itself, and that repairs the entry.
+        await self.hass.async_block_till_done()
         window, = self.hass.config_entries.flow.async_progress()
         self.assertEqual(window["step_id"], "reauth_removed")
         result = await self.submit(window["flow_id"])
         self.assertEqual(result["reason"], "reauth_successful")
+        # Nothing is left that could rule out an open command.
+        await self.shows("unconfirmed")
+        await self.refused("automation_refused", "media_stop", person=False)
+        self.time.advance(60)
         await self.shows("working")
         self.assert_grants(sent=2, accepted=2)
 
