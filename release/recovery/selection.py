@@ -127,6 +127,47 @@ def _slot(db, local, version, target, channel, *, verify):
     return seq, request, decision, forward
 
 
+def _published(db, channel):
+    row = db.execute('SELECT r.seq, r.version FROM pointers p JOIN releases r ON r.seq=p.release WHERE p.channel=?',
+                     (channel,)).fetchone()
+    _require(row is not None, 'channel has no published release')
+    return row
+
+
+def _require_unheld(db, published, target, channel, *, failed=None):
+    """Prove from the coordinator that no release after `published` holds the target.
+
+    Each later release of this channel must be restored after exposure,
+    positively quiescent after an issued or observed activation, or never
+    issued one. `failed` is the one release the caller is rolling back now.
+    Anything else is uncertain and refuses. A digest here is still only a
+    trusted observer's report, not a fresh look at the host.
+    """
+    seen = {}
+    for release, phase, event in db.execute(
+            "SELECT release, phase, event FROM audit WHERE target=? AND release>? "
+            "AND phase IN ('activate', 'restore') ORDER BY seq", (target, published)):
+        issued, exposed, _ = seen.get(release, (False, False, None))
+        seen[release] = (issued or event != 'intent',
+                         exposed or phase == 'restore' or event in ('match', 'unhealthy'), (phase, event))
+    for seq, decision, condition in db.execute(
+            'SELECT r.seq, r.decision, t.state FROM releases r JOIN targets t ON t.release=r.seq '
+            'WHERE t.name=? AND r.channel=? AND r.seq>? ORDER BY r.seq', (target, channel, published)):
+        if seq == failed:
+            continue
+        issued, exposed, last = seen.get(seq, (False, False, None))
+        if exposed:
+            proven = (decision, condition, last) == ('restored', 'restored', ('restore', 'match'))
+        elif issued:
+            proven = (decision, condition, last) == ('restored', 'staged', ('activate', 'quiescent'))
+        else:
+            # An eligibility handoff can precede its permit. It needs the slot
+            # selected, and a selected release is only left through rollback or
+            # a terminal decision, so an open rollback/forward stays uncertain.
+            proven = decision in ('restored', 'superseded', 'running') and condition in ('new', 'staged')
+        _require(proven, 'a later release may still hold the selected target')
+
+
 def _private_file(parent, name):
     s = os.stat(name, dir_fd=parent, follow_symlinks=False)
     _require(stat.S_ISREG(s.st_mode) and s.st_uid == os.geteuid() and s.st_nlink == 1 and
@@ -325,6 +366,72 @@ class _Selection:
                      'no-effect repair requires exact published prior slot')
             return self._swap(db, local, turn, retained, proof, approval.pin())
 
+    def repair_baseline(self, turn, proof):
+        """Repoint a stranded private record to the channel's published release.
+
+        Needed when a failed release was restored but the selection never
+        moved, or an older version moved it to an unpublished release. Uses
+        the coordinator's durable evidence, a fresh proof and compare-and-set.
+        Repeating it once the record is right verifies and changes nothing.
+        It never launches, checkpoints or proves anything about a service.
+        """
+        from .eligibility import _verify_retained
+
+        _require(type(proof) is _Proof and proof.direction == 'repair', 'expected independent baseline repair proof')
+        with self._open(turn, expires=proof.expires) as (local, db), turn._store._transaction('ro') as coordinator:
+            state._require_no_admission(coordinator)
+            rec = self._record(db, local, turn)
+            published, version = _published(coordinator, rec.channel)
+            _require(proof.after == version, 'baseline repair must name the published release')
+            seq, request, decision, _ = _slot(coordinator, local, version, rec.target, rec.channel,
+                                              verify=_verify_retained)
+            _require(seq == published and decision == 'complete', 'published release is not complete')
+            if rec.current == version:
+                _require(request.key == rec.current_key, 'selection slot binding changed')
+                return rec
+            _require(proof.before == rec.current, 'baseline repair CAS mismatch')
+            self._proof(proof, turn=turn, local=local, coordinator=coordinator, target=rec.target, channel=rec.channel,
+                        generation=rec.generation, before=rec.current, after=version, direction='repair')
+            old_seq, old, old_decision, _ = _slot(coordinator, local, rec.current, rec.target, rec.channel,
+                                                  verify=_verify_retained)
+            _require(old.key == rec.current_key, 'selection slot binding changed')
+            _require(old_decision == 'restored' or old_seq < published,
+                     'baseline repair requires a restored or outdated selection')
+            head = turn.recovery_head()
+            if self._misdirected(rec, head, version):
+                # Finish the interrupted rollback, not a new selection: keep the
+                # failed release as `previous`, which the restore handoff binds.
+                failed, _, _, _ = _slot(coordinator, local, rec.previous, rec.target, rec.channel,
+                                        verify=_verify_retained)
+                pending = state._pending(coordinator, failed)
+                # An unresolved activation may have been handed off before its
+                # permit was recorded, so only an undispatched restore is safe.
+                _require(pending is None or pending[0] != rec.target or
+                         (pending[1] == 'restore' and not pending[3] and not pending[4] and
+                          (pending[2] is None or time.time() >= pending[2])),
+                         'baseline repair requires a resolved activation and undispatched restore')
+                _require_unheld(coordinator, published, rec.target, rec.channel, failed=failed)
+                db.execute("UPDATE selection SET generation=generation+1,current=?,current_key=?,decision='rollback',"
+                           'proof=? WHERE singleton=1', (version, request.key, proof.pin()))
+                return self._record(db, local, turn)
+            _require_unheld(coordinator, published, rec.target, rec.channel)
+            return self._swap(db, local, turn, request, proof, proof.pin())
+
+    @staticmethod
+    def _misdirected(rec, head, published):
+        """An unfinished rollback of `head` was recorded, but not to the published release."""
+        return (rec.decision == 'rollback' and rec.current != published and isinstance(head, state.Status) and
+                head.binding.version == rec.previous and head.decision == 'rollback')
+
+    def require_rolled_back(self, turn, version):
+        """Refuse to close a failed release that this record still depends on. Read only."""
+        with self._open(turn) as (local, db), turn._store._transaction('ro') as coordinator:
+            rec = self._record(db, local, turn)
+            _, published = _published(coordinator, rec.channel)
+            _require(rec.current != str(version) and not
+                     (rec.previous == str(version) and self._misdirected(rec, turn.recovery_head(), published)),
+                     'selection has not rolled back to the published release')
+
     def _swap(self, db, local, turn, request, proof, pin):
         db.execute('UPDATE selection SET generation=generation+1,previous=current,previous_key=current_key,'
                    'current=?,current_key=?,decision=?,proof=? WHERE singleton=1',
@@ -340,20 +447,33 @@ class _Selection:
             rec = self._record(db, local, turn)
             _require(proof.direction in ('select', 'rollback') and
                      proof.before == rec.current and proof.after != rec.current, 'selection CAS mismatch')
-            _, old_request, old_decision, old_forward = _slot(coordinator, local, rec.current, rec.target, rec.channel,
-                                                             verify=_verify_retained)
+            old_seq, old_request, old_decision, old_forward = _slot(coordinator, local, rec.current, rec.target,
+                                                                    rec.channel, verify=_verify_retained)
             _require(old_request.key == rec.current_key, 'selection slot binding changed')
-            new_seq, new_request, new_decision, _ = _slot(coordinator, local, proof.after, rec.target, rec.channel,
-                                                         verify=_verify_retained)
+            new_seq, new_request, new_decision, new_forward = _slot(coordinator, local, proof.after, rec.target,
+                                                                    rec.channel, verify=_verify_retained)
+            published, _ = _published(coordinator, rec.channel)
             if proof.direction == 'rollback':
-                _require(rec.decision == 'select' and proof.after == rec.previous and new_request.key == rec.previous_key and
-                         old_decision == 'rollback' and not old_forward, 'rollback is not bound to the retained prior slot')
+                _require(rec.decision == 'select' and old_decision == 'rollback' and not old_forward,
+                         'rollback requires a selected release that is rolling back')
+                # `previous` is normally the published release. A record made
+                # before this rule can name a restored one; never return to it.
+                _require(new_seq == published and new_decision == 'complete' and
+                         (proof.after != rec.previous or new_request.key == rec.previous_key),
+                         'rollback is not bound to the published release')
+                _require_unheld(coordinator, published, rec.target, rec.channel, failed=old_seq)
             else:
                 pending = state._pending(coordinator, new_seq)
                 _require(Version.parse(rec.current) < Version.parse(proof.after) and new_decision == 'running' and
                          pending is not None and pending[:2] == (rec.target, 'activate') and not pending[4] and
                          (pending[2] is None or time.time() >= pending[2]),
                          'selection requires newer current activation intent')
+                # A superseded release after the published one has only forward-
+                # only successors until one completes, so the running release
+                # is its successor and can never need this slot as a baseline.
+                _require((old_seq == published and old_decision == 'complete') or
+                         (new_forward and old_decision == 'superseded' and old_seq > published),
+                         'selection must replace the published release')
             self._proof(proof, turn=turn, local=local, coordinator=coordinator, target=rec.target, channel=rec.channel,
                         generation=rec.generation, before=rec.current, after=proof.after, direction=proof.direction)
             return self._swap(db, local, turn, new_request, proof, proof.pin())

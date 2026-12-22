@@ -112,6 +112,73 @@ Installed-host/Pi qualification, service restart/health, persistent-state
 compatibility, selection/rollback policy and eventual safe retention remain
 separate work. The tests stage tiny, non-runnable synthetic bytes only.
 
+## Private native selection
+
+[`selection.py`](selection.py) keeps one private row per native root: the
+selected slot, the slot it replaced, and the last decision. It launches nothing.
+The channel's published release, the one `current(channel)` reports, is the only
+baseline. Every change needs a fresh proof for the exact record, coordinator
+generation and lease, and is a compare-and-set in one durable SQLite commit.
+
+- **Select** replaces only the published, `complete` release. The one exception
+  is a forward-only successor replacing its superseded predecessor (directly or
+  through unselected successors), because that chain can never roll back.
+- **Rollback** goes only to the published, `complete` release, even if the row's
+  `previous` names another. Every later release of the channel, other than the
+  one rolling back, must be proven not to hold the target.
+- **Order on failure:** resolve the activation, roll the selection back, hand
+  off and observe the restore, then call
+  `finish_rollback(version, selections=...)` with every provisioned selection.
+  It refuses while one still names the failed release, when an ordinary
+  rollback is still possible. The argument is optional: the coordinator does
+  not know which roots exist, so an omitted selection is not detected.
+- **`repair_baseline()`** returns a stranded row to the published release: a
+  selected release that was restored without a selection rollback, or a row
+  older than the published release. It can run while a newer release is
+  admitted but has not issued its activation. Repeating it verifies the row and
+  writes nothing. `repair_no_effect()` remains for a caller that holds the exact
+  quiescence receipt.
+
+Repair and rollback read the coordinator's audit and target states. A later
+release is clear only if its restore was observed `MATCH`, its issued activation
+was observed `QUIESCENT`, or it never issued one and is not itself rolling back
+or waiting to go forward. Anything else refuses: resolve the operation first.
+These are recorded observations, not a new look at the host.
+
+Rows written before these rules need no migration, and the schema is unchanged:
+
+| Existing row | What happens |
+| --- | --- |
+| Restored release still selected | `repair_baseline()`, before or after the next admission |
+| Newer release selected over a restored one, still running | It may complete and become the baseline. If it fails, rollback goes to the published release, not to `previous` |
+| Rolled back to a restored release, newer release still in rollback | `repair_baseline()` once its activation is resolved and any restore is undispatched or resolved. The row stays a `rollback` of the same release, so its restore handoff can continue |
+| Either of the last two, with every release closed | `repair_baseline()` |
+
+No automation calls these methods yet. The audit has no index for the evidence
+query, so each rollback or repair scans it once; no steady-state work is added.
+
+## Filesystem identity requirement
+
+Durable records pin directories and slots by device and inode number (`st_dev`,
+`st_ino`). This covers the native and receiver sink roots and the stage source
+in the release audit, the root in the selection row, and the root and slot in
+each `.eligible-*` intent. **Both numbers must stay the same for as long as any
+such record is in use, across every process restart, remount and reboot.**
+
+Linux keeps the inode number on a persistent local filesystem but does not
+promise the device number. It can change with device discovery order, for
+device-mapper and loop devices, and on every mount for filesystems that use
+anonymous device numbers, such as Btrfs and overlayfs. Restoring to another
+filesystem or copying the directory changes the identity too.
+
+After a change, the unchanged bytes are refused: stage dispatch reports a changed
+root, and selection, its repairs and eligibility refuse the binding. Nothing is
+overwritten or launched, but **there is no recovery path**. If a release is
+unresolved in a stage, it also blocks both channels. Never edit a record or
+create a new store to get past this. Do not enable delivery on a host until its
+device number is shown to be stable across reboots, or a durable root identity
+with an authenticated migration of existing records replaces this one.
+
 ## Checkpoint protocol
 
 1. `admit()` requires an exact inventory-sized ordered list of `Target`s with a
@@ -246,7 +313,8 @@ delivery evidence, the other targets or the atomic completion decision.
 
 ## Verification and cost
 
-Run `python3 -B -m unittest -v release.recovery.test_state release.recovery.test_quarantine` from the repository
+Run `python3 -B -m unittest -v release.recovery.test_state release.recovery.test_quarantine
+release.recovery.test_native release.recovery.test_selection` on one line from the repository
 root. Fixtures use no credentials, provider calls or network. They cover lease
 contention across processes, process exit before checkpoint, pointer transaction
 interruption, skipped matching work, durable delay, conflict, rollback,
