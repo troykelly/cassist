@@ -30,6 +30,28 @@ The existing four release builds each run once through `python3 -B -m release.ri
 
 The private Cargo JSON receipt must identify the exact engine foreground executable and pinned registry `ring@0.17.14` build-script output, both in the current target's release directory, with the expected static library/search declarations. Inspection uses only the production ring core archive (not the adjacent test archive), without extracting files. It rejects malformed archive framing, unsafe or duplicate member names, thin archives, missing symbols and mismatched ELF/Mach-O object headers. It checks a thin 64-bit executable's machine and declared dynamic library entries and counts defined ring-prefixed symbols using the host's native `nm` tool. A stripped result or unavailable symbol tool fails rather than reporting an invented zero. Only checkout identity, fixed evidence labels, SHA-256 digests (including ordered per-object content digests), coarse counts and the fixed runtime result/timing described below enter the job log. Raw Cargo receipts/diagnostics, tool output, paths, names, binaries and archives are not printed or uploaded. Refusal identifies the failed stage without echoing private inputs. The default runs no engine; Linux ARM64 cross-link and both Darwin links remain inspection-only.
 
+The Linux ARM64 cross-link also exercises `private-linux-arm64-ustar-v1`
+inside the existing private Linux build directory. Hosted GitHub Actions must
+have the exact event SHA checked out. The one Cargo-selected, observed
+ELF is held open; the writer and independent readback each check its bytes
+against the same job's post-link SHA-256. The uncompressed ustar contains only
+one regular `cassist-engine` member (0755, uid/gid zero, empty owner names,
+mtime zero, zero padding, exactly two end blocks). Readback verifies the raw
+layout, header checksum, embedded executable digest and exact EOF without
+extracting or executing anything. This is deterministic for identical input
+bytes, not a claim that builds are bit-for-bit reproducible. Added scratch is
+at most 64 MiB plus 2 KiB, with transfers in at most 1 MiB chunks and no extra
+link. The Linux job requires anonymous unlinkable `O_TMPFILE` and trusted
+procfs to reopen read-only; failures do not fall back to creating a named file.
+There is no destination, persistent checkpoint or recovery of prior bytes:
+an interrupt closes the descriptors (or the kernel closes them on process
+death). Only after cleanup do the private format label, archive digest and
+length appear alongside the existing commit, target and linked observation.
+The bytes are never retained or exported. This is not a release archive,
+release reservation, SBOM/provenance attestation, native runtime proof or
+redistribution approval. Rights remain blocked, including the ring and JPEG
+obligations below; inventory and delivery status do not change.
+
 The dedicated mandatory Linux x64 step additionally supplies `--native-activation --commit "$GITHUB_SHA"`. After the ordinary release link and inspection, it compiles only the existing `lan_service` integration harness in the same private target directory, with locked offline dependencies, and requires Cargo to report the original engine as fresh. The checker selects the harness from the pinned Cargo 1.100 package/unit layout (`release/build/cassist-engine/<unit>/out/lan_service-<unit>`). The test asserts that Cargo's embedded child path names the original engine at the root of that release profile and emits a fixed witness after success. Both executable identities (including link count and timestamps) and bytes are checked before and after running one exact synthetic loopback activation test in a bounded, scrubbed subprocess. The same test covers both the private boot consumer and the production Linux `--supervise` entry, against that exact release executable. It checks pinned TLS across restarts and reaps the known orphan after the supervisor-death case. A metadata change or a replacement, even with identical bytes, refuses; there is no retry or alternate executable. Exit, the witness, explicit one-test success, and process cleanup are required before the receipt is printed. The harness and dev dependencies are not part of the production rights record; there is only one ordinary release build. The incremental cost is the harness compilation and a short loopback run; the receipt reports elapsed runtime, not compile cost. This is not a release smoke test, a system-manager test, an ARM64/target-host qualification, rights clearance, or proof of ring correctness.
 
 The fixture owns and reaps its engine children without detaching them. On failure the checker can kill its private process group while it still owns the unreaped leader, then verify retirement with a separate short deadline. It never signals a released group or treats group emptiness as proof about independently detached processes. If cleanup is inconclusive, the step fails and leaves private scratch for disposable-runner cleanup rather than deleting files an unconfirmed process might still access. Nothing is uploaded.
