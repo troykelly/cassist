@@ -56,11 +56,15 @@ impl Fixture {
     /// Hands over a copy of the bound listener. Binding the port again could
     /// fail while a process that another test starts still holds a copy.
     fn start(&self) -> Result<LocalService, PairingStartError> {
+        self.start_with(ws::LocalPlayer::Off)
+    }
+
+    fn start_with(&self, player: ws::LocalPlayer) -> Result<LocalService, PairingStartError> {
         let address = self.address();
         let origin = format!("https://{address}");
         let (identity, tls) =
             Identity::configure(address, &origin, self.leaf.clone(), &self.key()).unwrap();
-        let state = open(identity, self.directory())?;
+        let state = open(identity, self.directory(), player)?;
         LocalService::listen_with_pairings(self.listener.try_clone().unwrap(), state, tls)
     }
 }
@@ -738,6 +742,127 @@ fn a_revoked_controller_loses_its_socket_while_the_disk_hangs() {
     drop(held);
     assert_eq!(revocation.wait(LONG).unwrap(), RevocationSave::Saved);
     assert_eq!(service.paired_controllers().unwrap().len(), 1);
+}
+
+/// A `Held` is all that the player keeps of this service for a call.
+#[test]
+fn a_command_that_the_player_still_has_does_not_keep_the_directory() {
+    use crate::lan_service::player::orders::Slot;
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    pair(&service, &player(&service));
+    let id = service.paired_controllers().unwrap()[0].controller_id;
+    let orders = service.state.app.controllers().get(id);
+    let command = orders.open(Slot::Command, orders.number()).ok().unwrap();
+    drop(orders);
+    service.shutdown().unwrap();
+    let again = fixture.start().unwrap();
+    assert_eq!(again.paired_controllers().unwrap().len(), 1);
+    drop(command);
+}
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
+
+/// An app socket over real TLS that offers the player extension.
+async fn player_socket(service: &LocalService, fixture: &Fixture, token: &str) -> Socket {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(fixture.leaf.clone()).unwrap();
+    let mut config =
+        rustls::ClientConfig::builder_with_provider(crate::lan_service::tls_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let socket = tokio::net::TcpStream::connect(service.address)
+        .await
+        .unwrap();
+    let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let mut tls = connector.connect(name, socket).await.unwrap();
+    let request = format!(
+        "GET /v1/app HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Protocol: cassist.app.v1\r\nCassist-Local-Player: 1\r\n\
+         Authorization: Bearer {token}\r\n\r\n",
+        service.address
+    );
+    tls.write_all(request.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(tls.read_u8().await.unwrap());
+    }
+    assert!(head.starts_with(b"HTTP/1.1 101 "));
+    let role = tokio_tungstenite::tungstenite::protocol::Role::Client;
+    Socket::from_raw_socket(tls, role, None).await
+}
+
+async fn ask(socket: &mut Socket, id: u32, op: &str, body: Value) {
+    use futures_util::SinkExt as _;
+    let request =
+        serde_json::json!({"type":"request","id":id,"op":op,"timeoutMs":5000,"body":body});
+    let message = tokio_tungstenite::tungstenite::Message::Text(request.to_string().into());
+    socket.send(message).await.unwrap();
+}
+
+async fn answer(socket: &mut Socket) -> Value {
+    use futures_util::StreamExt as _;
+    let message = socket.next().await.unwrap().unwrap();
+    serde_json::from_str(message.to_text().unwrap()).unwrap()
+}
+
+/// The whole way with the real player, up to a shutdown in which neither the
+/// storage nor the player answers.
+#[test]
+fn a_shutdown_does_not_wait_for_the_real_player_or_its_storage() {
+    let player_fixture = crate::local_player::fixture::Fixture::new();
+    player_fixture.file("synthetic.flac");
+    let fixture = Fixture::new();
+    let given = ws::LocalPlayer::On(Some(Arc::new(player_fixture.player())));
+    let service = fixture.start_with(given).unwrap();
+    let token = pair(&service, &player(&service));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let hang = std::cell::OnceCell::new();
+    let hold = std::cell::OnceCell::new();
+    let socket = runtime.block_on(async {
+        let steps = async {
+            let mut socket = player_socket(&service, &fixture, &token).await;
+            assert_eq!(answer(&mut socket).await["maxInFlight"], 4);
+            let empty = || serde_json::json!({});
+            ask(&mut socket, 1, "localplayer.browse", empty()).await;
+            let list = answer(&mut socket).await;
+            assert_eq!(list["body"]["items"][0]["title"], "synthetic");
+            ask(&mut socket, 2, "localplayer.watch", empty()).await;
+            let watch = answer(&mut socket).await;
+            assert_eq!(watch["body"]["snapshot"]["state"], "stopped");
+
+            assert!(hang.set(player_fixture.hang_storage()).is_ok());
+            assert!(hold.set(player_fixture.hold()).is_ok());
+            ask(&mut socket, 3, "localplayer.browse", empty()).await;
+            let pause = serde_json::json!({"kind":"pause"});
+            ask(&mut socket, 4, "localplayer.command", pause).await;
+            // Its answer comes after both have begun.
+            ask(&mut socket, 5, "engine.capabilities", empty()).await;
+            let reply = answer(&mut socket).await;
+            assert_eq!(reply["type"], "result");
+            assert_eq!(reply["id"], 5);
+            socket
+        };
+        timeout(LONG, steps).await.unwrap()
+    });
+    let begin = Instant::now();
+    service.shutdown().unwrap();
+    // Less than what a shutdown gives work that keeps the directory.
+    assert!(begin.elapsed() < STOP_WAIT);
+    // The directory is free, although both calls still wait.
+    fixture.start().unwrap().shutdown().unwrap();
+    drop(hold);
+    drop(hang);
+    drop(socket);
 }
 
 #[test]
