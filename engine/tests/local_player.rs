@@ -1,0 +1,920 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Runs the real player server and client with stub decoder and output programs.
+#![cfg(target_os = "linux")]
+
+use nix::{
+    sys::{
+        signal::{kill, Signal},
+        stat::Mode,
+    },
+    unistd::{mkfifo, Pid},
+};
+use serde_json::{json, Value};
+use std::{
+    cell::Cell,
+    ffi::{OsStr, OsString},
+    fs,
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    net::Shutdown,
+    ops::Range,
+    os::unix::{
+        ffi::OsStringExt,
+        fs::{symlink, DirBuilderExt, PermissionsExt},
+        net::UnixStream,
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Mutex, MutexGuard, PoisonError,
+    },
+    time::{Duration, Instant},
+};
+
+const LIMIT: Duration = Duration::from_secs(20);
+const DEVICE: &str = "stub-device";
+/// 100 minutes at 48 kHz: ten minutes even at the stub output's speed.
+const LONG: &str = "288000000";
+
+/// Starts the server so that the kernel kills it if the test thread dies first,
+/// however that happens. Optionally ignores SIGCHLD, as some parents do.
+const LAUNCH: &str = r#"
+import ctypes, os, signal, sys
+parent, children, *command = sys.argv[1:]
+PR_SET_PDEATHSIG = 1
+if ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0) != 0:
+    sys.exit(1)
+if os.getppid() != int(parent):
+    sys.exit(1)
+if children == "ignore-children":
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+os.execv(command[0], command)
+"#;
+
+/// Starts both stubs. Whatever a stub is blocked on, it exits within about 0.1 s
+/// of losing its server, including when the server died before the stub started.
+const STUB: &str = r#"#!/usr/bin/python3 -ISB
+import array, os, sys, threading, time
+def watch():
+    while True:
+        try:
+            with open(f"/proc/{os.getppid()}/comm") as name:
+                if name.read() != "cassist-engine\n":
+                    os._exit(9)
+        except OSError:
+            os._exit(9)
+        time.sleep(0.1)
+threading.Thread(target=watch, daemon=True).start()
+args = sys.argv[1:]
+root = os.path.dirname(sys.argv[0])
+def log(name, line):
+    with open(os.path.join(root, name), "a") as out:
+        out.write(line + "\n")
+def hang():
+    while True:
+        time.sleep(1)
+log("pids", str(os.getpid()))
+"#;
+
+/// A track holds its length in frames, or `stall` and the frames to produce
+/// before hanging; anything else fails to decode. Each frame carries its index:
+/// the low 14 bits on the left, the rest plus one on the right.
+const FFMPEG: &str = r#"
+log("ffmpeg.log", " ".join(args))
+with open(args[args.index("-i") + 1].removeprefix("file:")) as track:
+    text = track.read()
+stall = text.startswith("stall ")
+text = text.removeprefix("stall ")
+if not text.isdigit():
+    sys.exit(1)
+PAGE = 1 << 14
+seconds = float(args[args.index("-ss") + 1]) if "-ss" in args else 0.0
+frame, end = round(seconds * 48000), int(text)
+samples = array.array("f", bytes(8 * PAGE))
+samples[0::2] = array.array("f", [low / 32768 for low in range(PAGE)])
+while frame < end:
+    page, offset = divmod(frame, PAGE)
+    count = min(PAGE - offset, end - frame)
+    samples[1::2] = array.array("f", [(page + 1) / 32768]) * PAGE
+    sys.stdout.buffer.write(samples.tobytes()[offset * 8:(offset + count) * 8])
+    frame += count
+sys.stdout.buffer.flush()
+if stall:
+    hang()
+"#;
+
+/// Records what it is given, at up to ten times real time. It reads nothing at
+/// all while a file named `block-output` exists.
+const APLAY: &str = r#"
+log("aplay.log", " ".join(args))
+if os.path.exists(os.path.join(root, "block-output")):
+    log("blocked.log", "")
+    hang()
+with open(os.path.join(root, "heard"), "ab", buffering=0) as out:
+    while block := sys.stdin.buffer.read(9600):
+        out.write(block)
+        time.sleep(0.005)
+"#;
+
+/// One test at a time: a fork elsewhere could hold a new stub open for writing.
+static SERIAL: Mutex<()> = Mutex::new(());
+static NEXT: AtomicU32 = AtomicU32::new(0);
+
+struct Fixture {
+    root: PathBuf,
+    server: Option<Child>,
+    _serial: MutexGuard<'static, ()>,
+}
+
+impl Fixture {
+    /// Prepares directories and stubs without starting a server.
+    fn idle() -> Self {
+        let serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let root = std::env::temp_dir().join(format!(
+            "cassist-player-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut private = fs::DirBuilder::new();
+        private.mode(0o700);
+        private.create(&root).unwrap();
+        let fixture = Self {
+            root,
+            server: None,
+            _serial: serial,
+        };
+        private.create(fixture.path("run")).unwrap();
+        fs::create_dir(fixture.path("library")).unwrap();
+        for (name, text) in [("ffmpeg", FFMPEG), ("aplay", APLAY)] {
+            let path = fixture.path(name);
+            fs::write(&path, format!("{STUB}{text}")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fixture
+    }
+
+    fn started() -> Self {
+        let mut fixture = Self::idle();
+        fixture.start();
+        fixture
+    }
+
+    fn start(&mut self) {
+        self.start_with("default-children");
+    }
+
+    fn start_with(&mut self, children: &str) {
+        assert!(self.server.is_none());
+        self.server = Some(self.spawn_server(children, DEVICE));
+        self.wait("server to answer", |fixture| fixture.client(&["status"]).0);
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.path("run/cassist/player.sock")
+    }
+
+    fn track(&self, name: &str, text: &str) {
+        let path = self.path("library").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cassist-engine"));
+        command
+            .arg("player")
+            .env("XDG_RUNTIME_DIR", self.path("run"))
+            .stdin(Stdio::null());
+        command
+    }
+
+    fn spawn_server(&self, children: &str, device: &str) -> Child {
+        Command::new("/usr/bin/python3")
+            .args(["-ISB", "-c", LAUNCH])
+            .arg(std::process::id().to_string())
+            .arg(children)
+            .arg(env!("CARGO_BIN_EXE_cassist-engine"))
+            .args(["player", "serve", "--library"])
+            .arg(self.path("library"))
+            .args(["--device", device])
+            .arg("--ffmpeg")
+            .arg(self.path("ffmpeg"))
+            .arg("--aplay")
+            .arg(self.path("aplay"))
+            .env("XDG_RUNTIME_DIR", self.path("run"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Returns success, stdout and stderr. The client enforces its own deadline.
+    fn client<S: AsRef<OsStr>>(&self, args: &[S]) -> (bool, String, String) {
+        let output = self.command().args(args).output().unwrap();
+        (
+            output.status.success(),
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    }
+
+    fn accept(&self, args: &[&str]) {
+        assert_eq!(
+            self.client(args),
+            (true, String::new(), String::new()),
+            "{args:?}"
+        );
+    }
+
+    fn refuse<S: AsRef<OsStr>>(&self, args: &[S], category: &str) {
+        assert_eq!(
+            self.client(args),
+            (false, String::new(), format!("{category}\n"))
+        );
+    }
+
+    fn status(&self) -> Value {
+        let (accepted, stdout, stderr) = self.client(&["status"]);
+        assert!(accepted, "{stderr}");
+        serde_json::from_str(&stdout).unwrap()
+    }
+
+    fn position(&self) -> u64 {
+        self.status()["renderedPositionMs"].as_u64().unwrap()
+    }
+
+    fn lines(&self, name: &str) -> Vec<String> {
+        fs::read_to_string(self.path(name))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn wait(&self, what: &str, ready: impl Fn(&Self) -> bool) {
+        self.wait_up_to(LIMIT, what, ready);
+    }
+
+    fn wait_up_to(&self, limit: Duration, what: &str, ready: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + limit;
+        while !ready(self) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Frames the output has received so far.
+    fn heard_frames(&self) -> usize {
+        fs::metadata(self.path("heard")).map_or(0, |file| file.len() as usize / 4)
+    }
+
+    /// The content index of each frame received after `from`, or `None` for
+    /// silence. Any sample that is neither fails the test.
+    fn heard(&self, from: usize) -> Vec<Option<u64>> {
+        let mut bytes = Vec::new();
+        if let Ok(mut file) = fs::File::open(self.path("heard")) {
+            file.seek(SeekFrom::Start(from as u64 * 4)).unwrap();
+            file.read_to_end(&mut bytes).unwrap();
+        }
+        let (frames, _) = bytes.as_chunks::<4>();
+        frames
+            .iter()
+            .map(|&[a, b, c, d]| {
+                let left = i16::from_le_bytes([a, b]);
+                let right = i16::from_le_bytes([c, d]);
+                if (left, right) == (0, 0) {
+                    return None;
+                }
+                let low = u64::try_from(left).unwrap();
+                let page = u64::try_from(right).unwrap().checked_sub(1).unwrap();
+                assert!(low < 1 << 14);
+                Some((page << 14) | low)
+            })
+            .collect()
+    }
+
+    /// Everything received after `from` as runs of consecutive content frames,
+    /// ignoring silence. Lost, repeated or reordered audio starts a new run.
+    fn runs(&self, from: usize) -> Vec<Range<u64>> {
+        let mut runs: Vec<Range<u64>> = Vec::new();
+        for frame in self.heard(from).into_iter().flatten() {
+            match runs.last_mut() {
+                Some(run) if run.end == frame => run.end += 1,
+                _ => runs.push(frame..frame + 1),
+            }
+        }
+        runs
+    }
+
+    /// Waits for content to reach the output after everything heard so far.
+    fn wait_for_signal(&self) {
+        let before = self.heard_frames();
+        self.wait("signal", |fixture| {
+            fixture.heard(before).iter().any(Option::is_some)
+        });
+    }
+
+    /// Waits until the output has received only silence for one second of audio.
+    fn wait_for_silence(&self) {
+        const SECOND: usize = 48_000;
+        let before = self.heard_frames();
+        self.wait("silence", |fixture| {
+            let heard = fixture.heard(before);
+            heard.len() >= SECOND && heard[heard.len() - SECOND..].iter().all(Option::is_none)
+        });
+    }
+
+    fn play_long_track(&self) {
+        self.track("long.flac", LONG);
+        self.accept(&["play", "long.flac"]);
+        self.wait_for_signal();
+    }
+
+    /// Leaves the decoder hanging after it has supplied some audio.
+    fn play_stalled_decoder(&self) {
+        self.track("stalled.flac", "stall 49152");
+        let before = self.heard_frames();
+        self.accept(&["play", "stalled.flac"]);
+        self.wait("stalled content", |fixture| {
+            fixture.heard(before).iter().any(Option::is_some)
+        });
+        self.wait_for_silence();
+        assert_eq!(self.status()["state"], "playing");
+    }
+
+    /// Leaves the output hanging without reading, and its pipe full.
+    fn play_blocked_output(&self) {
+        let blocked = self.lines("blocked.log").len();
+        fs::write(self.path("block-output"), "").unwrap();
+        self.track("long.flac", LONG);
+        self.accept(&["play", "long.flac"]);
+        self.wait("output to start", |fixture| {
+            fixture.lines("blocked.log").len() > blocked
+        });
+        let last = Cell::new((0, 0));
+        self.wait("output to block", |fixture| {
+            let position = fixture.position();
+            let (previous, repeats) = last.get();
+            let same = position > 0 && position == previous;
+            last.set((position, if same { repeats + 1 } else { 0 }));
+            repeats >= 10
+        });
+        assert_eq!(self.status()["state"], "playing");
+        assert_eq!(self.heard_frames(), 0);
+        fs::remove_file(self.path("block-output")).unwrap();
+    }
+
+    fn assert_undisturbed(&self) {
+        let status = self.status();
+        assert_eq!(status["state"], "playing");
+        assert_eq!(status["track"], "long.flac");
+        assert_eq!(self.lines("ffmpeg.log").len(), 1);
+        assert_eq!(self.lines("aplay.log").len(), 1);
+        self.wait_for_signal();
+        let runs = self.runs(0);
+        assert_eq!((runs.len(), runs[0].start), (1, 0), "{runs:?}");
+    }
+
+    /// Every stub started so far has exited and been reaped.
+    fn children_gone(&self) -> bool {
+        self.lines("pids")
+            .iter()
+            .all(|pid| !Path::new("/proc").join(pid).exists())
+    }
+
+    /// Every stub started so far has exited. An orphan may stay a zombie where
+    /// nothing reaps on behalf of its dead parent.
+    fn children_ended(&self) -> bool {
+        self.lines("pids").iter().all(|pid| {
+            let Ok(stat) = fs::read_to_string(Path::new("/proc").join(pid).join("stat")) else {
+                return true;
+            };
+            stat.rsplit(") ")
+                .next()
+                .is_some_and(|rest| rest.starts_with('Z'))
+        })
+    }
+
+    /// Sends raw bytes, optionally ends the stream, and returns the error.
+    fn raw(&self, bytes: &[u8], finish: bool) -> Value {
+        let mut stream = self.connect();
+        stream.write_all(bytes).unwrap();
+        if finish {
+            stream.shutdown(Shutdown::Write).unwrap();
+        }
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn connect(&self) -> UnixStream {
+        let stream = UnixStream::connect(self.socket()).unwrap();
+        stream.set_read_timeout(Some(LIMIT)).unwrap();
+        stream.set_write_timeout(Some(LIMIT)).unwrap();
+        stream
+    }
+
+    fn signal_server(&mut self, signal: Signal) -> (ExitStatus, String) {
+        let server = self.server.take().unwrap();
+        kill(Pid::from_raw(server.id().try_into().unwrap()), signal).unwrap();
+        finish(server)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Some(mut server) = self.server.take() {
+            // Ask first, so that a failed test does not leave stubs running.
+            if let Ok(pid) = server.id().try_into() {
+                let _ = kill(Pid::from_raw(pid), Signal::SIGTERM);
+            }
+            let deadline = Instant::now() + LIMIT;
+            while matches!(server.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = server.kill();
+            let _ = server.wait();
+        }
+        // Without a server, every stub ends by itself.
+        let deadline = Instant::now() + LIMIT;
+        while !self.children_ended() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Waits for a process to exit, killing it at the deadline.
+fn finish(mut process: Child) -> (ExitStatus, String) {
+    let deadline = Instant::now() + LIMIT;
+    let status = loop {
+        if let Some(status) = process.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = process.kill();
+            let _ = process.wait();
+            panic!("process did not exit");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut stderr = String::new();
+    process
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    (status, stderr)
+}
+
+fn stopped() -> Value {
+    json!({
+        "state": "stopped",
+        "track": null,
+        "renderedPositionMs": 0,
+        "error": null,
+        "presentation": "unknown",
+    })
+}
+
+#[test]
+fn lists_one_directory_safely() {
+    let fixture = Fixture::started();
+    for name in [
+        "b.MP3",
+        "a.flac",
+        "c.m4a",
+        "d.aac",
+        "e.wav",
+        "notes.txt",
+        "new\nline.flac",
+        "escape\u{1b}[2J.flac",
+        "arabic\u{61c}mark.flac",
+        "left\u{200e}mark.flac",
+        "right\u{200f}mark.flac",
+        "over\u{202e}ride.flac",
+        "albums/one.flac",
+        "albums/deep/two.flac",
+    ] {
+        fixture.track(name, LONG);
+    }
+    let library = fixture.path("library");
+    let not_utf8 = OsString::from_vec(b"bad\xff.flac".to_vec());
+    fs::write(library.join(&not_utf8), LONG).unwrap();
+    symlink("a.flac", library.join("link.flac")).unwrap();
+    mkfifo(&library.join("pipe.flac"), Mode::S_IRWXU).unwrap();
+
+    assert_eq!(
+        fixture.client(&["list"]),
+        (
+            true,
+            "a.flac\nalbums/\nb.MP3\nc.m4a\nd.aac\ne.wav\n".to_owned(),
+            "unsupported_names 7\n".to_owned()
+        )
+    );
+    for path in ["albums", "albums/"] {
+        assert_eq!(
+            fixture.client(&["list", path]),
+            (
+                true,
+                "albums/deep/\nalbums/one.flac\n".to_owned(),
+                String::new()
+            )
+        );
+    }
+    fixture.refuse(&["list", ".."], "path_refused");
+    fixture.refuse(&["list", "/"], "path_refused");
+    fixture.refuse(&["list", "missing"], "not_found");
+    fixture.refuse(&["play", "right\u{200f}mark.flac"], "path_refused");
+    fixture.refuse(&[OsString::from("play"), not_utf8], "path_refused");
+    assert_eq!(fixture.status(), stopped());
+}
+
+#[test]
+fn reports_a_truncated_list() {
+    let fixture = Fixture::started();
+    for index in 0..1_025 {
+        fixture.track(&format!("{index:04}.wav"), "");
+    }
+    let (accepted, stdout, stderr) = fixture.client(&["list"]);
+    assert!(accepted);
+    assert_eq!(stdout.lines().count(), 1_024);
+    assert_eq!(stdout.lines().next(), Some("0000.wav"));
+    assert_eq!(stdout.lines().last(), Some("1023.wav"));
+    assert_eq!(stderr, "list_truncated\n");
+}
+
+#[test]
+fn plays_pauses_resumes_seeks_and_stops() {
+    let fixture = Fixture::started();
+    assert_eq!(fixture.status(), stopped());
+    fixture.play_long_track();
+    let mut status = fixture.status();
+    status["renderedPositionMs"] = json!(0);
+    assert_eq!(
+        status,
+        json!({
+            "state": "playing",
+            "track": "long.flac",
+            "renderedPositionMs": 0,
+            "error": null,
+            "presentation": "unknown",
+        })
+    );
+    assert!(fixture.lines("aplay.log")[0].ends_with(&format!("-D {DEVICE}")));
+
+    fixture.accept(&["pause"]);
+    fixture.wait_for_silence();
+    let paused = fixture.status();
+    assert_eq!(paused["state"], "paused");
+    assert!(paused["renderedPositionMs"].as_u64().unwrap() > 0);
+    fixture.wait_for_silence();
+    assert_eq!(fixture.status(), paused);
+    let runs = fixture.runs(0);
+    assert_eq!((runs.len(), runs[0].start), (1, 0), "{runs:?}");
+    assert_eq!(paused["renderedPositionMs"], runs[0].end / 48);
+
+    fixture.accept(&["resume"]);
+    fixture.wait_for_signal();
+    assert_eq!(fixture.status()["state"], "playing");
+    assert_eq!(fixture.lines("ffmpeg.log").len(), 1);
+    let resumed = fixture.runs(0);
+    assert_eq!(resumed.len(), 1, "{resumed:?}");
+    assert!(resumed[0].end > runs[0].end);
+
+    fixture.accept(&["seek", "90000"]);
+    fixture.wait("seek forwards", |fixture| fixture.position() > 90_000);
+    let decoders = fixture.lines("ffmpeg.log");
+    assert_eq!(decoders.len(), 2);
+    assert!(decoders[1].contains("-ss 90.000 "));
+
+    // A seek while paused stays paused at the new position.
+    fixture.accept(&["pause"]);
+    fixture.accept(&["seek", "5000"]);
+    fixture.wait_for_silence();
+    let paused = fixture.status();
+    assert_eq!(paused["state"], "paused");
+    assert_eq!(paused["renderedPositionMs"], 5_000);
+    fixture.accept(&["resume"]);
+    fixture.wait_for_signal();
+    assert!((5_000..90_000).contains(&fixture.position()));
+    let starts: Vec<_> = fixture.runs(0).iter().map(|run| run.start).collect();
+    assert_eq!(starts, [0, 90_000 * 48, 5_000 * 48]);
+
+    fixture.accept(&["stop"]);
+    assert_eq!(fixture.status(), stopped());
+    assert!(fixture.children_gone());
+    fixture.accept(&["stop"]);
+}
+
+#[test]
+fn ends_and_fails_tracks() {
+    let fixture = Fixture::started();
+    for (name, format) in [
+        ("a.flac", "flac"),
+        ("b.mp3", "mp3"),
+        ("c.m4a", "mov"),
+        ("d.AAC", "aac"),
+        ("e.wav", "wav"),
+    ] {
+        fixture.track(name, "24000");
+        let before = fixture.heard_frames();
+        fixture.accept(&["play", name]);
+        fixture.wait("end of track", |fixture| fixture.status() == stopped());
+        assert!(fixture.children_gone());
+        let runs = fixture.runs(before);
+        assert_eq!((runs.len(), &runs[0]), (1, &(0..24_000)), "{runs:?}");
+        let decoders = fixture.lines("ffmpeg.log");
+        assert!(decoders.last().unwrap().contains(&format!("-f {format} ")));
+    }
+
+    fixture.track("broken.flac", "not audio");
+    fixture.accept(&["play", "broken.flac"]);
+    fixture.wait("failure", |fixture| fixture.status()["state"] == "failed");
+    let status = fixture.status();
+    assert_eq!(status["track"], "broken.flac");
+    assert_eq!(status["error"], "decoder_failed");
+    fixture.accept(&["stop"]);
+    assert_eq!(fixture.status(), stopped());
+    assert!(fixture.children_gone());
+}
+
+#[test]
+fn refuses_files_outside_the_library() {
+    let fixture = Fixture::started();
+    fixture.play_long_track();
+    let library = fixture.path("library");
+    let outside = fixture.path("outside.flac");
+    fs::write(&outside, LONG).unwrap();
+    fixture.track("notes.txt", LONG);
+    fixture.track("swapped.flac", LONG);
+    fixture.track("inside/track.flac", LONG);
+    symlink(&outside, library.join("link.flac")).unwrap();
+    symlink("long.flac", library.join("inner.flac")).unwrap();
+    symlink("inside", library.join("linked")).unwrap();
+    symlink(&fixture.root, library.join("escape")).unwrap();
+    fs::create_dir(library.join("folder.flac")).unwrap();
+    mkfifo(&library.join("pipe.flac"), Mode::S_IRWXU).unwrap();
+
+    // Listed as a regular file, then replaced before it is played.
+    let (_, listed, _) = fixture.client(&["list"]);
+    assert!(listed.lines().any(|line| line == "swapped.flac"));
+    fs::remove_file(library.join("swapped.flac")).unwrap();
+    symlink(&outside, library.join("swapped.flac")).unwrap();
+
+    for (path, category) in [
+        ("../outside.flac", "path_refused"),
+        ("inside/../../outside.flac", "path_refused"),
+        ("inside/../long.flac", "path_refused"),
+        (outside.to_str().unwrap(), "path_refused"),
+        ("link.flac", "path_refused"),
+        ("inner.flac", "path_refused"),
+        ("linked/track.flac", "path_refused"),
+        ("escape/outside.flac", "path_refused"),
+        ("swapped.flac", "path_refused"),
+        ("pipe.flac", "not_a_regular_file"),
+        ("folder.flac", "not_a_regular_file"),
+        ("notes.txt", "unsupported_type"),
+        ("missing.flac", "not_found"),
+        ("", "path_refused"),
+    ] {
+        fixture.refuse(&["play", path], category);
+    }
+    fixture.refuse(&["list", "linked"], "path_refused");
+    fixture.refuse(&["list", "escape"], "path_refused");
+    fixture.assert_undisturbed();
+}
+
+#[test]
+fn refuses_bad_requests_without_disturbing_playback() {
+    let fixture = Fixture::started();
+    fixture.play_long_track();
+
+    let malformed = json!({ "error": "malformed_request" });
+    for request in [
+        "\n",
+        "not json\n",
+        "[]\n",
+        "{}\n",
+        "{\"command\":\"erase\"}\n",
+        "{\"command\":\"stop\",\"extra\":1}\n",
+        "{\"command\":\"play\"}\n",
+        "{\"command\":\"play\",\"path\":7}\n",
+        "{\"command\":\"seek\",\"milliseconds\":-1}\n",
+        "{\"command\":\"stop\"}\n{\"command\":\"stop\"}\n",
+    ] {
+        assert_eq!(fixture.raw(request.as_bytes(), false), malformed);
+    }
+    assert_eq!(fixture.raw(b"{\"command\":\"stop\"}", true), malformed);
+    assert_eq!(fixture.raw(b"\xff\xfe\n", false), malformed);
+
+    // The largest request is accepted; one more byte is not.
+    let mut request = b"{\"command\":\"status\"}".to_vec();
+    request.resize(4_095, b' ');
+    request.push(b'\n');
+    assert_eq!(fixture.raw(&request, false)["status"]["state"], "playing");
+    request.insert(4_095, b' ');
+    assert_eq!(
+        fixture.raw(&request, false),
+        json!({ "error": "request_too_large" })
+    );
+    fixture.refuse(&["play", "a".repeat(5_000).as_str()], "request_too_large");
+
+    for args in [
+        &["seek"][..],
+        &["seek", "-1"],
+        &["seek", "soon"],
+        &["pause", "now"],
+        &["play"],
+        &["play", "a.flac", "b.flac"],
+        &["erase"],
+        &["serve"],
+        &["serve", "--library", "relative"],
+    ] {
+        fixture.refuse(args, "invalid_arguments");
+    }
+    fixture.assert_undisturbed();
+}
+
+#[test]
+fn recovers_from_silent_connections() {
+    let fixture = Fixture::started();
+    // More than the server serves at once, none of which sends a request.
+    let silent: Vec<_> = (0..9).map(|_| fixture.connect()).collect();
+    assert_eq!(fixture.status(), stopped());
+    let mut line = String::new();
+    BufReader::new(&silent[0]).read_line(&mut line).unwrap();
+    assert_eq!(line, "{\"error\":\"request_timed_out\"}\n");
+}
+
+#[test]
+fn allows_one_private_server() {
+    let fixture = Fixture::started();
+    let mode = |path: PathBuf| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(fixture.path("run/cassist")), 0o700);
+    assert_eq!(mode(fixture.socket()), 0o600);
+    fixture.play_long_track();
+
+    let (status, stderr) = finish(fixture.spawn_server("default-children", DEVICE));
+    assert_eq!(status.code(), Some(1));
+    assert_eq!(stderr, "already_running\n");
+    fixture.assert_undisturbed();
+}
+
+#[test]
+fn recovers_a_stale_socket_but_keeps_other_files() {
+    let mut fixture = Fixture::started();
+    let (status, _) = fixture.signal_server(Signal::SIGKILL);
+    assert!(!status.success());
+    assert!(fixture.socket().exists());
+    fixture.refuse(&["status"], "not_running");
+
+    fixture.start();
+    assert_eq!(fixture.status(), stopped());
+    let (status, stderr) = fixture.signal_server(Signal::SIGINT);
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert!(!fixture.socket().exists());
+
+    fs::write(fixture.socket(), "keep").unwrap();
+    let (status, stderr) = finish(fixture.spawn_server("default-children", DEVICE));
+    assert_eq!(status.code(), Some(1));
+    assert_eq!(stderr, "socket_refused\n");
+    assert_eq!(fs::read_to_string(fixture.socket()).unwrap(), "keep");
+}
+
+#[test]
+fn termination_leaves_no_children_or_socket() {
+    let mut fixture = Fixture::started();
+    fixture.play_long_track();
+    assert_eq!(fixture.lines("pids").len(), 2);
+    assert!(!fixture.children_gone());
+
+    let (status, stderr) = fixture.signal_server(Signal::SIGTERM);
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert!(fixture.children_gone());
+    assert!(!fixture.socket().exists());
+    fixture.refuse(&["status"], "not_running");
+}
+
+#[test]
+fn slow_clients_do_not_disturb_playback() {
+    let fixture = Fixture::started();
+    // A full listing is larger than the socket buffers.
+    for index in 0..1_024 {
+        fixture.track(&format!("many/{index:04}{}.wav", "x".repeat(240)), "");
+    }
+    fixture.play_long_track();
+
+    let mut slow = Vec::new();
+    for _ in 0..4 {
+        let mut stream = fixture.connect();
+        stream
+            .write_all(b"{\"command\":\"list\",\"path\":\"many\"}\n")
+            .unwrap();
+        slow.push(stream); // Never read.
+    }
+    for _ in 0..5 {
+        let mut stream = fixture.connect();
+        stream.write_all(b"{").unwrap();
+        slow.push(stream); // Never finished.
+    }
+    fixture.assert_undisturbed();
+    fixture.accept(&["pause"]);
+    assert_eq!(fixture.status()["state"], "paused");
+    fixture.accept(&["resume"]);
+    fixture.assert_undisturbed();
+    drop(slow);
+}
+
+#[test]
+fn stops_cleanly_when_a_child_hangs() {
+    for hang in [Fixture::play_stalled_decoder, Fixture::play_blocked_output] {
+        let mut fixture = Fixture::started();
+        hang(&fixture);
+        assert!(!fixture.children_gone());
+        fixture.accept(&["stop"]);
+        assert_eq!(fixture.status(), stopped());
+        assert!(fixture.children_gone());
+
+        hang(&fixture);
+        let (status, stderr) = fixture.signal_server(Signal::SIGTERM);
+        assert!(status.success());
+        assert_eq!(stderr, "");
+        assert!(fixture.children_gone());
+        assert!(!fixture.socket().exists());
+    }
+}
+
+/// The stubs end by themselves here, so this says nothing about real tools.
+#[test]
+fn restarts_after_sigkill_while_a_child_hangs() {
+    for hang in [Fixture::play_stalled_decoder, Fixture::play_blocked_output] {
+        let mut fixture = Fixture::started();
+        hang(&fixture);
+        let (status, _) = fixture.signal_server(Signal::SIGKILL);
+        assert!(!status.success());
+        fixture.wait("stubs to end", Fixture::children_ended);
+
+        fixture.start();
+        assert_eq!(fixture.status(), stopped());
+        let before = fixture.heard_frames();
+        fixture.play_long_track();
+        assert_eq!(fixture.runs(before)[0].start, 0);
+    }
+}
+
+#[test]
+fn reaps_children_when_started_with_sigchld_ignored() {
+    let mut fixture = Fixture::idle();
+    fixture.start_with("ignore-children");
+    fixture.track("short.flac", "24000");
+    fixture.accept(&["play", "short.flac"]);
+    fixture.wait("end of track", |fixture| {
+        fixture.status()["state"] != "playing"
+    });
+    assert_eq!(fixture.status(), stopped());
+    fixture.play_long_track();
+    fixture.accept(&["stop"]);
+    assert!(fixture.children_gone());
+}
+
+#[test]
+fn a_stalled_decoder_fails_the_track() {
+    let fixture = Fixture::started();
+    fixture.play_stalled_decoder();
+    // The player allows the decoder 15 seconds.
+    fixture.wait_up_to(Duration::from_secs(40), "stall failure", |fixture| {
+        fixture.status()["state"] != "playing"
+    });
+    assert_eq!(
+        fixture.status(),
+        json!({
+            "state": "failed",
+            "track": "stalled.flac",
+            "renderedPositionMs": 1_024,
+            "error": "decoder_failed",
+            "presentation": "unknown",
+        })
+    );
+    assert!(fixture.children_gone());
+    fixture.play_long_track();
+}
+
+#[test]
+fn refuses_a_device_that_does_not_convert() {
+    let fixture = Fixture::idle();
+    for device in ["hw", "hw:0,0"] {
+        let (status, stderr) = finish(fixture.spawn_server("default-children", device));
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(stderr, "unsupported_device\n");
+        assert!(!fixture.socket().exists());
+    }
+}

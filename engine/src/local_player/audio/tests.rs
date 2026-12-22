@@ -1,0 +1,846 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The tools are stub scripts. Each content frame carries its own index, and
+//! the "sound card" is a FIFO read by the test, so the test sets the pace.
+
+use std::{
+    fs::{self, File},
+    io::{Read, Seek, SeekFrom, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::atomic::{AtomicU32, Ordering},
+    time::{Duration, Instant},
+};
+
+use nix::{
+    fcntl::OFlag,
+    sys::{
+        epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags},
+        stat::Mode,
+    },
+    unistd::mkfifo,
+};
+
+use super::{linux::Timing, process::decoder_command, Config, Error, Format, Player, State, Track};
+
+/// Only reached by a broken build; no test passes by waiting this long.
+const HANG: Duration = Duration::from_secs(30);
+/// More frames than the pipes and `cat` between player and test can hold.
+const BEYOND_BUFFERS: usize = 200_000;
+/// Frames of a decoder that stops early. Not a whole number of blocks, so the
+/// last part must not be held back.
+const PARTIAL: u64 = 10_000;
+const BLOCK_FRAMES: usize = 1024;
+
+/// Neither a slow machine nor a slow stub causes silence, a failure or pacing,
+/// so any silence heard has another cause.
+const STEADY: Timing = Timing {
+    grace: Duration::from_secs(60),
+    decoder_stall: Duration::from_secs(60),
+    seek_allowance: Duration::ZERO,
+    first_audio_limit: Duration::from_secs(600),
+    output_stall: Duration::from_secs(60),
+    speed: 1_000_000,
+};
+/// Silence soon follows when the decoder has nothing.
+const EAGER: Timing = Timing {
+    grace: Duration::from_millis(5),
+    ..STEADY
+};
+
+// A stub that hangs watches for the test process to stop being its parent, so
+// it cannot outlive a dead test, even one that died before the stub started.
+// The kernel is asked each time: `$PPID` is fixed, and may name the adopter or
+// a reused process. The other stubs end by themselves or when a pipe closes.
+const FFMPEG: &str = r#"#!/bin/sh
+at=0.000
+while [ $# -gt 0 ]; do
+    [ "$1" = -ss ] && at=$2
+    shift
+done
+dir=${0%/*}
+echo $$ >> "$dir/decoders"
+read -r mode < "$dir/decoder-mode"
+read -r test < "$dir/test"
+attended() { read -r _ _ _ parent _ < /proc/$$/stat && [ "$parent" = "$test" ]; }
+part() { /usr/bin/head -c 80000 /proc/self/fd/0; }
+case $mode in
+corrupt) exit 1 ;;
+empty) exit 0 ;;
+short) part; exit 0 ;;
+late-end) part; /usr/bin/sleep 0.3; exit 0 ;;
+crash) part; exit 3 ;;
+stall)
+    part
+    while attended; do /usr/bin/sleep 0.2; done
+    exit 0
+    ;;
+late-start)
+    for turn in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        attended || exit 1
+        /usr/bin/sleep 0.2
+    done
+    part
+    exit 0
+    ;;
+slow)
+    for turn in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        part || exit 1
+        /usr/bin/sleep 0.25
+    done
+    exit 0
+    ;;
+esac
+ms=$((${at%.*} * 1000 + 1${at#*.} - 1000))
+exec /usr/bin/tail -c +$((ms * 384 + 1)) /proc/self/fd/0
+"#;
+
+// Opened for reading as well at first, or a FIFO without a reader would block.
+const APLAY: &str = r#"#!/bin/sh
+dir=${0%/*}
+echo $$ >> "$dir/outputs"
+read -r mode < "$dir/output-mode"
+read -r test < "$dir/test"
+attended() { read -r _ _ _ parent _ < /proc/$$/stat && [ "$parent" = "$test" ]; }
+exec 3<>"$dir/speaker" >"$dir/speaker" 3>&-
+case $mode in
+lost) /usr/bin/head -c 8192; exit 1 ;;
+unpaced) exec /usr/bin/cat > /dev/null ;;
+blocked)
+    while attended; do /usr/bin/sleep 0.2; done
+    exit 0
+    ;;
+esac
+exec /usr/bin/cat
+"#;
+
+struct Rig(PathBuf);
+
+impl Rig {
+    fn empty() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cassist-local-player-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let rig = Self(dir);
+        rig.new_fifo();
+        rig.mode("decoder", "normal");
+        rig.mode("output", "normal");
+        fs::write(rig.0.join("test"), format!("{}\n", std::process::id())).unwrap();
+        rig
+    }
+
+    fn new_fifo(&self) {
+        mkfifo(&self.0.join("speaker"), Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+    }
+
+    fn new() -> Self {
+        let rig = Self::empty();
+        rig.install("ffmpeg", FFMPEG);
+        rig.install("aplay", APLAY);
+        rig
+    }
+
+    /// Written by another process: a writable descriptor here could leak into
+    /// a concurrent test's fork and make the exec fail with ETXTBSY.
+    fn install(&self, name: &str, script: &str) {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", r#"cat > "$1" && chmod 700 "$1""#, "sh"])
+            .arg(self.0.join(name))
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(script.as_bytes()).unwrap();
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+    }
+
+    fn mode(&self, tool: &str, mode: &str) {
+        fs::write(self.0.join(format!("{tool}-mode")), format!("{mode}\n")).unwrap();
+    }
+
+    fn config(&self, device: &str) -> Config {
+        Config {
+            ffmpeg: self.0.join("ffmpeg"),
+            aplay: self.0.join("aplay"),
+            device: device.into(),
+        }
+    }
+
+    fn player(&self, timing: Timing) -> Player {
+        Player::start_with(self.config("default"), timing).unwrap()
+    }
+
+    fn track(&self, frames: u64) -> Track {
+        let path = self.0.join("track");
+        let mut bytes = Vec::new();
+        for frame in 0..frames {
+            let left = (frame & 0x3fff) as f32 / 32_768.0;
+            let right = ((frame >> 14) + 1) as f32 / 32_768.0;
+            bytes.extend(left.to_le_bytes());
+            bytes.extend(right.to_le_bytes());
+        }
+        fs::write(&path, bytes).unwrap();
+        Track {
+            file: File::open(path).unwrap(),
+            format: Format::Flac,
+            label: "synthetic".into(),
+        }
+    }
+
+    fn started(&self, log: &str) -> Vec<u32> {
+        fs::read_to_string(self.0.join(log))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| line.parse().unwrap())
+            .collect()
+    }
+
+    /// Children of this process still present, zombies included.
+    fn alive(&self, log: &str) -> usize {
+        let parent = std::process::id().to_string();
+        self.started(log)
+            .iter()
+            .filter(|id| {
+                fs::read_to_string(format!("/proc/{id}/stat")).is_ok_and(|stat| {
+                    stat.rsplit(')').next().unwrap().split_whitespace().nth(1)
+                        == Some(parent.as_str())
+                })
+            })
+            .count()
+    }
+
+    fn assert_no_children(&self) {
+        assert_eq!((self.alive("decoders"), self.alive("outputs")), (0, 0));
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Speaker {
+    file: File,
+    epoll: Epoll,
+    bytes: Vec<u8>,
+    start: usize,
+    /// All silent frames read, and how often content came after silence.
+    silent: usize,
+    gaps: usize,
+    was_silent: bool,
+}
+
+impl Speaker {
+    /// Open before `play`, with no earlier output process left.
+    ///
+    /// Always a new FIFO. Closing ours does not discard what is left in it if
+    /// a concurrent test is just starting a process: between fork and exec that
+    /// holds a copy of every descriptor here, close-on-exec or not.
+    fn open(rig: &Rig) -> Self {
+        fs::remove_file(rig.0.join("speaker")).unwrap();
+        rig.new_fifo();
+        let file = File::options()
+            .read(true)
+            .custom_flags(OFlag::O_NONBLOCK.bits())
+            .open(rig.0.join("speaker"))
+            .unwrap();
+        let epoll = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC).unwrap();
+        epoll
+            .add(&file, EpollEvent::new(EpollFlags::EPOLLIN, 0))
+            .unwrap();
+        Self {
+            file,
+            epoll,
+            bytes: Vec::new(),
+            start: 0,
+            silent: 0,
+            gaps: 0,
+            was_silent: false,
+        }
+    }
+
+    /// Reads what is there. `false` if there was nothing.
+    fn receive(&mut self) -> bool {
+        self.bytes.drain(..self.start);
+        self.start = 0;
+        let mut chunk = [0; 16 * 1024];
+        let count = self.file.read(&mut chunk).unwrap_or(0);
+        self.bytes.extend(&chunk[..count]);
+        count > 0
+    }
+
+    fn wait(&self, millis: u16) {
+        // An interrupted wait only means looking again sooner.
+        let _ = self.epoll.wait(&mut [EpollEvent::empty()], millis);
+    }
+
+    /// The content index of the next buffered frame; the inner `None` is silence.
+    fn buffered(&mut self) -> Option<Option<u64>> {
+        let raw = self.bytes.get(self.start..self.start + 4)?;
+        let left = i16::from_le_bytes([raw[0], raw[1]]);
+        let right = i16::from_le_bytes([raw[2], raw[3]]);
+        self.start += 4;
+        if right == 0 {
+            assert_eq!(left, 0);
+            self.silent += 1;
+            self.was_silent = true;
+            return Some(None);
+        }
+        self.gaps += usize::from(std::mem::take(&mut self.was_silent));
+        Some(Some(((right as u64 - 1) << 14) | left as u64))
+    }
+
+    fn frame(&mut self) -> Option<u64> {
+        let deadline = Instant::now() + HANG;
+        loop {
+            if let Some(frame) = self.buffered() {
+                return frame;
+            }
+            assert!(Instant::now() < deadline, "no output");
+            if !self.receive() {
+                self.wait(100);
+            }
+        }
+    }
+
+    fn content(&mut self) -> u64 {
+        let deadline = Instant::now() + HANG;
+        loop {
+            if let Some(frame) = self.frame() {
+                return frame;
+            }
+            assert!(Instant::now() < deadline, "only silence");
+        }
+    }
+
+    fn expect(&mut self, frames: std::ops::Range<u64>) {
+        for frame in frames {
+            assert_eq!(self.content(), frame);
+        }
+    }
+
+    /// Hears the rest of the old content from `next`, without a dropout, then
+    /// at most the one interrupted block of silence, then exactly `target`.
+    fn seek(&mut self, mut next: u64, target: u64) {
+        let (silent, gaps) = (self.silent, self.gaps);
+        loop {
+            let frame = self.content();
+            if frame == target {
+                break;
+            }
+            assert_eq!(frame, next);
+            assert_eq!(self.gaps, gaps);
+            next += 1;
+        }
+        assert!(self.gaps <= gaps + 1);
+        assert!(self.silent - silent <= BLOCK_FRAMES);
+    }
+
+    /// Reads until the silence is longer than everything buffered before the
+    /// call. Returns the content frame after the last one heard.
+    fn silence(&mut self, mut next: u64) -> u64 {
+        let mut silent = 0;
+        while silent < BEYOND_BUFFERS {
+            match self.frame() {
+                Some(frame) => {
+                    assert_eq!(frame, next);
+                    next += 1;
+                    silent = 0;
+                }
+                None => silent += 1,
+            }
+        }
+        next
+    }
+
+    /// Listens until the player reaches `state`; returns all content heard.
+    fn until(&mut self, player: &Player, state: State) -> Vec<u64> {
+        let deadline = Instant::now() + HANG;
+        let mut heard = Vec::new();
+        loop {
+            // Sampled first: afterwards no process can add to the FIFO.
+            let reached = player.status().state == state;
+            while self.receive() {
+                while let Some(frame) = self.buffered() {
+                    heard.extend(frame);
+                }
+            }
+            if reached {
+                return heard;
+            }
+            assert!(Instant::now() < deadline, "state not reached");
+            self.wait(5);
+        }
+    }
+}
+
+/// Exact comparison that says where and how the content differs.
+#[track_caller]
+fn assert_heard(heard: &[u64], expected: impl IntoIterator<Item = u64>, case: &str) {
+    let mut expected = expected.into_iter();
+    let total = heard.len();
+    for (index, &frame) in heard.iter().enumerate() {
+        let wanted = expected.next();
+        assert_eq!(
+            Some(frame),
+            wanted,
+            "{case}: heard (left) differs at index {index} of {total}"
+        );
+    }
+    let missing = expected.next();
+    assert_eq!(missing, None, "{case}: ended early after {total} frames");
+}
+
+/// A second reader stands in for a process that is between fork and exec.
+#[test]
+fn a_new_speaker_never_hears_an_earlier_one() {
+    let rig = Rig::empty();
+    let earlier = Speaker::open(&rig);
+    let inherited = earlier.file.try_clone().unwrap();
+    let mut writer = File::options()
+        .write(true)
+        .open(rig.0.join("speaker"))
+        .unwrap();
+    writer.write_all(&[1; 4_096]).unwrap();
+    drop((writer, earlier));
+    assert!(!Speaker::open(&rig).receive());
+    drop(inherited);
+}
+
+#[test]
+fn plays_every_frame_of_a_long_track_once_then_stops() {
+    const FRAMES: u64 = 1_100_123; // 22.9 s, and 4.4 MB even as S16.
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(FRAMES)).unwrap();
+    assert_eq!(player.status().track.as_deref(), Some("synthetic"));
+    let heard = speaker.until(&player, State::Stopped);
+    assert_heard(&heard, 0..FRAMES, "long");
+    assert_eq!(speaker.silent, 0);
+    let status = player.status();
+    assert_eq!((status.track, status.error), (None, None));
+    rig.assert_no_children();
+}
+
+/// A decoder that reports success early is indistinguishable from a short
+/// file. Its last part block waits for the late end, without a dropout.
+#[test]
+fn an_early_or_late_end_plays_what_was_decoded() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    for mode in ["short", "late-end"] {
+        rig.mode("decoder", mode);
+        let mut speaker = Speaker::open(&rig);
+        player.play(rig.track(480_000)).unwrap();
+        let heard = speaker.until(&player, State::Stopped);
+        assert_heard(&heard, 0..PARTIAL, mode);
+        assert_eq!(speaker.silent, 0, "{mode}");
+        rig.assert_no_children();
+    }
+}
+
+#[test]
+fn pause_is_silent_and_resume_is_exact() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(480_000)).unwrap();
+    speaker.expect(0..5_000);
+    player.pause().unwrap();
+    let paused = player.status();
+    assert_eq!(paused.state, State::Paused);
+    let next = speaker.silence(5_000);
+    assert_eq!(speaker.gaps, 0);
+    assert_eq!(next / 48, paused.rendered_position_ms);
+    assert_eq!(
+        player.status().rendered_position_ms,
+        paused.rendered_position_ms
+    );
+    player.resume().unwrap();
+    assert_eq!(player.status().state, State::Playing);
+    speaker.expect(next..next + 50_000);
+    // The pause was the only silence.
+    assert_eq!(speaker.gaps, 1);
+    assert_eq!(rig.started("decoders").len(), 1);
+}
+
+#[test]
+fn seeks_are_exact_and_leave_one_decoder() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(960_000)).unwrap();
+    speaker.expect(0..1_000);
+    let mut next = 1_000;
+    for target_ms in [15_000, 1_050] {
+        player.seek(target_ms).unwrap();
+        let target = target_ms * 48;
+        speaker.seek(next, target);
+        let gaps = speaker.gaps;
+        next = target + 100_000;
+        speaker.expect(target + 1..next);
+        assert_eq!(speaker.gaps, gaps);
+        assert_eq!(rig.alive("decoders"), 1);
+    }
+    for step in 0..20 {
+        player.seek(4_000 + step * 37).unwrap();
+    }
+    player.seek(12_345).unwrap();
+    let target = 12_345 * 48;
+    while speaker.content() != target {}
+    let gaps = speaker.gaps;
+    speaker.expect(target + 1..target + 100_000);
+    assert_eq!(speaker.gaps, gaps);
+    assert_eq!(rig.alive("decoders"), 1);
+    // One output, and so one continuous programme, throughout.
+    assert_eq!(rig.started("outputs").len(), 1);
+
+    player.pause().unwrap();
+    player.seek(2_000).unwrap();
+    let status = player.status();
+    assert_eq!(status.state, State::Paused);
+    assert_eq!(status.rendered_position_ms, 2_000);
+    speaker.silence(target + 100_000);
+    let gaps = speaker.gaps;
+    player.resume().unwrap();
+    speaker.expect(96_000..100_000);
+    assert_eq!(speaker.gaps, gaps + 1);
+
+    player.seek(60_000).unwrap();
+    speaker.until(&player, State::Stopped);
+    rig.assert_no_children();
+}
+
+#[test]
+fn stop_and_drop_leave_no_child() {
+    let rig = Rig::new();
+    let player = rig.player(EAGER);
+    for case in ["playing", "paused", "stalled"] {
+        rig.mode(
+            "decoder",
+            if case == "stalled" { "stall" } else { "normal" },
+        );
+        let mut speaker = Speaker::open(&rig);
+        player.play(rig.track(480_000)).unwrap();
+        speaker.expect(0..PARTIAL);
+        match case {
+            "paused" => {
+                player.pause().unwrap();
+                speaker.silence(PARTIAL);
+            }
+            // Silence keeps flowing: the stall does not block the owner.
+            "stalled" => assert_eq!(speaker.silence(PARTIAL), PARTIAL),
+            _ => {}
+        }
+        assert_eq!((rig.alive("decoders"), rig.alive("outputs")), (1, 1));
+        // From here nobody reads the output, so it is blocked as well.
+        player.stop().unwrap();
+        rig.assert_no_children();
+        let status = player.status();
+        assert_eq!(status.state, State::Stopped);
+        assert_eq!(status.rendered_position_ms, 0);
+    }
+    rig.mode("decoder", "normal");
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(480_000)).unwrap();
+    speaker.expect(0..1);
+    drop(player);
+    rig.assert_no_children();
+}
+
+#[test]
+fn a_stalled_decoder_fails_but_pausing_does_not_count() {
+    let rig = Rig::new();
+    let limit = Duration::from_secs(1);
+    let player = rig.player(Timing {
+        decoder_stall: limit,
+        ..EAGER
+    });
+    rig.mode("decoder", "stall");
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(480_000)).unwrap();
+    player.pause().unwrap();
+    let paused = Instant::now();
+    let mut last = None;
+    while paused.elapsed() < limit * 2 {
+        last = speaker.frame().or(last);
+    }
+    assert_eq!(player.status().state, State::Paused);
+    player.resume().unwrap();
+    let resumed = Instant::now();
+    let heard = speaker.until(&player, State::Failed);
+    let first = last.map_or(0, |frame| frame + 1);
+    assert_heard(&heard, first..PARTIAL, "stalled");
+    assert!(resumed.elapsed() >= limit);
+    let status = player.status();
+    assert_eq!(status.error, Some(Error::DecoderFailed.category()));
+    assert_eq!(status.rendered_position_ms, PARTIAL / 48);
+    rig.assert_no_children();
+    drop(speaker);
+    assert_recovers(&rig, &player);
+}
+
+/// Starved for three seconds in all, but never for as long as the limit.
+#[test]
+fn a_slow_decoder_does_not_fail() {
+    let rig = Rig::new();
+    let player = rig.player(Timing {
+        decoder_stall: Duration::from_secs(2),
+        ..EAGER
+    });
+    rig.mode("decoder", "slow");
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(480_000)).unwrap();
+    let heard = speaker.until(&player, State::Stopped);
+    // The stub sends the same part twelve times.
+    let sent = (0..12).flat_map(|_| 0..PARTIAL);
+    assert_heard(&heard, sent, "slow");
+    rig.assert_no_children();
+}
+
+#[test]
+fn only_mp3_seeks_are_allowed_time_by_position() {
+    const HOUR: u64 = 3_600_000;
+    let limit = |format, position_ms| Timing::NORMAL.first_audio(format, position_ms).as_secs();
+    for format in [Format::Flac, Format::Mp4, Format::Aac, Format::Wav] {
+        assert_eq!(limit(format, 0), 15);
+        assert_eq!(limit(format, 1), 30);
+        assert_eq!(limit(format, 20 * HOUR), 30);
+    }
+    assert_eq!(limit(Format::Mp3, 0), 15);
+    assert_eq!(limit(Format::Mp3, HOUR), 210);
+    assert_eq!(limit(Format::Mp3, 20 * HOUR), 300);
+}
+
+/// The first audio comes after four seconds, twice the ordinary limit, so it
+/// is heard only if the player really applied a longer one.
+#[test]
+fn the_first_audio_after_a_seek_gets_its_allowance() {
+    const FAR: u64 = 1_200_000; // One more minute for MP3.
+    let minute = Duration::from_secs(60);
+    let rig = Rig::new();
+    rig.mode("decoder", "late-start");
+    for (format, position_ms, seek_allowance, state) in [
+        (Format::Mp3, 0, minute, State::Failed),
+        (Format::Mp3, FAR, Duration::ZERO, State::Stopped),
+        (Format::Mp4, FAR, Duration::ZERO, State::Failed),
+        (Format::Mp4, FAR, minute, State::Stopped),
+    ] {
+        let player = rig.player(Timing {
+            decoder_stall: Duration::from_secs(2),
+            seek_allowance,
+            ..EAGER
+        });
+        let mut speaker = Speaker::open(&rig);
+        let track = Track {
+            format,
+            ..rig.track(PARTIAL)
+        };
+        player.play(track).unwrap();
+        player.seek(position_ms).unwrap();
+        let heard = speaker.until(&player, state);
+        if state == State::Failed {
+            assert_heard(&heard, 0..0, "refused");
+            assert_eq!(player.status().error, Some("decoder_failed"));
+        } else {
+            assert_heard(&heard, 0..PARTIAL, "allowed");
+        }
+        rig.assert_no_children();
+    }
+}
+
+#[test]
+fn a_blocked_output_fails_and_recovers() {
+    let rig = Rig::new();
+    let player = rig.player(Timing {
+        output_stall: Duration::from_secs(1),
+        ..STEADY
+    });
+    rig.mode("output", "blocked");
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(480_000)).unwrap();
+    // Commands are still served meanwhile.
+    player.seek(1_000).unwrap();
+    let heard = speaker.until(&player, State::Failed);
+    assert_heard(&heard, 0..0, "blocked");
+    let status = player.status();
+    assert_eq!(status.error, Some(Error::OutputFailed.category()));
+    rig.assert_no_children();
+    drop(speaker);
+    assert_recovers(&rig, &player);
+}
+
+/// Like the ALSA `null` device. Only a lower bound on time is asserted.
+#[test]
+fn an_output_that_does_not_pace_is_not_fed_without_limit() {
+    let rig = Rig::new();
+    let player = rig.player(Timing { speed: 1, ..STEADY });
+    rig.mode("output", "unpaced");
+    let mut speaker = Speaker::open(&rig);
+    let started = Instant::now();
+    player.play(rig.track(96_000)).unwrap();
+    speaker.until(&player, State::Stopped);
+    // Two seconds of audio, of which one may be rendered in advance.
+    assert!(started.elapsed() >= Duration::from_millis(950));
+    rig.assert_no_children();
+}
+
+#[test]
+fn raw_devices_are_refused() {
+    let rig = Rig::empty();
+    for device in ["hw", "hw:0,0", "hw:CARD=Synthetic"] {
+        let refused = Player::start(rig.config(device)).err();
+        assert_eq!(refused, Some(Error::UnsupportedDevice));
+    }
+    assert!(Player::start(rig.config("plughw:0,0")).is_ok());
+}
+
+fn assert_recovers(rig: &Rig, player: &Player) {
+    rig.mode("decoder", "normal");
+    rig.mode("output", "normal");
+    let mut speaker = Speaker::open(rig);
+    player.play(rig.track(480_000)).unwrap();
+    assert_eq!(player.status().error, None);
+    speaker.expect(0..5_000);
+    player.stop().unwrap();
+    rig.assert_no_children();
+}
+
+#[test]
+fn child_failures_are_reported_and_recovered() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    for (tool, mode, error) in [
+        ("decoder", "corrupt", Error::DecoderFailed),
+        ("decoder", "empty", Error::DecoderFailed),
+        ("decoder", "crash", Error::DecoderFailed),
+        ("output", "lost", Error::OutputFailed),
+    ] {
+        rig.mode(tool, mode);
+        let mut speaker = Speaker::open(&rig);
+        player.play(rig.track(960_000)).unwrap();
+        let heard = speaker.until(&player, State::Failed);
+        let expected = match mode {
+            // The output is killed, perhaps before it passed everything on.
+            "crash" => (heard.len() as u64).min(PARTIAL),
+            "lost" => 8_192 / 4,
+            _ => 0,
+        };
+        assert_heard(&heard, 0..expected, mode);
+        let status = player.status();
+        assert_eq!(status.error, Some(error.category()), "{mode}");
+        if mode == "crash" {
+            assert_eq!(status.rendered_position_ms, PARTIAL / 48);
+        }
+        rig.assert_no_children();
+        assert_eq!(player.resume(), Err(Error::NotActive));
+        drop(speaker);
+        assert_recovers(&rig, &player);
+    }
+}
+
+#[test]
+fn missing_tools_are_reported_and_recovered() {
+    let rig = Rig::empty();
+    let player = rig.player(STEADY);
+    player.play(rig.track(1_000)).unwrap();
+    let status = player.status();
+    assert_eq!(status.state, State::Failed);
+    assert_eq!(status.error, Some(Error::OutputUnavailable.category()));
+    rig.install("aplay", APLAY);
+    player.play(rig.track(1_000)).unwrap();
+    let status = player.status();
+    assert_eq!(status.state, State::Failed);
+    assert_eq!(status.error, Some(Error::DecoderUnavailable.category()));
+    rig.assert_no_children();
+    rig.install("ffmpeg", FFMPEG);
+    assert_recovers(&rig, &player);
+}
+
+#[test]
+fn commands_without_a_track_are_refused() {
+    let rig = Rig::empty();
+    let player = rig.player(STEADY);
+    assert_eq!(player.pause(), Err(Error::NotActive));
+    assert_eq!(player.resume(), Err(Error::NotActive));
+    assert_eq!(player.seek(0), Err(Error::NotActive));
+    assert_eq!(player.seek(u64::MAX), Err(Error::InvalidPosition));
+    assert_eq!(player.stop(), Ok(()));
+    assert_eq!(player.status().state, State::Stopped);
+}
+
+#[test]
+#[ignore = "needs /usr/bin/ffmpeg with FLAC, MP3, AAC and ALAC encoders"]
+fn real_ffmpeg_decodes_and_seeks_each_format() {
+    let ffmpeg = Path::new("/usr/bin/ffmpeg");
+    let rig = Rig::empty();
+    // A rising tone, so that every position sounds different.
+    const TONE: &str = "aevalsrc=0.4*sin(2*PI*(200*t+150*t*t)):d=10:s=";
+    const PLAIN: &[&str] = &["-vn"];
+    const VARIABLE: &[&str] = &["-vn", "-q:a", "4"];
+    const COVER: &[&str] = &["-c:v", "copy", "-disposition:v", "attached_pic"];
+    let cover = rig.0.join("cover.png");
+    let status = Command::new(ffmpeg)
+        .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .args(["testsrc=size=320x240", "-frames:v", "1"])
+        .arg(&cover)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    for (name, codec, rate, format, extra) in [
+        ("a.flac", "flac", "48000", Format::Flac, COVER),
+        ("constant.mp3", "libmp3lame", "48000", Format::Mp3, COVER),
+        ("variable.mp3", "libmp3lame", "48000", Format::Mp3, VARIABLE),
+        ("a.m4a", "aac", "48000", Format::Mp4, COVER),
+        ("lossless.m4a", "alac", "48000", Format::Mp4, PLAIN),
+        ("a.aac", "aac", "48000", Format::Aac, PLAIN),
+        ("a.wav", "pcm_s16le", "44100", Format::Wav, PLAIN),
+    ] {
+        let path = rig.0.join(name);
+        let tone = format!("{TONE}{rate}");
+        let status = Command::new(ffmpeg)
+            .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .args([tone.as_str(), "-i"])
+            .arg(&cover)
+            .args(["-map", "0:a", "-map", "1:v", "-ac", "2", "-c:a", codec])
+            .args(extra)
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{name}");
+        let mut file = File::open(&path).unwrap();
+        // The decoder must not depend on the shared descriptor offset.
+        file.seek(SeekFrom::End(0)).unwrap();
+        let decode = |position_ms| {
+            let output = decoder_command(ffmpeg, &file, format, position_ms)
+                .unwrap()
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{name}");
+            let (samples, rest) = output.stdout.as_chunks::<4>();
+            assert!(rest.is_empty() && samples.len().is_multiple_of(2), "{name}");
+            let left = samples.iter().step_by(2);
+            left.map(|raw| f32::from_le_bytes(*raw)).collect::<Vec<_>>()
+        };
+        let whole = decode(0);
+        assert!(whole.len().abs_diff(480_000) <= 4_096, "{name}");
+        for position_ms in [1_000, 3_337, 7_001] {
+            let start = position_ms as usize * 48;
+            let tail = decode(position_ms);
+            assert!(tail.len().abs_diff(whole.len() - start) <= 1, "{name}");
+            // A lossy decoder settles first. Being 1 ms off gives about 0.2.
+            let difference = (6_000..10_000)
+                .map(|frame| (tail[frame] - whole[start + frame]).abs())
+                .sum::<f32>()
+                / 4_000.0;
+            assert!(difference < 0.02, "{name} {position_ms}: {difference}");
+        }
+    }
+}

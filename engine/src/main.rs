@@ -47,6 +47,7 @@ fn main() -> std::process::ExitCode {
                     Some(_) => Err(std::io::ErrorKind::InvalidInput.into()),
                 },
                 Some(mode) if mode == "--prepare-activation" => activation_prepare::run(args),
+                Some(mode) if mode == "player" => cassist_engine::local_player::run(args),
                 None => foreground::run(),
                 _ => Err(std::io::ErrorKind::InvalidInput.into()),
             }
