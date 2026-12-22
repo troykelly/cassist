@@ -1084,3 +1084,61 @@ fn another_address_needs_the_old_one_or_a_new_folder_of_pairings() {
     run(source(), None);
     assert_eq!(key(), before);
 }
+
+const DAYS: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// A device could not use the code either, by the same check.
+#[test]
+fn gives_no_code_while_the_clock_is_behind_the_pairings() {
+    let home = Home::new();
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            service(&lan).pretend_clock_was_ahead(DAYS * 22);
+            assert!(seen(&lan.pair(false))["lan"]["pair"].is_object());
+            service(&lan).pretend_clock_was_ahead(DAYS * 24);
+            let refused = json!({"error": "clock_behind"});
+            assert_eq!(seen(&lan.pair(false)), refused);
+            assert_eq!(seen(&lan.pair(true)), refused);
+            assert_eq!(health(&lan), json!(["clock_behind"]));
+        })
+        .await;
+    });
+}
+
+/// As at a start before the time has come over the network. Here the stored
+/// time changes instead of the clock, which a test cannot set.
+#[test]
+fn keeps_the_pairings_until_the_clock_fits_them() {
+    let home = Arc::new(Home::new());
+    let file = home.path("pairings/controllers.json");
+    let (token, plausible) = block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let token = paired_device(&home, &lan, false).await;
+            let plausible = fs::read(&file).unwrap();
+            service(&lan).pretend_clock_was_ahead(DAYS * 800);
+            // Saves the time, too.
+            let _ = lan.unpair("1").await;
+            (token, plausible)
+        })
+        .await
+    });
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        with_running(&lan, async {
+            until_failed(&lan, STORED_CLOCK_AHEAD).await;
+            let next = home.path("next");
+            fs::write(&next, &plausible).unwrap();
+            fs::set_permissions(&next, Permissions::from_mode(0o600)).unwrap();
+            fs::rename(&next, &file).unwrap();
+            until_running(&lan).await;
+            assert_eq!(asked(&home, &token).await, 200);
+            assert_eq!(numbers(&lan), [1]);
+        })
+        .await;
+    });
+    assert!(may_pass(CLOCK_AHEAD));
+}

@@ -52,6 +52,8 @@ const STORAGE_SLOW: &str = "lan_storage_slow";
 /// The system had no thread to spare, which can pass within moments.
 const NO_THREAD: &str = "lan_no_thread";
 const CLOCK_WRONG: &str = "identity_clock_wrong";
+const CLOCK_AHEAD: &str = "pairing_clock_ahead";
+const STORED_CLOCK_AHEAD: &str = "pairing_stored_clock_ahead";
 const UNAVAILABLE: &str = "lan_unavailable";
 /// This version pairs nobody, as devices could not use the player.
 const NOT_OFFERED: &str = "lan_player_not_offered";
@@ -99,7 +101,10 @@ fn may_pass(category: &str) -> bool {
             | NO_THREAD
             // Many small computers have no battery for their clock. It is right
             // once the time has come over the network, often after this start.
+            // The other two compare it with the time in the saved pairings.
             | CLOCK_WRONG
+            | CLOCK_AHEAD
+            | STORED_CLOCK_AHEAD
             | IDENTITY_IN_USE
             | STORE_IN_USE
     )

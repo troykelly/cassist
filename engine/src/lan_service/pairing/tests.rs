@@ -1027,13 +1027,7 @@ fn the_owner_sees_why_the_last_pairing_failed() {
 fn the_owner_sees_that_the_clock_stops_pairings() {
     let fixture = Fixture::new();
     let service = fixture.start().unwrap();
-    // As if the clock had been 24 days ahead until now.
-    // Sampled under the lock, or the service might read a later time first.
-    let mut authority = service.state.authority().unwrap();
-    let mut ahead = ClockSample::now().unwrap();
-    ahead.unix_seconds += 24 * 24 * 60 * 60;
-    authority.maintain(ahead).unwrap();
-    drop(authority);
+    service.pretend_clock_was_ahead(Duration::from_secs(24 * 24 * 60 * 60));
     assert!(service.pairing_health().unwrap().clock_behind);
     let grant = player(&service);
     assert_eq!(status(&redeem_grant(&service, &grant, 1)), 503);

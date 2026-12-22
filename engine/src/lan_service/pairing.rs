@@ -488,6 +488,16 @@ impl LocalService {
         release
     }
 
+    /// As if the clock had been this far ahead until now.
+    #[cfg(test)]
+    pub(crate) fn pretend_clock_was_ahead(&self, by: Duration) {
+        // Sampled under the lock, or the service might read a later time first.
+        let mut authority = self.state.authority().unwrap();
+        let mut ahead = ClockSample::now().unwrap();
+        ahead.unix_seconds += by.as_secs();
+        authority.maintain(ahead).unwrap();
+    }
+
     /// Each save stops once it has begun, until the result is dropped.
     #[cfg(test)]
     pub(crate) fn pause_saves(&self) -> mpsc::Sender<()> {
