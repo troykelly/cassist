@@ -10,9 +10,8 @@ Install it only from a published release, or earlier if the owner of this projec
 explicitly allowed it for your Home Assistant.
 
 **Pairing needs a player version that supports network control, with network control
-switched on.** If `cassist-engine player pair` gives no code, check first that the player
-is running and that you are the user who runs it. If so, the player is probably too old,
-or network control is off.
+switched on.** If `cassist-engine player pair` gives no code, it says why: follow what it
+says. A player that does not know the command is too old.
 
 ## Pair your player
 
@@ -20,11 +19,15 @@ or network control is off.
 2. In Home Assistant, go to **Settings > Devices & services**, select **Add integration** and choose **Cassist**.
 3. Copy the address and the whole code into the form, then select **Pair**. On a phone, it is easier to open Home Assistant in a browser on the computer where you see the code.
 
+If adding Cassist right after removing it shows an unknown error, wait a moment and try again.
+
 To let Home Assistant look but not control, run `cassist-engine player pair --view-only` instead.
 
 ## Pair again
 
-Approval usually lasts 30 days. Home Assistant reminds you 7 days before it ends. To renew it, to change between view only and control, or when the player has a new address, run `cassist-engine player pair` again (with `--view-only` for view only). Then go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reconfigure**. If Home Assistant already asks you to pair again, answer that request.
+Approval usually lasts 30 days. Home Assistant reminds you 7 days before it ends. To renew it, or to change between view only and control, run `cassist-engine player pair` again (with `--view-only` for view only). Then go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reconfigure**. If Home Assistant already asks you to pair again, answer that request.
+
+Keep the address of the music computer the same, for example with a reservation in your router. The player keeps its pairings for one address. If the address has changed, the easiest way is to give the computer its old address again: the pairing then works as before. If you cannot do that, `cassist-engine player pair` says what to do on the music computer. Then select **Reconfigure** and enter the new address and code.
 
 ## What you see
 
