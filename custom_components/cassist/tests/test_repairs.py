@@ -411,6 +411,15 @@ class RepairsTest(RuntimeCase):
         self.assertIsNone(await self.pairings.pairing(first.data["pairing"]))
         self.assertEqual(self.issues(), set())
 
+    async def test_a_failed_look_at_older_repairs_is_no_failed_deletion(self):
+        await self.live()
+        await self.unload(self.entry)
+        with patch.object(issues, "clear_deleted", side_effect=StorageFailed) as look:
+            await self.remove()
+        look.assert_awaited_once()
+        self.assertIsNone(await self.pairings.pairing(self.entry.data["pairing"]))
+        self.assertEqual(self.issues(), set())
+
     async def test_a_write_that_only_seems_to_fail_is_repeated(self):
         await self.silent()
         real = self.pairings.set_flags

@@ -628,6 +628,32 @@ class ConnectionTest(RuntimeCase):
         self.assertIsNone(await self.pairings.pairing(self.entry.data["pairing"]))
         self.assertEqual(self.issues(), set())
 
+    async def test_a_removal_that_fails_and_is_cancelled_is_still_saved(self):
+        await self.live()
+        await self.unload(self.entry)
+        gate, begun = asyncio.Event(), asyncio.Event()
+
+        async def fail(*_):
+            begun.set()
+            await gate.wait()
+            raise ValueError("synthetic-sensitive-detail")
+
+        manager = self.hass.config_entries
+        with (
+            patch.object(runtime, "async_remove_player", fail),
+            patch.object(manager, "_async_schedule_save") as save,
+            self.assertLogs("custom_components.cassist", "ERROR") as logs,
+        ):
+            removing = asyncio.create_task(manager.async_remove(self.entry.entry_id))
+            await begun.wait()
+            removing.cancel()
+            await self.idle()
+            gate.set()
+            await asyncio.wait([removing])
+        save.assert_called()  # or the entry would be back after a restart
+        self.assertTrue(removing.cancelled())
+        self.assertNotIn("synthetic-sensitive-detail", "".join(logs.output))
+
     async def test_a_time_limit_around_a_removal_still_ends_it(self):
         await self.live()
         await self.unload(self.entry)

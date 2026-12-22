@@ -97,8 +97,13 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         return
 
     async def remove() -> None:
-        player = await hass.async_add_import_executor_job(_player_module)
-        await player.async_remove_player(hass, entry)
+        try:
+            player = await hass.async_add_import_executor_job(_player_module)
+            await player.async_remove_player(hass, entry)
+        except Exception as error:  # noqa: BLE001
+            # Core would only log it. Together with a cancel it would end the
+            # removal right here, before Core has planned its save.
+            _LOGGER.error("Unexpected %s while removing the player", type(error).__name__)
 
     if await finish(hass, remove(), "cassist remove player") and (task := asyncio.current_task()):
         task.uncancel()
