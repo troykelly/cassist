@@ -298,6 +298,7 @@ impl<'a> Preparing<'a> {
             cleanup: Cleanup { state, retire },
             binding,
             route,
+            expires,
             #[cfg(all(target_os = "linux", not(test)))]
             schedule,
         })
@@ -312,11 +313,157 @@ pub(super) struct Running<'a, 'o, SendPacket: FnMut(Datagram<'_>) -> io::Result<
     cleanup: Cleanup<'a>,
     binding: Binding,
     route: &'a Route<'a>,
+    expires: Instant,
     #[cfg(all(target_os = "linux", not(test)))]
     schedule: worker::Monotonic,
 }
 
+/// An affirmative, one-shot decision of the trusted in-process owner.
+/// This is not constructed from a read or a historic start receipt. No LAN
+/// dispatcher or manager issuer is provided by this composition.
+pub(super) struct SeekIntent {
+    pub(super) expected_revision: u64,
+    pub(super) programme: u64,
+    pub(super) frame: u64,
+    pub(super) deadline: Instant,
+}
+
 impl<'a, SendPacket: FnMut(Datagram<'_>) -> io::Result<()>> Running<'a, '_, SendPacket> {
+    /// Run the same paced owner with one optional, separately authorized seek.
+    /// A rejected candidate does not stop otherwise valid original playback.
+    #[cfg(all(target_os = "linux", not(test)))]
+    pub(super) fn run_with_seek(
+        mut self,
+        clock: &mut BroadcastClock,
+        ptp: &ptp::Admission,
+        mut captures: worker::ClockInbox,
+        runtime: &tokio::runtime::Runtime,
+        admission: &ws::Admission<'_>,
+        intent: SeekIntent,
+    ) -> (worker::End, worker::Cost) {
+        self.drive_seek(clock, ptp, &mut captures, runtime, admission, intent)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    #[allow(clippy::too_many_arguments)]
+    fn drive_seek(
+        &mut self,
+        clock: &mut BroadcastClock,
+        ptp: &ptp::Admission,
+        captures: &mut worker::ClockInbox,
+        runtime: &tokio::runtime::Runtime,
+        admission: &ws::Admission<'_>,
+        intent: SeekIntent,
+        #[cfg(test)] schedule: &impl Schedule,
+    ) -> (worker::End, worker::Cost) {
+        #[cfg(not(test))]
+        let schedule = &self.schedule;
+        let state = self.cleanup.state;
+        let route = self.route;
+        let expires = self.expires;
+        let fence = std::sync::Arc::clone(&self.published.fence);
+        let seek = (|| {
+            let work = self
+                .published
+                .stream
+                .seek_work(intent.programme, intent.frame)
+                .ok_or(Problem::InvalidState)?;
+            let plan = transaction::SeekPlan::new(intent.expected_revision)?;
+            let authorized = admission.try_authorized_at(
+                state,
+                #[cfg(test)]
+                ClockSample::now,
+                |user, now| {
+                    let mut sessions = try_sessions(state)?;
+                    route.check_catalog(&sessions)?;
+                    plan.authorize(
+                        &route.registered,
+                        &self.published,
+                        &mut sessions,
+                        user,
+                        socket_binding(state, admission)?,
+                        now.monotonic,
+                        intent.deadline.min(expires),
+                    )
+                },
+            )?;
+            Ok::<_, Problem>(worker::SeekOnce {
+                programme: intent.programme,
+                work,
+                deadline: authorized.deadline().min(expires),
+                commit: move |apply: &mut reservation::SeekApply<'_>| {
+                    #[cfg(test)]
+                    schedule.before_seek_publish();
+                    let _published = admission.try_authorized_at(
+                        state,
+                        #[cfg(test)]
+                        || schedule.seek_authority_sample(),
+                        |user, now| {
+                            let mut sessions = try_sessions(state)?;
+                            route.check_catalog(&sessions)?;
+                            authorized.commit(
+                                &fence,
+                                &mut sessions,
+                                user,
+                                socket_binding(state, admission)?,
+                                now.monotonic,
+                                |deadline| {
+                                    #[cfg(test)]
+                                    schedule.before_seek_apply();
+                                    #[cfg(test)]
+                                    let now = || schedule.seek_now();
+                                    #[cfg(not(test))]
+                                    let now = Instant::now;
+                                    if apply(deadline.min(expires), &now) {
+                                        Ok(())
+                                    } else {
+                                        Err(Problem::Unavailable)
+                                    }
+                                },
+                            )
+                        },
+                    );
+                    #[cfg(test)]
+                    schedule.after_seek_publish(&_published);
+                },
+            })
+        })();
+        #[cfg(test)]
+        schedule.seek_prepared(seek.as_ref().map(|_| ()));
+        worker::run_owner(
+            &mut self.published,
+            clock,
+            ptp,
+            schedule,
+            captures,
+            runtime,
+            DecodeJob::decode,
+            seek.ok(),
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_with_seek(
+        mut self,
+        clock: &mut BroadcastClock,
+        ptp: &ptp::Admission,
+        schedule: &impl Schedule,
+        mut captures: worker::ClockInbox,
+        runtime: &tokio::runtime::Runtime,
+        admission: &ws::Admission<'_>,
+        intent: SeekIntent,
+    ) -> (worker::End, worker::Cost) {
+        self.drive_seek(
+            clock,
+            ptp,
+            &mut captures,
+            runtime,
+            admission,
+            intent,
+            schedule,
+        )
+    }
     pub(super) fn receipt(
         &mut self,
         admission: &ws::Admission<'_>,

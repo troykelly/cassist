@@ -1,5 +1,5 @@
-//! Private integration with the actual WAV/RTP owner. This does not issue a
-//! LAN receipt, change commanded state, or implement a positional proof.
+//! Private integration with the actual WAV/RTP owner. This does not expose a
+//! LAN command/receipt or attest to sink presentation.
 use super::*;
 use crate::{
     broadcast_clock::BroadcastClock,

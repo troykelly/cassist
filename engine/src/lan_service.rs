@@ -132,6 +132,49 @@ struct State {
 }
 
 impl State {
+    fn new(
+        identity: Identity,
+        catalog: Option<SessionCatalog>,
+        library: Option<LibraryCatalog>,
+        local_wave: Option<LocalWaveMetadata>,
+    ) -> io::Result<Arc<Self>> {
+        let mut instance = [0; 16];
+        getrandom::fill(&mut instance)
+            .map_err(|_| io::Error::other("local entropy unavailable"))?;
+        let output_wake = Arc::new(Notify::new());
+        let mut authority = ClockSample::now()
+            .and_then(LanAuthority::start)
+            .map_err(|_| io::Error::other("local authority initialization failed"))?;
+        authority.set_output_notify(Arc::clone(&output_wake));
+        Ok(Arc::new(Self {
+            identity,
+            instance: URL_SAFE_NO_PAD.encode(instance),
+            sessions: catalog
+                .map(|catalog| sessions::Sessions::new(catalog, instance).map(Mutex::new))
+                .transpose()?,
+            library: library.map(LibraryCatalog::into_inner),
+            local_wave: local_wave.map(|metadata| (instance, metadata)),
+            authority: Mutex::new(authority),
+            output_wake,
+            app: ws::Registry::default(),
+        }))
+    }
+
+    /// Same authority, identity and sessions, without a listener or its
+    /// independent maintenance racing the fixture's scripted packet boundary.
+    #[cfg(all(test, target_os = "linux"))]
+    fn seek_fixture(
+        address: SocketAddr,
+        origin: &str,
+        leaf: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        catalog: SessionCatalog,
+    ) -> io::Result<Arc<Self>> {
+        let key = Zeroizing::new(key);
+        let (identity, _tls) = Identity::configure(address, origin, leaf, &key)?;
+        Self::new(identity, Some(catalog), None, None)
+    }
+
     fn authority(&self) -> Result<MutexGuard<'_, LanAuthority>, PairingError> {
         self.authority.lock().map_err(|poison| {
             poison.into_inner().close_outputs();
@@ -329,26 +372,7 @@ impl LocalService {
         local_wave: Option<LocalWaveMetadata>,
     ) -> io::Result<Self> {
         let address = listener.local_addr()?;
-        let mut instance = [0; 16];
-        getrandom::fill(&mut instance)
-            .map_err(|_| io::Error::other("local entropy unavailable"))?;
-        let output_wake = Arc::new(Notify::new());
-        let mut authority = ClockSample::now()
-            .and_then(LanAuthority::start)
-            .map_err(|_| io::Error::other("local authority initialization failed"))?;
-        authority.set_output_notify(Arc::clone(&output_wake));
-        let state = Arc::new(State {
-            identity,
-            instance: URL_SAFE_NO_PAD.encode(instance),
-            sessions: catalog
-                .map(|catalog| sessions::Sessions::new(catalog, instance).map(Mutex::new))
-                .transpose()?,
-            library: library.map(LibraryCatalog::into_inner),
-            local_wave: local_wave.map(|metadata| (instance, metadata)),
-            authority: Mutex::new(authority),
-            output_wake,
-            app: ws::Registry::default(),
-        });
+        let state = State::new(identity, catalog, library, local_wave)?;
         listener.set_nonblocking(true)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()

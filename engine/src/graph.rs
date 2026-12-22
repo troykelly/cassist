@@ -6,7 +6,8 @@
 //! published. Use [`processing_graph`] to publish topology and PCM work together.
 
 use crate::processing::{
-    Block, CompileError, Domain, Input, Plan, RenderError, SourceInput, Spec, Stats,
+    Anchor, Binding, Block, CompileError, Domain, Input, Permission, Plan, RenderError,
+    SourceInput, Spec, Stats,
 };
 use std::sync::{Arc, Mutex, TryLockError};
 
@@ -442,6 +443,30 @@ pub struct ProcessingRender {
     domain: Domain,
 }
 
+/// Exact visible direct route expected by the private active source owner.
+#[derive(Clone, Copy)]
+pub(crate) struct LiveAnchorBasis {
+    pub(crate) revision: u64,
+    pub(crate) domain: Domain,
+    pub(crate) source: NodeId,
+    pub(crate) tap: NodeId,
+    pub(crate) permission: Permission,
+    pub(crate) binding: Binding,
+    pub(crate) anchor: Anchor,
+}
+
+/// A checked exclusive borrow; dropping it does not alter render state.
+pub(crate) struct LiveReanchor<'a> {
+    slot: &'a mut Option<Anchor>,
+    next: Anchor,
+}
+
+impl LiveReanchor<'_> {
+    pub(crate) fn apply(self) {
+        *self.slot = Some(self.next);
+    }
+}
+
 impl ProcessingRender {
     /// Inspect the visible topology without attempting publication.
     pub fn current(&self) -> &Snapshot {
@@ -454,6 +479,64 @@ impl ProcessingRender {
 
     pub(crate) fn matches_control(&self, control: &ProcessingControl, domain: Domain) -> bool {
         self.domain == domain && Arc::ptr_eq(&self.current.snapshot, &control.latest)
+    }
+
+    pub(crate) fn effective_anchor(&self, binding: Binding) -> Option<Anchor> {
+        self.current.plan.effective_anchor(binding)
+    }
+
+    /// Retire only this owner's exact overlay. A replacement publication or
+    /// another cutover must not be changed by stale teardown.
+    pub(crate) fn clear_live_reanchor(&mut self, binding: Binding, installed: Anchor) -> bool {
+        if self.effective_anchor(binding) != Some(installed) {
+            return false;
+        }
+        let slot = self.current.plan.live_anchor_slot();
+        if *slot != Some(installed) {
+            return false;
+        }
+        *slot = None;
+        true
+    }
+
+    /// Validate against the exact accepted and visible plan, not merely a
+    /// revision number. The borrowed control excludes a new submit until the
+    /// checked token is consumed, and borrowing render excludes activation.
+    pub(crate) fn prepare_live_reanchor<'a>(
+        &'a mut self,
+        control: &'a ProcessingControl,
+        basis: LiveAnchorBasis,
+        next: Anchor,
+    ) -> Option<LiveReanchor<'a>> {
+        let [source] = self.current_sources() else {
+            return None;
+        };
+        // A pending newer publication is necessarily a different snapshot,
+        // including a descriptor-only submit using the same topology.
+        if !Arc::ptr_eq(&self.exchange, &control.exchange)
+            || !self.matches_control(control, basis.domain)
+            || self.current.snapshot.revision() != basis.revision
+            || self.current.plan.revision() != basis.revision
+            || !self.current.plan.is_direct_route(
+                basis.source,
+                basis.tap,
+                basis.permission,
+                basis.binding,
+            )
+            || self.effective_anchor(basis.binding) != Some(basis.anchor)
+            || next.epoch == 0
+            || next.epoch == basis.anchor.epoch
+            // Startup proves the active mapping equals the nominal anchor;
+            // no installed overlay may be indistinguishable from it.
+            || next.epoch == source.anchor.epoch
+            || next.programme_frame < basis.anchor.programme_frame
+        {
+            return None;
+        }
+        Some(LiveReanchor {
+            slot: self.current.plan.live_anchor_slot(),
+            next,
+        })
     }
 
     /// Once per output block, attempt one nonblocking activation. On contention,
@@ -538,3 +621,139 @@ pub fn processing_graph(
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn live_reanchor_is_bound_to_the_visible_plan_and_keeps_its_descriptor() {
+    use crate::processing::{Format, Operation};
+
+    let domain = Domain(7);
+    let permission = Permission(9);
+    let source = NodeId(1);
+    let tap = NodeId(2);
+    let anchor = Anchor {
+        epoch: 11,
+        programme_frame: 480,
+        content_frame: 96,
+    };
+    let next = Anchor {
+        epoch: 12,
+        programme_frame: 528,
+        content_frame: 240,
+    };
+    let specs = [
+        Spec {
+            node: source,
+            permission,
+            operation: Operation::Source {
+                format: Format {
+                    rate: 48_000.try_into().unwrap(),
+                    channels: 2,
+                },
+                anchor,
+            },
+        },
+        Spec {
+            node: tap,
+            permission,
+            operation: Operation::Output,
+        },
+    ];
+    let (mut control, mut render) = processing_graph(domain, 48).unwrap();
+    control
+        .submit(
+            0,
+            &[
+                Change::Add(source, NodeKind::Source),
+                Change::Add(tap, NodeKind::Output),
+                Change::Connect(source, tap),
+            ],
+            &specs,
+        )
+        .unwrap();
+    let binding = render.begin_block().sources()[0].binding;
+    let basis = LiveAnchorBasis {
+        revision: 1,
+        domain,
+        source,
+        tap,
+        permission,
+        binding,
+        anchor,
+    };
+    assert!(render
+        .prepare_live_reanchor(
+            &control,
+            LiveAnchorBasis {
+                permission: Permission(99),
+                ..basis
+            },
+            next,
+        )
+        .is_none());
+    assert!(render
+        .prepare_live_reanchor(&control, basis, next)
+        .is_some());
+    assert_eq!(render.effective_anchor(binding), Some(anchor));
+    render
+        .prepare_live_reanchor(&control, basis, next)
+        .unwrap()
+        .apply();
+    assert_eq!(render.current_sources()[0].anchor, anchor);
+    assert_eq!(render.effective_anchor(binding), Some(next));
+    assert!(render
+        .prepare_live_reanchor(&control, basis, next)
+        .is_none());
+
+    let pcm = [0.25; 96];
+    let stale = [Input {
+        binding,
+        epoch: anchor.epoch,
+        start_frame: anchor.content_frame + 48,
+        samples: &pcm,
+    }];
+    assert!(matches!(
+        render
+            .begin_block()
+            .render(next.programme_frame, 48, &stale),
+        Err(RenderError::SourcePosition(node)) if node == source
+    ));
+    let fresh = [Input {
+        epoch: next.epoch,
+        start_frame: next.content_frame,
+        ..stale[0]
+    }];
+    let block = render
+        .begin_block()
+        .render(next.programme_frame, 48, &fresh)
+        .unwrap();
+    assert_eq!(block.output(permission, tap), Some(pcm.as_slice()));
+
+    assert!(!render.clear_live_reanchor(binding, anchor));
+    assert_eq!(render.effective_anchor(binding), Some(next));
+    assert!(render.clear_live_reanchor(binding, next));
+    assert!(!render.clear_live_reanchor(binding, next));
+    assert!(!render.clear_live_reanchor(binding, anchor));
+    assert_eq!(render.effective_anchor(binding), Some(anchor));
+    render
+        .prepare_live_reanchor(&control, basis, next)
+        .unwrap()
+        .apply();
+
+    control.collect_retired().unwrap();
+    control.submit(1, &[], &specs).unwrap();
+    assert!(render
+        .prepare_live_reanchor(
+            &control,
+            LiveAnchorBasis {
+                anchor: next,
+                ..basis
+            },
+            Anchor { epoch: 13, ..next },
+        )
+        .is_none());
+    let replacement = render.begin_block().sources()[0].binding;
+    assert_ne!(replacement, binding);
+    assert!(!render.clear_live_reanchor(binding, next));
+    assert_eq!(render.effective_anchor(binding), None);
+    assert_eq!(render.effective_anchor(replacement), Some(anchor));
+}

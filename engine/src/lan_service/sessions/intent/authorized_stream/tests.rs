@@ -986,11 +986,232 @@ fn event_worker_uses_real_nonblocking_udp_and_drains() {
     }
 }
 
+#[derive(Debug)]
 enum Composed {
     Finish,
     RevokeCredential,
     RetireRoute,
     ExpireResource,
+    #[cfg(target_os = "linux")]
+    Seek(SeekCase),
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SeekCase {
+    Accept,
+    Stale,
+    Revoke,
+    ExpireAtApply,
+    LoseClockAtApply,
+    LoseClockAfterDenial,
+    Contended,
+    AuthorityBusy,
+    AuthorityClockUnavailable,
+    AuthorityIdentityExpired,
+}
+
+#[cfg(target_os = "linux")]
+fn sealed_seek_wave(bytes: &[u8]) -> crate::file_source::SealedLocalWave {
+    use nix::{
+        fcntl::{fcntl, FcntlArg, SealFlag},
+        sys::memfd::{memfd_create, MFdFlags},
+    };
+    use std::{num::NonZeroU64, os::fd::AsRawFd};
+
+    let mut file = File::from(
+        memfd_create(
+            "synthetic-owner-seek",
+            MFdFlags::MFD_CLOEXEC | MFdFlags::MFD_ALLOW_SEALING,
+        )
+        .unwrap(),
+    );
+    file.write_all(bytes).unwrap();
+    fcntl(
+        &file,
+        FcntlArg::F_ADD_SEALS(
+            SealFlag::F_SEAL_WRITE | SealFlag::F_SEAL_GROW | SealFlag::F_SEAL_SHRINK,
+        ),
+    )
+    .unwrap();
+    let reader = File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
+    crate::file_source::SealedLocalWave::from_file(
+        reader,
+        NonZeroU64::new(bytes.len().try_into().unwrap()).unwrap(),
+    )
+    .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+struct ObserveSeek<'a, F, P> {
+    inner: worker::FixtureSchedule,
+    observe: F,
+    revoke: P,
+    case: SeekCase,
+    deadline: Instant,
+    publish: Cell<u32>,
+    apply: Cell<u32>,
+    expired: Cell<bool>,
+    lost: Cell<bool>,
+    authority: &'a std::sync::Mutex<LanAuthority>,
+    held_authority: std::cell::RefCell<Option<std::sync::MutexGuard<'a, LanAuthority>>>,
+    prepared: Cell<u32>,
+    staged: Cell<u32>,
+}
+
+#[cfg(target_os = "linux")]
+impl<F: Fn(), P: Fn()> worker::Schedule for ObserveSeek<'_, F, P> {
+    type Alarm = u64;
+
+    fn now(&self) -> Option<u64> {
+        if self.lost.get() {
+            None
+        } else {
+            self.inner.now()
+        }
+    }
+
+    fn sample(&self) -> Option<(Instant, u64, u64)> {
+        self.inner.sample()
+    }
+
+    fn at(&self, value: u64) -> Option<u64> {
+        self.inner.at(value)
+    }
+
+    fn loaned(&self) {
+        self.inner.loaned();
+    }
+
+    fn completed(&self) {
+        self.inner.completed();
+    }
+
+    fn seek_wait_ready(&self) -> bool {
+        self.inner.seek_wait_ready()
+    }
+
+    fn seek_prepared(&self, result: Result<(), &Problem>) {
+        self.prepared.set(self.prepared.get() + 1);
+        if self.case == SeekCase::Stale {
+            assert!(
+                matches!(result, Err(Problem::StaleRevision)),
+                "{:?}: {result:?}",
+                self.case
+            );
+        } else {
+            assert!(
+                result.is_ok(),
+                "{:?}: seek preparation {result:?}",
+                self.case
+            );
+        }
+    }
+
+    fn seek_staged(&self, ready: bool) {
+        self.staged.set(self.staged.get() + 1);
+        assert!(
+            ready && self.case != SeekCase::Stale,
+            "{:?}: seek staged {ready}",
+            self.case
+        );
+    }
+
+    fn before_seek_publish(&self) {
+        self.publish.set(self.publish.get() + 1);
+        if matches!(self.case, SeekCase::Revoke | SeekCase::LoseClockAfterDenial) {
+            (self.revoke)();
+        }
+        if self.case == SeekCase::LoseClockAfterDenial {
+            self.lost.set(true);
+        }
+        if self.case == SeekCase::AuthorityBusy {
+            assert!(self
+                .held_authority
+                .borrow_mut()
+                .replace(self.authority.lock().unwrap())
+                .is_none());
+        }
+    }
+
+    fn after_seek_publish(&self, result: &Result<u64, Problem>) {
+        let held = self.held_authority.borrow_mut().take();
+        let was_held = held.is_some();
+        drop(held);
+        assert_eq!(was_held, self.case == SeekCase::AuthorityBusy);
+        if was_held {
+            assert!(matches!(result, Err(Problem::RateLimited)), "{result:?}");
+        }
+    }
+
+    fn before_seek_apply(&self) {
+        self.apply.set(self.apply.get() + 1);
+        if self.case == SeekCase::LoseClockAtApply {
+            self.lost.set(true);
+        }
+        if self.case == SeekCase::ExpireAtApply {
+            self.expired.set(true);
+        }
+    }
+
+    fn seek_now(&self) -> Instant {
+        if self.expired.get() {
+            self.deadline
+        } else {
+            Instant::now()
+        }
+    }
+
+    fn hold_seek_publication(&self) -> bool {
+        self.case == SeekCase::Contended
+    }
+
+    fn seek_authority_sample(&self) -> Result<ClockSample, crate::lan::PairingError> {
+        match self.case {
+            SeekCase::AuthorityClockUnavailable => Err(crate::lan::PairingError::Unavailable),
+            SeekCase::AuthorityIdentityExpired => {
+                let mut sample = ClockSample::now()?;
+                sample.unix_seconds = u64::MAX;
+                Ok(sample)
+            }
+            _ => ClockSample::now(),
+        }
+    }
+
+    async fn wait<'a>(
+        &self,
+        fence: &crate::session::reservation::HandoffFence,
+        captures: &mut worker::ClockInbox,
+        decoded: &mut tokio::sync::mpsc::Receiver<reservation::Decoded<'a>>,
+        alarm: u64,
+    ) -> worker::Wake<'a> {
+        (self.observe)();
+        self.inner.wait(fence, captures, decoded, alarm).await
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sealed_owner_seek_keeps_rtp_timeline_and_updates_only_current_mapping() {
+    composed_service_worker(Composed::Seek(SeekCase::Accept));
+    composed_service_worker(Composed::Seek(SeekCase::Stale));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sealed_owner_seek_fences_staged_publication_and_fallback() {
+    for case in [
+        SeekCase::Revoke,
+        SeekCase::ExpireAtApply,
+        SeekCase::LoseClockAtApply,
+        SeekCase::LoseClockAfterDenial,
+        SeekCase::Contended,
+        SeekCase::AuthorityBusy,
+        SeekCase::AuthorityClockUnavailable,
+        SeekCase::AuthorityIdentityExpired,
+    ] {
+        composed_service_worker(Composed::Seek(case));
+    }
 }
 
 fn composed_service_worker(case: Composed) {
@@ -1000,8 +1221,41 @@ fn composed_service_worker(case: Composed) {
     use rustls::pki_types::PrivatePkcs8KeyDer;
     use std::net::{TcpListener, UdpSocket};
 
-    let raw: Vec<i16> = (-147..147).collect();
-    let wave = Fixture::new(&wave(2, &raw)).open().unwrap();
+    #[cfg(target_os = "linux")]
+    let seek_attempt = matches!(case, Composed::Seek(_));
+    #[cfg(not(target_os = "linux"))]
+    let seek_attempt = false;
+    #[cfg(target_os = "linux")]
+    let seek_accepted = matches!(case, Composed::Seek(SeekCase::Accept));
+    #[cfg(not(target_os = "linux"))]
+    let seek_accepted = false;
+    #[cfg(target_os = "linux")]
+    let seek_clock_lost = matches!(
+        case,
+        Composed::Seek(SeekCase::LoseClockAtApply | SeekCase::LoseClockAfterDenial)
+    );
+    #[cfg(not(target_os = "linux"))]
+    let seek_clock_lost = false;
+    #[cfg(target_os = "linux")]
+    let seek_service_retired = matches!(
+        case,
+        Composed::Seek(SeekCase::AuthorityClockUnavailable | SeekCase::AuthorityIdentityExpired)
+    );
+    #[cfg(not(target_os = "linux"))]
+    let seek_service_retired = false;
+    // The accepted seek at frame 97 stages [97,145) and [145,193), then
+    // must decode a third packet [193,241) from the new selection.
+    let raw: Vec<i16> = (if seek_attempt { -241..241 } else { -147..147 }).collect();
+    let pcm = wave(2, &raw);
+    let ordinary = (!seek_attempt).then(|| Fixture::new(&pcm).open().unwrap());
+    #[cfg(target_os = "linux")]
+    let sealed = seek_attempt.then(|| sealed_seek_wave(&pcm));
+    #[cfg(target_os = "linux")]
+    let wave = sealed
+        .as_ref()
+        .map_or_else(|| ordinary.as_ref().unwrap(), |wave| wave.wave());
+    #[cfg(not(target_os = "linux"))]
+    let wave = ordinary.as_ref().unwrap();
     let (mut clock, ptp, owner, control, mut render) = fixture();
     let mut output = session_output_at(48, START);
     let aborted = AtomicBool::new(false);
@@ -1013,7 +1267,7 @@ fn composed_service_worker(case: Composed) {
     tx.connect(rx.local_addr().unwrap()).unwrap();
     let (catalog, mut route) = Route::new(
         ["source", "target", "graph"],
-        &wave,
+        wave,
         &owner,
         (SOURCE, TAP),
         Generations {
@@ -1028,28 +1282,56 @@ fn composed_service_worker(case: Composed) {
     )
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let origin = format!("https://{}", listener.local_addr().unwrap());
+    let address = listener.local_addr().unwrap();
+    let origin = format!("https://{address}");
     let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-    let service = LocalService::start_with_sessions(
-        listener,
-        &origin,
-        certificate.cert.into(),
-        PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()).into(),
-        catalog,
-    )
-    .unwrap();
-    let state = &service.state;
-    let grant = service
-        .issue_grant(
-            crate::lan::Permission::Control,
-            AccessList::new(&["target"], &["source"], &["graph"], &[]).unwrap(),
-        )
-        .unwrap();
-    let envelope: serde_json::Value = serde_json::from_slice(&grant.envelope).unwrap();
-    let secret = Secret::parse(envelope["grant"].as_str().unwrap()).unwrap();
-    let now = ClockSample::now().unwrap();
+    let leaf = certificate.cert.into();
+    let key = PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()).into();
+    let acl = AccessList::new(&["target"], &["source"], &["graph"], &[]).unwrap();
+    fn start_service(
+        listener: TcpListener,
+        origin: &str,
+        leaf: rustls::pki_types::CertificateDer<'static>,
+        key: rustls::pki_types::PrivateKeyDer<'static>,
+        catalog: SessionCatalog,
+        acl: AccessList,
+    ) -> (
+        Arc<crate::lan_service::State>,
+        Option<LocalService>,
+        crate::lan::GrantId,
+        Secret,
+    ) {
+        let service =
+            LocalService::start_with_sessions(listener, origin, leaf, key, catalog).unwrap();
+        let grant = service
+            .issue_grant(crate::lan::Permission::Control, acl)
+            .unwrap();
+        let envelope: serde_json::Value = serde_json::from_slice(&grant.envelope).unwrap();
+        let secret = Secret::parse(envelope["grant"].as_str().unwrap()).unwrap();
+        (Arc::clone(&service.state), Some(service), grant.id, secret)
+    }
+    #[cfg(target_os = "linux")]
+    let (state_owner, service, grant_id, secret) = if seek_attempt {
+        let state =
+            crate::lan_service::State::seek_fixture(address, &origin, leaf, key, catalog).unwrap();
+        let grant = {
+            let mut authority = state.authority().unwrap();
+            let now = ClockSample::now().unwrap();
+            authority
+                .issue(now, crate::lan::Permission::Control, acl)
+                .unwrap()
+        };
+        (state, None, grant.id, grant.secret)
+    } else {
+        start_service(listener, &origin, leaf, key, catalog, acl)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (state_owner, service, grant_id, secret) =
+        start_service(listener, &origin, leaf, key, catalog, acl);
+    let state = &state_owner;
     let (pair, id, entry, revision) = {
         let mut authority = state.authority().unwrap();
+        let now = ClockSample::now().unwrap();
         let pair = authority
             .redeem(
                 now,
@@ -1152,7 +1434,7 @@ fn composed_service_worker(case: Composed) {
                 .active
                 .is_none());
             if matches!(case, Composed::RevokeCredential) {
-                assert!(service.revoke_grant(grant.id).unwrap());
+                assert!(service.as_ref().unwrap().revoke_grant(grant_id).unwrap());
             }
         },
     );
@@ -1184,7 +1466,9 @@ fn composed_service_worker(case: Composed) {
     let mut running = running.unwrap();
     assert_eq!(running.receipt(&admission).unwrap().revision, 2);
     // Controller revocation after commit must not revoke the independent owner.
-    assert!(service.revoke_grant(grant.id).unwrap());
+    if let Some(service) = &service {
+        assert!(service.revoke_grant(grant_id).unwrap());
+    }
     assert!(!fence.revoked());
     let (sender, inbox) = worker::clock_slot(&fence);
     assert!(sender.submit(Capture {
@@ -1259,6 +1543,110 @@ fn composed_service_worker(case: Composed) {
                 job.decode()
             })
         })
+    } else if seek_attempt {
+        #[cfg(not(target_os = "linux"))]
+        unreachable!();
+        #[cfg(target_os = "linux")]
+        {
+            let Composed::Seek(case) = case else {
+                unreachable!();
+            };
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let observed = Cell::new(false);
+            let dirty = state
+                .sessions
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .watches
+                .track_detail_for_fixture(&id, pair.controller_id);
+            let inner = worker::FixtureSchedule::new(101_000_100);
+            let schedule = ObserveSeek {
+                inner: if matches!(case, SeekCase::Stale | SeekCase::Contended) {
+                    inner
+                } else {
+                    inner.with_seek_ready()
+                },
+                observe: || {
+                    let sessions = state.sessions.as_ref().unwrap().lock().unwrap();
+                    let session = &sessions.control.sessions[0];
+                    assert_eq!(session.queue[0].id, entry);
+                    assert!(matches!(sessions.receipts[0].kind, Committed::Started(2)));
+                    let active = session.active.as_ref().unwrap();
+                    assert_eq!(active.start_revision, 2);
+                    assert!(Arc::ptr_eq(&active.fence, &fence));
+                    let status = Sessions::status_projection(session, "test");
+                    assert_eq!(status["activeEntryId"], entry);
+                    assert_eq!(status["presentation"]["state"], "unknown");
+                    match session.revision {
+                        2 => {
+                            assert!(!dirty());
+                            assert_eq!(status["contentGeneration"], "g2");
+                        }
+                        3 if seek_accepted => {
+                            assert!(dirty());
+                            assert_eq!(status["contentGeneration"], "g3");
+                            observed.set(true);
+                        }
+                        revision => panic!("unexpected live revision {revision}"),
+                    }
+                },
+                revoke: || {
+                    let mut authority = state.authority().unwrap();
+                    let now = ClockSample::now().unwrap();
+                    assert!(authority.revoke_grant(now, grant_id));
+                    assert!(!fence.revoked());
+                },
+                case,
+                deadline,
+                publish: Cell::new(0),
+                apply: Cell::new(0),
+                expired: Cell::new(false),
+                lost: Cell::new(false),
+                authority: &state.authority,
+                held_authority: std::cell::RefCell::new(None),
+                prepared: Cell::new(0),
+                staged: Cell::new(0),
+            };
+            let result = running.run_with_seek(
+                &mut clock,
+                &ptp,
+                &schedule,
+                inbox,
+                &runtime,
+                &admission,
+                composition::SeekIntent {
+                    expected_revision: if case == SeekCase::Stale { 1 } else { 2 },
+                    programme: START + 48,
+                    frame: 97,
+                    deadline,
+                },
+            );
+            assert!(schedule.held_authority.borrow().is_none());
+            assert_eq!(schedule.prepared.get(), 1, "{case:?}: {result:?}");
+            assert_eq!(
+                schedule.staged.get(),
+                u32::from(case != SeekCase::Stale),
+                "{case:?}: {result:?}"
+            );
+            assert_eq!(
+                schedule.publish.get(),
+                u32::from(!matches!(case, SeekCase::Stale | SeekCase::Contended)),
+                "{case:?}: {result:?}"
+            );
+            assert_eq!(
+                schedule.apply.get(),
+                u32::from(matches!(
+                    case,
+                    SeekCase::Accept | SeekCase::ExpireAtApply | SeekCase::LoseClockAtApply
+                )),
+                "{case:?}: {result:?}"
+            );
+            assert_eq!(observed.get(), seek_accepted, "{case:?}: {result:?}");
+            drop(sender);
+            result
+        }
     } else {
         let schedule = worker::FixtureSchedule::new(101_000_100);
         let result = running.run(&mut clock, &ptp, &schedule, inbox, &runtime);
@@ -1273,10 +1661,31 @@ fn composed_service_worker(case: Composed) {
         assert!(matches!(end, worker::End::Retired), "{end:?}, {cost:?}");
         assert_eq!((cost.packets, cost.captures), (0, 0));
         0
+    } else if seek_clock_lost {
+        assert!(
+            matches!(end, worker::End::MonotonicLost),
+            "{end:?}, {cost:?}"
+        );
+        assert_eq!((cost.packets, cost.captures), (1, 1));
+        1
+    } else if seek_service_retired {
+        assert!(matches!(end, worker::End::Retired), "{end:?}, {cost:?}");
+        assert_eq!((cost.packets, cost.captures), (1, 1));
+        1
     } else {
         assert!(matches!(end, worker::End::Finished), "{end:?}, {cost:?}");
-        assert_eq!((cost.packets, cost.captures), (3, 1));
-        3
+        let packets = if seek_accepted {
+            4
+        } else if seek_attempt {
+            5
+        } else {
+            3
+        };
+        assert_eq!(
+            (cost.packets, cost.captures),
+            (packets.try_into().unwrap(), 1)
+        );
+        packets
     };
     assert!(cost.polls < 20);
     for i in 0..expected {
@@ -1285,11 +1694,12 @@ fn composed_service_worker(case: Composed) {
         let p = Packet::parse(&bytes[..n]).unwrap();
         assert_eq!(p.sequence, 65534u16.wrapping_add(i as u16));
         assert_eq!(p.timestamp, 48_000 + START as u32 + 17 + 48 * i as u32);
+        let source_frame = 1 + 48 * (i + usize::from(seek_accepted && i > 0));
         assert!(p
             .payload
             .iter()
             .copied()
-            .eq(raw[2 + 96 * i..2 + 96 * (i + 1)]
+            .eq(raw[2 * source_frame..2 * source_frame + 96]
                 .iter()
                 .flat_map(|s| s.to_be_bytes())));
     }
@@ -1300,8 +1710,11 @@ fn composed_service_worker(case: Composed) {
     assert!(fence.is_drained());
     assert!(!owner.reserved_in_fixture());
     let sessions = state.sessions.as_ref().unwrap().lock().unwrap();
-    assert_eq!(sessions.control.sessions[0].revision, 3);
-    assert!(sessions.control.sessions[0].active.is_none());
+    let session = &sessions.control.sessions[0];
+    let terminal = if seek_accepted { 4 } else { 3 };
+    assert_eq!(session.revision, terminal);
+    assert!(session.active.is_none());
+    assert!(session.changes.iter().map(|&(rev, _)| rev).eq(0..=terminal));
     assert!(matches!(sessions.receipts[0].kind, Committed::Started(2)));
 }
 

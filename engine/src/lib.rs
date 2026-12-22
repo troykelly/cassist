@@ -187,13 +187,21 @@ impl Programme {
     /// clock and the armed receivers do not change; old evidence is not credited
     /// to the new epoch. Persist any previous checkpoint before selecting again.
     pub fn select(&mut self, source_frame: u64) -> Result<ContentEpoch, Error> {
-        let epoch = ContentEpoch(identity()?);
+        let epoch = Self::reserve_epoch()?;
+        self.install_selection(source_frame, epoch);
+        Ok(epoch)
+    }
+
+    fn reserve_epoch() -> Result<ContentEpoch, Error> {
+        identity().map(ContentEpoch)
+    }
+
+    fn install_selection(&mut self, source_frame: u64, epoch: ContentEpoch) {
         self.selection = Some(Selection {
             epoch,
             next_frame: source_frame,
             checkpoint: None,
         });
-        Ok(epoch)
     }
 
     /// Start or replace the fixed receiver roster at the current render head.
