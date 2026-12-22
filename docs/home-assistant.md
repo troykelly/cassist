@@ -83,7 +83,11 @@ integration cannot prevent this.
 
 ## Old pairings stay on the player
 
-Backups of Home Assistant contain the key that controls your player. Keep them private. If you remove the integration, Home Assistant normally deletes its own copy of the key. It cannot do so if the file with the key was damaged, came from a newer version or could not be read. Then a copy stays in its `.storage` folder for a while. Home Assistant deletes it later: a file from a newer version after at least 30 days of running, others sooner. If no Cassist player is left and Home Assistant restarts before that, it waits until someone opens the window to add Cassist again. The sure way to make a key useless is to remove its pairing on the player, as shown below. If you pair again, Home Assistant deletes the old key once the new one has worked for about a minute. Older backups still contain it. The player lists an old pairing until it ends, which can take 30 days. To remove it at once, run this on the music computer, as the user who runs the player:
+Backups of Home Assistant contain the key that controls your player. Keep them private. If you pair again, Home Assistant deletes the old key once the new one has worked for about a minute. If you remove the integration, Home Assistant normally deletes its own copy of the key. Older backups still contain it.
+
+Home Assistant cannot delete the key at once if the file with it was damaged, came from a newer version or could not be read. Then a copy stays in its `.storage` folder for a while. Home Assistant normally deletes it later: a file from a newer version after at least 30 days of running, others sooner. If no Cassist player is left and Home Assistant restarts before that, it waits until someone opens the window to add Cassist again.
+
+The sure way to make a key useless is to remove its pairing on the player. The player lists an old pairing until it ends, which can take 30 days. To remove it at once, run this on the music computer, as the user who runs the player:
 
 ```sh
 cassist-engine player paired      # the list, newest first, with an ID for each
