@@ -850,11 +850,22 @@ fn without_a_stored_controller_the_time_is_saved_daily() {
 }
 
 #[test]
-fn only_a_clock_over_an_hour_behind_stops_pairing_and_saves_hourly() {
-    for (back, behind) in [(3_600, false), (3_601, true)] {
+fn only_a_clock_over_an_hour_behind_saves_hourly() {
+    for (back, hourly) in [(3_600, false), (3_601, true)] {
         let disk = Fake::default();
         let player = disk.start(START).unwrap();
+        player.set_wall(START - back);
         player.pair(Permission::Read);
+        player.advance(3_600);
+        assert_eq!(player.maintain(), Ok(hourly));
+    }
+}
+
+#[test]
+fn pairing_stops_only_if_less_than_seven_days_would_remain() {
+    for (back, behind) in [(23 * DAY, false), (23 * DAY + 1, true)] {
+        let disk = Fake::default();
+        let player = disk.start(START).unwrap();
         player.set_wall(START - back);
         assert_eq!(player.clock_behind(), behind);
         for acl in [
@@ -868,11 +879,99 @@ fn only_a_clock_over_an_hour_behind_stops_pairing_and_saves_hourly() {
                 assert_eq!(error, RedeemError::ClockBehind);
                 assert_eq!(error.category(), "pairing_clock_behind");
             } else {
-                result.unwrap();
+                assert_eq!(result.unwrap().expires_at_unix_seconds, START + 7 * DAY);
             }
         }
-        player.advance(3_600);
-        assert_eq!(player.maintain(), Ok(behind));
+        assert_eq!(disk.count(), usize::from(!behind));
+        if !behind {
+            let (_, last) = player.pair(Permission::Read);
+            player.run(Duration::from_secs(7 * DAY - 1));
+            assert!(player.accepts(&last.access_token));
+            player.run(Duration::from_secs(1));
+            assert!(!player.accepts(&last.access_token));
+        }
+    }
+}
+
+/// How far a hardware clock in local time is ahead, until it is corrected.
+const AHEAD: u64 = 10 * 60 * 60;
+
+/// Starts with the clock ahead, corrects it, and pairs.
+fn pair_after_correction(disk: &Fake, real: u64) -> (Player, IssuedGrant, PairingReceipt) {
+    let player = disk.start(real + AHEAD).unwrap();
+    player.set_wall(real);
+    let (grant, receipt) = player.pair(Permission::Control);
+    (player, grant, receipt)
+}
+
+#[test]
+fn a_clock_ten_hours_ahead_at_every_start_never_stops_pairing() {
+    let disk = Fake::default();
+    let mut first = None;
+    for day in 0..60 {
+        let real = START + day * DAY;
+        let (player, _, receipt) = pair_after_correction(&disk, real);
+        assert!(!player.clock_behind());
+        assert_eq!(player.time(), real + AHEAD, "the gap does not add up");
+        assert_eq!(receipt.expires_at_unix_seconds, real + CREDENTIAL_SECS);
+        // Nor does it stop a grant that is never stored.
+        let narrow = player.issue_with(Permission::Read, AccessList::for_local_wave([1; 16]));
+        let narrow = player.redeem(&narrow, 1).unwrap();
+        assert_eq!(narrow.expires_at_unix_seconds, real + CREDENTIAL_SECS);
+        let first = first.get_or_insert(receipt);
+        assert_eq!(player.accepts(&first.access_token), day < 30);
+        player.advance(DAY - AHEAD);
+        player.stop().unwrap();
+    }
+}
+
+#[test]
+fn a_pairing_after_a_correction_runs_for_less_than_thirty_days() {
+    let disk = Fake::default();
+    let (player, _, receipt) = pair_after_correction(&disk, START);
+    player.advance(CREDENTIAL_SECS - AHEAD - 1);
+    assert!(player.accepts(&receipt.access_token));
+    player.advance(1);
+    assert!(!player.accepts(&receipt.access_token));
+}
+
+#[test]
+fn a_pairing_after_a_correction_survives_a_restart_with_any_clock() {
+    let later = START + 29 * DAY;
+    for (wall, left, pairs) in [
+        (START, CREDENTIAL_SECS - AHEAD, true),
+        (START + AHEAD, CREDENTIAL_SECS - AHEAD, true),
+        (UNSET, CREDENTIAL_SECS - AHEAD, false),
+        // The same after 29 days switched off, which 1970 does not show.
+        (later, DAY, true),
+        (later + AHEAD, DAY - AHEAD, true),
+    ] {
+        let disk = Fake::default();
+        let (player, _, receipt) = pair_after_correction(&disk, START);
+        player.stop().unwrap();
+        let player = disk.start(wall).unwrap();
+        assert_eq!(player.clock_behind(), !pairs);
+        let grant = player.issue(Permission::Read);
+        assert_eq!(player.redeem(&grant, 1).is_ok(), pairs);
+        player.run(Duration::from_secs(left - 1));
+        assert!(player.accepts(&receipt.access_token));
+        player.run(Duration::from_secs(1));
+        assert!(!player.accepts(&receipt.access_token));
+    }
+}
+
+#[test]
+fn the_receipt_shows_the_stored_expiry_and_a_client_accepts_it() {
+    let disk = Fake::default();
+    let (player, grant, receipt) = pair_after_correction(&disk, START);
+    let expiry = receipt.expires_at_unix_seconds;
+    assert_eq!(disk.0.lock().unwrap().records[0].expires_at, expiry);
+    let replay = player.redeem(&grant, 1).unwrap();
+    assert_eq!(replay.expires_at_unix_seconds, expiry);
+    // The check of the Home Assistant client, by the corrected clock and by
+    // one that agrees with the engine's own time.
+    for client in [START, START + AHEAD] {
+        assert!(client < expiry && expiry <= MAX_WIRE_INTEGER);
     }
 }
 

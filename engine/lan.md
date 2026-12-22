@@ -8,7 +8,7 @@ Run exactly one `LanAuthority` for the process's local engine identity and bind 
 
 The OS CSPRNG produces a 256-bit grant and a separate 256-bit per-receipt derivation key. On the first redemption, the engine reserves capacity and prepares all fallible inputs before consuming the grant and creating one controller. HMAC-SHA-256 binds a versioned domain to the fixed-length tuple (grant, retry nonce, controller ID). The authority retains digests, not plaintext grants, nonces or bearer tokens. The same grant and nonce recover the same credential within the half-open window `[0, 60 s)` measured from first commit, even if the original grant's five-minute lifetime has expired. Recovery can succeed at 59.999 seconds but not at 60 seconds. Revocation, controller expiry or any permission/ACL replacement invalidates recovery; restoring an old ACL never re-enables it. The administration grant ID can revoke a controller with a lost response even after the receipt has expired. Without the store, a process restart discards all state, including bearer credentials, and fails closed without allowing a second redemption of an old grant.
 
-The engine supplies system and monotonic clocks, not client timestamps. The Unix expiry uses whole seconds and is at most 30 days ahead at first commit; a monotonic deadline independently bounds use. A rollback below the Unix high-water mark blocks new credentials until the clock catches up and cannot restore old ones. Sample clocks after acquiring the lock. Invalid clock samples fail closed as `Unavailable` (HTTP `503` with `Retry-After` for a network operation), not `401`. Drive `maintain` periodically off the render path so an idle authority also retires expired recovery keys; each key lives in a separate zeroizing allocation so vector compaction does not copy it. Serialization and logging must still treat request and response buffers as secrets; best-effort zeroing is not a guarantee against crash dumps or compiler/library intermediates.
+The engine supplies system and monotonic clocks, not client timestamps. The Unix expiry uses whole seconds and is 30 days after the wall clock at first commit; a monotonic deadline independently bounds use. A rollback below the Unix high-water mark cannot restore old credentials. In a memory-only authority it also blocks new ones until the clock catches up. An authority with a store instead shortens new ones by the gap, and refuses them only if it is over 23 days: see [Time while the clock is wrong](#time-while-the-clock-is-wrong). Sample clocks after acquiring the lock. Invalid clock samples fail closed as `Unavailable` (HTTP `503` with `Retry-After` for a network operation), not `401`. Drive `maintain` periodically off the render path so an idle authority also retires expired recovery keys; each key lives in a separate zeroizing allocation so vector compaction does not copy it. Serialization and logging must still treat request and response buffers as secrets; best-effort zeroing is not a guarantee against crash dumps or compiler/library intermediates.
 
 ## Scope and integration
 
@@ -35,15 +35,18 @@ To reset, drop the running store and its authority, correct the clock, then call
 
 ### Time while the clock is wrong
 
-With a store, time never goes back, and is never more than the highest accepted wall reading plus the running time since that reading. A start counts from the higher of the stored time and the clock. So a pairing's remaining life shrinks while the player runs, even if the clock is behind. Memory-only authorities do not do this.
+With a store, time never goes back, and is the largest value, over all accepted wall readings, of the reading plus the running time since that reading. A start counts from the higher of the stored time and the clock. So a pairing's remaining life shrinks while the player runs, even if the clock is behind. Memory-only authorities do not do this.
 
-If the clock is over an hour behind that time, new pairings are refused as `pairing_clock_behind`, and `PairingStore::clock_behind` says so beforehand. The time is saved with every save, at least daily, and hourly while the clock is that far behind and a controller is stored. Call `maintain` about once a minute, and `stop` last in a clean shutdown.
+A new pairing expires 30 days after the wall clock at that moment, in the store and on the wire, so a client whose clock is right accepts it. The authority's own time ends it at that expiry too. If the clock is behind that time, the pairing lives shorter by the gap. New pairings are refused as `pairing_clock_behind` only if less than 7 days would remain, which is a gap of over 23 days. `PairingStore::clock_behind` says so beforehand. Correct the clock. If it is right, reset.
+
+The time is saved with every save, at least daily, and hourly while the clock is over an hour behind and a controller is stored. Call `maintain` about once a minute, and `stop` last in a clean shutdown.
 
 What remains:
 
-- A machine that boots in 1970 each time refuses new pairings after every restart once a real time is stored. A reset helps only until a real time is stored again. Existing pairings expire by running time only.
+- A machine that boots in 1970 each time refuses new pairings whenever the stored time is over 23 days ahead of its clock. That time may be a real one, or just the running time added up. Existing pairings expire by running time only. Such a machine needs a correct clock, not a reset: after a reset it would pair again, but clients refuse an expiry that is long past for them, and the pairings expire once the clock is corrected.
+- A pairing made while the clock was ahead, before its correction, has an expiry that is too late by that error. It still runs for at most 30 days, but time spent off can stretch it to 30 days plus the error.
 - Time spent off or suspended does not count while the clock is wrong.
-- A power cut loses up to about an hour of running time if the clock is over an hour behind, and up to about a day otherwise. The latter includes systems that restore a recently saved clock at boot, because that clock looks correct. Failed saves lose more.
+- A power cut loses up to about an hour of running time if the clock is over an hour behind, and up to about a day otherwise. The latter includes systems that restore a recently saved clock at boot, because that clock looks correct. Failed saves lose more. Running time that is cut off before a save never counts, and this can repeat without limit. So a token can stay valid for as long as someone keeps the clock wrong and cuts the power early. Revoking it is the remedy.
 - If a controller expires while the player is off, or after the last save before a power cut, and the clock is then set back, it returns to whoever holds its token. It has at most the life left at the last saved time. Nothing on disk shows that more time passed.
 - A clock that jumps far ahead while the player runs expires pairings. If that time is saved, correcting the clock does not undo it.
 
@@ -57,6 +60,8 @@ Lock order: the store lock, then the authority lock. Each snapshot is taken with
 - Keep capacity for revocations apart from redemptions. Otherwise redemptions that wait for a slow disk can keep a revocation from starting.
 - The callback of a revocation runs with the authority locked. Close the sockets of revoked controllers there. Do not lock the authority, call the store, wait or panic.
 - Answer `NotSaved`, `ClockBehind` and `Unavailable` with `503`, never `401`. Otherwise a client gives up a valid grant or credential.
+- Answer `Capacity` like a rate limit, with `429` and `Retry-After`. If all 32 stored places are taken, only an expiry or a revocation helps.
+- `stop` can wait forever, for a disk that hangs or for redemptions that wait before it. Stop new work first, and limit how long the shutdown waits for it. `clock_behind` never waits for the disk.
 - After a revocation was saved, open the directory path again and check it with `is_directory` before reporting it as saved.
 
 ### Failures and crashes
