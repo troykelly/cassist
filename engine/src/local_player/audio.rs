@@ -25,13 +25,16 @@ pub(super) struct Config {
     pub(super) ffmpeg: PathBuf,
     pub(super) aplay: PathBuf,
     pub(super) device: String,
-    /// Set with network control: `ffmpeg` then runs with limits. See `confine`.
-    pub(super) confined: Option<Confined>,
+    pub(super) helpers: Helpers,
 }
 
-pub(super) struct Confined {
-    /// Every helper inherits it, `aplay` too. `None` only if the state folder
-    /// could not be locked, and network control is off.
+/// How helper programs run. By default as without network control.
+#[derive(Default)]
+pub(super) struct Helpers {
+    /// `ffmpeg` runs with limits. See `confine`.
+    pub(super) confined: bool,
+    /// Every helper inherits it while this exists, with or without limits. Always
+    /// there while network control is on.
     pub(super) lifeline: Option<OwnedFd>,
 }
 

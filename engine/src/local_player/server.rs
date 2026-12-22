@@ -266,7 +266,7 @@ impl Shared {
             ffmpeg: "/nonexistent".into(),
             aplay: "/nonexistent".into(),
             device: "none".into(),
-            confined: None,
+            helpers: Default::default(),
         };
         let player = Player::start(config, opener(&library)).unwrap();
         Self::new(library, player, current_user().unwrap(), None)
@@ -325,7 +325,13 @@ async fn serve(
     // Without network control, a passed listener is closed right here.
     let lan = options.lan.map(|options| Lan::new(options, passed, user));
     if let Some(lan) = &lan {
-        options.audio.confined = lan.claim(options.audio.ffmpeg.clone()).await;
+        options.audio.helpers = tokio::select! {
+            helpers = lan.claim(&options.audio) => helpers,
+            // No helper runs yet. The next start closes what may still be open.
+            _ = terminate.recv() => return Ok(()),
+            _ = interrupt.recv() => return Ok(()),
+            _ = hangup.recv() => return Ok(()),
+        };
     }
     let library = Arc::new(library);
     let opener = opener(&library);

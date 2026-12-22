@@ -426,7 +426,9 @@ fn completes_a_folder_that_lacks_bits_of_its_owner() {
 fn a_closed_state_directory_works_only_from_inside() {
     let state = Synthetic::new();
     let user = current_user().unwrap();
-    let open = |begin: bool| Folder::open(&state.path(""), user, Access::Closed, || begin);
+    let open = |begin: bool| {
+        Folder::open(&state.path(""), user, Access::Closed, || begin).and_then(Folder::settle)
+    };
     let mode = || fs::metadata(state.path("")).unwrap().mode() & 0o7777;
     // Too late, so nothing is touched.
     assert_eq!(open(false).map(drop).unwrap_err(), Error::InUse);
@@ -480,7 +482,10 @@ fn a_closed_state_directory_works_only_from_inside() {
 fn a_program_inside_the_folder_is_noticed() {
     let state = Synthetic::seeded();
     let user = current_user().unwrap();
-    let open = || Folder::open(&state.path(""), user, Access::Closed, || true).map(drop);
+    let open = || {
+        let folder = Folder::open(&state.path(""), user, Access::Closed, || true);
+        folder.and_then(Folder::settle).map(drop)
+    };
     let inside = |inside: &mut std::process::Command| {
         state.mode("", 0o700);
         let mut inside = inside.arg("60").spawn().unwrap();
@@ -495,6 +500,29 @@ fn a_program_inside_the_folder_is_noticed() {
     state.mode("", 0o700);
     let key = key.or_else(|_| File::open(state.path("identity/key.der")));
     inside(sleep().stdin(key.unwrap()));
+    // One thread of a program.
+    let place = r#"
+import ctypes, os, sys, threading, time
+def enter():
+    ctypes.CDLL(None).unshare(0x200)
+    os.chdir(sys.argv[1])
+    print(flush=True)
+    time.sleep(60)
+threading.Thread(target=enter, daemon=True).start()
+time.sleep(60)
+"#;
+    state.mode("", 0o700);
+    let mut thread = std::process::Command::new("/usr/bin/python3")
+        .args(["-ISB", "-c", place])
+        .arg(state.path("pairings"))
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = [0];
+    std::io::Read::read_exact(thread.stdout.as_mut().unwrap(), &mut ready).unwrap();
+    assert_eq!(open().unwrap_err(), Error::Entered);
+    thread.kill().unwrap();
+    thread.wait().unwrap();
     // In the folder itself, it gets no further.
     state.mode("", 0o700);
     let mut outside = sleep()
@@ -522,6 +550,35 @@ fn an_empty_copy_of_a_closed_folder_gets_no_new_key() {
         state.mode("", 0o400);
     }
     state.mode("", 0o700); // Or it could not be removed.
+}
+
+/// A run that cannot use the folder has helpers all the same.
+#[test]
+fn a_folder_that_is_not_used_is_shut_and_locked() {
+    let state = Synthetic::seeded();
+    let user = current_user().unwrap();
+    let path = state.path("");
+    let mode = || fs::metadata(&path).unwrap().mode() & 0o7777;
+    assert_eq!(mode(), 0o700);
+    let lifeline = keep_shut(&path, user).unwrap();
+    assert_eq!(mode(), 0o400);
+    let open = || Folder::open(&path, user, Access::Closed, || true);
+    assert_eq!(open().map(drop).unwrap_err(), Error::InUse);
+    assert!(keep_shut(&path, user).is_none());
+    drop(lifeline);
+    let folder = open().and_then(Folder::settle).unwrap();
+    assert!(folder.is_untouched());
+    // Open for a moment, and closed again before anybody looked.
+    state.mode("", 0o700);
+    state.mode("", 0o400);
+    assert!(!folder.is_untouched());
+    state.mode("", 0o700); // Or it could not be removed.
+
+    // A new one is not shut, or it would look like an empty copy.
+    let state = Synthetic::new();
+    assert!(keep_shut(&state.path(""), user).is_some());
+    let mode = fs::metadata(state.path("")).unwrap().mode() & 0o7777;
+    assert_eq!(mode, 0o700);
 }
 
 /// Otherwise the next start would miss a key that never was.
@@ -620,11 +677,10 @@ const REPLACE: [Step; 7] = [
 
 #[test]
 fn everything_is_durable_before_it_is_used() {
-    let folder = [Step::MakeFolder, Step::SyncState];
+    let folders = [Step::MakeFolder, Step::MakeFolder, Step::SyncState];
     let none = [Step::OpenFile];
     let expected = [
-        &folder[..],
-        &folder,
+        &folders[..],
         &[Step::StatTemporary],
         // Neither a key nor a certificate.
         &none,
@@ -643,7 +699,7 @@ fn what_an_earlier_player_left_is_durable_before_it_is_used() {
     state.start(NOW).unwrap();
     let file = [Step::OpenFile, Step::ReadFile, Step::ReadFile];
     let expected = [
-        &[Step::SyncState, Step::SyncState, Step::StatTemporary][..],
+        &[Step::SyncState, Step::StatTemporary][..],
         &file,
         &[Step::SyncDirectory],
         &file,

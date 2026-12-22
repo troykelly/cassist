@@ -278,12 +278,11 @@ impl Decoder {
         format: Format,
         position_ms: u64,
     ) -> Result<Self, Error> {
-        let prepared = match &config.confined {
-            None => decoder_command(&config.ffmpeg, file, format, position_ms),
-            Some(confined) => {
-                let lifeline = confined.lifeline.as_ref().map(AsRawFd::as_raw_fd);
-                confined_decoder_command(&config.ffmpeg, lifeline, file, format, position_ms)
-            }
+        let prepared = if config.helpers.confined {
+            let lifeline = config.helpers.lifeline.as_ref().map(AsRawFd::as_raw_fd);
+            confined_decoder_command(&config.ffmpeg, lifeline, file, format, position_ms)
+        } else {
+            decoder_command(&config.ffmpeg, file, format, position_ms)
         };
         let mut child = prepared
             .and_then(|mut command| command.spawn())

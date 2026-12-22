@@ -699,13 +699,24 @@ To check, run: cassist-engine player status",
         ),
         "lan_helpers_not_protected" => (
             "\
-The player could not limit what ffmpeg may do. Without that, a damaged music
-file could reach the player's key.",
+The player could not limit what ffmpeg may do. Music plays, but until the next
+start, a damaged music file could reach a key that is already in the player's
+state folder.",
             Restart(
                 "\
-Check that music plays. If it does, this system or its ffmpeg cannot run with
-these limits. Install the ffmpeg package of your distribution, if you use
-another one.",
+Play only files that you trust for now. Then install the ffmpeg package of
+your distribution, if you use another one.",
+            ),
+        ),
+        "lan_sound_not_direct" => (
+            "\
+The player uses a sound server, or a device that can lead to one. Network
+control works only with a sound card that the player uses directly.",
+            Restart(
+                "\
+To see the cards, run: aplay -L
+Give the player a name from there that begins with plughw: as its device. Other
+programs cannot use that card at the same time.",
             ),
         ),
         "lan_unavailable" => ("The cause is not known.", Check),
@@ -746,8 +757,8 @@ The systemd socket needs exactly one ListenStream= with an address and a port.",
             "The player's state folder was not ready when the player started.",
             Restart(
                 "\
-Stop any other player that uses it. If there is none, check the disk with that
-folder.",
+Stop any other player that uses it, and any ffmpeg or aplay that is left over
+from an earlier one. If there is none, check the disk with that folder.",
             ),
         ),
         "state_directory_entered" => (
@@ -755,7 +766,7 @@ folder.",
             Restart("Close it. It can be a terminal or a file manager that shows that folder."),
         ),
         "state_directory_opened" => (
-            "The player's state folder was opened while the player was running.",
+            "The player's state folder was opened or used by another program meanwhile.",
             Restart("Change nothing there while it runs. It closes the folder itself."),
         ),
         "state_directory_not_closed" => (
@@ -838,7 +849,7 @@ mod tests {
     use super::*;
 
     /// All that can stop the network part.
-    const REASONS: [&str; 46] = [
+    const REASONS: [&str; 47] = [
         "lan_address_missing",
         "lan_port_in_use",
         "lan_listener_failed",
@@ -849,6 +860,7 @@ mod tests {
         "lan_service_ended",
         "lan_process_not_protected",
         "lan_helpers_not_protected",
+        "lan_sound_not_direct",
         "lan_unavailable",
         "lan_listener_not_passed",
         "lan_listener_invalid",

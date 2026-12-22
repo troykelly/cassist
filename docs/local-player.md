@@ -251,12 +251,24 @@ such as a terminal, is inside the folder. `status` says which it is. A version o
 player from before this change refuses a closed folder with `identity_unsafe_directory`:
 run `chmod 700` before you go back to it.
 
+If the disk hangs in the very moment in which the player has the folder open at its start,
+the music waits until it answers. This protects the key. In all other cases, a problem
+with the folder does not hold up the music for more than some seconds.
+
 With network control on, `ffmpeg` runs with limits: it can read files and decode, but not
 write, use the network, start programs, or reach the player. If this system or its
 `ffmpeg` cannot run like that, network control stays off and says
 `lan_helpers_not_protected`. The music then plays without limits, and so it does whenever
 the player starts without `--state`. A damaged music file could then reach a key that is
 already there. `aplay` has no such limits yet.
+
+Network control works only if the player uses a sound card directly, with a `--device`
+that begins with `plughw:`. With PulseAudio, PipeWire or `default` it stays off and says
+`lan_sound_not_direct`, because a sound server can start programs without these limits.
+
+These limits do not keep `ffmpeg` from reading your other files. If you start the player
+by hand, that includes the terminal in which `pair` shows a code. What it reads can only
+leave as sound.
 
 An older version of the player, for example after a rollback, accepts the pairings only
 at the address that was saved last. At any other one, its network control does not

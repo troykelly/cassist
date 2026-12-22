@@ -124,6 +124,15 @@ impl Home {
     }
 }
 
+fn audio(device: &str) -> audio::Config {
+    audio::Config {
+        ffmpeg: "/nonexistent".into(),
+        aplay: "/nonexistent".into(),
+        device: device.into(),
+        helpers: Helpers::default(),
+    }
+}
+
 fn block_on<T>(work: impl Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -675,8 +684,8 @@ fn a_claimed_state_folder_stays_closed_while_the_service_runs() {
     let mode = || fs::metadata(&home.scratch.0).unwrap().permissions().mode() & 0o7777;
     block_on(async {
         let lan = home.lan(home.passed(), QUICK);
-        let confined = lan.claim("ffmpeg".into()).await.unwrap();
-        assert!(confined.lifeline.is_some());
+        let helpers = lan.claim(&audio("plughw:0")).await;
+        assert!(helpers.confined && helpers.lifeline.is_some());
         assert_eq!(mode(), 0o400);
         with_running(&lan, async {
             until_running(&lan).await;
@@ -698,8 +707,8 @@ fn a_claimed_state_folder_stays_closed_while_the_service_runs() {
         // Another one has to wait, and then gives up without opening it.
         let second = home.lan(home.passed(), QUICK);
         let held = lan.claimed.get().unwrap().clone().unwrap();
-        let limited = second.claim("ffmpeg".into()).await.unwrap();
-        assert!(limited.lifeline.is_none());
+        let limited = second.claim(&audio("plughw:0")).await;
+        assert!(limited.confined && limited.lifeline.is_none());
         assert_eq!(
             second.claimed.get().unwrap().as_ref().err(),
             Some(&STATE_NOT_READY)
@@ -715,14 +724,39 @@ fn a_claimed_state_folder_stays_closed_while_the_service_runs() {
         let log = Log::start(home.said.clone());
         let state = home.scratch.0.clone();
         let third = Lan::with(home.passed(), state, home.owner, QUICK, system, log);
-        assert!(third.claim("ffmpeg".into()).await.is_none());
+        let unlimited = third.claim(&audio("plughw:0")).await;
+        assert!(!unlimited.confined && unlimited.lifeline.is_none());
         let failed = third.claimed.get().unwrap().as_ref().err();
         assert_eq!(failed, Some(&HELPERS_NOT_PROTECTED));
         // The lock lasts as long as a helper holds the lifeline.
         drop((lan, second));
         let folder = || unclaimed(&home.scratch.0, home.owner).map(drop);
         assert_eq!(folder(), Err(IDENTITY_IN_USE));
-        drop(confined);
+        drop(helpers);
+
+        // Now it is free, and each of these keeps it shut and locked for its helpers.
+        for (can_confine, device, category) in [
+            (
+                (|_| false) as fn(&Path) -> bool,
+                "plughw:0",
+                HELPERS_NOT_PROTECTED,
+            ),
+            (|_| true, "default", SOUND_NOT_DIRECT),
+        ] {
+            let system = System {
+                can_confine,
+                ..FREE
+            };
+            let log = Log::start(home.said.clone());
+            let state = home.scratch.0.clone();
+            let lan = Lan::with(home.passed(), state, home.owner, QUICK, system, log);
+            let helpers = lan.claim(&audio(device)).await;
+            assert!(helpers.lifeline.is_some());
+            assert_eq!(helpers.confined, category == SOUND_NOT_DIRECT);
+            assert_eq!(lan.claimed.get().unwrap().as_ref().err(), Some(&category));
+            assert_eq!(folder(), Err(IDENTITY_IN_USE));
+            assert_eq!(mode(), 0o400);
+        }
         assert_eq!(folder(), Ok(()));
     });
     fs::set_permissions(&home.scratch.0, Permissions::from_mode(0o700)).unwrap();

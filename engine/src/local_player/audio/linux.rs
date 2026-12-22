@@ -1369,7 +1369,7 @@ impl Owner {
                                 }
                                 // The launcher could not start it with its limits.
                                 Ok(Some(status))
-                                    if self.config.confined.is_some()
+                                    if self.config.helpers.confined
                                         && confine::did_not_start(status) =>
                                 {
                                     return Err(Error::DecoderUnavailable);

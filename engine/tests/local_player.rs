@@ -36,7 +36,7 @@ use std::{
 mod network;
 
 const LIMIT: Duration = Duration::from_secs(20);
-const DEVICE: &str = "stub-device";
+const DEVICE: &str = "plughw:stub";
 /// 100 minutes at 48 kHz: ten minutes even at the stub output's speed.
 const LONG: &str = "288000000";
 
@@ -1084,7 +1084,9 @@ fn a_decoder_that_cannot_be_limited_keeps_network_control_off() {
     });
     fixture.play_long_track();
     assert_eq!(fixture.lines("ffmpeg.log").len(), 1);
-    assert_eq!(fs::metadata(&state).unwrap().mode() & 0o7777, 0o700);
+    // Shut for the helpers all the same.
+    assert_eq!(fs::metadata(&state).unwrap().mode() & 0o7777, 0o400);
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(!state.join("identity/key.der").exists());
 }
 

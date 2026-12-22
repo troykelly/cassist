@@ -7,7 +7,7 @@
 //! log. The service can end and start again while the player runs.
 
 use super::{
-    audio::{can_decode_confined, Confined},
+    audio::{self, can_decode_confined, Helpers},
     identity::{self, Access, Folder},
     protocol::{LanAnswer, LanReport, PairCode, PairingEntry, RemovalSave, Response},
     server::thread_builder,
@@ -52,6 +52,7 @@ const LISTENER_FAILED: &str = "lan_listener_failed";
 const ADDRESS_CHANGED: &str = "address_changed";
 const NOT_PROTECTED: &str = "lan_process_not_protected";
 const HELPERS_NOT_PROTECTED: &str = "lan_helpers_not_protected";
+const SOUND_NOT_DIRECT: &str = "lan_sound_not_direct";
 const SERVICE_ENDED: &str = "lan_service_ended";
 const STORAGE_SLOW: &str = "lan_storage_slow";
 /// The system had no thread to spare, which can pass within moments.
@@ -362,64 +363,94 @@ impl Lan {
     /// Opens the state folder and closes it behind itself. Call this once, before
     /// any helper program can run: one that was taken over could use that moment.
     /// So a failure lasts until the player is started again. Holds up the music
-    /// for some seconds at most, and only if something is wrong.
+    /// only if something is wrong: for some seconds, or for as long as the disk
+    /// hangs while the folder is open.
     ///
-    /// Returns how `ffmpeg` has to run from now on. It has limits also if the
-    /// folder cannot be used now, because there can be a key in it. `None` means
-    /// that this is not possible here.
-    pub(super) async fn claim(&self, ffmpeg: PathBuf) -> Option<Confined> {
+    /// Returns how the helpers have to run from now on. `ffmpeg` gets limits also
+    /// if the folder cannot be used now, because there can be a key in it. Only if
+    /// this is not possible here, it runs without them.
+    pub(super) async fn claim(&self, audio: &audio::Config) -> Helpers {
         const WAITING: u8 = 0;
         const OPENING: u8 = 1;
         const TOO_LATE: u8 = 2;
+        const SHUT: u8 = 3;
         let step = Arc::new(AtomicU8::new(WAITING));
         let turn = |step: &AtomicU8, to| {
             let turned = step.compare_exchange(WAITING, to, Ordering::SeqCst, Ordering::SeqCst);
             turned.is_ok()
         };
         let (state, owner, system) = (self.state.clone(), self.owner, self.system);
+        let (ffmpeg, direct) = (audio.ffmpeg.clone(), is_direct(&audio.device));
         let own = Arc::clone(&step);
         let limited = Arc::new(AtomicBool::new(false));
         let can_limit = Arc::clone(&limited);
-        let mut claimed = pin!(on_a_thread(move || {
+        let claim = move || {
             // First, because a helper could keep a way into this process.
             (system.protect)().map_err(|_| NOT_PROTECTED)?;
             if !(system.can_confine)(&ffmpeg) {
                 return Err(HELPERS_NOT_PROTECTED);
             }
             can_limit.store(true, Ordering::SeqCst);
+            if !direct {
+                return Err(SOUND_NOT_DIRECT);
+            }
+            let locked = Instant::now() + CLAIM_LIMIT;
             loop {
                 let begin = || turn(&own, OPENING);
                 match Folder::open(&state, owner, Access::Closed, begin) {
                     // An earlier player, or one of its helpers, is still ending.
-                    Err(identity::Error::InUse) if own.load(Ordering::SeqCst) == WAITING => {
+                    Err(identity::Error::InUse)
+                        if own.load(Ordering::SeqCst) == WAITING && Instant::now() < locked =>
+                    {
                         std::thread::sleep(CLAIM_PAUSE);
                     }
                     Err(identity::Error::InUse) => return Err(STATE_NOT_READY),
-                    Ok(folder) => return Ok(Arc::new(folder)),
+                    Ok(folder) => {
+                        own.store(SHUT, Ordering::SeqCst);
+                        let settled = folder.settle().map(Arc::new);
+                        return settled.map_err(identity::Error::category);
+                    }
                     Err(error) => return Err(error.category()),
                 }
+            }
+        };
+        let path = self.state.clone();
+        let mut claimed = pin!(on_a_thread(move || {
+            let result = claim();
+            let lifeline = match &result {
+                Ok(folder) => folder.lifeline().ok(),
+                Err(_) => identity::keep_shut(&path, owner),
+            };
+            match (result, lifeline) {
+                // No helper may run without one then.
+                (Ok(_), None) => (Err(STATE_NOT_READY), None),
+                other => other,
             }
         }));
         let mut result = timeout(CLAIM_LIMIT + CHECK_LIMIT, &mut claimed).await;
         if result.is_err() {
-            // It ends at its next look, unless it has begun or the disk hangs.
+            // It ends at its next look, unless it has begun.
             turn(&step, TOO_LATE);
-            result = timeout(CLAIM_LIMIT, &mut claimed).await;
+            // No helper may run while the folder is open, so the music waits here
+            // if the disk hangs at that very moment.
+            while result.is_err() && step.load(Ordering::SeqCst) == OPENING {
+                result = timeout(CLAIM_PAUSE, &mut claimed).await;
+            }
+            if result.is_err() {
+                result = timeout(CLAIM_LIMIT, &mut claimed).await;
+            }
         }
-        let result = match result {
-            Ok(Ok(result)) => result,
-            Ok(Err(NoAnswer::Panicked)) => Err(UNAVAILABLE),
+        let (result, lifeline) = match result {
+            Ok(Ok(claimed)) => claimed,
+            Ok(Err(NoAnswer::Panicked)) => (Err(UNAVAILABLE), None),
             // Also without a thread to spare. There is no second attempt.
-            Ok(Err(NoAnswer::NotStarted)) | Err(_) => Err(STATE_NOT_READY),
-        };
-        let lifeline = result.as_ref().ok().map(|folder| folder.lifeline());
-        let (result, lifeline) = match lifeline.transpose() {
-            Ok(lifeline) => (result, lifeline),
-            Err(error) => (Err(error.category()), None),
+            Ok(Err(NoAnswer::NotStarted)) | Err(_) => (Err(STATE_NOT_READY), None),
         };
         let _ = self.claimed.set(result);
-        let limited = limited.load(Ordering::SeqCst);
-        limited.then_some(Confined { lifeline })
+        Helpers {
+            confined: limited.load(Ordering::SeqCst),
+            lifeline,
+        }
     }
 
     /// Keeps the service running. Never returns: abort it, and then call `stop`.
@@ -562,8 +593,15 @@ impl Lan {
         let Some(Ok(folder)) = self.claimed.get() else {
             return std::future::pending().await;
         };
-        while folder.has_closed_mode() == Ok(true) {
+        while folder.is_untouched() {
             sleep(self.timing.look_again).await;
+            // Somebody may have come in who could not be seen before. If that
+            // cannot be told now, it was told at the start.
+            let folder = Arc::clone(folder);
+            let entered = on_a_thread(move || folder.is_entered()).await;
+            if matches!(entered, Ok(Ok(true))) {
+                return;
+            }
         }
     }
 
@@ -882,6 +920,13 @@ fn health_names(health: &PairingHealth, paired: usize, stuck: bool) -> Vec<Strin
     .collect()
 }
 
+/// Whether `aplay` talks to the sound card itself. A sound server can load modules
+/// for its clients, which run without any limits. What `default` means depends on
+/// the system, so it does not count.
+fn is_direct(device: &str) -> bool {
+    device.starts_with("plughw:")
+}
+
 /// The player always claims the state folder first.
 #[cfg(not(test))]
 fn unclaimed(_: &Path, _: u32) -> Result<Arc<Folder>, &'static str> {
@@ -891,7 +936,7 @@ fn unclaimed(_: &Path, _: u32) -> Result<Arc<Folder>, &'static str> {
 /// Most tests look inside, and start the service without a player around it.
 #[cfg(test)]
 fn unclaimed(state: &Path, owner: u32) -> Result<Arc<Folder>, &'static str> {
-    let folder = Folder::open(state, owner, Access::Open, || true);
+    let folder = Folder::open(state, owner, Access::Open, || true).and_then(Folder::settle);
     folder.map(Arc::new).map_err(identity::Error::category)
 }
 
