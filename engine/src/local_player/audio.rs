@@ -13,7 +13,9 @@ mod process;
 #[cfg(test)]
 mod tests;
 
-/// Absolute tool paths and the ALSA device name passed to `aplay -D`.
+/// Absolute tool paths and the ALSA device name passed to `aplay -D`. Raw
+/// `hw:` devices are refused: on one without 48 kHz, `aplay` only warns and
+/// plays at the wrong speed. `plughw:` converts, and only when needed.
 pub(super) struct Config {
     pub(super) ffmpeg: PathBuf,
     pub(super) aplay: PathBuf,
@@ -31,7 +33,9 @@ pub(super) enum Format {
     Wav,
 }
 
-/// An open regular file. `label` is only ever returned through [`Status`].
+/// The caller guarantees that `file` is an open, readable regular file. It is
+/// not checked here, because asking dead network storage may never return.
+/// `label` is only ever returned through [`Status`].
 pub(super) struct Track {
     pub(super) file: File,
     pub(super) format: Format,
@@ -60,8 +64,8 @@ pub(super) enum Error {
     Unavailable,
     Busy,
     NotActive,
-    InvalidTrack,
     InvalidPosition,
+    UnsupportedDevice,
     DecoderUnavailable,
     DecoderFailed,
     OutputUnavailable,
@@ -75,8 +79,8 @@ impl Error {
             Self::Unavailable => "player_unavailable",
             Self::Busy => "player_busy",
             Self::NotActive => "not_active",
-            Self::InvalidTrack => "invalid_track",
             Self::InvalidPosition => "invalid_position",
+            Self::UnsupportedDevice => "unsupported_device",
             Self::DecoderUnavailable => "decoder_unavailable",
             Self::DecoderFailed => "decoder_failed",
             Self::OutputUnavailable => "output_unavailable",

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The decoder and output child processes and their nonblocking pipes.
 //!
-//! Neither child can outlive the engine for long, even after SIGKILL: every
-//! parent pipe end is close-on-exec, so engine death gives `aplay` end of input
-//! and gives `ffmpeg` a broken output pipe. PR_SET_PDEATHSIG would need unsafe
-//! code between fork and exec, and is tied to the spawning thread.
+//! If the engine is killed, its close-on-exec pipe ends close: `aplay` reaches
+//! end of input, and `ffmpeg` fails at its next write. This does not reach a
+//! child that no longer uses its pipe. A decoder spinning without output ends
+//! at its processor time limit; a decoder hung in a read, or `aplay` stuck in a
+//! driver, can remain. PR_SET_PDEATHSIG would need unsafe code between fork and
+//! exec, and is tied to the spawning thread.
 
 use std::{
     ffi::OsStr,
@@ -19,10 +21,12 @@ use std::{
 };
 
 use nix::{
+    errno::Errno,
     fcntl::{fcntl, FcntlArg, OFlag},
     sys::{
         epoll::{Epoll, EpollEvent, EpollFlags},
         signal::{killpg, Signal},
+        wait::{waitid, Id, WaitPidFlag},
     },
     unistd::Pid,
 };
@@ -32,6 +36,8 @@ use super::{Config, Error, Format};
 pub(super) const OUTPUT_TOKEN: u64 = 1;
 pub(super) const DECODER_TOKEN: u64 = 2;
 
+/// Per allocation. The index of a 40 hour M4B needs more than 256 MiB.
+const MAX_ALLOCATION: &str = "536870912";
 const REAP_LIMIT: Duration = Duration::from_secs(1);
 /// 85 ms of S16 stereo at 48 kHz, so pause and seek are heard promptly.
 const OUTPUT_PIPE_BYTES: i32 = 16 * 1024;
@@ -45,11 +51,13 @@ impl Process {
         let Some(child) = self.0.as_mut() else {
             return Err(io::ErrorKind::NotFound.into());
         };
-        let status = child.try_wait()?;
-        if status.is_some() {
+        let status = child.try_wait();
+        // On an error it is no longer our child, and its identity may already
+        // belong to another process. Never signal it again.
+        if !matches!(status, Ok(None)) {
             self.0 = None;
         }
-        Ok(status)
+        status
     }
 }
 
@@ -58,10 +66,17 @@ impl Drop for Process {
         let Some(mut child) = self.0.take() else {
             return;
         };
-        // The unreaped leader still reserves this process group identity.
-        if let Ok(id) = i32::try_from(child.id()) {
-            let _ = killpg(Pid::from_raw(id), Signal::SIGKILL);
+        let Ok(id) = i32::try_from(child.id()) else {
+            return;
+        };
+        let id = Pid::from_raw(id);
+        // A child running or not yet reaped reserves its process group. If it
+        // was reaped elsewhere (ignored SIGCHLD does that) signal nothing.
+        let peek = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+        if waitid(Id::Pid(id), peek) == Err(Errno::ECHILD) {
+            return;
         }
+        let _ = killpg(id, Signal::SIGKILL);
         let _ = child.kill();
         let deadline = Instant::now() + REAP_LIMIT;
         while Instant::now() < deadline {
@@ -98,41 +113,55 @@ fn command(program: &Path) -> Command {
 /// that opens the same inode again with its own offset, so input is seekable
 /// (an MP4 index is often at the end) and successive decoders share no cursor.
 /// It needs only the `file` protocol, present in every ffmpeg release; the
-/// newer `fd:` protocol is missing from the 4.x and 5.x releases still shipped
-/// by distributions, and would share the offset.
+/// newer `fd:` protocol is missing from older releases still shipped by
+/// distributions, and would share the offset.
+///
+/// Files are untrusted, so memory, processor time, threads, streams, probing
+/// and codecs are limited. Cover art is a video stream; it is not decoded.
+///
+/// Before the input, `-ss` seeks in the file. In a variable bit rate MP3 that
+/// lands far from the requested position, so for MP3 it comes after the input:
+/// `ffmpeg` then decodes from the start and discards.
 pub(super) fn decoder_command(
     ffmpeg: &Path,
     file: &File,
     format: Format,
     position_ms: u64,
 ) -> io::Result<Command> {
-    let demuxer = match format {
-        Format::Flac => "flac",
-        Format::Mp3 => "mp3",
-        Format::Mp4 => "mov",
-        Format::Aac => "aac",
-        Format::Wav => "wav",
+    let (demuxer, codecs) = match format {
+        Format::Flac => ("flac", "flac"),
+        Format::Mp3 => ("mp3", "mp3,mp3float"),
+        Format::Mp4 => ("mov", "aac,alac,mp3,mp3float"),
+        Format::Aac => ("aac", "aac"),
+        Format::Wav => (
+            "wav",
+            "pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le,pcm_alaw,pcm_mulaw",
+        ),
+    };
+    let seek = (position_ms > 0).then(|| {
+        let position = format!("{}.{:03}", position_ms / 1000, position_ms % 1000);
+        ["-ss".to_owned(), position]
+    });
+    let (input_seek, output_seek) = if format == Format::Mp3 {
+        (None, seek)
+    } else {
+        (seek, None)
     };
     let mut command = command(ffmpeg);
     command
         .stdin(Stdio::from(file.try_clone()?))
         .stdout(Stdio::piped())
         .args(["-nostdin", "-hide_banner", "-loglevel", "quiet"])
-        .args([
-            "-threads",
-            "1",
-            "-protocol_whitelist",
-            "file",
-            "-f",
-            demuxer,
-        ]);
-    if position_ms > 0 {
-        command
-            .arg("-ss")
-            .arg(format!("{}.{:03}", position_ms / 1000, position_ms % 1000));
-    }
-    command
-        .args(["-i", "file:/proc/self/fd/0", "-map", "0:a:0"])
+        .args(["-max_alloc", MAX_ALLOCATION, "-timelimit", "3600"])
+        .args(["-filter_threads", "1", "-threads", "1"])
+        .args(["-protocol_whitelist", "file", "-codec_whitelist", codecs])
+        .args(["-max_streams", "32", "-probesize", "5000000"])
+        .args(["-analyzeduration", "5000000", "-vn", "-sn", "-dn"])
+        .args(["-f", demuxer])
+        .args(input_seek.into_iter().flatten())
+        .args(["-i", "file:/proc/self/fd/0"])
+        .args(output_seek.into_iter().flatten())
+        .args(["-map", "0:a:0"])
         .args(["-ac", "2", "-ar", "48000", "-c:a", "pcm_f32le"])
         .args(["-f", "f32le", "pipe:1"]);
     Ok(command)
@@ -298,5 +327,27 @@ impl Drop for Output {
         if let Some(stdin) = &self.stdin {
             let _ = self.epoll.delete(stdin);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nix::sys::wait::waitpid;
+
+    /// What an ignored SIGCHLD causes: the child is gone before we wait.
+    fn reaped_elsewhere() -> Process {
+        let child = command(Path::new("/bin/true")).spawn().unwrap();
+        let id = Pid::from_raw(i32::try_from(child.id()).unwrap());
+        waitpid(id, None).unwrap();
+        Process(Some(child))
+    }
+
+    #[test]
+    fn a_child_reaped_elsewhere_is_an_error_and_is_forgotten() {
+        let mut process = reaped_elsewhere();
+        assert!(process.exit_status().is_err());
+        assert!(process.0.is_none());
+        drop(reaped_elsewhere());
     }
 }

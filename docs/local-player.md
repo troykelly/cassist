@@ -54,10 +54,35 @@ their count as `unsupported_names`.
 Pause sends silence and keeps the device open; stop releases it. Pause and seek
 take effect after audio already queued for the device. Once the last audio of a
 track has been rendered, pause no longer holds it and the track ends. Seeking past
-the end finishes the track. Seeking in raw ADTS files is approximate.
+the end finishes the track. Seeking in raw ADTS files is approximate. Seeking in
+MP3 decodes from the start to land on the right audio, so far seeks in very long
+files start after a silence.
+
+Raw `hw:` devices are refused with `unsupported_device`: they do not convert, and
+may play at the wrong speed. Use `default` or `plughw:`. Other names that bypass
+conversion, such as an alias for a raw device, cannot be detected.
 
 `player_busy` or `timed_out` means the outcome is unknown: check `status` before
 trying again.
+
+`library_busy` means four `list` or `play` requests are already waiting for
+storage. The other commands still work.
+
+## Failures
+
+- **Decoder stall:** If the decoder produces nothing for 15 seconds while audio is
+  needed, playback fails with `decoder_failed`. After a seek the limit is longer,
+  because some files must be decoded from the start. Until then the output is
+  silent.
+- **Damaged files:** A file with no decodable audio, or an MP4 whose index is
+  missing, fails. `ffmpeg` skips damaged parts and reports success for most
+  truncated FLAC, MP3, AAC, WAV and MP4 files, so these can end early and look
+  like a normal end.
+- **Killed engine:** If the engine is killed, closed pipes normally end both
+  programs. A decoder that hangs without writing, or an `aplay` stuck in the sound
+  driver, can survive. A decoder that spins is limited to one hour of CPU time.
+- **Unresponsive storage:** If a network or FUSE filesystem stops responding,
+  commands can return `player_busy` until it recovers.
 
 ## Access
 

@@ -46,9 +46,42 @@ const BLOCKS_PER_TURN: usize = 8;
 const COMMAND_LIMIT: Duration = Duration::from_secs(4);
 const DECODER_EXIT_LIMIT: Duration = Duration::from_secs(2);
 const DRAIN_LIMIT: Duration = Duration::from_secs(5);
-const OUTPUT_STALL_LIMIT: Duration = Duration::from_secs(10);
+/// Rendering may run ahead of its speed limit by this much, to fill buffers.
+const BURST: Duration = Duration::from_secs(1);
+/// A decoder may have to decode everything before a seek target first. It is
+/// expected to manage at least this multiple of real time.
+const SEEK_DECODE_SPEED: u32 = 20;
 /// Only while a child is known to be finishing, never while playing or idle.
 const EXIT_POLL: Duration = Duration::from_millis(5);
+
+/// Limits that tests shorten, or lengthen to rule out scheduling effects.
+#[derive(Clone, Copy)]
+pub(super) struct Timing {
+    /// Wait for a late decoder before inserting silence. Well below what the
+    /// output pipe and ALSA hold.
+    pub(super) grace: Duration,
+    /// The decoder delivers nothing although its audio is needed.
+    pub(super) decoder_stall: Duration,
+    /// The output accepts nothing.
+    pub(super) output_stall: Duration,
+    /// Multiple of real time. A sound card is slower; a device that does not
+    /// pace at all, such as `null`, must not keep the processor busy.
+    pub(super) speed: u32,
+}
+
+impl Timing {
+    pub(super) const NORMAL: Self = Self {
+        grace: Duration::from_millis(40),
+        decoder_stall: Duration::from_secs(15),
+        output_stall: Duration::from_secs(10),
+        speed: 2,
+    };
+
+    /// How long the first audio may take when starting at `position_ms`.
+    pub(super) fn first_audio(self, position_ms: u64) -> Duration {
+        self.decoder_stall + Duration::from_millis(position_ms) / SEEK_DECODE_SPEED
+    }
+}
 
 enum Request {
     Play(Track),
@@ -86,6 +119,13 @@ pub(in crate::local_player) struct Player {
 impl Player {
     /// Starts an idle owner. Tools are first looked for by `play`.
     pub(in crate::local_player) fn start(config: Config) -> Result<Self, Error> {
+        Self::start_with(config, Timing::NORMAL)
+    }
+
+    pub(super) fn start_with(config: Config, timing: Timing) -> Result<Self, Error> {
+        if config.device == "hw" || config.device.starts_with("hw:") {
+            return Err(Error::UnsupportedDevice);
+        }
         let epoll = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC).map_err(|_| Error::Unavailable)?;
         let wake = EventFd::from_flags(EfdFlags::EFD_CLOEXEC | EfdFlags::EFD_NONBLOCK)
             .map_err(|_| Error::Unavailable)?;
@@ -99,11 +139,14 @@ impl Player {
             frame: 0,
             error: None,
         }));
+        let now = Instant::now();
         let (commands, receiver) = mpsc::sync_channel(4);
         let (finish, finished) = mpsc::sync_channel::<()>(0);
         let owner = Owner {
             session: Session::new(limits(), 0).map_err(|_| Error::Internal)?,
             config,
+            timing,
+            paced: now.checked_sub(BURST).unwrap_or(now),
             epoll: Arc::new(epoll),
             wake: Arc::clone(&wake),
             commands: receiver,
@@ -264,9 +307,9 @@ impl Decoded {
     }
 
     fn take(&mut self, samples: &mut [f32]) {
-        let bytes = &self.bytes[self.start..self.end];
-        for (sample, raw) in samples.iter_mut().zip(bytes.chunks_exact(size_of::<f32>())) {
-            *sample = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let (raw, _) = self.bytes[self.start..self.end].as_chunks::<{ size_of::<f32>() }>();
+        for (sample, raw) in samples.iter_mut().zip(raw) {
+            *sample = f32::from_le_bytes(*raw);
         }
         self.start += size_of_val(samples);
     }
@@ -311,17 +354,23 @@ impl Block {
     }
 
     fn encode(&mut self, samples: usize) {
-        for (sample, raw) in self.rendered[..samples]
-            .iter()
-            .zip(self.bytes.chunks_exact_mut(size_of::<i16>()))
-        {
+        let (raw, _) = self.bytes.as_chunks_mut::<{ size_of::<i16>() }>();
+        for (sample, raw) in self.rendered[..samples].iter().zip(raw) {
             // The cast saturates, and maps NaN to silence.
-            let value = (sample * 32_768.0).round() as i16;
-            raw.copy_from_slice(&value.to_le_bytes());
+            *raw = ((sample * 32_768.0).round() as i16).to_le_bytes();
         }
         self.written = 0;
         self.end = samples * size_of::<i16>();
     }
+}
+
+/// Playing, but the decoder has less than one block ready.
+struct Starved {
+    since: Instant,
+    /// Since when nothing at all has arrived.
+    silent: Instant,
+    /// The part block left over was played, and silence has begun.
+    flushed: bool,
 }
 
 struct Active {
@@ -331,6 +380,8 @@ struct Active {
     next_frame: u64,
     decoder: Decoder,
     decoder_ended: Option<Instant>,
+    decoder_limit: Duration,
+    starved: Option<Starved>,
     output: Output,
     draining: Option<Instant>,
     blocked: Option<Instant>,
@@ -338,14 +389,17 @@ struct Active {
 
 enum Next {
     Ready,
-    /// Everything decoded was rendered; the decoder has not exited yet.
-    AwaitExit,
+    /// Nothing to write until the decoder acts or this time passes.
+    Wait(Duration),
     Finished,
 }
 
 struct Owner {
     session: Session,
     config: Config,
+    timing: Timing,
+    /// When everything rendered so far ends at the maximum speed.
+    paced: Instant,
     epoll: Arc<Epoll>,
     wake: Arc<EventFd>,
     commands: Receiver<Command>,
@@ -419,7 +473,10 @@ impl Owner {
 
     fn handle(&mut self, request: Request) -> Result<(), Error> {
         match request {
-            Request::Play(track) => self.play(track),
+            Request::Play(track) => {
+                self.play(track);
+                Ok(())
+            }
             Request::Pause => self.set_paused(true),
             Request::Resume => self.set_paused(false),
             Request::Stop => {
@@ -430,10 +487,7 @@ impl Owner {
         }
     }
 
-    fn play(&mut self, track: Track) -> Result<(), Error> {
-        if !track.file.metadata().is_ok_and(|data| data.is_file()) {
-            return Err(Error::InvalidTrack);
-        }
+    fn play(&mut self, track: Track) {
         let output = self.active.take().map(|active| active.output);
         {
             let mut shared = lock(&self.shared);
@@ -445,7 +499,6 @@ impl Owner {
         if let Err(error) = self.begin(track, 0, false, output) {
             self.fail(error);
         }
-        Ok(())
     }
 
     fn seek(&mut self, position_ms: u64) -> Result<(), Error> {
@@ -510,6 +563,8 @@ impl Owner {
             next_frame: start_frame,
             decoder,
             decoder_ended: None,
+            decoder_limit: self.timing.first_audio(position_ms),
+            starved: None,
             output,
             draining: None,
             blocked: None,
@@ -523,6 +578,7 @@ impl Owner {
         let active = self.active.as_mut().ok_or(Error::NotActive)?;
         if active.draining.is_none() {
             active.paused = paused;
+            active.starved = None;
             lock(&self.shared).state = if paused {
                 State::Paused
             } else {
@@ -565,12 +621,21 @@ impl Owner {
         let Some(active) = self.active.as_mut() else {
             return Ok(());
         };
-        if active.decoder_ended.is_none()
-            && self
-                .decoded
-                .fill(&mut active.decoder)
-                .map_err(|_| Error::DecoderFailed)?
-        {
+        if active.decoder_ended.is_some() {
+            return Ok(());
+        }
+        let free = self.decoded.free();
+        let ended = self
+            .decoded
+            .fill(&mut active.decoder)
+            .map_err(|_| Error::DecoderFailed)?;
+        if self.decoded.free() < free {
+            active.decoder_limit = self.timing.decoder_stall;
+            if let Some(starved) = &mut active.starved {
+                starved.silent = Instant::now();
+            }
+        }
+        if ended {
             active.decoder_ended = Some(Instant::now());
         }
         Ok(())
@@ -584,9 +649,13 @@ impl Owner {
         }
         for _ in 0..BLOCKS_PER_TURN {
             if self.block.pending().is_empty() {
+                let ahead = self.paced.saturating_duration_since(Instant::now());
+                if !ahead.is_zero() {
+                    return self.watch(false).map(|()| Some(ahead));
+                }
                 match self.next_block()? {
                     Next::Ready => {}
-                    Next::AwaitExit => return self.watch(false).map(|()| Some(EXIT_POLL)),
+                    Next::Wait(time) => return self.watch(false).map(|()| Some(time)),
                     Next::Finished => {
                         if let Some(active) = self.active.as_mut() {
                             // Its hang-up would otherwise wake every wait.
@@ -609,7 +678,7 @@ impl Owner {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     let waited = active.blocked.get_or_insert_with(Instant::now).elapsed();
-                    let Some(left) = OUTPUT_STALL_LIMIT.checked_sub(waited) else {
+                    let Some(left) = self.timing.output_stall.checked_sub(waited) else {
                         return Err(Error::OutputFailed);
                     };
                     return self.watch(true).map(|()| Some(left));
@@ -618,7 +687,8 @@ impl Owner {
             }
         }
         // More can be written; let commands and decoder events in first.
-        self.watch(true).map(|()| Some(OUTPUT_STALL_LIMIT))
+        let limit = self.timing.output_stall;
+        self.watch(true).map(|()| Some(limit))
     }
 
     fn watch(&mut self, output: bool) -> Result<(), Error> {
@@ -658,6 +728,7 @@ impl Owner {
         if playing {
             frames = self.decoded.frames().min(BLOCK_FRAMES);
             if let Some(ended) = active.decoder_ended {
+                active.starved = None;
                 if frames == 0 {
                     return match active.decoder.exit_status() {
                         // Seeking to or past the end is a normal way to
@@ -665,12 +736,35 @@ impl Owner {
                         Ok(Some(status)) if status.success() && active.next_frame > 0 => {
                             Ok(Next::Finished)
                         }
-                        Ok(None) if ended.elapsed() < DECODER_EXIT_LIMIT => Ok(Next::AwaitExit),
+                        Ok(None) if ended.elapsed() < DECODER_EXIT_LIMIT => {
+                            Ok(Next::Wait(EXIT_POLL))
+                        }
                         _ => Err(Error::DecoderFailed),
                     };
                 }
             } else if frames < BLOCK_FRAMES {
-                frames = 0;
+                let now = Instant::now();
+                let starved = active.starved.get_or_insert(Starved {
+                    since: now,
+                    silent: now,
+                    flushed: false,
+                });
+                let silent = now.saturating_duration_since(starved.silent);
+                let Some(limit) = active.decoder_limit.checked_sub(silent) else {
+                    return Err(Error::DecoderFailed);
+                };
+                let late = now.saturating_duration_since(starved.since);
+                let grace = self.timing.grace.saturating_sub(late);
+                if !grace.is_zero() {
+                    return Ok(Next::Wait(grace.min(limit).max(EXIT_POLL)));
+                }
+                // Play what is left once. After that, silence lasts until a
+                // whole block is ready, so that it does not chop up a trickle.
+                if std::mem::replace(&mut starved.flushed, true) {
+                    frames = 0;
+                }
+            } else {
+                active.starved = None;
             }
         }
         let samples = if frames == 0 {
@@ -698,6 +792,10 @@ impl Owner {
             )
             .map_err(|_| Error::Internal)?;
         self.block.encode(samples);
+        let now = Instant::now();
+        let length = Duration::from_secs(1) * (samples / CHANNELS) as u32 / SAMPLE_RATE;
+        self.paced =
+            self.paced.max(now.checked_sub(BURST).unwrap_or(now)) + length / self.timing.speed;
         if rendered.primary_frames > 0 {
             active.next_frame += rendered.primary_frames;
             lock(&self.shared).frame = active.next_frame;
