@@ -289,7 +289,8 @@ The client need not cancel anything before it sends `stop`.
 The client also treats a lost, late or malformed reply, and a lost connection, as an
 unknown outcome. **An unknown command is never sent again**, by client or engine, on
 this or another connection. The client reads the status instead: it closes its watch if
-it has one and registers a new one, once and without delay, for a fresh snapshot. That
+it has one and registers a new one, once and without delay on a connection that is still
+open, for a fresh snapshot. Otherwise the [reconnection delays](#reconnection) apply. That
 snapshot shows the present state. It does not prove what became of the command, which
 may still take effect and then causes an event.
 
@@ -555,7 +556,7 @@ credential would then disconnect each other forever.
 
 An engine has places for nine connections, and at most eight of them can have a watch,
 of the player or of [sessions](session-watch.md). A further watch gets `rate_limited`,
-but a client without a watch can still browse and command, except while an
+but a client without a watch can still browse, and can command unless an
 [unknown outcome](#unknown-outcomes) blocks it. This keeps silent clients from holding
 the last place: without a watch, a connection closes after 60 seconds without application
 traffic. If all nine places are taken, an upgrade gets `429`. A place is then free again
@@ -564,9 +565,10 @@ needs no such place. A client that is already connected can always send `stop`.
 
 When the watch of a client ends, the engine keeps its seat among the eight for 5 seconds,
 also after a lost connection. So the client can register again at once, as after an
-unknown outcome, or with its first attempt to reconnect. Later attempts can find the seat
-taken. Then it gets `rate_limited`, follows the [delays](#reconnection), and a block after
-an unknown outcome lasts until it has a watch again.
+unknown outcome, or often with its first attempt to reconnect. That attempt and later ones
+can still find the seat taken. Then it gets `rate_limited`, follows the
+[delays](#reconnection), and a block after an unknown outcome cannot end before it has a
+watch again.
 
 A client can vanish without closing, for example by losing power. An idle watch sends
 nothing, so neither side would notice, and the controller would stay locked out.
