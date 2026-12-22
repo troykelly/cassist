@@ -1,8 +1,8 @@
 # Local client test dependencies
 
 [`requirements-client.txt`](requirements-client.txt) is input to backend test
-environments, not a Home Assistant manifest or a release dependency lock. The
-Python client is not installed, discovered, or activated by this declaration.
+environments, not a release dependency lock. What Home Assistant installs is in
+[`manifest.json`](manifest.json), see [below](#what-home-assistant-installs).
 This change does not bundle or redistribute any dependency.
 
 | Direct import | Reviewed version | Upstream licence | Purpose |
@@ -12,6 +12,29 @@ This change does not bundle or redistribute any dependency.
 | [`h11`](https://pypi.org/project/h11/0.16.0/) | 0.16.0 | MIT | Parse the bounded bootstrap response and validate WebSocket Upgrade headers. |
 | [`idna`](https://pypi.org/project/idna/3.22/) | 3.22 | BSD-3-Clause | Validate canonical IDNA2008 A-labels. |
 | [`wsproto`](https://pypi.org/project/wsproto/1.3.2/) | 1.3.2 | MIT | Handle the WebSocket handshake and frame state without owning the TLS stream. |
+
+## What Home Assistant installs
+
+The manifest lists only what Core does not bring itself. These packages go into the
+owner's Home Assistant, where other integrations use them too.
+
+| Package | Manifest | Reason |
+| --- | --- | --- |
+| `asn1crypto` | `==1.5.1` | Reads the certificate that proves the player, so only the reviewed version |
+| `h11` | `>=0.16.0,<0.17` | Core constrains it to 0.16.0. A range does not get in the way of a later fix |
+| `idna` | `>=3.22,<4` | Many packages share it, so it is not tied to one version |
+| `wsproto` | `==1.3.2` | Reads untrusted frames, so only the reviewed version |
+| `cryptography` | Not listed | Part of Core. `hassfest` refuses it in a custom integration |
+
+A test checks that each tested version is allowed by the manifest. Versions inside a
+range but not in the table above are not tested. Installing the integration fetches
+these packages from PyPI; this repository does not redistribute them. A release still
+needs a review of licences and notices for exactly what it ships.
+
+The hosted check runs [`hassfest`](https://github.com/home-assistant/core/tree/2026.12.2/script/hassfest)
+(Apache-2.0) from Home Assistant's own image. It is a tool of that check only.
+
+## Test profiles
 
 The [stable Core 2026.12.2 profile](https://github.com/home-assistant/core/tree/2026.12.2)
 and the [test plugin 0.13.375 profile](https://pypi.org/project/pytest-homeassistant-custom-component/0.13.375/)
