@@ -32,7 +32,7 @@ If they are already right, the clock was ahead before. Then:
    With the installer's service: systemctl --user stop cassist-player
    Otherwise: press Ctrl+C in the terminal where it runs.
    The command \"player stop\" only ends the music and is not enough.
-2. Open its state folder with: chmod 700 FOLDER
+2. Run chmod 700 FOLDER, where FOLDER is what the option --state names.
    In it, rename the folder \"pairings\" to an unused name, such as
    \"pairings-old\".
 3. Start the player, and pair every device again.

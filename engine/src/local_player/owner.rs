@@ -357,7 +357,7 @@ If they are already right, the clock was ahead before. Then:
    With the installer's service: systemctl --user stop cassist-player
    Otherwise: press Ctrl+C in the terminal where it runs.
    The command \"player stop\" only ends the music and is not enough.
-2. Open its state folder with: chmod 700 FOLDER
+2. Run chmod 700 FOLDER, where FOLDER is what the option --state names.
    In it, rename the folder \"pairings\" to an unused name, such as
    \"pairings-old\".
 3. Start the player, and pair every device again.
@@ -576,7 +576,7 @@ Correct the date and time. Then run this again."
             return "\
 The player could not make sure that this command comes from you.
 Run it in a normal terminal of the user who started the player, on the same
-computer and outside any container."
+computer and outside any container. Nothing was changed."
                 .into()
         }
         "confirmation_unavailable" => {
@@ -584,7 +584,7 @@ computer and outside any container."
 The player could not check that this command comes from you. It makes a small
 file for that in the folder that XDG_RUNTIME_DIR names, such as /run/user/1000.
 That folder may be full. Delete what you do not need there, but not its folder
-\"cassist\". Then run this again."
+\"cassist\". Then run this again. Nothing was changed."
                 .into()
         }
         "timed_out" => "The player did not answer in time.".into(),
@@ -667,7 +667,8 @@ fn lan_reason(reason: &str) -> Option<(Cow<'static, str>, Step)> {
 
     const PRIVATE: &str = "\
 Only you may have access to it: mode 0700 for the folder, 0600 for its files.
-To look inside, stop the player and run: chmod 700 FOLDER
+To look inside, stop the player itself (\"player stop\" only ends the music).
+Then run chmod 700 FOLDER, where FOLDER is what the option --state names.
 If there is a folder in its folders \"identity\" or \"pairings\", move it out.
 Mount nothing in it, and give the folder's real path, not a link to it.
 Until this is solved, a damaged music file could reach the player's key.";
@@ -723,12 +724,13 @@ these limits. If there is already a key in the player's state folder, treat it
 as exposed from now on: a damaged music file could have read it.",
             Follow(
                 "\
-Network control cannot be used on this system. It needs 64-bit Linux on an ARM
-or Intel/AMD processor, and a container must allow programs to limit themselves.
-Once that is so:
+The music plays, and you need to do nothing to keep it playing. If you had
+paired devices, remove the player on each of them now: they still trust the key.
+To stop this message, start the player without --state and --lan-address.
+Network control needs 64-bit Linux on an ARM or Intel/AMD processor, and a
+container or service must allow programs to limit themselves. Once that is so:
 1. Restart this computer. That ends every program that may be left over.
-2. Make a new key: start the player with a new, empty state folder. On each
-   device, remove the player, then pair it as a new one.",
+2. Start the player with a new, empty state folder, and pair each device again.",
             ),
         ),
         "lan_key_unprotected" => (
@@ -743,42 +745,41 @@ To hear music again at once:
    With the installer's service: systemctl --user stop cassist-player
    Otherwise: press Ctrl+C in the terminal where it runs.
    The command \"player stop\" only ends the music and is not enough.
-2. Move the state folder away, to a disk with an ordinary Linux file system,
-   such as ext4. It has to belong to you, with mode 0700.
-3. Start the player without the options --state and --lan-address, or give it
-   that folder in its new place.
-   With the installer's service: systemctl --user start cassist-player",
+2. Start the player without the options --state and --lan-address.
+Then treat the key as exposed: on each device, remove the player. Network
+control cannot be used on this system, so do not pair again.",
             ),
         ),
         "lan_helpers_unclear" => (
             "\
-At its start, the player could not show that ffmpeg works with its limits. This
-computer may just have been too busy. Music plays with these limits, and network
-control stays off until the next start.",
+The music plays. Network control is off, because at its start the player could
+not check that ffmpeg works with its limits. Often this computer was only too
+busy, and starting the player again is enough.",
             Follow(
                 "\
 1. Stop the player itself.
    With the installer's service: systemctl --user stop cassist-player
    Otherwise: press Ctrl+C in the terminal where it runs.
    The command \"player stop\" only ends the music and is not enough.
-2. Wait until this computer is less busy, and start the player.
+2. Wait until this computer is less busy, then start the player.
    With the installer's service: systemctl --user start cassist-player
-If tracks still fail with decoder_limits, ffmpeg may not work with these limits.
-Use the ffmpeg package of your distribution. Or, to hear music at once, start
-the player without the options --state and --lan-address. The key in the state
-folder then counts as exposed: before you use network control again, restart this
-computer, and start the player with a new, empty state folder.",
+Only if tracks fail and \"status\" shows decoder_limits: install the ffmpeg
+package of your distribution, then do steps 1 and 2 again.
+If that does not help, you can hear music without network control: do step 1,
+and start the player without the options --state and --lan-address. The key then
+counts as exposed: on each device, remove the player. Before you use network
+control again, restart this computer and use a new, empty state folder.",
             ),
         ),
         "lan_sound_not_direct" => (
             "\
-The player uses a sound server, or a device that can lead to one. Network
-control works only with a sound card that the player uses directly.",
+The music plays. The player uses a sound server, or a device that can lead to
+one. Network control works only with a sound card that the player uses directly.",
             Restart(
                 "\
 To see the cards, run: aplay -L
-Give the player a name from there that begins with plughw: as its device. Other
-programs cannot use that card at the same time.",
+Start the player with --device and a name from that list that begins with
+plughw:. Other programs cannot use that card at the same time.",
             ),
         ),
         "lan_unavailable" => ("The cause is not known.", Check),
@@ -819,30 +820,36 @@ The systemd socket needs exactly one ListenStream= with an address and a port.",
             "The player's state folder was not ready when the player started.",
             Restart(
                 "\
-Stop any other player that uses it, and any ffmpeg or aplay that is left over
-from an earlier one. If there is none, check the disk with that folder, and
-every network drive that this computer uses. The computer can also have been too
-busy. Then it is enough to start the player again.",
+The music plays. Often this computer was only busy, and starting the player
+again is enough. If this message stays, restart this computer: that ends what
+is left over from an earlier player. If it still stays, check the disk with that
+folder, and every network drive that this computer uses.",
             ),
         ),
         "lan_lock_unavailable" => (
             "The player could not make the lock that protects its key at a start.",
             Restart(
                 "\
-Free some space in the folder that XDG_RUNTIME_DIR names, such as
-/run/user/1000.",
+The music plays. Free some space in the folder that XDG_RUNTIME_DIR names, such
+as /run/user/1000. Delete what you do not need there, but not its folder
+\"cassist\".",
             ),
         ),
         "state_directory_entered" => (
             "Another program of yours is inside the player's state folder.",
-            Restart("Close it. It can be a terminal or a file manager that shows that folder."),
+            Restart(
+                "\
+The music plays. Close that program, or leave the folder in it (in a
+terminal, run: cd). It can be a terminal or a file manager.",
+            ),
         ),
         "state_directory_opened" => (
             "The player's state folder was opened or changed while the player ran.",
             Restart(
                 "\
-Change nothing there while it runs, and keep backup programs away from it.
-It closes the folder itself.",
+The music plays. Change nothing there while the player runs, and keep backup
+programs away from it. The player closes the folder when it starts. If you do
+not know who opened it, make a new key: see the player's guide.",
             ),
         ),
         "state_directory_not_closed" => (
