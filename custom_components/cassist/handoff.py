@@ -37,8 +37,11 @@ class Handoff:
 
 
 def read_address(text: str) -> Origin:
-    """Accept what the player prints, also without the scheme."""
-    text = text.strip().removesuffix("/")
+    """Accept what the player prints, also without the scheme.
+
+    Phones like to start with a capital letter; case has no meaning here.
+    """
+    text = text.strip().removesuffix("/").lower()
     if "://" not in text:
         text = f"https://{text}"
     try:
