@@ -176,6 +176,28 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.disk()["attempts"], {})
         await self.file.begin_attempt(None, "mark")
 
+    async def test_cancelled_begin_behind_a_slow_change_leaves_nothing(self):
+        gate = asyncio.Event()
+        read = self.file._read
+
+        async def slow(store):
+            await gate.wait()
+            return await read(store)
+
+        with patch.object(self.file, "_read", slow):
+            other = asyncio.create_task(self.file.set_flags("missing", watched=True))
+            await asyncio.sleep(0)
+            begin = asyncio.create_task(self.file.begin_attempt(None, "mark"))
+            await asyncio.sleep(0)
+            begin.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await begin
+            gate.set()
+            await other
+            await self.hass.async_block_till_done()
+        self.assertEqual((self.disk()["attempts"], self.disk()["sent"]), ({}, {}))
+        await self.file.begin_attempt(None, "mark")
+
     async def test_code_is_never_used_twice(self):
         attempt = await self.file.begin_attempt(None, "mark")
         for file in (self.file, self.restarted()):
