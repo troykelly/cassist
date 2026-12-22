@@ -56,7 +56,7 @@ _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS = (Platform.MEDIA_PLAYER, Platform.SENSOR)
 IDLE_SECONDS = 60  # the engine closes a connection without a watch after this
-STOP_SECONDS = 10  # at most, before a removal goes on without it
+STOP_SECONDS = 10  # at most, before a removal or a failed setup goes on
 DAY = 86400
 LAST_DATE = 253402300799  # the end of the year 9999
 SILENT_SAVE_SECONDS = 3600  # shorter outages are not written to disk
@@ -421,7 +421,6 @@ class PlayerRuntime:
             # The contract forbids another attempt; a reload makes one.
             self._drop_link()
             self.access = Access.NO_ANSWER
-            self._set_issue(issues.NO_CONNECTION, False)
         self._notify()
 
     def _end(self, access: Access) -> None:
@@ -705,13 +704,42 @@ async def async_setup_player(
         except StorageFailed:
             _LOGGER.warning("Could not save the state of %s", entry.title)
     runtime = entry.runtime_data = PlayerRuntime(hass, entry, pairings, stored, around)
+    # If the browser goes away, Core cancels the setup of a new entry. Loading
+    # must not be cut off then: Core remembers a component whose own loading
+    # was cancelled as broken, for all integrations, until it restarts. So both
+    # the loading and the way back have a task of their own.
+    loading = hass.async_create_task(
+        hass.config_entries.async_forward_entry_setups(entry, PLATFORMS), "cassist load entities",
+    )
     try:
-        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        await asyncio.shield(loading)
     except BaseException:
-        await runtime.stop()
+        await asyncio.shield(hass.async_create_task(_undo(hass, entry, runtime, loading), "cassist undo setup"))
         raise
     runtime.start()
     return ENTRY_SUCCESS
+
+
+async def _undo(
+    hass: HomeAssistant, entry: ConfigEntry, runtime: PlayerRuntime, loading: asyncio.Task[None],
+) -> None:
+    """Take back a setup that failed half way.
+
+    Core keeps a platform that has loaded or was loading. The next setup would
+    fail on it, or leave the entities with this runtime.
+    """
+    await asyncio.wait([loading], timeout=STOP_SECONDS)
+    if not loading.done():
+        loading.cancel()
+        await asyncio.wait([loading])
+    if not loading.cancelled():
+        loading.exception()  # seen; the setup shows it, if it was the cause
+    try:
+        await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    except Exception as error:  # noqa: BLE001 - the first error is the one to show
+        _LOGGER.error("Unexpected %s while unloading the player", type(error).__name__)
+    finally:
+        await runtime.stop()
 
 
 async def async_unload_player(hass: HomeAssistant, entry: ConfigEntry) -> bool | None:

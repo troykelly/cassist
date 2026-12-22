@@ -16,6 +16,20 @@ def _entry_module():
     return _entry
 
 
+def _have_core_save(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Make Core save a new entry now, once in its life.
+
+    Core plans to save a new entry only after its setup. If the browser goes
+    away during that time, Core cancels the setup and never saves the entry:
+    it works until the next restart and is then gone. A shield in here cannot
+    prevent that, because the cancelled part is Core's own. Any change to the
+    entry does plan a save. This one is the note that it has been made.
+    Call it before the first await, where nothing can be cancelled.
+    """
+    # With the note in place this changes nothing, and Core writes nothing.
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "saved": True})
+
+
 def _player_module():
     """Load the local player off the event loop, only for entries that use it."""
     from . import runtime
@@ -26,6 +40,7 @@ def _player_module():
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool | None:
     """Verify a caller-supplied credential once before loading the entry."""
     if entry.data:
+        _have_core_save(hass, entry)
         player = await hass.async_add_import_executor_job(_player_module)
         return await player.async_setup_player(hass, entry)
     lifecycle = await hass.async_add_import_executor_job(_entry_module)
