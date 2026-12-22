@@ -432,6 +432,22 @@ impl LocalService {
         Self::listen_with_pairings(listener, state, tls)
     }
 
+    /// Like `bind_with_pairings`, on a listener that is already open, such as
+    /// one that systemd passed. `start` says what the listener must be.
+    pub fn start_with_pairings(
+        listener: TcpListener,
+        origin: &str,
+        leaf: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        directory: OwnedFd,
+    ) -> Result<Self, PairingStartError> {
+        let key = Zeroizing::new(key);
+        let (identity, tls) = Identity::configure(listener.local_addr()?, origin, leaf, &key)?;
+        // The process that has the player gives it here, with the echo.
+        let state = open(identity, directory, ws::LocalPlayer::Off)?;
+        Self::listen_with_pairings(listener, state, tls)
+    }
+
     /// The stored controllers, newest first, without any secret. Never waits
     /// for the disk. A pairing that is still being saved is not in it yet.
     pub fn paired_controllers(&self) -> Result<Vec<PairedController>, PairingError> {
