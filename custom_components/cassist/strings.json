@@ -144,7 +144,7 @@
         "step": {
           "confirm": {
             "title": "Check for old pairings",
-            "description": "Home Assistant could not read its saved pairings with Cassist players, so it does not know which pairings are still on your players. A copy of an old key may also remain in the files or backups of Home Assistant. A key stops working when its pairing is removed on the player.\n\nOn each music computer that was paired:\n\n1. Run this to see the pairings, newest first:\n   `{paired_command}`\n2. Remove the pairings that Home Assistant used before this problem, with their IDs from the list. For ID 3, run:\n   `{unpair_command} 3`\n   Keep a pairing that you made since, or that something else uses. If you remove one by mistake, you can pair again.\n3. When this is done, or if there is none, select **Done**.",
+            "description": "Home Assistant could not read its saved pairings with Cassist players, so it does not know which pairings are still on your players. The file with those pairings is `{file}` in the `.storage` folder of Home Assistant, unless it has been deleted since. Backups may contain a copy too. An old key stops working when its pairing is removed on the player.\n\nOn each music computer that was paired:\n\n1. Run this to see the pairings, newest first:\n   `{paired_command}`\n2. Remove the pairings that Home Assistant used before this problem, with their IDs from the list. For ID 3, run:\n   `{unpair_command} 3`\n   Keep a pairing that you made since, or that something else uses. If you remove one by mistake, you can pair again.\n3. When this is done, or if there is none, select **Done**.",
             "submit": "Done"
           }
         }
