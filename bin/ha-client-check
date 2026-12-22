@@ -184,7 +184,7 @@ from pathlib import Path
 # are added; never lower one. Both profiles run all of these.
 SUITES = (
     ("test_local_client.py", 27), ("test_core_lifecycle.py", 8),
-    ("test_player_wire.py", 9), ("test_player_link.py", 48),
+    ("test_player_wire.py", 9), ("test_player_link.py", 71),
     ("test_texts.py", 7), ("test_media_player.py", 23), ("test_sensor.py", 6),
     ("test_guard.py", 12), ("test_runtime.py", 39), ("test_repairs.py", 13),
     ("test_storage.py", 26), ("test_config_flow.py", 33), ("test_end_to_end.py", 9),

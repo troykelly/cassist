@@ -169,6 +169,7 @@ class WholeCase(unittest.IsolatedAsyncioTestCase):
         """One command without a confirmed outcome."""
         self.engine.answer({"outcome": "unknown"})
         await self.refused("command_unconfirmed", "media_next_track")
+        await self.engine.release()  # the player has done it; nobody was told
         await self.engine.settled()
         await self.shows("unconfirmed")
 

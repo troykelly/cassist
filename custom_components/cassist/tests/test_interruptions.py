@@ -115,6 +115,7 @@ class CrashTest(InterruptedCase):
         self.assertFalse(call.done())
         await self.crash()
         await call
+        await self.engine.release()
         await self.blocked_after()
 
     async def test_in_the_quiet_minute(self):

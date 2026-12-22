@@ -265,7 +265,7 @@ It also runs the tests of the [local player](home-assistant.md):
 
 | File | Smallest number of tests | Proves |
 | --- | --- | --- |
-| `test_player_wire.py`, `test_player_link.py` | 9, 48 | The connection, against a fake engine made from the contract's examples |
+| `test_player_wire.py`, `test_player_link.py` | 9, 71 | The connection, against a fake engine made from the contract's examples |
 | `test_texts.py` | 7 | One text for each outcome, all from `strings.json` |
 | `test_media_player.py`, `test_sensor.py` | 23, 6 | The entities on a real Core, over a synthetic runtime |
 | `test_guard.py`, `test_runtime.py`, `test_repairs.py` | 12, 39, 13 | Reconnecting, the quiet minute, repairs and the reminder, with a clock that only the test moves |
