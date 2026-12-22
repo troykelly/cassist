@@ -206,6 +206,7 @@ class CrashTest(InterruptedCase):
         await self.pair()
         self.assert_grants(sent=2, accepted=2)
         await self.fix("pairing_uncertain")
+        await self.core_saves()
         self.time.advance(60)
         await self.until(lambda: len(self.tokens()) == 1)
         self.assertEqual(self.issues(), {})

@@ -88,6 +88,14 @@ class WholeCase(unittest.IsolatedAsyncioTestCase):
             await hass.async_stop(force=True)
             await self.engine.until(lambda: self.engine.connections == 0)
 
+    async def core_saves(self):
+        """Let Core write its entries now; it plans that for a second later.
+
+        Only what Core has planned is written, so an entry that it forgot to
+        save stays unsaved here too.
+        """
+        await self.hass.config_entries._store._async_handle_write_data()
+
     async def restart(self):
         await self.stop()
         await self.boot()
@@ -97,6 +105,13 @@ class WholeCase(unittest.IsolatedAsyncioTestCase):
         async with asyncio.timeout(5):
             while not condition():
                 await asyncio.sleep(0)
+
+    async def saved_by_core(self, entry):
+        """Core writes about a second after it was asked to; allow for that."""
+        path = Path(self.config, ".storage", "core.config_entries")
+        async with asyncio.timeout(5):
+            while not path.exists() or entry.data["pairing"] not in path.read_text(encoding="utf-8"):
+                await asyncio.sleep(0.05)
 
     def state(self, entity_id=PLAYER):
         return state.state if (state := self.hass.states.get(entity_id)) else None
@@ -269,6 +284,41 @@ class EndToEndTest(WholeCase):
                            media_content_type="music")
         self.assertEqual((self.sent(), self.engine.upgrades), ([], 3))
 
+    async def test_a_day_without_the_player_raises_a_repair(self):
+        entry = await self.pair()
+        await self.core_saves()
+        self.engine.upgrade = "503"
+        await self.engine.drop()
+        await self.shows("reconnecting")
+
+        async def failed_attempt():
+            """One planned attempt that does not get through."""
+            before = self.engine.upgrades
+            self.time.advance(120)
+            await self.until(lambda: self.engine.upgrades > before)
+            await self.until(lambda: "retry" in entry.runtime_data._timers)
+
+        self.time.wall += DAY // 2
+        await failed_attempt()
+        self.assertEqual(self.issues(), {})
+        await self.until(lambda: entry.runtime_data._silent_saved)
+        # A restart in between does not start the day again.
+        away = self.time.wall
+        await self.hass.async_block_till_done()
+        await self.restart()
+        self.time.wall = away + DAY // 2 + 120
+        entry = self.hass.config_entries.async_get_entry(entry.entry_id)
+        await self.until(lambda: "retry" in entry.runtime_data._timers)
+        await failed_attempt()
+        self.assertEqual(self.issues().keys(), {"no_connection"})
+        self.assertFalse(self.issues()["no_connection"].is_fixable)
+        self.assertEqual(self.state(STATUS), "reconnecting")
+        # It goes away by itself, and only when the connection works.
+        self.engine.upgrade = "accept"
+        self.time.advance(120)
+        await self.until(lambda: self.issues() == {})
+        self.assertIn(self.state(), ("idle", "playing"))
+
     async def test_a_removed_pairing_is_replaced_and_the_entities_stay(self):
         entry = await self.pair()
         old, = self.stored()["pairings"]
@@ -289,6 +339,7 @@ class EndToEndTest(WholeCase):
         await self.shows("working")
         self.assertEqual(
             {e.id for e in er.async_entries_for_config_entry(er.async_get(self.hass), entry.entry_id)}, kept)
+        await self.core_saves()
         self.time.advance(60)
         await self.until(lambda: old not in self.stored()["pairings"])
         self.assertEqual(self.stored()["pairings"].keys(), {entry.data["pairing"]})

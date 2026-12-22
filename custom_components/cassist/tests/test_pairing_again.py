@@ -5,6 +5,8 @@ that the test sets, so nothing here waits for time to pass.
 """
 
 import asyncio
+import shutil
+import tempfile
 import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -12,7 +14,7 @@ from unittest.mock import patch
 
 from homeassistant.data_entry_flow import FlowResultType, UnknownFlow
 
-from custom_components.cassist import media_player
+from custom_components.cassist import media_player, runtime
 from custom_components.cassist.tests.test_end_to_end import WholeCase
 
 
@@ -55,9 +57,11 @@ class PairingAgainTest(WholeCase):
         entry, = self.hass.config_entries.async_entries("cassist")
         await self.shows("working")
         await self.call("media_stop")
+        await self.core_saves()
         self.time.advance(60)
         await self.hass.async_block_till_done()
         await self.until(lambda: self.stored()["pairings"].keys() == {entry.data["pairing"]})
+        await self.until(lambda: not self.stored()["attempts"])
         self.assertIn(self.stored()["pairings"][entry.data["pairing"]]["token"], self.engine._tokens)
         self.assertEqual((self.stored()["attempts"], self.issues()), ({}, {}))
         await self.restart()
@@ -108,6 +112,7 @@ class PairingAgainTest(WholeCase):
         await self.fix("pairing_uncertain_again")
         await self.engine.publish(self.engine.example("watchResult", "Nothing playing")["body"]["snapshot"])
         await self.engine.settled()
+        await self.core_saves()
         self.time.advance(60)
         await self.one_working_entry()
 
@@ -148,6 +153,77 @@ class PairingAgainTest(WholeCase):
 
     async def test_removed_while_loading_after_pairing_again(self):
         await self.removed_soon(loading=True)
+
+    # The browser goes away. Core then cancels the request, and the setup of the
+    # new entry with it, and does not save the entry by itself.
+
+    async def disconnect(self, *, loading):
+        """Lose the browser during the setup, before or while entities load."""
+        self.engine.upgrade = "503"
+        form = await self.start_flow()
+        self.assertEqual((await self.submit(form["flow_id"]))["step_id"], "connect")
+        self.engine.upgrade = "accept"
+        begun = asyncio.Event()
+
+        async def hang(*_):
+            begun.set()
+            await asyncio.Event().wait()
+
+        held = (media_player, "async_setup_entry") if loading else (runtime.issues, "raise_leftovers")
+        with patch.object(*held, hang), patch.object(runtime, "STOP_SECONDS", 1):
+            request = asyncio.create_task(
+                self.hass.config_entries.flow.async_configure(form["flow_id"], {}))
+            async with asyncio.timeout(5):
+                await begun.wait()
+            request.cancel()
+            await asyncio.wait({request})
+        await self.hass.async_block_till_done()
+        entry, = self.hass.config_entries.async_entries("cassist")
+        return entry
+
+    async def still_there(self, entry):
+        """The same player, working, with the one token that exists."""
+        kept, = self.hass.config_entries.async_entries("cassist")
+        self.assertEqual((kept.entry_id, kept.data["pairing"]), (entry.entry_id, entry.data["pairing"]))
+        self.assertEqual((self.engine.pairings, len(self.engine._tokens)), (1, 1))
+        await self.one_working_entry()
+
+    async def test_browser_lost_while_entities_load_then_a_restart(self):
+        entry = await self.disconnect(loading=True)
+        await self.saved_by_core(entry)
+        await self.restart()
+        await self.shows("working")
+        await self.still_there(entry)
+
+    async def test_browser_lost_then_a_minute_of_music_then_a_restart(self):
+        entry = await self.disconnect(loading=False)
+        await self.hass.config_entries.async_reload(entry.entry_id)
+        # The setup that was cut off may leave a quiet minute; let it pass.
+        await self.until(lambda: self.state() == "idle")
+        self.time.advance(60)
+        await self.shows("working")
+        await self.saved_by_core(entry)
+        await self.restart()
+        await self.shows("working")
+        await self.still_there(entry)
+
+    async def test_browser_lost_while_entities_load_then_a_reload(self):
+        entry = await self.disconnect(loading=True)
+        self.assertTrue(await self.hass.config_entries.async_reload(entry.entry_id))
+        await self.shows("working")
+        await self.still_there(entry)
+
+    async def test_browser_lost_then_a_crash(self):
+        entry = await self.disconnect(loading=True)
+        await self.saved_by_core(entry)
+        left = Path(self.enterContext(tempfile.TemporaryDirectory()), "config")
+        shutil.copytree(self.config, left)
+        await self.engine.drop()
+        await self.stop()
+        self.config = str(left)
+        await self.boot()
+        await self.shows("working")  # the setup was undone, so no command was open
+        await self.still_there(entry)
 
 
 if __name__ == "__main__":
