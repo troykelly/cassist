@@ -19,16 +19,22 @@ use nix::{
 };
 use std::{fs::File, io::Write, os::fd::AsRawFd, time::Duration};
 
-const START: u64 = 5280;
-const NOW: u64 = 100_000_100;
-const GAP: u64 = 1_100_000;
-const SCOPE: Scope = Scope {
+pub(super) const START: u64 = 5280;
+pub(super) const NOW: u64 = 100_000_100;
+const GAP: u64 = 500_000;
+const PERIOD: u64 = 1_000_000;
+pub(super) const COMPILED: Anchor = Anchor {
+    epoch: 8,
+    programme_frame: START,
+    content_frame: 1,
+};
+pub(super) const SCOPE: Scope = Scope {
     domain: Domain(4),
     permission: Permission(3),
 };
-const SOURCE: NodeId = NodeId(1);
-const TAP: NodeId = NodeId(2);
-const BUDGET: Budget = Budget {
+pub(super) const SOURCE: NodeId = NodeId(1);
+pub(super) const TAP: NodeId = NodeId(2);
+pub(super) const BUDGET: Budget = Budget {
     min_lead_ns: 1_000_000,
     max_lead_ns: 3_000_000,
     wire_delay_ns: 50_000,
@@ -36,8 +42,8 @@ const BUDGET: Budget = Budget {
     read_error_ns: 11,
 };
 
-fn clock() -> (BroadcastClock, Admission) {
-    let source = Source {
+fn source() -> Source {
+    Source {
         ifindex: 10.try_into().unwrap(),
         phc_index: 0,
         generation: 1.try_into().unwrap(),
@@ -47,46 +53,103 @@ fn clock() -> (BroadcastClock, Admission) {
             grandmaster: [1; 8],
             time_base: 7,
         },
-    };
+    }
+}
+
+/// Synthetic capture `index`, taken at `index` * 100 ms and readable 100 ns
+/// later, on a clock with no rate error.
+pub(super) fn capture(epoch: bc::Epoch, index: u64) -> Capture {
+    let at = index * 100_000_000;
+    Capture {
+        epoch,
+        source: source(),
+        servo: Servo::LockedFollower,
+        ptp_timescale: true,
+        time_traceable: true,
+        frequency_traceable: true,
+        hardware_timestamping: true,
+        before_ns: at,
+        after_ns: at + 100,
+        frame: index * 4800,
+        phc_tai_ns: 1_000_000_000 + at,
+        offset_ns: -50,
+        clock_error_ns: 100.try_into().unwrap(),
+        latch_error_ns: 50.try_into().unwrap(),
+    }
+}
+
+pub(super) fn clock() -> (BroadcastClock, Admission) {
     let mut clock = BroadcastClock::new(bc::Config {
         sample_rate: 48_000.try_into().unwrap(),
         min_spacing_ns: 100_000_000.try_into().unwrap(),
         max_age_ns: 200_000_000.try_into().unwrap(),
-        horizon_frames: 4800.try_into().unwrap(),
+        horizon_frames: 9600.try_into().unwrap(),
         max_rate_error_ppb: 1000,
         max_error_ns: 5000.try_into().unwrap(),
     })
     .unwrap();
-    let admission = Admission::arm(&mut clock, source, 0).unwrap();
+    let admission = Admission::arm(&mut clock, source(), 0).unwrap();
     for index in 0..2 {
-        let at = index * 100_000_000;
+        let sample = capture(admission.epoch(), index);
         admission
-            .submit(
-                &mut clock,
-                at + 100,
-                Capture {
-                    epoch: admission.epoch(),
-                    source,
-                    servo: Servo::LockedFollower,
-                    ptp_timescale: true,
-                    time_traceable: true,
-                    frequency_traceable: true,
-                    hardware_timestamping: true,
-                    before_ns: at,
-                    after_ns: at + 100,
-                    frame: index * 4800,
-                    phc_tai_ns: 1_000_000_000 + at,
-                    offset_ns: -50,
-                    clock_error_ns: 100.try_into().unwrap(),
-                    latch_error_ns: 50.try_into().unwrap(),
-                },
-            )
+            .submit(&mut clock, sample.after_ns, sample)
             .unwrap();
     }
     (clock, admission)
 }
 
-fn output(profile: Profile) -> SessionOutput {
+pub(super) fn target(clock: &mut BroadcastClock, admission: &Admission, profile: Profile) -> Owner {
+    let target = Transmit::new(
+        Origin {
+            session: 1,
+            revision: 1,
+            address: "192.0.2.1".parse().unwrap(),
+        },
+        "239.1.2.3:5004".parse().unwrap(),
+        Aes67Pcm::new(Encoding::L16, 98, 48_000, 2, FRAMES).unwrap(),
+        17,
+        clock,
+        admission.epoch(),
+        NOW,
+    )
+    .unwrap();
+    Owner::new(target, SCOPE, profile).unwrap()
+}
+
+pub(super) fn graph() -> (ProcessingControl, ProcessingRender) {
+    let (mut control, render) = processing_graph(SCOPE.domain, FRAMES).unwrap();
+    control
+        .submit(
+            0,
+            &[
+                Change::Add(SOURCE, NodeKind::Source),
+                Change::Add(TAP, NodeKind::Output),
+                Change::Connect(SOURCE, TAP),
+            ],
+            &[
+                Spec {
+                    node: SOURCE,
+                    permission: SCOPE.permission,
+                    operation: Operation::Source {
+                        format: Format {
+                            rate: 48_000.try_into().unwrap(),
+                            channels: 2,
+                        },
+                        anchor: COMPILED,
+                    },
+                },
+                Spec {
+                    node: TAP,
+                    permission: SCOPE.permission,
+                    operation: Operation::Output,
+                },
+            ],
+        )
+        .unwrap();
+    (control, render)
+}
+
+pub(super) fn output(profile: Profile) -> SessionOutput {
     SessionOutput::new(
         Limits {
             programme: Config {
@@ -113,9 +176,13 @@ fn output(profile: Profile) -> SessionOutput {
     .unwrap()
 }
 
-fn sealed_ramp() -> SealedLocalWave {
-    const FRAMES: i16 = 192;
-    const BYTES: u32 = FRAMES as u32 * 4;
+/// Left sample of a ramp frame; right is its negation. Stays far below clipping.
+pub(super) fn ramp(frame: u64) -> i16 {
+    (frame % 8192) as i16
+}
+
+pub(super) fn sealed_ramp(frames: u32) -> SealedLocalWave {
+    let bytes = frames * 4;
     let mut wav = File::from(
         memfd_create(
             "synthetic-seek-successor",
@@ -123,17 +190,20 @@ fn sealed_ramp() -> SealedLocalWave {
         )
         .unwrap(),
     );
-    wav.write_all(b"RIFF").unwrap();
-    wav.write_all(&(BYTES + 36).to_le_bytes()).unwrap();
-    wav.write_all(b"WAVEfmt \x10\0\0\0\x01\0\x02\0").unwrap();
-    wav.write_all(&48_000_u32.to_le_bytes()).unwrap();
-    wav.write_all(&192_000_u32.to_le_bytes()).unwrap();
-    wav.write_all(b"\x04\0\x10\0data").unwrap();
-    wav.write_all(&BYTES.to_le_bytes()).unwrap();
-    for frame in 0..FRAMES {
-        wav.write_all(&frame.to_le_bytes()).unwrap();
-        wav.write_all(&(-frame).to_le_bytes()).unwrap();
+    let mut data = Vec::with_capacity(bytes as usize + 44);
+    data.extend_from_slice(b"RIFF");
+    data.extend_from_slice(&(bytes + 36).to_le_bytes());
+    data.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+    data.extend_from_slice(&48_000_u32.to_le_bytes());
+    data.extend_from_slice(&192_000_u32.to_le_bytes());
+    data.extend_from_slice(b"\x04\0\x10\0data");
+    data.extend_from_slice(&bytes.to_le_bytes());
+    for frame in 0..frames {
+        let left = ramp(frame.into());
+        data.extend_from_slice(&left.to_le_bytes());
+        data.extend_from_slice(&(-left).to_le_bytes());
     }
+    wav.write_all(&data).unwrap();
     fcntl(
         &wav,
         FcntlArg::F_ADD_SEALS(
@@ -142,64 +212,17 @@ fn sealed_ramp() -> SealedLocalWave {
     )
     .unwrap();
     let read = File::open(format!("/proc/self/fd/{}", wav.as_raw_fd())).unwrap();
-    SealedLocalWave::from_file(read, u64::from(BYTES + 44).try_into().unwrap()).unwrap()
+    SealedLocalWave::from_file(read, u64::from(bytes + 44).try_into().unwrap()).unwrap()
 }
 
 #[test]
 fn seek_stop_releases_mapping_for_real_same_graph_successor() {
     const SEEK: u64 = 80;
-    let wav = sealed_ramp();
+    let wav = sealed_ramp(192);
     let (mut clock, admission) = clock();
     let profile = Profile::l16(&[0, 1]).unwrap();
-    let target = Transmit::new(
-        Origin {
-            session: 1,
-            revision: 1,
-            address: "192.0.2.1".parse().unwrap(),
-        },
-        "239.1.2.3:5004".parse().unwrap(),
-        Aes67Pcm::new(Encoding::L16, 98, 48_000, 2, FRAMES).unwrap(),
-        17,
-        &mut clock,
-        admission.epoch(),
-        NOW,
-    )
-    .unwrap();
-    let owner = Owner::new(target, SCOPE, profile).unwrap();
-    let (mut control, mut render) = processing_graph(SCOPE.domain, FRAMES).unwrap();
-    let compiled = Anchor {
-        epoch: 8,
-        programme_frame: START,
-        content_frame: 1,
-    };
-    control
-        .submit(
-            0,
-            &[
-                Change::Add(SOURCE, NodeKind::Source),
-                Change::Add(TAP, NodeKind::Output),
-                Change::Connect(SOURCE, TAP),
-            ],
-            &[
-                Spec {
-                    node: SOURCE,
-                    permission: SCOPE.permission,
-                    operation: Operation::Source {
-                        format: Format {
-                            rate: 48_000.try_into().unwrap(),
-                            channels: 2,
-                        },
-                        anchor: compiled,
-                    },
-                },
-                Spec {
-                    node: TAP,
-                    permission: SCOPE.permission,
-                    operation: Operation::Output,
-                },
-            ],
-        )
-        .unwrap();
+    let owner = target(&mut clock, &admission, profile);
+    let (control, mut render) = graph();
     let binding = render.begin_block().sources()[0].binding;
     let at = window::packet_window(&mut clock, admission.epoch(), NOW, START, BUDGET)
         .unwrap()
@@ -223,7 +246,7 @@ fn seek_stop_releases_mapping_for_real_same_graph_successor() {
             .reserve(
                 wav.wave(),
                 &first,
-                compiled.content_frame,
+                COMPILED.content_frame,
                 Graph {
                     control: &control,
                     render: &render,
@@ -269,7 +292,7 @@ fn seek_stop_releases_mapping_for_real_same_graph_successor() {
             stream
                 .poll_owner(
                     &mut clock,
-                    || Some(at + GAP),
+                    || Some(at + PERIOD),
                     |programme| {
                         assert_eq!(programme, cut);
                         Some((staged, |apply: &mut SeekApply<'_>| {
@@ -286,7 +309,7 @@ fn seek_stop_releases_mapping_for_real_same_graph_successor() {
     assert!(fence.revoked());
     assert!(!owner.reserved_in_fixture());
     assert_eq!(first.head(), START + 2 * FRAMES as u64);
-    assert_eq!(render.effective_anchor(binding), Some(compiled));
+    assert_eq!(render.effective_anchor(binding), Some(COMPILED));
 
     // A fresh output at the compiled start, not a rewind of the retired output.
     // No graph submission or activation replaces the binding after the seek.
@@ -296,12 +319,12 @@ fn seek_stop_releases_mapping_for_real_same_graph_successor() {
     let mut next_sample = None;
     // The original programme-frame window still admits this independent
     // synthetic successor; never rewind the monotonic clock or reuse SSRC.
-    let next_at = at + GAP;
+    let next_at = at + PERIOD;
     let ready = owner
         .reserve(
             wav.wave(),
             &next,
-            compiled.content_frame,
+            COMPILED.content_frame,
             Graph {
                 control: &control,
                 render: &render,

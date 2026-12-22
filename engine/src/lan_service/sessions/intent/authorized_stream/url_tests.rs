@@ -611,10 +611,10 @@ pub(super) fn drive(
             composition::UrlIntent {
                 at: composition::SeekIntent {
                     expected_revision: if case == UrlCase::Stale { 2 } else { 3 },
-                    // 5,000 packets at the 1.1 ms minimum gap exceed 4 s.
+                    // 10,000 packets at the 500 us minimum gap exceed 4 s.
                     programme: START
                         + if case == UrlCase::Unreachable {
-                            48 * 5_000
+                            48 * 10_000
                         } else {
                             96
                         },
