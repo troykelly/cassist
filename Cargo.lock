@@ -125,6 +125,7 @@ dependencies = [
  "ring",
  "rustls",
  "rustls-webpki",
+ "sd-listen-fds",
  "serde",
  "serde_json",
  "sha2",
@@ -950,6 +951,12 @@ dependencies = [
  "rustls-pki-types",
  "untrusted",
 ]
+
+[[package]]
+name = "sd-listen-fds"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8bb51d45a99c1bafff550fd40ce1d2152917dc9908fb3090c283e3f058d39b3f"
 
 [[package]]
 name = "serde"
