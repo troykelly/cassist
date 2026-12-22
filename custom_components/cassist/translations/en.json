@@ -33,8 +33,8 @@
         "submit": "Pair again"
       },
       "reauth_removed": {
-        "title": "The player refused access",
-        "description": "{name} no longer accepts this Home Assistant. Its pairing may have been removed or reset. To use the player again, open a terminal on the music computer and run:\n\n`{pair_command}`\n\nEnter the new code here.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.\n\nTo stop the music without pairing, run this there:\n\n`{stop_command}`",
+        "title": "Access no longer works",
+        "description": "Home Assistant can no longer use its pairing with {name}. The pairing may have been removed, reset or lost. To use the player again, open a terminal on the music computer and run:\n\n`{pair_command}`\n\nEnter the new code here.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.\n\nTo stop the music without pairing, run this there:\n\n`{stop_command}`",
         "data": {
           "address": "Address",
           "code": "One-time code"
@@ -205,7 +205,7 @@
           "pair_again": "No access. Pair again",
           "not_confirmed": "Not connected. See Repairs",
           "update_needed": "Too old. Update Cassist on the music computer",
-          "no_answer": "No answer. Start the player, then reload Cassist",
+          "no_answer": "No answer. Check the player, then reload Cassist",
           "failed_missing": "File is gone. Choose another",
           "failed_no_permission": "File may not be read. Change its permissions",
           "failed_not_playable": "Not a playable file. Choose another",
@@ -305,7 +305,7 @@
       "message": "The saved pairing is missing. Pair again with a new code."
     },
     "pairing_unreadable": {
-      "message": "Home Assistant could not read or save its pairing with the player, so it did not connect. Check that its disk works and is not full. Then open the three dots next to the player and select Reload."
+      "message": "Home Assistant could not read or save its pairing with the player, so it did not connect. Check that the disk of Home Assistant works and is not full. Then go to Settings > Devices & services > Cassist, open the three dots next to the player and select Reload. If this message comes back, restore a backup of Home Assistant."
     }
   },
   "common": {
