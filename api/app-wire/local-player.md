@@ -436,13 +436,17 @@ pages.
 
 **A client must also pace its browse requests:** at most 16 in any second, over all folders
 and users of its connection. Above 24 the engine answers `rate_limited`. That does not end
-the held list, so the client can wait for `retryAfterMs` and ask for the same page again.
-The engine counts in fixed seconds of its own and allows more than 16, because a network can
-deliver messages closer together than they were sent. More than 32 messages of any kind in
-one second end the connection, as on every app connection, and a client that goes on asking
-without a pause gets there. Never hold back a `stop` because of this pace. Refused requests
-count towards the 32 as well, so only the client's own pace of at most 16 keeps room for a
-`stop` and for acknowledgements.
+the held list, so the client can wait for `retryAfterMs` and ask for the same page again,
+once. If that is refused too, it stops until the user asks. The engine counts in fixed
+seconds of its own and allows more than 16, because a network can deliver messages closer
+together than they were sent.
+
+**More than 32 messages of any kind in one second end the connection.** Acknowledgements,
+cancels, refused requests and WebSocket pings count too. So a client sends at most 24
+messages of all kinds in any second, apart from a `stop`, which it never holds back. The
+engine sends no close frame and does not carry out the message that exceeds the limit. For
+the client this is a lost connection: unanswered commands are [unknown](#unknown-outcomes),
+and it may reconnect only under the [reconnection rules](#reconnection).
 
 Browse uses only the codes `invalid_request`, `capability_unsupported`, `not_found`, `cursor_expired`, `rate_limited`, `unavailable`, `deadline_exceeded` and `cancelled`.
 
@@ -479,7 +483,7 @@ The [base bounds](README.md#bounds-and-lifecycle) apply. In addition:
 | Request deadline | `timeoutMs`, 1 to 5,000 ms; clients should use 5,000 for `play` and browse |
 | Requests in progress per connection | One browse, one command, one `stop` and one other, which can be a second `stop`; excess gets `rate_limited` |
 | Browse requests, further pages included | A client sends at most 16 in any second. The engine refuses more than 24 with `rate_limited` |
-| Messages of a client, of all kinds | More than 32 in one second end the connection, without a close code |
+| Messages of a client, of all kinds | A client sends at most 24 in any second, apart from a `stop`. More than 32 end the connection, without a close frame |
 | Commands handed over and unanswered per controller | One command and, after it, one `stop`. They count until the player itself answers, also after `unknown` and across reconnects. Meanwhile a further `stop` waits, and any other command gets `rate_limited` |
 | Block after an unknown outcome | Ends after 60 seconds at the latest if the watch stays live and no command is sent |
 | Time left at handover | 500 ms or more |

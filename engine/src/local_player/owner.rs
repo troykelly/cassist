@@ -535,7 +535,7 @@ The player did not understand this command. It may be an older version.
 Restart the player. Then run this again."
                 .into()
         }
-        // Until the service offers the player to paired devices.
+        // From an older player that still runs, or after a fault in this one.
         "lan_player_not_offered" => {
             return "\
 This version of the player cannot be used from other devices yet.
