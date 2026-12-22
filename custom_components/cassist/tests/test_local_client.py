@@ -367,7 +367,7 @@ class LocalClientTest(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(self.store, "load", side_effect=OpaqueBackendFault(PRIVATE_MARKER)),
             patch.object(client, "open_pinned") as dial,
-            self.assertRaises(client.ReauthenticationRequired) as failure,
+            self.assertRaises(client.Unavailable) as failure,
             self.assertNoLogs(client.__name__),
         ):
             await client.verify_capabilities("opaque-fixture-handle", self.store)
@@ -440,15 +440,30 @@ class LocalClientTest(unittest.IsolatedAsyncioTestCase):
         return await client.verify_capabilities("opaque-fixture-handle", self.store)
 
     async def test_pinned_upgrade_401_requires_reauthentication_without_retry(self):
+        body = b'{"type":"/problems/unauthenticated","title":"Unauthenticated","status":401}'
+        length = str(len(body)).encode("ascii")
+        head = (
+            b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nCache-Control: no-store\r\n"
+            b"Content-Type: application/problem+json\r\nContent-Length: " + length
+            + b'\r\nWWW-Authenticate: Bearer realm="cassist-local"\r\n\r\n'
+        )
+        await self.assert_pinned_denial(head + body, client.ReauthenticationRequired)
+        for name, malformed in (
+            ("missing challenge", head.replace(b'WWW-Authenticate: Bearer realm="cassist-local"\r\n', b"") + body),
+            ("folded challenge", head.replace(b"Bearer realm", b"Bearer\r\n realm") + body),
+            ("duplicate length", head.replace(b"Content-Length: ", b"Content-Length: " + length + b"\r\nContent-Length: ") + body),
+            ("comma length", head.replace(b"Content-Length: " + length, b"Content-Length: " + length + b", " + length) + body),
+            ("ambiguous framing", head.replace(b"Content-Length:", b"Transfer-Encoding: chunked\r\nContent-Length:") + body),
+            ("excessive length", head.replace(b"Content-Length: " + length, b"Content-Length: 1025") + body),
+            ("trailing bytes", head + body + b"x"),
+            ("wrong problem", head + body.replace(b'"status":401', b'"status":403')),
+        ):
+            with self.subTest(name=name):
+                await self.assert_pinned_denial(malformed, client.ProtocolFailure)
+
+    async def assert_pinned_denial(self, denial, expected):
         handle = "opaque-fixture-handle"
         loop = asyncio.get_running_loop()
-        body = b'{"type":"/problems/unauthenticated","title":"Unauthenticated","status":401}'
-        denial = (
-            b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nCache-Control: no-store\r\n"
-            b"Content-Type: application/problem+json\r\nContent-Length: "
-            + str(len(body)).encode("ascii")
-            + b'\r\nWWW-Authenticate: Bearer realm="cassist-local"\r\n\r\n' + body
-        )
         observed = []
 
         class DenyUpgrade(asyncio.Protocol):
@@ -497,11 +512,11 @@ class LocalClientTest(unittest.IsolatedAsyncioTestCase):
             patch.object(client, "open_pinned", wraps=client.open_pinned) as dial,
             patch.object(self.store, "load", wraps=self.store.load) as load,
             patch.object(self.store, "save", wraps=self.store.save) as save,
-            self.assertRaises(client.ReauthenticationRequired) as failure,
+            self.assertRaises(expected) as failure,
         ):
             await client.verify_capabilities(handle, self.store)
 
-        self.assertIs(type(failure.exception), client.ReauthenticationRequired)
+        self.assertIs(type(failure.exception), expected)
         dial.assert_awaited_once_with(origin, pin)
         load.assert_awaited_once_with(handle)
         save.assert_not_awaited()

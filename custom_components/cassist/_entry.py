@@ -66,11 +66,11 @@ async def async_verify_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         raise ConfigEntryError(VERIFICATION_FAILED)
     approval = _APPROVAL.get()
     if approval is None or approval.binding is None:
-        raise ConfigEntryAuthFailed(AUTH_REQUIRED)
+        raise ConfigEntryError(AUTH_REQUIRED)
     authorized_hass, authorized_entry, owner, handle, store = approval.binding
     if authorized_hass is not hass or authorized_entry is not entry or owner is not asyncio.current_task():
         del handle, store
-        raise ConfigEntryAuthFailed(AUTH_REQUIRED)
+        raise ConfigEntryError(AUTH_REQUIRED)
     approval.binding = None
     del authorized_hass, authorized_entry, owner
     error = None

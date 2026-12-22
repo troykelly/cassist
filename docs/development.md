@@ -264,6 +264,12 @@ capability snapshot through the real pinned client. The peer observes one
 authenticated upgrade, one correlated `engine.capabilities` request and the
 WebSocket close. Native unload drops the snapshot; an explicitly approved
 reload with an expired credential and an unapproved reload cannot dial.
+On a pinned stream, only a complete, well-framed v1 authentication denial
+marks the bearer rejected; malformed denials and protected-store failures
+fail verification without requesting reauthentication. Missing scoped approval
+also cannot request reauthentication. The manager fixture observes the native
+Core reauth decision without installing a reauth step, and cancels a pending
+Upgrade to check peer retirement and absence of retained runtime state.
 Final-write, reinitialization and remove check that no handle, credential or
 peer identifier is retained in entry storage. Both cases reuse the existing
 installed profile and local certificate fixture; no new dependency, external
