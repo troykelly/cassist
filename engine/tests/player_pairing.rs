@@ -275,7 +275,7 @@ fn paired_shows_age_and_time_left() {
     let lines: Vec<_> = stdout.lines().collect();
     assert_eq!(lines[0], "Pairings, newest first:");
     assert!(lines[3].starts_with("12  control    "), "{stdout}");
-    assert!(lines[3].contains(" days ago (2020-09-13 UTC)  in "));
+    assert!(lines[3].contains(" days ago (2020-09-13 UTC)   in "));
     assert!(lines[3].ends_with(" days (2096-10-02 UTC)"));
     assert_eq!(
         lines[4],
@@ -295,7 +295,7 @@ fn paired_shows_none_and_thirty_two() {
         .collect();
     let stdout = accepted(&["paired"], &paired(&all, &["pairing_no_place"]));
     let rows =
-        |line: &&str| line.contains("  control    ") && line.contains(" (2020-09-13 UTC)  in ");
+        |line: &&str| line.contains("  control    ") && line.contains(" (2020-09-13 UTC)   in ");
     assert_eq!(stdout.lines().filter(rows).count(), 32);
     assert!(stdout.ends_with(
         "
