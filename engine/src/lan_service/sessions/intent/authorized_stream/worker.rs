@@ -370,15 +370,16 @@ fn reclaim_staged<T, B>(
             return;
         }
         // The owner took the candidate. It may be claiming or dropping it now.
-        let _ = runtime.block_on(async {
-            // Part of the wait itself: no signal exists without the wait, and
-            // an escrow released any earlier is visible to its receiver.
-            #[cfg(test)]
+        // Tests signal from inside this wait, so no signal exists without it
+        // and an escrow released any earlier is visible to the receiver.
+        #[cfg(test)]
+        let settled = async {
             if let Some(owner_took) = owner_took {
                 let _ = owner_took.send(());
             }
             settled.await
-        });
+        };
+        let _ = runtime.block_on(settled);
     }
     if !gate.installed() {
         drop(take_locked(slot));
