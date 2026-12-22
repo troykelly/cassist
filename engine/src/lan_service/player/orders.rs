@@ -42,6 +42,16 @@ impl Controllers {
     }
 }
 
+/// Why a call may not begin.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub(in crate::lan_service) enum Denied {
+    /// A newer `stop` has dropped this command.
+    Stopped,
+    /// An earlier call has not ended.
+    Busy,
+}
+
 /// Of each, a controller has at most one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(test, derive(Debug))]
@@ -62,7 +72,7 @@ struct Book {
     last: u64,
     /// The number of the last `stop`. No earlier `play` may be handed over.
     stopped: u64,
-    open: [Option<u64>; 4],
+    open: [bool; 4],
 }
 
 #[derive(Default)]
@@ -78,57 +88,55 @@ impl Orders {
     }
 
     /// The number of a new request.
-    pub(super) fn number(&self) -> u64 {
+    pub(in crate::lan_service) fn number(&self) -> u64 {
         let mut book = self.lock();
         book.last += 1;
         book.last
     }
 
     /// The number of a new `stop`. From now on no earlier `play` is handed over.
-    pub(super) fn stop(&self) -> u64 {
+    pub(in crate::lan_service) fn stop(&self) -> u64 {
         let mut book = self.lock();
         book.last += 1;
         book.stopped = book.last;
         book.last
     }
 
-    pub(super) fn is_open(&self, slot: Slot) -> bool {
-        self.lock().open[slot as usize].is_some()
+    pub(in crate::lan_service) fn is_open(&self, slot: Slot) -> bool {
+        self.lock().open[slot as usize]
     }
 
     /// Takes the only place in `slot`. For a command, call this in the step that
-    /// hands it over. The error is the code for the wire.
-    pub(super) fn open(self: &Arc<Self>, slot: Slot, number: u64) -> Result<Held, &'static str> {
+    /// hands it over.
+    pub(in crate::lan_service) fn open(
+        self: &Arc<Self>,
+        slot: Slot,
+        number: u64,
+    ) -> Result<Held, Denied> {
         let mut book = self.lock();
-        let taken = |slot: Slot| book.open[slot as usize].is_some();
+        let taken = |slot: Slot| book.open[slot as usize];
         if slot == Slot::Command {
             if number < book.stopped {
-                return Err("cancelled");
+                return Err(Denied::Stopped);
             }
             if taken(Slot::Stop) {
-                return Err("rate_limited");
+                return Err(Denied::Busy);
             }
         }
         if taken(slot) {
-            return Err("rate_limited");
+            return Err(Denied::Busy);
         }
-        book.open[slot as usize] = Some(number);
+        book.open[slot as usize] = true;
         drop(book);
         Ok(Held {
             orders: Arc::clone(self),
             slot,
-            number,
         })
     }
 
-    /// The call with this number has ended. It may be reported more than once.
-    pub(super) fn close(&self, slot: Slot, number: u64) {
+    fn close(&self, slot: Slot) {
         let mut book = self.lock();
-        let open = &mut book.open[slot as usize];
-        if *open != Some(number) {
-            return;
-        }
-        *open = None;
+        book.open[slot as usize] = false;
         drop(book);
         if slot == Slot::Stop {
             // Kept for the connection if it does not wait at this moment.
@@ -149,11 +157,10 @@ impl Orders {
 pub(in crate::lan_service) struct Held {
     orders: Arc<Orders>,
     slot: Slot,
-    number: u64,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.orders.close(self.slot, self.number);
+        self.orders.close(self.slot);
     }
 }

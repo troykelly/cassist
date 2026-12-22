@@ -13,6 +13,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
+pub(super) mod flight;
 pub(super) mod orders;
 #[cfg(test)]
 pub(super) mod tests;

@@ -12,17 +12,10 @@ fn each_slot_has_one_place_until_its_own_call_ends() {
         let first = orders.number();
         let held = orders.open(slot, first).ok().unwrap();
         assert!(orders.is_open(slot));
-        assert_eq!(
-            orders.open(slot, orders.number()).err(),
-            Some("rate_limited")
-        );
-        // A call that ends twice must not free the place of the next one.
-        orders.close(slot, first);
-        let second = orders.open(slot, orders.number()).ok().unwrap();
+        assert_eq!(orders.open(slot, orders.number()).err(), Some(Denied::Busy));
         drop(held);
-        assert!(orders.is_open(slot));
-        drop(second);
         assert!(!orders.is_open(slot));
+        drop(orders.open(slot, orders.number()).ok().unwrap());
     }
 }
 
@@ -32,13 +25,13 @@ fn a_stop_ends_every_earlier_play_and_no_later_one() {
     let earlier = orders.number();
     let stop = orders.stop();
     let later = orders.number();
-    assert_eq!(orders.open(Slot::Command, earlier).err(), Some("cancelled"));
+    assert_eq!(
+        orders.open(Slot::Command, earlier).err(),
+        Some(Denied::Stopped)
+    );
     // A later command waits until the player has answered the stop.
     let held = orders.open(Slot::Stop, stop).ok().unwrap();
-    assert_eq!(
-        orders.open(Slot::Command, later).err(),
-        Some("rate_limited")
-    );
+    assert_eq!(orders.open(Slot::Command, later).err(), Some(Denied::Busy));
     drop(held);
     let command = orders.open(Slot::Command, later).ok().unwrap();
     // One stop may follow a command that has no answer.
