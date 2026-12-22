@@ -1172,9 +1172,28 @@ class Installer:
         return (f'{text.strip()} {about_socket}'.strip(),
                 'removed' if removed or doubt == 'removed' else 'unsure' if unsure or doubt else '')
 
-    def socket_drop_ins(self):
+    def waiting_for_socket(self):
+        """The files that would change our socket if it were there. systemd names them only once it is.
+
+        A file that systemd would pass over for another one of the same name is listed too.
+        """
+        found = []
+        prefix = SOCKET.partition('-')[0]
+        for folder in self.unit_path():
+            for name in (f'{SOCKET}.d', f'{prefix}-.socket.d', 'socket.d'):
+                try:
+                    found += [str(folder / name / file) for file in sorted(os.listdir(folder / name))
+                              if file.endswith('.conf')]
+                except (FileNotFoundError, NotADirectoryError):
+                    pass
+                except OSError:
+                    found.append(str(folder / name))  # Then its effect cannot be confirmed.
+        return found
+
+    def socket_drop_ins(self, paths=None):
         """What to say about other files that change our socket, and '', 'unsure' or 'removed' as in drop_ins()."""
-        paths = self.describe(SOCKET).get('DropInPaths', '').split() if os.path.lexists(self.socket) else []
+        if paths is None:
+            paths = self.describe(SOCKET).get('DropInPaths', '').split() if os.path.lexists(self.socket) else []
         if not paths:
             return '', ''
         text = f'Other files change the port for network control: {shown(" ".join(paths))}. '
@@ -2628,6 +2647,10 @@ class Installer:
         changed, doubt = self.drop_ins()
         if doubt:
             problems.append(changed)
+        if not os.path.lexists(self.socket):  # Before the player is touched. activate() checks what systemd says.
+            changed, doubt = self.socket_drop_ins(self.waiting_for_socket())
+            if doubt:
+                problems.append(changed)
         weak = self.running_weakness()
         if self.service().get('ActiveState') != 'active' or weak is None:
             problems.append('The player does not run, or its protection could not be examined. Run status first.')

@@ -155,8 +155,8 @@ opens for a moment at each retry, every 15 seconds, and stays open once the play
 Music does not depend on any of this. The player also starts without the folder below
 or without the port. The programs of the check before each start never get the open
 port. Other systemd files for the port that start programs or open another port are
-outside the player's protection: `status` reports them, and `install`, `upgrade` and
-`rollback` refuse.
+outside the player's protection: `status` reports them, and `lan on`, `install`,
+`upgrade` and `rollback` refuse.
 
 **The key and the paired devices** are in `~/.local/state/cassist-player`, or below
 `XDG_STATE_HOME`. `lan off` and `uninstall` keep them and `uninstall` names the

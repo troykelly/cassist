@@ -1015,7 +1015,9 @@ class PrivateInstallTest(unittest.TestCase):
                 self.assertNotRegex((self.state / 'calls').read_text()[len(calls):], r' (re)?start ')
         self.in_force()
         self.drop_in('Nice=5', name='service.conf')  # A harmless file for the service does not hide it.
-        self.assertIn('outside the protection of the player (Service)', self.status_output())
+        changed, doubt = self.installer().drop_ins()
+        self.assertIn('outside the protection of the player (Service)', changed)
+        self.assertEqual(doubt, 'removed')  # status_output() alone would not show it: a restart is due by now.
         self.use('two')
         self.installer().lan('off')  # The way out always works.
         self.assertFalse((self.state / 'socket-active').exists())
@@ -1032,6 +1034,37 @@ class PrivateInstallTest(unittest.TestCase):
             self.turn_on()
         self.assertIsNone(self.record()['active']['lan'])
         self.assertFalse(self.socket_file().exists() or (self.state / 'socket-active').exists())
+
+    def test_files_that_wait_for_the_socket_are_found_before_any_change(self):
+        self.install()
+        self.allow_lan()
+        self.answer_lan(state='running')
+        other = self.world / 'other units'
+        (self.state / 'unit-path').write_text(json.dumps({'type': 'as', 'data': [str(other), str(self.unit.parent)]}))
+        calls = (self.state / 'calls').read_text()
+        for folder in (self.unit.parent, other):
+            for name in ('cassist-player.socket.d', 'cassist-.socket.d', 'socket.d'):
+                place = folder / name
+                place.mkdir(parents=True)
+                with self.subTest(str(place)):
+                    (place / 'extra.conf').write_text('[Socket]\nExecStartPre=/bin/true\n')
+                    self.refuse(r'outside the protection of the player \(ExecStartPre\)', self.turn_on)
+                    (place / 'extra.conf').write_text('[Socket]\nMark=1\n')
+                    self.refuse('could not be confirmed .Mark', self.turn_on)
+                shutil.rmtree(place)
+        (other / 'socket.d').mkdir()
+        (other / 'socket.d/closed.conf').symlink_to('/nonexistent')
+        self.refuse('could not be confirmed', self.turn_on)
+        (other / 'socket.d/closed.conf').unlink()
+        self.assertNotRegex((self.state / 'calls').read_text()[len(calls):], r' (re)?start | stop |daemon-reload')
+        # None of these changes our socket: another unit, not a .conf file, a harmless setting, a masked file.
+        (other / 'other.socket.d').mkdir()
+        (other / 'other.socket.d/extra.conf').write_text('[Socket]\nExecStartPre=/bin/true\n')
+        (other / 'socket.d/extra.txt').write_text('[Socket]\nExecStartPre=/bin/true\n')
+        (other / 'socket.d/more.conf').write_text('[Socket]\nBacklog=8\n')
+        (other / 'socket.d/masked.conf').symlink_to('/dev/null')
+        self.turn_on()
+        self.assertTrue((self.state / 'socket-active').exists())
 
     def socket_file(self):
         return self.unit.with_name(private_install.SOCKET)
