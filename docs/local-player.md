@@ -235,29 +235,6 @@ pairing, so remove the old one with `unpair` afterwards.
 After an address change, `paired` shows a note about it until the player stops. No later
 start repeats it, and it can be missing if a start was interrupted or failed.
 
-#### If the key may be known to others
-
-Do this if you suspect that a music file has taken over `ffmpeg`, or that somebody has
-copied the state folder:
-
-1. Stop the player. Remove the suspicious file from your music.
-2. Rename the state folder and make a new, empty one. With the example above:
-
-   ```sh
-   mv -T "$HOME/cassist-state" "$HOME/cassist-state-old"
-   mkdir -m 700 "$HOME/cassist-state"
-   ```
-
-   If `cassist-state-old` already exists, use another unused name.
-3. Start the player. It makes a new key, and no device is paired.
-4. On each device, remove the player and pair it as a new one. This matters: until then,
-   the device still trusts the old key.
-
-Never use the old folder again. These steps only replace the key and the pairings. They do
-not undo anything else that such a file did as your user.
-
-#### Copies and new lists
-
 Never run two players with copies of the same state folder. They have the same key, so a
 device cannot tell them apart, and a device that you remove from one stays paired with the
 other.
@@ -291,6 +268,28 @@ Network control of this player is on.
 Its address is:
 https://192.168.1.20:8443
 ```
+
+#### If the key may be known to others
+
+Do this if you suspect that a music file has taken over `ffmpeg`, or that somebody has
+copied the state folder:
+
+1. Stop the player. Remove the suspicious file from your music.
+2. Rename the state folder and make a new, empty one. With the example above:
+
+   ```sh
+   mv -T "$HOME/cassist-state" "$HOME/cassist-state-old"
+   mkdir -m 700 "$HOME/cassist-state"
+   ```
+
+   If `cassist-state-old` already exists, use another unused name.
+3. Start the player. It makes a new key, and no device is paired.
+4. On each device, remove the player and pair it as a new one. This matters: until then,
+   the device still trusts the old key.
+
+Never use the old folder again. These steps only replace the key and the pairings. They do
+not undo anything else that such a file did as your user. A program that it left behind
+could read the new key too. If you cannot rule that out, leave network control off.
 
 ### Different versions
 
