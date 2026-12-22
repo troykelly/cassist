@@ -5,6 +5,8 @@
 
 mod audio;
 mod client;
+#[cfg(test)]
+pub(crate) mod fixture;
 mod identity;
 mod library;
 mod listener;

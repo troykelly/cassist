@@ -380,8 +380,7 @@ pub(crate) enum EntryKind {
 /// Entries of one list share the path of their folder, and keep it in memory as
 /// long as any of them exists, also without the list. To limit the memory of
 /// many entries, count [`own_bytes`](Self::own_bytes) of each, and
-/// [`path_bytes`](Self::path_bytes) once for those that
-/// [share it](Self::shares_path_with).
+/// [`path_bytes`](Self::path_bytes) once for each [`path_id`](Self::path_id).
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Entry {
     /// From the library root, without a final slash. Shared by a whole list.
@@ -426,10 +425,21 @@ impl Entry {
         2 * size_of::<usize>() + self.parent.len()
     }
 
-    /// Whether both keep the very same path in memory. Entries from two readings
-    /// of one folder do not, although they can be equal.
+    /// Which path in memory `path_bytes` is about. Two entries that exist at the
+    /// same time have the same number exactly if they share it. Clones do, and
+    /// so do all entries of one list. The folder itself does not share it with
+    /// what is in it, and neither do two readings of one folder.
+    ///
+    /// It is an address. So it means nothing once no entry with it is left, and
+    /// must not leave this process.
+    pub(crate) fn path_id(&self) -> usize {
+        // Different even for empty paths, because each has counts of its own.
+        Arc::as_ptr(&self.parent).cast::<u8>().addr()
+    }
+
+    /// Whether both keep the very same path in memory: see `path_id`.
     pub(crate) fn shares_path_with(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.parent, &other.parent)
+        self.path_id() == other.path_id()
     }
 
     /// As the library takes it.
@@ -613,8 +623,10 @@ mod tests {
     use crate::local_player::{server::NO_THREADS, Scratch};
     use nix::{sys::stat::Mode, unistd::mkfifo};
     use std::{
+        collections::{HashMap, HashSet},
         fs,
         future::Future,
+        hash::Hash,
         os::unix::fs::symlink,
         path::{Path, PathBuf},
         sync::{mpsc, Mutex},
@@ -816,6 +828,116 @@ mod tests {
             let list = rig.browse(&more).await;
             assert_eq!((list.len(), list.truncated()), (1_024, true));
             assert_eq!(titles(list.page(1_023, 64)), ["1024"]);
+        });
+    }
+
+    #[test]
+    fn entries_tell_which_path_they_share() {
+        run(|rig| async move {
+            for index in 0..100 {
+                rig.file(&format!("album/{index}.flac"));
+            }
+            let folder = rig.entry(&Entry::root(), "album").await;
+            let read = async || -> Vec<Entry> {
+                let list = rig.browse(&folder).await;
+                assert_ne!(list.folder().path_id(), folder_id(&list));
+                // Two pages, which outlive the list.
+                list.page(0, 64).chain(list.page(64, 64)).collect()
+            };
+            let (first, second) = (read().await, read().await);
+            assert_eq!(first.len(), 100);
+            assert!(first == second);
+            for entries in [&first, &second] {
+                let id = entries[0].path_id();
+                assert!(entries.iter().all(|entry| entry.path_id() == id));
+                assert_eq!(entries[1].clone().path_id(), id);
+            }
+            assert_ne!(first[0].path_id(), second[0].path_id());
+
+            // As the network side counts: each path once, however many share it.
+            let mut paths = HashMap::new();
+            for entry in first.iter().chain(&second) {
+                paths.insert(entry.path_id(), entry.path_bytes());
+            }
+            assert_eq!(paths.len(), 2);
+            let bytes = 2 * (2 * size_of::<usize>() + "album".len());
+            assert_eq!(paths.values().sum::<usize>(), bytes);
+
+            // No number is used twice at a time, not even for empty paths.
+            let roots: Vec<_> = (0..1_000).map(|_| Entry::root()).collect();
+            let ids = roots.iter().chain([&first[0], &second[0]]);
+            let ids: HashSet<_> = ids.map(Entry::path_id).collect();
+            assert_eq!(ids.len(), 1_002);
+        });
+    }
+
+    fn folder_id(list: &FolderList) -> usize {
+        list.page(0, 1).next().unwrap().path_id()
+    }
+
+    /// The network side keeps entries in tables that threads share, and its
+    /// futures own a player and an entry. This is checked by compiling it.
+    #[test]
+    fn entries_and_futures_can_be_shared_and_sent() {
+        fn table_key<T: Send + Sync + Eq + Hash + 'static>() {}
+        table_key::<Entry>();
+        fn sent<T>(future: impl Future<Output = T> + Send + 'static) {
+            drop(future);
+        }
+        let rig = Rig::new();
+        let (remote, entry) = (rig.remote.clone(), Entry::root());
+        sent(async move { remote.browse(&entry, ()).await });
+        let (remote, entry) = (rig.remote.clone(), Entry::root());
+        sent(async move { remote.prepare(&entry, ()).await });
+        let mut changes = rig.remote.changes().unwrap();
+        sent(async move { changes.wait().await });
+        let mut handed = rig.remote.hand_over(RemoteCommand::Stop).unwrap();
+        sent(async move { handed.finished().await });
+    }
+
+    /// The caller holds a lock that everybody needs. Whatever else hangs or has
+    /// failed, that must be over at once.
+    #[test]
+    fn handing_over_neither_waits_nor_panics() {
+        run(|rig| async move {
+            rig.file("1.flac");
+            let track = rig.entry(&Entry::root(), "1").await;
+            let prepared = rig.remote.prepare(&track, ()).await.unwrap();
+            let shared = &rig.remote.shared;
+            let storage_hangs = shared.library.hang.write().await;
+            let closing_hangs = shared.hang_closing.write().await;
+            let busy = rig.hold();
+            for _ in 0..4 {
+                assert!(rig.remote.hand_over(RemoteCommand::Pause).is_ok());
+            }
+            let poisoned = std::thread::spawn({
+                let shared = Arc::clone(shared);
+                move || {
+                    let _player = lock_player(&shared);
+                    panic!("poisons the player lock on purpose");
+                }
+            });
+            assert!(poisoned.join().is_err());
+
+            let (done, is_done) = mpsc::channel();
+            std::thread::spawn({
+                let remote = rig.remote.clone();
+                move || {
+                    let (play, ()) = remote.play(prepared);
+                    let pause = remote.hand_over(RemoteCommand::Pause);
+                    let stop = remote.hand_over(RemoteCommand::Stop);
+                    let _ = done.send((play.err(), pause.err(), stop));
+                }
+            });
+            let (play, pause, stop) = is_done.recv_timeout(LIMIT / 2).unwrap();
+            assert_eq!((play, pause), (Some(NotTaken::Full), Some(NotTaken::Full)));
+            // Taken, and owned by the player from here on.
+            let mut stop = stop.unwrap();
+            let early = timeout(Duration::from_millis(20), stop.finished()).await;
+            assert!(early.is_err());
+            drop(busy);
+            assert_eq!(stop.finished().await, Outcome::Done);
+            drop((storage_hangs, closing_hangs));
         });
     }
 
