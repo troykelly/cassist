@@ -122,6 +122,26 @@ revocation:
 - **Shutdown.** `shutdown` saves a last time and waits up to three seconds until
   the directory is free. Dropping the service does neither.
 
+### Known limit: helpers of the same user
+
+The service does not protect the key and the store from other processes of its user. The
+[local player](../docs/local-player.md#pairing-devices) starts `ffmpeg` and `aplay` as
+that user, and `ffmpeg` parses files that nobody has checked. If one takes it over, it can
+read or change the key and `controllers.json`, and use the player's private socket, for
+example to pair a device. The checksum does not help, as [the store's
+limits](lan.md#stored-controller-records) say. Switching core dumps off protects only the
+memory of the player.
+
+Until the helpers can reach neither the state directory nor the private socket, the
+owner must be told to turn this on only with files from trusted sources, and the
+installer must not offer it. Indirect ways count too: a helper that is shut out of both
+could still ask the user's systemd or D-Bus to start a process outside its isolation
+(not tested), or change a file that this user runs later, such as the engine or a shell
+profile. After a suspicion, only a new key helps, and every client must drop the old
+pin: the [owner's guide](../docs/local-player.md#if-the-key-may-be-known-to-others) has
+the steps. Remove this section and the owner's warning together with the change that
+isolates the helpers.
+
 ### What the owner should see
 
 `pairing_health` never waits for the disk, and holds no secret or client data:
