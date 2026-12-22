@@ -146,12 +146,14 @@ else: sys.exit(85)'''
 # started the service, and a new one shows none that have a name.
 # This tests effects, not lines. Where two lines give the same protection, the loss of
 # one is not noticed: systemd implies NoNewPrivileges and PrivateUsers, and hiding /run
-# and /dev also hides %t and /dev/shm. Nothing here tests SystemCallArchitectures and
-# SystemCallErrorNumber; for them there are only drop_ins() and the unit's digest.
+# and /dev also hides %t and /dev/shm. Without SystemCallErrorNumber the probe is killed,
+# which gives 89. Nothing here tests SystemCallArchitectures; for that there are only
+# drop_ins() and the unit's digest.
 # $1 install folder, $2 music, $3 its drive, $4 ffmpeg, $5 aplay, $6 what may be in %t,
 # $7 the probe above. If it cannot run, that is no answer, so the player does not start.
 CHECK = '; '.join((
     'PATH=/usr/bin:/bin',
+    '[ -c /dev/null ] && [ -c /dev/urandom ] || exit 90',
     '[ -d "$(timeout -k 1 15 stat -c /proc/self "$2" 2>/dev/null)" ] && [ -d "$2" ] || exit 72',  # Or it hangs.
     '[ -z "$3" ] || [ "$(stat -c %d "$3")" != "$(stat -c %d "$3/..")" ] || exit 72',
     '[ -n "$HOME" ] && [ ! -w "$HOME" ] && [ ! -w "$1" ] || exit 70',
@@ -164,7 +166,6 @@ CHECK = '; '.join((
     'for f in "$XDG_RUNTIME_DIR"/* "$XDG_RUNTIME_DIR"/.[!.]*; do case " $6 " in '
     '*" ${f##*/} "*) ;; *) [ ! -e "$f" ] || exit 77 ;; esac; done',
     '[ -w /tmp ] && [ -z "$(ls -A /tmp /var/tmp /dev/shm | grep -v "^/.*:$")" ] || exit 78',
-    '[ -c /dev/null ] && [ -c /dev/urandom ] || exit 90',
     'for f in /dev/*; do case "${f##*/}" in null|zero|full|random|urandom|shm|snd) ;; *) exit 81 ;; esac; done',
     'case " $6 " in *" pulse "*|*" pipewire-0 "*) ;; *) [ -d /dev/snd ] || exit 80 ;; esac',
     'grep -q "^Num" /proc/self/net/unix && ! grep -q " [/@]" /proc/self/net/unix || exit 79',
@@ -206,7 +207,8 @@ CHECK_FAILURES = {
     86: 'the service could open network connections',
     87: 'the service could create namespaces, which weakens its other protections',
     88: 'the service could reach other programs through shared memory',
-    89: 'its protection could not be tested, because python3 is missing or does not work there',
+    89: ('its protection could not be tested, because the test itself did not end properly: python3 is missing or does '
+         'not work there, or part of the system call filter is missing'),
     90: 'the service lacks devices that every program needs, such as /dev/null',
     126: 'the player or another program of the service cannot be run (exit {})',
     127: 'the player or another program of the service is missing (exit {})',
@@ -929,6 +931,13 @@ class Installer:
             raise Refused(f'systemd already has {UNIT} from {shown(fragment)}, which this tool did not create.')
         return units
 
+    def no_bus(self):
+        """Why busctl may have no answer: it needs the user's D-Bus, while systemctl does not."""
+        if self.env.get('DBUS_SESSION_BUS_ADDRESS') or os.path.exists(os.path.join(self.run_folder, 'bus')):
+            return ''
+        return (' The D-Bus of your user session is missing. On Debian, Raspberry Pi OS and Ubuntu the package '
+                'dbus-user-session provides it; log in again after installing it.')
+
     def loaded_program(self):
         """The program that the loaded service runs, or None if it has none.
 
@@ -944,7 +953,7 @@ class Installer:
         except (ValueError, KeyError, TypeError, IndexError):
             path = ''
         if not path:
-            raise NoAnswer(f'Your systemd user manager did not say what {UNIT} is. Try again.')
+            raise NoAnswer(f'Your systemd user manager did not say what {UNIT} is. Try again.{self.no_bus()}')
         code, out, _ = self.run(['busctl', '--user', '--json=short', 'get-property', 'org.freedesktop.systemd1', path,
                                  'org.freedesktop.systemd1.Service', 'ExecStart'], 10)
         try:
@@ -952,7 +961,7 @@ class Installer:
         except (ValueError, KeyError, TypeError, IndexError):
             commands = None
         if commands is None:
-            raise NoAnswer(f'Your systemd user manager did not say what {UNIT} runs. Try again.')
+            raise NoAnswer(f'Your systemd user manager did not say what {UNIT} runs. Try again.{self.no_bus()}')
         if not commands:
             return None
         program, words = commands[0]
@@ -983,7 +992,8 @@ class Installer:
         """systemd must look where we write, or enabling and starting would go wrong."""
         folders = self.unit_path()
         if not folders:
-            raise Refused('Your systemd user manager did not say (through busctl) where it looks for services.')
+            raise Refused('Your systemd user manager did not say (through busctl) where it looks for services.'
+                          + self.no_bus())
         if real(self.unit.parent) not in folders:
             raise Refused(f'Your systemd user manager does not look for services in {shown(str(self.unit.parent))}. '
                           'Its XDG_CONFIG_HOME is different; use the same value here.')
@@ -1777,6 +1787,17 @@ class Installer:
                     pass
         return False
 
+    def sees(self, process, path):
+        """Whether a process sees the machine's own folder there, not an empty one in its place.
+
+        Both are often a tmpfs, so only the device number tells them apart.
+        """
+        try:
+            outside = os.stat(path).st_dev
+            return os.stat(process / 'root' / path.relative_to('/')).st_dev == outside
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+
     def running_weakness(self):
         """Protection that the running player visibly lacks; None if that cannot be told.
 
@@ -1793,17 +1814,16 @@ class Installer:
             users = (process / 'uid_map').read_text().split()
             network = os.stat(process / 'ns/net').st_ino == os.stat('/proc/self/ns/net').st_ino
             rows = [line.split(' ') for line in (process / 'mountinfo').read_text().splitlines()]
-            mounts = {row[4]: (row[5].split(','), row[row.index('-') + 1]) for row in rows}  # The last one shows.
+            root = [row[5].split(',') for row in rows if row[4] == '/'][-1]  # The last one shows.
+            os.stat(process / 'root')
+            seen = [path for path in {real(path) for path in (*HIDDEN, self.run_folder)} if self.sees(process, path)]
         except (OSError, ValueError, IndexError):
             return None
-        run = re.sub(r'[ \t\n\\]', lambda match: f'\\{ord(match[0]):03o}', str(real(self.run_folder)))
         weak = [name for name, missing in (
             ('NoNewPrivileges', status.get('NoNewPrivs', '').strip() != '1'),
             ('SystemCallFilter', status.get('Seccomp', '').strip() != '2'),
             ('PrivateUsers', users[2:3] != ['1']), ('PrivateNetwork', network),
-            ('ProtectSystem', 'ro' not in mounts.get('/', ([], ''))[0]),
-            ('TemporaryFileSystem', any(mounts.get(path, ([], ''))[1] != 'tmpfs' for path in (*HIDDEN, run))))
-                if missing]
+            ('ProtectSystem', 'ro' not in root), ('TemporaryFileSystem', seen)) if missing]
         return weak
 
     def stale_sound(self, entry):

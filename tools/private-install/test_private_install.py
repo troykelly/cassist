@@ -1788,15 +1788,19 @@ class PrivateInstallTest(unittest.TestCase):
             (process / 'ns/net').touch()
         else:
             (process / 'ns/net').symlink_to('/proc/self/ns/net')
-        run = str(self.world / 'run').replace(' ', '\\040')
-        rows = [('/', 'rw', 'ext4'), ('/', root, 'ext4')]
-        rows += [(place, 'rw', 'devtmpfs' if place in bare else 'tmpfs') for place in (*private_install.HIDDEN, run)]
-        (process / 'mountinfo').write_text(''.join(
-            f'{number} 1 0:1 / {place} {how},nosuid shared:1 - {kind} x rw\n'
-            for number, (place, how, kind) in enumerate(rows)))
+        (process / 'mountinfo').write_text(f'1 0 0:1 / / rw,nosuid shared:1 - ext4 x rw\n'
+                                           f'2 1 0:1 / / {root},nosuid shared:1 - ext4 x rw\n')
+        for place in (Path('/run'), Path('/dev'), self.world / 'run'):
+            seen = process / 'root' / place.relative_to('/')
+            seen.parent.mkdir(parents=True, exist_ok=True)
+            seen.symlink_to(place if str(place) in bare else '/proc')  # /proc: another device than all of these.
 
     def test_a_running_player_without_its_protection_is_noticed(self):
+        # This test's own world is in /tmp, so the stand-in cannot hide that. RealProtectionTest does.
+        hidden = unittest.mock.patch.object(private_install, 'HIDDEN', ('/run', '/dev'))
         self.install()
+        hidden.start()
+        self.addCleanup(hidden.stop)
         self.assertIsNone(self.installer().running_weakness())  # Nothing known: nothing said, no restart.
         self.assertIn('Nothing to do', '\n'.join(self.install().output))
         self.player_runs()
@@ -1806,7 +1810,8 @@ class PrivateInstallTest(unittest.TestCase):
         for name, how in (('NoNewPrivileges', {'status': 'NoNewPrivs:\t0\nSeccomp:\t2\n'}),
                           ('SystemCallFilter', {'status': 'NoNewPrivs:\t1\nSeccomp:\t0\n'}),
                           ('PrivateUsers', {'users': '0 0 4294967295\n'}), ('PrivateNetwork', {'network': 'outside'}),
-                          ('ProtectSystem', {'root': 'rw'}), ('TemporaryFileSystem', {'bare': ('/dev',)})):
+                          ('ProtectSystem', {'root': 'rw'}), ('TemporaryFileSystem', {'bare': ('/run',)}), ('TemporaryFileSystem', {'bare': ('/dev',)}),
+                          ('TemporaryFileSystem', {'bare': (str(self.world / 'run'),)})):
             self.player_runs(**how)
             with self.subTest(name):
                 self.assertIn(f'started without all of its protection ({name})', self.status_output())
@@ -1834,6 +1839,17 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertIn('in use, so it was not tested', '\n'.join(self.install(device='plughw:0').output))
         self.refuse('cannot be told whether it plays directly', lambda: self.install(device='other'))
         self.assertEqual(self.record()['active']['device'], 'plughw:0')
+
+    def test_a_missing_user_bus_is_named(self):
+        (self.state / 'unit-path').write_text('')
+        self.refuse('did not say.*dbus-user-session', self.install)
+        for env in ({**self.env, 'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/x'}, None):
+            if env is None:  # It is there, so something else is wrong.
+                (self.world / 'run/bus').touch()
+            problem = self.refuse('did not say', lambda: self.install(self.installer(env=env or self.env)))
+            self.assertNotIn('dbus-user-session', '\n'.join(problem))
+        guide = (Path(private_install.__file__).parents[2] / 'docs/private-install.md').read_text()
+        self.assertIn('`dbus-user-session`', guide)
 
     def test_old_systemd_is_refused(self):
         for text in ('systemd 251 (251.4)\n', 'systemd 247 (247.3-7)\n', 'something else\n'):
@@ -3372,7 +3388,7 @@ class RealProtectionTest(unittest.TestCase):
         numbers = {self.seccomp.seccomp_syscall_resolve_name(call.encode()) for call in allowed} - {-1}
         return [*lines, 'syscall-allow-list=yes', *(f'syscall-filter={number} -1' for number in sorted(numbers))]
 
-    def start(self, *words, change=lambda settings: settings, network=True, times=1, sound='any', watch=''):
+    def start(self, *words, change=lambda settings: settings, network=True, times=1, sound='any', watch='', check=True):
         """Run the unit's own command with other words in place of the player. Returns the last exit code and output."""
         home, run = '/home/player', f'/run/user/{os.getuid()}'
         root = Path(home, '.local/share/cassist-private-player')
@@ -3383,7 +3399,7 @@ class RealProtectionTest(unittest.TestCase):
         settings = [item[1:] for item in private_install.unit_settings(text) if item[0] == '[Service]']
         self.assertEqual([value[0] for name, value in settings if name.startswith('Exec')], [':'])  # Flag 16: leaves $.
         command = command_words(text)
-        words = [*command[:command.index(str(engine))], *(words or ('/bin/true',))]
+        words = [*(command[:command.index(str(engine))] if check else ()), *(words or ('/bin/true',))]
         env = {'HOME': home, 'XDG_RUNTIME_DIR': run, 'PATH': '/usr/bin:/bin'}
         with tempfile.TemporaryDirectory(prefix='cassist-private-install-') as here:
             output = Path(here, 'output')
@@ -3426,6 +3442,7 @@ class RealProtectionTest(unittest.TestCase):
             return lambda settings: [item for item in settings if item[0] != name or not item[1].startswith(start)]
         for name, start, code in (
                 ('TemporaryFileSystem', '/tmp', 78), ('TemporaryFileSystem', '/var/tmp', 78),
+                ('BindPaths', '/dev/null', 90), ('SystemCallErrorNumber', '', 89),
                 ('TemporaryFileSystem', '/run', 82), ('TemporaryFileSystem', '/dev:', 81),
                 ('RestrictAddressFamilies', '', 86), ('RestrictNamespaces', '', 87),
                 ('LockPersonality', '', 71), ('RestrictSUIDSGID', '', 85),
@@ -3482,6 +3499,20 @@ class RealProtectionTest(unittest.TestCase):
                 self.assertEqual((code, weak), (0, []))
                 self.assertEqual(stale, [[], [], [f'{run}/pipewire-0'], [f'{run}/pulse', f'{run}/pipewire-0'],
                                          None, None])
+
+    def test_folders_that_are_not_hidden_are_seen_from_outside(self):
+        """Also where the machine's own folder is a tmpfs like the empty one that is missing."""
+        run = f'/run/user/{os.getuid()}'
+        wait = 'import time; print("up", flush=True); time.sleep(60)'
+        for place in ('/run', '%t', '/dev', '/dev/shm', '/tmp', '/var/tmp'):
+            lost = {'/run': ('/run', '%t'), '/dev': ('/dev', '/dev/shm')}.get(place, (place,))
+            _, output = self.start(sys.executable, '-I', '-S', '-c', wait, watch=WATCH, check=False,
+                                   change=lambda settings: [item for item in settings if item[0] != 'TemporaryFileSystem'
+                                                            or item[1].partition(':')[0] not in lost])
+            with self.subTest(place.replace('%t', run)):
+                # Without its own line, %t and /dev/shm are still covered by the line above them.
+                covered = place in ('%t', '/dev/shm')
+                self.assertEqual(json.loads(output.split('\n')[1])[0], [] if covered else ['TemporaryFileSystem'])
 
     def test_io_uring_is_blocked(self):
         def allowed(settings):
