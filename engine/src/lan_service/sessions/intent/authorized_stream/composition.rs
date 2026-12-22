@@ -7,7 +7,8 @@ use crate::{
     broadcast_clock::ptp::{self, window::Budget},
     lan_service::ws,
     rtp::MulticastSender,
-    session::reservation::{DecodeJob, HandoffFence},
+    session::reservation::{DecodeJob, HandoffFence, SwitchGate},
+    url_source::FixedHttpsWave,
 };
 use std::{net::SocketAddr, num::NonZeroU64, sync::TryLockError};
 
@@ -66,12 +67,31 @@ impl<'a> Route<'a> {
         generations: Generations,
         sink: Sink,
     ) -> Result<(SessionCatalog, Self), Problem> {
+        Self::new_with_sources(aliases, wave, owner, nodes, generations, sink, None)
+    }
+
+    pub(super) fn new_with_sources(
+        aliases: [&'a str; 3],
+        wave: &'a LocalWave,
+        owner: &'a Owner,
+        nodes: (NodeId, NodeId),
+        generations: Generations,
+        sink: Sink,
+        url: Option<&str>,
+    ) -> Result<(SessionCatalog, Self), Problem> {
         if !sink.matches(owner) {
             return Err(Problem::InvalidState);
         }
         let registered = Registered::new(aliases, wave, owner, nodes, generations)?;
+        let sources = [aliases[0], url.unwrap_or(aliases[0])];
         let catalog =
-            SessionCatalog::new(&[aliases[1]], &[aliases[0]]).map_err(|_| Problem::Invalid)?;
+            SessionCatalog::new(&[aliases[1]], &sources[..1 + usize::from(url.is_some())])
+                .map_err(|_| Problem::Invalid)?;
+        let registered = if let Some(url) = url {
+            registered.with_url(&catalog, url)?
+        } else {
+            registered
+        };
         let source = catalog.source(aliases[0]).ok_or(Problem::Invalid)?.clone();
         Ok((
             catalog,
@@ -321,11 +341,42 @@ pub(super) struct Running<'a, 'o, SendPacket: FnMut(Datagram<'_>) -> io::Result<
 /// An affirmative, one-shot decision of the trusted in-process owner.
 /// This is not constructed from a read or a historic start receipt. No LAN
 /// dispatcher or manager issuer is provided by this composition.
+#[derive(Clone, Copy)]
 pub(super) struct SeekIntent {
     pub(super) expected_revision: u64,
     pub(super) programme: u64,
     pub(super) frame: u64,
     pub(super) deadline: Instant,
+}
+
+/// Supplied by the trusted composer, not decoded from a control message.
+/// The original resource lease is the only live authority after acceptance.
+pub(super) struct UrlIntent<'a> {
+    pub(super) at: SeekIntent,
+    pub(super) session: &'a str,
+    pub(super) entry: &'a str,
+    pub(super) policy: FixedHttpsWave,
+    pub(super) valid_through: Instant,
+    pub(super) gate: std::sync::Arc<SwitchGate>,
+}
+
+enum Change<'a> {
+    Seek(SeekIntent),
+    Url(UrlIntent<'a>),
+}
+
+enum AuthorizedChange<'a> {
+    Seek(transaction::Seek<'a>),
+    Url(transaction::Switch<'a>),
+}
+
+impl AuthorizedChange<'_> {
+    fn deadline(&self) -> Instant {
+        match self {
+            Self::Seek(seek) => seek.deadline(),
+            Self::Url(switch) => switch.deadline(),
+        }
+    }
 }
 
 impl<'a, SendPacket: FnMut(Datagram<'_>) -> io::Result<()>> Running<'a, '_, SendPacket> {
@@ -341,19 +392,26 @@ impl<'a, SendPacket: FnMut(Datagram<'_>) -> io::Result<()>> Running<'a, '_, Send
         admission: &ws::Admission<'_>,
         intent: SeekIntent,
     ) -> (worker::End, worker::Cost) {
-        self.drive_seek(clock, ptp, &mut captures, runtime, admission, intent)
+        self.drive_change(
+            clock,
+            ptp,
+            &mut captures,
+            runtime,
+            admission,
+            Change::Seek(intent),
+        )
     }
 
     #[cfg(any(target_os = "linux", test))]
     #[allow(clippy::too_many_arguments)]
-    fn drive_seek(
+    fn drive_change(
         &mut self,
         clock: &mut BroadcastClock,
         ptp: &ptp::Admission,
         captures: &mut worker::ClockInbox,
         runtime: &tokio::runtime::Runtime,
         admission: &ws::Admission<'_>,
-        intent: SeekIntent,
+        change: Change<'_>,
         #[cfg(test)] schedule: &impl Schedule,
     ) -> (worker::End, worker::Cost) {
         #[cfg(not(test))]
@@ -362,33 +420,106 @@ impl<'a, SendPacket: FnMut(Datagram<'_>) -> io::Result<()>> Running<'a, '_, Send
         let route = self.route;
         let expires = self.expires;
         let fence = std::sync::Arc::clone(&self.published.fence);
+        let intent = match &change {
+            Change::Seek(intent) => intent,
+            Change::Url(intent) => &intent.at,
+        };
+        let SeekIntent {
+            expected_revision,
+            programme,
+            frame,
+            deadline,
+        } = *intent;
+        enum Plan<'a> {
+            Seek(reservation::SeekWork<'a>, transaction::SeekPlan),
+            Url(
+                (reservation::SwitchWork<'a>, std::time::Duration),
+                transaction::SwitchPlan,
+                super::UrlGrant,
+                std::sync::Arc<SwitchGate>,
+            ),
+        }
         let seek = (|| {
-            let work = self
-                .published
-                .stream
-                .seek_work(intent.programme, intent.frame)
-                .ok_or(Problem::InvalidState)?;
-            let plan = transaction::SeekPlan::new(intent.expected_revision)?;
-            let authorized = admission.try_authorized_at(
+            // Prepare owned metadata before taking LAN authority or session
+            // guards. No source I/O is possible until authorize returns.
+            let plan = match change {
+                Change::Seek(_) => Plan::Seek(
+                    self.published
+                        .stream
+                        .seek_work(programme, frame)
+                        .ok_or(Problem::InvalidState)?,
+                    transaction::SeekPlan::new(expected_revision)?,
+                ),
+                Change::Url(url) => Plan::Url(
+                    self.published
+                        .stream
+                        .switch_work(programme, frame, std::sync::Arc::clone(&url.gate))
+                        .ok_or(Problem::InvalidState)?,
+                    transaction::SwitchPlan::new(expected_revision, url.entry)?,
+                    route
+                        .registered
+                        .url_grant(url.session, url.policy, url.valid_through)?,
+                    url.gate,
+                ),
+            };
+            let (work, authorized) = admission.try_authorized_at(
                 state,
                 #[cfg(test)]
                 ClockSample::now,
                 |user, now| {
                     let mut sessions = try_sessions(state)?;
                     route.check_catalog(&sessions)?;
-                    plan.authorize(
-                        &route.registered,
-                        &self.published,
-                        &mut sessions,
-                        user,
-                        socket_binding(state, admission)?,
-                        now.monotonic,
-                        intent.deadline.min(expires),
-                    )
+                    let binding = socket_binding(state, admission)?;
+                    let deadline = deadline.min(expires);
+                    match plan {
+                        Plan::Seek(work, plan) => {
+                            let authorized = plan.authorize(
+                                &route.registered,
+                                &self.published,
+                                &mut sessions,
+                                user,
+                                binding,
+                                now.monotonic,
+                                deadline,
+                            )?;
+                            Ok((
+                                worker::MappingWork::Seek(work),
+                                AuthorizedChange::Seek(authorized),
+                            ))
+                        }
+                        Plan::Url((work, min_lead), plan, grant, gate) => {
+                            if !gate.pending() {
+                                return Err(Problem::Unavailable);
+                            }
+                            let (authorized, policy) = plan.authorize(
+                                grant,
+                                &route.registered,
+                                &self.published,
+                                &mut sessions,
+                                user,
+                                binding,
+                                now.monotonic,
+                                deadline,
+                            )?;
+                            // Do not fetch for a boundary the paced owner
+                            // cannot reach before this authorization ends.
+                            if now
+                                .monotonic
+                                .checked_add(min_lead)
+                                .is_none_or(|at| at >= authorized.deadline())
+                            {
+                                return Err(Problem::Unavailable);
+                            }
+                            Ok((
+                                worker::MappingWork::Url { work, policy, gate },
+                                AuthorizedChange::Url(authorized),
+                            ))
+                        }
+                    }
                 },
             )?;
             Ok::<_, Problem>(worker::SeekOnce {
-                programme: intent.programme,
+                programme,
                 work,
                 deadline: authorized.deadline().min(expires),
                 commit: move |apply: &mut reservation::SeekApply<'_>| {
@@ -401,26 +532,38 @@ impl<'a, SendPacket: FnMut(Datagram<'_>) -> io::Result<()>> Running<'a, '_, Send
                         |user, now| {
                             let mut sessions = try_sessions(state)?;
                             route.check_catalog(&sessions)?;
-                            authorized.commit(
-                                &fence,
-                                &mut sessions,
-                                user,
-                                socket_binding(state, admission)?,
-                                now.monotonic,
-                                |deadline| {
-                                    #[cfg(test)]
-                                    schedule.before_seek_apply();
-                                    #[cfg(test)]
-                                    let now = || schedule.seek_now();
-                                    #[cfg(not(test))]
-                                    let now = Instant::now;
-                                    if apply(deadline.min(expires), &now) {
-                                        Ok(())
-                                    } else {
-                                        Err(Problem::Unavailable)
-                                    }
-                                },
-                            )
+                            let binding = socket_binding(state, admission)?;
+                            let apply = |deadline: Instant| {
+                                #[cfg(test)]
+                                schedule.before_seek_apply();
+                                #[cfg(test)]
+                                let now = || schedule.seek_now();
+                                #[cfg(not(test))]
+                                let now = Instant::now;
+                                if apply(deadline.min(expires), &now) {
+                                    Ok(())
+                                } else {
+                                    Err(Problem::Unavailable)
+                                }
+                            };
+                            match authorized {
+                                AuthorizedChange::Seek(seek) => seek.commit(
+                                    &fence,
+                                    &mut sessions,
+                                    user,
+                                    binding,
+                                    now.monotonic,
+                                    apply,
+                                ),
+                                AuthorizedChange::Url(switch) => switch.commit(
+                                    &fence,
+                                    &mut sessions,
+                                    user,
+                                    binding,
+                                    now.monotonic,
+                                    apply,
+                                ),
+                            }
                         },
                     );
                     #[cfg(test)]
@@ -454,13 +597,37 @@ impl<'a, SendPacket: FnMut(Datagram<'_>) -> io::Result<()>> Running<'a, '_, Send
         admission: &ws::Admission<'_>,
         intent: SeekIntent,
     ) -> (worker::End, worker::Cost) {
-        self.drive_seek(
+        self.drive_change(
             clock,
             ptp,
             &mut captures,
             runtime,
             admission,
-            intent,
+            Change::Seek(intent),
+            schedule,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn run_with_url(
+        mut self,
+        clock: &mut BroadcastClock,
+        ptp: &ptp::Admission,
+        #[cfg(test)] schedule: &impl Schedule,
+        mut captures: worker::ClockInbox,
+        runtime: &tokio::runtime::Runtime,
+        admission: &ws::Admission<'_>,
+        intent: UrlIntent<'_>,
+    ) -> (worker::End, worker::Cost) {
+        self.drive_change(
+            clock,
+            ptp,
+            &mut captures,
+            runtime,
+            admission,
+            Change::Url(intent),
+            #[cfg(test)]
             schedule,
         )
     }

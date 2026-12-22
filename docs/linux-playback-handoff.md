@@ -79,6 +79,58 @@ timestamp progression, SSRC, route and roster do not restart. Status still has
 no presentation observation; sends do not justify one. This does not show
 hardware alignment, native scheduling latency, or live receiver presentation.
 
+### Private switch from sealed file to fixed HTTPS WAV
+
+The same owner can instead consume one prospective URL switch decision. Both
+sources are distinct, pre-registered catalog entries already in the same session
+queue. A trusted caller supplies the one-shot URL policy for that exact session,
+not a URL received over WSS. Fresh Control, the current revision and entry, and
+both source and graph scopes must be valid before any fetch and again at
+cutover. An active source that is not sealed is refused before any fetch. The
+prospective authorization must cover the remaining resource lease. A shorter or
+independently revocable playback grant is not supported; after cutover the
+original resource lease and fence remain the sole live owner.
+
+Fetch, parsing, preroll and cutover share one limit of 5 seconds from admission,
+shortened by the caller's deadline, the controller's credential or the resource
+lease. A boundary that the owner's minimum packet gap already places at or past
+that limit is refused before any fetch. This is a lower bound, not a forecast:
+the clock mapping has a bounded horizon and cannot vouch for a later boundary,
+so an admitted switch can still expire. The old source then keeps playing.
+
+The narrow importer uses one configured HTTPS origin with a pinned address,
+explicit roots, no private headers, no query, no redirect and no retry. It
+retains a complete fixed-length 48 kHz stereo PCM16 WAV of at most 4 MiB and at
+most 20 seconds of audio after verified body completion. This is not a
+kernel-sealed file, a generic proxy, or a new provider path. HTTP policy and
+provenance stay in the engine. The existing file root and descriptor admission
+rules remain in force for the old source.
+
+One scoped helper runs the fetch, parser and two-block preroll; the old source
+continues during open and stall. Pending cancellation wakes the helper and
+competes with the exact cutover claim. It never closes an otherwise valid old
+output. Resource retirement closes the existing fence, then cancels and joins
+the helper and decoder. The paced path does not await I/O, retry, or free the
+last body reference. Cancellation or expiry before the boundary wakes the helper
+to free a staged body and its slot at once. If the owner has already taken the
+candidate, the helper waits for that poll to settle first. An installed body is
+pinned through scoped teardown. The URL slot permits one retained payload of up
+to 4 MiB process-wide, in addition to the existing Emby slot and sealed
+descriptor extent, plus transport/parser storage, scoped thread/runtime overhead
+and 768 bytes of preroll samples. These are static bounds, not a measurement of
+total memory, CPU, latency or audible continuity. The helper's idle runtime and
+its descriptors, but no rejected body, stay until scoped teardown so that the
+paced thread never closes them.
+
+The worker keeps its clock, cadence, RTP identity and exact physical fence.
+Only a due full old block and a ready, authorized candidate in a valid send
+window can install a new content epoch. A successful claim changes the active
+queue entry, generation and revision together, without rewriting the queue
+or the historical start receipt. No fallback follows a committed switch. This
+slice permits one switch **or** one same-source sealed seek, not both; URL
+seek, arbitrary source graphs, a public issuer, hardware alignment and
+receiver presentation are not provided.
+
 ## Termination and isolation
 
 The private endpoint owns the resource lifetime. Peer loss, malformed or unexpected handoff, resource expiry/revocation, explicit stop or shutdown, service-wide authority unsafety, graph/route loss, clock failure, missed send window, decoder failure, or transport failure closes the exact active fence before waiting for blocked work. Controller/grant revocation, binding replacement and request expiry retire eligible precommit work and block later receipt release; they do not undo resource-owned committed playback. No later queuing or stale completion may reactivate a closed fence. Monitor endpoint loss and expiry independently of a blocked collector/decode and of any request waiting for a reply. Reconcile the private terminal transaction and retire the matching registration before releasing resources; a stale task must not retire a successor. End-of-file drains only admitted, legal whole packets and records any omitted interval; EOF and kernel acceptance do not constitute presentation evidence. Stop closes ingress/egress, abandons remaining data and joins owned tasks before acknowledging shutdown. Endpoint loss and an uninterruptible kernel operation cannot be promised to join within a hard deadline; the existing supervisor must own containment/reaping, with fenced admission independent of join and no replay on restart. Already accepted kernel packets cannot be recalled. Other profiles and unrelated sessions retain their own lifetimes.

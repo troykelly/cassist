@@ -15,7 +15,7 @@ use crate::{
 pub use first_block::{FirstBlock, FirstBlockError, HandoffFence};
 use std::sync::atomic::{AtomicBool, Ordering};
 pub use stream::{DecodeJob, Decoded, Stream, StreamError, StreamPoll, StreamStart};
-pub(crate) use stream::{SeekApply, SeekReady, SeekWork};
+pub(crate) use stream::{SeekApply, SeekReady, SeekWork, SwitchGate, SwitchWork};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {

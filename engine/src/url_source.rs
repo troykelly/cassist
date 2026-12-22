@@ -3,12 +3,13 @@
 //! This is not a control endpoint or an HTTP forwarder. Only the trusted engine
 //! grantor may construct grants, after authenticating and authorizing a session.
 
+use crate::file_source::{RetainedUrlWave, MAX_MEMORY_BYTES};
 use hyper::{
     body::{Body, Bytes, Frame, Incoming, SizeHint},
     client::conn::http1,
     header::{
         HeaderValue, ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH,
-        COOKIE, HOST, LOCATION, TRANSFER_ENCODING,
+        CONTENT_RANGE, COOKIE, HOST, LOCATION, TRANSFER_ENCODING,
     },
     Request, Response, StatusCode,
 };
@@ -25,7 +26,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
-    sync::{watch, Semaphore, SemaphorePermit},
+    sync::{watch, OwnedSemaphorePermit, Semaphore, SemaphorePermit},
     time::{timeout_at, Instant},
 };
 use tokio_rustls::{
@@ -353,6 +354,179 @@ impl HttpSource {
             }
         }
         Err(Error::RedirectLimit)
+    }
+}
+
+/// Private one-shot transport policy, not an output grant. No raw request
+/// options, alternate origins, redirects, credentials, or replay escape.
+pub(crate) struct FixedHttpsWave(Box<HttpSource>);
+
+/// Category-only errors. Never attach a URL, header or dependency error.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum RetainError {
+    Transport(Error),
+    InvalidWave,
+}
+
+impl From<Error> for RetainError {
+    fn from(error: Error) -> Self {
+        Self::Transport(error)
+    }
+}
+
+/// Only this module can construct a completed, privately collected body.
+pub(crate) struct CollectedWave {
+    body: Box<[u8]>,
+    slot: OwnedSemaphorePermit,
+}
+
+impl CollectedWave {
+    pub(crate) fn into_parts(self) -> (Box<[u8]>, OwnedSemaphorePermit) {
+        (self.body, self.slot)
+    }
+}
+
+// Independent of Emby's single original-body slot. Together these paths can
+// retain at most 8 MiB of payload, excluding transport/parser overhead.
+static URL_WAVE_SLOT: std::sync::LazyLock<Arc<Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(Semaphore::new(1)));
+
+#[cfg(test)]
+pub(crate) static URL_WAVE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Observe reclamation of the process-wide slot. The body drops before its
+/// permit, so an available permit also proves the retained body is gone.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn url_wave_slot() -> &'static Semaphore {
+    &URL_WAVE_SLOT
+}
+
+impl FixedHttpsWave {
+    // Exercised through the actual private owner and importer fixtures. No
+    // production manager is authorized to issue this fixed policy yet.
+    #[allow(dead_code)]
+    pub(crate) fn new(
+        url: &str,
+        pin: IpAddr,
+        trust: HttpsTrust,
+        limits: Limits,
+    ) -> Result<Self, RetainError> {
+        let parsed = parse_absolute(url)?;
+        if parsed.scheme() != "https"
+            || parsed.query().is_some()
+            || !(44..=MAX_MEMORY_BYTES as u64).contains(&limits.body_bytes)
+        {
+            return Err(Error::InvalidPolicy.into());
+        }
+        let rule = OriginRule::new(&parsed.origin().ascii_serialization(), pin)?;
+        Ok(Self(Box::new(
+            HttpSource::authorize(
+                url,
+                vec![rule],
+                Some(trust),
+                PrivateHeaders::default(),
+                limits,
+            )?
+            .without_redirects(),
+        )))
+    }
+
+    /// Cancellation/deadline apply to this attempt, never confer live rights.
+    /// The caller retains its separately authorized shared output fence.
+    pub(crate) async fn retain(
+        self,
+        deadline: std::time::Instant,
+        cancelled: impl Future<Output = ()>,
+    ) -> Result<Arc<RetainedUrlWave>, RetainError> {
+        let before_deadline = || std::time::Instant::now() < deadline;
+        if !before_deadline() {
+            return Err(Error::Timeout.into());
+        }
+        let mut cancelled = std::pin::pin!(cancelled);
+        let collected = tokio::select! {
+            biased;
+            _ = &mut cancelled => return Err(Error::Revoked.into()),
+            collected = timeout_at(Instant::from_std(deadline), self.collect(deadline)) => {
+                collected.map_err(|_| Error::Timeout)??
+            }
+        };
+        if !before_deadline() {
+            return Err(Error::Timeout.into());
+        }
+        let parsed =
+            RetainedUrlWave::from_collected(collected).map_err(|_| RetainError::InvalidWave);
+        tokio::select! {
+            biased;
+            _ = &mut cancelled => Err(Error::Revoked.into()),
+            result = std::future::ready(parsed) => {
+                if before_deadline() { result.map(Arc::new) } else { Err(Error::Timeout.into()) }
+            }
+        }
+    }
+
+    async fn collect(self, deadline: std::time::Instant) -> Result<CollectedWave, Error> {
+        let slot = Arc::clone(&URL_WAVE_SLOT)
+            .try_acquire_owned()
+            .map_err(|_| Error::Busy)?;
+        let grant = self.0;
+        let url = &grant.initial;
+        let address = grant.destination(url)?;
+        let (response, driver) = timeout_at(
+            Instant::now() + grant.limits.open,
+            send(
+                url,
+                address,
+                grant.tls.as_ref(),
+                request(url, &grant.private)?,
+            ),
+        )
+        .await
+        .map_err(|_| Error::Timeout)??;
+        if response.status() != StatusCode::OK || response.headers().contains_key(CONTENT_RANGE) {
+            return Err(Error::Response);
+        }
+        // Hyper normalized CL+TE to TE; both unknown length and normalized
+        // chunked responses are inadmissible here. Never reparse raw HTTP.
+        let mut lengths = response.headers().get_all(CONTENT_LENGTH).iter();
+        let length = lengths
+            .next()
+            .and_then(|n| n.to_str().ok())
+            .filter(|n| !n.is_empty() && n.as_bytes().iter().all(u8::is_ascii_digit))
+            .and_then(|n| n.parse::<u64>().ok())
+            .ok_or(Error::Response)?;
+        if lengths.next().is_some() || response.headers().contains_key(TRANSFER_ENCODING) {
+            return Err(Error::Response);
+        }
+        if !(44..=grant.limits.body_bytes).contains(&length) {
+            return Err(Error::BodyLimit);
+        }
+        let mut transfer = Transfer::framed(response, driver, length)?;
+        if std::time::Instant::now() >= deadline {
+            return Err(Error::Timeout);
+        }
+        let mut body = vec![0; length as usize].into_boxed_slice();
+        let mut offset = 0;
+        loop {
+            if std::time::Instant::now() >= deadline {
+                return Err(Error::Timeout);
+            }
+            timeout_at(Instant::now() + grant.limits.read, transfer.fill())
+                .await
+                .map_err(|_| Error::Timeout)??;
+            let pending = std::mem::take(&mut transfer.pending);
+            if pending.is_empty() {
+                break;
+            }
+            let end = offset + pending.len();
+            body.get_mut(offset..end)
+                .ok_or(Error::BodyLimit)?
+                .copy_from_slice(&pending);
+            offset = end;
+        }
+        if offset != body.len() {
+            return Err(Error::Response);
+        }
+        Ok(CollectedWave { body, slot })
     }
 }
 
@@ -900,3 +1074,6 @@ impl SourceRead<'_> {
         self.permit = None;
     }
 }
+
+#[cfg(test)]
+mod retained_tests;

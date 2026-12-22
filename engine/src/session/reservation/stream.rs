@@ -5,12 +5,14 @@ use super::{
     first_block::{render_direct, ArmedFence, FRAMES},
     Basis, FirstBlockError, Graph, HandoffFence, Lease, Ready,
 };
+#[cfg(any(target_os = "linux", test))]
+use crate::Programme;
 use crate::{
     broadcast_clock::{
         ptp::window::{self, Budget},
         BroadcastClock,
     },
-    file_source::{self, SeekPreroll, WaveSelection},
+    file_source::{self, RetainedUrlWave, SeekPreroll, UrlSwitchPreroll, WaveSelection},
     graph::{LiveAnchorBasis, NodeId, ProcessingControl, ProcessingRender},
     processing::Anchor,
     rtp::{
@@ -18,14 +20,14 @@ use crate::{
         Datagram, PackedPoll,
     },
     session::output::SessionOutput,
-    ContentEpoch, Input, Programme,
+    ContentEpoch, Input,
 };
 use std::{
     cell::RefCell,
     io,
     num::NonZeroU64,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc,
     },
     time::Instant,
@@ -136,7 +138,144 @@ pub(crate) struct SeekReady<'a> {
     run: Arc<Run<'a>>,
     programme: u64,
     epoch: ContentEpoch,
-    preroll: SeekPreroll<'a>,
+    preroll: Staged<'a>,
+}
+
+enum Staged<'a> {
+    Seek(SeekPreroll<'a>),
+    Url {
+        wave: UrlSwitchPreroll<'a>,
+        gate: Arc<SwitchGate>,
+    },
+}
+
+impl<'a> Staged<'a> {
+    fn matches(&self, old: &WaveSelection<'_>) -> bool {
+        match self {
+            Self::Seek(wave) => wave.matches(old),
+            Self::Url { wave, gate } => gate.pending() && wave.matches_old(old),
+        }
+    }
+
+    fn frame(&self) -> u64 {
+        match self {
+            Self::Seek(wave) => wave.frame(),
+            Self::Url { wave, .. } => wave.frame(),
+        }
+    }
+
+    // Called only inside the physical fence, after every fallible check.
+    fn claim(self, epoch: ContentEpoch) -> Option<(WaveSelection<'a>, [[f32; SAMPLES]; 2])> {
+        match self {
+            Self::Seek(wave) => Some(wave.into_parts(epoch)),
+            Self::Url { wave, gate } if gate.claim() => Some(wave.into_parts(epoch)),
+            Self::Url { .. } => None,
+        }
+    }
+}
+
+/// The optional URL replacement has a cancellation lifetime independent of the
+/// live owner's physical egress fence. Only the final cutover may claim it.
+#[derive(Default)]
+pub(crate) struct SwitchGate {
+    state: AtomicU8,
+    wake: tokio::sync::Notify,
+}
+
+impl SwitchGate {
+    const PENDING: u8 = 0;
+    const CANCELLED: u8 = 1;
+    const INSTALLED: u8 = 2;
+
+    pub(crate) fn pending(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::PENDING
+    }
+
+    pub(crate) fn installed(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::INSTALLED
+    }
+
+    pub(crate) fn cancel(&self) -> bool {
+        if !self.transition(Self::CANCELLED) {
+            return false;
+        }
+        self.wake.notify_one();
+        true
+    }
+
+    /// One helper may wait. `notify_one` retains the permit if cancellation
+    /// wins between checking the flag and polling this future.
+    pub(crate) async fn cancelled(&self) {
+        while self.state.load(Ordering::Acquire) != Self::CANCELLED {
+            self.wake.notified().await;
+        }
+    }
+
+    fn claim(&self) -> bool {
+        self.transition(Self::INSTALLED)
+    }
+
+    fn transition(&self, next: u8) -> bool {
+        self.state
+            .compare_exchange(Self::PENDING, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+pub(crate) struct SwitchWork<'a> {
+    work: SeekWork<'a>,
+    gate: Arc<SwitchGate>,
+}
+
+impl<'a> SwitchWork<'a> {
+    /// Off-owner only. The caller retains an independent exact body keeper
+    /// until stream teardown and all decode loans have returned.
+    pub(crate) fn stage(
+        self,
+        candidate: Arc<RetainedUrlWave>,
+        cancel: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<SeekReady<'a>, file_source::Error> {
+        let Self { work, gate } = self;
+        let wave = work
+            .selection
+            .stage_url_switch(candidate, work.frame, cancel, || {
+                gate.pending() && !work.run.fence.revoked() && Instant::now() < deadline
+            })?;
+        Ok(SeekReady {
+            run: work.run,
+            programme: work.programme,
+            epoch: work.epoch,
+            preroll: Staged::Url { wave, gate },
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn switch_cancel_is_persistent_and_only_wins_while_pending() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Waker},
+    };
+
+    let cancelled = SwitchGate::default();
+    assert!(cancelled.pending());
+    let mut future = pin!(cancelled.cancelled());
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(future.as_mut().poll(&mut context).is_pending());
+    assert!(cancelled.cancel());
+    assert!(!cancelled.claim());
+    assert!(!cancelled.cancel());
+    assert!(future.as_mut().poll(&mut context).is_ready());
+    assert!(pin!(cancelled.cancelled()).poll(&mut context).is_ready());
+
+    let installed = SwitchGate::default();
+    assert!(installed.claim());
+    assert!(!installed.pending());
+    assert!(!installed.cancel());
+    assert!(!installed.claim());
 }
 
 impl<'a> SeekWork<'a> {
@@ -152,7 +291,7 @@ impl<'a> SeekWork<'a> {
             run: self.run,
             programme: self.programme,
             epoch: self.epoch,
-            preroll,
+            preroll: Staged::Seek(preroll),
         })
     }
 }
@@ -326,13 +465,50 @@ impl<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>> Stream<'a, '_, '_, Sink> {
     }
 
     /// Prepare only coordinates and an epoch; the worker performs positional reads.
+    #[cfg(any(target_os = "linux", test))] // same gate as the only composed caller
     pub(crate) fn seek_work(&self, programme: u64, frame: u64) -> Option<SeekWork<'a>> {
         let state = self.state.as_ref()?;
-        let delta = programme.checked_sub(state.programme)?;
-        if delta < FRAMES as u64 || delta % FRAMES as u64 != 0 || !state.fence.live() {
+        state.selection.check_seek(frame).ok()?;
+        self.mapping_work(programme, frame)
+    }
+
+    /// Only a sealed local source may be replaced. Refuse before the caller can
+    /// start a helper, open a socket or consume the one-shot policy. Also
+    /// returns the least time to the boundary: the owner enforces its minimum
+    /// gap between packets. That is a lower bound, not a forecast.
+    #[cfg(any(target_os = "linux", test))] // same gate as the only composed caller
+    pub(crate) fn switch_work(
+        &self,
+        programme: u64,
+        frame: u64,
+        gate: Arc<SwitchGate>,
+    ) -> Option<(SwitchWork<'a>, std::time::Duration)> {
+        let state = self.state.as_ref()?;
+        if !gate.pending() || !state.selection.is_sealed_local() {
             return None;
         }
-        state.selection.check_seek(frame).ok()?;
+        frame.checked_add(2 * FRAMES as u64)?;
+        let work = self.mapping_work(programme, frame)?;
+        // `state.programme` is unsent, so this many whole gaps must follow it.
+        let packets = programme.checked_sub(state.programme)? / FRAMES as u64;
+        let least = packets.checked_mul(state.min_gap_ns.get())?;
+        Some((
+            SwitchWork { work, gate },
+            std::time::Duration::from_nanos(least),
+        ))
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn mapping_work(&self, programme: u64, frame: u64) -> Option<SeekWork<'a>> {
+        let state = self.state.as_ref()?;
+        let delta = programme.checked_sub(state.programme)?;
+        if delta < FRAMES as u64
+            || delta % FRAMES as u64 != 0
+            || !state.fence.live()
+            || state.installed_anchor.is_some()
+        {
+            return None;
+        }
         programme.checked_add(2 * FRAMES as u64)?;
         let anchor = state.render.effective_anchor(state.basis.binding)?;
         let mut epoch = Programme::reserve_epoch().ok()?;
@@ -681,6 +857,7 @@ impl<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>> Active<'a, '_, '_, Sink> {
     ) -> Option<[f32; SAMPLES]> {
         let scope = self.run._lease.owner.scope;
         if !Arc::ptr_eq(&ready.run, &self.run)
+            || self.installed_anchor.is_some()
             || ready.programme != self.programme
             || self.output.head() != self.programme
             || !self.output.direct_live()
@@ -719,7 +896,7 @@ impl<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>> Active<'a, '_, '_, Sink> {
                 if !checked_window() || authority_now() >= deadline {
                     return None;
                 }
-                let (selection, [first, second]) = ready.preroll.into_parts(ready.epoch);
+                let (selection, [first, second]) = ready.preroll.claim(ready.epoch)?;
                 reanchor.apply();
                 self.installed_anchor = Some(next);
                 self.output.install_seek(frame, ready.epoch);
