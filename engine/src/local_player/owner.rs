@@ -6,7 +6,7 @@
 
 use super::{
     client::ask,
-    protocol::{LanAnswer, PairCode, PairingEntry, RemovalSave, Request, Response},
+    protocol::{LanAnswer, LanReport, PairCode, PairingEntry, RemovalSave, Request, Response},
     zone::Zone,
 };
 use crate::lan::GrantId;
@@ -508,8 +508,30 @@ Correct the date and time. Then run this again."
     }
 }
 
+/// Network control in words, for `status`.
+pub(super) fn lan_status(lan: &LanReport) -> String {
+    let address = lan.address.as_deref().filter(|address| is_address(address));
+    let mut text = match lan.state.as_str() {
+        "running" => "Network control of this player is on.".into(),
+        "starting" => "\
+Network control of this player is still starting.
+Wait a few seconds. Then run this again."
+            .into(),
+        "failed" => lan_failed(lan.reason.as_deref().unwrap_or("lan_unavailable")),
+        other => format!(
+            "Network control of this player is in a state this command does not know: {}",
+            unknown(other)
+        ),
+    };
+    if let Some(address) = address {
+        let _ = write!(text, "\nIts address is:\n{address}");
+    }
+    text.push('\n');
+    text
+}
+
 /// Why network control does not run, and what to do.
-pub(super) fn lan_failed(reason: &str) -> String {
+fn lan_failed(reason: &str) -> String {
     let (cause, step) = lan_reason(reason).unwrap_or_else(|| {
         let name = unknown(reason);
         (
