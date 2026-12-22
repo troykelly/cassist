@@ -236,9 +236,22 @@ class PairingFile:
         ``unsent`` lets its code be used again. If the write fails, this object
         still counts it as ended, and the next write carries it.
         """
+
+        def change(data: dict[str, Any]) -> bool:
+            if attempt not in data["attempts"]:
+                return False
+            # An earlier change may have dropped the note, because it ran before
+            # the attempt itself was written.
+            self._ended[attempt] = unsent
+            return bool(self._apply_ended(data))
+
         self._open.pop(attempt, None)
         self._ended[attempt] = unsent
-        await self.settle()
+        try:
+            await self._change(change, may_wait=True)
+        except StorageFailed:
+            self._ended[attempt] = unsent
+            raise
 
     async def settle(self) -> None:
         """Write what an earlier failure left unwritten."""
