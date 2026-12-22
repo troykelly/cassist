@@ -125,9 +125,8 @@ back, and the new build is removed. A failed first install removes the service.
 
 Before `install` or `upgrade` changes anything, short-lived services with the same
 protection run the check below and try io_uring, which must be blocked. A machine
-that fails is refused, also if only io_uring could not be tested. Where systemd
-cannot run such a service at all, the tool says so, and the check waits until the
-player starts, but nothing then tests io_uring. The tool also warns if
+that fails is refused. So is one where such a service cannot be run or io_uring
+cannot be tested, because then nothing is known. The tool also warns if
 less than 2 GB of disk space or 1 GB of memory and swap is free. Those limits
 are guesses: no build on a small machine has been measured.
 

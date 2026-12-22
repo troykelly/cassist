@@ -2417,8 +2417,15 @@ class PrivateInstallTest(unittest.TestCase):
         (self.state / 'probe-exit').write_text('1')
         self.refuse('could not be tested whether io_uring is blocked', lambda: self.upgrade_to('two'))
         (self.state / 'probe-exit').unlink()
-        (self.state / 'rehearsal-exit').write_text('1')  # For example, too old for one of the options.
-        self.assertIn('nothing then tests whether io_uring is blocked', '\n'.join(self.upgrade_to('two').output))
+        # No test service could run at all, for example because systemd is too old or systemd-run is missing.
+        (self.state / 'rehearsal-exit').write_text('1')
+        self.refuse('could not run a short test service, so nothing is known .*systemd-run: 1',
+                    lambda: self.upgrade_to('two'))
+        (self.state / 'rehearsal-exit').unlink()
+        (self.stubs / 'systemd-run').unlink()
+        self.refuse('nothing is known .*No such file', lambda: self.upgrade_to('two'))
+        self.assertFalse((self.state / 'cargo').exists())
+        self.assert_running('one')
 
     def test_a_blocked_first_install_leaves_nothing(self):
         (self.state / 'rehearsal-exit').write_text('217')

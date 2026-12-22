@@ -1245,9 +1245,9 @@ class Installer:
         if code in CHECK_FAILURES:
             raise Refused(f'{failed}{self.explain(code)}.')
         if code != 0:
-            self.say(f'The service\'s protection could not be tested first ({shown(err.strip()[:200]) or code}). It is '
-                     'tested when the player starts, except that nothing then tests whether io_uring is blocked.')
-            return
+            raise Refused('systemd could not run a short test service, so nothing is known about the protection the '
+                          f'player would get here ({shown(err.strip()[:200]) or f"systemd-run: {code}"}). The new '
+                          'version was not installed. systemd may say more: journalctl --user -n 50')
         code, err = self.sandboxed(entry, sys.executable, '-I', '-S', '-c', PROBE,
                                    str(os.stat('/proc/self/ns/net').st_ino))
         if code == 79:
