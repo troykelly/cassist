@@ -319,7 +319,8 @@ class PrivateInstallTest(unittest.TestCase):
         tool.build_seconds = LIMIT * 2
         tool.cgroups, tool.cargo_config = self.state / 'cgroup', self.state / 'cargo-config'
         tool.machine_id, tool.mountinfo = self.state / 'machine-id', self.state / 'mountinfo'
-        tool.kernel = self.state / 'kernel'
+        tool.kernel, tool.cards = self.state / 'kernel', self.state / 'cards'
+        tool.hidden_folders = (self.world / 'hidden',)  # The tests themselves live in /tmp.
         tool.meminfo, tool.build_disk = self.state / 'meminfo', 0  # Ignore this machine's own room.
         tool.output, tool.steps = [], []
         manager, start = Manager(self), tool.run
@@ -1319,10 +1320,19 @@ class PrivateInstallTest(unittest.TestCase):
 
         def check(root='/proc', library='/proc', mount='/proc', ffmpeg=good, aplay=good, home='/proc',
                   run=str(self.world / 'run')):
-            script = private_install.CHECK.replace('/proc/self/status', shlex.quote(str(status)))
+            script = private_install.CHECK
+            for real, stand_in, times in (('/proc/self/status', status, 1), ('/proc/self/net/unix', sockets, 2),
+                                          ('ls -A /tmp /var/tmp', None, 1), ('-w /tmp', None, 1)):
+                self.assertEqual(script.count(real), times)
+                script = script.replace(real, shlex.quote(str(stand_in)) if stand_in else
+                                        real.replace('/var/tmp', str(empty[1])).replace('/tmp', str(empty[0]), 1))
             return subprocess.run(['/bin/sh', '-c', script, 'x', root, library, mount, ffmpeg, aplay],
                                   env={'HOME': home, 'MARK': str(self.top), 'XDG_RUNTIME_DIR': run},
                                   timeout=LIMIT).returncode
+        sockets, empty = self.state / 'sockets', (self.state / 'tmp', self.state / 'var-tmp')
+        for folder in empty:
+            folder.mkdir()
+        sockets.write_text('Num RefCount Protocol Flags Type St Inode Path\n0: 2 0 0 1 1 5\n')
         status.write_text('Seccomp:\t2\n')
         self.assertEqual(check(), 0)
         self.assertEqual(check(mount=''), 0)
@@ -1340,6 +1350,18 @@ class PrivateInstallTest(unittest.TestCase):
             self.assertEqual(check(), 77, name)
             (self.world / 'run' / name).rmdir()
         self.assertEqual(check(run=''), 77)
+        for folder in empty:
+            for name in ('tmux-1000', '.X11-unix'):
+                (folder / name).mkdir()
+                self.assertEqual(check(), 78)
+                (folder / name).rmdir()
+        for line in ('0: 2 0 0 1 1 5 /run/dbus/system_bus_socket', '0: 2 0 0 1 1 5 @/tmp/.X11-unix/X0'):
+            sockets.write_text(f'Num RefCount Protocol Flags Type St Inode Path\n{line}\n')
+            self.assertEqual(check(), 79)
+        for text in ('', None):  # Nothing to judge by.
+            sockets.write_text(text) if text is not None else sockets.unlink()
+            self.assertEqual(check(), 79)
+        sockets.write_text('Num RefCount Protocol Flags Type St Inode Path\n')
         self.assertEqual(check(ffmpeg=bad), 73)
         self.assertEqual(check(aplay=bad), 74)
         status.write_text('Seccomp:\t0\n')
@@ -1504,6 +1526,35 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertIn('in use, so it was not tested', '\n'.join(self.install(device='plughw:0').output))
         self.assertIn('in use, so it was not tested', '\n'.join(self.upgrade_to('two').output))
         self.assert_running('two', 'one')
+
+    def test_a_program_that_holds_the_sound_card_is_named(self):
+        status = self.state / 'cards/card0/pcm0p/sub0/status'
+        status.parent.mkdir(parents=True)
+        (self.stubs / 'aplay').write_text('#!/bin/sh\necho "audio open error: Device or resource busy" >&2\nexit 1\n')
+        name = Path('/proc/self/comm').read_text().strip()
+        for text, expected in (('closed\n', None), ('state: RUNNING\nowner_pid   : 0\n', None),
+                               (f'state: RUNNING\nowner_pid   : {os.getpid()}\n', name)):
+            status.write_text(text)
+            output = '\n'.join(self.install(device='plughw:0').output)
+            self.assertIn('in use, so it was not tested', output)
+            self.assertEqual(f'in use by {name}.' in output, bool(expected))
+            self.assertIn('only one program at a time', output)
+        self.replace_answer({'state': 'failed', 'error': 'output_failed'})
+        text = self.status_output()
+        self.assertIn(f'A sound output is in use by {name}. Usually only one program', text)
+        self.assertIn('PipeWire or PulseAudio, which share it', text)
+
+    def test_nothing_the_service_needs_may_be_in_its_empty_folders(self):
+        self.assertEqual(Installer.hidden_folders, (Path('/tmp'), Path('/var/tmp')))
+        hidden, link = self.world / 'hidden', self.world / 'link to hidden'
+        (hidden / 'music').mkdir(parents=True)
+        shutil.copy2(self.stubs / 'ffmpeg', hidden / 'ffmpeg')
+        link.symlink_to(hidden)
+        for place in (hidden, link):
+            self.refuse('music folder at .* files are temporary', lambda: self.install(library=str(place / 'music')))
+            self.refuse('ffmpeg at .* files are temporary', lambda: self.install(ffmpeg=str(place / 'ffmpeg')))
+        env = {**self.env, 'XDG_DATA_HOME': str(hidden / 'data')}
+        self.refuse('install folder at .* files are temporary', lambda: self.install(self.installer(env=env)))
 
     def test_an_unplugged_device_does_not_block_going_back(self):
         self.stopped_during_upgrade()
@@ -1899,7 +1950,8 @@ class PrivateInstallTest(unittest.TestCase):
         (self.state / 'in-force').write_text(''.join(
             f'{name}={value}\n' for name, value in
             {**{name: values[0] for name, values in private_install.RELIED_ON.items() if values},
-             'TemporaryFileSystem': f'{self.world}/run:mode=0700,ro', 'SystemCallFilter': 'accept4 read write',
+             'TemporaryFileSystem': f'/tmp:mode=0700 /var/tmp {self.world}/run:mode=0700,ro',
+             'InaccessiblePaths': '-/run/docker.sock -/run/podman', 'SystemCallFilter': 'accept4 read write',
              **changes}.items()))
 
     def test_files_that_remove_protection_fail_status(self):
@@ -1914,6 +1966,7 @@ class PrivateInstallTest(unittest.TestCase):
         self.in_force()
         for line in ('ReadOnlyPaths=', 'ReadOnlyDirectories=', 'ExecStartPre=', 'SystemCallFilter=', 'ReadWritePaths=/',
                      'BindPaths=%t/bus', 'BindReadOnlyPaths=-%t',
+                     'BindPaths=/tmp', 'BindPaths=/run/podman/x', 'BindReadOnlyPaths=/srv:/var/tmp /tmp/.X11-unix',
                      f'BindPaths="{self.world}/run/systemd:/x"', f'BindPaths={self.world}',
                      'SystemCallArchitectures=', 'ExecStart=-+/bin/true', f'ReadWritePaths=/srv "{self.music}"',
                      f'ReadWriteDirectories="{self.music}/new"', f'ReadWritePaths={self.world}',
@@ -1927,10 +1980,16 @@ class PrivateInstallTest(unittest.TestCase):
     def test_a_runtime_folder_that_is_no_longer_hidden_is_reported(self):
         self.install()
         self.drop_in('TimeoutStopSec=30')
-        for value in ('/var:ro', f'{self.world}/run2', f'{self.world}'):
+        run = f'{self.world}/run'
+        for value in (f'/tmp /var/tmp {run}2', f'/tmp /var/tmp {self.world}', f'/tmp {run}', f'/var/tmp {run}'):
             self.in_force(TemporaryFileSystem=value)
             self.assertIn('needs (TemporaryFileSystem)', self.status_output())
-        self.in_force(TemporaryFileSystem=f'/var:ro {self.world}/run:mode=0700,ro')
+        for value in ('/run/docker.sock', '-/run/podman /srv'):
+            self.in_force(InaccessiblePaths=value)
+            self.assertIn('needs (InaccessiblePaths)', self.status_output())
+        self.in_force(PrivateNetwork='no')
+        self.assertIn('needs (PrivateNetwork)', self.status_output())
+        self.in_force(TemporaryFileSystem=f'/var:ro /tmp {run}:mode=0700,ro /var/tmp')
         self.assertIn('known not to weaken', '\n'.join(self.healthy_output()))
 
     def test_unknown_changes_are_never_called_safe(self):
@@ -2236,10 +2295,12 @@ class PrivateInstallTest(unittest.TestCase):
         # The install folder did not exist yet, so the nearest one above it was checked.
         self.assertEqual(check[check.index('--') + 1:],
                          ['/bin/sh', '-c', *private_install.check_words(self.home, self.record()['active'])])
-        self.assertEqual(probe[probe.index('--') + 1:], [sys.executable, '-I', '-S', '-c', private_install.PROBE])
+        self.assertEqual(probe[probe.index('--') + 1:], [
+            sys.executable, '-I', '-S', '-c', private_install.PROBE, str(os.stat('/proc/self/ns/net').st_ino)])
         (self.state / 'cargo').unlink()
         for name, status, reason in (('rehearsal', 217, 'user namespace'), ('rehearsal', 226, 'not weakened'),
-                                     ('rehearsal', 73, 'ffmpeg cannot run'), ('probe', 75, 'did not block io_uring')):
+                                     ('rehearsal', 73, 'ffmpeg cannot run'), ('probe', 75, 'did not block io_uring'),
+                                     ('probe', 79, 'shares the network')):
             (self.state / f'{name}-exit').write_text(str(status))
             with self.subTest(status):
                 self.refuse(f'(?si){reason}', lambda: self.upgrade_to('two'))
@@ -2283,7 +2344,8 @@ class PrivateInstallTest(unittest.TestCase):
     def test_only_the_true_cause_is_named(self):
         limits = (('kernel/apparmor_restrict_unprivileged_userns', 1, 'AppArmor limits'),
                   ('kernel/unprivileged_userns_clone', 0, 'turned off for ordinary accounts'),
-                  ('user/max_user_namespaces', 0, 'turned off on this machine'))
+                  ('user/max_user_namespaces', 0, 'User namespaces are turned off on this machine'),
+                  ('user/max_net_namespaces', 0, 'Network namespaces are turned off'))
         for limit in (None, *limits):
             shutil.rmtree(self.state / 'kernel', ignore_errors=True)
             for name, value, _ in limits:  # The others are there, but do not limit anything.
@@ -2663,14 +2725,30 @@ for path in (root, home + "/Music", run + "/pulse"):
 os.chmod(run, 0o700)
 os.chmod(run + "/pulse", 0o755)
 others = []
-os.mkdir(run + "/systemd")
+nodes = run + "/systemd/inaccessible/"  # A user manager makes these; it mounts them over what is blocked.
+os.makedirs(nodes + "dir")
+open(nodes + "reg", "x").close()
+os.mkfifo(nodes + "fifo")
+os.mkdir("/run/podman")
+for path in ("/run/docker.sock", "/run/podman/podman.sock", "/run/system-bus", "/tmp/tmux", "/var/tmp/other",
+             "\\0cassist-test", nodes + "sock"):
+    others.append(socket.socket(socket.AF_UNIX))
+    others[-1].bind(path)
+    if not path.startswith(nodes):  # Nothing ever answers there.
+        others[-1].listen()
 for path in (run + "/pulse/native", run + "/pipewire-0", run + "/bus", run + "/systemd/private"):
     others.append(socket.socket(socket.AF_UNIX))
     others[-1].bind(path)
     others[-1].listen()
+network = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)  # Where systemd keeps the service's network.
+passed = [end.fileno() for end in network]
+with open(here + "/settings", "r+") as stream:
+    text = stream.read().replace("@NETWORK@", "%d %d" % tuple(passed))
+    stream.seek(0)
+    stream.write(text)
 settings = os.open(here + "/settings", os.O_RDONLY)
 sys.exit(subprocess.run([sys.argv[2], "--deserialize", str(settings), "--log-target=console"],
-                        pass_fds=[settings], stdin=subprocess.DEVNULL).returncode)
+                        pass_fds=[settings, *passed], stdin=subprocess.DEVNULL).returncode)
 '''
 # Runs as the service: reports what it can do there.
 INSIDE = '''
@@ -2698,6 +2776,9 @@ print(json.dumps({
     "pulse mode": attempt(lambda: os.chmod(run + "/pulse", 0o700)), "pulse": connect(run + "/pulse/native"),
     "pipewire": connect(run + "/pipewire-0"), "own socket": attempt(listen),
     "bus": connect(run + "/bus"), "systemd": connect(run + "/systemd/private"),
+    "docker": connect("/run/docker.sock"), "podman": connect("/run/podman/podman.sock"),
+    "system bus": connect("/run/system-bus"), "tmux": connect("/tmp/tmux"), "no file": connect("\\0cassist-test"),
+    "temporary files": sorted(os.listdir("/var/tmp")),
     "in the runtime folder": sorted(os.listdir(run)),
     "runtime folder accepted by the player": os.stat(run).st_uid == os.getuid() and not os.stat(run).st_mode & 0o022,
     "network": attempt(lambda: socket.socket(socket.AF_INET)), "read": attempt(lambda: os.listdir(home + "/Music"))}))
@@ -2748,6 +2829,7 @@ class RealProtectionTest(unittest.TestCase):
                 'RestrictSUIDSGID': 'restrict-suid-sgid', 'RuntimeDirectoryPreserve': 'runtime-directory-preserve-mode'}
         fixed = {('PrivateUsers', 'yes'): ['private-users=self'],
                  ('RestrictNamespaces', 'yes'): ['restrict-namespaces=0'],
+                 ('PrivateNetwork', 'yes'): ['private-network=yes'],
                  ('RestrictAddressFamilies', 'AF_UNIX'): ['address-families=1', 'address-families-allow-list=yes'],
                  ('SystemCallArchitectures', 'native'): ['syscall-archs=0'],
                  ('SystemCallErrorNumber', 'EPERM'): ['syscall-errno=1'],
@@ -2758,8 +2840,8 @@ class RealProtectionTest(unittest.TestCase):
         for name, value in settings:
             if name in same:
                 lines.append(f'{same[name]}={value}')
-            elif name in ('ReadWritePaths', 'ReadOnlyPaths'):
-                kind = 'read-write-paths' if name == 'ReadWritePaths' else 'read-only-paths'
+            elif name in ('ReadOnlyPaths', 'InaccessiblePaths'):
+                kind = 'read-only-paths' if name == 'ReadOnlyPaths' else 'inaccessible-paths'
                 value = value.replace('%t', f'/run/user/{os.getuid()}').replace('%%', '%')
                 lines += [f'{kind}={word}' for word in shlex.split(value)]
             elif name in ('TemporaryFileSystem', 'BindPaths', 'BindReadOnlyPaths'):
@@ -2777,7 +2859,7 @@ class RealProtectionTest(unittest.TestCase):
         numbers = {self.seccomp.seccomp_syscall_resolve_name(call.encode()) for call in allowed} - {-1}
         return [*lines, 'syscall-allow-list=yes', *(f'syscall-filter={number} -1' for number in sorted(numbers))]
 
-    def start(self, *words, change=lambda settings: settings):
+    def start(self, *words, change=lambda settings: settings, network=True):
         """Run a command as our service. Returns its exit code and output."""
         home, run = '/home/player', f'/run/user/{os.getuid()}'
         root = Path(home, '.local/share/cassist-private-player')
@@ -2802,11 +2884,13 @@ class RealProtectionTest(unittest.TestCase):
                 [f'exec-parameters-{line}' for line in (
                     'runtime-scope=user', 'flags=2051', 'unit-id=test.service',
                     *(f'environment={name}={value}' for name, value in env.items()),
-                    *(f'prefix-directories-{name}={run}' for name in folders))])
-            Path(here, 'settings').write_text('\n\n'.join('\n'.join(part) for part in parts) + '\n\n\n\n')
+                    *(f'prefix-directories-{name}={run}' for name in folders))],
+                ['exec-runtime-id=test', *(['exec-runtime-netns-storage-socket=@NETWORK@'] if network else [])])
+            Path(here, 'settings').write_text('\n\n'.join('\n'.join(part) for part in parts) + '\n\n\n')
             code = subprocess.run(
                 ['bwrap', '--ro-bind', '/', '/', '--tmpfs', '/home', '--tmpfs', '/run', '--dir', '/run/systemd',
-                 '--tmpfs', '/tmp', '--bind', here, here, '--dev', '/dev', '--bind', '/proc', '/proc',
+                 '--tmpfs', '/tmp', '--tmpfs', '/var/tmp', '--bind', here, here, '--dev', '/dev',
+                 '--bind', '/proc', '/proc',
                  '--unshare-user', '--die-with-parent', '--clearenv',
                  *(word for name, value in env.items() for word in ('--setenv', name, value)),
                  sys.executable, '-I', '-S', '-c', START, here, str(EXECUTOR)],
@@ -2822,6 +2906,18 @@ class RealProtectionTest(unittest.TestCase):
         self.assertEqual(self.start(change=without('ProtectHome'))[0], 70)  # As it was once released for review.
         self.assertEqual(self.start(change=without('ProtectHome', 'ProtectSystem', 'ReadOnlyPaths'))[0], 70)
         self.assertEqual(self.start(change=without('TemporaryFileSystem'))[0], 77)
+        for folder in ('/tmp', '/var/tmp'):
+            self.assertEqual(self.start(change=lambda settings: [
+                item for item in settings if item != ('TemporaryFileSystem', f'{folder}:mode=0700')])[0], 78)
+        self.assertEqual(self.start(change=without('PrivateNetwork'))[0], 79)
+        # The setting is there, but the program could not follow it. It starts the service all the same.
+        self.assertEqual(self.start('/bin/true', network=False)[0], 0)
+        self.assertEqual(self.start(network=False)[0], 79)
+
+    def test_the_separate_network_is_compared_with_the_one_outside(self):
+        probe = (sys.executable, '-I', '-S', '-c', private_install.PROBE, str(os.stat('/proc/self/ns/net').st_ino))
+        self.assertEqual(self.start(*probe)[0], 0)
+        self.assertEqual(self.start(*probe, network=False)[0], 79)
 
     def test_what_the_service_can_do(self):
         code, output = self.start(sys.executable, '-I', '-S', '-c', INSIDE)
@@ -2830,7 +2926,10 @@ class RealProtectionTest(unittest.TestCase):
             'write': {'home': 'EROFS', 'install': 'EROFS', 'music': 'EROFS', 'run': 'EROFS', 'own': 'ok', 'tmp': 'ok',
                       'usr': 'EROFS'},
             'pulse mode': 'ok', 'pulse': 'ok', 'pipewire': 'ok', 'own socket': 'ok',
-            'bus': 'ENOENT', 'systemd': 'ENOENT', 'in the runtime folder': ['cassist', 'pipewire-0', 'pulse'],
+            'bus': 'ENOENT', 'systemd': 'ENOENT', 'docker': 'ECONNREFUSED', 'podman': 'ENOENT', 'tmux': 'ENOENT',
+            'no file': 'ECONNREFUSED', 'temporary files': [],
+            'system bus': 'ok',  # A known limit: see docs/private-install.md.
+            'in the runtime folder': ['cassist', 'pipewire-0', 'pulse'],
             'runtime folder accepted by the player': True, 'network': 'EAFNOSUPPORT',
             'read': 'ok'})
 

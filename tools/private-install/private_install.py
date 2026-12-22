@@ -66,20 +66,28 @@ IO_URING = ('io_uring_setup', 'io_uring_enter', 'io_uring_register')
 # connecting to a socket, and through the user's D-Bus, systemd or Podman it could
 # start others outside this protection. So the runtime folder (%t) is empty but for
 # our own folder and the sound servers. The PulseAudio library must be able to set
-# its folder's mode, or it does not connect.
+# its folder's mode, or it does not connect. For the same reason the service gets an
+# empty /tmp (tmux keeps its socket there), no way to Docker or a system Podman, and
+# a network of its own, which also hides sockets that have no file.
 SANDBOX = ('NoNewPrivileges=yes', 'PrivateUsers=yes', 'ProtectSystem=strict', 'ProtectHome=read-only',
-           'ReadWritePaths=/tmp', 'TemporaryFileSystem=%t:mode=0700,ro', 'BindPaths=-%t/pulse',
+           'PrivateNetwork=yes', 'TemporaryFileSystem=/tmp:mode=0700', 'TemporaryFileSystem=/var/tmp:mode=0700',
+           'InaccessiblePaths=-/run/docker.sock -/run/podman', 'TemporaryFileSystem=%t:mode=0700,ro',
+           'BindPaths=-%t/pulse',
            'BindReadOnlyPaths=-%t/pipewire-0',
            'LockPersonality=yes', 'RestrictSUIDSGID=yes', 'RestrictNamespaces=yes', 'RestrictAddressFamilies=AF_UNIX',
            'SystemCallArchitectures=native', 'SystemCallFilter=@system-service',
            'SystemCallFilter=~' + ' '.join(IO_URING), 'SystemCallErrorNumber=EPERM')
 # Values that systemd must report as in force, whatever other files say. in_place()
 # also checks SystemCallFilter, which systemd reports as a long list.
-RELIED_ON = {**{name: ('yes',) for name in ('NoNewPrivileges', 'PrivateUsers', 'LockPersonality', 'RestrictSUIDSGID',
-                                            'RestrictNamespaces', 'RuntimeDirectoryPreserve')},
-             'TemporaryFileSystem': (), 'ProtectSystem': ('strict',), 'ProtectHome': ('read-only', 'yes', 'tmpfs'),
-             'RestrictAddressFamilies': ('AF_UNIX',),
-             'KillMode': ('control-group', 'mixed')}
+RELIED_ON = {
+    **{name: ('yes',) for name in (
+        'NoNewPrivileges', 'PrivateUsers', 'PrivateNetwork', 'LockPersonality', 'RestrictSUIDSGID',
+        'RestrictNamespaces', 'RuntimeDirectoryPreserve')},
+    'TemporaryFileSystem': (), 'InaccessiblePaths': (),  # See in_place().
+    'ProtectSystem': ('strict',), 'ProtectHome': ('read-only', 'yes', 'tmpfs'),
+    'RestrictAddressFamilies': ('AF_UNIX',), 'KillMode': ('control-group', 'mixed')}
+HIDDEN = ('/tmp', '/var/tmp')  # With %t, the folders that are empty for the service.
+BLOCKED = ('/run/docker.sock', '/run/podman')
 # Settings in other files that cannot weaken the protection. Anything not known
 # here is reported as unconfirmed, never as safe.
 HARMLESS = {'Description', 'Documentation', 'StartLimitIntervalSec', 'StartLimitInterval', 'StartLimitBurst',
@@ -92,12 +100,17 @@ CLEARING_REMOVES = {'ReadOnlyPaths', 'ExecStartPre', 'SystemCallFilter', 'System
 WITH_IO_URING = {'@aio', '@system-service', '@known', *IO_URING}
 # Tries io_uring in the sandbox. Without a filter this harmless call fails with
 # EFAULT, so any other error means that it was blocked or does not exist.
-PROBE = ('import ctypes, errno, sys; call = ctypes.CDLL(None, use_errno=True).syscall; '
-         'sys.exit(75 if call(425, 1, None) >= 0 or ctypes.get_errno() == errno.EFAULT else 0)')
+# The argument is the network outside, which the service cannot find out by itself.
+PROBE = ('import ctypes, errno, os, sys; call = ctypes.CDLL(None, use_errno=True).syscall; '
+         'sys.exit(79 if str(os.stat("/proc/self/ns/net").st_ino) in sys.argv[1:] else '
+         '75 if call(425, 1, None) >= 0 or ctypes.get_errno() == errno.EFAULT else 0)')
 # Runs in the service's own sandbox before every start. systemd can skip file
 # protection without an error when it lacks permission, so prove it is there. The
 # user can normally write to the first two folders tested, so a failed write test
 # there means that the protection works. rehearse() checks that outside the service.
+# If systemd cannot make a separate network, it only logs that and goes on. The list
+# of sockets belongs to a network: a shared one always shows those of the systemd that
+# started the service, and a new one shows none that have a name.
 CHECK = '; '.join((
     'PATH=/usr/bin:/bin',
     '[ -d "$2" ] || exit 72',
@@ -107,6 +120,8 @@ CHECK = '; '.join((
     '[ -d "$XDG_RUNTIME_DIR" ] || exit 77',
     'for f in "$XDG_RUNTIME_DIR"/* "$XDG_RUNTIME_DIR"/.[!.]*; do case "${f##*/}" in '
     'cassist|pulse|pipewire-0) ;; *) [ ! -e "$f" ] || exit 77 ;; esac; done',
+    '[ -w /tmp ] && [ -z "$(ls -A /tmp /var/tmp | grep -v "^/.*:$")" ] || exit 78',
+    'grep -q "^Num" /proc/self/net/unix && ! grep -q " [/@]" /proc/self/net/unix || exit 79',
     'grep -q "^Seccomp:.*2$" /proc/self/status || exit 71',
     '"$4" -version </dev/null >/dev/null 2>&1 || exit 73',
     '"$5" --version </dev/null >/dev/null 2>&1 || exit 74'))
@@ -122,16 +137,21 @@ CHECK_FAILURES = {
     76: 'the service could write to the music folder, so its file protection is not in force',
     77: ('the service could reach other programs through your runtime folder, such as D-Bus or systemd, and through '
          'them leave its protection'),
+    78: ('the service does not have its own empty /tmp and /var/tmp, so it could reach other programs through sockets '
+         'there'),
+    79: ('the service shares the network of this machine, so it could reach other programs through sockets that have '
+         'no file'),
     203: 'the service could not run its program (exit {})',
     217: 'systemd could not set up the user namespace for the service (exit {})',
+    225: 'systemd could not set up a separate network for the service (exit {})',
     226: 'systemd could not set up the protected view of the files for the service (exit {})',
     227: 'systemd could not stop the service from gaining privileges (exit {})',
     228: 'systemd could not set up the system call filter for the service (exit {})',
     230: 'systemd could not lock the execution domain of the service (exit {})',
     232: 'systemd could not limit the network access of the service (exit {})',
     233: 'systemd could not prepare the runtime folder (exit {})'}
-NOT_PROTECTED = {70, 71, 76, 77, 217, 226, 227, 228, 230, 232}
-NEED_NAMESPACES = {70, 76, 77, 217, 226}  # These can fail because user namespaces are not allowed.
+NOT_PROTECTED = {70, 71, 76, 77, 78, 79, 217, 225, 226, 227, 228, 230, 232}
+NEED_NAMESPACES = {70, 76, 77, 78, 79, 217, 225, 226}  # These can fail because user namespaces are not allowed.
 # The player's answers that prove neither health nor failure.
 BUSY = {'player_busy', 'library_busy', 'busy', 'timed_out', 'request_timed_out'}
 
@@ -210,7 +230,9 @@ def in_place(name, value, run):
     if name == 'SystemCallFilter':  # '~' starts a list of what is denied, with everything else allowed.
         return not value.startswith('~') and not set(IO_URING) & set(value.split())
     if name == 'TemporaryFileSystem':
-        return any(word.partition(':')[0] == run for word in value.split())
+        return {run, *HIDDEN} <= {word.partition(':')[0] for word in value.split()}
+    if name == 'InaccessiblePaths':
+        return set(BLOCKED) <= {word.lstrip('+-') for word in value.split()}
     return value in RELIED_ON[name]
 
 
@@ -223,12 +245,13 @@ def unit_text(binary, entry):
     for name in SETTINGS:
         words += ['--' + name, quote(entry[name])]
     command = ':' + quote(str(binary)) + ' ' + ' '.join(words)
-    # ProtectSystem=strict makes folders read-only to the player and its children,
-    # except RuntimeDirectory, PulseAudio's folder and /tmp, where ALSA's dmix shares
-    # a socket with other programs. The library is listed too, in case it is under
-    # /tmp; '-' lets the check below report a missing one. Neither covers a filesystem
-    # that is mounted after the start. Devices stay visible for the sound card. The
-    # sound servers' sockets must be there first, or the service does not see them.
+    # ProtectSystem=strict and ProtectHome make folders read-only to the player and its
+    # children, except RuntimeDirectory, PulseAudio's folder and the private /tmp. The
+    # library is listed too, in case neither covers it; '-' lets the check below report
+    # a missing one. None covers a filesystem that is mounted after the start. Devices
+    # stay visible for the sound card. ALSA's dmix shares it through shared memory; only
+    # on very old kernels did that need a socket in /tmp. The sound servers' sockets
+    # must be there first, or the service does not see them.
     library = quote('-' + entry['library'])
     check = ':/bin/sh -c ' + ' '.join(map(quote, check_words(binary.parents[1], entry)))
     sandbox = '\n'.join(SANDBOX)
@@ -372,6 +395,8 @@ class Installer:
     build_seconds = 6 * 3600
     machine_id = Path('/etc/machine-id')
     kernel = Path('/proc/sys')
+    cards = Path('/proc/asound')
+    hidden_folders = tuple(map(Path, HIDDEN))
     mountinfo = Path('/proc/self/mountinfo')
     cgroups = Path('/sys/fs/cgroup')
     meminfo = Path('/proc/meminfo')
@@ -712,6 +737,18 @@ class Installer:
         if record['machine'] != key:
             raise Refused(f'The recorded owner exception names another machine. {advice}')
 
+    def hidden_problems(self, entry):
+        """What the service needs must not be in a folder that is empty for it."""
+        problems = []
+        for what, path in (('The install folder', self.root), ('The music folder', entry['library']),
+                           ('ffmpeg', entry['ffmpeg']), ('aplay', entry['aplay'])):
+            for folder in self.hidden_folders:
+                if path and folder in (real(path), *real(path).parents, Path(path), *Path(path).parents):
+                    problems.append(f'{what} at {shown(str(path))} is in {folder}, where files are temporary. The '
+                                    'service has its own empty folder there and would not see it. Use another place.')
+                    break
+        return problems
+
     # Preflight: read-only, and collects every problem before refusing.
 
     def machine_problems(self):
@@ -893,11 +930,11 @@ class Installer:
         if (name == 'ReadOnlyPaths' or name == 'SystemCallFilter' and value.startswith('~')
                 or (name, value) == ('SystemCallArchitectures', 'native')):
             return ''
-        if name in ('BindPaths', 'BindReadOnlyPaths'):  # May bring back what the runtime folder hides.
-            run = real(self.run_folder)
+        if name in ('BindPaths', 'BindReadOnlyPaths'):  # May bring back what is hidden.
+            hidden = [real(path) for path in (self.run_folder, *HIDDEN, *BLOCKED)]
             for word in value.replace('%t', self.run_folder).split():
                 source = real(word.strip('"\'').lstrip('+-').partition(':')[0])
-                if source == run or run in source.parents or source in run.parents:
+                if any(source == path or path in source.parents or source in path.parents for path in hidden):
                     return 'removed'
         if name == 'ReadWritePaths':
             try:
@@ -1025,6 +1062,7 @@ class Installer:
                 problems.append(f'{name} was not found. Install it, or give its location with --{name}.')
             elif not os.path.isfile(path) or not os.access(path, os.X_OK):
                 problems.append(f'{name} at {shown(path)} is missing or cannot be run.')
+        problems += self.hidden_problems(entry)
         library = entry['library']
         if entry['mount'] and not self.is_drive(entry['mount']):
             problems.append(f'The drive with the music is not mounted at {shown(entry["mount"])}.')
@@ -1053,7 +1091,7 @@ class Installer:
             code, _, err = self.run([entry['aplay'], '-q', '-D', device, '-t', 'raw', '-f', 'S16_LE',
                                      '-r', '48000', '-c', '2', '--nonblock', '-'], 5, data=bytes(19200))
             if code != 0 and 'busy' in err.lower():
-                self.say(f'The audio device {shown(device)} is in use, so it was not tested.')
+                self.say(f'The audio device {shown(device)} is in use, so it was not tested. {self.sound_users()}')
             elif code != 0:
                 problems.append(f'The audio device {shown(device)} could not be opened: '
                                 + shown(' '.join(err.split())[:300] or f'aplay exit {code}'))
@@ -1195,7 +1233,11 @@ class Installer:
         if code in CHECK_FAILURES:
             raise Refused(f'The player could not run as a service here, so nothing was changed: {self.explain(code)}.')
         if code == 0:
-            code, err = self.sandboxed(entry, sys.executable, '-I', '-S', '-c', PROBE)
+            code, err = self.sandboxed(entry, sys.executable, '-I', '-S', '-c', PROBE,
+                                       str(os.stat('/proc/self/ns/net').st_ino))
+            if code == 79:
+                raise Refused('The player could not run as a service here, so nothing was changed: '
+                              f'{self.explain(code)}.')
             if code == 75:
                 raise Refused('systemd did not block io_uring for the service, so the player and ffmpeg could reach '
                               'the network. Nothing was changed.')
@@ -1230,7 +1272,8 @@ class Installer:
                  'AppArmor limits user namespaces on this machine ({}), as Ubuntu 24.04 and 26.04 do by default. '),
                 ('kernel/unprivileged_userns_clone', '0',
                  'User namespaces are turned off for ordinary accounts ({}). '),
-                ('user/max_user_namespaces', '0', 'User namespaces are turned off on this machine ({}). ')):
+                ('user/max_user_namespaces', '0', 'User namespaces are turned off on this machine ({}). '),
+                ('user/max_net_namespaces', '0', 'Network namespaces are turned off on this machine ({}). ')):
             try:
                 if (self.kernel / name).read_text().strip() == value:
                     return text.format(f'{name.replace("/", ".")} is {value}')
@@ -1876,6 +1919,23 @@ class Installer:
             with shielded():
                 self.tidy()
 
+    def sound_users(self):
+        """Which programs hold a sound output now, as far as the system says, and what to do about it."""
+        names = set()
+        for path in self.cards.glob('card*/pcm*p/sub*/status'):
+            try:
+                owner = re.search(r'^owner_pid\s*:\s*([1-9]\d*)$', path.read_text(), re.M)
+            except OSError:
+                continue
+            if owner:
+                try:
+                    names.add(shown(Path(f'/proc/{owner[1]}/comm').read_text().strip()))
+                except OSError:
+                    names.add(f'process {owner[1]}')
+        text = f'A sound output is in use by {", ".join(sorted(names))}. ' if names else ''
+        return text + ('Usually only one program at a time can use a sound card directly. Close the other one, or '
+                       'install with --device default if this machine uses PipeWire or PulseAudio, which share it.')
+
     def sound_help(self, entry):
         return ('If there is no sound, run status: output_unavailable or output_failed means that aplay could not use '
                 f'{shown(entry["device"])} from the service. If the same device works with aplay in a terminal, the '
@@ -2046,7 +2106,7 @@ class Installer:
             elif player['state'] == 'failed':
                 problems.append('The player runs, but the last playback failed.')
                 if player.get('error') in ('output_unavailable', 'output_failed'):
-                    problems.append(self.sound_help(active))
+                    problems += [self.sound_users(), self.sound_help(active)]
             self.say(self.command_help())
             self.explain_linger()
         for problem in problems:

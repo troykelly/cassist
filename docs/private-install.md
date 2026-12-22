@@ -212,19 +212,59 @@ tool marks it and deletes everything in a marked one, so keep nothing there. It
 never deletes or uses a `build` folder with files but no mark. Each version is stored by commit with its SHA-256 digest. At
 most three are kept, always including the active and rollback versions.
 
-Every folder mounted when the service starts is read-only to it, including your
-home folder and the music. The exceptions are `$XDG_RUNTIME_DIR/cassist`,
-`$XDG_RUNTIME_DIR/pulse` and `/tmp`, which ALSA needs to
-share a sound card. This does not cover a drive mounted later, even inside the
-music folder: systemd does not protect it until the service restarts. The player
-itself only reads music. It may use the sound card, local sockets and child
-processes, but not open network connections. io_uring is blocked, because it
-gets around that limit; the player, `ffmpeg` and `aplay` do not need it. The service sees nothing in
-`$XDG_RUNTIME_DIR` but its own folder and the PulseAudio and PipeWire sockets, so
-it cannot ask your D-Bus, systemd or Podman to start programs outside. If the sound
-server itself is restarted, restart the player too. An
-install from before these were added gets them at the next `install`, `upgrade` or
-`rollback` with the current tool, and `status` says so until then. Names with spaces, `%`, quotes or
+### What the service may do, and what it may not
+
+The player reads music files, which may come from anywhere, so the service that
+runs it and `ffmpeg` is kept apart from the rest of your account.
+
+It protects against a damaged or hostile music file that takes over `ffmpeg` or
+the player. Such a program can
+
+- read your files, but not change them: everything mounted when the service
+  starts is read-only to it, including your home folder and the music. It can
+  write only to `$XDG_RUNTIME_DIR/cassist`, to `$XDG_RUNTIME_DIR/pulse`, and to
+  its own empty `/tmp` and `/var/tmp`;
+- not open network connections. It has a network of its own with nothing in it,
+  and io_uring, which gets around the older limit, is blocked;
+- not ask your D-Bus, systemd, Docker, Podman or tmux to start programs outside.
+  In `$XDG_RUNTIME_DIR` it sees only its own folder and the PulseAudio and
+  PipeWire sockets.
+
+It does **not** protect against
+
+- reading: it can read what you can read, though it has no network to send it;
+- sockets that a program keeps in your home folder. If such a program starts
+  others on request, that is a way out;
+- the sound server. The service must talk to it. PulseAudio loads its own modules
+  on request, and some of them use the network;
+- the system D-Bus in `/run/dbus`. PipeWire uses it to ask for steady playback. A
+  program there can ask system services for things. Those that matter normally ask
+  for a password first; what each one on your machine allows was not checked;
+- a drive mounted later, even inside the music folder: it stays writable to the
+  service until the service restarts;
+- stopping or disturbing your other programs, or faults in Linux or systemd.
+
+If the sound server itself is restarted, restart the player too: it still sees the
+old socket.
+
+An install from before a protection was added gets it at the next `install`,
+`upgrade` or `rollback` with the current tool, and `status` says so until then.
+
+### Sharing the sound card
+
+With PipeWire or PulseAudio, use `--device default`; they share the sound card.
+Without them, usually only one program at a time can use it directly. If another
+one holds it, playback fails with `output_failed`. `install` and `status` then name
+that program if the system says which it is. ALSA's own sharing (`dmix`) needs a
+socket in `/tmp` only on Linux kernels with a sound interface older than 2.0.8, and
+there the service cannot take part.
+
+Nothing the service needs may be in `/tmp` or `/var/tmp`: `install` refuses a music
+folder, `ffmpeg`, `aplay` or data folder there.
+
+### Names
+
+Names with spaces, `%`, quotes or
 backslashes work for the music folder and tools. Names that are not UTF-8 are
 refused. So are line breaks and control characters in the music folder's name,
 and those, quotes or backslashes in the data folder's name, because systemd
