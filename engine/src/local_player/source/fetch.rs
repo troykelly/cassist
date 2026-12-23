@@ -6,7 +6,7 @@
 
 use super::{explain, plain, Problem};
 use crate::{
-    audiobookshelf::{Client, Target},
+    audiobookshelf::{Client, Originals, Target},
     local_player::{library::MAX_NAME, owner::is_plain},
     url_source::{self, Limits, MAX_READ_BYTES},
 };
@@ -46,11 +46,13 @@ The connection broke, or the server was too slow. Nothing was kept. Run this aga
 /// Removed again when this is dropped, unless it got its final name.
 struct Staging(Option<PathBuf>);
 
+pub(super) const INCOMPLETE: &str = ".cassist-incomplete-";
+
 impl Staging {
     fn new(parent: &Path) -> Result<Self, Problem> {
         let mut random = [0; 8];
         getrandom::fill(&mut random).map_err(|_| NO_FOLDER)?;
-        let name = format!(".cassist-incomplete-{:016x}", u64::from_ne_bytes(random));
+        let name = format!("{INCOMPLETE}{:016x}", u64::from_ne_bytes(random));
         let path = parent.join(name);
         std::fs::create_dir(&path).map_err(|_| NO_FOLDER)?;
         Ok(Self(Some(path)))
@@ -98,6 +100,16 @@ pub(super) async fn fetch(
         _ => Path::new("."),
     };
     let originals = client.originals(target).await.map_err(explain)?;
+    copy(&originals, folder, parent, |_| Ok(())).await
+}
+
+/// `room` is asked before each piece is written.
+pub(super) async fn copy(
+    originals: &Originals<'_>,
+    folder: &Path,
+    parent: &Path,
+    mut room: impl FnMut(u64) -> Result<(), Problem>,
+) -> Result<usize, Problem> {
     let tracks = originals.tracks();
     // Before anything is copied, as far as the server tells.
     if !tracks
@@ -131,6 +143,7 @@ pub(super) async fn fetch(
         let name = file_name(index, tracks.len(), track.title.as_deref(), extension);
         let mut file = File::create_new(staging.path().join(name)).map_err(disk)?;
         while filled > 0 {
+            room(filled as u64)?;
             file.write_all(&block[..filled]).map_err(disk)?;
             left = left.saturating_sub(filled as u64);
             filled = stream.read(&mut block).await.map_err(transfer)?;

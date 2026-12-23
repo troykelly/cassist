@@ -278,7 +278,10 @@ pub(super) fn run(
     options: ServeOptions,
     passed: Result<Option<TcpListener>, &'static str>,
 ) -> Result<(), &'static str> {
-    let library = Library::open(&options.library)?;
+    let mut library = Library::open(&options.library)?;
+    if let Some(copies) = &options.copies {
+        library = library.with_copies(copies)?;
+    }
     let user = current_user()?;
     let directory = socket_directory(true)?;
     let lock = File::open(&directory).map_err(|_| "socket_unavailable")?;
@@ -420,15 +423,15 @@ pub(super) fn lock_player(shared: &Shared) -> MutexGuard<'_, Option<Player>> {
 }
 
 /// The listening socket, removed on drop if it is still the one bound here.
-struct Socket {
-    listener: UnixListener,
+pub(super) struct Socket {
+    pub(super) listener: UnixListener,
     path: PathBuf,
     identity: (u64, u64),
 }
 
 impl Socket {
     /// Call only while holding the directory lock: any socket found is stale.
-    fn bind(path: PathBuf) -> Result<Self, &'static str> {
+    pub(super) fn bind(path: PathBuf) -> Result<Self, &'static str> {
         match std::fs::symlink_metadata(&path) {
             Ok(found) if found.file_type().is_socket() => {
                 std::fs::remove_file(&path).map_err(|_| "socket_unavailable")?;

@@ -6,10 +6,11 @@
 //! and never opens the player's state folder. The player and its helpers get
 //! neither the key nor a connection, only complete files.
 
-use super::owner::is_plain;
+use super::{library::COPIES, owner::is_plain, protocol};
 use crate::audiobookshelf::{Client, Error, Id, MediaType, Target};
 use account::Account;
 use std::{
+    borrow::Cow,
     collections::HashMap,
     ffi::OsString,
     io::{self, Write as _},
@@ -19,7 +20,9 @@ use std::{
 use tokio::signal::unix::{signal, SignalKind};
 
 mod account;
+mod cache;
 mod fetch;
+mod service;
 
 /// What to tell the owner. Never holds anything that the server sent.
 type Problem = &'static str;
@@ -33,7 +36,19 @@ cassist-engine player source list --account FILE
 cassist-engine player source list --account FILE LIBRARY [PAGE]
 cassist-engine player source episodes --account FILE PODCAST
 cassist-engine player source fetch --account FILE --into FOLDER ITEM [EPISODE]
-\"add\" also takes --address IP and --ca CERTIFICATES.";
+\"add\" also takes --address IP and --ca CERTIFICATES.
+Or keep one running, and then leave out --account:
+cassist-engine player source serve --account FILE --cache FOLDER [--limit GIB]
+cassist-engine player source play ITEM [EPISODE]";
+const NOT_SHARED: Problem = "\
+The player does not find the copy. Start it with --source-cache and the same folder
+that the source service has after --cache.";
+const NOT_PLAYED: Problem = "\
+The copy is ready, but the player did not start it. To check the player, run:
+cassist-engine player status";
+/// In GiB.
+const DEFAULT_LIMIT: u64 = 20;
+const MAX_LIMIT: u64 = 16 * 1024;
 const INTERNAL: Problem = "This command could not start. Run it again.";
 const STOPPED: Problem = "Stopped. Nothing was kept.";
 
@@ -41,7 +56,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let problem = match carry_out(args) {
         Ok(text) => match io::stdout().write_all(text.as_bytes()) {
             Ok(()) => return Ok(()),
-            Err(_) => "The answer could not be shown.",
+            Err(_) => "The answer could not be shown.".into(),
         },
         Err(problem) => problem,
     };
@@ -82,6 +97,18 @@ impl Args {
         self.options.get(option).map(PathBuf::from)
     }
 
+    fn library(&self) -> Result<Id, Problem> {
+        self.id(0)?.ok_or(USAGE)
+    }
+
+    /// Counted from 1.
+    fn page(&self) -> Result<u32, Problem> {
+        match self.names.get(1) {
+            Some(page) => page.parse().ok().filter(|page| *page > 0).ok_or(USAGE),
+            None => Ok(1),
+        }
+    }
+
     fn id(&self, index: usize) -> Result<Option<Id>, Problem> {
         let name = self.names.get(index);
         name.map(|name| Id::new(name).map_err(|_| "This is no ID from the lists."))
@@ -89,25 +116,44 @@ impl Args {
     }
 }
 
-fn carry_out(mut args: impl Iterator<Item = OsString>) -> Result<String, Problem> {
+fn carry_out(mut args: impl Iterator<Item = OsString>) -> Result<String, Cow<'static, str>> {
     let command = args.next().ok_or(USAGE)?;
     let command = command.to_str().ok_or(USAGE)?;
     let known: &[&str] = match command {
         "add" => &["--account", "--url", "--address", "--ca"],
         "list" | "episodes" => &["--account"],
         "fetch" => &["--account", "--into"],
-        _ => return Err(USAGE),
+        "serve" => &["--account", "--cache", "--limit"],
+        "play" => &[],
+        _ => return Err(USAGE.into()),
     };
     let args = Args::read(args, known).ok_or(USAGE)?;
-    let file = args.path("--account").ok_or(USAGE)?;
+    match args.path("--account") {
+        Some(file) => with_account(command, &args, &file).map_err(Cow::from),
+        None => with_service(command, &args),
+    }
+}
+
+fn with_account(command: &str, args: &Args, file: &Path) -> Result<String, Problem> {
     // From here on this process holds the key. A helper of the player has the same
     // user and could otherwise read its memory.
     nix::sys::prctl::set_dumpable(false).map_err(|_| INTERNAL)?;
     // Before there is a runtime: finding the user makes one of its own, and this can
     // wait for input, a name or a lock. An early signal then simply ends it.
+    let mut service = None;
     let account = match (command, args.names.len()) {
-        ("add", 0) => new_account(&args)?,
-        ("list", _) | ("episodes", 1) | ("fetch", 1 | 2) => Account::open(&file)?,
+        ("add", 0) => new_account(args)?,
+        ("list", _) | ("episodes", 1) | ("fetch", 1 | 2) => Account::open(file)?,
+        ("serve", 0) => {
+            let limit = args.options.get("--limit");
+            let limit = limit.map_or(Some(DEFAULT_LIMIT), |limit| limit.parse().ok());
+            let limit = limit.filter(|limit| (1..=MAX_LIMIT).contains(limit));
+            let folder = args.path("--cache").ok_or(USAGE)?;
+            let cache = cache::Cache::open(&folder, limit.ok_or(USAGE)? << 30)?;
+            service = Some((cache, service::Place::take()?));
+            // Read once, before a player with network control starts.
+            Account::open(file)?
+        }
         _ => return Err(USAGE),
     };
     let client = account.client()?;
@@ -116,12 +162,15 @@ fn carry_out(mut args: impl Iterator<Item = OsString>) -> Result<String, Problem
         .build()
         .map_err(|_| INTERNAL)?;
     let work = async {
+        if let Some((cache, place)) = service {
+            return service::run(&client, cache, place).await;
+        }
         match (command, args.names.len()) {
-            ("add", _) => add(&client, &account, &file).await,
+            ("add", _) => add(&client, &account, file).await,
             ("list", 0) => libraries(&client).await,
-            ("list", _) => items(&client, &args).await,
-            ("episodes", _) => episodes(&client, &args).await,
-            _ => copy(&client, &args).await,
+            ("list", _) => items(&client, &args.library()?, args.page()?).await,
+            ("episodes", _) => episodes(&client, &args.library()?).await,
+            _ => copy(&client, args).await,
         }
     };
     runtime.block_on(async {
@@ -136,6 +185,37 @@ fn carry_out(mut args: impl Iterator<Item = OsString>) -> Result<String, Problem
             _ = hangup.recv() => Err(STOPPED),
         }
     })
+}
+
+/// Lets the running service do it. This process never sees the key.
+fn with_service(command: &str, args: &Args) -> Result<String, Cow<'static, str>> {
+    use service::Request;
+    let first = || args.library().map(|id| id.as_str().to_owned());
+    let request = match (command, args.names.len()) {
+        ("list", 0) => Request::Libraries {},
+        ("list", _) => Request::Items {
+            library: first()?,
+            page: args.page()?,
+        },
+        ("episodes", 1) => Request::Episodes { podcast: first()? },
+        ("play", 1 | 2) => Request::Copy {
+            item: first()?,
+            episode: args.id(1)?.map(|id| id.as_str().to_owned()),
+        },
+        _ => return Err(USAGE.into()),
+    };
+    let answer = service::ask(&request)?;
+    if command != "play" {
+        return Ok(answer);
+    }
+    let path = format!("{COPIES}{answer}");
+    let played = super::client::ask(&protocol::Request::Play { path });
+    let error = played.map(|response| response.error);
+    match error.as_ref().map(Option::as_deref) {
+        Ok(None) => Ok(String::new()),
+        Ok(Some("not_found")) => Err(NOT_SHARED.into()),
+        _ => Err(NOT_PLAYED.into()),
+    }
 }
 
 fn new_account(args: &Args) -> Result<Account, Problem> {
@@ -182,13 +262,8 @@ async fn libraries(client: &Client) -> Result<String, Problem> {
     Ok(text)
 }
 
-async fn items(client: &Client, args: &Args) -> Result<String, Problem> {
-    let library = args.id(0)?.ok_or(USAGE)?;
-    let page: u32 = match args.names.get(1) {
-        Some(page) => page.parse().ok().filter(|page| *page > 0).ok_or(USAGE)?,
-        None => 1,
-    };
-    let found = client.items(&library, page - 1, PAGE).await;
+async fn items(client: &Client, library: &Id, page: u32) -> Result<String, Problem> {
+    let found = client.items(library, page.saturating_sub(1), PAGE).await;
     let found = found.map_err(explain)?;
     let mut text = String::new();
     for item in found.items.iter().filter(|item| !item.unavailable) {
@@ -200,9 +275,8 @@ async fn items(client: &Client, args: &Args) -> Result<String, Problem> {
     Ok(text)
 }
 
-async fn episodes(client: &Client, args: &Args) -> Result<String, Problem> {
-    let podcast = args.id(0)?.ok_or(USAGE)?;
-    let found = client.episodes(&podcast).await.map_err(explain)?;
+async fn episodes(client: &Client, podcast: &Id) -> Result<String, Problem> {
+    let found = client.episodes(podcast).await.map_err(explain)?;
     let rows = found.iter();
     Ok(rows
         .map(|episode| row(&episode.id, episode.title.as_deref()))
@@ -253,6 +327,7 @@ IDs of the podcast and of the episode."
 The server sent this command to another address, which it does not follow.
 Add the account again with the final https address."
         }
+        Error::Busy => "The server is still answering another request. Run this again.",
         Error::RateLimited => "The server asks to wait. Run this again in a few minutes.",
         Error::Transport(crate::url_source::Error::Timeout) => "The server did not answer in time.",
         Error::Transport(crate::url_source::Error::Transport) => {

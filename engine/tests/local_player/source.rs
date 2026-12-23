@@ -9,6 +9,8 @@ use rustls::{
 use std::{collections::HashMap, sync::Arc};
 
 const KEY: &str = "synthetic-key-for-tests";
+/// Keeps the connection open after the answer.
+const HOLD: &str = "X-Hold: yes\r\n";
 const BOOK: &str = "/shelf/api/items/book-1?expanded=1";
 
 struct Answer {
@@ -157,6 +159,10 @@ fn serve(
     asked.lock().unwrap().push(path);
     stream.write_all(answer.head.as_bytes())?;
     stream.write_all(&answer.body)?;
+    if answer.head.contains(HOLD) {
+        stream.flush()?;
+        let _ = stream.read(&mut [0]);
+    }
     stream.conn.send_close_notify();
     stream.flush()
 }
@@ -361,4 +367,109 @@ fn does_not_open_the_key_while_a_limited_decoder_can_run() {
     fixture.signal_server(Signal::SIGTERM);
     let (listed, _, stderr) = source(&fixture, "list", &[]);
     assert!(listed, "{stderr}");
+}
+
+/// The running service, ended with this.
+struct Service(Child);
+
+impl Service {
+    fn start(fixture: &Fixture, more: &[&str]) -> Self {
+        let cache = fixture.path("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let mut command = fixture.command();
+        command.args(["source", "serve", "--account"]);
+        command.arg(fixture.path("account")).arg("--cache");
+        command.arg(cache).args(more).stdout(Stdio::null());
+        let service = Self(command.stderr(Stdio::null()).spawn().unwrap());
+        fixture.wait("source service", |fixture| ask(fixture, &["list"]).0);
+        service
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn ask(fixture: &Fixture, args: &[&str]) -> (bool, String, String) {
+    let mut command = fixture.command();
+    command.arg("source").args(args);
+    texts(command)
+}
+
+/// The player has network control all the time, as with paired devices.
+#[test]
+fn a_service_copies_for_a_player_with_network_control() {
+    let shelf = Shelf::open();
+    let (mut fixture, _) = networked();
+    fixture.signal_server(Signal::SIGTERM);
+    added(&shelf, &fixture);
+    let (listed, _, stderr) = ask(&fixture, &["list"]);
+    assert!(!listed && stderr.contains("No source service"), "{stderr}");
+
+    let service = Service::start(&fixture, &[]);
+    let cache = fixture.path("cache").to_str().unwrap().to_owned();
+    fixture.options.extend(["--source-cache".into(), cache]);
+    fixture.start();
+    let (_, stdout, _) = ask(&fixture, &["list", "lib-1"]);
+    assert_eq!(stdout, "book-1  A Book\n");
+    let (played, _, stderr) = ask(&fixture, &["play", "book-1"]);
+    assert!(!played && stderr.contains("does not have this"), "{stderr}");
+
+    shelf.book(&[
+        ("11", "one.wav", "audio/mpeg"),
+        ("12", "two.wav", "audio/mpeg"),
+    ]);
+    // Silence is enough: the decoder here knows only numbers, and plays one frame.
+    let mut wave = b"RIFF\0\0\0\0WAVE".to_vec();
+    wave.resize(64, 0);
+    shelf.file("11", answer("200 OK", wave.clone()));
+    shelf.file("12", answer("200 OK", wave));
+    for _ in 0..2 {
+        let (played, stdout, stderr) = ask(&fixture, &["play", "book-1"]);
+        assert!(played && stdout.is_empty(), "{stderr}");
+        fixture.wait("end of book", |fixture| {
+            fixture.status()["state"] == "stopped"
+        });
+        assert_eq!(fixture.status()["skippedTracks"], Value::Null);
+    }
+    // The second time, both files were there already.
+    let asked = shelf.asked.lock().unwrap().clone();
+    let files = asked.iter().filter(|path| path.contains("/file/"));
+    assert_eq!(files.count(), 2);
+    let copies = || fs::read_dir(fixture.path("cache")).unwrap().count();
+    assert_eq!(copies(), 1);
+
+    // The player goes on without the service, which leaves no way in.
+    drop(service);
+    let (played, _, stderr) = ask(&fixture, &["play", "book-1"]);
+    assert!(!played && stderr.contains("No source service"), "{stderr}");
+    assert_eq!(fixture.status()["state"], "stopped");
+}
+
+#[test]
+fn a_copy_that_nobody_waits_for_is_given_up() {
+    let shelf = Shelf::open();
+    let fixture = Fixture::idle();
+    added(&shelf, &fixture);
+    let _service = Service::start(&fixture, &[]);
+    let copies = || fs::read_dir(fixture.path("cache")).unwrap().count();
+    shelf.book(&[("11", "one.mp3", "audio/mpeg")]);
+    // Sends the beginning, and then nothing until the client leaves.
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n{HOLD}\r\n");
+    let body = b"ID3 synthetic".to_vec();
+    shelf.file("11", Answer { head, body });
+    let mut command = fixture.command();
+    command.args(["source", "play", "book-1"]);
+    let mut waiting = command.stderr(Stdio::null()).spawn().unwrap();
+    fixture.wait("copy to begin", |_| copies() == 1);
+    let (played, _, stderr) = ask(&fixture, &["play", "book-1"]);
+    assert!(!played && stderr.contains("Another copy"), "{stderr}");
+    waiting.kill().unwrap();
+    waiting.wait().unwrap();
+    fixture.wait("copy to be given up", |_| copies() == 0);
+    // It still serves others.
+    fixture.wait("the server", |fixture| ask(fixture, &["list"]).0);
 }

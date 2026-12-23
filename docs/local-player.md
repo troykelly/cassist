@@ -606,6 +606,37 @@ For an episode, `fetch` takes the IDs of the podcast and of the episode. A list 
 - A player without network control runs `ffmpeg` without limits. A damaged music file can then
   read the key of the server too: see [the limits](#limits-of-ffmpeg).
 
+### Source service
+
+A player with network control keeps the account file shut. Start a service before the player,
+which reads the key once and then stays:
+
+```sh
+mkdir -p "$HOME/.cache/cassist-source"
+cassist-engine player source serve --account "$HOME/books.account" \
+  --cache "$HOME/.cache/cassist-source" --limit 20
+```
+
+Then start the player with one more option, `--source-cache` and the same folder. Without
+`--account`, the commands now go to the service:
+
+```sh
+cassist-engine player source list
+cassist-engine player source play ITEM
+cassist-engine player source play PODCAST EPISODE
+```
+
+`play` copies the whole item first, which can take minutes for a long book, and then the
+player starts it. Ending the command ends the copy. Only one copy is made at a time.
+
+The cache holds up to `--limit` GiB, 20 without that option. If it is full, the copy used
+longest ago is removed, but never the one that plays. A copy is used again as long as the
+server names the same files. A file that was replaced under the same name is not noticed. The
+service removes only folders that it made. Use a cache folder for nothing else.
+
+The service has the key and the network, and never opens the player's state folder. The
+player has neither key nor network. The installer does not start the service yet.
+
 This was tested with a synthetic server only.
 
 ## Formats

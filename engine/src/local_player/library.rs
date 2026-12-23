@@ -20,8 +20,13 @@ const MAX_SCANNED: usize = 16_384;
 /// Entries returned per request, and the most tracks in one queue.
 const MAX_LISTED: usize = 1_024;
 
+/// What a path of a copy begins with. No path in the library begins with a slash.
+pub(super) const COPIES: &str = "/source/";
+
 pub(super) struct Library {
     root: File,
+    /// What the source process copied. See `source::cache`.
+    copies: Option<File>,
     /// Tests hold this for writing to make every open hang.
     #[cfg(test)]
     pub(super) hang: tokio::sync::RwLock<()>,
@@ -57,16 +62,17 @@ pub(super) enum Selection {
 
 impl Library {
     pub(super) fn open(root: &Path) -> Result<Self, &'static str> {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(OFlag::O_DIRECTORY.bits())
-            .open(root)
-            .map(|root| Self {
-                root,
-                #[cfg(test)]
-                hang: tokio::sync::RwLock::new(()),
-            })
-            .map_err(|_| "library_unavailable")
+        Ok(Self {
+            root: open_root(root).map_err(|_| "library_unavailable")?,
+            copies: None,
+            #[cfg(test)]
+            hang: tokio::sync::RwLock::new(()),
+        })
+    }
+
+    pub(super) fn with_copies(mut self, folder: &Path) -> Result<Self, &'static str> {
+        self.copies = Some(open_root(folder).map_err(|_| "source_cache_unavailable")?);
+        Ok(self)
     }
 
     /// Finds a file or a folder to play. The files in a folder are not opened.
@@ -170,13 +176,34 @@ impl Library {
                     | ResolveFlag::RESOLVE_NO_SYMLINKS
                     | ResolveFlag::RESOLVE_NO_MAGICLINKS,
             );
-        openat2(&self.root, path, how).map(File::from)
+        let (root, path) = match path.strip_prefix(COPIES) {
+            Some(path) => (self.copies.as_ref().ok_or(Errno::ENOENT)?, path),
+            None => (&self.root, path),
+        };
+        openat2(root, path, how).map(File::from)
     }
+}
+
+fn open_root(root: &Path) -> std::io::Result<File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlag::O_DIRECTORY.bits())
+        .open(root)
 }
 
 /// The files to play in a directory already opened, in order. The listing has no
 /// entries, and is there only if something was left out.
 fn read_folder(directory: &File, path: &str) -> Result<(Folder, Option<Listing>), &'static str> {
+    // First, so that the names below stay until they are played.
+    let in_use = match path.starts_with(COPIES) {
+        true => {
+            let folder = directory.try_clone().map_err(|_| "library_io")?;
+            // Being removed right now.
+            folder.try_lock_shared().map_err(|_| "not_found")?;
+            Some(folder)
+        }
+        false => None,
+    };
     let mut listing = scan(directory, false)?;
     listing.sort_for_playing();
     let names: Vec<_> = listing.entries.drain(..).map(|entry| entry.name).collect();
@@ -187,6 +214,7 @@ fn read_folder(directory: &File, path: &str) -> Result<(Folder, Option<Listing>)
         path: path.trim_end_matches('/').to_owned(),
         names,
         truncated: listing.truncated,
+        in_use,
     };
     let partial = listing.truncated || listing.unsupported_names > 0;
     Ok((folder, partial.then_some(listing)))
@@ -310,6 +338,7 @@ fn natural_order(left: &str, right: &str) -> Ordering {
 
 /// Accepts only plain relative paths. The kernel enforces confinement as well.
 fn check_path(path: &str) -> Result<(), &'static str> {
+    let path = path.strip_prefix(COPIES).unwrap_or(path);
     let plain = path
         .strip_suffix('/')
         .unwrap_or(path)

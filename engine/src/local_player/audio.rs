@@ -119,6 +119,8 @@ pub(super) struct Folder {
     pub(super) names: Vec<String>,
     /// The directory holds more than was read into `names`.
     pub(super) truncated: bool,
+    /// Holds a lock that keeps a copy from being removed while it plays.
+    pub(super) in_use: Option<File>,
 }
 
 /// Opens one track by its path from the library root, checking it again. Runs
