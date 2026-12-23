@@ -55,7 +55,7 @@ non-zero and prints one short error category, such as `not_found`,
 | `presentation` | Always `unknown` |
 | `trackInstance` | Number of this playback, never used twice while the server runs |
 | `durationMs` | [Length](#length) the file states, or null if unknown or not yet read |
-| `title`, `artist`, `album` | What the file itself says, each at most 255 bytes long. Left out if it says nothing, and until it is read, a moment after the start. A raw AAC file can have them too |
+| `title`, `artist`, `album` | What the file itself says, or for a copy from [Audiobookshelf](#audiobookshelf) the title of the book or episode as well, each at most 255 bytes long. Left out if it says nothing, and until it is read, a moment after the start. A raw AAC file can have them too |
 | `queuePosition` | Place of `track` in the folder being played, from 1 |
 | `queueLength` | Number of files in that folder's queue |
 | `queueTruncated` | `true` if the folder holds more than the queue |
@@ -791,6 +791,9 @@ are already copied can be played meanwhile. **Everybody who uses a paired device
 of your books and podcasts there, and the device can keep what was played,** as the history of
 Home Assistant does. If the source service does not run, the folder is still there but cannot be
 opened.
+
+While a book plays, devices that ask for it get the title of the book together with that of the file,
+such as `A Book: Chapter 3`. A copy from an older version shows only what the file says.
 
 What is copied is also in the folder `Already copied` there. It can be played while the server is
 away, but begins at the start if the server does not answer in time. A copy from an older version is not in that folder.

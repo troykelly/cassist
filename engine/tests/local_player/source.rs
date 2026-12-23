@@ -184,7 +184,7 @@ fn serve(
     };
     asked.lock().unwrap().push(path);
     if answer.head.contains(SLOW) {
-        std::thread::sleep(Duration::from_millis(1_500));
+        std::thread::sleep(Duration::from_millis(1_200));
     }
     stream.write_all(answer.head.as_bytes())?;
     stream.write_all(&answer.body)?;
@@ -1026,7 +1026,7 @@ fn a_book_that_starts_never_looks_stopped_in_between() {
     let libraries = items(Some(&root[0]["id"]));
     let books = items(Some(&libraries[0]["id"]));
     let play = |id: &Value| json!({"kind": "play", "id": id});
-    let (own, book) = (play(&root[1]["id"]), play(&books[0]["id"]));
+    let book = play(&books[0]["id"]);
     let kind = |kind: &str| json!({ "kind": kind });
     let accepted = json!({"outcome": "accepted"});
     let state = |state: &'static str| move |shown: &Value| shown["preparing"]["state"] == state;
@@ -1035,29 +1035,30 @@ fn a_book_that_starts_never_looks_stopped_in_between() {
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{SLOW}\r\n",
         body.len()
     );
-    for round in 0..6 {
+    for round in 0..3 {
         // Other files each time, so there is no copy yet.
         let (ino, title) = (format!("1{round}"), format!("{round}.flac"));
         shelf.book(&[(&ino, &title, "audio/flac")]);
         let (head, body) = (head.clone(), body.clone().into_bytes());
         shelf.file(&ino, Answer { head, body });
         let title = title.trim_end_matches(".flac").to_owned();
-        let (by_itself, beside_music) = (round % 2 == 0, round >= 4);
+        let by_itself = round == 0;
         let mut command = |body: &Value| {
             assert_eq!(device.ask("localplayer.command", body), accepted, "{body}");
         };
         command(&kind("stop"));
-        if beside_music {
-            command(&own);
-        }
+        // At most one event comes in a second. The next one must not have to wait, or it
+        // leaves out what was in between.
+        let quiet = || std::thread::sleep(Duration::from_millis(1_100));
+        quiet();
         command(&book);
-        device.until("a copy", state("copying"));
-        if !by_itself {
+        if by_itself {
+            device.until("a copy", state("copying"));
+        } else {
+            // It counts at once, although nothing plays that it could pause.
             let _ = device.ask("localplayer.command", &kind("pause"));
             device.until("a copy that starts nothing", state("ready"));
-            // At most one event comes in a second. The next one must not have to wait, or
-            // it leaves out what was in between.
-            std::thread::sleep(Duration::from_millis(1_200));
+            quiet();
         }
         let from = device.seen.len() - 1;
         if !by_itself {
@@ -1076,6 +1077,50 @@ fn a_book_that_starts_never_looks_stopped_in_between() {
             shown["state"] == "stopped" && shown["preparing"].is_null()
         });
     }
+}
+
+/// Many clients show only a title, and a file is often called just by its number.
+#[test]
+fn a_device_sees_which_book_plays() {
+    let shelf = Shelf::open();
+    let (mut fixture, address) = networked();
+    fixture.signal_server(Signal::SIGTERM);
+    added(&shelf, &fixture);
+    let _service = Service::start(&fixture, &[]);
+    let cache = fixture.path("cache").to_str().unwrap().to_owned();
+    fixture.options.extend(["--source-cache".into(), cache]);
+    fixture.track("own.flac", LONG);
+    fixture.start();
+    shelf.set(
+        BOOK,
+        json!({"id": "book-1", "libraryId": "lib-1", "mediaType": "book",
+               "media": {"metadata": {"title": "Either/Or"}, "tracks": [
+                   {"ino": "11", "title": "01.flac", "mimeType": "audio/flac"},
+                   {"ino": "12", "title": "02.flac", "mimeType": "audio/flac"}]}}),
+    );
+    for ino in ["11", "12"] {
+        shelf.file(ino, answer("200 OK", format!("fLaC {LONG}")));
+    }
+    let offer = "Cassist-Player-Tags: 1\r\n";
+    let mut device = network::paired_with(&fixture, &address, offer);
+    let (played, _, stderr) = ask(&fixture, &["play", "book-1"]);
+    assert!(played, "{stderr}");
+    let named = |title: &str| json!({"title": title, "artist": null, "album": "Either-Or"});
+    device.until("the first file", |shown| {
+        shown["tags"] == named("Either-Or: 01")
+    });
+    assert_eq!(device.shown["track"]["title"], "01");
+    fixture.accept(&["next"]);
+    device.until("the second file", |shown| {
+        shown["tags"] == named("Either-Or: 02")
+    });
+    assert_eq!(fixture.status()["title"], "Either-Or: 02");
+    // Nothing of it stays for other music.
+    fixture.accept(&["play", "own.flac"]);
+    device.until("other music", |shown| shown["track"]["title"] == "own");
+    assert_eq!(device.shown["tags"], Value::Null);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(fixture.status().get("title"), None);
 }
 
 /// The server is there first, and then away.

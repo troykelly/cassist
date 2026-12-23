@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Read-only access confined to one library directory opened at startup.
 
-use super::audio::{Folder, Format, Track, MAX_POSITION_MS};
+use super::{
+    audio::{Folder, Format, Origin, Track, MAX_POSITION_MS},
+    remote::title_of_track,
+    source::cache::{self, LABEL},
+};
 use nix::{
     errno::Errno,
     fcntl::{openat2, OFlag, OpenHow, ResolveFlag},
@@ -98,7 +102,7 @@ impl Library {
         let folder = if let Some(format) = format {
             let file = self.open_beneath(path, OFlag::O_NOCTTY)?;
             if !file.metadata().map_err(|_| "library_io")?.is_dir() {
-                return regular(file, format, path).map(Selection::Track);
+                return self.regular(file, format, path).map(Selection::Track);
             }
             file
         } else {
@@ -139,7 +143,7 @@ impl Library {
         if file.metadata().map_err(|_| "library_io")?.is_dir() {
             return Err("not_found");
         }
-        regular(file, format, path).map(Selection::Track)
+        self.regular(file, format, path).map(Selection::Track)
     }
 
     /// Folders and playable files of one folder, in playing order. The path is
@@ -157,7 +161,7 @@ impl Library {
     pub(super) fn track(&self, path: &str) -> Result<Track, &'static str> {
         check_path(path)?;
         let format = format_of(path).ok_or("unsupported_type")?;
-        regular(self.open_beneath(path, OFlag::O_NOCTTY)?, format, path)
+        self.regular(self.open_beneath(path, OFlag::O_NOCTTY)?, format, path)
     }
 
     pub(super) fn list(&self, path: Option<&str>) -> Result<Listing, &'static str> {
@@ -171,6 +175,29 @@ impl Library {
             .sort_unstable_by(|left, right| left.name.cmp(&right.name));
         listing.limit();
         Ok(listing)
+    }
+
+    fn regular(&self, file: File, format: Format, path: &str) -> Result<Track, &'static str> {
+        if !file.metadata().map_err(|_| "library_io")?.is_file() {
+            return Err("not_a_regular_file");
+        }
+        Ok(Track {
+            file,
+            format,
+            label: path.to_owned(),
+            origin: self.origin(path),
+        })
+    }
+
+    /// Nothing depends on it, so whatever is wrong with it only leaves it out.
+    fn origin(&self, path: &str) -> Option<Origin> {
+        let (copy, _) = path.rsplit_once('/').filter(|_| path.starts_with(COPIES))?;
+        let label = self.open_beneath(&format!("{copy}/{LABEL}"), OFlag::O_NOCTTY);
+        let label = label.ok()?;
+        if !label.metadata().ok()?.is_file() {
+            return None;
+        }
+        cache::origin(label, title_of_track(path))
     }
 
     fn open_beneath(&self, path: &str, extra: OFlag) -> Result<File, &'static str> {
@@ -241,17 +268,6 @@ impl Folder {
         };
         self.start = start.filter(fits).unwrap_or_default();
     }
-}
-
-fn regular(file: File, format: Format, path: &str) -> Result<Track, &'static str> {
-    if !file.metadata().map_err(|_| "library_io")?.is_file() {
-        return Err("not_a_regular_file");
-    }
-    Ok(Track {
-        file,
-        format,
-        label: path.to_owned(),
-    })
 }
 
 fn category(error: Errno) -> &'static str {
@@ -486,6 +502,53 @@ mod tests {
         let removing = removes();
         removing.try_lock().unwrap();
         assert_eq!(found(&library, "/source/book"), Err("not_found"));
+    }
+
+    #[test]
+    fn a_file_of_a_copy_knows_its_book() {
+        let scratch = Scratch::new();
+        let (root, copies) = (scratch.0.join("library"), scratch.0.join("copies"));
+        for folder in [&root, &copies.join("book")] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("1 one.flac"), "").unwrap();
+        }
+        let library = Library::open(&root).unwrap();
+        let library = library.with_copies(&root, &copies).unwrap();
+        let origin = |path: &str| {
+            let origin = library.track(path).ok().unwrap().origin?;
+            Some((origin.title, origin.is_episode, origin.part))
+        };
+        let copied = |label: &str| {
+            fs::write(copies.join("book").join(LABEL), label).unwrap();
+            origin("/source/book/1 one.flac")
+        };
+        // One from an older version has no label.
+        assert_eq!(origin("/source/book/1 one.flac"), None);
+        let label = |title: &str, episode: &str, files: &str| {
+            format!(r#"{{"item":"i","episode":{episode},"title":"{title}","files":[{files}]}}"#)
+        };
+        let (one, two) = (r#"["1","one"]"#, r#"["1","one"],["2","two"]"#);
+        assert_eq!(
+            copied(&label("A Book", "null", two)),
+            Some(("A Book".into(), false, Some("one".into())))
+        );
+        assert_eq!(
+            copied(&label("A Book", "null", one)),
+            Some(("A Book".into(), false, None))
+        );
+        assert_eq!(
+            copied(&label("A Talk", r#""e1""#, one)),
+            Some(("A Talk".into(), true, None))
+        );
+        // The server had no title for it, or the label is damaged.
+        assert_eq!(copied(&label("Untitled", "null", one)), None);
+        assert_eq!(copied("{"), None);
+        fs::remove_file(copies.join("book").join(LABEL)).unwrap();
+        symlink("/etc/hostname", copies.join("book").join(LABEL)).unwrap();
+        assert_eq!(origin("/source/book/1 one.flac"), None);
+        // Music of the owner has none, whatever lies beside it.
+        fs::write(root.join(LABEL), label("A Book", "null", one)).unwrap();
+        assert_eq!(origin("1 one.flac"), None);
     }
 
     #[test]

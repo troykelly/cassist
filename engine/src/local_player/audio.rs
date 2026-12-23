@@ -133,6 +133,8 @@ pub(super) struct Track {
     pub(super) file: File,
     pub(super) format: Format,
     pub(super) label: String,
+    /// Only for a copy from a music server.
+    pub(super) origin: Option<Origin>,
 }
 
 /// Names of the files to play in order, at least one. They are opened only when
@@ -281,7 +283,7 @@ impl Error {
 
 pub(super) use board::Changes;
 pub(super) use handover::{Command, Completion, Refusal};
-pub(super) use length::Tags;
+pub(super) use length::{Origin, Tags};
 pub(super) use linux::{Player, MAX_POSITION_MS};
 pub(super) use process::{have_limits, output_error, try_limits};
 

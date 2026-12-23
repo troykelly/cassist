@@ -20,7 +20,7 @@ use std::{
 use tokio::signal::unix::{signal, SignalKind};
 
 mod account;
-mod cache;
+pub(super) mod cache;
 mod fetch;
 pub(super) mod service;
 pub(super) mod shelf;

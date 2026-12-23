@@ -5,9 +5,13 @@
 //! player only reads here. While it plays a copy, it holds a shared lock on that
 //! folder, and nothing here removes a folder without the exclusive one.
 
+pub(in crate::local_player) use super::fetch::LABEL;
 use super::{fetch, service::UNREACHABLE, shelf, Problem};
-use crate::audiobookshelf::{Id, Originals, Target, Track};
-use serde::{Deserialize, Serialize};
+use crate::{
+    audiobookshelf::{Id, Originals, Target, Track},
+    local_player::audio::Origin,
+};
+use serde::{de::IgnoredAny, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     cell::Cell,
@@ -87,6 +91,25 @@ impl Label {
             None => Target::book(item),
         })
     }
+}
+
+/// What the label says of one file of the copy. Read by the player, which has none of the
+/// rest here.
+pub(in crate::local_player) fn origin(label: File, file: &str) -> Option<Origin> {
+    #[derive(Deserialize)]
+    struct Named {
+        episode: Option<IgnoredAny>,
+        title: String,
+        files: Vec<IgnoredAny>,
+    }
+    let mut bytes = Vec::new();
+    label.take(MAX_LABEL).read_to_end(&mut bytes).ok()?;
+    let named: Named = serde_json::from_slice(&bytes).ok()?;
+    (named.title != shelf::UNTITLED).then(|| Origin {
+        title: named.title,
+        is_episode: named.episode.is_some(),
+        part: (named.files.len() > 1).then(|| file.to_owned()),
+    })
 }
 
 struct Copy {

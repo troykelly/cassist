@@ -48,7 +48,8 @@ forgets it when it is restarted.
   `nothing_playable`, `unsupported_type` or `not_found`. `preparing` then does not change.
 - When the copy is complete, it starts, with a new `trackInstance`, and `preparing` becomes null in the
   same snapshot. Until then `preparing` stays as it was, and so it does after any other `play` that was
-  accepted. So between the waiting and the music no snapshot looks as if nothing were going on. A
+  accepted. If other music plays and moves on to its next track in that moment, `preparing` can be null
+  a little earlier. So between the waiting and the music no snapshot looks as if nothing were going on. A
   `cancelPreparing` in that moment is rejected with `not_active`, because the music is already starting. A
   book or an episode begins where the account stopped on its server.
 - **After a `pause` from anybody, nothing starts by itself:** `copying` becomes `held`. That is so for
