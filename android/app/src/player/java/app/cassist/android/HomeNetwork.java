@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 
 /**
  * Follows the Wi-Fi or Ethernet network through which the paired music player is reachable. Never mobile data,
@@ -115,13 +116,16 @@ final class HomeNetwork {
             if (choice != null && !NetworkChoice.fits(known, choice)) {
                 report(null);
                 if (!stopped()) search();
-            } else if (choice == null ? again && !known.isEmpty() || !known.equals(before) : !vpns(known).equals(vpns(before))) search();
+            } else if (choice == null) {
+                if (again || !known.equals(before)) search();
+            } else if (!vpns(known).equals(vpns(before))) search();
         }
 
         /** Names are looked up and permission is tried off the Handler's thread: both can wait for the system. */
         private void search() {
             int number = ++search;
             var networks = known;
+            if (networks.isEmpty()) return;
             var current = choice;
             var thread = new Thread(() -> {
                 var kept = current != null && permitted(current.network()) ? current : null;
@@ -153,7 +157,7 @@ final class HomeNetwork {
             if (!permitted(network)) return accepted;
             try {
                 // A numeric address comes back as it is, without a query.
-                for (var address : network.getAllByName(origin.host().replaceAll("[\\[\\]]", ""))) {
+                for (var address : network.getAllByName(origin.host().replaceAll("[\\[\\]]", ""))) { // [IPv6]
                     try { origin.requireAddress(address); accepted.add(address); }
                     catch (IllegalArgumentException notLocal) { /* Not an address of a home network. */ }
                 }
@@ -169,7 +173,8 @@ final class HomeNetwork {
     }
 
     private static List<Network> vpns(List<NetworkChoice.Known<Network>> known) {
-        return known.stream().filter(NetworkChoice.Known::vpn).map(NetworkChoice.Known::network).toList();
+        return known.stream().filter(NetworkChoice.Known::vpn).map(NetworkChoice.Known::network)
+                .collect(Collectors.toList());
     }
 
     private static List<NetworkChoice.Known<Network>> known(Map<Network, Seen> seen) {
@@ -186,7 +191,8 @@ final class HomeNetwork {
             }
             known.add(new NetworkChoice.Known<>(network, transport(facts.capabilities),
                     facts.capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN), facts.blocked,
-                    facts.link.getLinkAddresses().stream().map(LinkAddress::getAddress).toList(), routes));
+                    facts.link.getLinkAddresses().stream().map(LinkAddress::getAddress)
+                            .collect(Collectors.toList()), routes));
         });
         return known;
     }

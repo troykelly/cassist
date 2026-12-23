@@ -4,6 +4,7 @@ import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.util.List;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 
 /**
  * Which of the phone's networks leads to the music player. Plain values only, so that it runs on the JVM.
@@ -91,7 +92,8 @@ final class NetworkChoice {
 
     private static List<InetAddress> sources(Known<?> network, InetAddress target) {
         return network.own().stream().filter(own -> own.getClass() == target.getClass() &&
-                (own instanceof Inet4Address || own.isLinkLocalAddress() == target.isLinkLocalAddress())).toList();
+                (own instanceof Inet4Address || own.isLinkLocalAddress() == target.isLinkLocalAddress()))
+                .collect(Collectors.toList());
     }
 
     private static boolean contains(Route route, InetAddress target) {
