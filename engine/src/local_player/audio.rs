@@ -74,6 +74,9 @@ pub(super) struct Helpers {
 pub(super) enum Trial {
     /// Every format can be decoded with them.
     Work,
+    /// It ran out of time, or was given up. Nothing else went wrong until then, and none of
+    /// its programs is left.
+    Slow,
     /// They failed, perhaps only this time.
     Unclear,
     /// This system can never limit a helper.
@@ -82,7 +85,7 @@ pub(super) enum Trial {
 
 /// Whether `ffmpeg` and `aplay` run with limits, and what is known about that. See
 /// `confine`. Only `ffmpeg` is tried out: for `aplay`, that would open the sound card.
-/// Each of these only ever turns true.
+/// Each of these but the last only ever turns true.
 #[derive(Default)]
 pub(super) struct Limits {
     /// Always, once the player was started with network control.
@@ -96,6 +99,8 @@ pub(super) struct Limits {
     pub(super) shut: AtomicBool,
     /// One bit for each format that was heard with them.
     heard: AtomicU8,
+    /// Music is wanted but not there yet, so a trial must wait or end.
+    pub(super) opening: AtomicBool,
 }
 
 impl Limits {
@@ -302,7 +307,7 @@ pub(super) use board::Changes;
 pub(super) use handover::{Command, Completion, Refusal};
 pub(super) use length::Tags;
 pub(super) use linux::{Player, MAX_POSITION_MS};
-pub(super) use process::{have_limits, output_error, try_limits};
+pub(super) use process::{have_limits, output_error, try_limits, try_limits_again};
 
 #[cfg(test)]
 mod sink_tests {

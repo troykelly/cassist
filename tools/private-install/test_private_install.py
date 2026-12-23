@@ -103,7 +103,7 @@ pairing_save_invalid pairing_save_no_space pairing_save_too_large pairing_save_u
 clock_behind clock_not_set restart_needed save_failed storage_full
 storage_slow unsaved_removal owner_not_confirmed state_directory_not_closed lan_helpers_not_protected state_directory_entered state_directory_opened state_directory_not_ready lan_sound_not_direct
 confirmation_unavailable lan_lock_unavailable
-decoder_limits output_limits lan_helpers_unclear lan_key_unprotected
+decoder_limits output_limits lan_helpers_slow lan_helpers_unclear lan_key_unprotected
 backup_file_damaged backup_file_newer backup_file_unknown restore_key_exists restore_other_begun restore_pairings_present restore_unfinished
 backup_disk_failed backup_disk_full backup_disk_without_modes backup_file_exists backup_folder_missing backup_folder_refused backup_not_made backup_pairings_not_saved backup_spool_failed backup_spool_not_in_memory
 backup_disk_in_memory backup_file_missing backup_file_unreadable backup_inside_state restore_clock_wrong restore_folder_not_empty backup_not_noted
@@ -1370,6 +1370,33 @@ class PrivateInstallTest(unittest.TestCase):
             self.assertIsNone(self.record()['active']['lan'])
             self.assertFalse((self.state / 'socket-active').exists())
             self.assertTrue((self.state / 'active').exists())
+
+    def test_a_busy_computer_gets_time_for_network_control(self):
+        self.install()
+        self.allow_lan()
+        slow = {'state': 'failed', 'reason': 'lan_helpers_slow'}
+        waits = lambda tool: tool.lan_failure(self.record()['active'])
+        # Another failure is told at once, and this one only at the deadline.
+        for answer, waited in (({'state': 'failed', 'reason': 'lan_port_in_use'}, False), (slow, True)):
+            self.answer_lan(**answer)
+            tool = self.installer()
+            began = tool.clock()
+            with self.subTest(answer):
+                self.assertIn(answer['reason'], waits(tool))
+                self.assertEqual(tool.clock() - began >= tool.lan_seconds, waited)
+        with self.assertRaisesRegex(Failed, 'lan_helpers_slow.*was put back and is healthy'):
+            self.turn_on()
+        self.answer_lan(**slow)
+        tool = self.installer()
+        sleep = tool.sleep
+
+        def later(seconds):
+            sleep(seconds)
+            if tool.clock() > 10:
+                self.answer_lan(state='running')
+        tool.sleep = later
+        tool.lan('on', '192.168.1.20', 8443)
+        self.assertIsNotNone(self.record()['active']['lan'])
 
     def test_turning_off_closes_the_port_even_if_the_player_fails(self):
         folder, _ = self.with_lan()

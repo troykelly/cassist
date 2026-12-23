@@ -417,10 +417,14 @@ needs the same calls. A rare card that takes each channel by itself and cannot b
 memory stays silent.
 
 At its start, the player tries out the limits of `ffmpeg` with its own samples of silence. If
-that fails, network control stays off until the next start: `lan_helpers_unclear`. The
-computer may just have been busy. `ffmpeg` keeps its limits all the same, because a program that a music file
-took over could make the trial fail on purpose. If `ffmpeg` really does not work with them,
-tracks fail with `decoder_limits`. Then use the `ffmpeg` of your distribution.
+the computer is too busy for that, `status` says `lan_helpers_slow`. The music plays, and the
+player tries again by itself, with pauses that grow to a minute. Network control starts once
+that has worked. If the computer is so busy that the start itself runs out of time, `status`
+says `state_directory_not_ready`, and network control stays off until the next start. If
+`ffmpeg` fails instead, it also stays off until the next start: `lan_helpers_unclear`. `ffmpeg`
+keeps its limits all the same, because a program that a music file took over could make the
+trial fail on purpose. If `ffmpeg` really does not work with them, tracks fail with
+`decoder_limits`. Then use the `ffmpeg` of your distribution.
 
 The limits of `ffmpeg` are tested automatically with that of Ubuntu 24.04, on 64-bit ARM and
 x86-64, and were tried by hand with that of Debian 13 on 64-bit ARM. They have not been tested
