@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, Mock
 
 from homeassistant import loader
 from homeassistant.auth.models import User
-from homeassistant.components import media_player, sensor
+from homeassistant.components import button, media_player, sensor
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import device_registry as dr
@@ -26,6 +26,7 @@ from custom_components.cassist._player_types import (
     Item,
     Page,
     PlayerState,
+    Preparing,
     Queue,
     Reply,
     Skipped,
@@ -40,10 +41,12 @@ FOLDER_ID = "F" * 21 + "A"
 TRACK_ID = "T" * 21 + "A"
 PLAYER = "media_player.cassist_player"
 STATUS = "sensor.cassist_player_status"
+CANCEL = "button.cassist_player_cancel_copy"
 APPROVAL = "sensor.cassist_player_approval_ends"
 UNIQUE_ID = "p" * 43
 TITLE = "Synthetic title"
 SKIPPED_TITLE = "Synthetic skipped title"
+BOOK = "Synthetic book"
 PERSON = "synthetic-person"
 MACHINE = "synthetic-machine"
 FORMER = "synthetic-former-person"
@@ -64,6 +67,11 @@ def snapshot(state=PlayerState.PLAYING, **changes):
         "track": None if state is PlayerState.STOPPED else track(),
     }
     return Snapshot(state=state, **(values | changes))
+
+
+def preparing(state="copying", **changes):
+    values = {"id": FOLDER_ID, "title": BOOK, "percent": 40 if state in ("copying", "held") else None, "error": None}
+    return Preparing(state=state, **(values | changes))
 
 
 SKIPS = Skipped(2, SKIPPED_TITLE, "decoder_failed")
@@ -93,6 +101,7 @@ class SyntheticRuntime:
         self.commands = []
         self.volumes = []
         self.browsed = []
+        self.copies_first = self.copy_failed_last = False
         self.reply = Reply("accepted")
         self.waiting = {}  # command kind: an event to wait for
         self.listing = page()
@@ -185,6 +194,9 @@ class PlayerCase(unittest.IsolatedAsyncioTestCase):
     async def add_player(self):
         await self.add(media_player)
         return self.hass.states.get(PLAYER)
+
+    async def add_button(self):
+        await self.add(button)
 
     async def add_sensors(self):
         await self.add(sensor)

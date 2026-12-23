@@ -13,6 +13,7 @@ from custom_components.cassist._player_types import Command, PlayerState, Reply
 EXAMPLES = json.loads(
     (Path(__file__).resolve().parents[3] / "api/app-wire/local-player.examples.json").read_text(encoding="utf-8"),
 )
+TAGS, PREPARING = frozenset({"tags"}), frozenset({"preparing"})
 ROOT, FOLDER = "R" * 21 + "A", "F" * 21 + "A"
 TRACK, CURSOR, WATCH = "T" * 21 + "A", "C" * 21 + "A", "W" * 21 + "A"
 
@@ -230,17 +231,17 @@ class PlayerWireTest(unittest.TestCase):
             start = copy.deepcopy(first)
             start["body"]["snapshot"] |= value
             later = event | {"snapshot": event["snapshot"] | value}
-            shown = wire.message(raw(start), 0.0, volume=volume)
-            return (wire.watch_result(shown.body, 0.0, volume=volume).snapshot.volume,
-                    wire.message(raw(later), 0.0, volume=volume).snapshot.volume)
+            shown = wire.message(raw(start), 0.0, frozenset({"volume"} if volume else ()))
+            return (wire.watch_result(shown.body, 0.0, frozenset({"volume"} if volume else ())).snapshot.volume,
+                    wire.message(raw(later), 0.0, frozenset({"volume"} if volume else ())).snapshot.volume)
 
         def refused(value, *, volume):
             start = first["body"] | {"snapshot": first["body"]["snapshot"] | value}
             later = event | {"snapshot": event["snapshot"] | value}
             with self.assertRaises(client.ProtocolFailure):
-                wire.watch_result(start, 0.0, volume=volume)
+                wire.watch_result(start, 0.0, frozenset({"volume"} if volume else ()))
             with self.assertRaises(client.ProtocolFailure):
-                wire.message(raw(later), 0.0, volume=volume)
+                wire.message(raw(later), 0.0, frozenset({"volume"} if volume else ()))
 
         self.assertEqual(both({}, volume=False), (None, None))
         for percent in (0, 40, 100):
@@ -254,28 +255,62 @@ class PlayerWireTest(unittest.TestCase):
         event = frame("watchEvent", "A bad file was skipped")
         nothing = frame("watchResult", "Nothing playing")["body"]
 
-        def shown(value, **options):
-            return wire.message(raw(event | {"snapshot": event["snapshot"] | {"tags": value}}), 0.0, **options).snapshot
+        def shown(value, extras=frozenset()):
+            return wire.message(raw(event | {"snapshot": event["snapshot"] | {"tags": value}}), 0.0, extras).snapshot
 
         names = {"title": "Synthetic: tone / one", "artist": "Synthetic artist", "album": None}
-        snapshot = shown(names, tags=True)
+        snapshot = shown(names, TAGS)
         self.assertEqual(
             (snapshot.tags.title, snapshot.tags.artist, snapshot.tags.album), tuple(names.values()))
         self.assertNotIn("Synthetic", repr(snapshot))
-        self.assertIsNone(shown(None, tags=True).tags)
-        self.assertEqual(shown(names | {"artist": "é" * 127}, tags=True).tags.artist, "é" * 127)
+        self.assertIsNone(shown(None, TAGS).tags)
+        self.assertEqual(shown(names | {"artist": "é" * 127}, TAGS).tags.artist, "é" * 127)
         for wrong in ({}, {"title": "Synthetic"}, names | {"genre": None}, "Synthetic", [],
                       *(names | {"artist": bad} for bad in ("", 7, "a\nb", "a\u202eb", "a" * 256, "é" * 128))):
             with self.subTest(wrong=wrong), self.assertRaises(client.ProtocolFailure):
-                shown(wrong, tags=True)
+                shown(wrong, TAGS)
         with self.assertRaises(client.ProtocolFailure):
             shown(None)
         with self.assertRaises(client.ProtocolFailure):
-            wire.message(raw(event), 0.0, tags=True)
+            wire.message(raw(event), 0.0, frozenset({"tags"}))
         # Without a track they are null.
-        wire.watch_result(nothing | {"snapshot": nothing["snapshot"] | {"tags": None}}, 0.0, tags=True)
+        wire.watch_result(nothing | {"snapshot": nothing["snapshot"] | {"tags": None}}, 0.0, frozenset({"tags"}))
         with self.assertRaises(client.ProtocolFailure):
-            wire.watch_result(nothing | {"snapshot": nothing["snapshot"] | {"tags": names}}, 0.0, tags=True)
+            wire.watch_result(nothing | {"snapshot": nothing["snapshot"] | {"tags": names}}, 0.0, frozenset({"tags"}))
+
+    def test_preparing_only_if_it_was_negotiated(self):
+        event = frame("watchEvent", "A bad file was skipped")
+
+        def shown(value, extras=PREPARING):
+            return wire.message(raw(event | {"snapshot": event["snapshot"] | {"preparing": value}}), 0.0, extras).snapshot
+
+        copying = {"id": TRACK, "title": "Synthetic book", "state": "copying", "percent": 40, "error": None}
+        snapshot = shown(copying)
+        copy_ = snapshot.preparing
+        self.assertEqual((copy_.id, copy_.title, copy_.state, copy_.percent, copy_.error), tuple(copying.values()))
+        for private in ("Synthetic", TRACK):
+            self.assertNotIn(private, repr(snapshot))
+        self.assertIsNone(shown(None).preparing)
+        for valid in (copying | {"percent": None}, copying | {"state": "held", "percent": 100},
+                      copying | {"state": "ready", "percent": None},
+                      *(copying | {"state": "failed", "percent": None, "error": error} for error in (
+                          "source_unavailable", "source_no_space", "not_found", "unsupported_type",
+                          "nothing_playable", "library_io"))):
+            with self.subTest(valid=valid):
+                self.assertEqual(shown(valid).preparing.state, valid["state"])
+        for wrong in ({}, "copying", copying | {"id": "x"}, copying | {"title": "a/b"}, copying | {"title": None},
+                      copying | {"state": "waiting"}, copying | {"percent": 101}, copying | {"percent": 4.5},
+                      copying | {"percent": True}, copying | {"error": "library_io"}, copying | {"size": 1},
+                      copying | {"state": "ready"}, copying | {"state": "failed", "percent": None},
+                      copying | {"state": "failed", "error": "library_io"},
+                      copying | {"state": "failed", "percent": None, "error": "decoder_failed"}):
+            with self.subTest(wrong=wrong), self.assertRaises(client.ProtocolFailure):
+                shown(wrong)
+        for extras in (frozenset(), TAGS):
+            with self.assertRaises(client.ProtocolFailure):
+                shown(None, extras)
+        with self.assertRaises(client.ProtocolFailure):
+            wire.message(raw(event), 0.0, PREPARING)
 
     def test_volume_command(self):
         for percent in (0, 40, 100):

@@ -30,7 +30,7 @@ use super::{
     length,
     linux::Timing,
     process::decoder_command,
-    Config, Error, Folder, Format, Limits, Opener, Player, Sink, State, Status, Track,
+    Config, Error, Folder, Format, Limits, Opener, Player, Repeat, Sink, State, Status, Track,
 };
 
 /// Only reached by a broken build; no test passes by waiting this long.
@@ -785,6 +785,142 @@ fn a_volume_lasts_from_one_track_to_the_next() {
     player.play(rig.track(PARTIAL)).unwrap();
     let heard = speaker.until(&player, State::Stopped);
     assert_heard(&heard, 0..PARTIAL, "full");
+}
+
+#[test]
+fn a_file_and_a_folder_repeat_without_a_gap() {
+    const LENGTH: u64 = 60_000;
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    player.wait(Order::Repeat(Repeat::All)).unwrap();
+    for folder in [false, true] {
+        let mut speaker = Speaker::open(&rig);
+        if folder {
+            player.play_folder(rig.album(&[Some(LENGTH); 2])).unwrap();
+        } else {
+            player.play(rig.track(LENGTH)).unwrap();
+        }
+        let first = player.status().instance;
+        for _ in 0..5 {
+            speaker.expect(0..LENGTH);
+        }
+        assert_eq!(speaker.silent, 0);
+        assert!(player.status().instance > first);
+        // The one that plays, or is about to begin, is the last.
+        player.wait(Order::Repeat(Repeat::Off)).unwrap();
+        speaker.until(&player, State::Stopped);
+        rig.assert_no_children();
+        player.wait(Order::Repeat(Repeat::All)).unwrap();
+    }
+}
+
+#[test]
+fn one_track_repeats_and_next_still_moves_on() {
+    const LENGTH: u64 = 480_000;
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    player.wait(Order::Repeat(Repeat::One)).unwrap();
+    let mut speaker = Speaker::open(&rig);
+    let album = rig.album(&[Some(1); 2]);
+    for index in 0..2 {
+        let path = rig.0.join("album").join(index.to_string());
+        Rig::write_content(&path, index * LENGTH..(index + 1) * LENGTH);
+    }
+    player.play_folder(album).unwrap();
+    speaker.expect(0..LENGTH);
+    speaker.expect(0..1_000);
+    assert_at(&player, 1, 2);
+    player.next().unwrap();
+    assert_at(&player, 2, 2);
+    while speaker.content() != LENGTH {}
+    speaker.expect(LENGTH + 1..2 * LENGTH);
+    speaker.expect(LENGTH..LENGTH + 1_000);
+    // From the last one to the first.
+    player.next().unwrap();
+    assert_at(&player, 1, 2);
+    player.stop().unwrap();
+    rig.assert_no_children();
+}
+
+/// They can be opened, but not decoded. By the time that this shows, the next one is open.
+#[test]
+fn a_repeated_folder_passes_damaged_tracks() {
+    const LENGTH: u64 = 480_000;
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    for repeat in [Repeat::One, Repeat::All] {
+        player.wait(Order::Repeat(repeat)).unwrap();
+        for good in [1, 4] {
+            let mut speaker = Speaker::open(&rig);
+            let mut album = rig.album(&vec![Some(LENGTH); good + 1]);
+            for index in 0..good {
+                rig.spoil(&mut album, index, "late");
+            }
+            player.play_folder(album).unwrap();
+            speaker.expect(0..1_000);
+            assert_at(&player, good + 1, good + 1);
+            assert_eq!(player.status().skipped, good);
+            player.stop().unwrap();
+            rig.assert_no_children();
+        }
+        let mut speaker = Speaker::open(&rig);
+        let mut album = rig.album(&[Some(LENGTH); 3]);
+        for index in 0..3 {
+            rig.spoil(&mut album, index, "late");
+        }
+        player.play_folder(album).unwrap();
+        assert_heard(&speaker.until(&player, State::Failed), 0..0, "damaged");
+        assert_eq!(player.status().skipped, 3);
+        rig.assert_no_children();
+    }
+}
+
+/// Nothing in it can be played any more, so repeating it must end.
+#[test]
+fn a_repeated_folder_of_bad_tracks_fails() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    for repeat in [Repeat::All, Repeat::One] {
+        player.wait(Order::Repeat(repeat)).unwrap();
+        let mut speaker = Speaker::open(&rig);
+        player.play_folder(rig.album(&[None, None, None])).unwrap();
+        assert_heard(&speaker.until(&player, State::Failed), 0..0, "bad");
+        assert_eq!(player.status().skipped, 3);
+        rig.assert_no_children();
+    }
+}
+
+#[test]
+fn turning_shuffle_on_does_not_disturb_what_plays() {
+    /// More than all buffers hold, so it still plays when the order changes.
+    const FIRST: u64 = 480_000;
+    const LENGTH: u64 = 5_000;
+    const TRACKS: usize = 12;
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    let album = rig.album(&[Some(FIRST); TRACKS]);
+    let begin = |index: usize| FIRST * index as u64;
+    for index in 1..TRACKS {
+        let path = rig.0.join("album").join(index.to_string());
+        Rig::write_content(&path, begin(index)..begin(index) + LENGTH);
+    }
+    player.play_folder(album).unwrap();
+    speaker.expect(0..1_000);
+    player.wait(Order::Shuffle(true)).unwrap();
+    assert!(player.status().modes.shuffle);
+    speaker.expect(1_000..FIRST);
+    let heard = speaker.until(&player, State::Stopped);
+    let (tracks, rest) = heard.as_chunks::<{ LENGTH as usize }>();
+    assert!(rest.is_empty());
+    let mut begins = Vec::new();
+    for track in tracks {
+        assert_heard(track, track[0]..track[0] + LENGTH, "whole");
+        begins.push(track[0]);
+    }
+    begins.sort_unstable();
+    assert_eq!(begins, (1..TRACKS).map(begin).collect::<Vec<_>>());
+    rig.assert_no_children();
 }
 
 #[test]

@@ -50,9 +50,20 @@ struct Item {
     _end: oneshot::Sender<()>,
 }
 
+/// A play that the player has, but may not have carried out yet. Until it shows the new
+/// track, everybody still sees what they saw before. Otherwise it would look for a moment
+/// as if the player were idle.
+struct Starting {
+    view: View,
+    play: Completion,
+    /// The playback that was shown when the player got the play.
+    before: Option<u64>,
+}
+
 #[derive(Default)]
 struct Slot {
     item: Option<Item>,
+    starting: Option<Starting>,
     /// How many presses there were.
     last: u64,
     /// The newest press that got its item.
@@ -85,6 +96,31 @@ impl Press {
             choices: slot.choices,
             pauses: slot.pauses,
         }
+    }
+}
+
+/// What to show, for as long as this keeps it from changing. Taken before the status of
+/// the player is read, so that a play never counts as carried out before its track shows.
+pub(super) struct Look<'a>(MutexGuard<'a, Slot>);
+
+impl Look<'_> {
+    /// Beside the playback that the player shows.
+    pub(super) fn view(&self, instance: Option<u64>) -> Option<View> {
+        let starting = self.0.starting.as_ref();
+        let starting = starting.filter(|play| instance.is_none() || instance == play.before);
+        let item = self.0.item.as_ref().map(|item| &item.view);
+        item.or(starting.map(|play| &play.view)).cloned()
+    }
+}
+
+impl Slot {
+    /// The player has a play. The copy, if there still is one, ends.
+    fn start(&mut self, play: Completion, before: Option<u64>) {
+        let old = self.starting.take().filter(|old| !old.play.is_settled());
+        let item = self.item.take().map(|item| item.view);
+        self.starting =
+            item.or(old.map(|old| old.view))
+                .map(|view| Starting { view, play, before });
     }
 }
 
@@ -121,11 +157,13 @@ impl Preparing {
         self.changes.subscribe()
     }
 
-    pub(super) fn view(&self) -> Option<View> {
-        self.lock().item.as_ref().map(|item| item.view.clone())
+    pub(super) fn look(&self) -> Look<'_> {
+        let mut slot = self.lock();
+        slot.starting.take_if(|starting| starting.play.is_settled());
+        Look(slot)
     }
 
-    /// Whether there was something.
+    /// Whether there was something. What the player has already is none of it.
     pub(super) fn forget(&self) -> bool {
         let old = self.lock().item.take();
         if old.is_some() {
@@ -159,10 +197,8 @@ pub(super) fn hand_over(
     shared: &Shared,
     command: Command,
 ) -> Result<Completion, (Option<Refusal>, Command)> {
-    let ends = matches!(
-        command,
-        Command::Play(_) | Command::PlayFolder(_) | Command::Stop
-    );
+    let plays = matches!(command, Command::Play(_) | Command::PlayFolder(_));
+    let stops = matches!(command, Command::Stop);
     let mut slot = shared.preparing.lock();
     let mut changed = false;
     if matches!(command, Command::Pause) {
@@ -175,23 +211,35 @@ pub(super) fn hand_over(
         }
     }
     let handed = give(shared, command);
-    if ends && handed.is_ok() {
+    if let Some((play, before)) = handed.as_ref().ok().filter(|_| plays || stops) {
         slot.choices += 1;
-        changed = slot.item.take().is_some();
+        changed = slot.item.is_some() || slot.starting.is_some();
+        if plays {
+            slot.start(play.clone(), *before);
+        } else {
+            (slot.item, slot.starting) = (None, None);
+        }
     }
     drop(slot);
     if changed {
         shared.preparing.changes.send_replace(());
     }
-    handed
+    handed.map(|(completion, _)| completion)
 }
 
-fn give(shared: &Shared, command: Command) -> Result<Completion, (Option<Refusal>, Command)> {
-    match lock_player(shared).as_ref() {
-        Some(player) => player
-            .hand_over(command)
-            .map_err(|refused| (Some(refused.refusal), refused.command)),
-        None => Err((None, command)),
+/// Also tells which playback was shown before.
+fn give(
+    shared: &Shared,
+    command: Command,
+) -> Result<(Completion, Option<u64>), (Option<Refusal>, Command)> {
+    let player = lock_player(shared);
+    let Some(player) = player.as_ref() else {
+        return Err((None, command));
+    };
+    let before = player.status().instance;
+    match player.hand_over(command) {
+        Ok(completion) => Ok((completion, before)),
+        Err(refused) => Err((Some(refused.refusal), refused.command)),
     }
 }
 
@@ -281,7 +329,7 @@ fn finish(shared: &Shared, number: u64, command: Result<Command, &'static str>) 
         Err(name) => item.view.stage = Stage::Failed(name),
         Ok(command) if item.view.stage == Stage::Copying && item.pressed.elapsed() < PATIENCE => {
             match give(shared, command) {
-                Ok(_) => slot.item = None,
+                Ok((play, before)) => slot.start(play, before),
                 Err((_, command)) => {
                     item.view.stage = Stage::Ready;
                     unused = Some(command);
@@ -323,7 +371,8 @@ mod tests {
     }
 
     fn stage(shared: &Shared) -> Option<Stage> {
-        shared.preparing.view().map(|view| view.stage)
+        let look = shared.preparing.look();
+        look.view(instance(shared)).map(|view| view.stage)
     }
 
     fn instance(shared: &Shared) -> Option<u64> {
@@ -356,8 +405,8 @@ mod tests {
         let (_scratch, shared) = shared();
         let (number, _) = wait_for(&shared, Entry::root());
         finish(&shared, number, Ok(track(&shared)));
-        assert_eq!(stage(&shared), None);
         until(|| instance(&shared) == Some(1));
+        assert_eq!(stage(&shared), None);
 
         // Nothing plays, so the pause itself is refused. It counts all the same.
         assert!(hand_over(&shared, Command::Stop).is_ok());
@@ -380,7 +429,7 @@ mod tests {
         let (number, _) = wait_for(&shared, Entry::root());
         finish(&shared, number, Err("source_unavailable"));
         assert_eq!(stage(&shared), Some(Stage::Failed("source_unavailable")));
-        assert_eq!(shared.preparing.view().unwrap().percent, None);
+        assert_eq!(shared.preparing.look().view(None).unwrap().percent, None);
         assert_eq!(instance(&shared), None);
     }
 
@@ -411,7 +460,7 @@ mod tests {
                 command = Some(back);
                 false
             });
-            assert_eq!(stage(&shared), None);
+            until(|| stage(&shared).is_none());
             assert!(ended
                 .try_recv()
                 .is_err_and(|error| { error == oneshot::error::TryRecvError::Closed }));
@@ -475,13 +524,84 @@ mod tests {
             }
             drop(press);
             ready.join().unwrap();
-            assert_eq!(stage(&shared), None);
+            until(|| stage(&shared).is_none());
             if overtaken {
                 // Nothing was handed over, so nothing can still come.
                 assert_eq!(instance(&shared), None);
             } else {
                 until(|| instance(&shared).is_some());
             }
+        }
+    }
+
+    /// With a player that is busy while it gets the play.
+    #[test]
+    fn no_moment_between_the_waiting_and_the_track_looks_idle() {
+        let (_scratch, shared) = shared();
+        let give = |command: Command| {
+            let mut command = Some(command);
+            until(|| match hand_over(&shared, command.take().unwrap()) {
+                Ok(_) => true,
+                Err((_, back)) => {
+                    command = Some(back);
+                    false
+                }
+            });
+        };
+        let remote = crate::local_player::remote::RemotePlayer::new(Arc::clone(&shared));
+        // What a device sees: whether there is a track, and what is prepared.
+        let seen = || {
+            let snapshot = remote.snapshot().ok().unwrap();
+            let track = snapshot.track.map(|track| track.instance);
+            (track, snapshot.preparing.map(|view| view.stage))
+        };
+        for by_itself in [true, false] {
+            give(Command::Stop);
+            until(|| seen() == (None, None));
+            let (number, _ended) = wait_for(&shared, Entry::root());
+            let hold = || {
+                let (running, is_running) = std::sync::mpsc::channel();
+                let (held, release) = std::sync::mpsc::channel::<()>();
+                give(Command::Hold { running, release });
+                is_running.recv().unwrap();
+                held
+            };
+            let busy = hold();
+            let wanted = if by_itself {
+                finish(&shared, number, Ok(track(&shared)));
+                Stage::Copying
+            } else {
+                shared
+                    .preparing
+                    .update(number, |item| item.view.stage = Stage::Ready);
+                give(track(&shared));
+                Stage::Ready
+            };
+            assert_eq!(seen(), (None, Some(wanted)));
+            // The player has it, so there is nothing to cancel, and no copy.
+            assert!(!shared.preparing.forget());
+            // Another choice, and a pause, change nothing of that.
+            give(track(&shared));
+            give(Command::Pause);
+            assert_eq!(seen(), (None, Some(wanted)));
+            drop(busy);
+            // Both change at once.
+            until(|| {
+                let (track, stage) = seen();
+                assert_eq!(track.is_none(), stage.is_some());
+                track.is_some()
+            });
+            // Its end is an end: nothing of the start comes back.
+            give(Command::Stop);
+            until(|| seen() == (None, None));
+
+            // A stop is shown at once, also before the player gets to it.
+            let (number, _ended) = wait_for(&shared, Entry::root());
+            let busy = hold();
+            finish(&shared, number, Ok(track(&shared)));
+            give(Command::Stop);
+            assert_eq!(seen(), (None, None));
+            drop(busy);
         }
     }
 

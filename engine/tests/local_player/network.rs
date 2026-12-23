@@ -178,6 +178,7 @@ impl Engine {
             watch: Value::Null,
             sequence: 0,
             shown: Value::Null,
+            seen: Vec::new(),
         };
         let hello = device.read();
         assert_eq!(hello["type"], "hello");
@@ -193,6 +194,8 @@ pub(super) struct Device {
     watch: Value,
     sequence: u64,
     pub(super) shown: Value,
+    /// Every snapshot, in order.
+    pub(super) seen: Vec<Value>,
 }
 
 impl Device {
@@ -209,6 +212,7 @@ impl Device {
     fn show(&mut self, sequence: u64, snapshot: &mut Value) {
         self.sequence = sequence;
         self.shown = snapshot.take();
+        self.seen.push(self.shown.clone());
         let watch = &self.watch;
         self.say(&json!({"type": "watchAck", "watchId": watch, "sequence": sequence}));
     }

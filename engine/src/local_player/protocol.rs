@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! One JSON request line and one JSON response line per connection.
 
-use super::{audio::Percent, library::Listing};
+use super::{
+    audio::{Percent, Repeat},
+    library::Listing,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{DirBuilder, File, OpenOptions, Permissions},
@@ -50,6 +53,12 @@ pub(super) enum Request {
     },
     Volume {
         percent: Percent,
+    },
+    Repeat {
+        mode: Repeat,
+    },
+    Shuffle {
+        on: bool,
     },
     /// Asks for a one-time code that pairs one device over the network.
     Pair {
@@ -230,6 +239,12 @@ pub(super) struct StatusReport {
     /// Absent at 100, because an older client refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) volume: Option<Percent>,
+    /// Absent if off, for the same reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) repeat: Option<Repeat>,
+    /// The same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) shuffle: Option<bool>,
     /// Present only if the player was started with network control, because an
     /// older client refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

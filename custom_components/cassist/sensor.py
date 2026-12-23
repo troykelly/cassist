@@ -13,7 +13,7 @@ from homeassistant.util import dt as dt_util
 
 from ._player_types import PlayerState
 from .entity import CassistEntity, PlayerEntry
-from .errors import failure
+from .errors import copy_failure, failure
 from .runtime import Access
 
 if TYPE_CHECKING:
@@ -26,6 +26,14 @@ STATUSES = [
     "view_only",
     "skipped",
     "unconfirmed",
+    "copying",
+    "copy_held",
+    "copy_ready",
+    "copy_ready_browse",
+    "copy_failed_server",
+    "copy_failed_space",
+    "copy_failed_disk",
+    "copy_failed_item",
     "reconnecting",
     "pair_again",
     "not_confirmed",
@@ -59,8 +67,21 @@ def status(runtime: PlayerRuntime) -> str:
         return "reconnecting"
     if runtime.unconfirmed:
         return "unconfirmed"
-    if snapshot.state is PlayerState.FAILED:
+    copy = snapshot.preparing
+    failed = snapshot.state is PlayerState.FAILED
+    # The player will soon try again, with the copy.
+    if copy is not None and copy.state == "copying":
+        return "copying"
+    if copy is not None and copy.state == "failed" and (runtime.copy_failed_last or not failed):
+        return copy_failure(copy.error)
+    if failed:
         return failure(snapshot.error)
+    if copy is not None:
+        if copy.state == "held":
+            return "copy_held"
+        if snapshot.control_allowed:
+            # While other music plays or is paused, Play belongs to that.
+            return "copy_ready" if snapshot.state is PlayerState.STOPPED else "copy_ready_browse"
     if snapshot.skipped is not None:
         return "skipped"
     return "working" if snapshot.control_allowed else "view_only"

@@ -1,5 +1,10 @@
 {
   "entity": {
+    "button": {
+      "cancel_copy": {
+        "default": "mdi:close-circle-outline"
+      }
+    },
     "sensor": {
       "approval_ends": {
         "default": "mdi:calendar-clock"
@@ -15,7 +20,11 @@
           "pair_again": "mdi:key-alert",
           "not_confirmed": "mdi:shield-alert-outline",
           "update_needed": "mdi:update",
-          "no_answer": "mdi:lan-disconnect"
+          "no_answer": "mdi:lan-disconnect",
+          "copying": "mdi:progress-download",
+          "copy_held": "mdi:pause-circle-outline",
+          "copy_ready": "mdi:play-circle-outline",
+          "copy_ready_browse": "mdi:play-circle-outline"
         }
       }
     }

@@ -44,14 +44,16 @@ impl RemotePlayer {
 
     /// All of it from one step. Only a short lock.
     pub(crate) fn snapshot(&self) -> Result<Snapshot, Gone> {
-        let preparing = self.shared.preparing.view();
-        let (sampled_at, status) = {
+        let (sampled_at, status, preparing) = {
+            let preparing = self.shared.preparing.look();
             let player = lock_player(&self.shared);
             let player = player
                 .as_ref()
                 .filter(|player| !player.has_ended())
                 .ok_or(Gone)?;
-            (Instant::now(), player.status())
+            let (sampled_at, status) = (Instant::now(), player.status());
+            let preparing = preparing.view(status.instance);
+            (sampled_at, status, preparing)
         };
         Ok(Snapshot {
             sampled_at,

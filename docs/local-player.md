@@ -28,6 +28,8 @@ cassist-engine player pause
 cassist-engine player resume
 cassist-engine player seek 90000            # milliseconds from the start
 cassist-engine player volume 40             # 0 to 100, heard after about 0.3 seconds
+cassist-engine player repeat all            # the folder; or: one, off
+cassist-engine player shuffle on            # or: off
 cassist-engine player stop
 cassist-engine player status
 ```
@@ -51,6 +53,8 @@ non-zero and prints one short error category, such as `not_found`,
 | `track` | Path relative to the library, or null |
 | `renderedPositionMs` | Position in the audio the engine has rendered |
 | `volume` | Only if it is not 100 |
+| `repeat` | `all` or `one`, only if it is on |
+| `shuffle` | `true`, only if it is on |
 | `error` | Error category, or null |
 | `presentation` | Always `unknown` |
 | `trackInstance` | Number of this playback, never used twice while the server runs |
@@ -638,6 +642,15 @@ only when its turn comes or shortly before, so files may change until then.
   queued for the device. Past the end of the file, it moves on to the next one. `stop` clears
   the queue.
 - With nothing playing, `next` and `previous` are refused with `not_active`.
+- `repeat all` begins the folder again after its last file, and `next` goes from the last file to
+  the first. `repeat one` plays the same file again and again; `next` still moves on. A single file
+  repeats with both, and can have a short gap before it begins again. A round with less than a
+  second of sound lasts a second. If no file in the folder can be played, it ends as `failed`.
+- `shuffle on` plays every file of the folder once, in any order. What plays goes on, and
+  `previous` goes back through the files that came before in this order. `shuffle off` goes on from
+  the present file in the order of the folder. With `repeat all`, the same order comes again.
+- Both can be set at any time, and stay until the player ends. A whole book or episode from a music
+  server is never shuffled, and does not begin again; one of its files, played alone, repeats.
 
 A file that cannot be opened or decoded is skipped and noted in `status`. If it fails
 part of the way through, the part before is heard. A file that is tried again and
