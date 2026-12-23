@@ -33,7 +33,8 @@ If they are already right, the clock was ahead before. Then:
    Otherwise: press Ctrl+C in the terminal where it runs.
    The command \"player stop\" only ends the music and is not enough.
 2. Open the player's state folder, with: chmod 700 FOLDER
-   With the installer's service, FOLDER is ~/.local/state/cassist-player.
+   With the installer's service, FOLDER is ~/.local/state/cassist-player, or
+   cassist-player in the folder that XDG_STATE_HOME names.
    Otherwise it is what the option --state names.
    In it, rename the folder \"pairings\" to an unused name, such as
    \"pairings-old\".
@@ -492,7 +493,7 @@ fn refusals_say_what_to_do_next() {
             json!({"error": "lan_off"}),
             "\
 Network control of this player is off, so it cannot be used from other devices.
-To turn it on with the installer, run its command \"lan on\".
+With the installer, turn it on with its command \"lan on --address ADDRESS\".
 Otherwise start the player with the options --state FOLDER and
 --lan-address ADDRESS:PORT. If it has --lan-listener none, leave that out.
 Its --device must begin with plughw:.
@@ -534,7 +535,8 @@ Usually, only a part of that folder was restored or replaced.
    Otherwise: press Ctrl+C in the terminal where it runs.
    The command \"player stop\" only ends the music and is not enough.
 2. Open the player's state folder, with: chmod 700 FOLDER
-   With the installer's service, FOLDER is ~/.local/state/cassist-player.
+   With the installer's service, FOLDER is ~/.local/state/cassist-player, or
+   cassist-player in the folder that XDG_STATE_HOME names.
    Otherwise it is what the option --state names.
    To keep the pairings, restore that whole folder from one backup. Its folders
    \"identity\" and \"pairings\" belong together. Only if you cannot do that, rename
@@ -572,7 +574,8 @@ again:
    Otherwise: press Ctrl+C in the terminal where it runs.
    The command \"player stop\" only ends the music and is not enough.
 2. Open the player's state folder, with: chmod 700 FOLDER
-   With the installer's service, FOLDER is ~/.local/state/cassist-player.
+   With the installer's service, FOLDER is ~/.local/state/cassist-player, or
+   cassist-player in the folder that XDG_STATE_HOME names.
    Otherwise it is what the option --state names.
    In it, rename the folder \"pairings\" to an unused name, such as
    \"pairings-old\". Change nothing else there.

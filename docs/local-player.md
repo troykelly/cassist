@@ -236,7 +236,7 @@ Start the player, or run this as the user who started it.
 
 ```text
 Network control of this player is off, so it cannot be used from other devices.
-To turn it on with the installer, run its command "lan on".
+With the installer, turn it on with its command "lan on --address ADDRESS".
 Otherwise start the player with the options --state FOLDER and
 --lan-address ADDRESS:PORT. If it has --lan-listener none, leave that out.
 Its --device must begin with plughw:.
@@ -260,8 +260,9 @@ Remove one first. To see them, run: cassist-engine player paired
 ```
 
 Keep this computer's address the same, for example with a reservation in your router. If
-it changes, start the player with the new one. All pairings stay valid, because they
-belong to the player's key and not to its address. But no device follows by itself.
+it changes, start the player with the new one; with the installer, run
+`lan on --address NEW`. All pairings stay valid, because they belong to the player's key and
+not to its address. But no device follows by itself.
 Enter the new address on each one that lets you change it, and pair the others again. In
 Home Assistant, that is **Reconfigure** with a new code. Each new code makes another
 pairing, so remove the old one with `unpair` afterwards.
@@ -276,14 +277,18 @@ other.
 Some messages ask you to begin a new list of pairings. Every device must then be paired
 again, and IDs start at 1 again. Stop the player itself, which `player stop` does not
 do: press Ctrl+C where `serve` runs, or use `systemctl --user stop cassist-player` for
-the installer's service. Rename the folder `pairings` in its state folder, and start the
-player, for that service with `systemctl --user start cassist-player`. With the state
-folder from the example above:
+the installer's service. Rename the folder `pairings` in its state folder, and close the state
+folder again. Then start the player, for that service with
+`systemctl --user start cassist-player`. With the state folder from the example above:
 
 ```sh
 chmod 700 "$HOME/cassist-state"
 mv -T "$HOME/cassist-state/pairings" "$HOME/cassist-state/pairings-old"
+chmod 400 "$HOME/cassist-state"
 ```
+
+With the installer's service, the state folder is `~/.local/state/cassist-player`, or
+`cassist-player` below `XDG_STATE_HOME` if you set that.
 
 If `pairings-old` already exists, use another unused name. Change nothing else in the
 state folder. Its folder `identity` holds the player's key.
@@ -382,6 +387,11 @@ If you used network control with `default` or a sound server, it goes off with t
 runs without limits then,** because it could not reach a sound server with them. The key that you
 made earlier stays in the state folder, and an `aplay` that was taken over could read it.
 
+With the installer, `lan on` refuses such a device. To use network control, restart the
+computer, then run `lan off`, `install` with your music folder and a `plughw:` device,
+`lan new-key` and `lan on --address ADDRESS`, and pair your devices again. If you start the
+player by hand:
+
 - **If you stay with `default` or a sound server,** keep the options `--state` and
   `--lan-address`. They keep the limits of `ffmpeg`, which reads your music files.
 - **Before you use network control again,** restart the computer. Then
@@ -416,6 +426,11 @@ Start the player again. If that does not help and you start it by hand, start it
 `--state`, `--lan-address` and `--lan-listener` to hear music at once; read below first what
 that means for your key. The installer's `lan off` keeps the limits if it can, so it may not
 help here.
+
+**After the installer's `lan off`,** the key is still there. While both programs have their
+limits, they could not reach it in a test with stand-ins for a program that was taken over
+(systemd 257, 64-bit ARM). Without the limits, only the closed folder protects it. So
+unless `lan off` says that the limits are on, treat the key as exposed.
 
 **What was tried with `aplay`:** version 1.2.14 on Debian 13, x86-64, with ALSA's virtual
 loopback card, also while ALSA converted the sound. Nothing was refused. **Not tried:** any
@@ -545,16 +560,16 @@ file has taken over `ffmpeg` or `aplay`, or if somebody may have copied the stat
    If `cassist-state-old` already exists, use another unused name.
 
    With the installer, do this instead of steps 1 and 2: remove a suspicious file from your
-   music, run `lan off`, and rename the folder `~/.local/state/cassist-player` to an unused
-   name. Do not stop the player: `lan on` needs it running.
+   music, then run `lan off` and `lan new-key`. That sets the old folder aside and says where
+   it is. It deletes no key.
 3. Could such a file have left a program behind that runs as your user, now or later? It
    could read the new key too. If you cannot rule that out, start the player without
    network control (without `--state`, `--lan-address` and `--lan-listener`; with the installer,
    leave it at `lan off`), only remove the player on each device, and stop here: skip steps 4
    and 5.
-4. Start the player, or with the installer, run `lan on`. The player makes a new key, and no
-   device is paired. If you start it by hand with `--lan-listener none`, use `--lan-address`
-   instead: it makes no key otherwise.
+4. Start the player, or with the installer, run `lan on --address ADDRESS`. The player makes a
+   new key, and no device is paired. If you start it by hand with `--lan-listener none`, use
+   `--lan-address` instead: it makes no key otherwise.
 5. On each device, remove the player first, then pair it as a new one. This matters:
    until you remove it, the device still trusts the old key. In Home Assistant, check your
    automations and dashboards afterwards.
@@ -708,7 +723,9 @@ or that the system has no thread to spare. The other commands still work.
   find the position, so it gets a further twentieth of the position, up to 5 minutes
   in total. Until then the output is silent: before `aplay` gets
   its first sound, the player sends it nothing at all unless it is paused, so that this sound
-  does not have to wait behind silence. A pause ends a stall that has not
+  does not have to wait behind silence. With a virtual card on one x86-64 machine, the first
+  sound came after 72 ms (median; 68 to 96 ms), before that after 385 ms. No real sound card was
+  measured. A pause ends a stall that has not
   failed yet, and after the resume the decoder gets its full time again. So
   alternating `pause` and `resume` can postpone the failure. Repeating `resume`
   alone changes nothing.

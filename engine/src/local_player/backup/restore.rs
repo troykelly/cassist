@@ -142,8 +142,10 @@ do not use it: make a new key instead, see the player's guide.
 const START: &str = "\
 Now start the player. FOLDER is the one that you restored into.
 - With the installer's service, it finds the key only if FOLDER is
-  ~/.local/state/cassist-player. Then run: systemctl --user start cassist-player
-  If network control is off there, run the installer's command \"lan on\".
+  ~/.local/state/cassist-player, or cassist-player in the folder that
+  XDG_STATE_HOME names. Then run: systemctl --user start cassist-player
+  If network control is off there, run the installer's command
+  \"lan on --address ADDRESS\".
 - Otherwise start it with --state FOLDER and --lan-address. If it had
   --lan-listener none, leave that out.
 ";

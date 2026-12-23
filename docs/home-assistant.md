@@ -120,15 +120,16 @@ Home Assistant, in writing and for one exact commit. There are no automatic upda
 ### Before you start
 
 - Make a backup of Home Assistant, and keep a copy of it somewhere else.
-- Home Assistant must reach the address and port that you give to `lan on`, or to the player
-  with `--lan-address`. If the music computer has a firewall, allow that TCP port from your
+- Home Assistant must reach the address and port that you give the player with
+  `--lan-address`. If the music computer has a firewall, allow that TCP port from your
   home network only. **Never forward the port in your router**, and never open it to the
   internet.
-- **Use the [private installer](private-install.md#network-control) and its command `lan on`.**
-  Starting the player by hand with network control is possible, but **not recommended**,
-  because it then runs without the protection of that service. The program that decodes your
-  music has limits, so a damaged or hostile music file that takes it over cannot reach the
-  player's secret key or pair a device. It could still read your other files. The program that plays the sound has limits
+- **Better wait until the [private installer](private-install.md) offers network control.**
+  Its service cannot be reached over the network yet. Starting the player by hand with
+  network control is possible, but **not recommended**, because it then runs without the
+  protection of that service. The program that decodes your music has limits, so a damaged or
+  hostile music file that takes it over cannot reach the player's secret key or pair a
+  device. It could still read your other files. The program that plays the sound has limits
   too, if you use a `plughw:` device. But if that one is taken over, it could change other
   files of your user, and what it leaves there may later run without limits and reach the
   secret key. Read the security limit in the
