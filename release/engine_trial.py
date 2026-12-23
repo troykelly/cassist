@@ -1,9 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Play a sound with a packed engine, as an ordinary user, on a clean Debian 12.
 
-Debian's own ffmpeg decodes, and Debian's own aplay takes the sound. There is no sound card:
-ALSA records what a card with one fixed format would get. This shows neither that a real card works
-nor that the sound comes at the right time.
+Debian's own ffmpeg decodes. There is no sound card, and with network control aplay may write to no
+file. So there are two runs:
+
+A. Network control off, the real aplay. ALSA records what a card with one fixed format would get.
+B. Network control on, a stand-in for aplay that can record within the limits.
+
+The real aplay with its limits is not tried here. Without a card, ALSA has only its null sink, which
+opens /dev/null for writing alone. The limits refuse that, and a real card does not need it.
+Nor is it shown that a real card works, or that the sound comes at the right time.
 """
 
 import array
@@ -11,9 +17,12 @@ import http.client
 import json
 import os
 from pathlib import Path
+import platform
 import random
+import re
 import signal
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -23,7 +32,8 @@ LIMIT = 30
 RATE = 48000
 SECONDS = 6
 PORT = 18443
-ALSA = """pcm.!plughw {
+CARD = "plughw:CARD=Trial"
+RECORD = """pcm.!plughw {
   @args [ CARD ]
   @args.CARD { type string }
   type plug
@@ -35,9 +45,20 @@ ALSA = """pcm.!plughw {
   }
 }
 """
-# Each must turn the trial red: what the player tells aplay, and what aplay is told instead.
-FAULTS = {"rate": ("48000", "44100"), "channels": ("2", "1"), "byte order": ("S16_LE", "S16_BE")}
+# Each must turn A and B red: what the player tells aplay, and what aplay is told instead.
+FAULTS = {"rate": ("48000", "44100"), "channel count": ("2", "1"), "byte order": ("S16_LE", "S16_BE")}
 OTHER_SOUND = "other sound than in the file"
+OTHER_FORMAT = "the output was told another format"
+TOLD = f"-q -t raw -f S16_LE -r {RATE} -c 2 --buffer-time=200000 --period-time=50000 -D {CARD}"
+# The stand-in of the engine's tests, and the numbers of the kernel's calls that it needs.
+STAND_IN = Path(__file__).resolve().parents[1] / "engine/tests/local_player.rs"
+CALLS = {"x86_64": {"PREAD": 17, "READ": 0, "MMAP": 9, "PPOLL": 271},
+         "aarch64": {"PREAD": 67, "READ": 63, "MMAP": 222, "PPOLL": 73}}
+HEARD = 1 << 28  # bytes; the file has holes, so it takes no such space
+
+
+RUNS = {"A": "A passed: network control off, the real aplay",
+        "B": "B passed: network control on, a stand-in for aplay with the real limits (the real aplay is not tried)"}
 
 
 class Refused(Exception):
@@ -64,15 +85,16 @@ def filters(process):
     return int(next(line for line in lines if line.startswith("Seccomp_filters:")).split()[1])
 
 
-def decoder():
-    """The running ffmpeg's number of filters, as a list, which is empty if it does not run."""
+def running(program):
+    """The number of filters of each process that runs this program."""
+    found = []
     for process in Path("/proc").iterdir():
         try:
-            if process.name.isdigit() and os.readlink(process / "exe") == "/usr/bin/ffmpeg":
-                return [filters(process)]
+            if process.name.isdigit() and os.readlink(process / "exe") == program:
+                found.append(filters(process))
         except OSError:
             pass  # It has just ended, or is not ours.
-    return []
+    return found
 
 
 def wrong_aplay(path, told, instead):
@@ -87,16 +109,47 @@ os.execv("/usr/bin/aplay", ["aplay", *arguments])
     return path
 
 
-def trial(engine, root, runtime, network, fault=None):
+def stand_in(root, fault):
+    """Within the limits, it can only change files that exist, by mapping them."""
+    text = re.search(r'^const CONFINED_APLAY: &str = r#"(.*?)"#;$', STAND_IN.read_text(), re.M | re.S)[1]
+    first, before = "#!/usr/bin/perl\n", "my $total = "
+    require(text.startswith(first) and text.count(before) == 1, "the stand-in for aplay has changed")
+    for name, value in {**CALLS[platform.machine()], "HEARD": HEARD}.items():  # PREAD first, as it holds READ
+        text = text.replace(name, str(value))
+    change = "@ARGV = map { $_ eq '%s' ? '%s' : $_ } @ARGV;\n" % fault if fault else ""
+    text = text.replace(before, f"$put->(4, 1) if \"@ARGV\" eq '{TOLD}';\n{before}").replace(first, first + change)
+    for name, size in (("heard", HEARD), ("notes", 4096)):
+        with (root / name).open("xb") as file:
+            file.truncate(size)
+    path = root / "aplay"
+    path.write_text(text)
+    path.chmod(0o755)
+    return path
+
+
+def of_stand_in(root):
+    size, starts, sockets, limited, told = struct.unpack("<5Q", (root / "notes").read_bytes()[:40])
+    require((starts, sockets, limited) == (1, 0, 1), "the stand-in did not run once and with limits")
+    require(told == 1, OTHER_FORMAT)
+    with (root / "heard").open("rb") as file:
+        return file.read(size)
+
+
+def trial(engine, root, runtime, run, fault=None):
+    network = run == "B"
     library, recorded, state = root / "library", root / "recorded", root / "state"
     library.mkdir()
     state.mkdir(mode=0o700)
-    (root / ".asoundrc").write_text(ALSA % recorded)
+    (root / ".asoundrc").write_text(RECORD % recorded)
     sound = make_track(library / "noise.flac")
-    aplay = wrong_aplay(root / "aplay", *fault) if fault else "/usr/bin/aplay"
+    aplay = "/usr/bin/aplay"
+    if network:
+        aplay = stand_in(root, fault)
+    elif fault:
+        aplay = wrong_aplay(root / "aplay", *fault)
     environment = {"HOME": str(root), "XDG_RUNTIME_DIR": str(runtime), "PATH": "/usr/bin:/bin"}
     options = ["--state", str(state), "--lan-address", f"127.0.0.1:{PORT}"] if network else []
-    server = subprocess.Popen([engine, "player", "serve", "--library", library, "--device", "plughw:CARD=Trial",
+    server = subprocess.Popen([engine, "player", "serve", "--library", library, "--device", CARD,
                                "--ffmpeg", "/usr/bin/ffmpeg", "--aplay", aplay, *options], env=environment)
 
     def ask(*command):
@@ -130,10 +183,11 @@ def trial(engine, root, runtime, network, fault=None):
         listed = ask("list")
         require((listed.returncode, listed.stdout) == (0, "noise.flac\n"), "the library is not listed")
         require(ask("play", "noise.flac").returncode == 0, "the track was refused")
-        # Docker itself sets one for every process here. The player adds one only with --state. What that
-        # one forbids is not tried here, but in confined-ffmpeg.yml.
-        added = wait("the decoder", decoder)[0] - filters(Path("/proc/self"))
-        require(added == (1 if network else 0), f"the player gave the decoder {added} filters")
+        # Docker itself sets one for every process here. The player adds one only with --state. What those
+        # forbid is not tried here, but in confined-ffmpeg.yml.
+        names = ["/usr/bin/ffmpeg", *([] if network else ["/usr/bin/aplay"])]
+        added = {name: wait(name, lambda: running(name))[0] - filters(Path("/proc/self")) for name in names}
+        require(set(added.values()) == {1 if network else 0}, f"system-call filters added: {added}")
         wait("the end of the track", lambda: status()["state"] != "playing")
         end = status()
         require(end["state"] == "stopped" and end["error"] is None, f"the track failed: {end}")
@@ -142,13 +196,12 @@ def trial(engine, root, runtime, network, fault=None):
     finally:
         server.kill()
         server.wait()
-    heard = recorded.read_bytes()
+    heard = of_stand_in(root) if network else recorded.read_bytes()
     start = heard.find(sound[:4096])
     require(start >= 0 and start % 4 == 0 and heard[start:start + len(sound)] == sound, OTHER_SOUND)
     require(not any(heard[:start]) and not any(heard[start + len(sound):]), "more sound than in the file")
     before, after = start / 4 / RATE, (len(heard) - start - len(sound)) / 4 / RATE
-    print(f"Packed player passed: network control {'on' if network else 'off'}, {len(sound) // 4} frames exact, "
-          f"silence {before:.3f} s before and {after:.3f} s after, system-call filters added to ffmpeg: {added}", flush=True)
+    print(f"{RUNS[run]}: {len(sound) // 4} frames exact, silence {before:.3f} s before and {after:.3f} s after", flush=True)
 
 
 def main():
@@ -156,20 +209,29 @@ def main():
     require('VERSION_ID="12"' in Path("/etc/os-release").read_text(), "Debian 12 is needed")
     engine = os.path.realpath(sys.argv[1])
 
-    def play(network, fault=None):
-        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory(dir="/dev/shm") as runtime:
-            trial(engine, Path(root), runtime, network, fault)
+    # Without a player. This line is only shown: network_control in release.json does not follow it yet.
+    answer = subprocess.run([engine, "player", "capabilities"], capture_output=True, text=True, check=True, timeout=LIMIT)
+    json.loads(answer.stdout)
+    print(f"player capabilities: {answer.stdout.strip()}", flush=True)
 
-    play(False)
-    play(True)
-    for name, fault in FAULTS.items():
-        try:
-            play(False, fault)
-        except Refused as reason:
-            require(str(reason) == OTHER_SOUND, f"wrong {name}, but refused for another reason: {reason}")
-            print(f"Wrong {name} noticed", flush=True)
-        else:
-            raise Refused(f"a wrong {name} was not noticed")
+    def play(run, fault=None):
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory(dir="/dev/shm") as runtime:
+            try:
+                trial(engine, Path(root), runtime, run, fault)
+            finally:
+                (Path(root) / "state").chmod(0o700)  # The player closes it.
+
+    for run in RUNS:
+        play(run)
+    for run, noticed in (("A", OTHER_SOUND), ("B", OTHER_FORMAT)):
+        for name, fault in FAULTS.items():
+            try:
+                play(run, fault)
+            except Refused as reason:
+                require(str(reason) == noticed, f"{run}, wrong {name}, but refused for another reason: {reason}")
+                print(f"{run} noticed a wrong {name}", flush=True)
+            else:
+                raise Refused(f"{run} did not notice a wrong {name}")
 
 
 if __name__ == "__main__":

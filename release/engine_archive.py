@@ -17,7 +17,7 @@ PLATFORMS = {"aarch64-unknown-linux-gnu": ("arm64", 183), "x86_64-unknown-linux-
 MODES = {"cassist-engine": 0o755, "release.json": 0o644, "LICENSE": 0o644,
          "THIRD-PARTY-NOTICES.txt": 0o644, "rust-sbom.json": 0o644}
 INPUTS = [name for name in MODES if name != "release.json"]
-# By hand: `aplay` has no limits yet. Later, the packed engine is to report this itself.
+# By hand. Later, it is to follow what the packed engine says to `player capabilities`.
 NETWORK_CONTROL = False
 COMMIT = re.compile(r"[0-9a-f]{64}")
 MAX_FILE = 64 * 1024**2

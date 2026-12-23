@@ -6,7 +6,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from release import engine_build
 from release.engine_build import ARM64, STD_TEXTS, build_command, check_names, linked, newest_glibc, released, start_file, std_notices, third_party
 from release.ha_integration import Refused
 from release.rights.engine import FIAT_AUTHORS_SHA256, copyright_lines
@@ -76,7 +78,7 @@ class BuildTests(unittest.TestCase):
         good = link_map()
         for text in ("", good.replace("Linker script", "Other"), good.replace("Discarded", "Other"),
                      good.replace("libring", "libother"), link_map(section(RUST.format("new"))),
-                     link_map(section("/usr/lib/libz.a(a.o)")), link_map(section("out/libz.a(a.o)"))):
+                     link_map(section("/tmp/crti.o")), link_map(section("/usr/lib/libz.a(a.o)")), link_map(section("out/libz.a(a.o)"))):
             with self.subTest(text=text[-80:]), self.assertRaises(Refused):
                 linked(text)
 
@@ -114,6 +116,7 @@ class BuildTests(unittest.TestCase):
         for key in keys:
             self.assertEqual(f"text of {key}".encode() in notices, not key.startswith("zune"))
         self.assertTrue(notices.endswith(b"standard library"))
+        self.assertIn(b"\nadler2@2.0.1, miniz_oxide@0.9.1, ring@0.17.14; Rust's", notices)
         self.assertIn(b"Scrt1.o is from\nversion 2.41.", notices)
         self.assertIn(b"Scrt1.o is from\nversion 2.36.", third_party({**sbom, "target": "x86_64"}, texts, b""))
         self.assertNotIn(b"blocked", notices.lower())
@@ -168,6 +171,40 @@ class BuildTests(unittest.TestCase):
         self.assertIn("release/rights/engine.py", modules)
         self.assertEqual([path for path in modules if not any(re.fullmatch(one, path) for one in filters)
                           and (ROOT / path).stat().st_size], [])
+
+    def test_whole_build_with_a_stand_in_for_the_compiler(self):
+        keys = ["adler2@2.0.1", "miniz_oxide@0.9.1", "zune-core@0.5.5", "zune-jpeg@0.5.17"]
+        target = "x86_64-unknown-linux-gnu"
+
+        def build(libc="2.36-9+deb12u14", engine=b"\0_start\0", glibc="Name: GLIBC_2.34", text=None):
+            sbom = {"target": target, "components": [{"id": key, "license_selected": "MIT"} for key in keys]}
+
+            def run(command, **_):
+                if command[0] == "readelf":
+                    return subprocess.CompletedProcess(command, 0, stdout=glibc)
+                program = Path(command[command.index("--target-dir") + 1], target, "release/cassist-engine")
+                program.parent.mkdir(parents=True)
+                program.write_bytes(engine)
+                Path(command[-1].partition("-Map=")[2]).write_text(text or lld_map())
+
+            with tempfile.TemporaryDirectory() as scratch, \
+                    patch.object(engine_build, "collect", return_value=(sbom, b"licence", dict.fromkeys(keys, {}))), \
+                    patch.object(engine_build, "require_clean"), patch.object(engine_build, "std_notices", return_value=b"std"), \
+                    patch.object(engine_build.subprocess, "run", run), patch("builtins.print"), \
+                    patch.object(engine_build.subprocess, "check_output", lambda command, **_: libc if "dpkg" in command[0] else "/"), \
+                    patch.object(sys, "argv", ["x", "--commit", "c", "--target", target, "--output", f"{scratch}/out"]), \
+                    patch.object(sys, "stderr"):
+                try:
+                    engine_build.main()
+                except SystemExit as error:
+                    self.assertEqual(error.code, 1)
+                return {path.name for path in Path(scratch).glob("out/*")}
+
+        self.assertEqual(build(), {"cassist-engine", "LICENSE", "THIRD-PARTY-NOTICES.txt", "rust-sbom.json"})
+        for change in ({"libc": "2.36-9+deb12u99"}, {"engine": b"\0_start\0zune"}, {"glibc": "Name: GLIBC_2.37"},
+                       {"text": lld_map()[:-9]}):
+            with self.subTest(change=str(change)[:60]):
+                self.assertEqual(build(**change), set())
 
     def test_committed_texts(self):
         self.assertEqual({path.name for path in (UPSTREAM / "rust-std-1.100.0").iterdir()}, set(STD_TEXTS))

@@ -59,7 +59,7 @@ jobs:
         # From a newer glibc, see release/README.md. release.engine_build checks its hash.
         if: matrix.arch == 'arm64'
         run: >-
-          curl --fail --silent --show-error --location --retry 3 --output "$RUNNER_TEMP/inputs/start.deb"
+          curl --fail --silent --show-error --location --retry 3 --max-time 120 --output "$RUNNER_TEMP/inputs/start.deb"
           "https://snapshot.debian.org/archive/debian/20261114T144101Z/pool/main/g/glibc/libc6-dev_2.41-12+deb13u5_arm64.deb"
       - name: Build, check and pack without a network
         run: |
@@ -76,7 +76,8 @@ jobs:
             '
       - name: Play a sound with the packed engine on Debian 12
         run: |
-          docker run --rm -v "$PWD/release:/src/release:ro" -v "$RUNNER_TEMP/files:/files:ro" -w /src \
+          docker run --rm -v "$PWD/release:/src/release:ro" -v "$PWD/engine/tests:/src/engine/tests:ro" \
+            -v "$RUNNER_TEMP/files:/files:ro" -w /src \
             -e ASSET -e VERSION -e TARGET -e COMMIT="$GITHUB_SHA" "$DEBIAN_IMAGE" bash -euo pipefail -c '
               apt-get -qq -o APT::Update::Error-Mode=any update
               DEBIAN_FRONTEND=noninteractive apt-get -qq install --yes --no-install-recommends alsa-utils ffmpeg python3

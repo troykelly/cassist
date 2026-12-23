@@ -30,10 +30,17 @@ The canonical string is at most 60 ASCII characters and fits the [OCI tag syntax
 The [release build](../.github/workflows/release-build.yml) makes `cassist-engine-<CalVer>-linux-arm64.tar` and `-linux-amd64.tar`, each on its own type of processor. It publishes nothing. Pull requests run it with a made-up version and keep no files.
 
 1. **Build:** `release.engine_build` builds the engine in a pinned Debian 12 image with Rust, offline after one fetch. It refuses an engine that needs a C library newer than 2.36.
-2. **Pack:** `release.engine_archive` writes the archive, reads it back with separate code, and never replaces a file. The same input gives the same bytes. Two builds of the engine have not been compared. `network_control` in `release.json` is `false`, set by hand, because `aplay` has no limits yet.
-3. **Try:** `release.engine_trial` runs the packed engine on a clean Debian 12, with Debian's own `ffmpeg` and `aplay`. It lists a library and plays a FLAC file to the end, without and with network control. The whole track must arrive unchanged and in one piece. Only silence may come before or after it, of any length; the output says how much. With network control, `ffmpeg` must run with one more system-call filter than without. What the filter forbids is tested in [another workflow](../.github/workflows/confined-ffmpeg.yml). A request without a pairing must be refused. The trial then repeats the playing with a wrong rate, channel count and byte order, and each must be noticed.
+2. **Pack:** `release.engine_archive` writes the archive, reads it back with separate code, and never replaces a file. The same input gives the same bytes. Two builds of the engine have not been compared. `network_control` in `release.json` is `false`, set by hand. It does not follow `player capabilities` yet.
+3. **Try:** `release.engine_trial` runs the packed engine on a clean Debian 12 without a sound card. It shows what `player capabilities` says, lists a library, and plays a FLAC file to the end with Debian's own `ffmpeg`, in two runs:
 
-**What the trial does not show:** there is no sound card, so ALSA writes the sound to a file, as a card with one fixed format would get it. Real cards, timing, other formats, pairing and other systems are not tried here.
+| Run | Network control | Output | What it shows |
+| --- | --- | --- | --- |
+| A | Off | The real `aplay`. ALSA writes to a file, as a card with one fixed format would get it | The real `aplay` passes the sound on unchanged |
+| B | On | The stand-in of the engine's tests, because `aplay` may write to no file now | The player gives an output with the real limits the right sound and format |
+
+In both, the whole track must arrive unchanged and in one piece. Only silence may come before or after it, of any length; the output says how much. Both are repeated with a wrong rate, channel count and byte order, and each must be noticed. With network control, `ffmpeg` must run with one more system-call filter than without, and the stand-in must find itself limited. What the filters forbid is tested in [another workflow](../.github/workflows/confined-ffmpeg.yml). A request without a pairing must be refused.
+
+**What the trial does not show:** the real `aplay` with its limits. Without a card, ALSA has only its null sink, which opens `/dev/null` for writing alone. The limits refuse that, and a real card does not need it. The test of the installed player has to show this with a virtual card. Real cards, timing, other formats, pairing and other systems are not tried here either.
 
 **Licences:** `THIRD-PARTY-NOTICES.txt` has the notices of every package that the build uses, except two (see below), of ring's Fiat code with its `AUTHORS`, and of Rust's standard library. It also has the copyright lines that stand only in source files. The build stops if the toolchain's own notices are not the reviewed ones.
 

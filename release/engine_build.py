@@ -98,6 +98,8 @@ def linked(text, start="/usr/lib/"):
             if name.endswith("/Scrt1.o"):
                 require(name == start or start.endswith("/") and name.startswith(start), "another start file was used")
                 started = True
+            else:
+                require(name.startswith("/usr/lib/"), "a system file from another folder")
             require(name.rsplit("/", 1)[1] in SYSTEM, f"unexpected part of the program: {name.rsplit('/', 1)[1]}")
     require(started, "no start file in the linker map")
     require({"cassist_engine", "ring", "rustls"} <= own and {"core", "std"} <= std, "the linker map was not understood")
@@ -172,7 +174,7 @@ def third_party(sbom, texts, std):
              f"version {'2.41' if sbom['target'] == ARM64 else '2.36'}.\n\n"
              "The program uses the C library and libgcc of your system, which are not included.\n\n"
              "In this order:\n\n".encode(),
-             textwrap.fill(", ".join(key for key in keys if not key.startswith(NOT_LINKED)), 100).encode(),
+             textwrap.fill(", ".join(key for key in keys if not key.startswith(NOT_LINKED)), 100, break_on_hyphens=False).encode(),
              b"; Rust's standard library\n"]
     parts += [notice_text(component, texts[component["id"]]) for component in sbom["components"]
               if not component["id"].startswith(NOT_LINKED)]
