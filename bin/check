@@ -48,6 +48,8 @@ bash -n api/v2/tests/check
 api/v2/tests/check
 bash -n api/app-wire/tests/check
 api/app-wire/tests/check
+bash -n api/router/tests/check
+api/router/tests/check
 android/check-routing
 android/check-watch
 android/check-simulation

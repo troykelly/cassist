@@ -1,0 +1,2866 @@
+{
+ "title": "Cassist router API",
+ "version": 1,
+ "header": "Cassist-Router: 1",
+ "operations": {
+  "state": {
+   "right": "view",
+   "title": "Show everything",
+   "description": "Everything at one moment: inputs, buses, outputs, groups, routes and their state. Read this first. A route sends an input or a bus to an output or a bus. An input without a route plays nowhere; that is normal. `can` says what works now. `at` marks this moment, for `changes`.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "cursor": {
+      "$ref": "#/defs/at"
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "engineInstance": {
+      "$ref": "#/defs/id"
+     },
+     "at": {
+      "$ref": "#/defs/at"
+     },
+     "inputs": {
+      "type": "array",
+      "items": {
+       "$ref": "#/defs/input"
+      }
+     },
+     "buses": {
+      "type": "array",
+      "items": {
+       "$ref": "#/defs/bus"
+      }
+     },
+     "outputs": {
+      "type": "array",
+      "items": {
+       "$ref": "#/defs/output"
+      }
+     },
+     "groups": {
+      "type": "array",
+      "items": {
+       "$ref": "#/defs/group"
+      }
+     },
+     "routes": {
+      "type": "array",
+      "items": {
+       "$ref": "#/defs/route"
+      }
+     },
+     "nextCursor": {
+      "anyOf": [
+       {
+        "$ref": "#/defs/at"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    },
+    "required": [
+     "engineInstance",
+     "at",
+     "inputs",
+     "buses",
+     "outputs",
+     "groups",
+     "routes",
+     "nextCursor"
+    ]
+   },
+   "http": {
+    "method": "get",
+    "path": "/router/state"
+   }
+  },
+  "changes": {
+   "right": "view",
+   "title": "Wait for a change",
+   "description": "Answers as soon as something is newer than `at`, or after `timeoutMs` with empty lists. If `resync` is true, read `state` again.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "at": {
+      "$ref": "#/defs/at"
+     },
+     "timeoutMs": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 25000
+     }
+    },
+    "required": [
+     "at"
+    ],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "at": {
+      "$ref": "#/defs/at"
+     },
+     "changed": {
+      "$ref": "#/defs/lists"
+     },
+     "removed": {
+      "$ref": "#/defs/gone"
+     },
+     "resync": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "at",
+     "changed",
+     "removed",
+     "resync"
+    ]
+   },
+   "http": {
+    "method": "get",
+    "path": "/router/changes"
+   }
+  },
+  "watch": {
+   "right": "view",
+   "title": "Follow every change",
+   "description": "Sends everything, and then each change. Only over WebSocket.",
+   "request": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "engineInstance": {
+      "$ref": "#/defs/id"
+     },
+     "watchId": {
+      "$ref": "#/defs/id"
+     },
+     "sequence": {
+      "const": 0
+     },
+     "at": {
+      "$ref": "#/defs/at"
+     },
+     "changed": {
+      "$ref": "#/defs/lists"
+     },
+     "removed": {
+      "$ref": "#/defs/gone"
+     },
+     "more": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "engineInstance",
+     "watchId",
+     "sequence",
+     "at",
+     "changed",
+     "removed",
+     "more"
+    ]
+   },
+   "http": null,
+   "event": {
+    "type": "object",
+    "properties": {
+     "type": {
+      "const": "watchEvent"
+     },
+     "watchId": {
+      "$ref": "#/defs/id"
+     },
+     "sequence": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+     },
+     "at": {
+      "$ref": "#/defs/at"
+     },
+     "changed": {
+      "$ref": "#/defs/lists"
+     },
+     "removed": {
+      "$ref": "#/defs/gone"
+     },
+     "more": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "type",
+     "watchId",
+     "sequence",
+     "at",
+     "changed",
+     "removed",
+     "more"
+    ]
+   }
+  },
+  "browse": {
+   "right": "view",
+   "title": "Look through the music library",
+   "description": "Lists folders and files that can be played. Without `id`, it starts at the top.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "$ref": "#/defs/id"
+     },
+     "cursor": {
+      "$ref": "#/defs/at"
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "$ref": "#/defs/id"
+     },
+     "title": {
+      "anyOf": [
+       {
+        "$ref": "#/defs/name"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "items": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "$ref": "#/defs/id"
+        },
+        "kind": {
+         "$ref": "#/defs/word"
+        },
+        "title": {
+         "$ref": "#/defs/name"
+        },
+        "lasting": {
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "id",
+        "kind",
+        "title",
+        "lasting"
+       ]
+      },
+      "maxItems": 64
+     },
+     "nextCursor": {
+      "anyOf": [
+       {
+        "$ref": "#/defs/at"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "truncated": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "id",
+     "title",
+     "items",
+     "nextCursor",
+     "truncated"
+    ]
+   },
+   "http": {
+    "method": "get",
+    "path": "/router/library"
+   }
+  },
+  "details": {
+   "right": "view",
+   "title": "Find out what is wrong with a device",
+   "description": "Health, counters and last events of one input or output.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "$ref": "#/defs/id"
+     }
+    },
+    "required": [
+     "id"
+    ],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "$ref": "#/defs/id"
+     },
+     "health": {
+      "$ref": "#/defs/health"
+     },
+     "counters": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "key": {
+         "$ref": "#/defs/word"
+        },
+        "label": {
+         "type": "string"
+        },
+        "value": {
+         "type": "integer",
+         "minimum": -9007199254740991,
+         "maximum": 9007199254740991
+        }
+       },
+       "required": [
+        "key",
+        "label",
+        "value"
+       ]
+      }
+     },
+     "events": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "at": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 9007199254740991
+        },
+        "event": {
+         "$ref": "#/defs/word"
+        },
+        "listener": {
+         "anyOf": [
+          {
+           "type": "integer",
+           "minimum": 0,
+           "maximum": 9007199254740991
+          },
+          {
+           "type": "null"
+          }
+         ]
+        },
+        "reason": {
+         "anyOf": [
+          {
+           "$ref": "#/defs/word"
+          },
+          {
+           "type": "null"
+          }
+         ]
+        },
+        "value": {
+         "anyOf": [
+          {
+           "type": "integer",
+           "minimum": -9007199254740991,
+           "maximum": 9007199254740991
+          },
+          {
+           "type": "null"
+          }
+         ]
+        }
+       },
+       "required": [
+        "at",
+        "event",
+        "listener",
+        "reason",
+        "value"
+       ]
+      }
+     }
+    },
+    "required": [
+     "id",
+     "health",
+     "counters",
+     "events"
+    ]
+   },
+   "http": {
+    "method": "get",
+    "path": "/router/details"
+   }
+  },
+  "log": {
+   "right": "view",
+   "title": "Show who changed what",
+   "description": "The last changes, newest first: which client did what, and when. Ids only.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "cursor": {
+      "$ref": "#/defs/at"
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "entries": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "at": {
+         "$ref": "#/defs/at"
+        },
+        "time": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 9007199254740991
+        },
+        "client": {
+         "$ref": "#/defs/id"
+        },
+        "clientName": {
+         "$ref": "#/defs/name"
+        },
+        "operation": {
+         "$ref": "#/defs/word"
+        },
+        "changes": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "kind": {
+            "type": "string"
+           },
+           "from": {
+            "anyOf": [
+             {
+              "type": "string"
+             },
+             {
+              "type": "null"
+             }
+            ]
+           },
+           "to": {
+            "anyOf": [
+             {
+              "type": "string"
+             },
+             {
+              "type": "null"
+             }
+            ]
+           }
+          },
+          "required": [
+           "kind",
+           "from",
+           "to"
+          ]
+         }
+        }
+       },
+       "required": [
+        "at",
+        "time",
+        "client",
+        "clientName",
+        "operation",
+        "changes"
+       ]
+      }
+     },
+     "nextCursor": {
+      "anyOf": [
+       {
+        "$ref": "#/defs/at"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    },
+    "required": [
+     "entries",
+     "nextCursor"
+    ]
+   },
+   "http": {
+    "method": "get",
+    "path": "/router/log"
+   }
+  },
+  "apply": {
+   "right": "control",
+   "title": "Change inputs, buses, groups and routes",
+   "description": "Makes a list of changes: all of them or none. To play something in a room, use playHere. To play one thing in several rooms, use a group, or createInput with a `ref`, one route for each output, and a transport. With `check: true` nothing is changed, and the answer says what would end. Accepted does not mean heard: read `state` afterwards.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "changes": {
+      "type": "array",
+      "items": {
+       "$ref": "#/defs/change"
+      },
+      "minItems": 1,
+      "maxItems": 100
+     },
+     "expect": {
+      "type": "object",
+      "additionalProperties": {
+       "$ref": "#/defs/at"
+      },
+      "propertyNames": {
+       "pattern": "^[A-Za-z0-9_-]{1,64}$"
+      }
+     },
+     "check": {
+      "type": "boolean"
+     },
+     "requestId": {
+      "$ref": "#/defs/requestId"
+     },
+     "engineInstance": {
+      "$ref": "#/defs/id"
+     },
+     "ask": {
+      "const": true,
+      "description": "Only ask whether a request with this requestId arrived. Nothing is done: the answer is the first answer, or not_received."
+     }
+    },
+    "required": [
+     "changes"
+    ],
+    "additionalProperties": false,
+    "dependentRequired": {
+     "ask": [
+      "requestId"
+     ],
+     "requestId": [
+      "engineInstance"
+     ]
+    }
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "accepted": {
+      "const": true
+     },
+     "at": {
+      "$ref": "#/defs/at"
+     },
+     "changed": {
+      "type": "boolean"
+     },
+     "results": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "changed": {
+         "type": "boolean"
+        },
+        "id": {
+         "anyOf": [
+          {
+           "$ref": "#/defs/id"
+          },
+          {
+           "type": "null"
+          }
+         ]
+        },
+        "warning": {
+         "anyOf": [
+          {
+           "type": "object",
+           "properties": {
+            "code": {
+             "$ref": "#/defs/word"
+            },
+            "message": {
+             "type": "string"
+            }
+           },
+           "required": [
+            "code",
+            "message"
+           ]
+          },
+          {
+           "type": "null"
+          }
+         ]
+        }
+       },
+       "required": [
+        "changed",
+        "id",
+        "warning"
+       ]
+      }
+     },
+     "wouldEnd": {
+      "type": "array",
+      "items": {
+       "$ref": "#/defs/id"
+      }
+     },
+     "repeated": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "accepted",
+     "at",
+     "changed",
+     "results"
+    ]
+   },
+   "http": {
+    "method": "post",
+    "path": "/router/apply"
+   }
+  },
+  "transport": {
+   "right": "control",
+   "title": "Play, pause, skip or seek",
+   "description": "Controls one player, in all rooms that it plays in. A live input cannot be stopped or paused: end its route with `apply` instead.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "input": {
+      "$ref": "#/defs/id"
+     },
+     "action": {
+      "enum": [
+       "play",
+       "pause",
+       "resume",
+       "next",
+       "previous",
+       "stop",
+       "seek",
+       "repeat",
+       "shuffle",
+       "cancelPreparing"
+      ]
+     },
+     "source": {
+      "$ref": "#/defs/source",
+      "description": "Only for play. Without it, play goes on with what is there."
+     },
+     "positionMs": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 604800000,
+      "description": "Only for seek."
+     },
+     "trackInstance": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991,
+      "description": "Only for seek: the trackInstance that state shows for this player."
+     },
+     "mode": {
+      "$ref": "#/defs/repeat"
+     },
+     "on": {
+      "type": "boolean"
+     },
+     "requestId": {
+      "$ref": "#/defs/requestId"
+     },
+     "engineInstance": {
+      "$ref": "#/defs/id"
+     },
+     "ask": {
+      "const": true,
+      "description": "Only ask whether a request with this requestId arrived. Nothing is done: the answer is the first answer, or not_received."
+     }
+    },
+    "required": [
+     "input",
+     "action"
+    ],
+    "additionalProperties": false,
+    "allOf": [
+     {
+      "if": {
+       "properties": {
+        "action": {
+         "const": "play"
+        }
+       },
+       "required": [
+        "action"
+       ]
+      },
+      "then": {},
+      "else": {
+       "not": {
+        "anyOf": [
+         {
+          "required": [
+           "source"
+          ]
+         }
+        ]
+       }
+      }
+     },
+     {
+      "if": {
+       "properties": {
+        "action": {
+         "const": "seek"
+        }
+       },
+       "required": [
+        "action"
+       ]
+      },
+      "then": {
+       "required": [
+        "positionMs",
+        "trackInstance"
+       ]
+      },
+      "else": {
+       "not": {
+        "anyOf": [
+         {
+          "required": [
+           "positionMs"
+          ]
+         },
+         {
+          "required": [
+           "trackInstance"
+          ]
+         }
+        ]
+       }
+      }
+     },
+     {
+      "if": {
+       "properties": {
+        "action": {
+         "const": "repeat"
+        }
+       },
+       "required": [
+        "action"
+       ]
+      },
+      "then": {
+       "required": [
+        "mode"
+       ]
+      },
+      "else": {
+       "not": {
+        "anyOf": [
+         {
+          "required": [
+           "mode"
+          ]
+         }
+        ]
+       }
+      }
+     },
+     {
+      "if": {
+       "properties": {
+        "action": {
+         "const": "shuffle"
+        }
+       },
+       "required": [
+        "action"
+       ]
+      },
+      "then": {
+       "required": [
+        "on"
+       ]
+      },
+      "else": {
+       "not": {
+        "anyOf": [
+         {
+          "required": [
+           "on"
+          ]
+         }
+        ]
+       }
+      }
+     }
+    ],
+    "dependentRequired": {
+     "ask": [
+      "requestId"
+     ],
+     "requestId": [
+      "engineInstance"
+     ]
+    }
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "accepted": {
+      "const": true
+     },
+     "changed": {
+      "type": "boolean"
+     },
+     "repeated": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "accepted",
+     "changed"
+    ]
+   },
+   "http": {
+    "method": "post",
+    "path": "/router/transport"
+   }
+  },
+  "output": {
+   "right": "control",
+   "title": "Set the volume of a device",
+   "description": "Sets the volume of one output or group, 0 to 100. This is the volume of the device itself. To make only one source quieter, change the gain of its route. `correctionMs` needs the right setup.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "$ref": "#/defs/id"
+     },
+     "percent": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100
+     },
+     "correctionMs": {
+      "type": "integer",
+      "minimum": -10000,
+      "maximum": 10000,
+      "x-right": "setup"
+     },
+     "requestId": {
+      "$ref": "#/defs/requestId"
+     },
+     "engineInstance": {
+      "$ref": "#/defs/id"
+     },
+     "ask": {
+      "const": true,
+      "description": "Only ask whether a request with this requestId arrived. Nothing is done: the answer is the first answer, or not_received."
+     }
+    },
+    "required": [
+     "id"
+    ],
+    "additionalProperties": false,
+    "oneOf": [
+     {
+      "required": [
+       "percent"
+      ]
+     },
+     {
+      "required": [
+       "correctionMs"
+      ]
+     }
+    ],
+    "dependentRequired": {
+     "ask": [
+      "requestId"
+     ],
+     "requestId": [
+      "engineInstance"
+     ]
+    }
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "accepted": {
+      "const": true
+     },
+     "changed": {
+      "type": "boolean"
+     },
+     "repeated": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "accepted",
+     "changed"
+    ]
+   },
+   "http": {
+    "method": "post",
+    "path": "/router/output"
+   }
+  }
+ },
+ "errors": {
+  "invalid_request": {
+   "message": "This request is not valid.",
+   "next": "Compare it with the description of the operation."
+  },
+  "unknown_field": {
+   "message": "This request has a field that does not exist.",
+   "next": "Take the field in `field` out, or correct its name."
+  },
+  "forbidden": {
+   "message": "This client may not do that.",
+   "next": "Ask the owner to give this client the right it needs."
+  },
+  "not_found": {
+   "message": "There is nothing with this id.",
+   "next": "Read state again and use an id from there."
+  },
+  "output_busy": {
+   "message": "This output already plays something.",
+   "next": "Send ifBusy: replace to play this instead, or mix to add it."
+  },
+  "in_use": {
+   "message": "This input or bus plays somewhere.",
+   "next": "Send ifBusy: replace to end that, or leave it."
+  },
+  "stale": {
+   "message": "Somebody changed this in the meantime.",
+   "next": "Look at `current`, and send the change again if it is still right."
+  },
+  "loop": {
+   "message": "This would feed a bus from itself.",
+   "next": "Choose another bus as the target."
+  },
+  "format_unsupported": {
+   "message": "This sound does not fit there.",
+   "next": "Compare channels and kind of both ends."
+  },
+  "no_capacity": {
+   "message": "The computer cannot do more at the same time.",
+   "next": "Stop something else first. Do not try again by yourself."
+  },
+  "lead_too_long": {
+   "message": "This output needs its sound too early for that input.",
+   "next": "Send ifLate: adjust, or choose another output."
+  },
+  "overlap": {
+   "message": "A speaker group of Google and a speaker in it cannot be in the same group.",
+   "next": "Leave one of them out."
+  },
+  "output_in_use": {
+   "message": "Something else is using this speaker.",
+   "next": "Wait until it is free, or choose another output."
+  },
+  "group_member": {
+   "message": "This would play the same device twice.",
+   "next": "Leave out the speaker group or the speaker in it."
+  },
+  "output_unavailable": {
+   "message": "This output cannot be reached now.",
+   "next": "Check that the device is on and in the network."
+  },
+  "not_removable": {
+   "message": "This was not created here, or not by a client.",
+   "next": "Change it in the setup."
+  },
+  "not_active": {
+   "message": "Nothing is playing there.",
+   "next": "Play something first."
+  },
+  "stale_track": {
+   "message": "The track has changed.",
+   "next": "Read the present track, and seek again if it is still wanted."
+  },
+  "unsupported": {
+   "message": "This cannot be done with it.",
+   "next": "Look at `can`."
+  },
+  "not_playable": {
+   "message": "This cannot be played.",
+   "next": "Choose something else."
+  },
+  "host_not_allowed": {
+   "message": "This address in the home network is not allowed.",
+   "next": "The owner can allow it in the setup."
+  },
+  "request_id_reused": {
+   "message": "This requestId was used for something else.",
+   "next": "Use a new requestId."
+  },
+  "outcome_unknown": {
+   "message": "Nobody knows whether that was done, because the engine was restarted.",
+   "next": "Read state, and decide then."
+  },
+  "not_received": {
+   "message": "A request with this requestId did not arrive.",
+   "next": "Send it, if it is still wanted."
+  },
+  "rate_limited": {
+   "message": "Too many requests.",
+   "next": "Wait for retryAfterMs, then try again."
+  },
+  "unavailable": {
+   "message": "The engine cannot answer now.",
+   "next": "Try again later."
+  }
+ },
+ "warnings": {
+  "members_unknown": "This speaker group may contain a speaker that already plays this."
+ },
+ "defs": {
+  "id": {
+   "type": "string",
+   "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
+  },
+  "refName": {
+   "description": "A name you choose. Later changes in the same list can use \"ref:\" and that name in place of an id.",
+   "type": "string",
+   "pattern": "^[A-Za-z0-9_-]{1,32}(?![\\s\\S])"
+  },
+  "idOrRef": {
+   "description": "An id from state, or \"ref:\" and a name given earlier in the same list.",
+   "type": "string",
+   "pattern": "^(ref:[A-Za-z0-9_-]{1,32}|[A-Za-z0-9_-]{1,64})(?![\\s\\S])"
+  },
+  "at": {
+   "type": "string",
+   "minLength": 1,
+   "maxLength": 128,
+   "description": "Opaque. Only for \"has anything changed since?\""
+  },
+  "word": {
+   "type": "string",
+   "pattern": "^[a-z][a-z0-9_]{0,63}(?![\\s\\S])",
+   "description": "An open word: a client takes also one that it does not know."
+  },
+  "name": {
+   "type": "string",
+   "minLength": 1,
+   "maxLength": 255,
+   "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069]+(?![\\s\\S])",
+   "description": "At most 255 UTF-8 bytes. Untrusted text, only to show."
+  },
+  "gain": {
+   "type": "integer",
+   "minimum": -900,
+   "maximum": 120,
+   "description": "In tenths of a decibel. 0 is unchanged, -60 is 6 dB quieter."
+  },
+  "media": {
+   "type": "array",
+   "items": {
+    "$ref": "#/defs/word"
+   },
+   "minItems": 1,
+   "uniqueItems": true
+  },
+  "channels": {
+   "anyOf": [
+    {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 8
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "words": {
+   "type": "array",
+   "items": {
+    "$ref": "#/defs/word"
+   },
+   "uniqueItems": true
+  },
+  "curve": {
+   "enum": [
+    "linear",
+    "equal_power"
+   ]
+  },
+  "requestId": {
+   "description": "A new value for each new action. If you got no answer, send the same value, the same content and the engineInstance of the first try again: it then acts only once.",
+   "type": "string",
+   "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
+  },
+  "health": {
+   "type": "object",
+   "properties": {
+    "state": {
+     "$ref": "#/defs/word"
+    },
+    "forMs": {
+     "anyOf": [
+      {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 9007199254740991
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "message": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [
+    "state",
+    "forMs",
+    "message"
+   ]
+  },
+  "title": {
+   "anyOf": [
+    {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 255,
+     "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069]+(?![\\s\\S])",
+     "description": "At most 255 UTF-8 bytes. Untrusted text, only to show."
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "tags": {
+   "anyOf": [
+    {
+     "type": "object",
+     "properties": {
+      "title": {
+       "$ref": "#/defs/title"
+      },
+      "artist": {
+       "$ref": "#/defs/title"
+      },
+      "album": {
+       "$ref": "#/defs/title"
+      }
+     },
+     "required": [
+      "title",
+      "artist",
+      "album"
+     ]
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "track": {
+   "type": "object",
+   "properties": {
+    "trackInstance": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 9007199254740991
+    },
+    "title": {
+     "$ref": "#/defs/name"
+    },
+    "positionMs": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 604800000
+    },
+    "sampleAgeMs": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 5000
+    },
+    "durationMs": {
+     "anyOf": [
+      {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 604800000
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [
+    "trackInstance",
+    "title",
+    "positionMs",
+    "sampleAgeMs",
+    "durationMs"
+   ]
+  },
+  "queue": {
+   "type": "object",
+   "properties": {
+    "position": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 9007199254740991
+    },
+    "length": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 9007199254740991
+    },
+    "truncated": {
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "position",
+    "length",
+    "truncated"
+   ]
+  },
+  "repeat": {
+   "enum": [
+    "off",
+    "all",
+    "one"
+   ]
+  },
+  "modes": {
+   "type": "object",
+   "properties": {
+    "repeat": {
+     "$ref": "#/defs/repeat"
+    },
+    "shuffle": {
+     "type": "boolean"
+    },
+    "applies": {
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "repeat",
+    "shuffle",
+    "applies"
+   ]
+  },
+  "preparing": {
+   "anyOf": [
+    {
+     "type": "object",
+     "properties": {
+      "id": {
+       "$ref": "#/defs/id"
+      },
+      "title": {
+       "$ref": "#/defs/name"
+      },
+      "state": {
+       "$ref": "#/defs/word"
+      },
+      "percent": {
+       "anyOf": [
+        {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 100
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "error": {
+       "anyOf": [
+        {
+         "$ref": "#/defs/word"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      }
+     },
+     "required": [
+      "id",
+      "title",
+      "state",
+      "percent",
+      "error"
+     ]
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "player": {
+   "type": "object",
+   "properties": {
+    "track": {
+     "anyOf": [
+      {
+       "$ref": "#/defs/track"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "queue": {
+     "anyOf": [
+      {
+       "$ref": "#/defs/queue"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "modes": {
+     "$ref": "#/defs/modes"
+    },
+    "tags": {
+     "$ref": "#/defs/tags"
+    },
+    "preparing": {
+     "$ref": "#/defs/preparing"
+    },
+    "skipped": {
+     "anyOf": [
+      {
+       "type": "object",
+       "properties": {
+        "count": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 9007199254740991
+        },
+        "lastTitle": {
+         "$ref": "#/defs/name"
+        },
+        "lastError": {
+         "$ref": "#/defs/word"
+        }
+       },
+       "required": [
+        "count",
+        "lastTitle",
+        "lastError"
+       ]
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [
+    "track",
+    "queue",
+    "modes",
+    "tags",
+    "preparing",
+    "skipped"
+   ]
+  },
+  "input": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "$ref": "#/defs/id"
+    },
+    "name": {
+     "$ref": "#/defs/name"
+    },
+    "kind": {
+     "$ref": "#/defs/word"
+    },
+    "media": {
+     "$ref": "#/defs/media"
+    },
+    "channels": {
+     "$ref": "#/defs/channels"
+    },
+    "created": {
+     "type": "boolean"
+    },
+    "createdBy": {
+     "anyOf": [
+      {
+       "$ref": "#/defs/name"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "removable": {
+     "type": "boolean"
+    },
+    "temporary": {
+     "type": "boolean"
+    },
+    "state": {
+     "$ref": "#/defs/word"
+    },
+    "reason": {
+     "anyOf": [
+      {
+       "$ref": "#/defs/word"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "forMs": {
+     "anyOf": [
+      {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 9007199254740991
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "can": {
+     "$ref": "#/defs/words"
+    },
+    "whenUnheard": {
+     "anyOf": [
+      {
+       "enum": [
+        "pause",
+        "continue"
+       ]
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "lead": {
+     "anyOf": [
+      {
+       "type": "object",
+       "properties": {
+        "ms": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 60000
+        },
+        "setBy": {
+         "$ref": "#/defs/word"
+        }
+       },
+       "required": [
+        "ms",
+        "setBy"
+       ]
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "health": {
+     "$ref": "#/defs/health"
+    },
+    "player": {
+     "anyOf": [
+      {
+       "$ref": "#/defs/player"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "kind",
+    "media",
+    "channels",
+    "created",
+    "createdBy",
+    "removable",
+    "temporary",
+    "state",
+    "reason",
+    "forMs",
+    "can",
+    "whenUnheard",
+    "lead",
+    "health",
+    "player"
+   ]
+  },
+  "bus": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "$ref": "#/defs/id"
+    },
+    "name": {
+     "$ref": "#/defs/name"
+    },
+    "media": {
+     "$ref": "#/defs/media"
+    },
+    "channels": {
+     "$ref": "#/defs/channels"
+    },
+    "createdBy": {
+     "anyOf": [
+      {
+       "$ref": "#/defs/name"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "state": {
+     "$ref": "#/defs/word"
+    },
+    "reason": {
+     "anyOf": [
+      {
+       "$ref": "#/defs/word"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "revision": {
+     "$ref": "#/defs/at"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "media",
+    "channels",
+    "createdBy",
+    "state",
+    "reason",
+    "revision"
+   ]
+  },
+  "output": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "$ref": "#/defs/id"
+    },
+    "name": {
+     "$ref": "#/defs/name"
+    },
+    "kind": {
+     "$ref": "#/defs/word"
+    },
+    "media": {
+     "$ref": "#/defs/media"
+    },
+    "channels": {
+     "$ref": "#/defs/channels"
+    },
+    "available": {
+     "type": "boolean"
+    },
+    "connection": {
+     "$ref": "#/defs/word"
+    },
+    "reason": {
+     "anyOf": [
+      {
+       "$ref": "#/defs/word"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "listeners": {
+     "anyOf": [
+      {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 9007199254740991
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "members": {
+     "anyOf": [
+      {
+       "const": "unknown"
+      },
+      {
+       "type": "array",
+       "items": {
+        "$ref": "#/defs/id"
+       },
+       "uniqueItems": true
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "volume": {
+     "anyOf": [
+      {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 100
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "can": {
+     "$ref": "#/defs/words"
+    },
+    "delayMs": {
+     "anyOf": [
+      {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 600000
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "sync": {
+     "anyOf": [
+      {
+       "$ref": "#/defs/word"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "syncInSeconds": {
+     "anyOf": [
+      {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 9007199254740991
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "correctionMs": {
+     "type": "integer",
+     "minimum": -10000,
+     "maximum": 10000
+    },
+    "correctionRange": {
+     "anyOf": [
+      {
+       "type": "array",
+       "prefixItems": [
+        {
+         "type": "integer",
+         "minimum": -10000,
+         "maximum": 0
+        },
+        {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 10000
+        }
+       ],
+       "items": false,
+       "minItems": 2
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "health": {
+     "$ref": "#/defs/health"
+    },
+    "revision": {
+     "$ref": "#/defs/at"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "kind",
+    "media",
+    "channels",
+    "available",
+    "connection",
+    "reason",
+    "listeners",
+    "members",
+    "volume",
+    "can",
+    "delayMs",
+    "sync",
+    "syncInSeconds",
+    "correctionMs",
+    "correctionRange",
+    "health",
+    "revision"
+   ]
+  },
+  "group": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "$ref": "#/defs/id"
+    },
+    "name": {
+     "$ref": "#/defs/name"
+    },
+    "outputs": {
+     "type": "array",
+     "items": {
+      "$ref": "#/defs/id"
+     },
+     "uniqueItems": true
+    },
+    "together": {
+     "type": "boolean"
+    },
+    "volume": {
+     "anyOf": [
+      {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 100
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "createdBy": {
+     "anyOf": [
+      {
+       "$ref": "#/defs/name"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "revision": {
+     "$ref": "#/defs/at"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "outputs",
+    "together",
+    "volume",
+    "createdBy",
+    "revision"
+   ]
+  },
+  "fading": {
+   "anyOf": [
+    {
+     "type": "object",
+     "properties": {
+      "to": {
+       "anyOf": [
+        {
+         "$ref": "#/defs/gain"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "leftMs": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 9007199254740991
+      },
+      "curve": {
+       "$ref": "#/defs/word"
+      }
+     },
+     "required": [
+      "to",
+      "leftMs",
+      "curve"
+     ]
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "route": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "$ref": "#/defs/id"
+    },
+    "from": {
+     "$ref": "#/defs/id"
+    },
+    "to": {
+     "$ref": "#/defs/id"
+    },
+    "media": {
+     "$ref": "#/defs/media"
+    },
+    "gain": {
+     "$ref": "#/defs/gain"
+    },
+    "mute": {
+     "type": "boolean"
+    },
+    "fade": {
+     "$ref": "#/defs/fading"
+    },
+    "state": {
+     "$ref": "#/defs/word"
+    },
+    "reason": {
+     "anyOf": [
+      {
+       "$ref": "#/defs/word"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [
+    "id",
+    "from",
+    "to",
+    "media",
+    "gain",
+    "mute",
+    "fade",
+    "state",
+    "reason"
+   ]
+  },
+  "lists": {
+   "type": "object",
+   "properties": {
+    "inputs": {
+     "type": "array",
+     "items": {
+      "$ref": "#/defs/input"
+     }
+    },
+    "buses": {
+     "type": "array",
+     "items": {
+      "$ref": "#/defs/bus"
+     }
+    },
+    "outputs": {
+     "type": "array",
+     "items": {
+      "$ref": "#/defs/output"
+     }
+    },
+    "groups": {
+     "type": "array",
+     "items": {
+      "$ref": "#/defs/group"
+     }
+    },
+    "routes": {
+     "type": "array",
+     "items": {
+      "$ref": "#/defs/route"
+     }
+    }
+   },
+   "required": [
+    "inputs",
+    "buses",
+    "outputs",
+    "groups",
+    "routes"
+   ]
+  },
+  "gone": {
+   "type": "object",
+   "properties": {
+    "inputs": {
+     "type": "array",
+     "items": {
+      "$ref": "#/defs/id"
+     },
+     "uniqueItems": true
+    },
+    "buses": {
+     "type": "array",
+     "items": {
+      "$ref": "#/defs/id"
+     },
+     "uniqueItems": true
+    },
+    "outputs": {
+     "type": "array",
+     "items": {
+      "$ref": "#/defs/id"
+     },
+     "uniqueItems": true
+    },
+    "groups": {
+     "type": "array",
+     "items": {
+      "$ref": "#/defs/id"
+     },
+     "uniqueItems": true
+    },
+    "routes": {
+     "type": "array",
+     "items": {
+      "$ref": "#/defs/id"
+     },
+     "uniqueItems": true
+    }
+   },
+   "required": [
+    "inputs",
+    "buses",
+    "outputs",
+    "groups",
+    "routes"
+   ]
+  },
+  "source": {
+   "description": "What to play: an id from browse, or an address in the internet.",
+   "oneOf": [
+    {
+     "type": "object",
+     "properties": {
+      "id": {
+       "$ref": "#/defs/id"
+      }
+     },
+     "required": [
+      "id"
+     ],
+     "additionalProperties": false
+    },
+    {
+     "type": "object",
+     "properties": {
+      "url": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 2048
+      }
+     },
+     "required": [
+      "url"
+     ],
+     "additionalProperties": false
+    }
+   ]
+  },
+  "change": {
+   "oneOf": [
+    {
+     "type": "object",
+     "properties": {
+      "kind": {
+       "const": "createInput"
+      },
+      "inputKind": {
+       "enum": [
+        "player",
+        "url",
+        "announcement"
+       ]
+      },
+      "name": {
+       "$ref": "#/defs/name"
+      },
+      "source": {
+       "$ref": "#/defs/source"
+      },
+      "temporary": {
+       "type": "boolean",
+       "description": "The engine removes it when it has ended."
+      },
+      "whenUnheard": {
+       "enum": [
+        "pause",
+        "continue"
+       ]
+      },
+      "ref": {
+       "$ref": "#/defs/refName"
+      }
+     },
+     "required": [
+      "kind",
+      "inputKind",
+      "name"
+     ],
+     "additionalProperties": false,
+     "description": "Creates an input. It does not start: add a transport with action play to the same list."
+    },
+    {
+     "type": "object",
+     "properties": {
+      "kind": {
+       "const": "createBus"
+      },
+      "name": {
+       "$ref": "#/defs/name"
+      },
+      "channels": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 8
+      },
+      "ref": {
+       "$ref": "#/defs/refName"
+      }
+     },
+     "required": [
+      "kind",
+      "name"
+     ],
+     "additionalProperties": false
+    },
+    {
+     "type": "object",
+     "properties": {
+      "kind": {
+       "const": "createGroup"
+      },
+      "name": {
+       "$ref": "#/defs/name"
+      },
+      "outputs": {
+       "type": "array",
+       "items": {
+        "$ref": "#/defs/id"
+       },
+       "uniqueItems": true,
+       "minItems": 1
+      },
+      "ref": {
+       "$ref": "#/defs/refName"
+      }
+     },
+     "required": [
+      "kind",
+      "name",
+      "outputs"
+     ],
+     "additionalProperties": false
+    },
+    {
+     "type": "object",
+     "properties": {
+      "kind": {
+       "const": "setGroup"
+      },
+      "group": {
+       "$ref": "#/defs/idOrRef"
+      },
+      "name": {
+       "$ref": "#/defs/name"
+      },
+      "outputs": {
+       "type": "array",
+       "items": {
+        "$ref": "#/defs/id"
+       },
+       "uniqueItems": true,
+       "minItems": 1
+      },
+      "add": {
+       "type": "array",
+       "items": {
+        "$ref": "#/defs/id"
+       },
+       "uniqueItems": true,
+       "minItems": 1
+      },
+      "take": {
+       "type": "array",
+       "items": {
+        "$ref": "#/defs/id"
+       },
+       "uniqueItems": true,
+       "minItems": 1
+      },
+      "ifBusy": {
+       "enum": [
+        "refuse",
+        "mix",
+        "replace"
+       ],
+       "description": "What to do if something else already plays there. Left out, it is refuse. Use replace only if the user wants to interrupt it."
+      },
+      "ifLate": {
+       "enum": [
+        "adjust",
+        "play_late",
+        "gap",
+        "refuse"
+       ],
+       "description": "Only if a live input already plays elsewhere and this output needs its sound earlier. adjust (left out): silent until it is in sync. play_late: at once, not in sync. gap: a short pause in all rooms; only if the user asks for it."
+      }
+     },
+     "required": [
+      "kind",
+      "group"
+     ],
+     "additionalProperties": false,
+     "minProperties": 3,
+     "not": {
+      "required": [
+       "outputs"
+      ],
+      "anyOf": [
+       {
+        "required": [
+         "add"
+        ]
+       },
+       {
+        "required": [
+         "take"
+        ]
+       }
+      ]
+     }
+    },
+    {
+     "type": "object",
+     "properties": {
+      "kind": {
+       "const": "remove"
+      },
+      "id": {
+       "$ref": "#/defs/idOrRef"
+      },
+      "ifBusy": {
+       "enum": [
+        "refuse",
+        "replace"
+       ]
+      }
+     },
+     "required": [
+      "kind",
+      "id"
+     ],
+     "additionalProperties": false
+    },
+    {
+     "type": "object",
+     "properties": {
+      "kind": {
+       "const": "route"
+      },
+      "from": {
+       "$ref": "#/defs/idOrRef"
+      },
+      "to": {
+       "$ref": "#/defs/idOrRef"
+      },
+      "gain": {
+       "$ref": "#/defs/gain"
+      },
+      "mute": {
+       "type": "boolean"
+      },
+      "ifBusy": {
+       "enum": [
+        "refuse",
+        "mix",
+        "replace"
+       ],
+       "description": "What to do if something else already plays there. Left out, it is refuse. Use replace only if the user wants to interrupt it."
+      },
+      "ifLate": {
+       "enum": [
+        "adjust",
+        "play_late",
+        "gap",
+        "refuse"
+       ],
+       "description": "Only if a live input already plays elsewhere and this output needs its sound earlier. adjust (left out): silent until it is in sync. play_late: at once, not in sync. gap: a short pause in all rooms; only if the user asks for it."
+      }
+     },
+     "required": [
+      "kind",
+      "from",
+      "to"
+     ],
+     "additionalProperties": false
+    },
+    {
+     "type": "object",
+     "properties": {
+      "kind": {
+       "const": "setRoute"
+      },
+      "route": {
+       "$ref": "#/defs/id"
+      },
+      "from": {
+       "$ref": "#/defs/idOrRef"
+      },
+      "to": {
+       "$ref": "#/defs/idOrRef"
+      },
+      "gain": {
+       "$ref": "#/defs/gain"
+      },
+      "mute": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "kind"
+     ],
+     "additionalProperties": false,
+     "allOf": [
+      {
+       "oneOf": [
+        {
+         "required": [
+          "route"
+         ]
+        },
+        {
+         "required": [
+          "from",
+          "to"
+         ]
+        }
+       ]
+      },
+      {
+       "anyOf": [
+        {
+         "required": [
+          "gain"
+         ]
+        },
+        {
+         "required": [
+          "mute"
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "type": "object",
+     "properties": {
+      "kind": {
+       "const": "unroute"
+      },
+      "route": {
+       "$ref": "#/defs/id"
+      },
+      "from": {
+       "$ref": "#/defs/idOrRef"
+      },
+      "to": {
+       "$ref": "#/defs/idOrRef"
+      }
+     },
+     "required": [
+      "kind"
+     ],
+     "additionalProperties": false,
+     "oneOf": [
+      {
+       "required": [
+        "route"
+       ]
+      },
+      {
+       "required": [
+        "from",
+        "to"
+       ]
+      }
+     ]
+    },
+    {
+     "type": "object",
+     "properties": {
+      "kind": {
+       "const": "setRoutes"
+      },
+      "to": {
+       "$ref": "#/defs/idOrRef"
+      },
+      "from": {
+       "type": "array",
+       "items": {
+        "$ref": "#/defs/idOrRef"
+       },
+       "uniqueItems": true
+      },
+      "ifLate": {
+       "enum": [
+        "adjust",
+        "play_late",
+        "gap",
+        "refuse"
+       ],
+       "description": "Only if a live input already plays elsewhere and this output needs its sound earlier. adjust (left out): silent until it is in sync. play_late: at once, not in sync. gap: a short pause in all rooms; only if the user asks for it."
+      }
+     },
+     "required": [
+      "kind",
+      "to",
+      "from"
+     ],
+     "additionalProperties": false
+    },
+    {
+     "type": "object",
+     "properties": {
+      "kind": {
+       "const": "playHere"
+      },
+      "output": {
+       "$ref": "#/defs/idOrRef"
+      },
+      "source": {
+       "$ref": "#/defs/source"
+      },
+      "ifBusy": {
+       "enum": [
+        "refuse",
+        "mix",
+        "replace"
+       ],
+       "description": "What to do if something else already plays there. Left out, it is refuse. Use replace only if the user wants to interrupt it."
+      },
+      "ifLate": {
+       "enum": [
+        "adjust",
+        "play_late",
+        "gap",
+        "refuse"
+       ],
+       "description": "Only if a live input already plays elsewhere and this output needs its sound earlier. adjust (left out): silent until it is in sync. play_late: at once, not in sync. gap: a short pause in all rooms; only if the user asks for it."
+      },
+      "ref": {
+       "$ref": "#/defs/refName"
+      }
+     },
+     "required": [
+      "kind",
+      "output"
+     ],
+     "additionalProperties": false,
+     "description": "The easy way to play something in one room or group. The engine finds or makes the player. Without source it only prepares the player."
+    },
+    {
+     "type": "object",
+     "properties": {
+      "kind": {
+       "const": "fade"
+      },
+      "route": {
+       "$ref": "#/defs/id"
+      },
+      "from": {
+       "$ref": "#/defs/idOrRef"
+      },
+      "to": {
+       "$ref": "#/defs/idOrRef"
+      },
+      "gain": {
+       "$ref": "#/defs/gain"
+      },
+      "mute": {
+       "const": true
+      },
+      "ms": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 3600000,
+       "description": "How long it takes, in milliseconds."
+      },
+      "curve": {
+       "$ref": "#/defs/curve"
+      }
+     },
+     "required": [
+      "kind",
+      "ms"
+     ],
+     "additionalProperties": false,
+     "allOf": [
+      {
+       "oneOf": [
+        {
+         "required": [
+          "route"
+         ]
+        },
+        {
+         "required": [
+          "from",
+          "to"
+         ]
+        }
+       ]
+      },
+      {
+       "anyOf": [
+        {
+         "required": [
+          "gain"
+         ]
+        },
+        {
+         "required": [
+          "mute"
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "type": "object",
+     "properties": {
+      "kind": {
+       "const": "crossfade"
+      },
+      "to": {
+       "$ref": "#/defs/idOrRef"
+      },
+      "out": {
+       "$ref": "#/defs/idOrRef"
+      },
+      "in": {
+       "$ref": "#/defs/idOrRef"
+      },
+      "ms": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 3600000,
+       "description": "How long it takes, in milliseconds."
+      },
+      "curve": {
+       "$ref": "#/defs/curve"
+      }
+     },
+     "required": [
+      "kind",
+      "to",
+      "out",
+      "in",
+      "ms"
+     ],
+     "additionalProperties": false
+    },
+    {
+     "type": "object",
+     "properties": {
+      "kind": {
+       "const": "transport"
+      },
+      "input": {
+       "$ref": "#/defs/idOrRef"
+      },
+      "action": {
+       "enum": [
+        "play",
+        "pause",
+        "resume",
+        "next",
+        "previous",
+        "stop",
+        "seek",
+        "repeat",
+        "shuffle",
+        "cancelPreparing"
+       ]
+      },
+      "source": {
+       "$ref": "#/defs/source",
+       "description": "Only for play. Without it, play goes on with what is there."
+      },
+      "positionMs": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 604800000,
+       "description": "Only for seek."
+      },
+      "trackInstance": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 9007199254740991,
+       "description": "Only for seek: the trackInstance that state shows for this player."
+      },
+      "mode": {
+       "$ref": "#/defs/repeat"
+      },
+      "on": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "kind",
+      "input",
+      "action"
+     ],
+     "additionalProperties": false,
+     "allOf": [
+      {
+       "if": {
+        "properties": {
+         "action": {
+          "const": "play"
+         }
+        },
+        "required": [
+         "action"
+        ]
+       },
+       "then": {},
+       "else": {
+        "not": {
+         "anyOf": [
+          {
+           "required": [
+            "source"
+           ]
+          }
+         ]
+        }
+       }
+      },
+      {
+       "if": {
+        "properties": {
+         "action": {
+          "const": "seek"
+         }
+        },
+        "required": [
+         "action"
+        ]
+       },
+       "then": {
+        "required": [
+         "positionMs",
+         "trackInstance"
+        ]
+       },
+       "else": {
+        "not": {
+         "anyOf": [
+          {
+           "required": [
+            "positionMs"
+           ]
+          },
+          {
+           "required": [
+            "trackInstance"
+           ]
+          }
+         ]
+        }
+       }
+      },
+      {
+       "if": {
+        "properties": {
+         "action": {
+          "const": "repeat"
+         }
+        },
+        "required": [
+         "action"
+        ]
+       },
+       "then": {
+        "required": [
+         "mode"
+        ]
+       },
+       "else": {
+        "not": {
+         "anyOf": [
+          {
+           "required": [
+            "mode"
+           ]
+          }
+         ]
+        }
+       }
+      },
+      {
+       "if": {
+        "properties": {
+         "action": {
+          "const": "shuffle"
+         }
+        },
+        "required": [
+         "action"
+        ]
+       },
+       "then": {
+        "required": [
+         "on"
+        ]
+       },
+       "else": {
+        "not": {
+         "anyOf": [
+          {
+           "required": [
+            "on"
+           ]
+          }
+         ]
+        }
+       }
+      }
+     ]
+    },
+    {
+     "type": "object",
+     "properties": {
+      "kind": {
+       "const": "setVolume"
+      },
+      "output": {
+       "$ref": "#/defs/idOrRef"
+      },
+      "percent": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 100
+      }
+     },
+     "required": [
+      "kind",
+      "output",
+      "percent"
+     ],
+     "additionalProperties": false
+    },
+    {
+     "type": "object",
+     "properties": {
+      "kind": {
+       "const": "rename"
+      },
+      "id": {
+       "$ref": "#/defs/idOrRef"
+      },
+      "name": {
+       "$ref": "#/defs/name"
+      }
+     },
+     "required": [
+      "kind",
+      "id",
+      "name"
+     ],
+     "additionalProperties": false
+    },
+    {
+     "type": "object",
+     "properties": {
+      "kind": {
+       "const": "setInput"
+      },
+      "input": {
+       "$ref": "#/defs/idOrRef"
+      },
+      "whenUnheard": {
+       "enum": [
+        "pause",
+        "continue"
+       ]
+      },
+      "leadMs": {
+       "anyOf": [
+        {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 60000
+        },
+        {
+         "type": "null"
+        }
+       ]
+      }
+     },
+     "required": [
+      "kind",
+      "input"
+     ],
+     "additionalProperties": false,
+     "minProperties": 3
+    }
+   ]
+  },
+  "error": {
+   "type": "object",
+   "properties": {
+    "code": {
+     "$ref": "#/defs/word"
+    },
+    "message": {
+     "type": "string"
+    },
+    "next": {
+     "type": "string"
+    },
+    "change": {
+     "anyOf": [
+      {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 9007199254740991
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "field": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "id": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "current": {
+     "anyOf": [
+      {
+       "type": "object"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [
+    "code",
+    "message",
+    "next",
+    "change",
+    "field",
+    "id",
+    "current"
+   ]
+  }
+ }
+}
