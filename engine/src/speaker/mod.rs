@@ -8,6 +8,7 @@
 
 mod buffer;
 mod card;
+mod filter;
 mod gap;
 mod output;
 mod repair;
@@ -20,6 +21,7 @@ use crate::{
 };
 use buffer::{Buffer, REACH_NS};
 use card::Position;
+use filter::Filter;
 use gap::Fade;
 use nix::{
     errno::Errno,
@@ -27,7 +29,7 @@ use nix::{
 };
 use output::Output;
 use repair::Repair;
-use speed::{between, Place, Speed};
+use speed::{Place, Speed};
 use std::{
     ffi::OsString,
     io::{self, Write},
@@ -162,6 +164,7 @@ struct Stream {
     /// How far the time of the latest block can be wrong.
     error_ns: u64,
     speed: Speed,
+    filter: Filter,
     fade: Fade,
 }
 
@@ -240,8 +243,12 @@ impl Stream {
         // What it is still catching up counts too.
         self.error_ns += (behind.abs() * 1e9 / f64::from(SAMPLE_RATE)) as u64;
         let step = self.speed.next(behind, BLOCK_FRAMES);
+        let buffer = &self.buffer;
+        self.filter
+            .load(start.frame, |timestamp| buffer.frame(timestamp));
         for (index, frame) in block.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            *frame = self.sound(start.plus(index as f64 * step));
+            let place = start.plus(index as f64 * step);
+            *frame = self.sound(place.frame.wrapping_sub(start.frame) as usize, place);
         }
         let end = start.plus(BLOCK_FRAMES as f64 * step);
         // Nothing at all came for this time, so there is nothing to continue.
@@ -251,8 +258,9 @@ impl Stream {
         self.cursor = any.then_some(end);
     }
 
-    /// One frame of S16LE stereo. What is missing is silence, with soft edges.
-    fn sound(&mut self, place: Place) -> [u8; 4] {
+    /// One frame of S16LE stereo, so many frames after the beginning of the block. What is
+    /// missing is silence, with soft edges.
+    fn sound(&mut self, frames: usize, place: Place) -> [u8; 4] {
         let whole = |timestamp| self.buffer.frame(timestamp).is_some();
         // Outside of every packet. Between two frames, the first one counts.
         let edge = self.buffer.edge().filter(|_| whole(place.frame));
@@ -261,15 +269,10 @@ impl Stream {
             return [0; 4];
         };
         let loudness = self.fade.next(place.frame, edge, whole);
-        let near = [u32::MAX, 0, 1, 2].map(|next| {
-            let frame = self.buffer.frame(place.frame.wrapping_add(next));
-            let [a, b, c, d] = frame.unwrap_or_default();
-            [[a, b], [c, d]].map(|sample| f64::from(i16::from_le_bytes(sample)))
-        });
-        let [left, right] = [0, 1].map(|channel| {
-            let value = loudness * between(near.map(|frame| frame[channel]), place.part);
-            // The cast limits what the curve overshoots.
-            (value.round() as i16).to_le_bytes()
+        let sound = self.filter.at(frames, place.part);
+        let [left, right] = sound.map(|value| {
+            // The cast limits what goes beyond the loudest value.
+            ((f64::from(value) * loudness).round() as i16).to_le_bytes()
         });
         [left[0], left[1], right[0], right[1]]
     }
@@ -331,6 +334,7 @@ impl Speaker {
                 cursor: None,
                 error_ns: 0,
                 speed: Speed::default(),
+                filter: Filter::new(),
                 fade: Fade::default(),
             },
             playing: None,
