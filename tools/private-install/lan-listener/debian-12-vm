@@ -39,7 +39,8 @@ trap finish EXIT
 # One more try, for a slow or silent server. What was already fetched is kept.
 twice() {
   "$@" && return
-  echo '::notice title=Runner or download::The first try failed. This is the second and last.'
+  # Not to the output, which some callers throw away.
+  echo '::notice title=Runner or download::The first try failed. This is the second and last.' >&2
   "$@"
 }
 step() { printf '\n== %s (after %d s)\n' "$1" "$SECONDS"; }
