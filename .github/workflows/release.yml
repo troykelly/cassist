@@ -63,12 +63,19 @@ jobs:
     with:
       version: ${{ inputs.version }}
 
-  # Two test jobs belong here, named like the jobs in release/flow/hosted-tests.json. Until they
-  # are connected, every real run is refused. See release/flow/README.md.
+  # The test jobs are named like the jobs in release/flow/hosted-tests.json. `installed_player`
+  # follows once its workflow is on main. Until then every real run is refused. See
+  # release/flow/README.md.
+  integration_with_player:
+    name: Home Assistant with the real player
+    needs: build
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ha-real-player.yml
 
   record:
     name: Check the files and write the record
-    needs: [build]
+    needs: [build, integration_with_player]
     # Also runs after a failed test job, to refuse and to say why.
     if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04

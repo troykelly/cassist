@@ -32,11 +32,11 @@ BUILD = {"release/ha_integration.py", "release/rights/__init__.py", "release/rig
          "release/rights/selections.json", "release/rights/upstream/"}
 # These come with other pull requests. Once one is there, a release stops until it is in OWNED too.
 MUST_FOLLOW = ("release/engine_build.py", "release/engine_archive.py", "release/engine_trial.py",
-               ".github/workflows/real-player.yml", ".github/workflows/ha-real-player.yml")
+               ".github/workflows/real-player.yml")
 OWNED = BUILD | {path for path in MODULES.values() if path} | {
     "hacs.json", "release/flow/start.py", "release/flow/hosted-tests.json", "release/inventory/targets.json", "release/releases/",
     ".github/CODEOWNERS", ".github/workflows/release.yml", ".github/workflows/release-build.yml",
-    ".github/workflows/release-publish.yml"}
+    ".github/workflows/release-publish.yml", ".github/workflows/ha-real-player.yml"}
 FOLDERS = {  # Exactly these files, and no others.
     "release/authority/": {"README.md", "__init__.py", "policy.py", "test_policy.py"},
     "release/inventory/": {"README.md", "preflight.py", "staged.py", "targets.json", "test_preflight.py",

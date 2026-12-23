@@ -5,8 +5,8 @@
       "": {"name": "Debian 13", "minimum": 6}
     },
     "integration_with_player": {
-      "_2026_10_4": {"name": "Home Assistant 2026.10.4", "minimum": null},
-      "_2026_12_2": {"name": "Home Assistant 2026.12.2", "minimum": null}
+      "_2026_10_4": {"name": "Home Assistant 2026.10.4", "minimum": 35},
+      "_2026_12_2": {"name": "Home Assistant 2026.12.2", "minimum": 35}
     }
   }
 }

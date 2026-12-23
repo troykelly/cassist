@@ -383,13 +383,18 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("    if: ${{ !cancelled() && needs.build.result == 'success' }}\n", jobs["record"])
         needed = re.search(r"    needs: \[(.*)\]\n", jobs["record"])[1].split(", ")
         # Until then the gate refuses with "did not run", also if a minimum is set.
-        for name in records.parse_expected_tests((ROOT / records.EXPECTED_TESTS).read_bytes()):
+        expected = records.parse_expected_tests((ROOT / records.EXPECTED_TESTS).read_bytes())
+        for name in expected:
             self.assertEqual(name in jobs, name in needed, name)
             if name in jobs:
                 path = re.search(r"    uses: \.(/\.github/workflows/[a-z0-9-]+\.yml)\n", jobs[name])[1]
                 self.assertTrue((ROOT / path[1:]).is_file(), path)
-                if name == "installed_player":
-                    self.assertEqual(path, "/.github/workflows/real-player.yml")
+                self.assertEqual(path, {"installed_player": "/.github/workflows/real-player.yml",
+                                        "integration_with_player": "/.github/workflows/ha-real-player.yml"}[name])
+                # The called workflow must give exactly the outputs that the gate reads.
+                outputs = set(re.findall(r"(?m)^      (commit|tests_\w+):$", (ROOT / path[1:]).read_text()))
+                self.assertEqual(outputs, {"commit"} | {f"tests_{kind}{suffix}" for kind in ("run", "skipped")
+                                                        for suffix in expected[name]})
                 for part in ("    if:", "    with:", "    strategy:"):
                     self.assertNotIn(part, jobs[name])
 

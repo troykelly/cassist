@@ -2,7 +2,7 @@
 
 Prepares, publishes and checks one release under the [release policy](../../docs/releases.md).
 Nothing can be published today: the four first targets are still `planned` in the
-[inventory](../inventory/targets.json), [two test jobs](#two-test-jobs) are not connected yet,
+[inventory](../inventory/targets.json), one of the [two test jobs](#two-test-jobs) is not connected yet,
 and the repository settings are missing.
 
 ## One release
@@ -106,11 +106,12 @@ The owner sees both in the text that he approves.
 ## Two test jobs
 
 Two test jobs must have run on exactly the released commit. **"Did not run" counts as
-failed.** Neither is connected yet, so every real run is refused and a rehearsal says so.
+failed.** `installed_player` is not connected yet, so every real run is refused and a
+rehearsal says so.
 
 | Job name in `release.yml` | Tests | Workflow |
 | --- | --- | --- |
-| `integration_with_player` | The Home Assistant integration against the real player, once for each listed version of Home Assistant | Not fixed yet |
+| `integration_with_player` | The Home Assistant integration against the real player, once for each listed version of Home Assistant | `ha-real-player.yml` |
 | `installed_player` | End to end with the installed player | `real-player.yml`, not on `main` yet |
 
 Both build their own player from the commit, so they do not test the released files. The

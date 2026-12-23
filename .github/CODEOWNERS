@@ -2,6 +2,7 @@
 # These are exactly the paths of OWNED in release/flow/start.py. A release stops if the two lists differ.
 # See docs/releases.md.
 /.github/CODEOWNERS @troykelly
+/.github/workflows/ha-real-player.yml @troykelly
 /.github/workflows/release-build.yml @troykelly
 /.github/workflows/release-publish.yml @troykelly
 /.github/workflows/release.yml @troykelly
