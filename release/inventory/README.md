@@ -1,11 +1,15 @@
 # Release inventory and evidence gate
 
-The [release policy](../../docs/releases.md) requires every target on every
-release. [The inventory](targets.json) records planned obligations, not
-capabilities. This scaffold supplies no delivery, provider verification or
-recovery automation. No target can be skipped, disabled, or treated as ready
-because its files did not change. Preview and stable reconcile the same target
-set in separate environments.
+The [release policy](../../docs/releases.md) lets a release name its targets.
+[The inventory](targets.json) records planned obligations, not capabilities.
+`preflight.scope` decides what a release includes, from the statuses and from the
+records of earlier releases. It cannot be chosen:
+
+- Every `ready` target is included, even if its files did not change.
+- A `planned`, `blocked` or `unsupported` target is left out and must be listed as such.
+- A target of an earlier release can never be left out.
+- `engine-linux-amd64`, `engine-linux-arm64`, `home-assistant-integration` and
+  `release-assets` are in every release, always together.
 
 ## Inputs and validation
 
@@ -17,22 +21,27 @@ its Git commit tree, not whatever files happen to exist in the working copy.
 python3 -m release.inventory.preflight preflight \
   --commit "$candidate_sha" --manifest "$manifest" \
   --manifest-sha256 "$reserved_manifest_sha256" \
-  --evidence "$evidence" --records "$evidence_store" --reports "$report_store"
+  --evidence "$evidence" --records "$evidence_store" --reports "$report_store" \
+  --released $targets_of_earlier_releases
 ```
+
+`--released` is mandatory, so that nobody forgets it. For the first release, give it
+without names. Take the names from the records of the public releases on `main`.
 
 - **Inventory:** schema `1`, with a `targets` object keyed by target ID. A target
   declares its `status`, the `delivery`, `verification` and `recovery` path
   arrays, and the required keys for `artifacts`, `infrastructure_plans`,
   `migration_checksums` and `platform_mappings`. Path arrays must be nonempty
-  for each ready target, with nonempty, regular, committed files. The validator
+  for each ready target, with nonempty, regular, committed files. Left-out targets
+  keep their required keys. The validator
   has a policy floor: removing a required target or item from both the inventory
   and the manifest cannot satisfy the gate. Add future targets to the inventory
   and update the policy floor when the policy makes them mandatory.
 - **Manifest:** schema `1`, `version` (validated by the [canonical CalVer parser](../versions.py)),
   `channel` (`preview` or `stable`),
   `environment` (respectively `preview` or `production`), `commit` (full Git SHA),
-  `inventory_sha256` (exact candidate inventory bytes) and `targets` (exactly
-  the inventory targets). Each target maps the keys of all four inventory item
+  `inventory_sha256` (exact candidate inventory bytes), `targets` (exactly
+  the included targets) and `not_included` (all others, sorted). Each target maps the keys of all four inventory item
   arrays to exact content SHA-256 values, except platform mappings, whose values
   are nonempty strings. Use an empty object for an inapplicable category. Pin
   the SHA-256 of the exact UTF-8 manifest bytes in durable release state before
@@ -64,7 +73,8 @@ index. A zero exit confirms structure, record binding and report digests; it doe
 not authorize an actor, run the declared paths, verify actual providers or artifacts,
 ensure platform mapping order, write durable state, or set a release pointer.
 Publication, locks, verified evidence producers, and recovery remain out of
-scope. No delivery workflow invokes the gate.
+scope. The [release workflow](../flow/README.md) uses only `scope`. For releases that
+hold nothing but downloads, the approved release record takes the place of the manifest.
 
 For local lifecycle admission and completion, use
 `preflight.evidence_records(record_store, report_store)` as the trusted
@@ -86,7 +96,7 @@ has its own evidence-index pin.
 python3 -B -m release.inventory.staged preflight \
   --commit "$candidate_sha" --stage "$sealed_stage" \
   --manifest-sha256 "$reserved_manifest_sha256" \
-  --evidence-sha256 "$phase_evidence_sha256"
+  --evidence-sha256 "$phase_evidence_sha256" --released $targets_of_earlier_releases
 ```
 
 There are no path declarations or subdirectories in the stage. Put each opaque
