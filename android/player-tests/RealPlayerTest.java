@@ -669,7 +669,10 @@ public final class RealPlayerTest {
             String code = "";
             for (String line : lines) if (line.length() > code.length()) code = line;
             secrets.add(code);
-            return PairingCode.read(origin, code);
+            PairingCode read = PairingCode.read(origin, code);
+            // The code holds it in base64, so a search for the code does not find it.
+            secrets.add((String) WatchJson.parse(new String(read.envelope, StandardCharsets.UTF_8)).get("grant"));
+            return read;
         }
 
         /** Numbers of the pairings with this kind of access. */
