@@ -59,7 +59,7 @@ class VersionTests(unittest.TestCase):
         versions = sorted(Version(*day, n, p) for day, n, p in product(dates, counters, (*counters, None)))
         self.assertEqual([Version.parse(str(v)) for v in versions], versions)
         mappings = [platform_versions(v) for v in versions]
-        for field in ('oci_tag', 'android_version_name', 'semver', 'pep440'):
+        for field in ('oci_tag', 'android_version_name', 'semver', 'pep440', 'home_assistant'):
             self.assertEqual(len({getattr(m, field) for m in mappings}), len(versions))
         for m in mappings:
             self.assertRegex(m.oci_tag, r'\A[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}\Z')
@@ -67,6 +67,7 @@ class VersionTests(unittest.TestCase):
         # Decode the constrained layouts independently of the implementation.
         semver_order = []
         pep440_order = []
+        home_assistant_order = []
         for m in mappings:
             major, minor, patch, preview = map(int, re.fullmatch(
                 r'(\d+)\.(\d+)\.(\d+)(?:-preview\.(\d+))?', m.semver).groups(default='0'))
@@ -74,5 +75,8 @@ class VersionTests(unittest.TestCase):
             y, month, day, n, rc = map(int, re.fullmatch(
                 r'(\d+)\.(\d+)\.(\d+)\.(\d+)(?:rc(\d+))?', m.pep440).groups(default='0'))
             pep440_order.append((y, month, day, n, rc == 0, rc))
-        for order in (semver_order, pep440_order):
+            y, month, day, n, rc = map(int, re.fullmatch(
+                r'(\d{4})\.(\d\d)\.(\d\d)\.(\d+)(?:rc(\d+))?', m.home_assistant).groups(default='0'))
+            home_assistant_order.append((y, month, day, n, rc == 0, rc))
+        for order in (semver_order, pep440_order, home_assistant_order):
             self.assertTrue(all(a < b for a, b in zip(order, order[1:])))

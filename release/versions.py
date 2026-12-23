@@ -72,6 +72,7 @@ class PlatformVersions:
     android_version_name: str
     semver: str
     pep440: str
+    home_assistant: str
 
 
 def platform_versions(version: Version) -> PlatformVersions:
@@ -83,4 +84,6 @@ def platform_versions(version: Version) -> PlatformVersions:
         android_version_name=canonical,
         semver=f'{y}.{100 * m + d}.{n}{_suffix(version)}',
         pep440=f'{y}.{m}.{d}.{n}{pep440_suffix}',
+        # Home Assistant refuses '-preview.P', but takes the date with its zeros.
+        home_assistant=f'{y:04d}.{m:02d}.{d:02d}.{n}{pep440_suffix}',
     )
