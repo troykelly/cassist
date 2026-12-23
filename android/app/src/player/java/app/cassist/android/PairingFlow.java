@@ -35,6 +35,8 @@ final class PairingFlow {
         void stop();
     }
 
+    private static final long[] SAVE_PAUSES_MS = {200, 1000, 3000};
+
     private final PairingFile file;
     private final Networks networks;
     private final Executor worker, lane, patience;
@@ -154,11 +156,23 @@ final class PairingFlow {
             if (!leftover) try { file.endAttempt(); } catch (PairingFile.Failed ignored) { return Outcome.CODE_REFUSED; }
             return Outcome.CODE_REFUSED;
         } finally { client.close(); }
-        try {
-            file.save(new PairingFile.Pairing(credential.origin.toString(), credential.pin, credential.bearer,
-                    credential.permission, credential.expiresAtUnixSeconds, Math.max(0, wallSeconds.getAsLong()), false), leftover);
-            return Outcome.PAIRED;
-        } catch (PairingFile.Failed lost) { return Outcome.UNCERTAIN; }
+        return save(new PairingFile.Pairing(credential.origin.toString(), credential.pin, credential.bearer,
+                credential.permission, credential.expiresAtUnixSeconds, Math.max(0, wallSeconds.getAsLong()), false), leftover)
+                ? Outcome.PAIRED : Outcome.UNCERTAIN;
+    }
+
+    /** The player gives this pairing only once, so a full disk or a busy key store gets some time. */
+    private boolean save(PairingFile.Pairing pairing, boolean leftover) {
+        for (int i = 0;; i++) {
+            try {
+                file.save(pairing, leftover);
+                return true;
+            } catch (PairingFile.Failed failed) {
+                // If only the last sync failed, it is stored.
+                if (i == SAVE_PAUSES_MS.length) return pairing.equals(file.load().pairing());
+                file.pause(SAVE_PAUSES_MS[i]);
+            }
+        }
     }
 
     /** With a leftover the attempt stays open: the owner has not looked at the player yet. */

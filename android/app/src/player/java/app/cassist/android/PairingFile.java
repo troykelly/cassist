@@ -238,7 +238,7 @@ class PairingFile {
     /** For tests: throw here to fail or to crash. */
     void before(Step step) throws IOException {}
 
-    /** For tests. */
+    /** Also between the tries of {@link PairingFlow}. A test does not wait. */
     void pause(long milliseconds) {
         try { Thread.sleep(milliseconds); }
         catch (InterruptedException stopped) { Thread.currentThread().interrupt(); }

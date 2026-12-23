@@ -264,6 +264,50 @@ public final class PairingFlowTest {
         assertEquals(Outcome.CANNOT_REACH, pairWithNobody(closedPort()));
     }
 
+    private static PairingFile.Pairing received(PairingPlayer player) {
+        return new PairingFile.Pairing("https://" + player.address(), identity.pin, PairingPlayer.BEARER, "control",
+                PairingPlayer.EXPIRES, 1_800_000_000L, false);
+    }
+
+    private Outcome pair(PairingPlayer player, String... answers) throws Exception {
+        var played = player.play(answers);
+        var result = flow.pair(player.address(), player.code('g'));
+        network.accept(loopback());
+        var outcome = now(result);
+        PairingPlayer.finished(played);
+        return outcome;
+    }
+
+    @Test public void savesAgainAfterAFailure() throws Exception {
+        try (var player = new PairingPlayer(identity)) {
+            failing = PairingFile.Step.WRITE;
+            good = 1; // The mark.
+            failures = 3;
+            assertEquals(Outcome.PAIRED, pair(player, PairingPlayer.receipt()));
+            assertEquals(received(player), file.load().pairing());
+            assertFalse(file.load().attemptOpen());
+        }
+    }
+
+    @Test public void isPairedIfOnlyTheLastSyncFails() throws Exception {
+        try (var player = new PairingPlayer(identity)) {
+            failing = PairingFile.Step.SYNC_FOLDER;
+            good = 1;
+            assertEquals(Outcome.PAIRED, pair(player, PairingPlayer.receipt()));
+            assertEquals(received(player), file.load().pairing());
+        }
+    }
+
+    @Test public void aPairingThatCannotBeSavedIsUncertain() throws Exception {
+        try (var player = new PairingPlayer(identity)) {
+            failing = PairingFile.Step.WRITE;
+            good = 1;
+            assertEquals(Outcome.UNCERTAIN, pair(player, PairingPlayer.receipt()));
+            assertEquals(PairingFile.State.EMPTY, file.load().state());
+            assertTrue(file.load().attemptOpen());
+        }
+    }
+
     @Test public void cancelBeforeANetworkEndsAtOnce() {
         var result = flow.pair("127.0.0.1:8443", code(8443, 'p', 'g'));
         flow.cancel();
