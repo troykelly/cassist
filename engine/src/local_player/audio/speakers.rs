@@ -36,15 +36,17 @@ const PERIOD_NS: u64 = 5 * MS;
 const HEADER_BYTES: usize = 12;
 const AUDIO_BYTES: usize = PACKET_FRAMES * 4;
 /// How long a packet waits for audio before silence is sent instead. A short
-/// stall is then caught up, unheard, because packets are sent well ahead.
+/// stall is then caught up, unheard, because packets are sent well ahead. The
+/// player always gets at least [`PERIOD_NS`] to fill an empty pipe again.
 const PATIENCE_NS: u64 = 100 * MS;
 /// Later than this, packets are left out rather than sent all at once.
 const MAX_LATE: u64 = 50;
 /// Silence goes on for so many packets (2 s) after the player stops. Then
 /// nothing is sent until it plays again. Numbers and time go on.
 const IDLE_PACKETS: u32 = 400;
-/// Questions taken in each [`PERIOD_NS`]. Further ones wait in the kernel, which
-/// drops what does not fit. So a flood costs little, and never a packet.
+/// Looks for a question in each [`PERIOD_NS`], whatever they find. Further questions
+/// wait in the kernel, which drops what does not fit. So a flood costs little here,
+/// and never a packet.
 const MAX_QUESTIONS: u32 = 8;
 
 const WAKE: u64 = 0;
@@ -222,7 +224,9 @@ struct Sender {
     next: u64,
     /// Packets of silence since the player stopped.
     idle: u32,
-    /// Questions taken since `counted`.
+    /// Since when the pipe of the player has been empty.
+    dry: Option<u64>,
+    /// Looks for a question since `counted`.
     questions: u32,
     counted: u64,
     listening: bool,
@@ -274,6 +278,7 @@ impl Sender {
             timer,
             next: 0,
             idle: IDLE_PACKETS,
+            dry: None,
             questions: 0,
             counted: 0,
             listening: false,
@@ -334,7 +339,10 @@ impl Sender {
         }
         while self.next <= due && self.idle < IDLE_PACKETS {
             let late = now - self.next * PERIOD_NS;
-            let Some(audio) = self.audio(late < PATIENCE_NS) else {
+            let waited = self.dry.map_or(0, |since| now - since);
+            let patient = late < PATIENCE_NS || waited < PERIOD_NS;
+            let Some(audio) = self.audio(patient) else {
+                self.dry.get_or_insert(now);
                 return Ok(Some(now + PERIOD_NS));
             };
             self.send(&audio);
@@ -355,9 +363,13 @@ impl Sender {
         };
         self.idle = 0;
         match feed.take() {
-            Taken::Audio => Some(feed.audio),
+            Taken::Audio => {
+                self.dry = None;
+                Some(feed.audio)
+            }
             Taken::TooEarly => (!patient).then_some(SILENCE),
             Taken::End => {
+                self.dry = None;
                 slot.done = feed.id;
                 let feed = slot.feed.take();
                 drop(slot);
@@ -370,15 +382,7 @@ impl Sender {
     fn send(&self, audio: &[u8; AUDIO_BYTES]) {
         let mut packet = [0; HEADER_BYTES + AUDIO_BYTES];
         let (header, payload) = packet.split_at_mut(HEADER_BYTES);
-        // Both count on when packets are left out, and wrap by themselves.
-        let sequence = self.sequence.wrapping_add(self.next as u16);
-        let frames = (self.next as u32).wrapping_mul(PACKET_FRAMES as u32);
-        let timestamp = self.timeline.timestamp.wrapping_add(frames);
-        header[0] = 0x80;
-        header[1] = PAYLOAD_TYPE;
-        header[2..4].copy_from_slice(&sequence.to_be_bytes());
-        header[4..8].copy_from_slice(&timestamp.to_be_bytes());
-        header[8..12].copy_from_slice(&self.timeline.ssrc.to_be_bytes());
+        header.copy_from_slice(&rtp_header(&self.timeline, self.sequence, self.next));
         let samples = payload.as_chunks_mut::<2>().0;
         for (sent, [low, high]) in samples.iter_mut().zip(audio.as_chunks::<2>().0) {
             *sent = [*high, *low];
@@ -394,12 +398,13 @@ impl Sender {
             self.questions = 0;
         }
         while self.questions < MAX_QUESTIONS {
+            // Counts whatever it finds. A damaged datagram wakes this thread and is
+            // then not there, and strangers can send many of them.
+            self.questions += 1;
             let answered = self.time.answer(Some(&self.timeline), || self.clock.now());
             if matches!(answered, Ok(Answered::Nothing)) {
                 break;
             }
-            // Anything else counts, also an error. Strangers can cause those.
-            self.questions += 1;
         }
         let listen = self.questions < MAX_QUESTIONS;
         if listen != self.listening {
@@ -427,5 +432,85 @@ impl Sender {
         self.timer
             .set(Expiration::OneShot(wait), TimerSetTimeFlags::empty())?;
         Ok(())
+    }
+}
+
+/// Number and time both count on when packets are left out, and wrap by themselves.
+fn rtp_header(timeline: &Timeline, first: u16, packet: u64) -> [u8; HEADER_BYTES] {
+    let sequence = first.wrapping_add(packet as u16);
+    let frames = (packet as u32).wrapping_mul(PACKET_FRAMES as u32);
+    let timestamp = timeline.timestamp.wrapping_add(frames);
+    let mut header = [0; HEADER_BYTES];
+    header[0] = 0x80;
+    header[1] = PAYLOAD_TYPE;
+    header[2..4].copy_from_slice(&sequence.to_be_bytes());
+    header[4..8].copy_from_slice(&timestamp.to_be_bytes());
+    header[8..].copy_from_slice(&timeline.ssrc.to_be_bytes());
+    header
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rtp::Packet;
+
+    fn feed() -> (Feed, io::PipeWriter) {
+        let (pipe, input) = io::pipe().unwrap();
+        let flags = OFlag::from_bits_retain(fcntl(&pipe, FcntlArg::F_GETFL).unwrap());
+        fcntl(&pipe, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).unwrap();
+        let feed = Feed {
+            id: 1,
+            pipe,
+            audio: [0; AUDIO_BYTES],
+            filled: 0,
+        };
+        (feed, input)
+    }
+
+    #[test]
+    fn a_packet_is_whole_whatever_pieces_it_came_in() {
+        let (mut feed, mut input) = feed();
+        let sound: Vec<u8> = (0..2 * AUDIO_BYTES + 4)
+            .map(|index| (index % 251) as u8 + 1)
+            .collect();
+        assert!(matches!(feed.take(), Taken::TooEarly));
+        io::Write::write_all(&mut input, &sound[..AUDIO_BYTES - 1]).unwrap();
+        for _ in 0..3 {
+            assert!(matches!(feed.take(), Taken::TooEarly));
+        }
+        io::Write::write_all(&mut input, &sound[AUDIO_BYTES - 1..]).unwrap();
+        assert!(matches!(feed.take(), Taken::Audio));
+        assert_eq!(feed.audio[..], sound[..AUDIO_BYTES]);
+        assert!(matches!(feed.take(), Taken::Audio));
+        assert_eq!(feed.audio[..], sound[AUDIO_BYTES..2 * AUDIO_BYTES]);
+        // One last frame, and nothing old after it.
+        assert!(matches!(feed.take(), Taken::TooEarly));
+        drop(input);
+        assert!(matches!(feed.take(), Taken::Audio));
+        assert_eq!(feed.audio[..4], sound[2 * AUDIO_BYTES..]);
+        assert!(feed.audio[4..].iter().all(|byte| *byte == 0));
+        assert!(matches!(feed.take(), Taken::End));
+    }
+
+    #[test]
+    fn number_and_time_go_on_together_for_weeks() {
+        let timeline = Timeline {
+            ssrc: 0x0102_0304,
+            timestamp: u32::MAX - 5,
+            starts: LEAD_NS,
+        };
+        let weeks = 50 * 86_400 * 200;
+        for packet in [0, 1, 65_535, 65_536, 17_895_697, 17_895_698, weeks] {
+            let header = rtp_header(&timeline, 65_000, packet);
+            let parsed = Packet::parse(&header).unwrap();
+            assert_eq!(parsed.payload_type, PAYLOAD_TYPE);
+            assert_eq!(u64::from(parsed.sequence), (65_000 + packet) % 65_536);
+            let frames = packet * PACKET_FRAMES as u64;
+            let expected = (u64::from(timeline.timestamp) + frames) % (1 << 32);
+            assert_eq!(u64::from(parsed.timestamp), expected);
+            assert_eq!(parsed.ssrc, timeline.ssrc);
+            // Each packet leaves exactly this long before it is due.
+            assert_eq!(timeline.due(frames), Some(packet * PERIOD_NS + LEAD_NS));
+        }
     }
 }
