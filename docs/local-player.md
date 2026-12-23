@@ -586,6 +586,10 @@ What to know before you turn it on:
 
 - **Everyone in your local network can listen**, and can forge music or time for the
   speakers. Nothing is encrypted. Use it only in a network that you trust.
+- **For now, do not run a speaker as the same user on this computer** if the player uses
+  `--state`, or if [`player source`](#audiobookshelf) has an Audiobookshelf key here. The
+  speaker's `aplay` plays sound that anyone in the network can forge. If it were taken over,
+  it could read these keys at a moment when they are open. [What to do instead](speaker.md#use).
 - **A music file that takes over `ffmpeg` could send your other files to everyone in the
   network, as sound.** The limits that come with `--state` do not prevent that. Play only
   files from sources that you trust.
