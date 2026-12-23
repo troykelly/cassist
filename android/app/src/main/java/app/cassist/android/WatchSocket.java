@@ -452,7 +452,7 @@ final class WatchSocket implements AutoCloseable {
         } finally { if (deadline != null) deadline.cancel(false); }
     }
 
-    // The engine sends no ping to a player client. So a few are fine and a flood is not.
+    // The engine pings only to see whether this client is still there. So a few are fine and a flood is not.
     private void countControl() throws IOException {
         long now = nanos.getAsLong();
         if (controls == 0 || now - controlsSince >= TimeUnit.SECONDS.toNanos(60)) { controls = 0; controlsSince = now; }
