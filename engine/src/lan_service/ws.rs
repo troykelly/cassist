@@ -6,7 +6,7 @@ use super::{
         flight::{self, Control, Done, Flight, Job, Outcome, Place, Refusal, Stage},
         orders::{Controllers, Denied, Slot},
         pages::Pages,
-        watch::{Event, Place as WatchPlace, Shown, Watch, Watches},
+        watch::{Event, Place as WatchPlace, Shown, Tags, Watch, Watches},
         Entry as PlayerEntry, Identifier, Identifiers, Linked,
     },
     sessions::watch::{self, ReleaseFence, Subscription, WatchScope},
@@ -125,9 +125,10 @@ pub(super) struct Handshake(
     bool,
     bool,
     bool,
+    bool,
 );
 impl Handshake {
-    const HEADERS: [&'static str; 11] = [
+    const HEADERS: [&'static str; 12] = [
         "Connection",
         "Upgrade",
         "Sec-WebSocket-Key",
@@ -139,6 +140,7 @@ impl Handshake {
         "Cassist-Local-Wave",
         "Cassist-Local-Player",
         "Cassist-Player-Volume",
+        "Cassist-Player-Tags",
     ];
     pub(super) fn is_upgrade_header(name: &str) -> bool {
         Self::HEADERS
@@ -156,12 +158,16 @@ impl Handshake {
     pub(super) fn volume_offered(&self) -> bool {
         self.6
     }
+    pub(super) fn tags_offered(&self) -> bool {
+        self.7
+    }
     pub(super) fn parse(headers: &[httparse::Header<'_>]) -> Result<Self, Problem> {
-        let mut values = [None; 11];
+        let mut values = [None; 12];
         let mut duplicate_detail = false;
         let mut duplicate_local_wave = false;
         let mut duplicate_local_player = false;
         let mut duplicate_volume = false;
+        let mut duplicate_tags = false;
         for field in headers {
             if let Some(index) = Self::HEADERS
                 .iter()
@@ -184,6 +190,10 @@ impl Handshake {
                         duplicate_volume = true;
                         continue;
                     }
+                    if index == 11 {
+                        duplicate_tags = true;
+                        continue;
+                    }
                     return Err(Problem::Invalid);
                 }
             } else if field
@@ -194,7 +204,7 @@ impl Handshake {
                 return Err(Problem::Invalid);
             }
         }
-        let [Some(connection), Some(upgrade), Some(key), Some(b"13"), Some(protocol), watch, commands, detail, local_wave, local_player, volume] =
+        let [Some(connection), Some(upgrade), Some(key), Some(b"13"), Some(protocol), watch, commands, detail, local_wave, local_player, volume, tags] =
             values
         else {
             return Err(Problem::Invalid);
@@ -219,16 +229,15 @@ impl Handshake {
             !duplicate_local_wave && local_wave == Some(b"1"),
             !duplicate_local_player && local_player == Some(b"1"),
             !duplicate_volume && volume == Some(b"1"),
+            !duplicate_tags && tags == Some(b"1"),
         ))
     }
+    /// `local_player` is whether that extension is echoed.
     pub(super) async fn accept(
         self,
         stream: &mut (impl AsyncWrite + Unpin),
-        watch: bool,
-        commands: bool,
-        detail: bool,
+        admission: &Admission<'_>,
         local_player: bool,
-        volume: bool,
     ) -> io::Result<()> {
         let mut input = [0; 60];
         input[..24].copy_from_slice(&self.0);
@@ -236,17 +245,17 @@ impl Handshake {
         // RFC 6455 mandatory challenge response; TLS authenticates the peer.
         let hash = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &input);
         let value = STANDARD.encode(hash.as_ref());
-        let watch = if watch {
+        let watch = if admission.watch {
             "Cassist-Session-Watch: 1\r\n"
         } else {
             ""
         };
-        let commands = if commands {
+        let commands = if admission.commands {
             "Cassist-Session-Commands: 1\r\n"
         } else {
             ""
         };
-        let detail = if detail {
+        let detail = if admission.detail {
             "Cassist-Library-Audio-Detail: 1\r\n"
         } else {
             ""
@@ -263,12 +272,17 @@ impl Handshake {
         } else {
             ""
         };
-        let volume = if volume {
+        let volume = if admission.volume {
             "Cassist-Player-Volume: 1\r\n"
         } else {
             ""
         };
-        let reply = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {value}\r\nSec-WebSocket-Protocol: {SUBPROTOCOL}\r\n{watch}{commands}{detail}{local_wave}{local_player}{volume}\r\n");
+        let tags = if admission.tags {
+            "Cassist-Player-Tags: 1\r\n"
+        } else {
+            ""
+        };
+        let reply = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {value}\r\nSec-WebSocket-Protocol: {SUBPROTOCOL}\r\n{watch}{commands}{detail}{local_wave}{local_player}{volume}{tags}\r\n");
         stream.write_all(reply.as_bytes()).await?;
         stream.flush().await
     }
@@ -357,6 +371,8 @@ pub(super) struct Admission<'a> {
     pub(super) local_player: bool,
     /// Its snapshots show the volume, and it may set it.
     pub(super) volume: bool,
+    /// Its snapshots show what the file says about itself.
+    pub(super) tags: bool,
     /// Fixed for this binding revision, like every right.
     only_player: bool,
 }
@@ -430,6 +446,7 @@ impl<'a> Admission<'a> {
             local_wave: false,
             local_player: false,
             volume: false,
+            tags: false,
             only_player,
         })
     }
@@ -440,6 +457,10 @@ impl<'a> Admission<'a> {
     }
     pub(super) fn with_volume(mut self, offered: bool) -> Self {
         self.volume = offered;
+        self
+    }
+    pub(super) fn with_tags(mut self, offered: bool) -> Self {
+        self.tags = offered;
         self
     }
     pub(super) fn with_local_player(mut self, ready: bool) -> Self {
@@ -2328,12 +2349,18 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
                     // So that a change of it is no event either.
                     snapshot.event.volume = None;
                 }
+                if !self.admission.tags {
+                    snapshot.event.tags = None;
+                }
                 Ok((snapshot, control))
             })?;
             if !wanted(&snapshot.event, control) {
                 return Ok(None);
             }
-            if let Some(json) = snapshot.json(control, std::time::Instant::now()) {
+            if let Some(mut json) = snapshot.json(control, std::time::Instant::now()) {
+                if self.admission.tags {
+                    json["tags"] = snapshot.event.tags.as_ref().map(Tags::json).into();
+                }
                 return Ok(Some(((snapshot.event, control), json)));
             }
         }

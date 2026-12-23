@@ -128,6 +128,7 @@ fn shown(snapshot: remote::Snapshot) -> watch::Snapshot {
         skipped,
         error,
         volume,
+        tags,
         jumps,
     } = snapshot;
     watch::Snapshot {
@@ -157,6 +158,11 @@ fn shown(snapshot: remote::Snapshot) -> watch::Snapshot {
             }),
             error: error.map(playback_error),
             volume: Some(volume),
+            tags: tags.map(|tags| watch::Tags {
+                title: tags.title,
+                artist: tags.artist,
+                album: tags.album,
+            }),
             jumps,
         },
     }

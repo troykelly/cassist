@@ -525,16 +525,8 @@ pub(super) async fn serve<'a, S: Connection>(
                 let admission = admission.with_local_player(probed);
                 let echoes = state.local_player.echoes(&admission);
                 let admission = admission.with_volume(echoes && handshake.volume_offered());
-                handshake
-                    .accept(
-                        stream,
-                        admission.watch,
-                        admission.commands,
-                        admission.detail,
-                        echoes,
-                        admission.volume,
-                    )
-                    .await?;
+                let admission = admission.with_tags(echoes && handshake.tags_offered());
+                handshake.accept(stream, &admission, echoes).await?;
                 Ok(Some(admission))
             }
             Err(error) => error.send(stream).await.map(|()| None),

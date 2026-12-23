@@ -330,7 +330,10 @@ fn pair_and_control(mut fixture: Fixture, address: &str, seek_ms: u64) {
     assert!(!listed.contains(&token) && !listed.contains(&engine.grant));
     assert_eq!(engine.capabilities(&token), 200);
 
-    let mut device = engine.open_with(&token, "Cassist-Player-Volume: 1\r\n");
+    let mut device = engine.open_with(
+        &token,
+        "Cassist-Player-Volume: 1\r\nCassist-Player-Tags: 1\r\n",
+    );
     device.start_watch();
     assert_eq!(device.shown["state"], "stopped");
     assert_eq!(device.shown["controlAllowed"], true);
@@ -384,6 +387,7 @@ fn pair_and_control(mut fixture: Fixture, address: &str, seek_ms: u64) {
     assert!(device.position() > seek_ms);
     assert_eq!(device.shown["track"]["trackInstance"], instance);
 
+    assert_eq!(device.shown["tags"], Value::Null);
     assert_eq!(device.shown["volume"], 100);
     device.command(&json!({"kind": "volume", "percent": 40}));
     device.until("the volume", |shown| shown["volume"] == 40);

@@ -29,6 +29,7 @@ fn event() -> Event {
         }),
         error: None,
         volume: Some(40),
+        tags: None,
         jumps: 3,
     }
 }
@@ -89,7 +90,7 @@ fn the_largest_event_stays_below_4_kib() {
 
 #[test]
 fn a_change_of_any_field_is_an_event() {
-    let changes: [fn(&mut Event); 10] = [
+    let changes: [fn(&mut Event); 11] = [
         |event| event.state = "paused",
         |event| event.track = None,
         |event| event.track.as_mut().unwrap().instance += 1,
@@ -99,6 +100,13 @@ fn a_change_of_any_field_is_an_event() {
         |event| event.skipped.as_mut().unwrap().count += 1,
         |event| event.error = Some("internal"),
         |event| event.volume = Some(41),
+        |event| {
+            event.tags = Some(Tags {
+                title: None,
+                artist: Some("synthetic".into()),
+                album: None,
+            });
+        },
         |event| event.jumps += 1,
     ];
     for change in changes {

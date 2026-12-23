@@ -15,10 +15,10 @@ const MAX_BLOCK: u64 = 256 * 1024;
 /// Untrusted text for display. Without control and text-direction characters, and never
 /// empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::local_player) struct Tags {
-    pub(in crate::local_player) title: Option<String>,
-    pub(in crate::local_player) artist: Option<String>,
-    pub(in crate::local_player) album: Option<String>,
+pub(crate) struct Tags {
+    pub(crate) title: Option<String>,
+    pub(crate) artist: Option<String>,
+    pub(crate) album: Option<String>,
 }
 
 #[derive(Clone, Copy)]

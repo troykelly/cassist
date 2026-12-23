@@ -99,6 +99,7 @@ impl Default for Show {
                 skipped: None,
                 error: None,
                 volume: Some(100),
+                tags: None,
                 jumps: 0,
             },
             position_ms: 0,
@@ -1597,6 +1598,37 @@ fn only_a_client_that_negotiated_the_volume_knows_it() {
         peer.outcome(2, "accepted").await;
         rig.player.change(|show| show.event.volume = Some(40));
         assert_eq!(peer.event(&watch, 1).await["volume"], 40);
+    });
+}
+
+#[test]
+fn only_a_client_that_negotiated_them_sees_the_names_in_the_file() {
+    let tags = |artist: &str| {
+        Some(Tags {
+            title: None,
+            artist: Some(artist.to_owned()),
+            album: None,
+        })
+    };
+    let (rig, _events) = Rig::new();
+    rig.connect(async |peer| {
+        let (watch, first) = peer.watch(1).await;
+        assert_eq!(first.get("tags"), None);
+        peer.ack(&watch, 0).await;
+        rig.player.change(|show| show.event.tags = tags("one"));
+        time::sleep(Duration::from_millis(1_100)).await;
+        // Or an event would come before this answer.
+        peer.quiet(2).await;
+    });
+    let admission = rig.admission(true).with_tags(true);
+    rig.connect_as(admission, WIDE, async |peer| {
+        let (watch, first) = peer.watch(1).await;
+        let expected = json!({"title": null, "artist": "one", "album": null});
+        assert_eq!(first["tags"], expected);
+        peer.ack(&watch, 0).await;
+        rig.player.change(|show| show.event.tags = None);
+        let event = peer.event(&watch, 1).await;
+        assert_eq!(event.get("tags"), Some(&Value::Null));
     });
 }
 

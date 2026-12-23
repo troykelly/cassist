@@ -10,7 +10,7 @@
 )]
 
 use super::{
-    audio::{Changes, Command, Completion, Error, Percent, Refusal, State, MAX_POSITION_MS},
+    audio::{Changes, Command, Completion, Error, Percent, Refusal, State, Tags, MAX_POSITION_MS},
     library::{
         self, displayable, natural_order, Library, Listing, Selection, COPIES, MAX_LISTED, MAX_NAME,
     },
@@ -80,6 +80,7 @@ impl RemotePlayer {
             }),
             error: status.error,
             volume: status.volume.get(),
+            tags: Some(status.tags).filter(|tags| *tags != Tags::NONE),
             jumps: status.seeks + status.clock_breaks,
         })
     }
@@ -287,6 +288,8 @@ pub(crate) struct Snapshot {
     pub(crate) error: Option<&'static str>,
     /// From 0 to 100, as it was set.
     pub(crate) volume: u8,
+    /// `None` if the file says nothing about itself, or not yet.
+    pub(crate) tags: Option<Tags>,
     /// Rises with each seek, real pause, real resume and lost second. Not for
     /// the wire.
     pub(crate) jumps: u64,
@@ -343,6 +346,7 @@ impl Snapshot {
             && self.skipped == earlier.skipped
             && self.error == earlier.error
             && self.volume == earlier.volume
+            && self.tags == earlier.tags
             && self.jumps == earlier.jumps
     }
 }
@@ -1232,6 +1236,7 @@ mod tests {
             }),
             error: None,
             volume: 100,
+            tags: None,
             jumps,
         };
         let first = snapshot(0, 3, "a", None, 1);

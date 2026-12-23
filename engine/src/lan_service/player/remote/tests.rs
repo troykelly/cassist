@@ -174,6 +174,7 @@ fn an_error_that_the_contract_does_not_know_is_an_internal_one() {
             }),
             error: Some(name),
             volume: 100,
+            tags: None,
             jumps: 0,
         })
         .event;
