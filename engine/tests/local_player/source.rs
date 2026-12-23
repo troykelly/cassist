@@ -862,16 +862,31 @@ fn a_server_without_encryption_needs_a_word_of_the_owner() {
     assert!(!saved && stderr.contains("not private"), "{stderr}");
     assert!(shelf.asked.lock().unwrap().is_empty() && !account.exists());
 
-    let (saved, stdout, stderr) = shelf.add_with(&fixture, "account", KEY, &[ALLOW]);
-    assert!(saved, "{stderr}");
-    assert!(
-        stdout.starts_with("Without encryption, anybody"),
-        "{stdout}"
-    );
+    const WARNING: &str = "Without encryption, anybody in your network can read the API key";
+    // The key is sent before the server can refuse it, so the warning comes first.
+    let (saved, _, stderr) = shelf.add_with(&fixture, "account", "wrong", &[ALLOW]);
+    assert!(!saved && stderr.starts_with(WARNING), "{stderr}");
+    assert!(stderr.contains("refused the API key"), "{stderr}");
+    let (saved, _, stderr) = shelf.add_with(&fixture, "account", KEY, &[ALLOW]);
+    assert!(saved && stderr.starts_with(WARNING), "{stderr}");
     shelf.book(&[("11", "one.flac", "audio/flac")]);
     shelf.file("11", answer("200 OK", "fLaC 24000"));
     let (copied, _, stderr) = fetch(&fixture, "book");
     assert!(copied, "{stderr}");
+    // Where the server sends it, there is no encryption either.
+    let away = format!("http://127.0.0.1:{}/shelf/other", shelf.port);
+    let head = format!("HTTP/1.1 302 Found\r\nLocation: {away}\r\nContent-Length: 0\r\n\r\n");
+    shelf.file(
+        "11",
+        Answer {
+            head,
+            body: Vec::new(),
+        },
+    );
+    let (copied, _, stderr) = fetch(&fixture, "again");
+    assert!(!copied && stderr.contains("another address"), "{stderr}");
+    let asked = shelf.asked.lock().unwrap().clone();
+    assert!(!asked.iter().any(|path| path == "/shelf/other"));
     let file = fixture.path("library/book/1 one.flac");
     assert_eq!(fs::read_to_string(file).unwrap(), "fLaC 24000");
 

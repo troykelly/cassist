@@ -1120,3 +1120,49 @@ impl SourceRead<'_> {
 
 #[cfg(test)]
 mod retained_tests;
+
+#[cfg(test)]
+mod plain_http_tests {
+    use super::*;
+
+    #[test]
+    fn secrets_go_in_the_clear_only_to_a_private_address() {
+        let private = || PrivateHeaders::new(Some("Bearer synthetic"), None).unwrap();
+        let limits = || Limits {
+            open: Duration::from_secs(1),
+            read: Duration::from_secs(1),
+            body_bytes: 1,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for (origin, ip, allowed) in [
+            ("http://books.invalid", "192.168.1.20", true),
+            ("http://books.invalid", "10.0.0.2", true),
+            ("http://books.invalid", "127.0.0.1", true),
+            ("http://books.invalid", "fd00::1", true),
+            ("https://books.invalid", "192.168.1.20", false),
+            ("http://books.invalid", "192.0.2.1", false),
+            ("http://books.invalid", "100.64.0.1", false),
+            ("http://books.invalid", "2001:db8::1", false),
+        ] {
+            let rule = OriginRule::new(origin, ip.parse().unwrap()).unwrap();
+            let source =
+                HttpSource::authorize_in_the_clear(origin, rule.clone(), private(), limits());
+            assert_eq!(source.is_ok(), allowed, "{origin} {ip}");
+            if allowed {
+                assert_eq!(source.ok().unwrap().redirects, 0);
+                // The way of everybody else still refuses it.
+                let source = HttpSource::authorize(origin, vec![rule], None, private(), limits());
+                assert_eq!(source.err(), Some(Error::InvalidPolicy));
+                continue;
+            }
+            // Refused before anything is sent.
+            let url = Url::parse(origin).unwrap();
+            let wait = Duration::from_secs(1);
+            let asked = provider_json(&url, &rule, None, &private(), None, wait, 1);
+            assert_eq!(runtime.block_on(asked).err(), Some(Error::InvalidPolicy));
+        }
+    }
+}

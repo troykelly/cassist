@@ -265,16 +265,15 @@ fn new_account(args: &Args) -> Result<Account, Problem> {
 }
 
 async fn add(client: &Client, account: &Account, file: &Path) -> Result<String, Problem> {
+    if account.is_plain_http() {
+        // Before the key is sent for the first time, also if the server refuses it.
+        let _ = io::stderr().write_all(IN_THE_CLEAR.as_bytes());
+    }
     // Before anything is saved, so that a wrong key is noticed now.
     let found = client.libraries().await.map_err(explain)?;
     account.save(file)?;
-    let warning = match account.is_plain_http() {
-        true => IN_THE_CLEAR,
-        false => "",
-    };
     Ok(format!(
         "\
-{warning}\
 The account is saved. Libraries that it can see: {}.
 Its address is {}. If that changes, delete the file and add the account again.
 The file holds the API key. Keep it like a password. It is closed, so that even you
@@ -364,7 +363,7 @@ IDs of the podcast and of the episode."
         Error::Redirect => {
             "\
 The server sent this command to another address, which it does not follow.
-Add the account again with the final https address."
+Add the account again with the final address."
         }
         Error::Busy => "The server is still answering another request. Run this again.",
         Error::RateLimited => "The server asks to wait. Run this again in a few minutes.",

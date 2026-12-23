@@ -184,6 +184,9 @@ impl Account {
         let rule = OriginRule::new(&origin, self.address).map_err(|_| UNKNOWN)?;
         // It checks the address and the scheme itself, and so does the one below.
         if self.plain_http {
+            if url.scheme() != "http" || !rule.allows_plain_http() {
+                return Err(UNKNOWN);
+            }
             let client = Client::authorize_plain_http(&self.url, rule, &self.key, WAIT);
             return client.map_err(|_| BAD_URL);
         }
@@ -415,6 +418,9 @@ mod tests {
             ("http://books.invalid", true, [100, 64, 0, 1]),
         ] {
             assert!(client(url, plain_http, address).is_some(), "{url}");
+            if plain_http {
+                assert_eq!(client(url, plain_http, address), Some(UNKNOWN));
+            }
         }
         // What an account with https looks like has not changed.
         let scratch = Scratch::new();
