@@ -53,6 +53,7 @@ class RealPlayer:
     """What differs with the real player, and nothing else."""
 
     after_stop = "working"  # it forgets the skipped files, too
+    allowed_again = "stop"  # nothing is left that could be paused
 
     def make_engine(self):
         return RealEngine()
