@@ -103,7 +103,10 @@ final class PairingFlow {
         return next.result;
     }
 
-    /** After the code was sent, this gives UNCERTAIN. */
+    /**
+     * The run ends soon, with what is true then: CANCELLED if the code was not sent, or the answer of
+     * the player if it was already there, also PAIRED. Without an answer it is UNCERTAIN.
+     */
     void cancel() {
         if (run == null) return;
         run.cancel();

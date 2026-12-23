@@ -17,6 +17,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import javax.crypto.SecretKey;
@@ -49,6 +50,7 @@ public final class PairingFlowTest {
     /** Another cause damages the file just before this reading of it. */
     private int damagedReading;
     private Consumer<DirectLocalSession.Binding> network;
+    private PairingFlow.Networks networks;
     private PairingFlow flow;
 
     private static String secret(char value) {
@@ -78,14 +80,15 @@ public final class PairingFlowTest {
             }
             @Override void pause(long milliseconds) { /* No need to wait here. */ }
         };
-        flow = new PairingFlow(file, new PairingFlow.Networks() {
+        networks = new PairingFlow.Networks() {
             @Override public void start(LocalOrigin origin, Consumer<DirectLocalSession.Binding> listener) {
                 if (networksFail) throw new SecurityException("synthetic");
                 network = listener;
                 stopped = false;
             }
             @Override public void stop() { stopped = true; }
-        }, Runnable::run, Runnable::run, waiting::add, () -> 1_800_000_000L);
+        };
+        flow = new PairingFlow(file, networks, Runnable::run, Runnable::run, waiting::add, () -> 1_800_000_000L);
     }
 
     private static DirectLocalSession.Binding loopback() {
@@ -276,6 +279,84 @@ public final class PairingFlowTest {
         var outcome = now(result);
         PairingPlayer.finished(played);
         return outcome;
+    }
+
+    @Test public void pairs() throws Exception {
+        try (var player = new PairingPlayer(identity)) {
+            assertEquals(Outcome.PAIRED, pair(player, PairingPlayer.receipt()));
+            assertEquals(received(player), file.load().pairing());
+            assertFalse(file.load().attemptOpen());
+            assertTrue(stopped);
+            assertEquals("the code works once", Outcome.SENT_BEFORE, now(again(player)));
+            assertEquals(received(player), file.load().pairing());
+        }
+    }
+
+    private CompletableFuture<Outcome> again(PairingPlayer player) throws IOException {
+        var result = flow.pair(player.address(), player.code('g'));
+        network.accept(loopback());
+        return result;
+    }
+
+    @Test public void aLeftoverStaysKnownAfterASuccess() throws Exception {
+        try (var player = new PairingPlayer(identity)) {
+            file.beginAttempt("a".repeat(64));
+            assertEquals(Outcome.PAIRED, pair(player, PairingPlayer.receipt()));
+            assertTrue(file.load().attemptOpen());
+        }
+    }
+
+    @Test public void aRefusedCodeLeavesNothingOpen() throws Exception {
+        try (var player = new PairingPlayer(identity)) {
+            assertEquals(Outcome.CODE_REFUSED, pair(player, PairingPlayer.REFUSED));
+            assertEquals(PairingFile.State.EMPTY, file.load().state());
+            assertFalse(file.load().attemptOpen());
+        }
+    }
+
+    @Test public void aRefusalAfterASaveIsUncertain() throws Exception {
+        try (var player = new PairingPlayer(identity)) {
+            assertEquals(Outcome.UNCERTAIN, pair(player, PairingPlayer.SAVING, PairingPlayer.REFUSED));
+            assertTrue(file.load().attemptOpen());
+            assertEquals(Outcome.SENT_BEFORE, now(again(player)));
+        }
+    }
+
+    @Test public void sendsNothingToAnotherPlayer() throws Exception {
+        try (var player = new PairingPlayer(identity)) {
+            var played = player.play(PairingPlayer.receipt());
+            var result = flow.pair(player.address(), player.codeWithAnotherPin('g'));
+            network.accept(loopback());
+            assertEquals(Outcome.NOT_CONFIRMED, now(result));
+            PairingPlayer.finished(played);
+            assertEquals(List.of(), player.requests);
+            assertFalse(file.load().attemptOpen());
+            assertEquals("the grant was not sent", Outcome.PAIRED, pair(player, PairingPlayer.receipt()));
+        }
+    }
+
+    @Test public void cancelAfterTheCodeWasSentIsUncertain() throws Exception {
+        var lane = new LinkedBlockingQueue<Runnable>(); // The test thread is the lane.
+        flow = new PairingFlow(file, networks, task -> {
+            var worker = new Thread(task, "Test worker");
+            worker.setDaemon(true);
+            worker.start();
+        }, lane::add, waiting::add, () -> 1_800_000_000L);
+        try (var player = new PairingPlayer(identity)) {
+            var played = player.play(PairingPlayer.SILENT);
+            var result = again(player);
+            assertTrue(player.asked.await(PairingPlayer.PATIENCE_MS, TimeUnit.MILLISECONDS));
+            assertFalse(result.isDone());
+            flow.cancel();
+            var end = lane.poll(PairingPlayer.PATIENCE_MS, TimeUnit.MILLISECONDS);
+            assertNotNull(end);
+            end.run();
+            assertEquals(Outcome.UNCERTAIN, now(result));
+            PairingPlayer.finished(played);
+            assertFalse(flow.running());
+            assertTrue(stopped);
+            assertTrue(file.load().attemptOpen());
+        }
     }
 
     @Test public void saysThatTheOldPairingIsStillOnThePlayer() throws Exception {
