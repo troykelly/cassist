@@ -202,7 +202,12 @@ pub(super) async fn list(client: &Client, path: &str) -> Result<Rows, Refusal> {
         }
         // Its files are listed before they are copied, or nobody could play them.
         Place::Item(target, None) => {
-            let originals = client.originals(target).await.map_err(refusal)?;
+            let originals = match client.originals(target).await {
+                Ok(originals) => originals,
+                // A book that is only text, for example. The folder is empty then.
+                Err(Error::Unplayable) => return Ok(found),
+                Err(error) => return Err(refusal(error)),
+            };
             for track in originals.tracks() {
                 let title = track.title.as_deref().map(without_extension);
                 if !found.add('t', track.id.as_str(), title, false) {

@@ -631,11 +631,20 @@ fn a_device_browses_the_server_and_plays_a_book() {
     assert_eq!(files["title"], "Either-Or synthetic");
     assert_eq!(titles(&files), [pair("track", "one"), pair("track", "two")]);
 
+    // A book without audio is an empty folder, and no fault.
+    shelf.set(
+        "/shelf/api/items/book-4?expanded=1",
+        json!({"id": "book-4", "libraryId": "lib-1", "mediaType": "book", "media": {"tracks": []}}),
+    );
+    let text = open(Some(&books["items"][3]["id"]));
+    assert_eq!(text["items"], json!([]));
+
     // The copy fails, as the server has no such files. That is told once.
     let play = |id: &Value| json!({"kind": "play", "id": id});
     let whole = play(&files["id"]);
     let refusal = |reason: &str| json!({"outcome": "rejected", "reason": reason});
     let mut command = |body: &Value| device.ask("localplayer.command", body);
+    assert_eq!(command(&play(&text["id"])), refusal("nothing_playable"));
     assert_eq!(command(&whole), refusal("library_busy"));
     let mut until = |body: &Value, wanted: Value| {
         let limit = Instant::now() + LIMIT;
