@@ -245,6 +245,9 @@ pub(super) struct StatusReport {
     /// The same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) shuffle: Option<bool>,
+    /// Present, and `unavailable`, if the folder after `--source-cache` cannot be used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) source_cache: Option<String>,
     /// Present only if the player was started with network control, because an
     /// older client refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -125,12 +125,16 @@ impl Shelf {
     }
 
     fn add(&self, fixture: &Fixture, account: &str, key: &str) -> (bool, String, String) {
+        self.add_with(fixture, account, key, &["--ca", &self.ca(fixture)])
+    }
+
+    /// Its certificate, in a file.
+    fn ca(&self, fixture: &Fixture) -> String {
         let ca = fixture.path("ca");
         let text = STANDARD.encode(&self.certificate);
         let pem = format!("-----BEGIN CERTIFICATE-----\n{text}\n-----END CERTIFICATE-----\n");
         fs::write(&ca, pem).unwrap();
-        let ca = ca.to_str().unwrap();
-        self.add_with(fixture, account, key, &["--ca", ca])
+        ca.to_str().unwrap().to_owned()
     }
 
     fn add_with(
@@ -900,6 +904,125 @@ fn a_server_without_encryption_needs_a_word_of_the_owner() {
     let (saved, _, stderr) = shelf.add_with(&fixture, "other", KEY, &[ALLOW]);
     assert!(!saved && stderr.contains("only for an address"), "{stderr}");
     assert!(shelf.asked.lock().unwrap().is_empty());
+}
+
+/// Music does not depend on books, and a cache is made to be emptied.
+#[test]
+fn music_plays_without_the_folder_of_the_copies() {
+    let shelf = Shelf::open();
+    let mut fixture = Fixture::idle();
+    added(&shelf, &fixture);
+    shelf.book(&[("11", "one.flac", "audio/flac")]);
+    shelf.file("11", answer("200 OK", format!("fLaC {LONG}")));
+    let cache = fixture.path("cache");
+    let option = ["--source-cache", cache.to_str().unwrap()].map(String::from);
+    fixture.options.extend(option);
+    fixture.track("own.flac", LONG);
+    fixture.start();
+    let missing = |fixture: &Fixture| fixture.status().get("sourceCache").cloned();
+    let playing = |fixture: &Fixture, name: &str| {
+        fixture.wait(name, |fixture| {
+            let status = fixture.status();
+            let track = status["track"].as_str().unwrap_or_default().to_owned();
+            status["state"] == "playing"
+                && track.ends_with(name)
+                && status["renderedPositionMs"].as_u64() > Some(0)
+        });
+    };
+    assert_eq!(missing(&fixture), Some(json!("unavailable")));
+    fixture.accept(&["play", "own.flac"]);
+    playing(&fixture, "own.flac");
+    let (_, said) = fixture.signal_server(Signal::SIGTERM);
+    assert!(said.contains("source_cache_unavailable"), "{said}");
+
+    // With it, books play. Without it again, the player and its music go on.
+    let service = Service::start(&fixture, &[]);
+    fixture.start();
+    assert_eq!(missing(&fixture), None);
+    let (played, _, stderr) = ask(&fixture, &["play", "book-1"]);
+    assert!(played, "{stderr}");
+    playing(&fixture, "one.flac");
+    service.stop();
+    fs::remove_dir_all(&cache).unwrap();
+    fixture.accept(&["play", "own.flac"]);
+    playing(&fixture, "own.flac");
+    let name = "0".repeat(32);
+    let book = ["play", &format!("/source/{name}")];
+    fixture.refuse(&book, "not_found");
+    assert_eq!(missing(&fixture), Some(json!("unavailable")));
+    playing(&fixture, "own.flac");
+}
+
+/// For programs that start and watch the service.
+#[test]
+fn tells_when_it_is_ready_and_how_the_server_is() {
+    let shelf = Shelf::open();
+    let fixture = Fixture::idle();
+    let code = |mut command: Command| {
+        let output = command.output().unwrap();
+        for text in [output.stdout, output.stderr] {
+            let text = String::from_utf8(text).unwrap();
+            assert!(!text.contains(KEY) && !text.contains("ories"), "{text}");
+        }
+        output.status.code().unwrap()
+    };
+    let add = |key: &str, port: u16| {
+        fs::write(fixture.path("key"), format!("{key}\n")).unwrap();
+        let mut command = fixture.command();
+        command.args(["source", "add", "--address", "127.0.0.1", "--ca"]);
+        command.arg(shelf.ca(&fixture)).arg("--account");
+        command.arg(fixture.path("account")).arg("--url");
+        command.arg(format!("https://books.invalid:{port}/shelf"));
+        command.stdin(fs::File::open(fixture.path("key")).unwrap());
+        code(command)
+    };
+    let check = || {
+        let mut command = fixture.command();
+        command.args(["source", "check"]);
+        code(command)
+    };
+    assert_eq!(add("wrong", shelf.port), 10);
+    // Nobody listens there.
+    let nobody = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = nobody.local_addr().unwrap().port();
+    drop(nobody);
+    assert_eq!(add(KEY, port), 11);
+    assert_eq!(add(KEY, shelf.port), 0);
+    let asked = shelf.asked.lock().unwrap().len();
+    assert_eq!(add(KEY, shelf.port), 13);
+    assert_eq!(shelf.asked.lock().unwrap().len(), asked);
+
+    assert_eq!(check(), 12);
+    let ready = std::os::unix::net::UnixDatagram::bind(fixture.path("notify")).unwrap();
+    ready.set_read_timeout(Some(LIMIT)).unwrap();
+    fs::create_dir(fixture.path("cache")).unwrap();
+    let serve = |notify: &str| {
+        let mut command = fixture.command();
+        command.args(["source", "serve", "--account"]);
+        command.arg(fixture.path("account")).arg("--cache");
+        command.arg(fixture.path("cache")).stdout(Stdio::null());
+        command.env("NOTIFY_SOCKET", fixture.path(notify));
+        Service(command.stderr(Stdio::null()).spawn().unwrap())
+    };
+    // Whoever cannot be told is no reason not to serve.
+    let service = serve("nobody");
+    fixture.wait("the service", |_| check() == 0);
+    service.stop();
+    let _service = serve("notify");
+    let mut said = [0; 64];
+    let length = ready.recv(&mut said).unwrap();
+    assert_eq!(&said[..length], b"READY=1");
+    // At once: from then on, it answers, and does not need the file any more.
+    assert_eq!(check(), 0);
+    let libraries = "/shelf/api/libraries";
+    shelf.answer(libraries, answer("401 Unauthorized", ""));
+    assert_eq!(check(), 10);
+    shelf.answer(libraries, answer("503 Service Unavailable", ""));
+    assert_eq!(check(), 11);
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n{HOLD}\r\n");
+    let body = b"{".to_vec();
+    shelf.answer(libraries, Answer { head, body });
+    assert_eq!(check(), 11);
 }
 
 /// The first press is enough, unless somebody wishes otherwise meanwhile.
