@@ -207,7 +207,9 @@ the running main process, not only from the check at the start. The test covers:
 - the protection: a network of its own with nothing in it, and no way to other
   programs' sockets, terminals or shared memory, or to write to the home, install or
   music folder;
-- a TCP listener that systemd passes to the service, and a start without one;
+- the same with network control on: also no way to other files of the home folders, no
+  core files, and a system call filter that the player can set for `ffmpeg`;
+- the TCP listener of the installer's own socket unit, and a start without one;
 - stopping, crashing, and a start that must fail because a protection is missing.
 
 It needs no secrets and refuses to run anywhere else. Before the test, the job installs

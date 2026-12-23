@@ -4,9 +4,10 @@
 
 Usage: probe_payload.py REPORT INPUT
 INPUT is JSON: {"write": folders to try to write to, "connect": Unix sockets to try, "@" for an abstract one,
-"open": devices to try to open, "memory": the number of a shared memory segment to try to attach}.
+"open": devices to try to open, "memory": the number of a shared memory segment to try to attach,
+"read": files to try to read, "list": folders to list}.
 """
-import ctypes, errno, fcntl, json, mmap, os, select, signal, socket, stat, struct, subprocess, sys
+import ctypes, errno, fcntl, json, mmap, os, resource, select, signal, socket, stat, struct, subprocess, sys
 
 
 def attempt(action):
@@ -43,6 +44,29 @@ def attach(number):
     if address == ctypes.c_void_p(-1).value:
         raise OSError(ctypes.get_errno(), 'shmat')
     libc.shmdt(ctypes.c_void_p(address))
+
+
+def read_file(path):
+    with open(path, 'rb') as file:
+        file.read(1)
+
+
+def limit_itself():
+    """In a child, load a system call filter that allows everything, as the player does for ffmpeg."""
+    child = os.fork()
+    if not child:
+        code = 255
+        try:
+            line = ctypes.create_string_buffer(struct.pack('=HBBI', 6, 0, 0, 0x7fff0000))
+            lines = ctypes.create_string_buffer(struct.pack('@HP', 1, ctypes.addressof(line)))
+            libc = ctypes.CDLL(None, use_errno=True)
+            number = {'aarch64': 277, 'x86_64': 317}[os.uname().machine]
+            code = 0 if libc.syscall(number, 1, 0, lines) == 0 else ctypes.get_errno()
+        finally:
+            os._exit(code)
+    code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+    if code:
+        raise OSError(code, 'seccomp')
 
 
 def folder_identity(path):
@@ -113,6 +137,9 @@ def main():
         'write': {folder: attempt(lambda: create_in(folder)) for folder in given['write']},
         'connect': {address: attempt(lambda: connect(address)) for address in given['connect']},
         'open': {path: attempt(lambda: open_device(path)) for path in given['open']},
+        'read': {path: attempt(lambda: read_file(path)) for path in given['read']},
+        'list': {folder: sorted(os.listdir(folder)) for folder in given['list']},
+        'core': resource.getrlimit(resource.RLIMIT_CORE), 'limit_itself': attempt(limit_itself),
         'memory': attempt(lambda: attach(given['memory'])),
         'temporary': {folder: [folder_identity(folder), os.listdir(folder)] for folder in ('/tmp', '/var/tmp', '/dev/shm')},
         'runtime_folder': sorted(os.listdir(os.environ['XDG_RUNTIME_DIR'])),
