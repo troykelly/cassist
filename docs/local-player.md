@@ -143,8 +143,9 @@ closed standard output, as with `>&-` in a shell, is not noticed: nothing is sho
 `pair` prints the address and one code. All values here are made up:
 
 ```text
-A device that you pair sees the names of your music folders and files. If you
-connected a music server, it also sees the titles there.
+A device that you pair sees the names of your music folders and files, and the
+title, artist and album in each file that plays. If you connected a
+music server, it also sees the titles there.
 It can also control the player.
 A pairing usually lasts 30 days.
 
