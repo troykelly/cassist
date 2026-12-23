@@ -19,7 +19,7 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.format.FormatStyle;
 
-/** The app's only window. It chooses the screen; {@link Home} holds the state. */
+/** The window of the app. It chooses the screen; {@link Home} holds the state. */
 public class MainActivity extends Activity {
     private Home home;
     private Object screen;

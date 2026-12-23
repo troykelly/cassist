@@ -24,10 +24,17 @@ if [[ $permissions != "$expected" ]]; then
     exit 1
 fi
 manifest=$("$aapt2" dump xmltree --file AndroidManifest.xml "$apk")
-components=$(grep -cE '^ *E: (activity|activity-alias|service|receiver|provider) ' <<< "$manifest" || true)
-exported=$(grep -c 'exported.*=true' <<< "$manifest" || true)
-if [[ $components != 2 || $exported != 1 ]]; then
-    echo "Expected two components in the app, one of them for others, found $components and $exported" >&2
+# Which windows there are, and which of them other apps can open.
+components=$(awk '/^ *E: /{ inside = / (activity|activity-alias|service|receiver|provider) /; if (inside) print $2 }
+    inside && /:(name|exported)\(/{ sub(/^.*android:/, ""); sub(/\([^)]*\)/, ""); sub(/ \(Raw.*/, ""); print "  " $0 }' <<< "$manifest")
+expected='activity
+  name="app.cassist.android.MainActivity"
+  exported=true
+activity
+  name="app.cassist.android.SimulatedPlayerActivity"
+  exported=false'
+if [[ $components != "$expected" ]]; then
+    printf 'Unexpected components:\n%s\n' "$components" >&2
     exit 1
 fi
 # A run without any test must not look like a good one.

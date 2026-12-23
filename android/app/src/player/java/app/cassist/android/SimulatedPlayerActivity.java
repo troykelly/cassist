@@ -11,18 +11,23 @@ import android.widget.TextView;
  * data, so it can be photographed, and the label at its top is there on every screen.
  */
 public final class SimulatedPlayerActivity extends MainActivity {
-    @Override Home home() { return ((CassistApp) getApplication()).simulation(); }
+    private Home mine;
+
+    private CassistApp app() { return (CassistApp) getApplication(); }
+    @Override Home home() { return mine; }
     @Override boolean secret() { return false; }
 
     @Override protected void onCreate(Bundle state) {
-        boolean lost = state != null && !((CassistApp) getApplication()).simulating();
-        super.onCreate(state);
         // Android has ended the app meanwhile, so the simulation is gone. Begin at the start again.
+        boolean lost = state != null && !app().simulating();
+        // An older window can end later than this one begins. So a new window never takes over.
+        mine = state == null ? app().newSimulation() : app().simulation();
+        super.onCreate(state);
         if (lost) finish();
     }
 
     @Override protected void onDestroy() {
-        if (isFinishing()) ((CassistApp) getApplication()).endSimulation();
+        if (isFinishing()) app().endSimulation(mine);
         super.onDestroy();
     }
 
@@ -55,9 +60,8 @@ public final class SimulatedPlayerActivity extends MainActivity {
     }
 
     private void reset() {
-        var app = (CassistApp) getApplication();
-        app.endSimulation();
-        app.simulation(); // A new one is there at once, so onCreate() does not take it for lost.
+        mine.hide(this, false); // Its connection and timers end now, and not with the new window.
+        app().newSimulation(); // It is there at once, so onCreate() does not take it for lost.
         recreate();
     }
 }

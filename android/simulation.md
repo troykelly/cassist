@@ -7,7 +7,8 @@ player, network, account or permission, and makes no sound.
 - `SimulatedPlayer` takes the place of the connection to a player. The screens and the rules
   around it are those of the real app, so what people see is what they get.
 - It has two folders with five made-up tracks. Play, pause, next, previous, moving in a track and stop
-  work. Time runs on while nobody looks, but nothing runs in the background.
+  work. If you come back through the list of recent apps, time has gone on, but nothing runs in the
+  background. The icon of the app leads to the start screen and ends the simulation.
 - `SimulatedPlayerActivity` is a window of its own. It is never reached from outside. The label
   "Simulated player. No sound." is above everything that scrolls. It shows only made-up data, so
   screenshots are allowed there. The other window forbids them in a release build.
@@ -15,10 +16,24 @@ player, network, account or permission, and makes no sound.
   of each other. If the user leaves the simulation, or Android ends the app, its state is gone.
 - It is offered only while no player is paired.
 
-It differs from the [approved boards](design/simulation/README.md) in three points. They show
-sessions and a queue that can be edited, which the app does not offer. And leaving with Back asks no
+It differs from the [approved boards](design/simulation/README.md) in these points. They show
+sessions and a queue that can be edited, which the app does not offer, and no
+play, pause or seek, which it does. They put the entry under "More options". And leaving and restarting ask no
 question, because nothing of value is lost. The options are on the player screen only: from a
 folder, **Back to the player** leads there.
+
+## Draft Play App Access instructions — do not submit yet
+
+> Open Cassist and choose **Try Cassist without a player**, then **Start simulation**. No sign-in, music
+> player, permission or internet connection is needed. Choose **Choose music**, open **Early tide**
+> and choose **Play these tracks**. **Back to the player** shows the controls. The label "Simulated
+> player. No sound." marks sample data. This mode makes no sound and controls no device.
+
+Use these instructions only after the release build was checked with them. They do not give access
+to a real player. Pairing, removing a player and connection problems need one, and the simulation does
+not show them. Whether Google accepts that is not known yet; say it openly in the form.
+
+# Earlier model
 
 The rest of this page is about `SimulatedWorkspace`, an earlier model for those boards. The app does
 not use it.
@@ -57,15 +72,6 @@ fixed-size lookups; a successful queue edit copies at most three row references,
 plus a snapshot. Rejected operations keep the current snapshot, and no history
 is retained. There is no periodic CPU work, storage, audio or network overhead.
 This type boundary is not evidence that future Activity transitions are isolated.
-
-## Draft Play App Access instructions — do not submit yet
-
-> Open Cassist and choose **Try Cassist without a player**, then **Start simulation**. No sign-in, music
-> player, permission or internet connection is needed. Choose **Choose music**, open **Early tide**
-> and choose **Play these tracks**. **Back to the player** shows the controls. The label "Simulated
-> player. No sound." marks sample data. This mode makes no sound and controls no device.
-
-Use these instructions only after the release build was checked with them.
 
 ## Verification and capture gates
 

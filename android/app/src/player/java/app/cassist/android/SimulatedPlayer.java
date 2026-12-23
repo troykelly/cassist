@@ -29,6 +29,8 @@ final class SimulatedPlayer implements Player.Opener {
     private final PlayerRuntime.Later later;
     private Folder folder;
     private int index;
+    /** One file was chosen, not its folder. Then there is no queue. */
+    private boolean single;
     private boolean playing;
     /** The position at the time <code>since</code>. */
     private long position, since, instance;
@@ -76,6 +78,11 @@ final class SimulatedPlayer implements Player.Opener {
         position = 0;
         since = now();
         instance++;
+    }
+
+    private void play(Folder in, boolean alone) {
+        begin(in, 0);
+        single = alone;
         playing = true;
     }
 
@@ -90,7 +97,7 @@ final class SimulatedPlayer implements Player.Opener {
         if (folder == null) return new Player.Snapshot(Player.State.STOPPED, true, null, null, null, null, at);
         return new Player.Snapshot(playing ? Player.State.PLAYING : Player.State.PAUSED, true,
                 new Player.Track(instance, song().title(), position, 0, song().millis()),
-                new Player.Queue(index + 1, folder.songs().size(), false), null, null, at);
+                single ? null : new Player.Queue(index + 1, folder.songs().size(), false), null, null, at);
     }
 
     private void tell() {
@@ -111,10 +118,10 @@ final class SimulatedPlayer implements Player.Opener {
         }
         if (command.kind() == Player.Kind.PLAY) {
             for (var in : FOLDERS) {
-                if (in.id().equals(command.id())) { begin(in, 0); return null; }
+                if (in.id().equals(command.id())) { play(in, false); return null; }
                 for (int i = 0; i < in.songs().size(); i++)
                     if (in.songs().get(i).id().equals(command.id())) {
-                        begin(new Folder(in.id(), in.title(), List.of(in.songs().get(i))), 0);
+                        play(new Folder(in.id(), in.title(), List.of(in.songs().get(i))), true);
                         return null;
                     }
             }
@@ -127,6 +134,7 @@ final class SimulatedPlayer implements Player.Opener {
                 if (!playing) since = now();
                 playing = true;
             }
+            // As in the real player, a paused one stays paused at the start of the other track.
             case NEXT -> { if (index + 1 == folder.songs().size()) stop(); else begin(folder, index + 1); }
             case PREVIOUS -> begin(folder, position > AGAIN_MS || index == 0 ? index : index - 1);
             case SEEK -> {

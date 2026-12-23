@@ -14,14 +14,14 @@ public final class CassistApp extends Application {
     }
 
     /** Knows nothing of {@link #home}, and the other way round. */
-    Home simulation() {
-        if (simulation == null) {
-            var handler = new Handler(Looper.getMainLooper());
-            simulation = SimulatedPlayer.home(Home.around(handler), handler::post);
-        }
-        return simulation;
+    Home simulation() { return simulation == null ? newSimulation() : simulation; }
+
+    Home newSimulation() {
+        var handler = new Handler(Looper.getMainLooper());
+        return simulation = SimulatedPlayer.home(Home.around(handler), handler::post);
     }
 
     boolean simulating() { return simulation != null; }
-    void endSimulation() { simulation = null; }
+    /** Only the one that a window had. Another window may have a newer one by now. */
+    void endSimulation(Home old) { if (simulation == old) simulation = null; }
 }

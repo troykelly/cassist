@@ -70,12 +70,41 @@ public final class SimulatedPlayerTest extends PlayerFixture {
         assertEquals(CommandResult.NOTHING_PLAYING, home.answer);
     }
 
+    @Test public void aPausedPlayerStaysPausedInTheOtherTrack() {
+        home.command(Command.play("tide"));
+        home.command(Command.of(Kind.PAUSE));
+        for (var kind : new Kind[]{Kind.NEXT, Kind.PREVIOUS}) {
+            home.command(Command.of(kind));
+            assertEquals(State.PAUSED, now().state());
+            advance(5000);
+            assertEquals(0, now().track().positionMs());
+        }
+        assertEquals("1 Morning light", now().track().title());
+    }
+
+    @Test public void previousBeginsALateTrackAgain() {
+        home.command(Command.play("tide"));
+        home.command(Command.of(Kind.NEXT));
+        advance(3001);
+        home.command(Command.of(Kind.PREVIOUS));
+        playing("2 Harbor notes", 2);
+        home.command(Command.of(Kind.PREVIOUS));
+        playing("1 Morning light", 1);
+    }
+
+    @Test public void aSingleFileHasNoQueue() {
+        home.command(Command.play("t2"));
+        assertEquals("2 Harbor notes", now().track().title());
+        assertNull(now().queue());
+        advance(204_001);
+        assertEquals(State.STOPPED, now().state());
+    }
+
     @Test public void nothingRunsWhileNobodyLooks() {
         home.command(Command.play("tide"));
         home.hide(window, false);
-        advance(10_000);
-        assertTrue("only the answer's own timer may have been left, and it is over", timers.isEmpty());
-        advance(190_000);
+        assertTrue(timers.isEmpty());
+        advance(200_000);
         home.show(window, () -> { });
         playing("2 Harbor notes", 2);
         assertEquals("it went on meanwhile", 8000, now().track().positionMs());
