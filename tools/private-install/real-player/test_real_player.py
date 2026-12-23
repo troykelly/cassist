@@ -263,7 +263,12 @@ class RealPlayer(unittest.TestCase):
                 self.assertEqual(status()['lan']['state'], 'running')
             finally:
                 server.send_signal(signal.SIGINT)
-                server.wait(30)
+                try:
+                    server.wait(30)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait(30)
+                    raise
                 state.chmod(0o700)  # The player closes it, and then it could not be removed.
                 output('systemctl', '--user', 'start', SERVICE)
 
@@ -284,12 +289,17 @@ class RealPlayer(unittest.TestCase):
             self.assert_album(recorder.sound)
 
     def test_network_control_refuses_aplay_nothing_that_it_needs(self):
-        """Every call that fails is written down, from the first one of each program."""
+        """Every call is written down, from the first one of each program."""
+        # -D: otherwise this would have to end strace, which ignores that, and not the player.
         with tempfile.NamedTemporaryFile() as trace:
-            with self.network_control('strace', '-f', '-Y', '-qq', '-e', 'signal=none', '-o', trace.name):
+            with self.network_control('strace', '-D', '-f', '-Y', '-qq', '-e', 'signal=none', '-o', trace.name):
                 player('play', 'Album/11 four.wav')
                 until(lambda now: now['renderedPositionMs'] > 2000)
                 player('stop')
+            end = time.monotonic() + 30
+            while not run('pgrep', '-u', os.getuid(), '-x', 'strace').returncode:  # It writes the rest.
+                self.assertLess(time.monotonic(), end, 'strace does not end.')
+                time.sleep(.1)
             calls = [line for line in trace.read().decode(errors='replace').splitlines() if '<aplay>' in line]
         self.assertGreater(len(calls), 100, 'aplay was not watched.')
         self.assertEqual([line for line in calls if 'ENOSYS' in line], [])
