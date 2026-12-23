@@ -1193,8 +1193,7 @@ impl Owner {
         // open, the search has gone on to that already.
         let open = self.opening.as_ref().map(|opening| opening.index);
         let open = open.or(self.prepared.as_ref().map(|prepared| prepared.index));
-        if open.is_none_or(|open| open == index) && self.queue.as_mut().is_some_and(Queue::give_up)
-        {
+        if self.queue.as_mut().is_some_and(|queue| queue.give_up(open)) {
             self.cancel_upcoming();
         }
         self.decoded.clear();
