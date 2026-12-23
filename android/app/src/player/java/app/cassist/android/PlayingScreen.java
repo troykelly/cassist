@@ -8,40 +8,24 @@ import java.util.Locale;
 
 /** Shows one state of the player and reports what the user wants. It decides nothing itself. */
 final class PlayingScreen {
-    /**
-     * What to show. Without a snapshot the player was not heard yet.
-     *
-     * @param live the snapshot is current, and not the last one before the connection was lost
-     * @param unconfirmed the player did not confirm the last action
-     * @param canCommand another action than stop may be sent now
-     * @param canStop a stop may be sent now
-     */
-    record Model(Player.Snapshot snapshot, boolean live, boolean unconfirmed, boolean canCommand, boolean canStop) { }
-
-    interface Actions {
-        void command(Player.Command command);
-        /** The estimated position in milliseconds. */
-        long position(Player.Snapshot snapshot);
-    }
-
     private static final int TICK_MS = 500;
     /** TalkBack and a keyboard move in steps and never say when they are done. */
     private static final int SETTLE_MS = 700;
 
     private final View root;
-    private final Actions actions;
-    private final TextView noticeTitle, noticeText, track, queue, state, positionLabel, times, skipped;
+    private final Home home;
+    private final TextView noticeTitle, noticeText, track, queue, state, positionLabel, times, skipped, answer;
     private final SeekBar seek;
-    private final Button toggle, previous, next, stop;
+    private final Button toggle, previous, next, stop, browse, reconnect;
     private final Runnable tick = this::tick, settled = this::sendSeek;
-    private Model model = new Model(null, false, false, false, false);
+    private PlayerView model;
     private boolean visible;
     /** The track that the user is moving in, or 0. */
     private long movingIn;
 
-    PlayingScreen(View root, Actions actions) {
+    PlayingScreen(View root, Home home) {
         this.root = root;
-        this.actions = actions;
+        this.home = home;
         noticeTitle = root.findViewById(R.id.notice_title);
         noticeText = root.findViewById(R.id.notice_text);
         track = root.findViewById(R.id.track);
@@ -55,14 +39,20 @@ final class PlayingScreen {
         previous = root.findViewById(R.id.previous);
         next = root.findViewById(R.id.next);
         stop = root.findViewById(R.id.stop);
+        answer = root.findViewById(R.id.answer);
+        browse = root.findViewById(R.id.browse);
+        reconnect = root.findViewById(R.id.reconnect);
+        browse.setOnClickListener(v -> home.go(Home.Page.BROWSE));
+        reconnect.setOnClickListener(v -> home.retry());
+        root.findViewById(R.id.options).setOnClickListener(v -> home.go(Home.Page.OPTIONS));
         toggle.setOnClickListener(v -> {
             if (model.snapshot() == null) return;
             boolean playing = model.snapshot().state() == Player.State.PLAYING;
-            actions.command(Player.Command.of(playing ? Player.Kind.PAUSE : Player.Kind.RESUME));
+            home.command(Player.Command.of(playing ? Player.Kind.PAUSE : Player.Kind.RESUME));
         });
-        previous.setOnClickListener(v -> actions.command(Player.Command.of(Player.Kind.PREVIOUS)));
-        next.setOnClickListener(v -> actions.command(Player.Command.of(Player.Kind.NEXT)));
-        stop.setOnClickListener(v -> actions.command(Player.Command.of(Player.Kind.STOP)));
+        previous.setOnClickListener(v -> home.command(Player.Command.of(Player.Kind.PREVIOUS)));
+        next.setOnClickListener(v -> home.command(Player.Command.of(Player.Kind.NEXT)));
+        stop.setOnClickListener(v -> home.command(Player.Command.of(Player.Kind.STOP)));
         seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             private boolean touching;
             @Override public void onStartTrackingTouch(SeekBar bar) {
@@ -85,38 +75,43 @@ final class PlayingScreen {
         });
     }
 
-    void show(Model latest) {
+    void show(PlayerView latest, CommandResult result) {
         model = latest;
         var snapshot = latest.snapshot();
         var song = snapshot == null ? null : snapshot.track();
         // The track changed under the user's finger: that position means nothing now.
-        if (movingIn != 0 && (song == null || song.instance() != movingIn || !latest.canCommand())) cancelSeek();
+        if (movingIn != 0 && (song == null || song.instance() != movingIn || !canCommand())) cancelSeek();
         notice(snapshot);
         text(track, song == null ? null : song.title());
         var place = snapshot == null ? null : snapshot.queue();
         text(queue, place == null ? null : root.getContext().getString(
                 place.truncated() ? R.string.queue_place_cut : R.string.queue_place, place.position(), place.length()));
         boolean active = song != null && snapshot.state() != Player.State.FAILED;
-        text(state, !active ? null : root.getContext().getString(!latest.live() ? R.string.state_last_known
+        text(state, !active ? null : root.getContext().getString(latest.stale() ? R.string.state_last_known
                 : snapshot.state() == Player.State.PLAYING ? R.string.state_playing : R.string.state_paused));
-        positionLabel.setText(latest.live() ? R.string.position : R.string.position_last);
+        positionLabel.setText(!latest.stale() ? R.string.position : R.string.position_last);
         boolean seekable = active && song.durationMs() != null && song.durationMs() > 0;
         shown(positionLabel, active);
         shown(times, active);
         shown(seek, seekable);
         if (seekable) seek.setMax(song.durationMs().intValue());
 
-        boolean control = snapshot != null && snapshot.controlAllowed();
+        boolean control = snapshot != null && !latest.viewOnly();
         boolean playing = active && snapshot.state() == Player.State.PLAYING;
         toggle.setText(playing ? R.string.pause : R.string.play);
         toggle.setCompoundDrawablesRelativeWithIntrinsicBounds(playing ? R.drawable.ic_pause : R.drawable.ic_play, 0, 0, 0);
         for (var button : new Button[]{toggle, previous, next}) {
             shown(button, control && active);
-            enabled(button, latest.canCommand());
+            enabled(button, canCommand());
         }
         shown(stop, control && song != null);
-        enabled(stop, latest.canStop());
-        seek.setEnabled(control && latest.canCommand());
+        enabled(stop, latest.stopAllowed());
+        seek.setEnabled(control && canCommand());
+
+        int said = result == null ? 0 : Texts.command(result);
+        text(answer, said == 0 || model.unconfirmed() ? null : root.getContext().getString(said));
+        shown(browse, snapshot != null && !latest.stale());
+        shown(reconnect, latest.access() == PlayerView.Access.WAITING);
 
         var gone = snapshot == null ? null : snapshot.skipped();
         text(skipped, gone == null ? null : root.getResources().getQuantityString(
@@ -129,6 +124,7 @@ final class PlayingScreen {
     void visible(boolean now) {
         visible = now;
         if (!now) cancelSeek();
+        if (model == null) return;
         position();
         schedule();
     }
@@ -136,13 +132,16 @@ final class PlayingScreen {
     private void notice(Player.Snapshot snapshot) {
         int title = 0, body = 0;
         if (snapshot == null) { title = R.string.checking_title; body = R.string.checking_text; }
-        else if (!model.live()) { title = R.string.waiting_title; body = R.string.waiting_text; }
+        else if (model.stale()) { title = R.string.waiting_title; body = R.string.waiting_text; }
         else if (model.unconfirmed()) { title = R.string.unconfirmed_title; body = R.string.unconfirmed_text; }
+        else if (snapshot.state() == Player.State.FAILED) { title = R.string.failed_title; body = Texts.failure(snapshot.error()); }
         else if (snapshot.state() == Player.State.STOPPED) { title = R.string.nothing_title; body = R.string.nothing_text; }
-        else if (!snapshot.controlAllowed()) { title = R.string.view_only_title; body = R.string.view_only_text; }
+        else if (model.viewOnly()) { title = R.string.view_only_title; body = R.string.view_only_text; }
         text(noticeTitle, title == 0 ? null : root.getContext().getString(title));
         text(noticeText, body == 0 ? null : root.getContext().getString(body));
     }
+
+    private boolean canCommand() { return model.commandsAllowed() && !model.commandRunning(); }
 
     private void begin() {
         var snapshot = model.snapshot();
@@ -153,7 +152,7 @@ final class PlayingScreen {
         root.removeCallbacks(settled);
         long instance = movingIn;
         movingIn = 0;
-        if (instance != 0 && model.canCommand()) actions.command(Player.Command.seek(seek.getProgress(), instance));
+        if (instance != 0 && canCommand()) home.command(Player.Command.seek(seek.getProgress(), instance));
         position();
     }
 
@@ -169,7 +168,7 @@ final class PlayingScreen {
 
     private void schedule() {
         root.removeCallbacks(tick);
-        if (visible && model.live() && model.snapshot() != null && model.snapshot().state() == Player.State.PLAYING)
+        if (visible && !model.stale() && model.snapshot() != null && model.snapshot().state() == Player.State.PLAYING)
             root.postDelayed(tick, TICK_MS);
     }
 
@@ -177,7 +176,7 @@ final class PlayingScreen {
         var snapshot = model.snapshot();
         if (movingIn != 0 || snapshot == null || snapshot.track() == null) return;
         // Without a connection the estimate would run on without any evidence.
-        long at = model.live() ? actions.position(snapshot) : snapshot.track().positionMs();
+        long at = !model.stale() ? PlayerPosition.estimate(snapshot, System.nanoTime()) : snapshot.track().positionMs();
         seek.setProgress((int) at);
         showTimes(at);
     }

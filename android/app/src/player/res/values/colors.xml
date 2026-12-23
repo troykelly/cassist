@@ -14,4 +14,5 @@
     <color name="panel">#FFFFFF</color>
     <color name="warning">#7A4A00</color>
     <color name="ripple">#334E8178</color>
+    <color name="error">#902A24</color>
 </resources>

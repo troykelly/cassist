@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:padding="20dp">
+
+    <include layout="@layout/header" />
+
+    <TextView
+        android:id="@+id/title"
+        style="@style/Text.Title"
+        android:text="@string/library" />
+
+    <Button
+        android:id="@+id/play_folder"
+        style="@style/Button.Primary"
+        android:text="@string/play_folder" />
+
+    <TextView
+        android:id="@+id/answer"
+        style="@style/Text"
+        android:layout_marginTop="12dp"
+        android:accessibilityLiveRegion="polite"
+        android:textColor="@color/ink"
+        android:visibility="gone" />
+</LinearLayout>

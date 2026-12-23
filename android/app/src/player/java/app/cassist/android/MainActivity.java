@@ -1,12 +1,162 @@
 package app.cassist.android;
 
 import android.app.Activity;
+import android.content.pm.ApplicationInfo;
+import android.os.Build;
 import android.os.Bundle;
+import android.view.WindowManager;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.time.format.FormatStyle;
 
-/** The app's only window. It opens no connection yet. */
+/** The app's only window. It chooses the screen; {@link Home} holds the state. */
 public final class MainActivity extends Activity {
+    private Home home;
+    private Object screen;
+    private String shown;
+    private OnBackInvokedCallback back;
+
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
-        setContentView(R.layout.start);
+        // The screens show an address, a code and what somebody listens to. Test builds hold only
+        // made-up data and can be photographed.
+        if ((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) == 0)
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        home = ((CassistApp) getApplication()).home();
+        render();
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        home.listen(this::render);
+        home.visible(true);
+        render();
+        if (screen instanceof PlayingScreen playing) playing.visible(true);
+    }
+
+    @Override protected void onStop() {
+        if (screen instanceof PlayingScreen playing) playing.visible(false);
+        home.listen(() -> { });
+        // A rotation must not cost the connection.
+        if (!isChangingConfigurations()) home.visible(false);
+        super.onStop();
+    }
+
+    @Override @SuppressWarnings("deprecation") public void onBackPressed() {
+        if (home.canGoBack()) home.back(); else super.onBackPressed();
+    }
+
+    private void handleBack() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
+        boolean wanted = home.canGoBack();
+        if (wanted == (back != null)) return;
+        if (wanted) {
+            back = home::back;
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, back);
+        } else {
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(back);
+            back = null;
+        }
+    }
+
+    private void render() {
+        handleBack();
+        var stored = home.stored();
+        var view = home.view();
+        if (stored == null) { message("loading", R.string.connection_title, R.string.loading); return; }
+        if (home.pairing() || home.page == Home.Page.PAIR && home.problem != PairingFlow.Outcome.UNCERTAIN) { pair(); return; }
+        if (stored.state() == PairingFile.State.UNREADABLE) {
+            var screen = message("unreadable", R.string.unreadable_title, R.string.unreadable_text);
+            if (screen != null) screen.primary(R.string.try_again, home::load).other(R.string.remove_all, home::remove);
+            return;
+        }
+        if (stored.attemptOpen()) {
+            var screen = message("leftover", R.string.leftover_title, R.string.leftover_text);
+            if (screen != null) screen.primary(R.string.done, () -> { home.problem = null; home.page = Home.Page.PLAYER; home.leftoverDone(); });
+            return;
+        }
+        if (view == null) {
+            var screen = message("start", R.string.connection_title, home.saveFailed() ? R.string.remove_failed : R.string.connection_text);
+            if (screen != null) screen.primary(R.string.pair_open, () -> home.go(Home.Page.PAIR));
+            return;
+        }
+        switch (home.page) {
+            case OPTIONS -> options(stored.pairing());
+            case REMOVE -> {
+                var screen = message("remove", R.string.remove_title, R.string.remove_text);
+                if (screen != null) screen.primary(R.string.keep, home::back).other(R.string.remove, home::remove);
+            }
+            default -> player(view);
+        }
+    }
+
+    private void player(PlayerView view) {
+        int title = 0, text = 0;
+        boolean again = false, renew = false;
+        switch (view.access()) {
+            case EXPIRED -> { title = R.string.expired_title; text = R.string.expired_text; renew = true; }
+            case REMOVED -> { title = R.string.removed_title; text = R.string.removed_text; renew = true; }
+            case NOT_CONFIRMED -> { title = R.string.not_confirmed_title; text = R.string.not_confirmed_text; again = true; }
+            case UPDATE_NEEDED -> { title = R.string.update_title; text = R.string.update_text; again = true; }
+            case NO_ANSWER -> { title = R.string.no_answer_title; text = R.string.no_answer_text; again = true; }
+            case CONNECTING, WAITING, LIVE -> {
+                if (home.withoutNetwork() && view.snapshot() == null) {
+                    title = R.string.no_network_title;
+                    text = R.string.no_network_text;
+                    again = true;
+                }
+            }
+        }
+        if (title != 0) {
+            var screen = message("problem " + view.access() + again, title, text);
+            if (screen == null) return;
+            if (again) screen.primary(R.string.try_again, home::retry).other(R.string.pair_again, () -> home.go(Home.Page.PAIR));
+            if (renew) screen.primary(R.string.pair_again, () -> home.go(Home.Page.PAIR));
+            screen.other(R.string.options, () -> home.go(Home.Page.OPTIONS));
+        } else if (home.page == Home.Page.BROWSE) {
+            if (fresh("browse", R.layout.browse)) screen = new BrowseScreen(findViewById(android.R.id.content), home);
+            ((BrowseScreen) screen).show(view);
+        } else {
+            if (fresh("playing", R.layout.playing)) {
+                screen = new PlayingScreen(findViewById(android.R.id.content), home);
+                ((PlayingScreen) screen).visible(true);
+            }
+            ((PlayingScreen) screen).show(view, home.answer);
+        }
+    }
+
+    private void pair() {
+        if (fresh("pair", R.layout.pair)) screen = new PairScreen(findViewById(android.R.id.content), home);
+        ((PairScreen) screen).show();
+    }
+
+    private void options(PairingFile.Pairing pairing) {
+        String ends = DateTimeFormatter.ofLocalizedDate(FormatStyle.LONG).format(
+                Instant.ofEpochSecond(Math.min(pairing.expiresAtUnixSeconds(), 253_402_300_799L)).atZone(ZoneId.systemDefault()));
+        if (!fresh("options", R.layout.message)) return;
+        screen = new MessageScreen(findViewById(android.R.id.content), R.string.options_title,
+                getString(R.string.options_text, pairing.origin(), ends))
+                .primary(R.string.back_to_player, home::back)
+                .other(R.string.pair_again, () -> home.go(Home.Page.PAIR))
+                .other(R.string.remove, () -> home.go(Home.Page.REMOVE));
+    }
+
+    /** Null if this very message is shown already. */
+    private MessageScreen message(String name, int title, int text) {
+        if (!fresh(name + text, R.layout.message)) return null;
+        var next = new MessageScreen(findViewById(android.R.id.content), title, getString(text));
+        screen = next;
+        return next;
+    }
+
+    private boolean fresh(String name, int layout) {
+        if (name.equals(shown)) return false;
+        if (screen instanceof PlayingScreen playing) playing.visible(false);
+        shown = name;
+        setContentView(layout);
+        return true;
     }
 }

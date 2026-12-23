@@ -10,4 +10,5 @@
     <color name="on_primary">#172107</color>
     <color name="panel">#1A2731</color>
     <color name="warning">#FFD394</color>
+    <color name="error">#FFB5AD</color>
 </resources>
