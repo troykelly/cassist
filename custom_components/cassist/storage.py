@@ -565,8 +565,11 @@ class PairingFile:
 
         async def work() -> None:
             async with self._lock:
-                saved = await self._saved_handles()
+                # Look before and after: the copy can come or go in between,
+                # and what was read then does not fit it.
                 lost = await self._hass.async_add_executor_job(_list_was_lost, path)
+                saved = await self._saved_handles()
+                lost = lost or await self._hass.async_add_executor_job(_list_was_lost, path)
                 await self._change_now(lambda data: change(data, saved, lost), may_wait=True)
 
         await self._finish(work())
