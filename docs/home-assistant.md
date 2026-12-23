@@ -7,8 +7,7 @@ directly on your network. It needs no account and no cloud.
 You need Home Assistant 2026.10.4 or newer, and the player of the same version on the
 computer that plays the music. [Install Cassist](#install) says how to get both. Until the
 first version is on the [releases page](https://github.com/troykelly/cassist/releases),
-there is only [a trial of one commit](#a-trial-of-one-commit), for people whom the owner of
-this project has allowed it.
+there is only [a trial of one commit](#a-trial-of-one-commit).
 
 **Pairing needs a player version that supports network control, with network control
 switched on.** If `cassist-engine player pair` gives no code, it says why: follow what it
@@ -159,15 +158,16 @@ until you remove it on the player. After that, Home Assistant asks you to pair a
 
 ### A trial of one commit
 
-**This is not a release.** Do it only if the owner of this project has allowed it for your
-Home Assistant, in writing and for one exact commit. There are no automatic updates.
+**This is not a release.** You can try a commit on your own Home Assistant, but **make a
+backup first**, and keep a copy of it somewhere else. There are no automatic updates.
 
 The player must come from the same commit. If you use the installer, update it from that
-commit first. If you start the player by hand instead, stop the service after that,
-because an update starts it again.
+commit first. In a checkout, the installer is `tools/private-install/private_install.py`:
+write that where this page says `./install`. If you start the player by hand instead, stop
+the service after the update, because an update starts it again.
 
 Run this in the configuration folder of Home Assistant, the one with
-`configuration.yaml`. Put the whole number of the allowed commit in the first line:
+`configuration.yaml`. Put the whole number of the commit in the first line:
 
 ```sh
 COMMIT=PUT-THE-COMMIT-HERE
@@ -372,7 +372,7 @@ guide](local-player.md#pairing-devices) first.
 
 If you start it by hand anyway: only one player can run for your user. So stop the service
 with `systemctl --user stop cassist-player`, and start the player by hand as that guide
-shows. It ends with its terminal. After the trial, press Ctrl+C there and run
+shows. It ends with its terminal. Afterwards, press Ctrl+C there and run
 `systemctl --user start cassist-player`. The service also starts by itself at your next login or
 restart.
 
