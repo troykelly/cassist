@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The measured palette of design/simulation/README.md. -->
+<resources>
+    <color name="canvas">#F6F8F4</color>
+    <color name="ink">#172322</color>
+    <color name="muted">#425753</color>
+    <color name="edge">#6A807A</color>
+    <color name="tint">#E1F1EC</color>
+    <color name="accent">#174E43</color>
+    <color name="primary">#215E4D</color>
+    <color name="on_primary">#FFFFFF</color>
+    <!-- The same in both themes: the launcher does not follow the app. -->
+    <color name="launcher_background">#DDF78A</color>
+</resources>

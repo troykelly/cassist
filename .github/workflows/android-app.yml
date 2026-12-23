@@ -1,0 +1,39 @@
+name: Android app
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/android-app.yml'
+      - 'android/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/android-app.yml'
+      - 'android/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-app-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      # Uses the JDK and the Android SDK of the runner. Gradle and its plugin are
+      # downloaded, and each file must have the checksum that we recorded.
+      - name: Build the app, lint it and run its JVM tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk=${ANDROID_HOME:?The runner has no Android SDK}
+          for part in platforms/android-36/android.jar build-tools/36.0.0/aapt2; do
+            test -f "$sdk/$part" || { echo "::error::The runner has no Android SDK part $part"; exit 1; }
+          done
+          JAVA_HOME=${JAVA_HOME_17_X64:?The runner has no JDK 17} exec android/check-app
