@@ -8,8 +8,9 @@
 //!
 //! The filter lists what is allowed. Everything else fails as if the kernel did
 //! not know it, which also covers calls that later kernels add. It follows that
-//! a helper cannot change modes, make namespaces, open anything for writing,
-//! use sockets, start other processes, or reach the player's process.
+//! a helper cannot change modes, make namespaces, use sockets, start other
+//! processes, or reach the player's process. The decoder cannot open anything for
+//! writing either. For `aplay`, see `output_rules`.
 
 use nix::{
     errno::Errno,
@@ -253,7 +254,11 @@ const GET: u32 = 2;
 /// `aplay` 1.2.14 and in the ALSA library 1.2.8 and 1.2.14. None of these changes a
 /// volume or another setting of the card. **They do not prevent recording:** a device
 /// that was set up with them also records on a plain `read`.
-const SOUND: [i32; 28] = [
+///
+/// **A known limit:** a card that takes each channel by itself, and cannot be mapped
+/// either, needs `SNDRV_PCM_IOCTL_WRITEN_FRAMES`. That is refused, so such an unusual
+/// card stays silent.
+const SOUND: [i32; 29] = [
     // The card: version, name, a setting (for HDMI), its devices, which one is wanted.
     sound(GET, b'U', 0x00, 4),
     sound(GET, b'U', 0x01, 376),
@@ -277,7 +282,8 @@ const SOUND: [i32; 28] = [
     sound(NOTHING, b'A', 0x22, 0),
     sound(SET | GET, b'A', 0x23, 136),
     sound(SET | GET, b'A', 0x24, 152),
-    // Prepare, reset, start, drop, drain, rewind, resume, forward, and play.
+    // Prepare, reset, start, drop, drain, rewind, resume, stop after a gap in the
+    // sound, forward, and play.
     sound(NOTHING, b'A', 0x40, 0),
     sound(NOTHING, b'A', 0x41, 0),
     sound(NOTHING, b'A', 0x42, 0),
@@ -285,6 +291,7 @@ const SOUND: [i32; 28] = [
     sound(NOTHING, b'A', 0x44, 0),
     sound(SET, b'A', 0x46, 8),
     sound(NOTHING, b'A', 0x47, 0),
+    sound(NOTHING, b'A', 0x48, 0),
     sound(SET, b'A', 0x49, 8),
     sound(SET, b'A', 0x50, 24),
 ];
@@ -389,7 +396,8 @@ fn decoder_rules(lifelines: &[RawFd]) -> Option<Rules> {
 ///
 /// **Known gaps** of an `aplay` that was taken over:
 /// - It can change an existing file of its user by mapping it, as the library does with
-///   the sound device. It cannot open the closed state folder, but what it leaves in
+///   the sound device. That includes memory which running programs of the user share,
+///   and there it takes effect at once. It cannot open the closed state folder, but what it leaves in
 ///   such a file may run later without limits, and that can. The home is read-only in
 ///   the installed service.
 /// - It can listen to a microphone of this computer. A filter cannot tell that from
@@ -538,7 +546,7 @@ mod tests {
     /// As the kernel's own header gives them for both architectures.
     #[test]
     fn the_sound_requests_are_those_of_the_kernel() {
-        let expected: [u32; 28] = [
+        let expected: [u32; 29] = [
             0x8004_5500, // SNDRV_CTL_IOCTL_PVERSION
             0x8178_5501, // SNDRV_CTL_IOCTL_CARD_INFO
             0xc110_5511, // SNDRV_CTL_IOCTL_ELEM_INFO
@@ -565,6 +573,7 @@ mod tests {
             0x0000_4144, // SNDRV_PCM_IOCTL_DRAIN
             0x4008_4146, // SNDRV_PCM_IOCTL_REWIND
             0x0000_4147, // SNDRV_PCM_IOCTL_RESUME
+            0x0000_4148, // SNDRV_PCM_IOCTL_XRUN
             0x4008_4149, // SNDRV_PCM_IOCTL_FORWARD
             0x4018_4150, // SNDRV_PCM_IOCTL_WRITEI_FRAMES
         ];

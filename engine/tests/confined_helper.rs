@@ -110,12 +110,13 @@ fn cannot_do_what_opens_the_key(kind: &str) {
     let process = number(libc::CLONE_NEWUSER | libc::SIGCHLD);
     let no_tmpfile = number(libc::O_TMPFILE | libc::O_RDWR);
     let folder = scratch.0.to_str().unwrap();
-    // SNDRV_CTL_IOCTL_ELEM_WRITE and SNDRV_PCM_IOCTL_READI_FRAMES.
-    let [volume, record] = [0xc4c8_5513_u32, 0x8018_4151].map(|request| request.to_string());
+    // SNDRV_CTL_IOCTL_ELEM_WRITE, and SNDRV_PCM_IOCTL_READI_FRAMES and _WRITEN_FRAMES.
+    let [volume, record, apart] =
+        [0xc4c8_5513_u32, 0x8018_4151, 0x4018_4152].map(|request| request.to_string());
     // All of one type, for the lists below.
     let (here, file, new, player) = (&*here, &*file, &*new, &*player);
     let (process, no_tmpfile) = (&*process, &*no_tmpfile);
-    let (volume, record) = (&*volume, &*record);
+    let (volume, record, apart) = (&*volume, &*record, &*apart);
     #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut attacks: Vec<(&str, libc::c_long, Vec<&str>)> = vec![
         // The mode of a closed folder, in every way there is.
@@ -206,6 +207,8 @@ fn cannot_do_what_opens_the_key(kind: &str) {
         // A sound card: change a setting, such as the volume, and record.
         ("volume", libc::SYS_ioctl, vec!["0", volume, "0"]),
         ("record", libc::SYS_ioctl, vec!["0", record, "0"]),
+        // Each channel by itself, which only unusual cards need.
+        ("play apart", libc::SYS_ioctl, vec!["0", apart, "0"]),
         // Other ways to write, and to put a file in the place of another.
         ("write at", libc::SYS_pwrite64, vec!["0", "a", "1", "0"]),
         ("write many at", libc::SYS_pwritev, vec!["0", "0", "0", "0"]),
@@ -288,9 +291,9 @@ fn mode(path: &str) -> u32 {
 }
 
 /// **A known gap, not a protection.** Whoever takes over `aplay` can change what its
-/// user can read and write, such as `~/.bashrc`, by mapping it. Only the installed
-/// service closes that, because the home is read-only there. This does not test the
-/// service.
+/// user can read and write, such as `~/.bashrc`, by mapping it. The same goes for memory
+/// that running programs share. The installed service closes only the first, because the
+/// home is read-only there. This does not test the service.
 #[test]
 fn an_output_can_change_a_file_but_neither_make_nor_empty_one() {
     let scratch = Scratch::new();
@@ -399,13 +402,14 @@ fn an_output_writes_only_messages_and_keeps_their_numbers() {
 /// Nothing here is a sound card, so an allowed request is refused by the file.
 #[test]
 fn an_output_gets_the_requests_of_a_sound_card() {
-    // Version, the card's name, settings, position, start and play.
+    // Version, the card's name, settings, position, start, stop after a gap, and play.
     let allowed = [
         0x8004_4100_u32,
         0x8178_5501,
         0xc260_4111,
         0xc088_4123,
         0x4142,
+        0x4148,
         0x4018_4150,
     ];
     let name = |request: &u32| format!("{request:x}");
