@@ -145,7 +145,7 @@ this machine. It needs all of these, or it refuses:
 Your home folder is then hidden from the player, except for its own folders and the
 music. For that,
 
-- the home folder must be below `/home`;
+- the home folder must be below `/home`, and `HOME` must not be a link;
 - the music folder must not be your whole home folder, and must not have a quote or a
   backslash in its name;
 - `ffmpeg` and `aplay` must be outside the home folders, as those of the system are;
@@ -157,7 +157,8 @@ the player's own limits for `ffmpeg` and tries what a hostile music file would. 
 limits do not work or cannot be tried, nothing changes. Later starts do not depend on
 this: the player itself then keeps network control off, and the music goes on. Once the
 player runs, the tool also looks whether its memory and the folder with its key are
-closed to your other programs. It does not test limits for `aplay`: there are none yet.
+closed to other programs in the service. Programs that you run outside the service are
+not kept out: they act as you, and can read both. It does not test limits for `aplay`: there are none yet.
 
 If the player does not confirm that network control runs, the earlier settings are
 put back. The tool does not change a firewall. `lan off` stops the player to close the
@@ -329,7 +330,8 @@ It does **not** protect against
   to send it. With network control on, whoever takes over the player itself could send
   it to a connected device. So the home folders are hidden then, except for the
   player's own folders and the music. Everything outside them stays readable, such as
-  `/etc` and other drives in `/mnt` or `/media`;
+  `/etc`, other drives in `/mnt` or `/media`, the command lines of your other programs,
+  and your home folder itself if it is also mounted at another place;
 - sockets that a program keeps in your home folder. If such a program starts
   others on request, that is a way out;
 - a sound server, if you allow one: see [Sound](#sound);

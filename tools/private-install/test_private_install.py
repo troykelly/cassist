@@ -973,6 +973,9 @@ class PrivateInstallTest(unittest.TestCase):
         self.key = unittest.mock.patch.object(Installer, 'key_is_open', return_value=[])
         self.key.start()
         self.addCleanup(self.key.stop)
+        self.running = unittest.mock.patch.object(Installer, 'running_weakness', return_value=[])
+        self.weakness = self.running.start()
+        self.addCleanup(self.running.stop)
 
     def with_lan(self):
         """An install with network control, made by editing the record."""
@@ -1139,9 +1142,6 @@ class PrivateInstallTest(unittest.TestCase):
         self.offer_lan()
         patch = unittest.mock.patch.object(Installer, 'address_problems', return_value=[])
         patch.start()
-        self.addCleanup(patch.stop)
-        patch = unittest.mock.patch.object(Installer, 'running_weakness', return_value=[])
-        self.weakness = patch.start()
         self.addCleanup(patch.stop)
 
     def permit(self, **extra):
@@ -1639,15 +1639,17 @@ class PrivateInstallTest(unittest.TestCase):
         self.install()
         self.allow_lan()
         self.answer_lan(state='running')
-        for unshut, text in ((['the memory of the player'], 'not closed to other programs .the memory of the player'),
-                             (None, 'not closed to other programs .no answer')):
+        for unshut, text in ((['the memory of the player'],
+                              'not closed to programs in the service .the memory of the player'),
+                             (None, 'not closed to programs in the service .no answer')):
             with unittest.mock.patch.object(Installer, 'key_is_open', return_value=unshut):
                 with self.assertRaisesRegex(Failed, text):
                     self.turn_on()
             self.assertIsNone(self.record()['active']['lan'])
         self.turn_on()
         with unittest.mock.patch.object(Installer, 'key_is_open', return_value=['the folder with its key']):
-            self.assertIn('not closed to other programs (the folder with its key). Run lan off.', self.status_output())
+            self.assertIn('not closed to programs in the service (the folder with its key). Run lan off.',
+                          self.status_output())
         self.healthy_output()
 
     def test_what_closes_the_key_is_seen_from_outside(self):
@@ -1716,8 +1718,13 @@ class PrivateInstallTest(unittest.TestCase):
         tool = self.installer()
         self.assertIn('contains your whole home folder', tool.home_problems(
             {**before['active'], 'library': str(self.home)})[0])
-        tool.home_folders = (Path('/home'),)
+        tool.home_folders = (Path('/nonexistent'),)
         self.assertIn('is not below /home', tool.home_problems(before['active'])[0])
+        linked = self.world / 'home link'
+        linked.symlink_to(self.home)
+        tool = self.installer()
+        tool.home, tool.home_folders = str(linked), (self.world,)
+        self.assertIn('is a link to', tool.home_problems({**before['active'], 'ffmpeg': '', 'aplay': ''})[0])
         self.installer().lan('off')
         self.install(ffmpeg=str(inside))  # Without network control it works as before.
 
@@ -1758,13 +1765,154 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertEqual(self.record()['active']['place'], '/found')
         self.assertIn('"/found"', self.unit.read_text())
 
-    def test_a_running_player_that_sees_the_home_folder(self):
-        self.with_lan()
-        home = private_install.real(self.home)
-        with unittest.mock.patch.object(Installer, 'sees', lambda _, process, path: path == home):
-            for words, weak in ((('player', '--lan-listener', 'systemd'), ['ProtectHome']), (('player',), [])):
-                self.player_runs(words=words)
-                self.assertEqual(self.installer().running_weakness(), weak)
+    def test_a_running_player_is_compared_with_all_that_its_unit_gives(self):
+        _, lan = self.with_lan()
+        self.running.stop()
+        home, run = private_install.real(self.home), private_install.real(self.world / 'run')
+        words = ('player', '--library', str(self.music), '--state', lan['state'], '--lan-listener', 'systemd')
+        entry = {**self.record()['active'], 'sound': 'direct'}
+
+        def escaped(path):
+            return str(path).replace(' ', '\\040')
+
+        def weakness(*rows, words=words, entry=entry, drop=(), sees=()):
+            """rows: (point, base, options, kind). Those of the unit come first."""
+            unit = [(place, '/', 'ro', 'tmpfs') for place in (
+                '/run', '/dev', '/dev/shm', '/tmp', '/var/tmp', '/run/user', str(home), str(run))]
+            unit += [(path, path, 'rw', 'ext4') for path in (
+                '/dev/null', '/dev/snd', str(self.root), str(self.music), lan['state'], f'{run}/cassist')]
+            table = ['1 0 0:1 / / ro - ext4 x rw', f'2 1 0:1 /secret {escaped(home)}/.ssh ro - ext4 x rw']  # Covered.
+            points = {'/': 1}
+            for number, (point, base, options, kind) in enumerate(
+                    [row for row in unit if row[0] not in drop] + list(rows), 3):
+                above = max((place for place in points if place != point and (str(point) + '/').startswith(
+                    place.rstrip('/') + '/')), key=len)
+                parent = points.get(str(point)) or points[above]
+                kind, _, device = kind.partition(' ')
+                device = device or (number if kind == 'tmpfs' else 1)
+                table.append(f'{number} {parent} 0:{device} {escaped(base)} {escaped(point)} '
+                             f'{options} - {kind} x rw')
+                points[str(point)] = number
+            self.player_runs(words=words)
+            (self.state / 'proc' / (self.state / 'pid').read_text().strip() / 'mountinfo').write_text(
+                '\n'.join(table) + '\n')
+            with unittest.mock.patch.object(Installer, 'sees', lambda _, process, path: path in sees):
+                return self.installer().running_weakness(entry)
+
+        def bound(path, base=None, options='ro'):
+            return str(path), str(base or path), options, 'ext4'
+        self.assertEqual(weakness(), [])
+        self.assertEqual(weakness(bound('/mnt/other')), [])  # Not a place that is hidden.
+        for row, name in (
+                *((bound(home / more), 'ProtectHome') for more in (
+                    '.local', '.local/share', '.local/share/keyrings', '.ssh', 'x')),
+                (bound(Path(lan['state']) / 'inside', home / '.ssh'), 'ProtectHome'),  # In a shown folder.
+                (bound(self.music, home / '.ssh'), 'TemporaryFileSystem'),  # In the place of one; it is in /tmp here.
+                (bound(lan['state'], home / '.ssh'), 'ProtectHome'), (bound(home), 'ProtectHome'),
+                (bound('/run/docker.sock'), 'TemporaryFileSystem'), (bound('/run/user/1/bus'), 'TemporaryFileSystem'),
+                (bound(run / 'bus'), 'TemporaryFileSystem'), (bound(run / 'pulse'), 'TemporaryFileSystem'),
+                (bound(run / 'pipewire-0'), 'TemporaryFileSystem'), (bound('/dev/pts'), 'TemporaryFileSystem'),
+                (bound('/dev/shm'), 'TemporaryFileSystem'), (bound('/tmp', home / '.ssh'), 'TemporaryFileSystem'),
+                (bound('/var/tmp'), 'TemporaryFileSystem'), (bound('/tmp/.X11-unix'), 'TemporaryFileSystem')):
+            with self.subTest(row):
+                self.assertEqual(weakness(row), [name])
+        for place, name in (('/tmp', 'TemporaryFileSystem'), (home, 'ProtectHome')):  # Of the machine, also in memory.
+            with self.subTest(place), unittest.mock.patch.object(Installer, 'mounts', lambda tool, table=None, real=(
+                    Installer.mounts): real(tool, table) if table else [*real(tool), real(tool)[0]._replace(
+                        number=b'9', parent=b'1', device=b'0:77', point=Path('/run'), kind=b'tmpfs')]):
+                self.assertEqual(weakness((str(place), '/', 'ro', 'tmpfs 77')), [name])
+        self.assertEqual(weakness(('/tmp', '/', 'rw', 'ext4 88')), ['TemporaryFileSystem'])  # Another drive there.
+        self.assertEqual(weakness(drop=(str(home),), sees=(home,)), ['ProtectHome'])  # No line for it at all.
+        # What is no weakness: a sound server made anew, a drive that was removed, and what the machine has there too.
+        sound = {**entry, 'sound': 'pulse'}
+        self.assertEqual(weakness(bound(run / 'pulse', f'{run}/pulse//deleted'), entry=sound), [])
+        drive = {**entry, 'mount': str(self.music), 'place': '/album'}  # It was removed.
+        self.assertEqual(weakness(bound(self.music, '/album'), entry=drive), [])
+        self.assertEqual(weakness(bound(self.music, home / '.ssh'), entry=drive), ['TemporaryFileSystem'])
+        with unittest.mock.patch.object(Installer, 'is_drive', return_value=True):  # Back, as another device.
+            (self.state / 'mountinfo').write_text(
+                f'1 0 0:1 / / rw - ext4 x rw\n2 1 0:99 /album {escaped(self.music)} rw - ext4 x rw\n')
+            self.assertEqual(weakness(bound(self.music, '/album'), entry=drive), [])
+            self.assertEqual(weakness(bound(self.music, '/other'), entry=drive), ['TemporaryFileSystem'])
+        (self.state / 'mountinfo').write_text(
+            f'1 0 0:1 / / rw - ext4 x rw\n2 1 0:1 /nested {escaped(self.music)}/nested rw - ext4 x rw\n')
+        self.assertEqual(weakness(bound(self.music / 'nested', '/nested')), [])
+        # Without network control the home folder can be read, but not changed.
+        plain, off = words[:3], {**entry, 'lan': None}
+        none = (str(home), '/run/user', str(self.root), str(self.music), lan['state'])
+        self.assertEqual(weakness(bound(home / 'x'), words=plain, entry=off, drop=none), [])
+        self.assertEqual(weakness(bound(home / 'x', options='rw'), words=plain, entry=off, drop=none), ['ProtectHome'])
+
+    def test_a_new_version_with_an_open_key_is_put_back(self):
+        folder, _ = self.with_lan()
+        self.both_know_lan()
+        for name, command in (('upgrade', lambda: self.upgrade_to('three')),
+                              ('rollback', lambda: self.installer().rollback())):
+            self.load_world('both know')
+            with self.subTest(name), unittest.mock.patch.object(Installer, 'knows_lan', return_value=True), \
+                    unittest.mock.patch.object(Installer, 'key_is_open', return_value=['the memory of the player']):
+                with self.assertRaisesRegex(Failed, 'not closed to programs in the service .the memory of the player'):
+                    command()
+            self.assertEqual(self.record()['active']['commit'], self.commits['two'])
+            self.assertTrue((self.state / 'active').exists())
+        self.load_world('both know')
+        (self.state / 'fail-socket').touch()  # Only without network control: no reason to go back.
+        tool = self.installer()
+        with unittest.mock.patch.object(Installer, 'running_weakness', return_value=[]):
+            tool.rollback()
+        self.assertEqual(self.record()['active']['commit'], self.commits['one'])
+        self.assertIn('runs, but without network control', '\n'.join(tool.output))
+
+    def test_a_version_without_limits_for_ffmpeg_has_no_network_control(self):
+        folder = self.checkout / 'engine/src/local_player'
+        folder.mkdir(parents=True)
+        for text, known in (('', False), ('const MODE: &str = "confined-helper";', True)):
+            (folder / 'mod.rs').write_text('"--lan-listener"')
+            (folder / 'confine.rs').write_text(text)
+            self.commit_all()
+            self.install()
+            commit = self.record()['active']['commit']
+            self.assertEqual(self.installer().knows_lan(commit), known)
+        (folder / 'confine.rs').unlink()
+        self.commit_all()
+        self.install()
+        self.assertFalse(self.installer().knows_lan(self.record()['active']['commit']))
+
+    def test_a_restart_is_announced(self):
+        self.assertNotIn('will be restarted', '\n'.join(self.install().output))
+        self.assertNotIn('will be restarted', '\n'.join(self.install().output))  # Nothing to do.
+        self.unit.write_text(self.unit.read_text().replace('LimitCORE=0\n', ''))
+        self.assertIn('will be restarted, so the music stops', self.install().output[0])
+
+    def test_a_test_run_without_a_commit_has_no_program_to_try(self):
+        _, lan = self.with_lan()
+        entry = {name: value for name, value in self.record()['active'].items() if name != 'commit'}
+        (self.state / 'rehearsal').unlink()
+        self.installer().rehearse(entry)
+        self.assertNotIn(private_install.LIMITS, (self.state / 'rehearsal').read_text())
+
+    def test_the_words_for_the_launcher_are_those_of_the_player(self):
+        """The stand-in and LIMITS copy them. This says only that the copy is right, not that the player works."""
+        source = (Path(private_install.__file__).parents[2] / 'engine/src/local_player/confine.rs').read_text()
+
+        def value(name):
+            found, = re.findall(rf'^(?:pub\(super\) )?const {name}: [^=]+= "?([^";]+)"?;$', source, re.M)
+            return found
+        self.assertEqual([value(name) for name in (
+            'MODE', 'NO_LIFELINE', 'NOT_POSSIBLE', 'NOT_CONFINED', 'NOT_STARTED')],
+                         ['confined-helper', 'no-lifeline', '124', '125', '126'])
+        function = source[source.index('fn decoder_arguments('):]
+        order = re.search(r'^    \[\n(.*?)^    \]\n\}', function, re.M | re.S)[1]
+        self.assertEqual(re.sub(r'\.into\(\)|\s', '', order), '"player",MODE,"decoder",player,lifelines,')
+        for text in ('"player", "confined-helper", "decoder", str(os.getpid()), "no-lifeline"', '== 124: sys.exit(93)'):
+            self.assertIn(text, private_install.LIMITS)
+        self.assertIn('getppid() != player', source)
+        calls = set()
+        for name in ('PLAIN', 'OLDER'):
+            listed, = re.findall(rf'^const {name}: &\[libc::c_long\] = &\[\n(.*?)^\];', source, re.M | re.S)
+            calls |= set(re.findall(r'libc::SYS_(\w+)', listed))
+        copied, = re.findall(r"CALLS = '''(.*?)'''", LAUNCHER, re.S)
+        self.assertEqual(calls | {'close'}, set(copied.split()))  # The player allows that one by a rule.
 
     def commit_all(self):
         self.git('add', '-A', '.')
@@ -4382,6 +4530,7 @@ import os, socket, subprocess, sys
 here, home, run = sys.argv[1], os.environ["HOME"], os.environ["XDG_RUNTIME_DIR"]
 root = home + "/.local/share/cassist-private-player"
 for path in (root, home + "/Music/sub", home + "/state", home + "/.ssh", home + "/Other", run + "/pulse",
+             home + "/.local/share/keyrings",
              "/home/other"):
     os.makedirs(path, exist_ok=True)
 with open(home + "/shows-open-files", "w") as stream:
@@ -4745,10 +4894,15 @@ class RealProtectionTest(unittest.TestCase):
             return lambda settings: [item for line in settings for item in (new if line == old else (line,))]
         hidden = ('ProtectHome', 'tmpfs')
         self.ends(92, lan=True, change=instead(hidden, ('ProtectHome', 'read-only')))
-        for shown in ('/home/player/.ssh', '/home/other'):
+        for shown in ('/home/player/.ssh', '/home/other', '/home/player/.local', '/home/player/.local/share',
+                      '/home/player/.local/share/keyrings'):
             self.ends(92, lan=True, change=lambda settings, shown=shown: [*settings, ('BindReadOnlyPaths', shown)])
+        # An empty folder beside one on the way to a shown folder, and one of root.
+        for more in ('/home/player/.local/more', '/root/more'):
+            self.ends(92, lan=True, change=lambda settings, more=more: [*settings, ('TemporaryFileSystem', more)])
         # Also while there is nothing else in it: files that come later would be seen.
         bare = START.replace('home + "/.ssh", home + "/Other", ', '').replace(
+            'home + "/.local/share/keyrings",', '').replace(
             '"/home/other"', 'run').replace('home + "/shows-open-files"', 'run + "/pulse/x"')
         with unittest.mock.patch.object(sys.modules[__name__], 'START', bare):
             self.ends(0, lan=True, disk=True)
@@ -4768,14 +4922,15 @@ class RealProtectionTest(unittest.TestCase):
 
     def test_the_limits_for_ffmpeg_are_tried_inside_the_service(self):
         self.assertEqual(self.tries_limits(), (0, 'probe\n'), self.said)
-        load = 'if s.seccomp_load(c)'
+        load = 'if kernel.prctl(38, 1, 0, 0, 0) or kernel.syscall('
+        apply = LAUNCHER[LAUNCHER.index(load):LAUNCHER.index('try:\n    os.execv')]
         sockets = ('socket', 'connect', 'sendto', 'sendmsg', 'setsockopt', 'getsockopt')
         for name, text, code in (
-                ('never possible', LAUNCHER.replace(load, 'if True'), 93),
+                ('never possible', LAUNCHER.replace(apply, 'os._exit(124)\n'), 93),
                 ('not this time', LAUNCHER.replace('for n in os.listdir', 'os._exit(125)\nfor n in os.listdir'), 94),
                 ('another program', '#!/bin/sh\nexit 1\n', 94), ('no program', '', 94),
                 ('runs nothing', LAUNCHER.replace('os.execv(sys.argv[6], sys.argv[6:])', 'os._exit(126)'), 94),
-                ('no limits', LAUNCHER.replace(load, 'if False'), 95),
+                ('no limits', LAUNCHER.replace(apply, ''), 95),
                 ('changes modes', LAUNCHER.replace('# more\n', "rule('fchmodat'); rule('fchmodat2')\n"), 95),
                 ('uses sockets', LAUNCHER.replace('# more\n', f'for name in {sockets}: rule(name)\n'), 95)):
             with self.subTest(name):
@@ -4797,12 +4952,9 @@ class RealProtectionTest(unittest.TestCase):
     def test_systemd_that_does_not_count_seccomp_to_its_group(self):
         """As the list of systemd 252 and 255. This shows the effect of the list, not those versions."""
         older = {name: [call for call in calls if call != 'seccomp'] for name, calls in self.groups.items()}
-        direct = LAUNCHER.replace('if s.seccomp_load(c)', (
-            'if ctypes.CDLL(None).syscall(s.seccomp_syscall_resolve_name(b"seccomp"), 2, 0, ctypes.byref('
-            'ctypes.c_uint(0x7fff0000))): os._exit(124)\nif s.seccomp_load(c)'))  # As the engine: seccomp() only.
         with unittest.mock.patch.object(type(self), 'groups', older):
-            self.assertEqual(self.tries_limits(direct)[0], 0, self.said)
-            self.assertEqual(self.tries_limits(direct, lambda settings: [
+            self.assertEqual(self.tries_limits()[0], 0, self.said)
+            self.assertEqual(self.tries_limits(change=lambda settings: [
                 item for item in settings if item != ('SystemCallFilter', 'seccomp')])[0], 93, self.said)
 
     def test_the_music_starts_also_where_nothing_can_be_limited(self):
@@ -4865,6 +5017,23 @@ class RealProtectionTest(unittest.TestCase):
                 self.assertEqual((code, weak), (0, []), self.said)
                 self.assertEqual(stale, [[], [], [f'{run}/pipewire-0'], [f'{run}/pulse', f'{run}/pipewire-0'],
                                          None, None])
+
+    def test_more_of_the_home_folder_is_seen_from_outside(self):
+        """The systemd file that showed it may be gone by now."""
+        wait = 'import time; print("up", flush=True); time.sleep(60)'
+        words = ('--library', '/home/player/Music', '--state', '/home/player/state', '--lan-listener')
+        for more, weak in (((), []), (('/home/player/.local',), ['ProtectHome']),
+                           (('/home/player/.local/share/keyrings',), ['ProtectHome']),
+                           (('/home/other',), ['ProtectHome'])):
+            _, output = self.start(sys.executable, '-I', '-S', '-c', wait, *words, watch=WATCH, lan=True, check=False,
+                                   change=lambda settings: [*settings, *(('BindReadOnlyPaths', path) for path in more)])
+            with self.subTest(more):
+                self.assertEqual(json.loads(output.split('\n')[1])[0], weak)
+        _, output = self.start(sys.executable, '-I', '-S', '-c', wait, *words, watch=WATCH, lan=True, check=False,
+                               change=lambda settings: [
+                                   ('ProtectHome', 'read-only') if item[0] == 'ProtectHome' else item
+                                   for item in settings])
+        self.assertEqual(json.loads(output.split('\n')[1])[0], ['ProtectHome'])
 
     def test_folders_that_are_not_hidden_are_seen_from_outside(self):
         """Also where the machine's own folder is a tmpfs like the empty one that is missing."""

@@ -52,7 +52,23 @@ rule('ioctl', Arg(1, EQUAL, 0x5401, 0))
 for n in (0, 1030, 1, 3, 2, 4):
     rule('fcntl', Arg(1, EQUAL, n, 0))
 # more
-if s.seccomp_load(c):
+# As the engine: only with seccomp(). seccomp_load() would also try prctl(), which can
+# work where the service does not allow seccomp().
+memory = os.memfd_create('filter')
+s.seccomp_export_bpf(c, memory)
+size = os.lseek(memory, 0, os.SEEK_CUR)
+lines = ctypes.create_string_buffer(os.pread(memory, size, 0), size)
+os.close(memory)
+
+
+class Program(ctypes.Structure):
+    _fields_ = [('count', ctypes.c_ushort), ('lines', ctypes.c_void_p)]
+
+
+program = Program(size // 8, ctypes.addressof(lines))
+kernel = ctypes.CDLL(None)
+if kernel.prctl(38, 1, 0, 0, 0) or kernel.syscall(
+        s.seccomp_syscall_resolve_name(b'seccomp'), 1, 0, ctypes.byref(program)):
     os._exit(124)
 try:
     os.execv(sys.argv[6], sys.argv[6:])
