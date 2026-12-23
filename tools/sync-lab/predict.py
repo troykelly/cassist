@@ -8,6 +8,7 @@ Never change a prediction because of a result: add a set of rules for the new en
 import argparse
 import json
 import random
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from functools import partial
@@ -64,6 +65,11 @@ CABLE_MS = 0.05  # An assumption for a way without netem.
 # best look can be up to 1 ms late, and for the whole run. That moves the median.
 MARGIN_MEDIAN_MS = 1.0
 MARGIN_MS = 1.5  # Single clicks can also meet a busy processor.
+# A phase has settled when all its clicks stay so close to where the model ends.
+SETTLED_MS = 1.0
+MARGIN_SETTLED_S = 3
+# A word must be said if every made-up run has it for so long. Shorter ones can be missed.
+SURELY_S = 0.5
 # Phases change at a slightly unknown moment, which can move clicks across.
 MARGIN_CLICKS = 2
 MARGIN_JUMPS = 1
@@ -239,18 +245,23 @@ class Speaker:
 
 
 def once(steps, seed, rules):
-    """For each phase: how early each speaker plays each click, and what each one says."""
+    """For each phase: how early each speaker plays each click, and what each one says.
+
+    The last is for each speaker and each guess at its error: how long it says each word.
+    """
     chance = random.Random(seed)
     speakers = [Speaker(chance, rules) for _ in compare.SPEAKERS]
     now, click = 0, clicks.LEAD_IN / clicks.RATE + rules.lead + chance.uniform(0, 0.5)
     result = []
     for step in steps:
         ways = [step.get('network', {}).get(name, {}) for name in compare.SPEAKERS]
-        end, played, said = now + step['seconds'], [], [set() for _ in speakers]
+        end, played = now + step['seconds'], []
+        said = [[Counter() for _ in speaker.words] for speaker in speakers]
         while now < end:
-            for speaker, way, words_ in zip(speakers, ways, said):
+            for speaker, way, counters in zip(speakers, ways, said):
                 speaker.turn(now, way)
-                words_.update(word.said for word, _ in speaker.words)
+                for (word, _), counter in zip(speaker.words, counters):
+                    counter[word.said] += BLOCK
             if now >= click:
                 click += clicks.SPACING / clicks.RATE
                 played.append([speaker.plays(now) for speaker in speakers])
@@ -266,6 +277,25 @@ def differences(phase):
 
 def around(values, margin):
     return [floor((min(values) - margin) * 10) / 10, ceil((max(values) + margin) * 10) / 10]
+
+
+def settling(phases, seconds):
+    """After how many seconds a phase stays where it ends, and where. None if never."""
+    spacing = clicks.SPACING / clicks.RATE
+    # Clicks come at a known pace, so the last one tells the time of the others.
+    timed = [(seconds - (len(phase) - 1 - place) * spacing, one)
+             for phase in phases for place, one in enumerate(differences(phase)) if one is not None]
+    target = median(one for at, one in timed if at > seconds - 5) if timed else 0
+    after = ceil(max((at for at, one in timed if abs(one - target) > SETTLED_MS), default=0)) + MARGIN_SETTLED_S
+    # Some clicks must remain to say anything.
+    if after > seconds - 5:
+        return None
+    return {'after_s': after, 'signed_ms': around([one for at, one in timed if at >= after], MARGIN_MS)}
+
+
+def surely_said(counters):
+    """Words that every made-up run has for long enough."""
+    return [word for word in words.CLAIMS if all(counter[word] >= SURELY_S for counter in counters)]
 
 
 def predict(plan, times, rules):
@@ -289,10 +319,13 @@ def predict(plan, times, rules):
         }
         if rules.claims:
             for speaker, key in enumerate(compare.WORDS):
-                said = set().union(*(run[index][1][speaker] for run in runs))
+                counters = [counter for run in runs for counter in run[index][1][speaker]]
+                said = set().union(*counters)
                 if {words.CLAIMS[word] for word in said if word in words.CLAIMS} >= {5, 30}:
                     said |= set(words.CLAIMS)  # It can also say the word between them.
                 result[step['phase']][key] = [word for word in (*words.CLAIMS, words.WAITING) if word in said]
+                result[step['phase']][compare.MUST_SAY[speaker]] = surely_said(counters)
+            result[step['phase']]['settles'] = settling(phases, step['seconds'])
     return result
 
 

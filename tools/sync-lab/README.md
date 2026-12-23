@@ -377,9 +377,30 @@ in `clean_end` with the new rules. `compare.py` says for each value whether it c
 nor refuted,** because each measured difference can be wrong by that much. Two different
 values, such as 7 and 0 ms, can be told apart.
 
+The new set also says **from when on** the difference stays where the phase ends (`settles`).
+Otherwise two speakers could be 9 ms apart for half of `clean_end` without a warning, because
+its range must allow for the first seconds. 3 s are added to what the model says. Phases
+that are too short or never settle are left out:
+
+| Phase | Settled after | Then, ms |
+| --- | --- | --- |
+| `cold_start` | 3 s | -1.5 to 1.5 |
+| `unequal_delay` | 18 s | 5.5 to 9.2 |
+| `clean_1` | 3 s | -2 to 1.5 |
+| `after_jitter` | 5 s | -1.7 to 1.6 |
+| `clean_2` | 3 s | -1.7 to 1.5 |
+| `loss` | 3 s | -1.6 to 1.5 |
+| `loss_in_bursts` | 3 s | -1.6 to 1.6 |
+| `slow_wifi` | 40 s | 6.4 to 9.9 |
+| `clean_end` | 5 s | -1.6 to 1.8 |
+
+The words that must be said and the settling were added after a review, also before any run
+with a disturbed network. The values that were there before did not change.
+
 **A known weakness of the old set:** the model was refined for the new engine, before any run
 with a disturbed network. A question can now be on its way while the network changes. With that,
-28 of 300 made-up runs with the old rules left the range for single clicks in `clean_end`. The
+28 of 300 made-up runs with the old rules left the range for single clicks in `clean_end`, and
+38 of 300 in a review with other random numbers. The
 old set was not changed. A small miss there says little about the engine.
 
 The reasons:
@@ -413,8 +434,8 @@ against 15 ms as well.
 - `loss` and `loss_in_bursts`, old rules: gaps in the music. New rules: few or none.
 - Not in the plan: a delay in one way only, opposite for both speakers. With the old rules
   they play up to 19 ms apart. With the new ones, the model gives 39 ms if it is so from the
-  start, and 49 ms if the network was good before. That is far beyond the 15 ms of the other plans.
-  They should then say `playing_within_30_ms`.
+  start, and 49 ms if the network was good before. The limit of 25 ms accepts that: two speakers
+  are then at most 50 ms apart. They should say `playing_within_30_ms`.
 
 Where the values come from:
 
@@ -444,24 +465,31 @@ the measured difference was larger than that and the 4.1 ms of this method. **Th
 none.** `words_speaker_0` and `words_speaker_1` list what was said in each phase. This is
 foretold for the new rules (5, 10 and 30 stand for the words with that limit):
 
-| Phase | Speaker 0 | Speaker 1 |
-| --- | --- | --- |
-| `cold_start` | 5, waiting | 5, waiting |
-| `unequal_delay` | 5, 10 | 5, 10 |
-| `after_unequal_delay` | 5, 10 | 5, 10 |
-| `clean_1` | 5, 10 | 5, 10 |
-| `jitter` | 5 | 5, 10 |
-| `after_jitter` | 5 | 5, 10 |
-| `clean_2` | 5 | 5, 10 |
-| `loss` | 5 | 5 |
-| `loss_in_bursts` | 5 | 5, waiting |
-| `reordering` | 5 | 5, waiting |
-| `after_reordering` | 5 | 5 |
-| `slow_wifi` | 5 | 5, 10, 30 |
-| `clean_end` | 5 | 5, 10, 30 |
+| Phase | Speaker 0 may say | must say | Speaker 1 may say | must say |
+| --- | --- | --- | --- | --- |
+| `cold_start` | 5, waiting | 5 | 5, waiting | 5 |
+| `unequal_delay` | 5, 10 | 5, 10 | 5, 10 | 5, 10 |
+| `after_unequal_delay` | 5, 10 | - | 5, 10 | - |
+| `clean_1` | 5, 10 | 5 | 5, 10 | 5 |
+| `jitter` | 5 | 5 | 5, 10 | 5 |
+| `after_jitter` | 5 | 5 | 5, 10 | - |
+| `clean_2` | 5 | 5 | 5, 10 | 5 |
+| `loss` | 5 | 5 | 5 | 5 |
+| `loss_in_bursts` | 5 | 5 | 5, waiting | 5 |
+| `reordering` | 5 | 5 | 5, waiting | 5 |
+| `after_reordering` | 5 | 5 | 5 | 5 |
+| `slow_wifi` | 5 | 5 | 5, 10, 30 | 5, 10, 30 |
+| `clean_end` | 5 | 5 | 5, 10, 30 | 5, 30 |
 
-This cannot show which of the two speakers is wrong, nor that both are wrong by the same
-amount. When a word changes, the wider limit counts for up to 0.25 s, because sound is
+A word must be said if every made-up run has it for half a second or longer. This catches
+a speaker that names the same limit all the time. There is a warning if a word is missing,
+if nothing was recorded, and if measured clicks had no claim to check
+(`clicks_with_a_claim` counts those that had one).
+
+**The claim check sees only the sum of both limits.** So one speaker can claim too little
+unnoticed while the other one claims more than it needs. It cannot show which of the two is
+wrong, nor that both are wrong by the same amount. And the limit of the engine leaves out by
+how much it can misjudge the position of its card, here up to 1 ms for each speaker. When a word changes, the wider limit counts for up to 0.25 s, because sound is
 written that long before it is heard. The older engine says only `playing`, which claims nothing.
 
 **For another engine** give its rules a name in `RULES` in `predict.py`. Add what this

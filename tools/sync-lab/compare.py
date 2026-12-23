@@ -20,6 +20,8 @@ SPEAKERS = ('speaker_0', 'speaker_1')
 EDGE_FRAMES = 2
 # What speakers may say in a phase. Older predictions do not name it.
 WORDS = tuple(f'words_{speaker}' for speaker in SPEAKERS)
+# And what they must say at some moment of it.
+MUST_SAY = tuple(f'must_say_{speaker}' for speaker in SPEAKERS)
 # With fewer clicks, p95 or p99 would just be the largest value under another name.
 FEWEST = {'p95': 20, 'p99': 100}
 # Beside the tolerance of its own, each phase is held against this one.
@@ -95,7 +97,18 @@ def as_expected(expect, phase):
             **{f'lost_{speaker}': fits(f'lost_{speaker}', phase['clicks'] - phase['speakers'][speaker].get('ok', 0))
                for speaker in SPEAKERS},
             **{key: None if phase[key] is None else set(phase[key]) <= set(expect[key])
-               for key in WORDS if key in expect}}
+               for key in WORDS if key in expect},
+            **{must: None if phase[key] is None else set(expect[must]) <= set(phase[key])
+               for must, key in zip(MUST_SAY, WORDS) if must in expect},
+            **({'settles': fits_later(expect['settles'], phase['settled'])} if expect.get('settles') else {})}
+
+
+def fits_later(expect, settled):
+    """Whether all clicks after the foretold time are where they should be by then."""
+    if settled['signed_ms'] is None:
+        return None
+    low, high = expect['signed_ms']
+    return all(low <= value <= high for value in settled['signed_ms'])
 
 
 def verdict(skews, tolerance_ms, unsure):
@@ -166,7 +179,17 @@ def warnings(phases, damaged, unsure_ms):
                 break  # Both are the same.
     for name, phase in phases.items():
         for key, came_true in phase.get('as_expected', {}).items():
-            if came_true is False and key in WORDS:
+            if came_true is False and key in MUST_SAY:
+                speaker = key.removeprefix('must_say_')
+                unsaid = set(phase['expected'][key]) - set(phase[f'words_{speaker}'])
+                result.append(f'{name}: {speaker} NEVER SAID {", ".join(sorted(unsaid))}, as the plan foretold')
+            elif came_true is False and key == 'settles':
+                low, high = phase['expected'][key]['signed_ms']
+                settled = phase['settled']
+                result.append(f'{name}: NOT SETTLED after {settled["after_s"]} s: signed_ms is '
+                              f'{settled["signed_ms"]}, but the plan foretold {low} to {high} '
+                              f'(this method can be wrong by {unsure_ms} ms)')
+            elif came_true is False and key in WORDS:
                 result.append(f'{name}: {key.removeprefix("words_")} said {phase[key]}, '
                               f'but the plan foretold only {phase["expected"][key]}')
             elif came_true is False:
@@ -179,6 +202,10 @@ def warnings(phases, damaged, unsure_ms):
         for speaker, key in zip(SPEAKERS, WORDS):
             if trouble := sorted(set(phase[key] or ()) - words.NORMAL):
                 result.append(f'{name}: {speaker} reported {", ".join(trouble)}')
+        heard = phase['clicks'] - phase['not_measured']
+        if phase['claims'] and any(key in phase.get('expected', {}) for key in WORDS) and (
+                unclaimed := heard - phase['claims']['clicks_with_a_claim']):
+            result.append(f'{name}: {unclaimed} of {heard} measured clicks had NO CLAIM to check')
         if (claims := phase['claims']) and claims['claimed_less_than_measured']:
             result.append(f'{name}: the speakers CLAIMED LESS THAN MEASURED at '
                           f'{claims["claimed_less_than_measured"]} clicks, up to {claims["worst_ms"]} ms apart')
@@ -226,7 +253,7 @@ def compare(run, readings, streams, counted=None, lines=None):
     recovered = analyze.recovery(result['markers'], config['events'], config['recovery_streak'],
                                  clicks.RATE, NoGaps)
 
-    said = lines and [words.Said(lines, index, step) for index in range(len(SPEAKERS))]
+    said = [words.Said(lines, index, step) for index in range(len(SPEAKERS))] if lines else None
     phases = {}
     for name, begin, finish in zip(names, begins, [*begins[1:], end]):
         rows = [row for row in result['markers'] if row['phase'] == name]
@@ -250,11 +277,17 @@ def compare(run, readings, streams, counted=None, lines=None):
             'jumps': jumps([row['skew_frames'] and row['skew_frames'] * 1000 / clicks.RATE for row in rows]),
             'speakers': counts,
             **{key: said and said[index].between(begin, finish) for index, key in enumerate(WORDS)},
+            'settled': None,
             'claims': said and words.broken(
                 said, [(row['skew_frames'], [marker['outputs'][speaker]['frame'] for speaker in SPEAKERS])
                        for marker, row in zip(markers, result['markers'])
                        if row['phase'] == name and row['skew_frames'] is not None], clicks.RATE, unsure),
         }
+        if later := expected.get(name, {}).get('settles'):
+            skews = [row['skew_frames'] for row in rows if row['skew_frames'] is not None
+                     and row['frame'] >= begin + later['after_s'] * clicks.RATE]
+            phases[name]['settled'] = {'after_s': later['after_s'], 'clicks': len(skews), 'signed_ms': [
+                milliseconds(min(skews)), milliseconds(max(skews))] if skews else None}
         if name in expected:
             phases[name].update(expected=expected[name], as_expected=as_expected(expected[name], phases[name]))
     # The longest stretch of each phase without a missing click.
@@ -287,6 +320,10 @@ def compare(run, readings, streams, counted=None, lines=None):
         did, wrong = network.check(plan['steps'], counted, SPEAKERS)
     elif any({'network', 'loss_percent'} & set(step) for step in plan['steps']):
         wrong = ['the network: NOT KNOWN whether it did what the plan says']
+    if any(key in phase for phase in expected.values() for key in WORDS):
+        silent = [speaker for index, speaker in enumerate(SPEAKERS)
+                  if not said or not any(word for word, *_ in said[index].spans)]
+        wrong += [f'{speaker}: NOTHING IT SAID was recorded, so its word is not checked' for speaker in silent]
     unsure_ms = ceil(unsure * 10000 / clicks.RATE) / 10
     return {
         'warnings': wrong + warnings(phases, unplaced, unsure_ms),

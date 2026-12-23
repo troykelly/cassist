@@ -496,6 +496,23 @@ class CompareTests(unittest.TestCase):
             f'steady: {key} is {real}, but the plan foretold -1 to 1 (this method can be wrong by 4.1 ms)'
             for key, real in (('signed_ms', '[2.0, 2.0]'), ('median_ms', '2.0'))])
 
+    def test_a_phase_must_settle_in_time(self):
+        # 9 ms apart for most of a phase, and in order only at its end.
+        def late(speaker, number):
+            return speaker * (432 if number < 20 else 0)
+
+        for after, came_true in ((5, False), (13, True)):
+            run = self.foretell(Run(seconds=16).play(late), signed_ms=[-1, 10], median_ms=[-1, 10], jumps=[0, 1],
+                                settles={'after_s': after, 'signed_ms': [-1.6, 1.8]})
+            report = run.compare()
+            steady = report['phases']['steady']
+            self.assertIs(steady['as_expected']['settles'], came_true)
+            self.assertEqual(len(report['warnings']), not came_true)
+            self.assertEqual(steady['settled']['signed_ms'], [0, 0] if came_true else [0, 9])
+        self.assertIn('NOT SETTLED after 5 s', self.foretell(
+            Run(seconds=16).play(late), signed_ms=[-1, 10], median_ms=[-1, 10], jumps=[0, 1],
+            settles={'after_s': 5, 'signed_ms': [-1.6, 1.8]}).compare()['warnings'][0])
+
     def test_a_slow_correction_is_no_jump(self):
         self.assertEqual(compare.jumps([0, 1.9, 3.8, 2, None, 4.4, None, None, 1.5]), 0)
         self.assertEqual(compare.jumps([None, 0, None, 9, 9, None]), 1)
@@ -651,6 +668,18 @@ class PredictionTests(unittest.TestCase):
         self.assertTrue(all(speaker.absent[n] == one for n, one in asked.items()
                             if one[0] and n in speaker.absent))
 
+    def test_settling_is_the_last_time_that_a_click_is_far_from_the_end(self):
+        phase = [[None if n == 50 else 0, -9 if n < 20 else 0] for n in range(119)]
+        settled = predict.settling([phase], 60)
+        self.assertEqual(settled['signed_ms'], [-1.5, 1.5])
+        self.assertTrue(12 <= settled['after_s'] <= 14)
+        self.assertIsNone(predict.settling([[[0, -9 if n < 105 else 0] for n in range(119)]], 60))
+
+    def test_a_word_must_be_said_only_if_every_run_has_it_long_enough(self):
+        five, ten, thirty = words.CLAIMS
+        self.assertEqual(predict.surely_said([{five: 9, ten: 0.5, thirty: 0.4}, {five: 1, ten: 3, thirty: 9}]),
+                         [five, ten])
+
     def test_asks_three_times_at_most(self):
         speaker = predict.Speaker(random.Random(1), predict.RULES['silent-above-25-ms-asks-again'])
         speaker.arrives = [0] * 90 + [float('inf')] + [0] * 9
@@ -728,7 +757,7 @@ class PredictionTests(unittest.TestCase):
                  for rules, phases in plan['predictions'].items()}
         self.assertEqual(fixed, {
             'silent-above-10-ms': '0b216282805eb67b',
-            'silent-above-25-ms-asks-again': '3be90c2bf4542c97'})
+            'silent-above-25-ms-asks-again': '4c922a2dc6acd07e'})
         for rules, phases in plan['predictions'].items():
             run_speakers.check_plan(plan, rules)
             if rules == 'silent-above-10-ms':
@@ -739,6 +768,15 @@ class PredictionTests(unittest.TestCase):
                 self.assertGreaterEqual(tolerance, now.pop('tolerance_ms'))
                 for key in compare.WORDS:
                     self.assertLessEqual(set(now.pop(key, [])), set(fixed.pop(key, [])), (phase, key))
+                for key in compare.MUST_SAY:
+                    self.assertGreaterEqual(set(now.pop(key, [])), set(fixed.pop(key, [])), (phase, key))
+                settles, settles_now = fixed.pop('settles', None), now.pop('settles', None)
+                if settles:
+                    self.assertLessEqual(settles_now['after_s'], settles['after_s'], phase)
+                    # So few runs can settle earlier, and then the range covers more.
+                    if settles_now['after_s'] == settles['after_s']:
+                        (low, high), (least, most) = settles['signed_ms'], settles_now['signed_ms']
+                        self.assertTrue(low <= least and most <= high, (phase, settles_now))
                 for key, (low, high) in fixed.items():
                     self.assertTrue(low <= now[key][0] and now[key][1] <= high, (phase, key, now[key]))
                 # What the design allows, and what the method cannot tell.
@@ -753,11 +791,15 @@ class PredictionTests(unittest.TestCase):
                 run_speakers.check_plan(json.loads(text), rules)
         for damage in (lambda phases: phases.pop('jitter'), lambda phases: phases['jitter'].pop('median_ms'),
                        lambda phases: phases['jitter'].update(jumps=[1, 0]),
-                       lambda phases: phases['jitter'].update(tolerance_ms=-1)):
+                       lambda phases: phases['jitter'].update(tolerance_ms=-1),
+                       lambda phases: phases['jitter'].pop('must_say_speaker_1'),
+                       lambda phases: phases['jitter'].update(must_say_speaker_0=['playing_within_30_ms']),
+                       lambda phases: phases['clean_end'].update(settles={'after_s': 5}),
+                       lambda phases: phases['clean_end']['settles'].update(signed_ms=[1, -1])):
             plan = json.loads(text)
-            damage(plan['predictions']['silent-above-10-ms'])
+            damage(plan['predictions']['silent-above-25-ms-asks-again'])
             with self.assertRaisesRegex(ValueError, 'plan'):
-                run_speakers.check_plan(plan, 'silent-above-10-ms')
+                run_speakers.check_plan(plan, 'silent-above-25-ms-asks-again')
 
 
 class WordTests(unittest.TestCase):
@@ -811,6 +853,50 @@ class WordTests(unittest.TestCase):
         claims = [said.claim((FIRST_TICK * STEP) + round(at * clicks.RATE), clicks.RATE) for at in (2.5, 3.2, 3.3)]
         self.assertEqual(claims, [30, 30, 5])
 
+    FIVE, TEN, THIRTY = words.CLAIMS
+
+    def spoken(self, *said, **expected):
+        """The warnings for two speakers in sync, and the phase."""
+        run = CompareTests.foretell(Run(seconds=9).play(), words_speaker_0=[self.FIVE],
+                                    words_speaker_1=[self.FIVE, self.THIRTY], must_say_speaker_0=[self.FIVE],
+                                    must_say_speaker_1=[self.FIVE], **expected)
+        report = compare.compare(run.record, run.readings, [io.BytesIO(audio) for audio in run.audio],
+                                 lines=None if said == (None,) else self.lines(*said))
+        return report['warnings'], report['phases']['steady']
+
+    def test_a_word_that_must_be_said_and_is_not(self):
+        both = (0, self.FIVE, 0.2), (1, self.FIVE, 0.2)
+        self.assertEqual(self.spoken(*both)[0], [])
+        run = CompareTests.foretell(Run(seconds=9).play(), words_speaker_0=[self.FIVE],
+                                    words_speaker_1=[self.FIVE, self.THIRTY], must_say_speaker_0=[self.FIVE],
+                                    must_say_speaker_1=[self.FIVE, self.THIRTY])
+        streams = [io.BytesIO(audio) for audio in run.audio]
+        report = compare.compare(run.record, run.readings, streams, lines=self.lines(*both))
+        self.assertEqual(report['warnings'],
+                         ['steady: speaker_1 NEVER SAID playing_within_30_ms, as the plan foretold'])
+        self.assertFalse(report['phases']['steady']['as_expected']['must_say_speaker_1'])
+
+    def test_missing_words_are_never_silent(self):
+        nothing = [f'{speaker}: NOTHING IT SAID was recorded, so its word is not checked'
+                   for speaker in compare.SPEAKERS]
+        for said in ((None,), ()):  # No file, and an empty one.
+            warnings, steady = self.spoken(*said)
+            self.assertEqual(warnings, nothing)
+            self.assertIsNone(steady['claims'])
+            self.assertIsNone(steady['words_speaker_0'])
+        warnings, steady = self.spoken((0, None, 0.1), (1, None, 0.1))  # They only started.
+        self.assertEqual(warnings[:2], nothing)
+        self.assertIn(f'steady: {steady["clicks"]} of {steady["clicks"]} measured clicks had NO CLAIM to check',
+                      warnings)
+        self.assertEqual(steady['claims']['clicks_with_a_claim'], 0)
+        warnings, _ = self.spoken((0, self.FIVE, 0.2), (1, None, 0.1))
+        self.assertEqual(warnings[0], nothing[1])
+        warnings, steady = self.spoken((0, self.FIVE, 0.2), (1, self.FIVE, 5))
+        claimed = steady['claims']['clicks_with_a_claim']
+        self.assertTrue(0 < claimed < steady['clicks'])
+        self.assertEqual(warnings, [f'steady: {steady["clicks"] - claimed} of {steady["clicks"]} '
+                                    'measured clicks had NO CLAIM to check'])
+
     def test_a_new_program_does_not_inherit_the_old_word(self):
         said = words.Said(self.lines((0, 'in_sync_within_5_ms', 1), (0, None, 3)), 0, STEP)
         at = [(FIRST_TICK + round(seconds * HZ)) * STEP for seconds in (2, 4)]
@@ -825,11 +911,11 @@ class WordTests(unittest.TestCase):
 
     def test_words_are_compared_with_the_prediction(self):
         run = CompareTests.foretell(Run(seconds=9).play(), words_speaker_0=['in_sync_within_5_ms'])
-        for word, came_true in (('in_sync_within_5_ms', True), ('playing', False), (None, None)):
+        for word, came_true, count in (('in_sync_within_5_ms', True, 0), ('playing', False, 2), (None, None, 2)):
             report = compare.compare(run.record, run.readings, [io.BytesIO(audio) for audio in run.audio],
-                                     lines=word and self.lines((0, word, 1)))
+                                     lines=word and self.lines((0, word, 1), (1, word, 1)))
             self.assertIs(report['phases']['steady']['as_expected']['words_speaker_0'], came_true)
-            self.assertEqual(len(report['warnings']), came_true is False)
+            self.assertEqual(len(report['warnings']), count, report['warnings'])
 
     def test_the_listener_brackets_each_word_with_ticks(self):
         with tempfile.TemporaryDirectory() as folder:

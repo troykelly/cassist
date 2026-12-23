@@ -203,10 +203,18 @@ def check_plan(plan, rules=None):
     for phases in predictions.values():
         need(isinstance(phases, dict) and list(phases) == names, 'predictions need every phase, in order')
         for phase in phases.values():
-            need(isinstance(phase, dict) and set(phase) - set(compare.WORDS) == FORETOLD | {'tolerance_ms'},
-                 'incomplete prediction')
-            need(all(isinstance(phase.get(key, []), list) and set(phase.get(key, [])) <= words.NORMAL
-                     for key in compare.WORDS), 'unknown word')
+            spoken = {*compare.WORDS, *compare.MUST_SAY, 'settles'}
+            # A set says all about the words and the settling, or nothing, as the first one.
+            need(isinstance(phase, dict) and set(phase) - spoken == FORETOLD | {'tolerance_ms'}
+                 and set(phase) & spoken in (set(), spoken), 'incomplete prediction')
+            for may, must in zip(compare.WORDS, compare.MUST_SAY):
+                need(all(isinstance(phase.get(key, []), list) for key in (may, must))
+                     and set(phase.get(must, [])) <= set(phase.get(may, [])) <= words.NORMAL, 'bad words')
+            settles = phase.get('settles')
+            need(settles is None or isinstance(settles, dict) and set(settles) == {'after_s', 'signed_ms'}
+                 and number(settles['after_s'], 0, 86400) and isinstance(settles['signed_ms'], list)
+                 and len(settles['signed_ms']) == 2 and all(number(one, -1e6, 1e6) for one in settles['signed_ms'])
+                 and settles['signed_ms'][0] <= settles['signed_ms'][1], 'bad settles')
             need(number(phase['tolerance_ms'], 0, 1000), 'bad tolerance_ms')
             need(all(isinstance(phase[key], list) and len(phase[key]) == 2
                      and all(number(one, -1e6, 1e6) for one in phase[key])
