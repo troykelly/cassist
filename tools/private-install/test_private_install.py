@@ -1691,6 +1691,10 @@ class PrivateInstallTest(unittest.TestCase):
             left.unlink()
         folder.chmod(0o755)
         self.assertIn('is open to other accounts of this computer. Close it: chmod 400 ', self.status_output())
+        for mode in (0o450, 0o050):  # Opened to a group while the player kept it closed.
+            folder.chmod(mode)
+            self.assertIn('Close it: chmod 400 ', self.status_output())
+        folder.chmod(0o755)
         (folder / 'identity').rename(self.world / 'identity')
         self.assertIn('Close it: chmod 700 ', self.status_output())
         (self.world / 'identity').rename(folder / 'identity')
@@ -1766,7 +1770,7 @@ class PrivateInstallTest(unittest.TestCase):
                 self.load_world('both know')
                 if interrupted:
                     self.edit_record(pending=self.record()['previous'])
-                with self.never_touched(), self.assertRaisesRegex(Failed, 'did not start again properly: No answer.'):
+                with self.never_touched(), self.assertRaisesRegex(Failed, 'properly: No answer. The service was not restarted.'):
                     self.installer().lan('off')
                 self.assertFalse(self.socket.exists() or (self.state / 'port-held').exists())
                 self.assertTrue(self.record()['lan_off']['proven'])

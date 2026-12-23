@@ -2345,7 +2345,7 @@ class Installer:
         self.guard()  # systemd must now have loaded this file, not another one.
         dead, silent = self.dead_music(entry)
         if silent:  # Only now, when no port is open any more that must not be.
-            raise Failed(dead)
+            raise Failed(f'{dead} The service was not restarted.')
         if strict:  # Before a first install, systemd did not say which files change the service.
             self.refuse_drop_ins('The version was not changed.')
         self.manage('enable', UNIT)
@@ -2682,7 +2682,10 @@ class Installer:
             try:
                 if folder in map(Path, self.lan_folders()) and stat.S_IMODE(os.lstat(folder).st_mode) & 0o077:
                     # As the player keeps it once there is a key. Without one, it would take that for a broken copy.
-                    mode = 400 if os.path.lexists(folder / 'identity') else 700
+                    try:  # Its names can be read even while the player keeps it closed.
+                        mode = 400 if 'identity' in os.listdir(folder) else 700
+                    except PermissionError:
+                        mode = 400
                     found.append(f'{shown(str(folder))}, which can hold the key for network control, is open to other '
                                  f'accounts of this computer. Close it: chmod {mode} {shlex.quote(str(folder))}')
                 for place, _, names in os.walk(folder):
