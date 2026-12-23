@@ -18,6 +18,8 @@ Set these at any time; they apply from the next request:
 - ``echo``: the value of the echoed header.
 - ``volume``: 0 to 100, if the engine echoes the offer of ``player-volume.md``. None,
   as at first, is an engine without it. ``volume_echoes``: how often it echoes.
+- ``tags``: null or an object, once ``tags_known`` says that it echoes the offer of
+  ``player-tags.md``.
 - ``retry_after``: seconds in a 429 or 503. ``right``: control, read, none.
 - ``snapshot``: what the next watch starts with; ``publish()`` replaces it.
 - ``folders``: result bodies per folder ID, and None for the root. A cursor
@@ -137,7 +139,7 @@ class _Held:
 class _Connection:
     def __init__(self, writer, wire, token) -> None:
         self.writer, self.wire, self.token = writer, wire, token
-        self.player = self.volume = False
+        self.player = self.volume = self.tags = False
         self.last_id = 0
         self.watch: str | None = None
         self.old_watches: set[str] = set()
@@ -176,6 +178,8 @@ class FakeEngine:
         self.echo = b"1"
         self.volume: int | None = None
         self.volume_echoes = 1
+        self.tags_known = False
+        self.tags: dict | None = None
         self.retry_after = 1
         self.acknowledge_seconds = 10
         self.message_limit = 32
@@ -411,6 +415,8 @@ class FakeEngine:
         offered = [value for name, value in fields if name == b"cassist-local-player"] == [b"1"]
         volume = offered and self.volume is not None and [
             value for name, value in fields if name == b"cassist-player-volume"] == [b"1"]
+        tags = offered and self.tags_known and [
+            value for name, value in fields if name == b"cassist-player-tags"] == [b"1"]
         self.upgrades += 1
         self._changed.set()
         if self.upgrade == "hang":
@@ -431,10 +437,12 @@ class FakeEngine:
         connection = _Connection(writer, wire, token)
         connection.player = offered and self.upgrade == "accept"
         echoes = {"no_echo": 0, "double_echo": 2}.get(self.upgrade, 1) if offered else 0
+        connection.tags = tags
         connection.volume = volume and self.volume_echoes == 1
         writer.write(wire.send(events.AcceptConnection(subprotocol="cassist.app.v1", extra_headers=[
             *[(b"Cassist-Local-Player", self.echo)] * echoes,
             *[(b"Cassist-Player-Volume", b"1")] * (self.volume_echoes if volume else 0),
+            *[(b"Cassist-Player-Tags", b"1")] * tags,
         ])))
         self._open.append(connection)
         self._changed.set()
@@ -563,7 +571,10 @@ class FakeEngine:
         return self.snapshot | {"controlAllowed": self.right == "control"}
 
     def _shown_to(self, connection: _Connection) -> dict:
-        return self._seen() | ({"volume": self.volume} if connection.volume else {})
+        extras = {"volume": self.volume} if connection.volume else {}
+        if connection.tags:
+            extras["tags"] = self.tags if self.snapshot["track"] else None
+        return self._seen() | extras
 
     async def _command(self, connection: _Connection, number: int, body: dict) -> None:
         self.commands.append(body)

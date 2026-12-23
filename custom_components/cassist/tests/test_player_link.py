@@ -190,6 +190,19 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
         self.engine.volume_echoes, self.engine.upgrade = 1, "no_echo"
         await self.refused(NotNegotiated)
 
+    async def test_tags_and_volume_do_not_need_each_other(self):
+        names = {"title": "Synthetic title", "artist": None, "album": "Synthetic album"}
+        for tags, volume in ((True, None), (True, 40), (False, 40), (False, None)):
+            with self.subTest(tags=tags, volume=volume):
+                self.engine.tags_known, self.engine.tags, self.engine.volume = tags, names, volume
+                self.engine.snapshot = self.snapshot()
+                link = await self.link()
+                self.assertEqual((link.tags, link.volume), (tags, volume is not None))
+                shown = await link.watch()
+                self.assertEqual(shown.tags and shown.tags.album, "Synthetic album" if tags else None)
+                self.assertEqual(shown.volume, volume)
+                await link.close()
+
     async def test_refusals(self):
         self.engine.upgrade = "401"
         await self.refused(client.ReauthenticationRequired)

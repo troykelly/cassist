@@ -29,6 +29,15 @@ class Track:
 
 
 @dataclass(frozen=True, slots=True)
+class Tags:
+    """What the file says about itself."""
+
+    title: str | None = field(repr=False)
+    artist: str | None = field(repr=False)
+    album: str | None = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class Queue:
     position: int
     length: int
@@ -52,6 +61,7 @@ class Snapshot:
     error: str | None
     received: float  # loop.time() when the message arrived
     volume: int | None = None  # 0 to 100; None if the player has no volume for us
+    tags: Tags | None = None
 
 
 @dataclass(frozen=True, slots=True)
