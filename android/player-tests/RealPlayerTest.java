@@ -315,7 +315,7 @@ public final class RealPlayerTest {
         long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(LIMIT_SECONDS);
         for (;;) {
             try {
-                return get(() -> player.opener(credential.origin, credential.pin, credential.bearer).open(watcher));
+                return get(() -> player.opener(credential.origin, credential.pin, credential.bearer).open(watcher).link());
             } catch (Player.NotConnected refused) {
                 check(refused.refusal == Player.Refusal.UNAVAILABLE, "the refusal is " + refused.refusal);
                 check(System.nanoTime() < end, "the player stays unavailable");
@@ -326,7 +326,7 @@ public final class RealPlayerTest {
 
     private static void noLink(Player.Opener opener, Watcher watcher, Player.Refusal expected) throws Exception {
         try {
-            get(() -> opener.open(watcher));
+            get(() -> opener.open(watcher).link());
         } catch (Player.NotConnected refused) {
             check(refused.refusal == expected, "the refusal is " + refused.refusal);
             check(!watcher.isLost(), "a connection that never was got lost");
@@ -437,7 +437,11 @@ public final class RealPlayerTest {
 
         @Override public synchronized void snapshot(Player.Snapshot snapshot) { called(); latest = snapshot; }
         @Override public synchronized void watchEnded(String code) { called(); problem = "the watch ended with " + code; }
-        @Override public synchronized void lost() { called(); losses++; }
+        @Override public synchronized void lost(boolean malformed) {
+            called();
+            losses++;
+            if (malformed) problem = "a message of the player was refused as malformed";
+        }
 
         private void called() {
             if (Thread.currentThread() != Lane.thread) problem = "a call came on another thread";
@@ -564,7 +568,7 @@ public final class RealPlayerTest {
 
         Player.Opener opener(java.net.URI origin, String pin, String bearer) {
             return new PlayerLink.Opener(LocalOrigin.parse(origin), pin, bearer, this::binding, Lane.EXECUTOR,
-                    RealPlayerTest::watchSilence);
+                    RealPlayerTest::watchSilence, System::nanoTime);
         }
 
         private ProcessBuilder command(List<String> words) {
