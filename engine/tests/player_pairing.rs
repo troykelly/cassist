@@ -36,7 +36,8 @@ If they are already right, the clock was ahead before. Then:
    In it, rename the folder \"pairings\" to an unused name, such as
    \"pairings-old\".
 3. Start the player, and pair every device again.
-   With the installer's service: systemctl --user start cassist-player
+   Use the option --state again: only then does the player close the folder. The
+   installer's service does not do that yet.
 ";
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -532,7 +533,8 @@ Usually, only a part of that folder was restored or replaced.
    \"pairings\" in it to an unused name, such as \"pairings-old\". Every device
    must then be paired again.
 3. Start the player.
-   With the installer's service: systemctl --user start cassist-player
+   Use the option --state again: only then does the player close the folder. The
+   installer's service does not do that yet.
    After a restore, check the list of pairings: devices that you removed since
    that backup may be paired again.
 ",
@@ -564,7 +566,8 @@ again:
    In it, rename the folder \"pairings\" to an unused name, such as
    \"pairings-old\". Change nothing else there.
 3. Start the player.
-   With the installer's service: systemctl --user start cassist-player
+   Use the option --state again: only then does the player close the folder. The
+   installer's service does not do that yet.
 ",
         ),
         (

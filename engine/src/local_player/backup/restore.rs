@@ -78,7 +78,7 @@ fn restore(args: impl Iterator<Item = OsString>) -> Result<String, String> {
     let listed = match &archive.content.pairings {
         Some(stored) if with_pairings => {
             let found = pairings_of(stored, &archive.content.key);
-            let (listed, latest) = found.map_err(|error| refused(error.category()))?;
+            let (listed, latest) = found.map_err(|_| refused("backup_file_damaged"))?;
             // The next start would refuse such pairings.
             if latest > now.saturating_add(YEAR) {
                 return Err(refused("pairing_stored_clock_ahead"));
@@ -254,6 +254,17 @@ There are pairings in this folder, and they would stay, also that of a lost
 device. To keep them, choose --with-pairings. To drop them, run chmod 700
 FOLDER, and rename its folder \"pairings\" to an unused name. Then run this again."
         }
+        "pairing_store_damaged"
+        | "pairing_store_too_large"
+        | "pairing_store_invalid_identity"
+        | "pairing_store_unsupported_version"
+        | "pairing_store_unsafe_file"
+        | "pairing_store_other_identity" => {
+            "\
+The pairings in this folder cannot be used: they are damaged, or belong to
+another key or version. They are not overwritten. Restore into a new folder
+instead: mkdir -m 700 FOLDER"
+        }
         "restore_other_begun" => {
             "\
 Another backup was not restored completely into this folder, or with the other
@@ -359,6 +370,7 @@ mod tests {
             "identity_unsafe_directory",
             "identity_no_space",
             "pairing_store_other_identity",
+            "pairing_store_damaged",
             "something_new",
         ] {
             let text = refused(error);

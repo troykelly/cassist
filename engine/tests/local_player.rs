@@ -1047,7 +1047,10 @@ fn answers_the_owner_while_music_plays() {
         "address": address,
         "lastBackup": {"time": null, "pairingsChanged": false},
     });
-    assert_eq!(fixture.status()["lan"], expected);
+    // The look at the disk is left out if that takes too long.
+    fixture.wait("the whole report", |fixture| {
+        fixture.status()["lan"] == expected
+    });
 
     let mut codes = Vec::new();
     for (options, control) in [
@@ -1470,7 +1473,7 @@ fn a_backup_that_is_refused_leaves_no_file() {
     let file = fixture.path("player.backup");
     let (made, stdout, stderr) = fixture.client(&["backup", file.to_str().unwrap()]);
     assert!(!made && stdout.is_empty());
-    assert!(stderr.starts_with("Network control of this player is off."));
+    assert!(stderr.starts_with("Network control of this player is off,"));
     assert!(stderr.ends_with("No backup was made.\n"));
     assert!(!file.exists());
     // The name comes from the client, so the player checks it.

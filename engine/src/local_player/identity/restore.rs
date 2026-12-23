@@ -270,10 +270,15 @@ impl Restore<'_> {
             }
             // They would stay, so this choice would not do what it says.
             let stored = pairings.as_ref().map(|folder| read_pairings(folder, owner));
-            let has_stored = stored.transpose()?.flatten().is_some();
-            if !self.with_pairings && has_stored {
+            let stored = stored.transpose()?.flatten();
+            if !self.with_pairings && stored.is_some() {
                 return Err(Error::PairingsPresent);
             }
+            // Or the next start would fail, although this says that all is done.
+            if let Some(stored) = &stored {
+                pairings_of(stored, self.key)?;
+            }
+            let has_stored = stored.is_some();
             return Ok(Found {
                 is_finished: true,
                 is_marked: mark.is_some(),

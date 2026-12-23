@@ -409,7 +409,9 @@ fn a_paired_device_connects_again_after_a_restore() {
         fixture.status()["lan"]["state"] == "running"
     });
     let none = json!({"time": null, "pairingsChanged": false});
-    assert_eq!(fixture.status()["lan"]["lastBackup"], none);
+    fixture.wait("a look at the last backup", |fixture| {
+        fixture.status()["lan"]["lastBackup"] == none
+    });
     let pair = |fixture: &Fixture| {
         let engine = Engine::from_code(&code(fixture, &address, &["pair"]));
         let (status, receipt) = engine.pair();
@@ -426,10 +428,16 @@ fn a_paired_device_connects_again_after_a_restore() {
     let file = file.to_str().unwrap();
     let (made, _, stderr) = fixture.client(&["backup", file]);
     assert!(made, "{stderr}");
-    let last = || fixture.status()["lan"]["lastBackup"]["pairingsChanged"].clone();
-    assert_eq!(last(), false);
+    // Left out if the disk is slow at that moment.
+    let until = |changed: bool| {
+        fixture.wait("the last backup", |fixture| {
+            let last = &fixture.status()["lan"]["lastBackup"];
+            last["time"].is_u64() && last["pairingsChanged"] == changed
+        });
+    };
+    until(false);
     assert!(fixture.client(&["unpair", "3"]).0);
-    assert_eq!(last(), true);
+    until(true);
     fixture.signal_server(Signal::SIGTERM);
 
     let state = fixture.path("state");

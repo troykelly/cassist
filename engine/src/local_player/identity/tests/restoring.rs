@@ -332,6 +332,34 @@ fn a_mark_that_is_left_beside_the_key_changes_nothing_else() {
     assert!(!state.path("pairings/restore.mark").exists());
 }
 
+/// A restore does not say that all is done if the next start would fail.
+#[test]
+fn damaged_pairings_are_named_with_and_without_the_key() {
+    let backup = Backup::new();
+    let state = Synthetic::new();
+    backup.run(&state, true).unwrap();
+    state.mode("", 0o700);
+    fs::write(state.path("pairings/controllers.json"), "damaged").unwrap();
+    let damaged = Err(Error::Pairings("pairing_store_damaged"));
+    assert_eq!(backup.run(&state, true), damaged);
+    assert_eq!(mode(&state), 0o400);
+    state.mode("", 0o700);
+    fs::remove_file(state.path("identity/key.der")).unwrap();
+    assert_eq!(backup.run(&state, true), damaged);
+    // The way out that the text names.
+    let new = Synthetic::new();
+    assert_eq!(backup.run(&new, true), Ok(Restored::FromBackup));
+}
+
+/// Only the note of a backup is left of the old folder.
+#[test]
+fn a_folder_with_only_the_note_takes_a_restore() {
+    let state = Synthetic::new();
+    state.open().unwrap().note_backup(1, None).unwrap();
+    assert_eq!(Backup::new().run(&state, true), Ok(Restored::FromBackup));
+    assert!(start(&state).is_ok());
+}
+
 /// The note of a backup shows that there was a key.
 #[test]
 fn a_noted_backup_keeps_a_new_key_away() {

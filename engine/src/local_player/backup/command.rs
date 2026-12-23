@@ -148,6 +148,7 @@ copy it, do this. FILE is the name above.
    Do that with the copy too. A USB stick often cannot do it: then keep the
    whole stick like a password.
 5. Start the player.
+   With the installer's service: systemctl --user start cassist-player
 To put it back one day, stop the player itself, and start with:
 cassist-engine player restore FILE
 ",
