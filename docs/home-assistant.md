@@ -174,16 +174,20 @@ release's own name.
 1. In HACS, open the three-dot menu and select **Custom repositories**.
 2. Under **Add custom repository URL**, enter `https://github.com/troykelly/cassist`. Under
    **Type**, choose **Integration**. Then add it.
-3. Open Cassist in HACS, select **Download**, and restart Home Assistant.
-4. [Pair your player](#pair-your-player).
+3. Open Cassist in HACS and select **Download**. **Is there only a preview so far,** with
+   `-preview` in its name on the
+   [releases page](https://github.com/troykelly/cassist/releases)? Then first open
+   **Need a different version?** in the download window, select **Show beta versions**, and
+   choose it. Without that, HACS reports an error.
+4. Restart Home Assistant.
+5. [Pair your player](#pair-your-player).
 
 HACS offers new releases as updates. **Update the player first,** then accept the update, and
 restart Home Assistant. Your pairing stays.
 
-HACS does not offer previews by default. To choose one, open **Need a different version?**
-in the download window. If the preview is not in the list, select **Show beta versions**.
-**If you use a preview, look at the version before you accept an update from HACS:** it can
-offer an older release as an update.
+HACS does not offer previews by default: choose each one as in step 3. **If you use a
+preview, look at the version before you accept an update from HACS:** it can offer an older
+release as an update.
 
 #### By hand
 
@@ -195,7 +199,8 @@ offer an older release as an update.
    files that the new version no longer has would stay.
 3. Make a new, empty folder `custom_components/cassist` and unpack the ZIP into it. The
    file `manifest.json` must then be directly in that folder.
-4. Restart Home Assistant. An update keeps your pairing.
+4. Restart Home Assistant. An update keeps your pairing. The first time,
+   [pair your player](#pair-your-player).
 
 There are no automatic updates if you install by hand.
 
@@ -236,19 +241,22 @@ and a published one is never changed.
 
 Otherwise you can go back, unless this was your first version:
 
-- **Go back with both,** so that player and integration have the same version again. The
-  installer takes the player back by exactly one version, so choose that version for the
-  integration too.
+- **Go back with both,** so that player and integration have the same version again. First run
+  `./install status` in the folder of the newest release that you installed. The line
+  "Rollback version" says which version the player would go back to. Choose the same one for
+  the integration. If that line names the version that you have now, you changed a setting
+  since the update, and going back would only bring back that setting. Then
+  [ask](https://github.com/troykelly/cassist/issues) before you go on.
 - **The integration:** put the older version back, with HACS or by hand as above, and restart
-  Home Assistant. Your pairing normally still works. If Cassist then says that it could not
+  Home Assistant. HACS shows a general warning there. Your pairing normally still works. If Cassist then says that it could not
   read its pairings, the older version does not know the newer file. Install the newer
   version again: Cassist has kept the file. From the second release on, the release notes say
   whether going back keeps the pairing.
 - **The whole of Home Assistant:** restore your backup. If you have paired again since then,
   the backup brings back the older pairing. It works until it ends, or until you remove it on
   the player. After that, Home Assistant asks you to pair again.
-- **The player:** run `./install rollback` once, in the folder of the release that you
-  installed. See the [installer's guide](private-install.md).
+- **The player:** run `./install rollback` once, in the same folder. A second time would undo
+  it. See the [installer's guide](private-install.md).
 
 ### A trial of one commit
 
