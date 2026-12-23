@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Build the app, run lint and the JVM tests, and look at the finished APK.
+# Needs JDK 17 or later and ANDROID_HOME with platform 36 and build-tools 36.0.0.
+# On ARM Linux, CASSIST_AAPT2 names a program that starts the x86-64 aapt2.
+set -euo pipefail
+cd "$(dirname "$0")"
+sdk=${ANDROID_HOME:?Set ANDROID_HOME to an Android SDK}
+aapt2=${CASSIST_AAPT2:-"$sdk/build-tools/36.0.0/aapt2"}
+# Gradle's own published value for the 9.9.4 wrapper.
+printf '%s  %s\n' 621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8 \
+    gradle/wrapper/gradle-wrapper.jar | sha256sum -c -
+
+arguments=(--no-daemon --console=plain --dependency-verification=strict)
+if [[ -n ${CASSIST_AAPT2:-} ]]; then arguments+=("-Pandroid.aapt2FromMavenOverride=$CASSIST_AAPT2"); fi
+./gradlew "${arguments[@]}" :app:lintDebug :app:testDebugUnitTest :app:assembleDebug
+
+# A library could add a permission or a component without a change in our manifest.
+apk=app/build/outputs/apk/debug/app-debug.apk
+permissions=$("$aapt2" dump permissions "$apk")
+if grep -q permission: <<< "$permissions"; then
+    printf 'Unexpected permission:\n%s\n' "$permissions" >&2
+    exit 1
+fi
+components=$("$aapt2" dump xmltree --file AndroidManifest.xml "$apk" |
+    grep -cE '^ *E: (activity|activity-alias|service|receiver|provider) ')
+if [[ $components != 1 ]]; then
+    echo "Expected one component in the app, found $components" >&2
+    exit 1
+fi
+printf 'CASSIST_ANDROID_APP_OK\n'

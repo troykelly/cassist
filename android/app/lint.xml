@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<lint>
+    <!-- The player's certificate is not from a public authority. This class accepts only
+         the key that came with the pairing code, and checks the name and the dates.
+         android/check-watch tests it. The code must also compile without Android, so
+         it cannot carry an annotation. -->
+    <issue id="CustomX509TrustManager">
+        <ignore path="src/main/java/app/cassist/android/WatchSocket.java" />
+    </issue>
+</lint>

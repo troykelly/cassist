@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Cassist</string>
+    <string name="local_only">LAN ONLY</string>
+    <string name="connection_title">Connection</string>
+    <string name="connection_text">Use Cassist with a music player on your local network. No account needed.</string>
+    <string name="not_ready_title">Not ready yet</string>
+    <string name="not_ready_text">This test version cannot connect to a player.</string>
+    <string name="connection_footer">Local setup does not need internet.</string>
+</resources>

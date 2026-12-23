@@ -185,8 +185,29 @@ container (`--device /dev/kvm` and group access). Start `emulator -avd cassist
 -no-window -no-audio` and check `adb devices`. Do not nest virtualisation under
 emulation. On Apple Silicon use a host Android Studio ARM64 AVD or real device;
 run instrumented tests from that host. Prefer real devices for discovery and
-Cast. Generate the Gradle wrapper with the first Android project, then use
-`./gradlew lint test connectedCheck` with the appropriate SDK and device.
+Cast.
+
+`android/check-app` builds the app, runs lint and the JVM tests, and checks that the
+finished APK has no permission or component that nobody asked for. It needs JDK 17 or
+later and `ANDROID_HOME` with platform 36 and build-tools 36.0.0. The Gradle wrapper and
+every file that Gradle downloads must match a recorded SHA-256. The
+[Android app job](../.github/workflows/android-app.yml) runs the same script. On ARM Linux
+only `aapt2` needs x86-64: set `CASSIST_AAPT2` to an absolute path of a program that starts it,
+such as `ld-linux-x86-64.so.2 --library-path /usr/x86_64-linux-gnu/lib aapt2`.
+
+After a deliberate change of a version, record the new checksums and review them. Add
+`aapt2` for each system by hand if `CASSIST_AAPT2` is set:
+
+```sh
+cd android
+./gradlew --write-verification-metadata sha256 :app:lintDebug :app:testDebugUnitTest :app:assembleDebug
+```
+
+The app has its sources in two places. `android/app/src/main/java` holds plain Java that
+compiles without Android. The packaging probe below accepts only the files that it knows
+there. `android/app/src/player` holds the manifest, the resources and all new code.
+The app is not usable yet: it cannot connect to a player. Its name in the repository,
+`example.synthetic.cassist`, is made up.
 
 The separate [diagnostic APK check](../android/native-build/README.md) is an
 packaging probe on a preprovisioned x86-64 runner. It is not an app build, a
