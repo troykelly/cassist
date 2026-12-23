@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0
+use super::{Format, Input, Output, Reason};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// Makes inputs of one kind.
+pub trait InputKind: Send + Sync {
+    /// Begins to connect and returns at once, with `Starting`. Fails only for what is known
+    /// without asking anybody, such as wrong settings. The settings are of this kind alone;
+    /// they can hold secrets, so never log them.
+    fn open(&self, settings: &Value) -> Result<Box<dyn Input>, Reason>;
+}
+
+/// Makes outputs of one kind.
+pub trait OutputKind: Send + Sync {
+    /// The same. `format` is what the programme has. An output that needs another one
+    /// says so in its own `format`, and gets that if the core can convert it.
+    fn open(&self, settings: &Value, format: Format) -> Result<Box<dyn Output>, Reason>;
+}
+
+const UNKNOWN: Reason = Reason::new("kind_unknown");
+
+/// All kinds that this engine has, each under its own word.
+#[derive(Default)]
+pub struct Registry {
+    inputs: BTreeMap<&'static str, Box<dyn InputKind>>,
+    outputs: BTreeMap<&'static str, Box<dyn OutputKind>>,
+}
+
+impl Registry {
+    /// With every kind of `kinds/`.
+    pub fn new() -> Self {
+        let mut registry = Self::default();
+        super::kinds::register(&mut registry);
+        registry
+    }
+
+    /// Panics if the word is taken: two kinds are never one.
+    pub fn add_input(&mut self, kind: Reason, maker: impl InputKind + 'static) {
+        let before = self.inputs.insert(kind.word(), Box::new(maker));
+        assert!(before.is_none(), "two inputs of one kind");
+    }
+
+    pub fn add_output(&mut self, kind: Reason, maker: impl OutputKind + 'static) {
+        let before = self.outputs.insert(kind.word(), Box::new(maker));
+        assert!(before.is_none(), "two outputs of one kind");
+    }
+
+    pub fn inputs(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.inputs.keys().copied()
+    }
+
+    pub fn outputs(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.outputs.keys().copied()
+    }
+
+    pub fn open_input(&self, kind: &str, settings: &Value) -> Result<Box<dyn Input>, Reason> {
+        self.inputs.get(kind).ok_or(UNKNOWN)?.open(settings)
+    }
+
+    pub fn open_output(
+        &self,
+        kind: &str,
+        settings: &Value,
+        format: Format,
+    ) -> Result<Box<dyn Output>, Reason> {
+        self.outputs
+            .get(kind)
+            .ok_or(UNKNOWN)?
+            .open(settings, format)
+    }
+}
