@@ -8,6 +8,7 @@ player first. The guide is docs/private-install.md.
 
 import argparse
 from contextlib import contextmanager
+from datetime import date
 import errno
 import fcntl
 import hashlib
@@ -53,8 +54,9 @@ UNREACHABLE = {**dict.fromkeys(('127.0.0.0/8', '::1/128'), 'only this machine it
                '169.254.0.0/16': 'a machine gives itself such an address, and it can change at any time'}
 LAN_FOLDERS = {'identity', 'pairings'}  # What the player makes in its state folder.
 COMMIT = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})\Z')
-# As in docs/releases.md: a stable version, or a preview of one.
-VERSION = re.compile(r'20\d\d\.(?:[1-9]|1[0-2])\.(?:[1-9]|[12]\d|3[01])\.[1-9]\d{0,5}(?:-preview\.[1-9]\d{0,5})?\Z')
+# As release/versions.py reads and writes them: YYYY.MM.DD.N, or a preview of that. This
+# file is alone in a release, so it cannot use that module; a test compares the two.
+VERSION = re.compile(r'(\d{4})\.(\d\d)\.(\d\d)\.([1-9]\d{0,19})(?:-preview\.([1-9]\d{0,19}))?', re.ASCII)
 RELEASE_FILE = 'release.json'  # Beside this tool in a release folder, and never in a checkout.
 RELEASE_KEYS = {'schema', 'version', 'commit', 'target', 'sha256', 'network_control', 'installer_sha256'}
 REPOSITORY = 'https://github.com/troykelly/cassist'
@@ -646,8 +648,20 @@ def valid_entry(entry):
             quote(value)  # Nothing else is ever installed.
     except ValueError:
         return False
-    return (bool(COMMIT.match(entry['commit'])) and (entry['version'] == '' or bool(VERSION.match(entry['version'])))
+    return (bool(COMMIT.match(entry['commit'])) and (entry['version'] == '' or valid_version(entry['version']))
             and entry['sound'] in SOUND and lan_fits(entry))
+
+
+def valid_version(text):
+    """Whether this is a release's version, with a day that exists."""
+    match = VERSION.fullmatch(text) if isinstance(text, str) else None
+    if not match:
+        return False
+    try:
+        date(*map(int, match.groups()[:3]))
+    except ValueError:
+        return False
+    return all(int(count) < 1 << 64 for count in match.groups()[3:] if count)
 
 
 def stored_name(entry):
@@ -1075,7 +1089,7 @@ class Installer:
                 raise Refused('This release was made for a newer installer. Use the one in its own folder.')
             good = (good and found['schema'] == 1 and set(found) == RELEASE_KEYS
                     and all(isinstance(found[name], str) for name in RELEASE_KEYS - {'schema', 'network_control'})
-                    and type(found['network_control']) is bool and VERSION.match(found['version'])
+                    and type(found['network_control']) is bool and valid_version(found['version'])
                     and re.fullmatch(r'[0-9a-f]{64}', found['commit'])
                     and all(re.fullmatch(r'[0-9a-f]{64}', found[name]) for name in ('sha256', 'installer_sha256')))
         except (OSError, ValueError):
@@ -2065,7 +2079,7 @@ class Installer:
     def stored(self):
         try:
             return [path for path in self.versions.iterdir()
-                    if (COMMIT.match(path.name) or VERSION.match(path.name[:-65]) and path.name[-65] == '-'
+                    if (COMMIT.match(path.name) or valid_version(path.name[:-65]) and path.name[-65] == '-'
                         and COMMIT.match(path.name[-64:])) and path.is_dir() and not path.is_symlink()]
         except FileNotFoundError:
             return []
@@ -3566,6 +3580,17 @@ class Installer:
             os.close(fd)
         return False
 
+    def check(self):
+        """Whether the release folder is complete and fits this computer. Installs nothing."""
+        if not self.from_release:
+            raise Refused(f'There is no {RELEASE_FILE} beside this tool, so this is not a release folder.')
+        self.commit = self.head()
+        problems = self.release_problems()
+        if problems:
+            raise Refused(*problems)
+        self.say(f'Release {self.version} is complete and fits this computer. Commit {self.commit}. This finds a '
+                 'damaged download, not a forged one. Nothing was installed.')
+
     def status(self):
         """Read-only. True only when the installed player is healthy."""
         state = self.load()
@@ -3871,6 +3896,7 @@ def parser():
                          help='accept a device that plays through PulseAudio or PipeWire, and its risk: see the docs')
     commands.add_parser('upgrade', help='move to this version, keeping the settings')
     commands.add_parser('rollback', help='go back to the version before')
+    commands.add_parser('check', help='test the files of this release folder, without installing')
     commands.add_parser('status', help='show what is installed and whether it is healthy')
     remove = commands.add_parser('uninstall', help='remove everything this tool created')
     remove.add_argument('--delete-pairings', action='store_true',

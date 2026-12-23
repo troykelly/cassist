@@ -25,9 +25,10 @@ There are two ways:
    cd cassist-engine-VERSION-linux-arm64
    ```
 
-   The first command must say `OK`. That finds a damaged download, **not a forged one**.
-   To check that it was built by this project, use GitHub's own tool on the archive:
-   `gh attestation verify FILE --repo troykelly/cassist`.
+   The first command must say `OK`. In the new folder, `./install check` tests all files
+   once more and whether they fit this computer. It installs nothing. Both find a damaged
+   download, **not a forged one**. How to check that this project built it will be here
+   with the first release.
 3. Install, with your music folder and sound card from `aplay -l`:
 
    ```sh

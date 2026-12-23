@@ -4354,20 +4354,21 @@ class PrivateInstallTest(unittest.TestCase):
                 ({'commit': 'C' * 64}, damaged),
                 ({'schema': 0}, damaged), ({'schema': True}, damaged), ({'schema': 2}, 'made for a newer installer'),
                 *(({'version': version}, damaged) for version in (
-                    '2026.12.24', '2026.13.1.1', '2026.12.32.1', '2026.12.24.0', '2026.12.24.1-preview.0',
+                    '2026.12.24', '2026.13.01.1', '2026.02.30.1', '2026.1.9.1', '2026.12.24.0',
+                    '2026.12.24.1-preview.0',
                     '2026.12.24.1/../x', '2026.12.24.1\n', '')))):
             folder = (self.odd_release(change, number) if 'version' in change else
-                      self.release_folder(f'2026.1.1.{number + 1}', **change))
+                      self.release_folder(f'2026.01.01.{number + 1}', **change))
             with self.subTest(change):
                 self.refuse(re.escape(text), lambda: self.install(self.from_release(folder)))
-        folder = self.release_folder('2026.2.1.1')
+        folder = self.release_folder('2026.02.01.1')
         for harm in (lambda: (folder / 'cassist-engine').write_text('x'), (folder / 'cassist-engine').unlink,
                      lambda: (folder / 'cassist-engine').symlink_to(self.stubs / 'aplay')):
             harm()
             self.refuse('cassist-engine in this folder is missing, or is not', lambda: self.install(
                 self.from_release(folder)))
         # A link is refused even if it leads to the right bytes: the archive has none.
-        linked = self.release_folder('2026.2.1.2')
+        linked = self.release_folder('2026.02.01.2')
         for name in ('cassist-engine', 'install'):
             (linked / name).rename(linked / f'{name}-moved')
             (linked / name).symlink_to(f'{name}-moved')
@@ -4380,7 +4381,7 @@ class PrivateInstallTest(unittest.TestCase):
         self.refuse(damaged, lambda: self.install(self.from_release(folder)))
 
     def odd_release(self, change, number):
-        folder = self.release_folder(f'2026.1.1.{number + 1}')
+        folder = self.release_folder(f'2026.01.01.{number + 1}')
         path = folder / 'release.json'
         path.write_text(json.dumps({**json.loads(path.read_text()), **change}))
         return folder
@@ -4405,6 +4406,57 @@ class PrivateInstallTest(unittest.TestCase):
             self.assertEqual(tool.status.called, not refused)
         # An older one must get as far as saying so.
         ast.parse(Path(private_install.__file__).read_text(), feature_version=(3, 8))
+
+    def test_versions_are_those_of_the_release_tools(self):
+        with unittest.mock.patch.object(sys, 'path', [str(Path(private_install.__file__).parents[2]), *sys.path]):
+            from release.versions import Version
+        largest = (1 << 64) - 1
+        for parts in ((2026, 1, 9, 1), (2026, 10, 9, 1), (2026, 1, 1, 10), (2026, 9, 30, 12, 3), (2028, 2, 29, 1),
+                      (2026, 12, 24, 1, 1), (2026, 12, 24, 100, 25), (2026, 12, 31, largest, largest)):
+            text = str(Version(*parts))
+            with self.subTest(text):
+                self.assertTrue(private_install.valid_version(text))
+                name = private_install.stored_name({'version': text, 'commit': 'c' * 64})
+                (self.root / 'versions' / name).mkdir(parents=True)
+                self.assertEqual([path.name for path in self.installer().stored()], [name])
+                shutil.rmtree(self.root)
+        self.assertEqual(str(Version(2026, 1, 9, 1)), '2026.01.09.1')
+        for text in ('2026.1.9.1', '2026.01.9.1', '2026.13.01.1', '2026.02.29.1', '2026.00.01.1', '2026.01.09.0',
+                     '2026.01.09.01', '2026.01.09.1-preview.0', '2026.01.09.1-preview.01', '2026.01.09.1-rc.1',
+                     f'2026.01.09.{largest + 1}', '2026.01.09', '2026.01.09.1\n', ' 2026.01.09.1', '2026.01.09.1/x', '',
+                     '0000.01.01.1', '\u0662\u0660\u0662\u0666.01.09.1'):
+            with self.subTest(text):
+                self.assertFalse(private_install.valid_version(text))
+                with self.assertRaises(ValueError):
+                    Version.parse(text)
+        self.install(self.from_release(self.release_folder('2026.01.09.1')))
+        self.assertIn('Active version: 2026.01.09.1, commit', '\n'.join(self.healthy_output()))
+
+    def test_a_release_folder_can_be_checked_without_installing(self):
+        folder = self.release_folder('2026.01.09.1')
+
+        def check():
+            return subprocess.run(
+                [sys.executable, str(folder / 'install'), 'check'], capture_output=True, text=True, timeout=LIMIT,
+                env={**self.env, 'PATH': os.environ['PATH']})
+        about = json.loads((folder / 'release.json').read_text())
+        native = private_install.TARGETS.get(os.uname().machine, 'none')
+        (folder / 'release.json').write_text(json.dumps({**about, 'target': native}))
+        before = self.tree()
+        said = check()
+        self.assertEqual((said.returncode, said.stderr), (0, ''))
+        self.assertIn('Release 2026.01.09.1 is complete and fits this computer.', said.stdout)
+        for change, text in (({'target': 'x'}, 'other archive'), ({'installer_sha256': None}, 'incomplete'),
+                             ({'sha256': '0' * 64}, 'cassist-engine in this folder'),
+                             ({'installer_sha256': '0' * 64}, 'install in this folder'),
+                             ({'version': '2026.1.9.1'}, 'incomplete')):
+            (folder / 'release.json').write_text(json.dumps({**about, 'target': native, **change}))
+            said = check()
+            with self.subTest(change):
+                self.assertEqual((said.returncode, said.stdout), (2, ''))
+                self.assertIn(text, said.stderr)
+        self.assertEqual(self.tree(), before)  # Nothing was installed or left behind.
+        self.refuse('this is not a release folder', lambda: self.installer().check())
 
     def test_the_tool_finds_its_own_release(self):
         folder = self.release_folder()
