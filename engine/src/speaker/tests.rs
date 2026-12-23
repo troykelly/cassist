@@ -332,6 +332,25 @@ fn speakers_with_cards_of_different_speed_stay_together() {
 }
 
 #[test]
+fn at_the_exact_time_each_sample_is_the_one_of_the_file() {
+    let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let mut speaker = Imitation::new(&responder, 0, 0, 0.0);
+    speaker.ask(&responder, 0);
+    for bytes in packets(100) {
+        speaker.insert(&bytes);
+    }
+    let mut block = [0; BLOCK_BYTES];
+    // The eleventh packet begins with frame 2,400, whose value is one more.
+    let heard = (LEAD_NS + 50 * MS) as i64;
+    speaker.stream.fill(Some(heard), 0, &mut block);
+    // After the fade at the start.
+    for (index, frame) in block.as_chunks::<4>().0.iter().enumerate().skip(70) {
+        let [a, b] = (2_401 + index as i16).to_le_bytes();
+        assert_eq!(*frame, [a, b, a, b], "{index}");
+    }
+}
+
+#[test]
 fn a_lost_packet_is_a_gap_and_moves_nothing() {
     let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
     let mut speaker = Imitation::new(&responder, 7 * MS as i64, 0, 0.0);

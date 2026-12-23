@@ -100,8 +100,9 @@ does not apply here.
 - If the sound is more than 5 ms off, for example after the network was away, the speaker
   jumps to the right sample, which can be heard.
 - The samples that reach the card are calculated between those of the file. They are not
-  the same bits. Tones up to 20 kHz keep their level within 0.01 dB. Very loud music can
-  reach the loudest possible value slightly more often than in the file.
+  the same bits. Tones up to 20 kHz keep their level within 0.01 dB. Very loud music can go
+  beyond the loudest possible value between two samples, and is cut off there. This is
+  calculated. Nobody has listened to it yet.
 - Some cards tell their position only in steps, for example once in 30 ms, or estimate it,
   as USB cards do. The sound can then be off by a few milliseconds.
 - If the address of the player changes, start the speaker again with the new one. If only
