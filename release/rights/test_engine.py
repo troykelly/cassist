@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from release.rights.engine import (Invalid, RING, RING_LINKS, RING_NOTICES, RING_SHA256, active_platform,
                                    archive_contents, canonical, corroborate_edges,
-                                   manifest_binding, parse_tree, require_exact_selections, selected_notices,
+                                   parse_tree, require_exact_selections, selected_notices,
                                    sha, write_outputs)
 from release.rights import engine
 
@@ -339,24 +339,6 @@ class ArchiveTests(unittest.TestCase):
 
 
 class OutputsTests(unittest.TestCase):
-    def test_manifest_pins_exact_artifacts_and_never_grants_release_rights(self):
-        target = "engine-linux-arm64"
-        sbom = canonical({"commit": "a" * 40, "target": "aarch64-unknown-linux-gnu", "release_target": target,
-                          "scope": "rust-library-and-foreground-source-closure"})
-        outputs = {"rust-sbom.json": sbom, "third-party-notices.txt": b"synthetic"}
-        manifest = {"schema": 1, "version": "2026.12.17.1", "channel": "stable", "environment": "production",
-                    "inventory_sha256": "0" * 64, "commit": "a" * 40, "targets": {target: {"artifacts": {
-            "rust-sbom": sha(sbom), "third-party-notices": sha(b"synthetic")}}}}
-        blob = canonical(manifest)
-        self.assertEqual(json.loads(manifest_binding(blob, sha(blob), outputs))["release_rights"], "blocked")
-        with self.assertRaisesRegex(Invalid, "manifest SHA-256"):
-            manifest_binding(blob, "0" * 64, outputs)
-        with self.assertRaisesRegex(Invalid, "artifact mismatch"):
-            manifest_binding(blob, sha(blob), dict(outputs, **{"third-party-notices.txt": b"changed"}))
-        other = canonical(dict(manifest, commit="b" * 40))
-        with self.assertRaisesRegex(Invalid, "commit mismatch"):
-            manifest_binding(other, sha(other), outputs)
-
     def test_atomic_directory_and_retry_without_replacement(self):
         with tempfile.TemporaryDirectory() as temp:
             target = Path(temp) / "report"

@@ -14,7 +14,7 @@ import tarfile
 import tempfile
 import tomllib
 
-from release.inventory.preflight import Invalid, decode, read_regular, require, schema, sha, validate_channel
+from release.inventory.preflight import Invalid, decode, read_regular, require, sha
 
 TARGETS = {
     "x86_64-unknown-linux-gnu": "engine-linux-amd64",
@@ -643,26 +643,6 @@ def committed_input(root, commit, name):
     return data
 
 
-def manifest_binding(manifest_bytes, expected_sha256, outputs):
-    """Check exact artifact bytes against independently pinned release inputs.
-
-    This is deliberately not a `rights: pass` record: source-only evidence
-    cannot establish rights for the inventory's standalone binary/archive.
-    """
-    require(sha(manifest_bytes) == expected_sha256, "release manifest SHA-256 mismatch")
-    manifest = decode(manifest_bytes, "release manifest")
-    schema(manifest, ("version", "channel", "environment", "commit", "inventory_sha256", "targets"), "manifest")
-    validate_channel(manifest["version"], manifest["channel"], manifest["environment"])
-    sbom = decode(outputs["rust-sbom.json"], "Rust SBOM")
-    require(manifest["commit"] == sbom["commit"], "release manifest commit mismatch")
-    require(sbom["target"] in TARGETS and TARGETS[sbom["target"]] == sbom["release_target"], "release target mismatch")
-    artifacts = manifest["targets"][sbom["release_target"]]["artifacts"]
-    digests = {"rust-sbom": sha(outputs["rust-sbom.json"]), "third-party-notices": sha(outputs["third-party-notices.txt"])}
-    require(all(artifacts.get(name) == digest for name, digest in digests.items()), "release evidence artifact mismatch")
-    return canonical({"schema": 1, "manifest_sha256": expected_sha256, "target": sbom["release_target"],
-                      "scope": sbom["scope"], "artifacts": digests, "release_rights": "blocked"})
-
-
 def write_outputs(destination, outputs):
     if destination.exists():
         require(destination.is_dir() and not destination.is_symlink() and
@@ -684,17 +664,11 @@ def main(argv=None):
     parser.add_argument("--commit", required=True)
     parser.add_argument("--target", required=True, choices=TARGETS)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--manifest", type=Path)
-    parser.add_argument("--manifest-sha256")
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parents[2]
     cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve()
     try:
-        require(bool(args.manifest) == bool(args.manifest_sha256), "manifest and pin must be given together")
         outputs = generate(root, args.commit, args.target, cargo_home)
-        if args.manifest:
-            outputs["manifest-binding.json"] = manifest_binding(read_regular(args.manifest, 1024 * 1024),
-                                                               args.manifest_sha256, outputs)
         outputs["SHA256SUMS"] = "".join(f"{sha(data)}  {name}\n" for name, data in sorted(outputs.items())).encode()
         write_outputs(args.output, outputs)
     except (Invalid, OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.CalledProcessError) as error:

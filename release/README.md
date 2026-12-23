@@ -30,8 +30,8 @@ The canonical string is at most 60 ASCII characters and fits the [OCI tag syntax
 The [release build](../.github/workflows/release-build.yml) makes `cassist-engine-<CalVer>-linux-arm64.tar` and `-linux-amd64.tar`, each on its own type of processor. It publishes nothing. Pull requests run it with a made-up version and keep no files. It passes on the SHA-256 of each file, taken right after packing, and fails if one is missing.
 
 1. **Build:** `release.engine_build` builds the engine in a pinned Debian 12 image with Rust, offline after one fetch. It refuses an engine that needs a C library newer than 2.36.
-2. **Pack:** `release.engine_archive` writes the archive, reads it back with separate code, and never replaces a file. The same input gives the same bytes. Two builds of the engine have not been compared. `network_control` in `release.json` is `false`, set by hand. It does not follow `player capabilities` yet.
-3. **Try:** `release.engine_trial` runs the packed engine on a clean Debian 12 without a sound card. It shows what `player capabilities` says, lists a library, and plays a FLAC file to the end with Debian's own `ffmpeg`, in two runs:
+2. **Pack:** `release.engine_archive` writes the archive, reads it back with separate code, and never replaces a file. The same input gives the same bytes. Two builds of the engine have not been compared. The [installer](../tools/private-install/private_install.py) goes in unchanged as `install`. `network_control` in `release.json` is `true` only if the engine, started for this, answers `player capabilities` with schema 2 and says yes to everything.
+3. **Try:** `release.engine_trial` runs the packed engine on a clean Debian 12 without a sound card. The engine must say the same about network control there as `release.json`. `./install check` must accept the unpacked folder, and refuse it with one changed byte in the engine. Then the trial lists a library and plays a FLAC file to the end with Debian's own `ffmpeg`, in two runs:
 
 | Run | Network control | Output | What it shows |
 | --- | --- | --- | --- |
