@@ -90,7 +90,8 @@ class RealEngine:
         self._writers = []
 
     async def __aenter__(self):
-        self.root = Path(tempfile.mkdtemp(prefix="cassist-player-"))
+        # Short, because the path of the player's socket has a limit.
+        self.root = Path(tempfile.mkdtemp(prefix="p-"))
         try:
             for name in ("run", "state"):
                 (self.root / name).mkdir(mode=0o700)
@@ -353,3 +354,22 @@ class SoundEngine(RealEngine):
     @staticmethod
     def seconds(pieces, pitch):
         return pieces.count(pitch) / 20
+
+    @classmethod
+    def faults(cls, pieces, lengths, silence):
+        """What is wrong with all that the card got; nothing if all is well.
+
+        ``lengths`` holds the seconds of each tone, least and most, in the order in
+        which they must come; ``silence`` is the most seconds without a tone.
+        """
+        # A tone that comes back after another one is in the list twice.
+        order = [pitch for pitch, _ in itertools.groupby(piece for piece in pieces if piece)]
+        found = [] if order == list(lengths) else [f"order {order}"]
+        for pitch, (least, most) in lengths.items():
+            if not least <= (got := cls.seconds(pieces, pitch)) <= most:
+                found.append(f"{got} s of {pitch} Hz, not {least} to {most}")
+        if (got := cls.seconds(pieces, 0)) > silence:
+            found.append(f"{got} s of silence, at most {silence}")
+        if (got := cls.seconds(pieces, None)) >= 1:
+            found.append(f"{got} s that are neither a tone nor silence")
+        return found

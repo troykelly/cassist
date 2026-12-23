@@ -156,39 +156,48 @@ class SoundTest(RealPlayer, test_end_to_end.WholeCase):
         names = [name.rpartition(".")[0] for name, _, _ in engine.TRACKS]
         self.assertEqual([track["title"] for track in await browse(**choice)], names)
 
+        async def pause(pitch, earlier=0):
+            """Pause; the card got just as much of this track as the player says. Return that."""
+            await self.call("media_pause")
+            await self.until(lambda: self.state() == "paused")
+            await self.until(lambda: engine.sound()[-20:] == [0] * 20)
+            status, so_far = engine.status(), heard(pitch)
+            self.assertEqual(status["state"], "paused")
+            self.assertAlmostEqual(so_far - earlier, status["renderedPositionMs"] / 1000, delta=near)
+            return so_far
+
         # The first one: a pause sends silence, and nothing is lost or heard twice.
         await self.call("play_media", **choice)
         await self.until(lambda: self.state() == "playing" and heard(one) > 3)
         self.assertEqual((self.shown("media_title"), self.shown("media_duration")), (names[0], long[0]))
-        await self.call("media_pause")
-        await self.until(lambda: self.state() == "paused")
-        paused = engine.status()
-        self.assertEqual(paused["state"], "paused")
-        await self.until(lambda: engine.sound()[-20:] == [0] * 20)
-        before = heard(one)
-        self.assertAlmostEqual(before, paused["renderedPositionMs"] / 1000, delta=near)
+        before = await pause(one)
         await asyncio.sleep(0.5)
-        self.assertEqual((heard(one), engine.status()["renderedPositionMs"]), (before, paused["renderedPositionMs"]))
+        self.assertEqual(heard(one), before)
         await self.call("media_play")
         await self.until(lambda: self.state() == "playing" and heard(one) > before + 3)
+        first = await pause(one)
+        await self.call("media_play")
+        await self.until(lambda: self.state() == "playing")
 
-        # The second one: only its second half after the seek.
+        # The second one: after the seek only its second half. It is paused meanwhile, so
+        # that it does not matter how long the answer takes.
         await self.call("media_next_track")
-        await self.until(lambda: self.shown("media_title") == names[1] and heard(two) > 0)
+        await self.until(lambda: self.shown("media_title") == names[1] and heard(two) > 1)
         self.assertEqual(self.shown("media_duration"), long[1])
+        before = await pause(two)
         await self.call("media_seek", seek_position=long[1] / 2)
         at = len(engine.sound())
+        await self.call("media_play")
         # It goes on by itself, to the end of the folder.
         await self.until(lambda: engine.status()["state"] == "stopped")
         await self.until(lambda: self.state() == "idle")
         pieces = engine.sound()
-        self.assertAlmostEqual(heard(two, pieces[at:]), long[1] / 2, delta=near)
-        self.assertAlmostEqual(heard(three, pieces), long[2], delta=near)
-        self.assertAlmostEqual(heard(four, pieces), long[3], delta=near)
-        order = [pitch for pitch, last in zip(pieces, [None, *pieces], strict=False) if pitch and pitch != last]
-        self.assertEqual(list(dict.fromkeys(order)), [one, two, three, four])
-        self.assertLess(pieces.count(None), 20)  # less than a second is neither a tone nor silence
-        self.assertEqual(self.sent(), ["play", "pause", "resume", "next", "seek"])
+        self.assertEqual([], engine.faults(pieces, {
+            one: (first, long[0]),
+            two: (before + long[1] / 2 - near, before + long[1] / 2 + near),
+            three: (long[2] - near, long[2] + near), four: (long[3] - near, long[3] + near),
+        }, silence=engine.seconds(pieces[:at], 0) + 5))  # it may need a moment to open a file
+        self.assertEqual(self.sent(), ["play", "pause", "resume", "pause", "resume", "next", "pause", "seek", "resume"])
         self.assertIsNone(engine.status()["error"])
         _, starts, sockets, limited, *_ = engine._notes()
         self.assertEqual((sockets, limited), (0, starts))  # each time with its limits

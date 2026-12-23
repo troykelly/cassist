@@ -322,6 +322,7 @@ It also runs the tests of the [local player](home-assistant.md):
 | `test_pairing_again.py` | 9 | Double clicks, two pairing windows, a quick removal and a lost browser, while entities load slowly |
 | `test_unreadable_file.py` | 4 | A pairing file that cannot be read: the way out and its repair |
 | `test_orphaned_key.py` | 10 | Cassist's files deleted before the player: the key goes later, and a repair says so |
+| `test_sound.py` | 2 | The judgement about sound in `test_real_engine.py` notices wrong, missing and repeated tracks |
 | `test_plugin_setup.py` | 1 | Core loads the real manifest and platforms. Plugin profile only |
 
 `bin/ha-client-check` names every test file with its smallest number of tests.
