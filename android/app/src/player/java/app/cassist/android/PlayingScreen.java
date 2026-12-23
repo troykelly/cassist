@@ -100,6 +100,8 @@ final class PlayingScreen {
         var snapshot = latest.snapshot();
         var song = snapshot == null ? null : snapshot.track();
         notice();
+        // A shorter title leaves the space of a longer one, so that the buttons below never move up under a finger.
+        for (var view : new TextView[]{track, queue}) view.setMinHeight(song == null ? 0 : Math.max(view.getMinHeight(), view.getHeight()));
         text(track, song == null ? null : song.title());
         var place = snapshot == null ? null : snapshot.queue();
         shown(root.findViewById(R.id.track_label), song != null && latest.stale());
