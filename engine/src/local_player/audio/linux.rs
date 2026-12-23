@@ -29,7 +29,7 @@ use super::{
     process::{Decoder, Output, DECODER_TOKEN, OUTPUT_TOKEN},
     queue::Queue,
     speakers::Speakers,
-    Config, Error, Folder, Format, Opener, QueueStatus, Sink, State, Status, Track,
+    Config, Error, Folder, Format, Opener, Percent, QueueStatus, Sink, State, Status, Tags, Track,
 };
 use crate::{
     session::{Limits, Session},
@@ -350,6 +350,10 @@ struct Block {
     bytes: Box<[u8]>,
     written: usize,
     end: usize,
+    /// Of the last sample, and the one to reach by the end of the next block. Exactly
+    /// 1 at full volume, which leaves every sample as it is.
+    gain: f32,
+    wanted: f32,
 }
 
 impl Block {
@@ -360,7 +364,14 @@ impl Block {
             bytes: vec![0; BLOCK_SAMPLES * size_of::<i16>()].into_boxed_slice(),
             written: 0,
             end: 0,
+            gain: 1.0,
+            wanted: 1.0,
         }
+    }
+
+    /// Hearing is not linear, so half of the way must not be half of the amplitude.
+    fn set_volume(&mut self, percent: Percent) {
+        self.wanted = (f32::from(percent.get()) / 100.0).powi(3);
     }
 
     fn pending(&self) -> &[u8] {
@@ -373,6 +384,16 @@ impl Block {
     }
 
     fn encode(&mut self, samples: usize) {
+        if self.gain != 1.0 || self.wanted != 1.0 {
+            // Evenly over the block, or a change would click.
+            let step = (self.wanted - self.gain) / (samples / CHANNELS) as f32;
+            let (frames, _) = self.rendered[..samples].as_chunks_mut::<CHANNELS>();
+            for frame in frames {
+                self.gain += step;
+                frame.iter_mut().for_each(|sample| *sample *= self.gain);
+            }
+            self.gain = self.wanted;
+        }
         let (raw, _) = self.bytes.as_chunks_mut::<{ size_of::<i16>() }>();
         for (sample, raw) in self.rendered[..samples].iter().zip(raw) {
             // The cast saturates, and maps NaN to silence.
@@ -590,6 +611,15 @@ impl Owner {
                 position_ms,
                 instance,
             } => self.seek(position_ms, instance),
+            Command::Volume(percent) => {
+                self.block.set_volume(percent);
+                if self.active.is_none() {
+                    // Nothing is heard that could click.
+                    self.block.gain = self.block.wanted;
+                }
+                self.board.update(|shown| shown.view.volume = percent);
+                Ok(())
+            }
             #[cfg(test)]
             Command::Hold { running, release } => {
                 let _ = running.send(());
@@ -638,6 +668,7 @@ impl Owner {
                 track: Some(label.to_owned()),
                 instance,
                 seeks: shown.view.seeks,
+                volume: shown.view.volume,
                 clock_breaks: shown.view.clock_breaks,
                 queue,
                 ..View::STOPPED
@@ -690,6 +721,7 @@ impl Owner {
             self.board.update(|shown| {
                 shown.view.instance = instance;
                 shown.view.duration_ms = None;
+                shown.view.tags = Tags::NONE;
                 shown.frame = 0;
             });
             if let Err(error) = self.replace_output().and_then(|()| self.begin(track, 0)) {
@@ -875,6 +907,10 @@ impl Owner {
                 if let (Some(duration), Some(board)) = (duration, board.upgrade()) {
                     board.set_duration(instance, duration);
                 }
+                let tags = length::tags(&file, format);
+                if let Some(board) = board.upgrade() {
+                    board.set_tags(instance, tags);
+                }
             });
     }
 
@@ -979,6 +1015,7 @@ impl Owner {
                     if instance.is_some() {
                         shown.view.instance = instance;
                         shown.view.duration_ms = None;
+                        shown.view.tags = Tags::NONE;
                     }
                     shown.view.track = Some(track.label.clone());
                     shown.view.queue = Some(queue.status());
@@ -1112,6 +1149,7 @@ impl Owner {
                 shown.view.track = Some(queue.label(index));
                 shown.view.instance = instance;
                 shown.view.duration_ms = None;
+                shown.view.tags = Tags::NONE;
                 shown.view.queue = Some(queue.status());
                 shown.frame = start_frame;
             });
@@ -1179,6 +1217,7 @@ impl Owner {
                 skipped: shown.view.skipped,
                 last_skipped: shown.view.last_skipped.take(),
                 seeks: shown.view.seeks,
+                volume: shown.view.volume,
                 clock_breaks: shown.view.clock_breaks,
                 ..View::STOPPED
             };
@@ -1481,4 +1520,41 @@ fn epoll_timeout(timeout: Option<Duration>) -> EpollTimeout {
         let millis = timeout.as_micros().div_ceil(1000);
         EpollTimeout::from(u16::try_from(millis).unwrap_or(u16::MAX))
     })
+}
+
+#[cfg(test)]
+mod block_tests {
+    use super::*;
+
+    fn encoded(block: &mut Block) -> Vec<i16> {
+        block.rendered.fill(0.5);
+        block.encode(BLOCK_SAMPLES);
+        let (raw, _) = block.pending().as_chunks::<2>();
+        raw.iter().map(|raw| i16::from_le_bytes(*raw)).collect()
+    }
+
+    #[test]
+    fn a_volume_is_reached_in_one_block_without_a_jump() {
+        const HALF: i16 = 16_384;
+        let mut block = Block::new();
+        assert!(encoded(&mut block).iter().all(|sample| *sample == HALF));
+        block.set_volume(Percent::try_from(50).unwrap());
+        let falling = encoded(&mut block);
+        // An eighth, in steps of at most 16 384 * 7 / 8 / 1 024, and both channels alike.
+        assert_eq!(falling.last(), Some(&(HALF / 8)));
+        assert!(falling[0] > HALF - 20);
+        let (frames, _) = falling.as_chunks::<CHANNELS>();
+        assert!(frames.iter().all(|frame| frame[0] == frame[1]));
+        let mut steps = frames.windows(2).map(|pair| pair[0][0] - pair[1][0]);
+        assert!(steps.all(|step| (0..=15).contains(&step)));
+        assert!(encoded(&mut block).iter().all(|sample| *sample == HALF / 8));
+        block.set_volume(Percent::FULL);
+        encoded(&mut block);
+        // Again exactly what was decoded.
+        assert!(encoded(&mut block).iter().all(|sample| *sample == HALF));
+        block.set_volume(Percent::try_from(0).unwrap());
+        encoded(&mut block);
+        assert!(encoded(&mut block).iter().all(|sample| *sample == 0));
+        assert!(Percent::try_from(101).is_err());
+    }
 }

@@ -106,8 +106,9 @@ final class PlayingScreen {
         text(queue, place == null ? null : root.getContext().getString(
                 place.truncated() ? R.string.queue_place_cut : R.string.queue_place, place.position(), place.length()));
         boolean active = song != null && snapshot.state() != Player.State.FAILED;
-        text(state, !active ? null : root.getContext().getString(latest.stale() ? R.string.state_last_known
-                : snapshot.state() == Player.State.PLAYING ? R.string.state_playing : R.string.state_paused));
+        text(state, !active ? null : root.getContext().getString(snapshot.state() == Player.State.PLAYING
+                ? latest.stale() ? R.string.state_last_playing : R.string.state_playing
+                : latest.stale() ? R.string.state_last_paused : R.string.state_paused));
         boolean bar = active && song.durationMs() != null && song.durationMs() > 0;
         shown(times, active);
         shown(seek, bar);

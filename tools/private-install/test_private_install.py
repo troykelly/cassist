@@ -27,10 +27,12 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 import unittest.mock
 import warnings
@@ -108,13 +110,15 @@ backup_disk_in_memory backup_file_missing backup_file_unreadable backup_inside_s
 backup_pairings_damaged backup_pairings_newer
 address_changed identity_key_created lan_service_failed pairing_directory_in_use pairing_save_unconfirmed
 speakers_address_refused speakers_or_device speakers_unavailable
-source_cache_unavailable
+source_cache_unavailable source_unavailable source_no_space
 '''.split())
 # Found by the same search, but not error names: states, a warning from "list", an
 # instruction to serde, two words in the list of pairings, and the two kinds of helper.
 NOT_ERRORS = {'stopped', 'playing', 'paused', 'failed', 'list_truncated', 'snake_case', 'ended', 's', 'decoder', 'output',
               # Words of "player source".
-              'audiobookshelf', 'books', 'podcasts', 'source'}
+              'audiobookshelf', 'books', 'podcasts', 'source',
+              # A command, and a field of the status.
+              'volume'}
 ENGINE = r'''#!/bin/sh
 # {label}
 [ "$*" = "player capabilities" ] && {{ echo '{{"schema":2}}'; exit 0; }}
@@ -5332,6 +5336,76 @@ os.{0} = broken
     def upgrade_with_room(self, label):
         (self.state / 'meminfo').write_text('MemAvailable: 8000000 kB\nSwapFree: 0 kB\n')
         return self.upgrade_to(label)
+
+    def sound_group(self, shell=(29,), manager='Gid:\t1000 1000 1000 1000\nGroups:\t24 1000', mode=0o660, owner=0,
+                    acl=None, pid='77'):
+        """A sound card of group 29, as on Debian. shell, manager: the groups of the owner's shell and systemd."""
+        card = self.state / 'snd/pcmC0D0p'
+        card.parent.mkdir(exist_ok=True)
+        card.touch()
+        process = self.state / 'proc/77'
+        process.mkdir(parents=True, exist_ok=True)
+        (process / 'status').write_text(f'Name:\tsystemd\n{manager}\n')
+        real_stat = os.stat
+
+        def look(path, *words, **more):
+            info = real_stat(path, *words, **more)
+            if str(path) != str(card):
+                return info
+            return types.SimpleNamespace(st_mode=stat.S_IFCHR | mode, st_uid=owner, st_gid=29)
+
+        def attribute(path, name, *words, **more):
+            if acl is None:
+                raise OSError(errno.ENODATA, 'No data available')
+            return struct.pack('<I', 2) + b''.join(struct.pack('<HHI', *entry) for entry in acl)
+        with contextlib.ExitStack() as stack:
+            for target, name, value in ((os, 'stat', look), (os, 'getxattr', attribute),
+                                        (os, 'getgroups', lambda: [1000, *shell]), (os, 'getegid', lambda: 1000)):
+                stack.enter_context(unittest.mock.patch.object(target, name, value))
+            self.undo_sound = stack.pop_all().close
+        self.addCleanup(self.undo_sound)
+        real_installer = self.installer
+
+        def installer(*words, **more):
+            tool = real_installer(*words, **more)
+            run = tool.run
+            asked = ['systemctl', 'show', '--property=MainPID', '--value', 'user@1000.service']
+            tool.run = lambda argv, *rest, **options: (
+                ((0, f'{pid}\n', '') if pid else (1, '', 'x')) if list(argv) == asked else run(argv, *rest, **options))
+            return tool
+        self.installer = installer
+
+    def test_a_sound_card_that_the_player_may_not_use_yet(self):
+        """The owner has just joined its group. The shell has it, but systemd, and so the player, does not."""
+        self.install(device='plughw:0')  # Installed before.
+        self.sound_group()
+        self.refuse('only since a short time.*Restart the computer, then run this again',
+                    lambda: self.install(device='plughw:0'))
+        self.use('two')
+        self.refuse('Restart the computer', lambda: self.installer().upgrade())
+        self.replace_answer({'state': 'failed', 'error': 'output_failed'})
+        said = self.status_output()
+        self.assertIn('Restart the computer.', said)
+        for wrong in ('Usually only one program', 'works with aplay in a terminal'):
+            self.assertNotIn(wrong, said)
+
+    def test_no_wrong_alarm_about_the_rights_for_a_sound_card(self):
+        for name, options in (
+                ('systemd has the group', {'manager': 'Gid:\t1000 1000 1000 1000\nGroups:\t24 29'}),
+                ('as its first group', {'manager': 'Gid:\t29 29 29 29\nGroups:\t24'}),
+                ('the shell does not have it', {'shell': ()}), ('open to all', {'mode': 0o666}),
+                ('not for the group', {'mode': 0o600}), ('own card', {'owner': 1000}),
+                ('allowed as a person', {'acl': ((1, 6, 0xffffffff), (2, 6, 1000))}),
+                ('systemd does not say', {'pid': ''}), ('no process', {'pid': '0'}), ('odd answer', {'pid': 'x'}),
+                ('no groups are shown', {'manager': 'Name:\tx'})):
+            with self.subTest(name):
+                installer = self.installer
+                self.sound_group(**options)
+                self.assertFalse(self.installer().card_is_new())
+                self.undo_sound()
+                self.installer = installer
+        self.sound_group(acl=((2, 4, 1000), (2, 6, 1001)))  # Only reading, and another person.
+        self.assertTrue(self.installer().card_is_new())
 
     def test_failed_sound_is_explained(self):
         self.install()

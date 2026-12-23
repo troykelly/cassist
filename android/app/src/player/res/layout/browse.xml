@@ -33,6 +33,7 @@
             style="@style/Text"
             android:layout_marginTop="12dp"
             android:accessibilityLiveRegion="polite"
+            android:paddingHorizontal="16dp"
             android:textColor="@color/ink"
             android:visibility="gone" />
 

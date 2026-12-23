@@ -87,9 +87,18 @@ class GateTests(unittest.TestCase):
             self.validate(phase="preflight")
             self.validate()
 
-    def test_real_inventory_is_blocked(self):
-        self.inventory = json.loads((ROOT / "targets.json").read_bytes())
-        self.fails("planned", phase="preflight")
+    def test_real_inventory_offers_exactly_the_downloads(self):
+        targets = json.loads((ROOT / "targets.json").read_bytes())["targets"]
+        self.assertEqual(gate.scope(targets, frozenset(), lambda path: (CHECKOUT / path).is_file()), gate.ALWAYS)
+
+    def test_every_target_that_is_not_ready_is_named(self):
+        for name in gate.ALWAYS:
+            self.inventory["targets"][name]["status"] = "planned"
+        self.inventory["targets"]["stripe"]["status"] = "blocked"
+        with self.assertRaises(gate.Invalid) as error:
+            gate.scope(self.inventory["targets"], frozenset({"stripe"}), lambda path: True)
+        for name in (*gate.ALWAYS, "stripe: status blocked is not ready, but it was released before"):
+            self.assertIn(name, str(error.exception))
 
     def test_first_release_scope(self):
         # The real inventory with only the download targets made ready.

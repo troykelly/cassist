@@ -214,7 +214,7 @@ The fixed reasons are:
 | `permission_denied` | The engine's own user may not read it |
 | `not_a_regular_file`, `unsupported_type` | It is no longer something the player plays |
 | `nothing_playable` | The folder has no playable file |
-| `library_busy` | Too many calls are waiting for storage, or the item must first be copied from a music server. The engine then copies it after this reply, unless it is already copying another item. Nothing plays by itself later: the user has to ask again |
+| `library_busy` | Too many calls are waiting for storage, or the item must first be copied from a music server. The engine then copies it after this reply, unless it is already copying another item. Nothing plays by itself later: the user has to ask again. [An addition](player-preparing.md) changes that |
 | `library_io` | Storage failed |
 | `unsupported_kernel` | The engine's host lacks a needed kernel feature |
 
@@ -229,8 +229,9 @@ be undone:
 
 - Before handover, a failure is an `error` or a rejection. A `play` that is given up
   while waiting for storage gets `deadline_exceeded` or `cancelled` and is dropped. It
-  never plays late. If the engine cannot tell whether handover happened, it sends
-  `unknown`.
+  never plays late, except as [Items that are copied before they play](player-preparing.md)
+  says, if that was negotiated. If the engine cannot tell whether handover happened, it
+  sends `unknown`.
 - If the player's queue is full, the player refuses the command in the handover step and
   never runs it. That is no handover: the reply is the error `rate_limited`. It cannot
   happen to a `stop`, which has a place of its own.
@@ -527,6 +528,7 @@ client, the private socket or startup, and must not reach the wire.
 | `timed_out` | **unknown** | `unavailable` | never |
 | `player_unavailable`, `server_io` | **unknown** | `unavailable` | never |
 | `shutting_down` | error `unavailable` | `unavailable` | never |
+| `source_unavailable`, `source_no_space` | never | never | never |
 | `not_active` | rejected `not_active` | never | never |
 | `invalid_position` | rejected `invalid_position` | never | never |
 | `track_changed` | rejected `stale_track` | never | never |
@@ -824,8 +826,8 @@ These do not block the contract, but clients should know them:
 
 - **An automation cannot start a chosen folder yet.** Identifiers cannot be stored, and
   version 1 has no lasting reference to a folder or favourite. A user has to browse.
-- There is no volume or mute, no artwork, and no artist, album or other tag. A track has
-  only the title from its file name.
+- There is no artwork, and lists have only the names of files. The [volume](player-volume.md), and the
+  [title, artist and album](player-tags.md) of what plays, are additions that a client negotiates.
 - `durationMs` stays null for files that state no length, such as raw AAC.
 - A wait for storage or decoding is not shown while it lasts, and neither are names left
   out of a listing.

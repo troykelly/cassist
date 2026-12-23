@@ -1,8 +1,8 @@
 # Release workflow
 
 Prepares, publishes and checks one release under the [release policy](../../docs/releases.md).
-Nothing can be published today: the four first targets are still `planned` in the
-[inventory](../inventory/targets.json), and the repository settings are missing.
+Nothing is published without the owner's approval, or while the rules for `main` and tags are
+missing.
 
 ## One release
 

@@ -157,10 +157,21 @@
       ]
     },
     "engine-linux-amd64": {
-      "status": "planned",
-      "delivery": [],
-      "verification": [],
-      "recovery": [],
+      "status": "ready",
+      "delivery": [
+        "release/engine_build.py",
+        "release/engine_archive.py",
+        ".github/workflows/release-build.yml",
+        ".github/workflows/release-publish.yml"
+      ],
+      "verification": [
+        "release/engine_trial.py",
+        ".github/workflows/real-player.yml",
+        "release/flow/run.py"
+      ],
+      "recovery": [
+        "release/flow/README.md"
+      ],
       "artifacts": [
         "binary",
         "archive"
@@ -170,10 +181,21 @@
       "platform_mappings": []
     },
     "engine-linux-arm64": {
-      "status": "planned",
-      "delivery": [],
-      "verification": [],
-      "recovery": [],
+      "status": "ready",
+      "delivery": [
+        "release/engine_build.py",
+        "release/engine_archive.py",
+        ".github/workflows/release-build.yml",
+        ".github/workflows/release-publish.yml"
+      ],
+      "verification": [
+        "release/engine_trial.py",
+        ".github/workflows/real-player.yml",
+        "release/flow/run.py"
+      ],
+      "recovery": [
+        "release/flow/README.md"
+      ],
       "artifacts": [
         "binary",
         "archive"
@@ -241,10 +263,20 @@
       ]
     },
     "home-assistant-integration": {
-      "status": "planned",
-      "delivery": [],
-      "verification": [],
-      "recovery": [],
+      "status": "ready",
+      "delivery": [
+        "release/ha_integration.py",
+        "hacs.json",
+        ".github/workflows/release-build.yml",
+        ".github/workflows/release-publish.yml"
+      ],
+      "verification": [
+        ".github/workflows/ha-real-player.yml",
+        "release/flow/run.py"
+      ],
+      "recovery": [
+        "release/flow/README.md"
+      ],
       "artifacts": [
         "integration-zip",
         "marketplace-metadata"
@@ -268,10 +300,19 @@
       "platform_mappings": []
     },
     "release-assets": {
-      "status": "planned",
-      "delivery": [],
-      "verification": [],
-      "recovery": [],
+      "status": "ready",
+      "delivery": [
+        ".github/workflows/release.yml",
+        ".github/workflows/release-publish.yml",
+        "release/flow/run.py"
+      ],
+      "verification": [
+        "release/flow/record.py",
+        "release/flow/run.py"
+      ],
+      "recovery": [
+        "release/flow/README.md"
+      ],
       "artifacts": [
         "release-assets",
         "checksums",

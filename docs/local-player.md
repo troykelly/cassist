@@ -27,9 +27,15 @@ cassist-engine player previous
 cassist-engine player pause
 cassist-engine player resume
 cassist-engine player seek 90000            # milliseconds from the start
+cassist-engine player volume 40             # 0 to 100, heard after about 0.3 seconds
 cassist-engine player stop
 cassist-engine player status
 ```
+
+With several speakers, a new volume is heard after a little more than half a second. The volume
+applies to everything that is played, and stays after an update or a restart of the player. After a restart of the
+computer it is 100 again, which leaves the sound exactly as it is. The same happens after you log
+out, unless your services go on then. The volume of the sound card is not touched.
 
 Exit status 0 means the server accepted the command. It does not mean the file
 decoded or that sound was produced: check `status`. Otherwise the client exits
@@ -43,10 +49,12 @@ non-zero and prints one short error category, such as `not_found`,
 | `state` | `stopped`, `playing`, `paused` or `failed` |
 | `track` | Path relative to the library, or null |
 | `renderedPositionMs` | Position in the audio the engine has rendered |
+| `volume` | Only if it is not 100 |
 | `error` | Error category, or null |
 | `presentation` | Always `unknown` |
 | `trackInstance` | Number of this playback, never used twice while the server runs |
 | `durationMs` | [Length](#length) the file states, or null if unknown or not yet read |
+| `title`, `artist`, `album` | What the file itself says, each at most 255 bytes long. Left out if it says nothing, and until it is read, a moment after the start. A raw AAC file can have them too |
 | `queuePosition` | Place of `track` in the folder being played, from 1 |
 | `queueLength` | Number of files in that folder's queue |
 | `queueTruncated` | `true` if the folder holds more than the queue |
@@ -771,11 +779,15 @@ it whose names look like its own.
 
 Paired devices see the server as the folder `Audiobookshelf` in the root of your music. A book or
 an episode is copied when somebody plays it there for the first time. The device then says that
-the player is busy: play it again when the copy is done. It does not start by itself. Books that
+the player is busy: play it again when the copy is done. A device that knows how shows the copy
+instead, and the item then starts by itself: not after a pause, and not later than 15 minutes. Books that
 are already copied can be played meanwhile. **Everybody who uses a paired device sees the titles
 of your books and podcasts there, and the device can keep what was played,** as the history of
 Home Assistant does. If the source service does not run, the folder is still there but cannot be
-opened. The same is true while the server is away, also for books that are already copied.
+opened.
+
+What is copied is also in the folder `Already copied` there. It can be played while the server is
+away, but begins at the start if the server does not answer in time. A copy from an older version is not in that folder.
 
 The service has the key and the network, and never opens the player's state folder. The
 player does not have that key and never connects to the server. The installer does not start
