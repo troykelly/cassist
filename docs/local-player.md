@@ -670,8 +670,8 @@ For an episode, `fetch` takes the IDs of the podcast and of the episode. A list 
   another type. It never deletes a copy.
 - The account file holds the key and has the mode 0000. The command opens it for a moment,
   and only while no player runs. Stop the player itself for `list`, `episodes` and `fetch`:
-  `player stop` is not enough. A player that is started in that very moment ends with
-  `already_running`. Run the commands with the same `XDG_RUNTIME_DIR` as the player, which is
+  `player stop` is not enough. A player that is started in that very moment waits for
+  up to 2 seconds, and then ends with `already_running`. The installed service tries again. Run the commands with the same `XDG_RUNTIME_DIR` as the player, which is
   so in every normal login: otherwise they cannot see it.
 - A player without network control runs `ffmpeg` without limits. A damaged music file can then
   read the key of the server too: see [the limits](#limits-of-ffmpeg).

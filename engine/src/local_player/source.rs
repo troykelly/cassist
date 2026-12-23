@@ -249,7 +249,8 @@ async fn add(client: &Client, account: &Account, file: &Path) -> Result<String, 
 The account is saved. Libraries that it can see: {}.
 Its address is {}. If that changes, delete the file and add the account again.
 The file holds the API key. Keep it like a password. It is closed, so that even you
-cannot open it, and this command opens it only for a moment.
+cannot open it, and this command opens it only for a moment. But a player without
+--state cannot keep a damaged music file from reading it: see the player's guide.
 To see the libraries, run \"player source list\" with the same --account.
 ",
         found.len(),

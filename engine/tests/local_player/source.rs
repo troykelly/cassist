@@ -380,6 +380,64 @@ fn does_not_open_the_key_while_a_limited_decoder_can_run() {
     assert!(listed, "{stderr}");
 }
 
+/// Such a player cannot limit its decoder, so the file is not opened beside it either.
+#[test]
+fn does_not_open_the_key_beside_a_player_without_network_control() {
+    let shelf = Shelf::open();
+    let mut fixture = Fixture::idle();
+    added(&shelf, &fixture);
+    fixture.start();
+    let asked = shelf.asked.lock().unwrap().len();
+    // Also while nothing plays.
+    let (listed, _, stderr) = source(&fixture, "list", &[]);
+    assert!(
+        !listed && stderr.contains("A player is running"),
+        "{stderr}"
+    );
+    let mode = fs::metadata(fixture.path("account")).unwrap().mode();
+    assert_eq!(mode & 0o7777, 0);
+    assert_eq!(shelf.asked.lock().unwrap().len(), asked);
+}
+
+/// As a command does that opens the key just when the player starts.
+#[test]
+fn a_player_waits_for_a_command_that_has_its_lock() {
+    let mut fixture = Fixture::idle();
+    let folder = fixture.runtime.join("cassist");
+    fs::DirBuilder::new().mode(0o700).create(&folder).unwrap();
+    let command = fs::File::open(&folder).unwrap();
+    command.try_lock().unwrap();
+    fixture.server = Some(fixture.spawn_server("default-children", DEVICE));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!fixture.socket().exists());
+    drop(command);
+    fixture.wait("server to answer", |fixture| fixture.client(&["status"]).0);
+    fixture.play_long_track();
+}
+
+/// Wherever it is killed, neither a lock nor an open file is left for long.
+#[test]
+fn a_killed_command_keeps_nobody_out() {
+    let shelf = Shelf::open();
+    let mut fixture = Fixture::idle();
+    added(&shelf, &fixture);
+    for wait in [0, 1, 2, 3, 5, 8, 13, 21] {
+        let mut command = fixture.command();
+        command.args(["source", "list", "--account"]);
+        command.arg(fixture.path("account"));
+        let command = command.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = command.spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(wait));
+        let _ = child.kill();
+        child.wait().unwrap();
+        let (listed, _, stderr) = source(&fixture, "list", &[]);
+        assert!(listed, "{wait}: {stderr}");
+        let mode = fs::metadata(fixture.path("account")).unwrap().mode();
+        assert_eq!(mode & 0o7777, 0);
+    }
+    fixture.start();
+}
+
 /// The running service, ended with this.
 struct Service(Child);
 

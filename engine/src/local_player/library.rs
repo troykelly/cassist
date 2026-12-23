@@ -184,11 +184,11 @@ impl Library {
                     | ResolveFlag::RESOLVE_NO_SYMLINKS
                     | ResolveFlag::RESOLVE_NO_MAGICLINKS,
             );
-        let (root, path) = match path.strip_prefix(COPIES) {
-            Some(path) => (self.copies.as_ref().ok_or(Errno::ENOENT)?, path),
-            None => (&self.root, path),
-        };
-        openat2(root, path, how).map(File::from)
+        if let Some(path) = path.strip_prefix(COPIES) {
+            let copies = self.copies.as_ref().ok_or(Errno::ENOENT)?;
+            return openat2(copies, path, how).map(File::from);
+        }
+        openat2(&self.root, path, how).map(File::from)
     }
 }
 
