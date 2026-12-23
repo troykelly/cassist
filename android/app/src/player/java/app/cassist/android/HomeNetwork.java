@@ -24,7 +24,7 @@ import java.util.stream.Collectors;
  * Follows the Wi-Fi or Ethernet network through which the paired music player is reachable. Never mobile data,
  * a VPN or the default network. Use it only on the Handler's thread; the listener is called there too.
  */
-final class HomeNetwork {
+final class HomeNetwork implements PairingFlow.Networks {
     private final ConnectivityManager connectivity;
     private final Handler handler;
     private Watch watch;
@@ -38,7 +38,7 @@ final class HomeNetwork {
      * Starts with no network; the listener hears each change: a binding, or null for none. A binding is already
      * invalid when its loss is reported. To look for the player afresh (it may have a new address), start again.
      */
-    void start(LocalOrigin origin, Consumer<DirectLocalSession.Binding> listener) {
+    @Override public void start(LocalOrigin origin, Consumer<DirectLocalSession.Binding> listener) {
         stop();
         var next = new Watch(origin, listener);
         // The transports are alternatives. A VPN is never chosen, but its start and end change what is permitted.
@@ -51,7 +51,7 @@ final class HomeNetwork {
     }
 
     /** Ends the current binding. The listener is not called again. */
-    void stop() {
+    @Override public void stop() {
         checkThread();
         var old = watch;
         if (old == null) return;

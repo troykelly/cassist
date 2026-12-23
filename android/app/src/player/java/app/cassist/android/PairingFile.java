@@ -176,6 +176,17 @@ class PairingFile {
         if (old.open) write(new Content(old.pairing, old.sent, false));
     }
 
+    /**
+     * The code of the newest attempt certainly never left this device, so it can be used again.
+     * <code>leftover</code>: an attempt before it was still open, and stays so.
+     */
+    synchronized void unsent(boolean leftover) throws Failed {
+        Content old = read();
+        if (!old.open) return;
+        var sent = List.copyOf(old.sent.subList(0, old.sent.size() - 1));
+        write(new Content(old.pairing, sent, leftover && !sent.isEmpty()));
+    }
+
     /** Replace the old pairing and close the attempt, in one write. */
     synchronized void save(Pairing pairing) throws Failed {
         java.util.Objects.requireNonNull(pairing);

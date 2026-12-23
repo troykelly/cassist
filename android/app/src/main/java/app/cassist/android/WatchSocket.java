@@ -250,7 +250,7 @@ final class WatchSocket implements AutoCloseable {
     // Only our own checks of the certificate and of its signature say that this is another engine. An
     // alert or a hang-up of the peer proves nothing: it may just be restarting. A bad signature has no
     // type of its own: the JDK says "Invalid ... signature" and Android BAD_SIGNATURE. No alert has that word.
-    private static boolean unproven(IOException failed) {
+    static boolean unproven(Throwable failed) {
         for (Throwable cause = failed; cause != null; cause = cause.getCause())
             if (cause instanceof CertificateException || cause instanceof javax.net.ssl.SSLPeerUnverifiedException
                     || cause instanceof java.security.SignatureException || cause instanceof javax.net.ssl.SSLException

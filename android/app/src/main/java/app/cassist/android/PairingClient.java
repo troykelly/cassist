@@ -63,6 +63,7 @@ final class PairingClient implements AutoCloseable {
     private boolean started;
     private volatile boolean closed;
     private long firstSend;
+    private boolean unproven;
 
     PairingClient(DirectLocalSession.Binding binding) {
         this.binding = java.util.Objects.requireNonNull(binding);
@@ -125,6 +126,7 @@ final class PairingClient implements AutoCloseable {
                     ambiguous = true;
                     notBefore = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
                 } catch (IOException | GeneralSecurityException | IllegalArgumentException invalid) {
+                    unproven = WatchSocket.unproven(invalid);
                     throw exhausted(ambiguous || sent[0]);
                 }
             }
@@ -136,6 +138,12 @@ final class PairingClient implements AutoCloseable {
             close();
         }
     }
+
+    /** Whether the grant may have left this device. UNAVAILABLE alone does not say so. */
+    synchronized boolean sent() { return firstSend != 0; }
+
+    /** Whether the last peer did not prove that it is the engine of the envelope. For the worker, after a failure. */
+    boolean unproven() { return unproven; }
 
     private record Response(int status, byte[] body, int delay) {}
 
