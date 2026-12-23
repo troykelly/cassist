@@ -212,6 +212,8 @@ class RealPlayer(unittest.TestCase):
         self.assertGreaterEqual(began, 0, 'Its beginning was not heard.')
         self.assertGreater(jumped, began, 'Nothing was heard from the place it was sent to.')
         self.assertGreaterEqual(frames_equal(recorded, jumped, sound[3 * second:]), 2 * RATE - CARD_LOSES)
+        self.assert_silent(recorded[jumped - RATE // 10 * FRAME:jumped], 'right before the place it was sent to')
+        self.assert_silent(recorded[jumped + len(sound) - 3 * second:], 'after the end')
         self.assertEqual(place(recorded, sound[5 * second // 2:3 * second]), -1, 'It did not jump: it played on.')
         # A jump alone is silent for less than half a second. Paused for one second, it must be longer.
         self.assertGreater(longest_silence(recorded[began:jumped]), .8 * RATE, 'It did not pause.')
