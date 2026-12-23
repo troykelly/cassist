@@ -1,5 +1,6 @@
 package app.cassist.android;
 
+import android.graphics.Rect;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.View;
@@ -11,6 +12,7 @@ import java.util.function.Consumer;
 /** The two fields that prove which player is meant. */
 final class PairScreen {
     private final Home home;
+    private final View root;
     private final EditText address, code;
     private final TextView addressError, codeError, problem, progress;
     private final Button submit, cancel;
@@ -18,6 +20,7 @@ final class PairScreen {
 
     PairScreen(View root, Home home) {
         this.home = home;
+        this.root = root;
         address = root.findViewById(R.id.address);
         code = root.findViewById(R.id.code);
         addressError = root.findViewById(R.id.address_error);
@@ -32,6 +35,10 @@ final class PairScreen {
         watch(code, text -> home.code = text);
         submit.setOnClickListener(v -> home.pair());
         cancel.setOnClickListener(v -> home.back());
+        // The keyboard changes the height a moment after the focus.
+        root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (b - t != ob - ot) reveal(code.hasFocus() ? code : address);
+        });
         code.setOnEditorActionListener((v, action, event) -> { if (submit.isEnabled()) home.pair(); return true; });
     }
 
@@ -40,6 +47,16 @@ final class PairScreen {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) { }
             @Override public void afterTextChanged(Editable text) { changed.accept(text.toString()); }
+        });
+    }
+
+    /** Above the keyboard, the field and the button must be visible together. */
+    private void reveal(View field) {
+        root.post(() -> {
+            if (!field.hasFocus()) return;
+            var area = new Rect(0, 0, submit.getWidth(), submit.getHeight());
+            submit.requestRectangleOnScreen(area, true);
+            field.requestRectangleOnScreen(new Rect(0, 0, field.getWidth(), field.getHeight()), true);
         });
     }
 

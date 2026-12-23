@@ -28,6 +28,21 @@
 
         <TextView
             style="@style/Text"
+            android:layout_marginTop="8dp"
+            android:fontFamily="monospace"
+            android:text="@string/pair_command"
+            android:textColor="@color/ink"
+            android:textSize="14sp"
+            android:textIsSelectable="true" />
+
+        <TextView
+            style="@style/Text"
+            android:layout_marginTop="8dp"
+            android:lineHeight="23sp"
+            android:text="@string/pair_safety" />
+
+        <TextView
+            style="@style/Text"
             android:layout_marginTop="20dp"
             android:labelFor="@id/address"
             android:text="@string/pair_address"
@@ -74,18 +89,14 @@
             android:visibility="gone" />
 
         <TextView
-            style="@style/Text"
-            android:layout_marginTop="12dp"
-            android:lineHeight="23sp"
-            android:text="@string/pair_safety" />
-
-        <TextView
             android:id="@+id/problem"
             style="@style/Text"
+            android:background="@drawable/notice_problem"
+            android:padding="14dp"
             android:layout_marginTop="16dp"
             android:accessibilityLiveRegion="polite"
             android:lineHeight="23sp"
-            android:textColor="@color/error"
+            android:textColor="@color/ink"
             android:visibility="gone" />
 
         <TextView

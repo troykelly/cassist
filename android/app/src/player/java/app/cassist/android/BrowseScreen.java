@@ -28,7 +28,7 @@ final class BrowseScreen {
             var item = items.get(position);
             row.setText(item.title());
             row.setContentDescription(parent.getContext().getString(item.folder() ? R.string.folder_named : R.string.track_named, item.title()));
-            row.setCompoundDrawablesRelativeWithIntrinsicBounds(item.folder() ? R.drawable.ic_folder : R.drawable.ic_note, 0, 0, 0);
+            row.setCompoundDrawablesRelativeWithIntrinsicBounds(item.folder() ? R.drawable.ic_folder : R.drawable.ic_note, 0, item.folder() ? R.drawable.ic_open : 0, 0);
             return row;
         }
     };
@@ -58,6 +58,7 @@ final class BrowseScreen {
             var folder = home.view() == null ? null : home.view().folder();
             if (folder != null) home.command(Player.Command.play(folder.id()));
         });
+        top.findViewById(R.id.to_player).setOnClickListener(v -> home.go(Home.Page.PLAYER));
         more.setOnClickListener(v -> home.more());
         again.setOnClickListener(v -> home.open("", false));
     }
@@ -72,7 +73,12 @@ final class BrowseScreen {
         shown(play, folder != null && !view.viewOnly() && items.stream().anyMatch(item -> !item.folder()));
         play.setEnabled(canPlay);
         play.setAlpha(canPlay ? 1f : 0.55f);
-        text(answer, home.answer == null ? 0 : home.answer == CommandResult.ACCEPTED ? R.string.answer_started : Texts.command(home.answer));
+        boolean failed = view.snapshot() != null && view.snapshot().state() == Player.State.FAILED;
+        int said = home.answer == null ? 0 : home.answer != CommandResult.ACCEPTED ? Texts.command(home.answer)
+                : failed ? Texts.failure(view.snapshot().error()) : R.string.answer_started;
+        text(answer, said);
+        // Keeps its line, so that the rows do not move under a finger.
+        if (said == 0) { answer.setText(null); answer.setVisibility(View.INVISIBLE); }
         int now = view.stale() ? R.string.waiting_title : view.folderLoading() ? R.string.browse_loading
                 : home.listProblem != null ? Texts.browse(home.listProblem) : folder == null ? 0
                 : items.isEmpty() ? R.string.browse_empty : folder.truncated() && !folder.more() ? R.string.browse_cut : 0;

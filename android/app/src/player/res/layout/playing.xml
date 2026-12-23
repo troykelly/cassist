@@ -32,6 +32,8 @@
             <TextView
                 android:id="@+id/notice_title"
                 style="@style/Text"
+                android:drawablePadding="10dp"
+                android:gravity="center_vertical"
                 android:textColor="@color/warning"
                 android:textStyle="bold" />
 
@@ -41,10 +43,21 @@
                 android:layout_marginTop="4dp" />
         </LinearLayout>
 
+        <Button
+            android:id="@+id/reconnect"
+            style="@style/Button.Primary"
+            android:text="@string/try_again" />
+
+        <TextView
+            android:id="@+id/track_label"
+            style="@style/Text.Label"
+            android:layout_marginTop="24dp"
+            android:text="@string/track_last" />
+
         <TextView
             android:id="@+id/track"
             style="@style/Text"
-            android:layout_marginTop="24dp"
+            android:layout_marginTop="16dp"
             android:textColor="@color/ink"
             android:textSize="22sp"
             android:textStyle="bold" />
@@ -61,17 +74,14 @@
             android:textColor="@color/accent"
             android:textStyle="bold" />
 
-        <TextView
-            android:id="@+id/position_label"
-            style="@style/Text.Label"
-            android:layout_marginTop="16dp"
-            android:text="@string/position" />
-
         <SeekBar
             android:id="@+id/seek"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:contentDescription="@string/position"
             android:minHeight="48dp"
+            android:progressBackgroundTint="@color/edge"
+            android:progressBackgroundTintMode="src_in"
             android:progressTint="@color/accent"
             android:thumbTint="@color/accent" />
 
@@ -79,23 +89,30 @@
             android:id="@+id/times"
             style="@style/Text" />
 
-        <Button
-            android:id="@+id/toggle"
-            style="@style/Button.Primary"
-            android:drawableStart="@drawable/ic_pause"
-            android:text="@string/pause" />
+        <app.cassist.android.TransportLayout
+            android:id="@+id/transport"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp">
 
-        <Button
-            android:id="@+id/previous"
-            style="@style/Button"
-            android:drawableStart="@drawable/ic_previous"
-            android:text="@string/previous" />
+            <Button
+                android:id="@+id/previous"
+                style="@style/Button.Transport"
+                android:drawableTop="@drawable/ic_previous"
+                android:text="@string/previous" />
 
-        <Button
-            android:id="@+id/next"
-            style="@style/Button"
-            android:drawableStart="@drawable/ic_next"
-            android:text="@string/next" />
+            <Button
+                android:id="@+id/toggle"
+                style="@style/Button.Transport.Primary"
+                android:drawableTop="@drawable/ic_pause"
+                android:text="@string/pause" />
+
+            <Button
+                android:id="@+id/next"
+                style="@style/Button.Transport"
+                android:drawableTop="@drawable/ic_next"
+                android:text="@string/next" />
+        </app.cassist.android.TransportLayout>
 
         <Button
             android:id="@+id/stop"
@@ -113,16 +130,12 @@
         <Button
             android:id="@+id/browse"
             style="@style/Button"
+            android:layout_marginTop="24dp"
             android:text="@string/browse_open" />
 
         <Button
-            android:id="@+id/reconnect"
-            style="@style/Button"
-            android:text="@string/try_again" />
-
-        <Button
             android:id="@+id/options"
-            style="@style/Button"
+            style="@style/Button.Quiet"
             android:text="@string/options" />
 
         <TextView

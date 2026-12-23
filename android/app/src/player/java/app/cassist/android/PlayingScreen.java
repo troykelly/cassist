@@ -1,5 +1,6 @@
 package app.cassist.android;
 
+import android.content.res.ColorStateList;
 import android.os.SystemClock;
 import android.view.View;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -16,7 +17,7 @@ final class PlayingScreen {
 
     private final View root;
     private final Home home;
-    private final TextView noticeTitle, noticeText, track, queue, state, positionLabel, times, skipped, answer;
+    private final TextView noticeTitle, noticeText, track, queue, state, times, skipped, answer;
     private final SeekBar seek;
     private final Button toggle, previous, next, stop, browse, reconnect;
     private final Runnable tick = this::tick, settled = this::sendSeek;
@@ -33,7 +34,6 @@ final class PlayingScreen {
         track = root.findViewById(R.id.track);
         queue = root.findViewById(R.id.queue);
         state = root.findViewById(R.id.state);
-        positionLabel = root.findViewById(R.id.position_label);
         times = root.findViewById(R.id.times);
         skipped = root.findViewById(R.id.skipped);
         seek = root.findViewById(R.id.seek);
@@ -93,14 +93,13 @@ final class PlayingScreen {
         notice(snapshot);
         text(track, song == null ? null : song.title());
         var place = snapshot == null ? null : snapshot.queue();
+        shown(root.findViewById(R.id.track_label), song != null && latest.stale());
         text(queue, place == null ? null : root.getContext().getString(
                 place.truncated() ? R.string.queue_place_cut : R.string.queue_place, place.position(), place.length()));
         boolean active = song != null && snapshot.state() != Player.State.FAILED;
         text(state, !active ? null : root.getContext().getString(latest.stale() ? R.string.state_last_known
                 : snapshot.state() == Player.State.PLAYING ? R.string.state_playing : R.string.state_paused));
-        positionLabel.setText(!latest.stale() ? R.string.position : R.string.position_last);
         boolean seekable = active && song.durationMs() != null && song.durationMs() > 0;
-        shown(positionLabel, active);
         shown(times, active);
         shown(seek, seekable);
         if (seekable) seek.setMax(song.durationMs().intValue());
@@ -108,11 +107,9 @@ final class PlayingScreen {
         boolean control = snapshot != null && !latest.viewOnly();
         boolean playing = active && snapshot.state() == Player.State.PLAYING;
         toggle.setText(playing ? R.string.pause : R.string.play);
-        toggle.setCompoundDrawablesRelativeWithIntrinsicBounds(playing ? R.drawable.ic_pause : R.drawable.ic_play, 0, 0, 0);
-        for (var button : new Button[]{toggle, previous, next}) {
-            shown(button, control && active);
-            enabled(button, canCommand());
-        }
+        toggle.setCompoundDrawablesRelativeWithIntrinsicBounds(0, playing ? R.drawable.ic_pause : R.drawable.ic_play, 0, 0);
+        shown(root.findViewById(R.id.transport), control && active);
+        for (var button : new Button[]{toggle, previous, next}) enabled(button, canCommand());
         shown(stop, control && song != null);
         enabled(stop, latest.stopAllowed());
         seek.setEnabled(control && canCommand());
@@ -148,7 +145,16 @@ final class PlayingScreen {
         else if (model.viewOnly()) { title = R.string.view_only_title; body = R.string.view_only_text; }
         shown(root.findViewById(R.id.notice), title != 0);
         boolean problem = snapshot != null && (model.stale() || model.unconfirmed() || snapshot.state() == Player.State.FAILED);
-        noticeTitle.setTextColor(root.getContext().getColor(problem ? R.color.warning : R.color.accent));
+        int color = root.getContext().getColor(problem ? R.color.warning : R.color.accent);
+        noticeTitle.setTextColor(color);
+        noticeTitle.setCompoundDrawablesRelativeWithIntrinsicBounds(problem ? R.drawable.ic_warning : R.drawable.ic_info, 0, 0, 0);
+        noticeTitle.setCompoundDrawableTintList(ColorStateList.valueOf(color));
+        root.findViewById(R.id.notice).setBackgroundResource(problem ? R.drawable.notice_problem : R.drawable.notice);
+        root.<TextView>findViewById(R.id.reach).setText(snapshot != null && model.stale() ? R.string.offline : R.string.local_only);
+        // The most useful next step is the filled button.
+        boolean choose = snapshot != null && (snapshot.state() == Player.State.STOPPED || snapshot.state() == Player.State.FAILED);
+        browse.setBackgroundResource(choose ? R.drawable.button_primary : R.drawable.button_row);
+        browse.setTextColor(root.getContext().getColor(choose ? R.color.on_primary : R.color.ink));
         text(noticeTitle, title == 0 ? null : root.getContext().getString(title));
         text(noticeText, body == 0 ? null : root.getContext().getString(body));
     }

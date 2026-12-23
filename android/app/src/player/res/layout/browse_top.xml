@@ -24,4 +24,9 @@
         android:accessibilityLiveRegion="polite"
         android:textColor="@color/ink"
         android:visibility="gone" />
+
+    <Button
+        android:id="@+id/to_player"
+        style="@style/Button.Quiet"
+        android:text="@string/playing_title" />
 </LinearLayout>
