@@ -76,6 +76,17 @@ fn both_ends_get_the_time_of_a_frame() {
     let mut into = [0; 100];
     assert_eq!(sender.sent(&mut into).unwrap(), None);
 
+    // The kernel begins in the background.
+    let warm = frame(receiver.mac(), sender.mac(), &[0x88, 0xf7], &[9; 50]);
+    let ready = (0..100).any(|_| {
+        sender.send(&warm).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        while sender.sent(&mut into).unwrap().is_some() {}
+        let got = receiver.receive(&mut into).unwrap().unwrap();
+        got.stamp.is_some()
+    });
+    assert!(ready);
+
     let now = || {
         std::time::SystemTime::UNIX_EPOCH
             .elapsed()
