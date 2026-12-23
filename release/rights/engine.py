@@ -103,6 +103,8 @@ NATIVE_BLOCKERS = (
     "Verify final links, linked runtime/toolchain inputs and redistribution obligations on the intended build hosts.",
 )
 UNICODE_DATA = {"icu_normalizer_data@2.4.0", "icu_properties_data@2.4.0", "unicode-ident@1.0.27"}
+# Who holds the rights often stands only in single source files, with or without a year.
+COPYRIGHT = re.compile(r"(?i)^(?:portions )?copyright (?!notice|owner|holder|and |or )\S|copyright .*[0-9]{4}|(?:©|\(c\)) ?[0-9]{4}")
 MAX_ARCHIVE = 64 * 1024 * 1024
 MAX_FILES = 50000
 MAX_MEMBER_TOTAL = 256 * 1024 * 1024
@@ -416,6 +418,19 @@ def ring_fiat_provenance(checksum, files, vcs):
                         "sha256": FIAT_AUTHORS_SHA256, "bundled": True}}
 
 
+def copyright_lines(contents):
+    """The lines about copyright in source files, once each. Skips files that are not text."""
+    found = set()
+    for data in contents:
+        try:
+            text = data.decode() if b"\0" not in data else ""
+        except UnicodeDecodeError:
+            continue
+        lines = (line.strip(" \t/*#;@!-") for line in text.splitlines())
+        found.update(line for line in lines if len(line) <= 300 and COPYRIGHT.search(line))
+    return "".join(f"{line}\n" for line in sorted(found)).encode()
+
+
 def verify_crate(package, locked, policy, cache, read_upstream):
     key = identity(package)
     require(package["source"] == SOURCE and locked.get("source") == SOURCE, f"unsupported crate source: {key}")
@@ -461,10 +476,6 @@ def verify_crate(package, locked, policy, cache, read_upstream):
         authors = read_upstream("release/rights/upstream/ring-0.17.14/AUTHORS")
         require(sha(authors) == FIAT_AUTHORS_SHA256, "Fiat AUTHORS checksum mismatch")
         notices[f"upstream/{FIAT_PATH}AUTHORS"] = authors
-        # The licence files do not repeat the names in the single sources.
-        lines = {line.strip(b" \t/*#;@!-") for name in files if name.startswith(("crypto/", "include/", "src/", "third_party/"))
-                 for line in (extracted / name).read_bytes().splitlines() if re.search(rb"(?i)copyright .*[0-9]{4}", line)}
-        notices["copyright lines in the source files"] = b"\n".join(sorted(lines)) + b"\n"
         component["native"] = {"links": RING_LINKS, "status": "unverified", "blockers": NATIVE_BLOCKERS,
                                "candidate_source_sha256": {name: files[name] for name in files
                                 if name == "build.rs" or name.startswith(("crypto/", "include/", "pregenerated/",
@@ -477,6 +488,8 @@ def verify_crate(package, locked, policy, cache, read_upstream):
         require(JPEG_BORROWED <= files.keys(), "missing JPEG attribution sources")
         component["redistribution"] = {"status": "blocked", "blocker": JPEG_BLOCKER,
                                        "attribution_source_sha256": {name: files[name] for name in sorted(JPEG_BORROWED)}}
+    if lines := copyright_lines((extracted / name).read_bytes() for name in sorted(files.keys() - notices.keys())):
+        notices["copyright lines in the source files"] = lines
     return component, notices
 
 

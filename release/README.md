@@ -1,6 +1,6 @@
 # Release identity primitives
 
-This Python 3.10+ library implements the identity part of the [release policy](../docs/releases.md). It does not create tags, approve or publish releases, sign artifacts, or access any provider. It builds two kinds of artifact: the [Home Assistant package](#build-the-home-assistant-package) and the [engine archives](#build-the-engine-archives). There are no third-party runtime dependencies.
+This Python 3.10+ library (`release.engine_build` needs 3.11) implements the identity part of the [release policy](../docs/releases.md). It does not create tags, approve or publish releases, sign artifacts, or access any provider. It builds two kinds of artifact: the [Home Assistant package](#build-the-home-assistant-package) and the [engine archives](#build-the-engine-archives). There are no third-party runtime dependencies.
 
 ## Parse and map
 
@@ -31,13 +31,17 @@ The [release build](../.github/workflows/release-build.yml) makes `cassist-engin
 
 1. **Build:** `release.engine_build` builds the engine in a pinned Debian 12 image with Rust, offline after one fetch. It refuses an engine that needs a C library newer than 2.36.
 2. **Pack:** `release.engine_archive` writes the archive, reads it back with separate code, and never replaces a file. The same input gives the same bytes. Two builds of the engine have not been compared. `network_control` in `release.json` is `false`, set by hand, because `aplay` has no limits yet.
-3. **Try:** `release.engine_trial` runs the packed engine on a clean Debian 12, with Debian's own `ffmpeg` and `aplay`. It lists a library and plays a FLAC file to the end, without and with network control. Every sample that `aplay` passes on must be the one in the file. With network control, `ffmpeg` must have its limits, and an unpaired device must be refused.
+3. **Try:** `release.engine_trial` runs the packed engine on a clean Debian 12, with Debian's own `ffmpeg` and `aplay`. It lists a library and plays a FLAC file to the end, without and with network control. The whole track must arrive unchanged and in one piece. Only silence may come before or after it, of any length; the output says how much. With network control, `ffmpeg` must run with one more system-call filter than without. What the filter forbids is tested in [another workflow](../.github/workflows/confined-ffmpeg.yml). A request without a pairing must be refused. The trial then repeats the playing with a wrong rate, channel count and byte order, and each must be noticed.
 
-**What the trial does not show:** there is no sound card, so ALSA writes the sound to a file. Real cards, timing, other formats, pairing and other systems are not tried here.
+**What the trial does not show:** there is no sound card, so ALSA writes the sound to a file, as a card with one fixed format would get it. Real cards, timing, other formats, pairing and other systems are not tried here.
 
-**Licences:** `THIRD-PARTY-NOTICES.txt` has the notices of every package that the build uses, of ring's Fiat code with its `AUTHORS`, and of Rust's standard library. The build stops if the toolchain's own notices are not the reviewed ones. This is not a legal approval, and `rust-sbom.json` still says `blocked`.
+**Licences:** `THIRD-PARTY-NOTICES.txt` has the notices of every package that the build uses, except two (see below), of ring's Fiat code with its `AUTHORS`, and of Rust's standard library. It also has the copyright lines that stand only in source files. The build stops if the toolchain's own notices are not the reviewed ones.
 
-`zune-core` and `zune-jpeg` are left out of the notices, because part of `zune-jpeg` comes from stb on unsettled terms. The build stops if the linker's map shows any code of theirs, or if the program contains their name. Neither can rule out code that the compiler copied into a function of another package. An arm64 build with line tables was searched for that once, on 23 December 2026, and named no source file of theirs. No build repeats that search.
+The engine also holds small start-up files of GCC and of the GNU C library, whose terms allow that. For the function `_start` on arm64, glibc does so only since version 2.37. So the arm64 build takes `Scrt1.o` from Debian's glibc 2.41, pinned by hash, and everything else from the Debian 12 image. The build stops if the map shows another `Scrt1.o`, or if the program has that file's constant `_IO_stdin_used`, which has no such permission.
+
+The released `rust-sbom.json` lists the build's packages and does not have the word `blocked`. **That is not a clearance.** The [source check](rights/README.md) still says `blocked`, and no build changes that. A reviewer checks the final commit, and the owner decides about publishing.
+
+`zune-core` and `zune-jpeg` are left out of the notices, because the origin of parts of `zune-jpeg` (stb, libjpeg-turbo) is not settled. The build stops if the linker's map shows any code of theirs, if the map is not complete, or if the program contains their name. Neither can rule out code that the compiler copied into a function of another package. An arm64 build with line tables was searched for that once, on 23 December 2026, and named no source file of theirs. No build repeats that search.
 
 ## Bind an Android code to an immutable manifest
 

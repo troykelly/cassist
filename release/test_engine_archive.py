@@ -8,8 +8,10 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from release.engine_archive import MODES, PLATFORMS, Refused, pack, unpack
+from release import engine_archive
+from release.engine_archive import PLATFORMS, Refused, folder_name, pack, unpack
 from release.versions import Version
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,7 +41,12 @@ class ArchiveTests(unittest.TestCase):
             shipped = json.load(archive.extractfile(f"{FOLDER}/release.json"))
         self.assertEqual([(m.name, m.mode, m.isdir(), m.isfile()) for m in members],
                          [(FOLDER, 0o755, True, False),
-                          *((f"{FOLDER}/{name}", mode, False, True) for name, mode in MODES.items())])
+                          (f"{FOLDER}/cassist-engine", 0o755, False, True),
+                          (f"{FOLDER}/release.json", 0o644, False, True),
+                          (f"{FOLDER}/LICENSE", 0o644, False, True),
+                          (f"{FOLDER}/THIRD-PARTY-NOTICES.txt", 0o644, False, True),
+                          (f"{FOLDER}/rust-sbom.json", 0o644, False, True)])
+        self.assertEqual(folder_name(VERSION, "x86_64-unknown-linux-gnu"), FOLDER.replace("arm64", "amd64"))
         self.assertEqual({(m.uid, m.gid, m.mtime, m.uname, m.gname, m.linkname) for m in members}, {(0, 0, 0, "", "", "")})
         self.assertEqual(shipped, {
             "schema": 1, "version": str(VERSION), "commit": COMMIT, "target": ARM, "network_control": False,
@@ -74,6 +81,8 @@ class ArchiveTests(unittest.TestCase):
                 pack({**good, **change}, VERSION, COMMIT, ARM)
         with self.assertRaises(Refused):
             pack({name: data for name, data in good.items() if name != "LICENSE"}, VERSION, COMMIT, ARM)
+        with patch.object(engine_archive, "MAX_FILE", 511), self.assertRaisesRegex(Refused, "too large"):
+            pack(good, VERSION, COMMIT, ARM)
         for commit in (COMMIT[:40], COMMIT.upper(), COMMIT + "\n"):
             files = {**good, "rust-sbom.json": json.dumps({"commit": commit, "target": ARM}).encode()}
             with self.subTest(commit=commit), self.assertRaises(Refused):
@@ -99,6 +108,9 @@ class ArchiveTests(unittest.TestCase):
             path = output / f"{FOLDER}.tar"
             self.assertEqual(json.loads(first.stdout)["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
             path.unlink()
+            (source / "extra").write_bytes(b"x")
+            self.assertEqual(run().returncode, 1)
+            (source / "extra").unlink()
             (source / "LICENSE").unlink()
             (source / "LICENSE").symlink_to(source / "rust-sbom.json")
             self.assertEqual(run().returncode, 1)
