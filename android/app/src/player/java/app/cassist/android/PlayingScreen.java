@@ -133,6 +133,7 @@ final class PlayingScreen {
 
         text(answer, now.answer() == 0 ? null : root.getContext().getString(now.answer()));
         shown(browse, now.choose());
+        browse.setText(latest.viewOnly() ? R.string.browse_look : R.string.browse_open);
         shown(reconnect, now.reconnect());
 
         var gone = snapshot == null ? null : snapshot.skipped();
