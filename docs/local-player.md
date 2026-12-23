@@ -236,6 +236,7 @@ Start the player, or run this as the user who started it.
 Network control of this player is off, so it cannot be used from other devices.
 To turn it on, start the player with the options --state FOLDER and
 --lan-address ADDRESS:PORT. Its --device must begin with plughw:.
+With --speakers, it needs no --device.
 ```
 
 ```text
@@ -410,13 +411,15 @@ this, because systemd ends all its processes together. That has not been tested 
 machine yet.
 
 Network control works only if the player uses a sound card directly, with a `--device`
-that begins with `plughw:`. With PulseAudio, PipeWire or `default` it stays off and says
+that begins with `plughw:`, or [sends to speakers](#several-speakers). With PulseAudio, PipeWire or `default` it stays off and says
 `lan_sound_not_direct`, because a sound server can start programs without these limits.
 
 These limits do not keep `ffmpeg` from reading your other files. If you start the player
 by hand, that includes the terminal in which `pair` shows a code. The command `pair` closes
 its memory to other programs, which makes a code harder to read there, not impossible. What
-it reads can only leave as sound.
+it reads can only leave as sound. **With `--speakers`, that sound goes through your local
+network unencrypted.** A music file that takes over `ffmpeg` could so send your other files
+to any computer there.
 
 An older version of the player, for example after a rollback, accepts the pairings only
 at the address that was saved last. At any other one, its network control does not
@@ -502,8 +505,14 @@ What to know before you turn it on:
 
 - **Everyone in your local network can listen**, and can forge music or time for the
   speakers. Nothing is encrypted. Use it only in a network that you trust.
-- Strangers in the network cannot control the player this way. It takes at most eight
-  questions every 5 ms and answers none with more than it was asked. Music goes first.
+- **A music file that takes over `ffmpeg` could send your other files to everyone in the
+  network, as sound.** The limits that come with `--state` do not prevent that. Play only
+  files from sources that you trust.
+- Strangers in the network cannot control the player this way. It looks for at most eight
+  questions every 5 ms and answers none with more than it was asked. Music goes first. But
+  many questions of a stranger can keep your speakers from getting an answer.
+- A firewall on this computer must let UDP in on the second port.
+- A paused player goes on sending silence.
 - If the network fails, the player goes on and the packets are lost.
 - If the address does not belong to this computer, or a port is taken, the player does
   not start: `speakers_unavailable`.

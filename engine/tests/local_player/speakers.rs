@@ -20,6 +20,8 @@ struct Recorder {
     thread: Option<JoinHandle<()>>,
     /// Sequence number, timestamp and SSRC of each packet.
     headers: Arc<Mutex<Vec<(u16, u32, u32)>>>,
+    /// When each of them arrived.
+    arrived: Arc<Mutex<Vec<Instant>>>,
 }
 
 impl Recorder {
@@ -31,9 +33,13 @@ impl Recorder {
         socket
             .set_read_timeout(Some(Duration::from_millis(20)))
             .unwrap();
+        // The kernel may allow less. A busy machine then loses packets sooner.
+        let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(4 << 20);
         let stop = Arc::new(AtomicBool::new(false));
         let headers = Arc::new(Mutex::new(Vec::new()));
+        let arrived = Arc::new(Mutex::new(Vec::new()));
         let (stopped, seen) = (Arc::clone(&stop), Arc::clone(&headers));
+        let times = Arc::clone(&arrived);
         let thread = std::thread::spawn(move || {
             let mut file = fs::OpenOptions::new()
                 .create(true)
@@ -46,6 +52,7 @@ impl Recorder {
                     continue;
                 };
                 assert_eq!(from, address.music());
+                times.lock().unwrap().push(Instant::now());
                 let packet = Packet::parse(&bytes[..length]).unwrap();
                 assert_eq!(packet.payload_type, 96);
                 assert_eq!(packet.payload.len(), PACKET_FRAMES * 4);
@@ -62,6 +69,7 @@ impl Recorder {
             stop,
             thread: Some(thread),
             headers,
+            arrived,
         }
     }
 
@@ -119,9 +127,14 @@ fn ask(follower: &mut Follower, clock: &RawClock) {
     loop {
         assert!(Instant::now() < deadline, "no answer about the time");
         follower.ask(|| clock.now()).unwrap();
-        std::thread::sleep(Duration::from_millis(10));
-        if matches!(follower.hear(|| clock.now()).unwrap(), Heard::Answer { .. }) {
-            return;
+        // Long enough for an answer on a busy machine. Only the latest one counts.
+        let patience = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < patience {
+            match follower.hear(|| clock.now()).unwrap() {
+                Heard::Answer { .. } => return,
+                Heard::Nothing => std::thread::sleep(Duration::from_millis(1)),
+                Heard::Dropped => {}
+            }
         }
     }
 }
@@ -183,6 +196,9 @@ fn every_sample_is_sent_once_in_one_stream_whatever_is_played() {
 #[test]
 fn a_flood_of_questions_neither_stops_nor_alters_the_music() {
     let (fixture, address, recorder) = with_speakers();
+    // Before any packet, or none could count as late.
+    let began = Instant::now();
+    let clock = RawClock::new().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let flood: Vec<_> = [0, 56, 1_400]
         .map(|length| {
@@ -215,12 +231,48 @@ fn a_flood_of_questions_neither_stops_nor_alters_the_music() {
     for thread in flood {
         assert!(thread.join().unwrap() > 1_000);
     }
-    assert_eq!(fixture.runs(0), [0..96_000]);
+    let runs = fixture.runs(0);
+    assert_eq!((runs.len(), &runs[0]), (1, &(0..96_000)));
     recorder.assert_one_stream();
     // Whoever asks after that gets an answer again.
-    let clock = RawClock::new().unwrap();
     let mut follower = Follower::connect(address.time()).unwrap();
     ask(&mut follower, &clock);
+    // The music came in time too, not only in order. A few packets may be late
+    // because this machine was busy.
+    let now = clock.now().unwrap();
+    let arrived = recorder.arrived.lock().unwrap().clone();
+    let headers = recorder.headers.lock().unwrap().clone();
+    let in_time = headers
+        .iter()
+        .zip(&arrived)
+        .filter(|((_, timestamp, ssrc), at)| {
+            let due = follower.due(*ssrc, *timestamp, now).unwrap();
+            // Both clocks are the same one, read from different beginnings.
+            let at = at.saturating_duration_since(began).as_nanos() as i64;
+            at < due.ns + due.error_ns as i64
+        });
+    assert!(in_time.count() * 10 >= headers.len() * 9);
+}
+
+#[test]
+fn stop_next_and_previous_discard_what_waits_and_keep_the_stream() {
+    let (fixture, _, recorder) = with_speakers();
+    for name in ["album/1.flac", "album/2.flac"] {
+        fixture.track(name, LONG);
+    }
+    fixture.accept(&["play", "album"]);
+    fixture.wait_for_signal();
+    for (command, position) in [("next", 2), ("previous", 1)] {
+        let before = fixture.runs(0).len();
+        fixture.accept(&[command]);
+        assert_eq!(fixture.status()["queuePosition"], position);
+        fixture.wait("the other track", |fixture| fixture.runs(0).len() > before);
+        assert_eq!(fixture.runs(0).last().unwrap().start, 0);
+    }
+    fixture.accept(&["stop"]);
+    assert_eq!(fixture.status(), stopped());
+    fixture.wait_for_silence();
+    recorder.assert_one_stream();
 }
 
 #[test]
@@ -263,9 +315,13 @@ fn real_ffmpeg_reaches_the_network_unchanged() {
     fs::create_dir(&album).unwrap();
     let mut expected = Vec::new();
     for seed in ["1", "2"] {
-        let noise = format!("anoisesrc=seed={seed}:amplitude=0.5:sample_rate=48000:duration=2");
+        // Two different channels, so that exchanged ones would show.
+        let one = |seed: &str| {
+            format!("anoisesrc=seed={seed}:amplitude=0.5:sample_rate=48000:duration=2")
+        };
+        let noise = format!("{}[a];{}[b];[a][b]amerge", one(seed), one("9"));
         let track = album.join(format!("{seed}.flac"));
-        let format = ["-ac", "2", "-sample_fmt", "s16"];
+        let format = ["-sample_fmt", "s16"];
         run(
             &[&["-f", "lavfi", "-i", &noise][..], &format].concat(),
             &track,

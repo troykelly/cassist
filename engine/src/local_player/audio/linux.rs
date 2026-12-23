@@ -499,6 +499,7 @@ struct Owner {
 impl Drop for Owner {
     fn drop(&mut self) {
         self.active = None;
+        self.speakers = None;
         if thread::panicking() {
             self.board.update(|shown| {
                 shown.view.state = State::Failed;
