@@ -152,8 +152,8 @@ clipping, discontinuities, drift and recovery. They provide no hardware evidence
 
 `run_speakers.py` plays numbered clicks through the real player and two real speaker
 programs into the two cables of a loopback card, and records both. `compare.py` then
-says how far apart the speakers played each click. No result is
-published here yet, and the tests use made-up recordings.
+says how far apart the speakers played each click. The [results so
+far](#results-so-far) are below. The tests of these tools use made-up recordings.
 
 ### How to run
 
@@ -519,3 +519,40 @@ against the engine, so take care to give the right one.
 - **Whether both are late together.** Only the difference between them is measured.
 - **A wrong position report.** The speakers and this test rely on the same driver.
 - **The last 50 ms of a stream,** which the driver can lose. The track ends with silence.
+
+### Results so far
+
+All on 23 December 2026, on one virtual machine with Debian 13 (x86-64, kernel 6.12.122, 4
+processors) and two virtual sound cards. Real `ffmpeg`, real `aplay`, one real player and two
+real speaker programs. Every limit and prediction was fixed before its run.
+
+**Quiet network.** Engine 695270de, limit 15 ms. Read with the current `compare.py`; the first
+one had printed 0.3 instead of 0.4 ms for the 5 minutes.
+
+| Run | Clicks measured | Largest difference | Uncertainty |
+| --- | --- | --- | --- |
+| Start, 30 s | 55 of 55 | 0.2 ms | 4.1 ms |
+| 5 minutes, one speaker restarted | 594 of 595 | 0.4 ms | 4.1 ms |
+| 21 minutes, one card 0.01 % off | 2512 of 2512 | 0.5 ms | 4.7 ms |
+
+**Unfriendly network,** `network.json`, before and after two changes to the engine: lost music
+is asked for again, and a speaker goes silent only above 25 ms of possible error instead of 10.
+
+| Phase | Lost clicks, 695270de | Lost clicks, ee0258e2 | Median difference, both |
+| --- | --- | --- | --- |
+| 1 % and 5 % of packets lost | 13 of 120 | 0 of 120 | 0.0 ms |
+| The same lost in bursts | 19 of 120 | 2 of 120 | 0.0 ms |
+| Slow in one direction, as on poor Wi-Fi | 89 of 150, one speaker silent | 0 of 150 | 1.4 and 7.2 ms |
+| Delay opposite for both speakers, 7 ms | 0 of 120 | 0 of 120 | 7.0 ms |
+
+Every value was within its prediction, for both engines, in all 13 phases. The
+speakers of ee0258e2 also say how exact they are, and never claimed more than was measured
+(the check sees only both limits together). Those of 695270de do not say it.
+
+**What this shows:** on a quiet network, the two were no further apart than about 5 ms. The
+smaller numbers are below what the method can tell. Lost packets no longer make many gaps.
+**With an unequal delay, the speakers play about 7 ms apart and cannot know it.**
+
+**What it does not show:** one computer, one clock and virtual cards. The bad network was made
+by the kernel, and its values are mostly assumptions. No real sound card, loudspeaker, second
+computer or Wi-Fi was used, and nobody listened.
