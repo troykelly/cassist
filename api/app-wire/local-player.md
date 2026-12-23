@@ -91,7 +91,6 @@ the existing limit of four watches per controller also applies. Excess gets
 | `queue` | Null for a single file. Otherwise `position` from 1, `length`, and `truncated` if the folder holds more files than the queue |
 | `skipped` | Null if nothing was skipped. Otherwise `count`, and the `lastTitle` tried with its `lastError` |
 | `error` | An [error name](#player-error-names) when `state` is `failed`, otherwise null |
-| `volume` | The [volume](#volume) that was set, a whole number from 0 to 100. Also while nothing plays |
 
 All fields are always present. `queue` and `skipped` have the meaning and lifetime
 that [player status](../../docs/local-player.md#use) gives them. So `skipped` can
@@ -184,7 +183,6 @@ An attempt that reaches no engine leads back to the usual delays.
 | `{kind: "next"}`, `{kind: "previous"}` | Changes track. `next` on the last file ends playback |
 | `{kind: "stop"}` | Stops, and clears the queue and skips. Also accepted when nothing is playing |
 | `{kind: "seek", positionMs, trackInstance}` | Moves within that track instance |
-| `{kind: "volume", percent}` | Sets the [volume](#volume), a whole number from 0 to 100. Also accepted when nothing is playing |
 
 A `play` of a folder begins with its first file. A book or an episode from a music server is
 the exception: it begins where the owner's account stopped on that server, which can be in a
@@ -195,24 +193,6 @@ comparison made earlier could be out of date. A mismatch is rejected with
 `stale_track` and changes nothing. If several reasons apply to a seek, the first of
 `invalid_position`, `not_active` and `stale_track` is given. So a seek after the music
 has ended gets `not_active`, whatever instance it names.
-
-### Volume
-
-- 100 leaves the sound as it is. Below it, the scale follows hearing and not the amplitude:
-  the amplitude is the cube of the share, so 50 gives an eighth. 0 is silent. A client
-  shows the number, and derives nothing else from it.
-- `accepted` means that the player has the value, not that it is heard yet. That takes about
-  a third of a second, because sound that is already queued comes first.
-- One change of the value causes one event. Setting the value that it already has is
-  `accepted` and causes none. It is no jump, and `trackInstance` stays the same.
-- There is no mute. A client may set 0, and later the value that it had before.
-- A client that sends values while somebody drags a slider has at most one such command
-  without a reply. It then sends only the newest value, and drops a waiting one after an
-  [unknown outcome](#unknown-outcomes) or a lost connection. While it waits, other commands
-  of the same controller get `rate_limited`, except `stop`: see the [limits](#limits).
-- The value belongs to the player, not to a controller. It outlasts tracks, `stop` and a
-  restart of the player. After a restart of the computer it is 100 again, and also after its
-  owner has logged out, unless that user's services go on then.
 
 ### Outcomes
 
@@ -844,7 +824,7 @@ These do not block the contract, but clients should know them:
 
 - **An automation cannot start a chosen folder yet.** Identifiers cannot be stored, and
   version 1 has no lasting reference to a folder or favourite. A user has to browse.
-- There is no mute, no artwork, and no artist, album or other tag. A track has
+- The [volume](player-volume.md) is an addition of its own. There is no mute, no artwork, and no artist, album or other tag. A track has
   only the title from its file name.
 - `durationMs` stays null for files that state no length, such as raw AAC.
 - A wait for storage or decoding is not shown while it lasts, and neither are names left

@@ -28,7 +28,7 @@ fn event() -> Event {
             last_error: "decoder_failed",
         }),
         error: None,
-        volume: 40,
+        volume: Some(40),
         jumps: 3,
     }
 }
@@ -70,7 +70,7 @@ fn the_largest_event_stays_below_4_kib() {
     event.track.as_mut().unwrap().instance = (1 << 53) - 1;
     event.skipped.as_mut().unwrap().last_title = title;
     event.error = Some("decoder_unavailable");
-    event.volume = 100;
+    event.volume = Some(100);
     let now = std::time::Instant::now();
     let snapshot = Snapshot {
         sampled_at: now,
@@ -98,7 +98,7 @@ fn a_change_of_any_field_is_an_event() {
         |event| event.queue = None,
         |event| event.skipped.as_mut().unwrap().count += 1,
         |event| event.error = Some("internal"),
-        |event| event.volume += 1,
+        |event| event.volume = Some(41),
         |event| event.jumps += 1,
     ];
     for change in changes {

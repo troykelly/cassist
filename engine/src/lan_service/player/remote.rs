@@ -156,7 +156,7 @@ fn shown(snapshot: remote::Snapshot) -> watch::Snapshot {
                 last_error: playback_error(skipped.last_error),
             }),
             error: error.map(playback_error),
-            volume,
+            volume: Some(volume),
             jumps,
         },
     }

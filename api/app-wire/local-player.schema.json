@@ -174,11 +174,6 @@
               "type": "null"
             }
           ]
-        },
-        "volume": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 100
         }
       },
       "required": [
@@ -187,8 +182,7 @@
         "track",
         "queue",
         "skipped",
-        "error",
-        "volume"
+        "error"
       ],
       "additionalProperties": false,
       "allOf": [
@@ -400,24 +394,6 @@
             "kind",
             "positionMs",
             "trackInstance"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "const": "volume"
-            },
-            "percent": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 100
-            }
-          },
-          "required": [
-            "kind",
-            "percent"
           ],
           "additionalProperties": false
         }
