@@ -18,7 +18,7 @@ use std::{
 /// Entries examined per request, whether or not they are playable.
 const MAX_SCANNED: usize = 16_384;
 /// Entries returned per request, and the most tracks in one queue.
-const MAX_LISTED: usize = 1_024;
+pub(super) const MAX_LISTED: usize = 1_024;
 
 /// What a path of a copy begins with. No path in the library begins with a slash.
 pub(super) const COPIES: &str = "/source/";
@@ -68,6 +68,10 @@ impl Library {
             #[cfg(test)]
             hang: tokio::sync::RwLock::new(()),
         })
+    }
+
+    pub(super) fn has_copies(&self) -> bool {
+        self.copies.is_some()
     }
 
     /// `root` is that of `open`. The copies must not be in it, where they could be
@@ -312,7 +316,7 @@ impl Listing {
 /// Compares names as people do: runs of ASCII digits by value, so `2` comes
 /// before `10`, and letters without regard to case. Names that differ only in
 /// case or leading zeros fall back to the order of their bytes.
-fn natural_order(left: &str, right: &str) -> Ordering {
+pub(super) fn natural_order(left: &str, right: &str) -> Ordering {
     let digits = |text: &str| {
         text.bytes()
             .take_while(|byte| byte.is_ascii_digit())
@@ -360,7 +364,7 @@ fn check_path(path: &str) -> Result<(), &'static str> {
 }
 
 /// Rejects characters that could break a line or reorder terminal output.
-fn displayable(text: &str) -> bool {
+pub(super) fn displayable(text: &str) -> bool {
     !text.chars().any(|character| {
         character.is_control()
             || matches!(

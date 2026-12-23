@@ -7,6 +7,7 @@
 //! when a sample *should* be heard, never when it was.
 
 use std::{
+    cell::RefCell,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
 };
@@ -17,8 +18,8 @@ pub const SAMPLE_RATE: u32 = 48_000;
 /// parts per billion of local time.
 /// The limits of an [`Offset`] hold only while this is true.
 pub const MAX_RATE_PPB: u32 = 500_000;
-/// Questions and answers have this one size, so a forged question cannot make
-/// the sender send more than was sent to it.
+/// Questions about the time and their answers have this one size, so a forged one cannot
+/// make the sender send more than was sent to it. For lost music, see [`Wanted`].
 pub const MESSAGE_BYTES: usize = 56;
 
 const SECOND: u64 = 1_000_000_000;
@@ -31,6 +32,10 @@ const MAGIC: [u8; 4] = *b"CsTm";
 const VERSION: u8 = 1;
 const QUESTION: u8 = 1;
 const ANSWER: u8 = 2;
+const WANTED: u8 = 3;
+/// Computers whose questions are remembered, and for how long.
+const KNOWN: usize = 32;
+const KNOWN_NS: u64 = 5 * SECOND;
 
 /// One question and its answer, in nanoseconds. Each side reads its own clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,6 +260,35 @@ fn read_question(bytes: &[u8]) -> Option<u64> {
     (*bytes == message(QUESTION, nonce)).then_some(nonce)
 }
 
+/// Packets of music that a speaker did not get. It has the size of a question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wanted {
+    pub ssrc: u32,
+    /// Sequence number that belongs to the lowest bit of `missing`.
+    pub first: u16,
+    /// One bit for each packet from there on.
+    pub missing: u64,
+}
+
+impl Wanted {
+    pub fn write(&self) -> [u8; MESSAGE_BYTES] {
+        let mut bytes = message(WANTED, self.missing);
+        bytes[16..20].copy_from_slice(&self.ssrc.to_be_bytes());
+        bytes[20..22].copy_from_slice(&self.first.to_be_bytes());
+        bytes
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let bytes: &Message = bytes.try_into().ok()?;
+        let wanted = Self {
+            ssrc: word(bytes, 16),
+            first: u16::from_be_bytes([bytes[20], bytes[21]]),
+            missing: long(bytes, 8),
+        };
+        (wanted.write() == *bytes).then_some(wanted)
+    }
+}
+
 impl Answer {
     fn write(&self) -> Message {
         let mut bytes = message(ANSWER, self.nonce);
@@ -342,12 +376,16 @@ pub enum Answered {
     /// gets none asks again.
     Dropped,
     Sent,
+    /// A computer that lately asked for the time misses these packets.
+    Wanted(Wanted, SocketAddr),
 }
 
-/// The sender's side. It keeps nothing about those who ask.
+/// The sender's side. About those who ask, it keeps only their addresses, for a moment.
 pub struct Responder {
     socket: UdpSocket,
     clock: u64,
+    /// Who asked for the time, and when that was.
+    known: RefCell<[Option<(IpAddr, u64)>; KNOWN]>,
 }
 
 impl Responder {
@@ -357,6 +395,7 @@ impl Responder {
         Ok(Self {
             socket,
             clock: random()?,
+            known: RefCell::new([None; KNOWN]),
         })
     }
 
@@ -382,7 +421,9 @@ impl Responder {
         };
         let received = now()?;
         let Some(nonce) = read_question(&bytes[..length]) else {
-            return Ok(Answered::Dropped);
+            let wanted = Wanted::read(&bytes[..length]);
+            let wanted = wanted.filter(|_| self.knows(from.ip(), received));
+            return Ok(wanted.map_or(Answered::Dropped, |wanted| Answered::Wanted(wanted, from)));
         };
         let anchor = timeline.map(|timeline| timeline.anchor(received));
         let answer = Answer {
@@ -398,9 +439,40 @@ impl Responder {
             return Ok(Answered::Dropped);
         }
         Ok(match self.socket.send_to(&answer.write(), from) {
-            Ok(MESSAGE_BYTES) => Answered::Sent,
+            Ok(MESSAGE_BYTES) => {
+                self.remember(from.ip(), received);
+                Answered::Sent
+            }
             _ => Answered::Dropped,
         })
+    }
+}
+
+impl Responder {
+    /// Sends a packet of music again, to this speaker alone. It may be lost too.
+    pub fn repeat(&self, packet: &[u8], to: SocketAddr) {
+        let _ = self.socket.send_to(packet, to);
+    }
+
+    fn knows(&self, ip: IpAddr, now: u64) -> bool {
+        let known = self.known.borrow();
+        let mut known = known.iter().flatten();
+        known.any(|(known, at)| *known == ip && now.saturating_sub(*at) < KNOWN_NS)
+    }
+
+    /// Replaces the one that asked longest ago, if there is no other place.
+    fn remember(&self, ip: IpAddr, now: u64) {
+        let mut known = self.known.borrow_mut();
+        let own = known
+            .iter()
+            .position(|known| known.is_some_and(|(known, _)| known == ip));
+        let oldest = || {
+            let ages = known.iter().enumerate();
+            ages.min_by_key(|(_, known)| known.map_or(0, |(_, at)| at + 1))
+                .map_or(0, |(index, _)| index)
+        };
+        let place = own.unwrap_or_else(oldest);
+        known[place] = Some((ip, now));
     }
 }
 
