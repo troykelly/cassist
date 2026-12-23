@@ -633,7 +633,9 @@ fn a_folder_that_is_not_used_is_shut_and_locked() {
     // Also beside a player that uses the folder.
     let (beside, _) = keep_shut(&path, drop);
     assert!(beside.is_some() && folder.is_untouched());
-    // Open for a moment, and closed again before anybody looked.
+    // Open for a moment, and closed again before anybody looked. Older kernels count
+    // the time of a change in steps of up to 10 ms.
+    std::thread::sleep(Duration::from_millis(20));
     state.mode("", 0o700);
     state.mode("", 0o400);
     assert!(!folder.is_untouched());

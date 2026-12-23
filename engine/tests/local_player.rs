@@ -1163,10 +1163,17 @@ syswrite(STDOUT, pack('f<*', (0.5, 0.5) x $done));
     told.retain(|frame| *frame != [0; 4]);
     assert_eq!(told, [SIGNAL]);
     assert_eq!(fs::metadata(&state).unwrap().mode() & 0o7777, 0o400);
+
+    // Without the limits, and with the folder open, the same script can do it all.
+    // Otherwise a mistake in it would look like a protection.
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let free = Command::new(fixture.path("ffmpeg")).output().unwrap();
+    assert_eq!(free.stdout.len(), 127 * 8);
 }
 
 /// Decoders that were taken over, and outlive their player. They end by
-/// themselves after a minute, should the test fail.
+/// themselves after five minutes, should the test fail: long enough for the two
+/// starts beside one of them on a slow machine.
 struct Stayed(Pid);
 
 impl Stayed {
@@ -1228,7 +1235,7 @@ my %arg = map { $ARGV[$_] => $ARGV[$_ + 1] } 0 .. $#ARGV - 1;
 open(my $track, '<', $arg{'-i'} =~ s/^file://r) or exit 1;
 if (<$track> eq 'stay') {
     threads->create(sub {
-        exec '/usr/bin/perl', '-e', 'my $end = time + 60; 1 while time < $end', 'ROOT/stays'
+        exec '/usr/bin/perl', '-e', 'my $end = time + 300; 1 while time < $end', 'ROOT/stays'
     })->join;
 }
 binmode STDOUT;
@@ -1475,7 +1482,11 @@ fn a_killed_backup_leaves_nothing_to_read() {
         for entry in fs::read_dir(fixture.runtime.join("cassist")).unwrap() {
             let entry = entry.unwrap();
             if entry.file_name().to_string_lossy().starts_with("backup-") {
-                assert_eq!(entry.metadata().unwrap().len(), 0);
+                match entry.metadata() {
+                    Ok(found) => assert_eq!(found.len(), 0),
+                    // The player may only now come to the request of the killed one.
+                    Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+                }
             }
         }
     }
