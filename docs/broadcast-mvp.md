@@ -127,8 +127,9 @@ These minimum product cases do not replace normative requirements:
 3. Expose acquiring, locked, degraded, lost and requalifying states per route.
    Predeclare numeric lock, freshness, holdover and recovery bounds. No live
    start before lock and preroll. Bound reordering; count late, missing and
-   duplicate packets. Mark PCM gaps as silence without playback credit; flag
-   invalid AES3 intervals and suspend rather than fabricate transparent data.
+   duplicate packets. Mark PCM gaps as silence without playback credit; mark
+   invalid AES3 intervals as invalid and never fabricate transparent data; the
+   output goes on, and is suspended only where the standard forbids sending.
    On stale timing, grandmaster change or excessive error invalidate queued
    mappings and withdraw sync status. The output [does not falter](architecture.md#router-inputs-outputs-and-routes):
    it goes on in the engine's own time, marked as not synchronised. Suspend delivery

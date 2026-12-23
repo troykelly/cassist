@@ -173,7 +173,8 @@ for versioning, deployment and publication rules.
 
 ## Hosted scope
 
-**Required.** The portal and payments do not come before the MVP. Local use, the web
+**Required,** but nothing on this list comes before the MVP: portal, payments and
+remote browse. Local use, the web
 interface and the Android app at home are free and need no account. The price below
 is only for use from outside.
 

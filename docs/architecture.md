@@ -104,8 +104,9 @@ Measure physical outputs with a common capture clock and impulses at startup,
 steady state, after rejoin and under load. Publish protocol/device-specific skew
 limits, p50/p95/p99/max error, drift and recovery time before claiming support.
 Separate group-managed timing from independently controlled sinks. Do not double
-address group members. Test channel isolation. Refuse or explicitly suspend a
-stereo pair outside tolerance; never silently degrade. A receiver without a
+address group members. Test channel isolation. Refuse to start a
+stereo pair outside tolerance. If a playing pair leaves it, go on, correct it and
+show it as not synchronised; never silently degrade. A receiver without a
 measurable timing guarantee is not a verified synchronised endpoint.
 
 ## Broadcast input and output boundaries
