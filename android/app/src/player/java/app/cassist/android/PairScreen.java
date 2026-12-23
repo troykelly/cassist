@@ -17,6 +17,7 @@ final class PairScreen {
     private final TextView addressError, codeError, problem, progress;
     private final Button submit, cancel;
     private PairingFlow.Outcome shown;
+    private int keyboard;
 
     PairScreen(View root, Home home) {
         this.home = home;
@@ -35,9 +36,12 @@ final class PairScreen {
         watch(code, text -> home.code = text);
         submit.setOnClickListener(v -> home.pair());
         cancel.setOnClickListener(v -> home.back());
-        // The keyboard changes the height a moment after the focus.
-        root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
-            if (b - t != ob - ot) reveal(code.hasFocus() ? code : address);
+        // The keyboard comes a moment after the focus, as padding of the scrolling form.
+        var form = root.findViewById(R.id.form);
+        form.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (v.getPaddingBottom() == keyboard) return;
+            keyboard = v.getPaddingBottom();
+            reveal(code.hasFocus() ? code : address);
         });
         code.setOnEditorActionListener((v, action, event) -> { if (submit.isEnabled()) home.pair(); return true; });
     }
