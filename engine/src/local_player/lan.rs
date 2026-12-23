@@ -566,6 +566,12 @@ impl Lan {
         matches!(self.source, Source::Unusable(OFF))
     }
 
+    /// The state folder, once `claim` has taken it. It stays open for this process, although
+    /// it is shut for every other.
+    pub(super) fn folder(&self) -> Option<Arc<Folder>> {
+        self.claimed.get()?.as_ref().ok().cloned()
+    }
+
     /// Call this after `claim`. `Some` if that was all that was wanted: then nothing else
     /// of this is needed any more.
     pub(super) fn off(&self, audio: &audio::Config) -> Option<Off> {

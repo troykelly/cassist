@@ -140,12 +140,17 @@ impl Engine {
 
     /// The app socket, with the player extension that the reply must confirm.
     fn open(&self, token: &str) -> Device {
+        self.open_with(token, "")
+    }
+
+    /// `more` is one more header line that the engine must echo.
+    fn open_with(&self, token: &str, more: &str) -> Device {
         let mut tls = self.connect(&self.pin).unwrap();
         write!(
             tls,
             "GET /v1/app HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
-             Sec-WebSocket-Protocol: cassist.app.v1\r\nCassist-Local-Player: 1\r\n\
+             Sec-WebSocket-Protocol: cassist.app.v1\r\nCassist-Local-Player: 1\r\n{more}\
              Authorization: Bearer {token}\r\n\r\n",
             self.address
         )
@@ -159,6 +164,14 @@ impl Engine {
         let head = String::from_utf8(head).unwrap();
         assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
         assert_eq!(head.matches("\r\nCassist-Local-Player: 1\r\n").count(), 1);
+        for header in [
+            "Cassist-Player-Volume",
+            "Cassist-Player-Tags",
+            "Cassist-Player-Preparing",
+        ] {
+            assert_eq!(head.contains(header), more.contains(header), "{header}");
+        }
+        assert!(head.contains(more));
         let mut device = Device {
             socket: WebSocket::from_raw_socket(tls, Role::Client, None),
             last: 0,
@@ -289,13 +302,17 @@ fn code(fixture: &Fixture, address: &str, command: &[&str]) -> String {
 
 /// A new device that may control the player and watches it.
 pub(super) fn paired(fixture: &Fixture, address: &str) -> Device {
+    paired_with(fixture, address, "")
+}
+
+pub(super) fn paired_with(fixture: &Fixture, address: &str, more: &str) -> Device {
     fixture.wait("network control", |fixture| {
         fixture.status()["lan"]["state"] == "running"
     });
     let engine = Engine::from_code(&code(fixture, address, &["pair"]));
     let (status, receipt) = engine.pair();
     assert_eq!(status, 201);
-    let mut device = engine.open(receipt["accessToken"].as_str().unwrap());
+    let mut device = engine.open_with(receipt["accessToken"].as_str().unwrap(), more);
     device.start_watch();
     device
 }
@@ -323,7 +340,10 @@ fn pair_and_control(mut fixture: Fixture, address: &str, seek_ms: u64) {
     assert!(!listed.contains(&token) && !listed.contains(&engine.grant));
     assert_eq!(engine.capabilities(&token), 200);
 
-    let mut device = engine.open(&token);
+    let mut device = engine.open_with(
+        &token,
+        "Cassist-Player-Volume: 1\r\nCassist-Player-Tags: 1\r\n",
+    );
     device.start_watch();
     assert_eq!(device.shown["state"], "stopped");
     assert_eq!(device.shown["controlAllowed"], true);
@@ -376,6 +396,13 @@ fn pair_and_control(mut fixture: Fixture, address: &str, seek_ms: u64) {
     device.until("a second pause", |shown| shown["state"] == "paused");
     assert!(device.position() > seek_ms);
     assert_eq!(device.shown["track"]["trackInstance"], instance);
+
+    assert_eq!(device.shown["tags"], Value::Null);
+    assert_eq!(device.shown["volume"], 100);
+    device.command(&json!({"kind": "volume", "percent": 40}));
+    device.until("the volume", |shown| shown["volume"] == 40);
+    assert_eq!(device.shown["track"]["trackInstance"], instance);
+    assert_eq!(fixture.status()["volume"], 40);
 
     device.command(&json!({"kind": "next"}));
     device.until("the next track", |shown| {

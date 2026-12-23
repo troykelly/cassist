@@ -7,6 +7,7 @@
 //! second of it can still be queued in the output pipe, `aplay` and ALSA.
 
 use crate::speaker_stream::Address;
+use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     os::fd::OwnedFd,
@@ -161,6 +162,36 @@ pub(super) enum State {
     Failed,
 }
 
+/// The volume, from 0 to 100.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub(super) struct Percent(u8);
+
+impl Percent {
+    pub(super) const FULL: Self = Self(100);
+
+    pub(super) fn get(self) -> u8 {
+        self.0
+    }
+}
+
+impl TryFrom<u8> for Percent {
+    type Error = &'static str;
+
+    fn try_from(percent: u8) -> Result<Self, Self::Error> {
+        if percent > 100 {
+            return Err("above 100");
+        }
+        Ok(Self(percent))
+    }
+}
+
+impl From<Percent> for u8 {
+    fn from(percent: Percent) -> Self {
+        percent.0
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Status {
     pub(super) state: State,
@@ -170,9 +201,12 @@ pub(super) struct Status {
     pub(super) instance: Option<u64>,
     /// As the file states it. `None` if it does not, or is not yet read.
     pub(super) duration_ms: Option<u64>,
+    /// As the file names itself. Read together with the length.
+    pub(super) tags: Tags,
     /// Seeks accepted since the server started. A difference means that the
     /// position jumped, even if several changes were noticed as one.
     pub(super) seeks: u64,
+    pub(super) volume: Percent,
     /// Rises with each real pause and resume, and when the position turns out
     /// to be more than a second from where it should be by then.
     pub(super) clock_breaks: u64,
@@ -247,6 +281,7 @@ impl Error {
 
 pub(super) use board::Changes;
 pub(super) use handover::{Command, Completion, Refusal};
+pub(super) use length::Tags;
 pub(super) use linux::{Player, MAX_POSITION_MS};
 pub(super) use process::{have_limits, output_error, try_limits};
 

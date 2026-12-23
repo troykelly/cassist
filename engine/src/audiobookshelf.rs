@@ -478,11 +478,13 @@ impl Client {
             tracks,
             bytes,
             start,
+            title,
         } = wire::originals(&bytes, &target)?;
         Ok(Originals {
             tracks,
             bytes,
             start,
+            title,
             client: self,
             target,
         })
@@ -524,6 +526,7 @@ pub struct Originals<'a> {
     tracks: Vec<Track>,
     bytes: Option<u64>,
     start: Option<Start>,
+    title: Option<String>,
 }
 
 /// A place in one of the files.
@@ -539,6 +542,11 @@ impl Originals<'_> {
     /// was not asked for or cannot be told.
     pub fn start(&self) -> Option<Start> {
         self.start
+    }
+
+    /// Of the book or the episode.
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
     }
 
     /// What the server says, which nobody has checked.

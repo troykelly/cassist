@@ -7,6 +7,8 @@ You need 64-bit Debian 13 (Debian 12 and Raspberry Pi OS 13: untested), and at l
 songs that you know well, each longer than two minutes. They must be FLAC, MP3, M4A, AAC or
 WAV, directly in one folder, not in folders inside it.
 
+**Not Ubuntu:** the installer refuses it with its normal settings, also 24.04 and newer.
+
 **Turn the volume down on the speaker or amplifier before you start.** A sound card can begin
 at full volume.
 
@@ -42,6 +44,8 @@ with `su`.
    aplay -l
    ```
 
+   The check should say `is complete and fits this computer`. Nothing is installed yet.
+
    Use a cable or USB output if you can. HDMI often needs a longer name: take the line that
    begins with `plughw:` and names your screen from `aplay -L`.
 
@@ -57,8 +61,10 @@ with `su`.
    If a name has `$`, `` ` ``, `"` or `\` in it, here or below, put a `\` in front of it. If it
    has `!`, run `set +H` first.
 
-   It is done when it says `is installed and healthy`. If it says `Not done:`, the list says
-   what to change.
+   It is done when it says `is installed and healthy` somewhere in what it prints. The rest is
+   for later. If it says `Not done:`, the list says what to change.
+
+   **Keep this folder:** you need it to check the player or to remove it.
 
 **If you hear nothing later,** `./install status` in this folder says why. If you built the
 player yourself, run `tools/private-install/private_install.py status` in `~/cassist`. Check

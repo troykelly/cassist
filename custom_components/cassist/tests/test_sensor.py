@@ -102,7 +102,7 @@ class SensorTest(PlayerCase):
             "loaded": True, "access": "live", "status": "failed_storage",
             "unconfirmed": False, "approval_days_left": 9,
             "player": {
-                "state": "failed", "control_allowed": True, "failure": "failed_storage",
+                "state": "failed", "control_allowed": True, "volume": None, "failure": "failed_storage",
                 "has_track": True, "length_known": True, "sample_age_ms": 1500,
                 "queue_position": 3, "queue_length": 12, "queue_cut": False,
                 "skipped_count": 2, "last_skipped_reason": "damaged",

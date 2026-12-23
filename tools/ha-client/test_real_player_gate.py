@@ -20,7 +20,7 @@ class GateTest(unittest.TestCase):
 
     def test_each_missing_or_wrong_value_is_refused(self):
         for name in GOOD:
-            for value in (None, "", "failure", "cancelled", "skipped", str(gate.MINIMUM - 1), "35.0", "-35", " 35", "٣٥"):
+            for value in (None, "", "failure", "cancelled", "skipped", str(gate.MINIMUM - 1), "36.0", "-36", " 36", "٣٦"):
                 changed = {key: one for key, one in GOOD.items() if key != name}
                 if value is not None:
                     changed[name] = value

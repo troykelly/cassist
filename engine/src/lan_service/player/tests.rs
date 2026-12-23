@@ -20,6 +20,16 @@ impl Item {
     }
 }
 
+impl Item {
+    pub(super) fn again(&self) -> Self {
+        Self {
+            folder: Arc::clone(&self.folder),
+            name: self.name.clone(),
+            on_drop: None,
+        }
+    }
+}
+
 impl Entry {
     pub(in crate::lan_service) fn new(name: &str, on_drop: Option<OnDrop>) -> Self {
         Self::Test(Item::new(name, on_drop))

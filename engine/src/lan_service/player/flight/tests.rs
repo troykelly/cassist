@@ -140,6 +140,16 @@ fn bodies_are_closed() {
                 instance: 1,
             }),
         ),
+        (
+            "command",
+            r#"{"kind":"volume","percent":0}"#,
+            Operation::Control(Control::Volume(0)),
+        ),
+        (
+            "command",
+            r#"{"kind":"volume","percent":100}"#,
+            Operation::Control(Control::Volume(100)),
+        ),
     ] {
         assert_eq!(parse(op, body), Some(expected), "{body}");
     }
@@ -171,6 +181,11 @@ fn bodies_are_closed() {
             "command",
             r#"{"kind":"seek","positionMs":1,"trackInstance":9007199254740992}"#,
         ),
+        ("command", r#"{"kind":"volume"}"#),
+        ("command", r#"{"kind":"volume","percent":101}"#),
+        ("command", r#"{"kind":"volume","percent":-1}"#),
+        ("command", r#"{"kind":"volume","percent":40.5}"#),
+        ("command", r#"{"kind":"volume","percent":"40"}"#),
         ("other", "{}"),
     ] {
         assert_eq!(parse(op, body), None, "{body}");

@@ -5,12 +5,14 @@
 //! player only reads here. While it plays a copy, it holds a shared lock on that
 //! folder, and nothing here removes a folder without the exclusive one.
 
-use super::{fetch, Problem};
-use crate::audiobookshelf::{Originals, Target};
+use super::{fetch, service::UNREACHABLE, shelf, Problem};
+use crate::audiobookshelf::{Id, Originals, Target, Track};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     fs::File,
-    io,
+    io::{self, Read},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
@@ -27,6 +29,8 @@ with a larger --limit, or stop the copy that plays now and wait a minute.";
 const CHANGING: Problem = "This copy is just being removed. Run this again.";
 /// Longer than the player takes to answer.
 const RECENT: Duration = Duration::from_secs(30);
+/// More than 4,096 files with the longest IDs and titles need.
+const MAX_LABEL: u64 = 8 * 1024 * 1024;
 /// Half of a SHA-256, in hexadecimal digits.
 const NAME: usize = 32;
 
@@ -38,6 +42,51 @@ pub(super) struct Cache {
     recent: Mutex<Option<(File, Instant)>>,
     /// Locked for as long as this exists.
     _lock: File,
+}
+
+/// What a copy is, for when the server cannot tell.
+#[derive(Deserialize, Serialize)]
+pub(super) struct Label {
+    item: String,
+    episode: Option<String>,
+    pub(super) title: String,
+    /// In the order of the server, with the ID and the title of each.
+    pub(super) files: Vec<(String, String)>,
+}
+
+impl Label {
+    fn new(target: &Target, originals: &Originals<'_>) -> Self {
+        let file = |track: &Track| {
+            let title = track.title.as_deref().map(shelf::without_extension);
+            (track.id.as_str().to_owned(), shelf::clean(title))
+        };
+        Self {
+            item: target.item_id().as_str().to_owned(),
+            episode: target.episode_id().map(|id| id.as_str().to_owned()),
+            title: shelf::clean(originals.title()),
+            files: originals.tracks().iter().map(file).collect(),
+        }
+    }
+
+    fn read(copy: &Path) -> Option<Self> {
+        let file = File::open(copy.join(fetch::LABEL)).ok()?;
+        let mut bytes = Vec::new();
+        file.take(MAX_LABEL).read_to_end(&mut bytes).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    pub(super) fn is_for(&self, target: &Target) -> bool {
+        self.item == target.item_id().as_str()
+            && self.episode.as_deref() == target.episode_id().map(Id::as_str)
+    }
+
+    pub(super) fn target(&self) -> Option<Target> {
+        let item = Id::new(&self.item).ok()?;
+        Some(match &self.episode {
+            Some(episode) => Target::episode(item, Id::new(episode).ok()?),
+            None => Target::book(item),
+        })
+    }
 }
 
 struct Copy {
@@ -88,19 +137,66 @@ impl Cache {
         Some(name)
     }
 
+    /// The copies whose label can be read, with the names of their folders. The one used
+    /// last comes first.
+    pub(super) async fn labels(&self) -> Vec<(String, Label)> {
+        let copies = self.copies().unwrap_or_default();
+        let read = move || {
+            let label = |copy: Copy| {
+                let name = copy.path.file_name()?.to_str()?.to_owned();
+                Some((name, Label::read(&copy.path)?))
+            };
+            copies.into_iter().filter_map(label).collect()
+        };
+        fetch::on_disk(read).await.unwrap_or_default()
+    }
+
+    /// Of one copy, by the name of its folder.
+    pub(super) async fn label(&self, name: &str) -> Option<Label> {
+        let path = self.folder.join(name);
+        fetch::on_disk(move || Label::read(&path))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Whether there is any copy with a label. Reads none.
+    pub(super) fn has_labels(&self) -> bool {
+        let folders = self.folders(is_name).unwrap_or_default();
+        folders.iter().any(|copy| copy.join(fetch::LABEL).is_file())
+    }
+
+    /// Whether it is still there. It then stays until the player has it.
+    pub(super) fn is_here(&self, name: &str) -> bool {
+        self.hand_out(&self.folder.join(name)).is_ok()
+    }
+
+    /// Whether the server still has exactly these files.
+    pub(super) fn is_of(name_of_copy: &str, target: &Target, originals: &Originals<'_>) -> bool {
+        name(target, originals) == name_of_copy
+    }
+
     /// Copies it unless it is here already. Returns the name of its folder. Call it only
-    /// once at a time: each call counts on the room that it found.
+    /// once at a time: each call counts on the room that it found. `done` counts bytes.
     pub(super) async fn get(
         &self,
         target: &Target,
         originals: &Originals<'_>,
+        done: &Cell<u64>,
     ) -> Result<String, Problem> {
         let name = name(target, originals);
-        self.keep(originals, &name).await?;
+        let label = Label::new(target, originals);
+        self.keep(originals, &name, &label, done).await?;
         Ok(name)
     }
 
-    async fn keep(&self, originals: &Originals<'_>, name: &str) -> Result<(), Problem> {
+    async fn keep(
+        &self,
+        originals: &Originals<'_>,
+        name: &str,
+        label: &Label,
+        done: &Cell<u64>,
+    ) -> Result<(), Problem> {
         let path = self.folder.join(name);
         self.lock_recent().take_if(|(_, at)| at.elapsed() >= RECENT);
         if !path.exists() {
@@ -108,8 +204,12 @@ impl Cache {
             if originals.bytes().is_some_and(|bytes| bytes > room.most) {
                 return Err(NO_ROOM);
             }
-            let room = async |bytes| room.take(bytes).await;
-            fetch::copy(originals, &path, &self.folder, room).await?;
+            let room = async |bytes| {
+                done.set(done.get() + bytes);
+                room.take(bytes).await
+            };
+            let label = serde_json::to_vec(label).ok();
+            fetch::copy(originals, &path, &self.folder, label.as_deref(), room).await?;
         }
         self.hand_out(&path)
     }
@@ -137,10 +237,6 @@ impl Cache {
 
     /// The one used last comes first.
     fn copies(&self) -> Result<Vec<Copy>, Problem> {
-        let is_name = |name: &str| {
-            let digit = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
-            name.len() == NAME && name.bytes().all(digit)
-        };
         let copy = |path: PathBuf| -> io::Result<Copy> {
             let mut bytes = 0;
             for entry in std::fs::read_dir(&path)? {
@@ -154,6 +250,21 @@ impl Cache {
         let mut copies: Vec<_> = folders.flat_map(copy).collect();
         copies.sort_by_key(|copy| std::cmp::Reverse(copy.used));
         Ok(copies)
+    }
+}
+
+pub(super) fn is_name(name: &str) -> bool {
+    let digit = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    name.len() == NAME && name.bytes().all(digit)
+}
+
+/// Why there is no copy, in the words for devices.
+pub(super) fn refusal(problem: Problem) -> shelf::Refusal {
+    match problem {
+        NO_ROOM | fetch::FULL | fetch::TOO_LARGE => "source_no_space",
+        fetch::TYPE => "unsupported_type",
+        UNUSABLE | fetch::DISK => shelf::FAILED,
+        _ => UNREACHABLE,
     }
 }
 
@@ -364,5 +475,41 @@ mod tests {
         // Both would be needed for this.
         assert_eq!(runtime.block_on(room.take(15)), Err(NO_ROOM));
         assert!(name("a").exists() && name("b").exists());
+    }
+
+    #[test]
+    fn a_copy_tells_what_it_is() {
+        let scratch = Scratch::new();
+        let folder = |digit: &str| scratch.0.join(digit.repeat(NAME));
+        for digit in ["a", "b", "c"] {
+            fs::create_dir(folder(digit)).unwrap();
+        }
+        let label = Label {
+            item: "book-1".into(),
+            episode: None,
+            title: "A Book".into(),
+            files: vec![("11".into(), "one".into())],
+        };
+        let write = |digit: &str, text: &[u8]| {
+            fs::write(folder(digit).join(fetch::LABEL), text).unwrap();
+        };
+        write("a", &serde_json::to_vec(&label).unwrap());
+        // One from an older version has none, and one can be damaged.
+        write("b", b"{\"item\":");
+        let cache = Cache::open(&scratch.0, 10).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let labels = runtime.block_on(cache.labels());
+        assert_eq!(labels.len(), 1);
+        let (name, found) = &labels[0];
+        assert_eq!(
+            (name.as_str(), found.title.as_str()),
+            (&*"a".repeat(NAME), "A Book")
+        );
+        let book = Target::book(Id::new("book-1").unwrap());
+        assert!(found.is_for(&book) && found.target() == Some(book));
+        let episode = Target::episode(Id::new("book-1").unwrap(), Id::new("e").unwrap());
+        assert!(!found.is_for(&episode));
     }
 }

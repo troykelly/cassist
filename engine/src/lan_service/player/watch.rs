@@ -3,7 +3,7 @@
 //! Nothing here polls: the player wakes the watch, and the only timers are the
 //! limits for the acknowledgement and for one event per second.
 
-use super::flight::Work;
+use super::{flight::Work, Entry};
 use crate::{lan::ControllerId, lan_service::ws::MAX_SOCKETS};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde_json::{json, Value};
@@ -45,9 +45,25 @@ pub(in crate::lan_service) struct Event {
     pub(in crate::lan_service) queue: Option<Queue>,
     pub(in crate::lan_service) skipped: Option<Skipped>,
     pub(in crate::lan_service) error: Option<&'static str>,
+    /// From 0 to 100. `None` for a client that did not negotiate it.
+    pub(in crate::lan_service) volume: Option<u8>,
+    /// `None` if the file says nothing, and for a client that did not negotiate it.
+    pub(in crate::lan_service) tags: Option<Tags>,
     /// Rises when the position differs from what a client would estimate. A
     /// client sees only the new position.
     pub(in crate::lan_service) jumps: u64,
+    /// Only for clients that negotiated it.
+    pub(in crate::lan_service) preparing: Option<Preparing>,
+}
+
+/// What is copied first, and then starts by itself.
+#[derive(PartialEq, Eq)]
+#[cfg_attr(test, derive(Clone))]
+pub(in crate::lan_service) struct Preparing {
+    pub(in crate::lan_service) entry: Arc<Entry>,
+    pub(in crate::lan_service) state: &'static str,
+    pub(in crate::lan_service) percent: Option<u8>,
+    pub(in crate::lan_service) error: Option<&'static str>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -56,6 +72,21 @@ pub(in crate::lan_service) struct Track {
     pub(in crate::lan_service) instance: u64,
     pub(in crate::lan_service) title: String,
     pub(in crate::lan_service) duration_ms: Option<u64>,
+}
+
+/// What the file says about itself. At least one of them is there.
+#[derive(PartialEq, Eq)]
+#[cfg_attr(test, derive(Clone))]
+pub(in crate::lan_service) struct Tags {
+    pub(in crate::lan_service) title: Option<String>,
+    pub(in crate::lan_service) artist: Option<String>,
+    pub(in crate::lan_service) album: Option<String>,
+}
+
+impl Tags {
+    pub(in crate::lan_service) fn json(&self) -> Value {
+        json!({"title": self.title, "artist": self.artist, "album": self.album})
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -93,9 +124,12 @@ impl Snapshot {
             queue,
             skipped,
             error,
+            volume,
+            tags: _,
             jumps: _,
+            preparing: _,
         } = &self.event;
-        Some(json!({
+        let mut json = json!({
             "state": state,
             "controlAllowed": control_allowed,
             "track": track.as_ref().map(|track| json!({
@@ -116,7 +150,11 @@ impl Snapshot {
                 "lastError": skipped.last_error,
             })),
             "error": error,
-        }))
+        });
+        if let Some(volume) = volume {
+            json["volume"] = (*volume).into();
+        }
+        Some(json)
     }
 }
 

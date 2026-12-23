@@ -763,6 +763,31 @@ fn seeks_are_exact_and_leave_one_decoder() {
 }
 
 #[test]
+fn a_volume_lasts_from_one_track_to_the_next() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    let volume = |percent: u8| {
+        let percent = percent.try_into().unwrap();
+        player.wait(Order::Volume(percent)).unwrap();
+        assert_eq!(player.status().volume, percent);
+    };
+    volume(0);
+    for _ in 0..2 {
+        let before = speaker.received;
+        player.play(rig.track(PARTIAL)).unwrap();
+        assert_heard(&speaker.until(&player, State::Stopped), 0..0, "silent");
+        // The track was played all the same.
+        assert_eq!(speaker.received - before, PARTIAL as usize * 4);
+        assert_eq!(player.status().volume.get(), 0);
+    }
+    volume(100);
+    player.play(rig.track(PARTIAL)).unwrap();
+    let heard = speaker.until(&player, State::Stopped);
+    assert_heard(&heard, 0..PARTIAL, "full");
+}
+
+#[test]
 fn another_play_stops_the_old_sound_at_once() {
     let rig = Rig::new();
     let player = rig.player(STEADY);
@@ -2561,6 +2586,13 @@ fn real_ffmpeg_decodes_and_seeks_each_format() {
             .args([tone.as_str(), "-i"])
             .arg(&cover)
             .args(["-map", "0:a", "-map", "1:v", "-ac", "2", "-c:a", codec])
+            .args(["-metadata", "title=Lied \u{fc}ber \u{266a}"])
+            .args([
+                "-metadata",
+                "artist=K\u{fc}nstler",
+                "-metadata",
+                "album=Album",
+            ])
             .args(extra)
             .arg(&path)
             .status()
@@ -2582,6 +2614,12 @@ fn real_ffmpeg_decodes_and_seeks_each_format() {
         };
         let whole = decode(0);
         assert!(whole.len().abs_diff(480_000) <= 4_096, "{name}");
+        // ffmpeg writes none into raw AAC.
+        let found = length::tags(&file, format);
+        let found = [found.title, found.artist, found.album];
+        let given = ["Lied \u{fc}ber \u{266a}", "K\u{fc}nstler", "Album"];
+        let given = given.map(|value| (format != Format::Aac).then(|| value.to_owned()));
+        assert_eq!(found, given, "{name}");
         // Stated by the file, and within about one codec frame of the audio.
         let stated = length::milliseconds(&file, format);
         assert_eq!(stated.is_none(), format == Format::Aac, "{name}");

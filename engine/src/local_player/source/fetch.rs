@@ -31,12 +31,12 @@ const BAD_NAME: Problem = "The player could not show a folder with this name. Ch
 const NO_FOLDER: Problem = "\
 The new folder cannot be made. The folder around it must exist, and you must be
 allowed to write there.";
-const DISK: Problem = "The files could not be written. Nothing was kept.";
-const FULL: Problem = "The disk is full. Nothing was kept.";
-const TYPE: Problem = "\
+pub(super) const DISK: Problem = "The files could not be written. Nothing was kept.";
+pub(super) const FULL: Problem = "The disk is full. Nothing was kept.";
+pub(super) const TYPE: Problem = "\
 At least one file is of a type that the player cannot play. It plays FLAC, MP3,
 M4A, M4B, AAC and WAV. Nothing was kept.";
-const TOO_LARGE: Problem = "This is larger than 32 GiB. Nothing was kept.";
+pub(super) const TOO_LARGE: Problem = "This is larger than 32 GiB. Nothing was kept.";
 const NOT_SENT: Problem = "\
 The server did not send a file. The user of this API key may not be allowed to
 have it. Nothing was kept.";
@@ -46,6 +46,8 @@ The connection broke, or the server was too slow. Nothing was kept. Run this aga
 /// Removed again when this is dropped, unless it got its final name.
 struct Staging(Option<PathBuf>);
 
+/// Not a name that the player could play.
+pub(super) const LABEL: &str = ".cassist-label.json";
 pub(super) const INCOMPLETE: &str = ".cassist-incomplete-";
 
 impl Staging {
@@ -100,14 +102,16 @@ pub(super) async fn fetch(
         _ => Path::new("."),
     };
     let originals = client.originals(target).await.map_err(explain)?;
-    copy(&originals, folder, parent, async |_| Ok(())).await
+    copy(&originals, folder, parent, None, async |_| Ok(())).await
 }
 
-/// `room` is asked before each piece is written.
+/// `room` is asked before each piece is written. A `label` is for the cache alone, and
+/// the player leaves it out.
 pub(super) async fn copy(
     originals: &Originals<'_>,
     folder: &Path,
     parent: &Path,
+    label: Option<&[u8]>,
     mut room: impl AsyncFnMut(u64) -> Result<(), Problem>,
 ) -> Result<usize, Problem> {
     let tracks = originals.tracks();
@@ -150,6 +154,11 @@ pub(super) async fn copy(
         }
         // Can take long, and others are served meanwhile.
         on_disk(move || file.sync_all()).await?.map_err(disk)?;
+    }
+    if let Some(label) = label {
+        let mut file = File::create_new(staging.path().join(LABEL)).map_err(disk)?;
+        file.write_all(label).map_err(disk)?;
+        file.sync_all().map_err(disk)?;
     }
     staging.finish(folder, parent)?;
     Ok(tracks.len())

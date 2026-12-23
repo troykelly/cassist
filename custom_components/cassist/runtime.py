@@ -1,8 +1,8 @@
 """One player per entry: connection, commands, browsing and their limits.
 
 Nothing here polls. Each timer runs once: the next connection attempt, the
-live minute, the quiet minute and the reminder. The rules are those of
-api/app-wire/local-player.md.
+live minute, the quiet minute, the reminder and the next volume. The rules are
+those of api/app-wire/local-player.md and player-volume.md.
 """
 
 from __future__ import annotations
@@ -66,6 +66,13 @@ SILENT_SAVE_SECONDS = 3600  # shorter outages are not written to disk
 BROWSE_SECONDS = 20
 BROWSE_PAGES = 16
 BROWSE_WAITING = 4
+# A slider or a mouse wheel can ask for a new volume many times a second. A change
+# is heard after about 0.3 seconds, so more would only use up the messages that the
+# contract allows: 10 volumes in any second. The pause also lets a button that waited go first.
+VOLUME_SECONDS = 0.25
+# The player tells of a change within about a second. Until then, a step up or down
+# counts from the value that was asked for.
+VOLUME_SHOWN_SECONDS = 2
 # Any other error says that the engine does not follow the contract.
 _COMMAND_ERRORS = {"unavailable", "rate_limited", "deadline_exceeded", "cancelled", "forbidden"}
 
@@ -129,6 +136,16 @@ class _BrowseRun:
     wanted: bool = True
 
 
+@dataclass(slots=True)
+class _VolumeRun:
+    """A volume that was asked for and not sent yet; a newer value replaces it."""
+
+    percent: int
+    link: _player_link.PlayerLink
+    epoch: int
+    task: asyncio.Task[Reply] | None = None
+
+
 class PlayerRuntime:
     """The state of one paired player, for its entities and repairs."""
 
@@ -169,6 +186,12 @@ class PlayerRuntime:
         self._cleaned = False
         self._stopped = False
         self._commands: dict[Literal["stop", "other"], asyncio.Task[Reply]] = {}
+        self._stops = 0  # a Stop drops what was asked for before it and still waits
+        self._volume_run: _VolumeRun | None = None
+        self._volume_task: asyncio.Task[Reply] | None = None  # sent, without a reply
+        self._volume_sent: int | None = None  # the last value that was accepted
+        self._volume_over = float("-inf")  # when the last reply came
+        self._volume_aim: int | None = None
         self._browse_lock = asyncio.Lock()
         self._browse_runs = 0
         self._stopping: asyncio.Task[None] | None = None
@@ -200,21 +223,61 @@ class PlayerRuntime:
         if (key := self._guard.refusal(command.kind, person=person)) is not None:
             raise Refused(key)
         if stop:
-            # Nothing can have been sent after an open Stop, so its answer
-            # serves a second one as well.
-            task = self._commands.get("stop")
-        elif self._commands:
-            return Reply("error", "rate_limited")  # as the engine would say
-        else:
-            task = None
+            self._stops += 1
+        elif self._volume_task is not None:
+            # Whoever presses a button knows nothing of a volume under way.
+            epoch, stops = self._guard.epoch, self._stops
+            await asyncio.wait([self._volume_task])
+            if self._gone(link):
+                return Reply("not_sent")
+            if stops != self._stops:
+                return Reply("error", "cancelled")  # as the engine does with a play
+            if epoch != self._guard.epoch:
+                raise self._undecided(person)
+        # Nothing can have been sent after an open Stop, so its answer serves a
+        # second one as well.
+        task = self._commands.get("stop") if stop else None
         if task is None:
-            slot = "stop" if stop else "other"
-            task = self._spawn(self._send(link, command), "command")
-            if not task.done():  # it is, if the link answered by itself
-                self._commands[slot] = task
-                task.add_done_callback(lambda _: self._commands.pop(slot))
+            if self._commands and not stop:
+                return Reply("error", "rate_limited")  # as the engine would say
+            task = self._launch(link, command)
         # A cancelled script must not lose the outcome.
         return await asyncio.shield(task)
+
+    @property
+    def volume(self) -> int | None:
+        """The volume that a step up or down starts from."""
+        if self._volume_aim is not None and (
+            self._volume_run is not None or self._volume_task is not None
+            or self._around.now() < self._volume_over + VOLUME_SHOWN_SECONDS
+        ):
+            return self._volume_aim
+        return None if self.snapshot is None else self.snapshot.volume
+
+    async def set_volume(self, percent: int, *, person: bool) -> Reply:
+        """Send this volume, or a newer one that comes while this one waits.
+
+        Everybody who waited gets the reply to the value that was sent.
+        """
+        link = self._link
+        if self._gone(link) or not link.volume:
+            return Reply("not_sent")
+        self._quiet_over()
+        if (key := self._guard.refusal("volume", person=person)) is not None:
+            raise Refused(key)
+        self._volume_aim = percent
+        run = self._volume_run
+        # One that belongs to an earlier connection or block is about to be dropped.
+        if run is not None and run.link is link and run.epoch == self._guard.epoch:
+            run.percent = percent
+        else:
+            run = self._volume_run = _VolumeRun(percent, link, self._guard.epoch)
+            run.task = self._spawn(self._send_volume(run), "volume")
+        try:
+            return await asyncio.shield(run.task)
+        except Refused:
+            # Several people and automations can wait for one value.
+            raise self._undecided(person) from None
 
     async def browse_folder(self, id: str | None) -> tuple[Page, tuple[Item, ...]]:
         """Fetch all pages of a folder; one folder at a time."""
@@ -501,6 +564,7 @@ class PlayerRuntime:
 
     def _forget_state(self) -> None:
         self.snapshot = None
+        self._volume_aim = self._volume_sent = None
         self._guard.lost()
         self._cancel("live")
         self._cancel("quiet")
@@ -545,6 +609,86 @@ class PlayerRuntime:
                 self._wait(None)
 
     # Commands
+
+    def _gone(self, link: _player_link.PlayerLink | None) -> bool:
+        return self._stopped or link is None or link is not self._link or self.access is not Access.LIVE
+
+    @staticmethod
+    def _undecided(person: bool) -> Refused:
+        """For what was asked for before a command became unknown.
+
+        It needs a new decision, even if a new one would be allowed by now.
+        """
+        return Refused("still_checking" if person else "automation_refused")
+
+    def _launch(self, link: _player_link.PlayerLink, command: Command) -> asyncio.Task[Reply]:
+        """Send now, and hold the place of this kind until the reply."""
+        slot = "stop" if command.kind == "stop" else "other"
+        task = self._spawn(self._send(link, command), "command")
+        if task.done():  # the link answered by itself
+            return task
+        self._commands[slot] = task
+        if command.kind == "volume":
+            self._volume_task = task
+
+        def over(_: asyncio.Task[Reply]) -> None:
+            del self._commands[slot]
+            if self._volume_task is task:
+                self._volume_task = None
+                self._volume_over = self._around.now()
+
+        # The first callback, so that whoever waits for the task finds this done.
+        task.add_done_callback(over)
+        return task
+
+    async def _send_volume(self, run: _VolumeRun) -> Reply:
+        reply = Reply("not_sent")
+        try:
+            reply = await self._volume_in_turn(run)
+        except asyncio.CancelledError:
+            # Only stop() and Core's shutdown cancel this task. If the value was
+            # sent, its own task has noted that it may take effect.
+            if self._volume_run is not run:
+                reply = Reply("unknown")
+        finally:
+            if self._volume_run is run:
+                self._volume_run = None
+            if reply.outcome != "accepted" and self._volume_run is None:
+                self._volume_aim = None
+        return reply
+
+    async def _volume_in_turn(self, run: _VolumeRun) -> Reply:
+        waited = False
+        while True:
+            if self._gone(run.link):
+                return Reply("not_sent")
+            if run.epoch != self._guard.epoch:
+                raise self._undecided(True)  # set_volume() finds the words for each caller
+            if self._commands:
+                await asyncio.wait(tuple(self._commands.values()))
+            elif (left := max(
+                self._volume_over + VOLUME_SECONDS - self._around.now(),
+                # Browsing can use up the messages of a second. The last value must not be lost.
+                run.link.command_delay(),
+            )) > 0:
+                turn = asyncio.Event()
+                # Of its own: after an unknown outcome, two can wait at once.
+                self._set_timer(f"volume {id(run)}", left, turn.set)
+                await turn.wait()
+            else:
+                break
+            waited = True
+        self._volume_run = None  # a newer value begins a run of its own
+        percent = run.percent
+        # A slider can send its last value twice. After a longer wait, somebody
+        # else can have changed it.
+        if waited and percent == self._volume_sent and self._around.now() < self._volume_over + 1:
+            return Reply("accepted")
+        self._volume_sent = None
+        reply = await asyncio.shield(self._launch(run.link, Command("volume", percent=percent)))
+        if reply.outcome == "accepted":
+            self._volume_sent = percent
+        return reply
 
     async def _send(self, link: _player_link.PlayerLink, command: Command) -> Reply:
         epoch = self._guard.sent()

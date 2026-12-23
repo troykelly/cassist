@@ -176,7 +176,7 @@ class RealEngine:
         async def sending(link, one):
             sent = {name: value for name, value in (
                 ("kind", one.kind), ("id", one.id), ("positionMs", one.position_ms),
-                ("trackInstance", one.track_instance)) if value is not None}
+                ("trackInstance", one.track_instance), ("percent", one.percent)) if value is not None}
             self.commands.append(sent)
             reply = await command(link, one)
             if reply.outcome == "not_sent":
@@ -312,15 +312,22 @@ class SoundEngine(RealEngine):
     # Name, pitch in Hz, seconds. The player gives an output that takes everything at
     # once two seconds of sound in one.
     TRACKS = (("1 one.flac", 300, 16), ("2 two.mp3", 500, 12), ("3 three.flac", 700, 6), ("4 four.mp3", 900, 4))
+    # The first names all three, the second only an artist, and the others nothing.
+    NAMES = (
+        (("title", "Synthetic: one / first"), ("artist", "Synthetic artist"), ("album", "Synthetic album")),
+        (("artist", "Synthetic second artist"),), (), (),
+    )
     _WINDOW = 2400  # frames, 50 ms
 
     def _fill(self, album):
         self.decoder = self.FFMPEG
-        for name, pitch, seconds in self.TRACKS:
+        for (name, pitch, seconds), names in zip(self.TRACKS, self.NAMES, strict=True):
             # Without ffmpeg this raises, so the test fails and is not skipped.
             subprocess.run(
                 [self.FFMPEG, "-nostdin", "-loglevel", "error", "-f", "lavfi",
-                 "-i", f"sine=frequency={pitch}:sample_rate=48000:duration={seconds}", "-ac", "2", album / name],
+                 "-i", f"sine=frequency={pitch}:sample_rate=48000:duration={seconds}", "-ac", "2",
+                 *(part for key, value in names for part in ("-metadata", f"{key}={value}")),
+                 album / name],
                 env=self._environment(), check=True, timeout=LIMIT,
             )
 

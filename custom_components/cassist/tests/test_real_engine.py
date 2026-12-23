@@ -31,7 +31,7 @@ from custom_components.cassist.tests.real_engine import (
 )
 
 DONE = "CASSIST_HA_REAL_PLAYER_OK"
-MINIMUM = 35
+MINIMUM = 36
 RESULT = "CASSIST_REAL_PLAYER_RESULT"  # names a file for the two numbers
 # Only the fake engine can do what these need. Every other test runs here too,
 # also one that is added later.
@@ -138,6 +138,9 @@ class SoundTest(RealPlayer, test_end_to_end.WholeCase):
     def shown(self, name):
         return self.hass.states.get(test_end_to_end.PLAYER).attributes.get(name)
 
+    def names(self):
+        return tuple(self.shown(name) for name in ("media_title", "media_artist", "media_album_name"))
+
     async def test_a_folder_of_real_music(self):
         engine, near = self.engine, 0.3  # seconds; the pipe to the card holds a little
         one, two, three, four = (pitch for _, pitch, _ in engine.TRACKS)
@@ -169,7 +172,8 @@ class SoundTest(RealPlayer, test_end_to_end.WholeCase):
         # The first one: a pause sends silence, and nothing is lost or heard twice.
         await self.call("play_media", **choice)
         await self.until(lambda: self.state() == "playing" and heard(one) > 3)
-        self.assertEqual((self.shown("media_title"), self.shown("media_duration")), (names[0], long[0]))
+        self.assertEqual(self.shown("media_duration"), long[0])
+        await self.until(lambda: self.names() == ("Synthetic: one / first", "Synthetic artist", "Synthetic album"))
         before = await pause(one)
         await asyncio.sleep(0.5)
         self.assertEqual(heard(one), before)
@@ -182,13 +186,15 @@ class SoundTest(RealPlayer, test_end_to_end.WholeCase):
         # The second one: after the seek only its second half. It is paused meanwhile, so
         # that it does not matter how long the answer takes.
         await self.call("media_next_track")
-        await self.until(lambda: self.shown("media_title") == names[1] and heard(two) > 1)
+        await self.until(lambda: self.names() == (names[1], "Synthetic second artist", None) and heard(two) > 1)
         self.assertEqual(self.shown("media_duration"), long[1])
         before = await pause(two)
         await self.call("media_seek", seek_position=long[1] / 2)
         at = len(engine.sound())
         await self.call("media_play")
         # It goes on by itself, to the end of the folder.
+        await self.until(lambda: self.shown("media_title") == names[2])
+        self.assertEqual(self.names(), (names[2], None, None))
         await self.until(lambda: engine.status()["state"] == "stopped")
         await self.until(lambda: self.state() == "idle")
         pieces = engine.sound()
@@ -205,6 +211,52 @@ class SoundTest(RealPlayer, test_end_to_end.WholeCase):
         self.assertIsNone(engine.status()["error"])
         _, starts, sockets, limited, *_ = engine._notes()
         self.assertEqual((sockets, limited), (0, starts))  # each time with its limits
+
+
+class VolumeTest(RealPlayer, test_end_to_end.WholeCase):
+    """The slider and the player's own command line show the same value."""
+
+    def level(self):
+        return self.hass.states.get(test_end_to_end.PLAYER).attributes.get("volume_level")
+
+    def kept(self):
+        """The player names its volume only if it is not full."""
+        return self.engine.status().get("volume", 100)
+
+    async def test_volume_both_ways(self):
+        await self.pair()
+        self.assertEqual((self.state(), self.level(), self.kept()), ("idle", 1.0, 100))
+        await asyncio.to_thread(self.engine.owner, "volume", "40")
+        await self.until(lambda: self.level() == 0.4)
+        await self.call("volume_set", volume_level=0.25)
+        self.assertEqual(self.kept(), 25)
+        await self.until(lambda: self.level() == 0.25)
+
+        # A mouse wheel: 100 calls in about two seconds, on one connection.
+        self.time.advance(5)
+        upgrades, before = self.engine.upgrades, len(self.engine.commands)
+        turns = []
+        for step in range(100):
+            turns.append(asyncio.create_task(self.call("volume_set", volume_level=(step % 60) / 100)))
+            await asyncio.sleep(0.02)
+            self.time.advance(0.02)
+        end = time.monotonic() + LIMIT
+        while not all(turn.done() for turn in turns) and time.monotonic() < end:
+            await asyncio.sleep(0.02)
+            self.time.advance(0.02)
+        await asyncio.gather(*turns)
+        self.assertEqual(self.kept(), 39)
+        await self.until(lambda: self.level() == 0.39)
+        self.assertEqual(self.engine.upgrades, upgrades)
+        sent = self.engine.commands[before:]
+        self.assertTrue(1 < len(sent) <= 20, len(sent))
+        self.assertEqual(sent[-1], {"kind": "volume", "percent": 39})
+
+        # It outlasts a restart of the player.
+        await self.engine.restart()
+        await self.until(lambda: self.state() == "unavailable")
+        await self.shows("working")
+        self.assertEqual((self.level(), self.kept()), (0.39, 39))
 
 
 def main():

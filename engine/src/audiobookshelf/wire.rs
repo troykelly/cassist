@@ -649,6 +649,7 @@ pub(super) struct Files {
     /// How large they are together, if the server says so.
     pub(super) bytes: Option<u64>,
     pub(super) start: Option<Start>,
+    pub(super) title: Option<String>,
 }
 
 pub(super) fn originals(body: &[u8], target: &Target) -> Result<Files, Error> {
@@ -677,6 +678,7 @@ pub(super) fn originals(body: &[u8], target: &Target) -> Result<Files, Error> {
         // Absent for a podcast, whose kind is checked below.
         #[serde(default)]
         tracks: Vec<File>,
+        metadata: Option<Title>,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -705,11 +707,12 @@ pub(super) fn originals(body: &[u8], target: &Target) -> Result<Files, Error> {
         audio_track: Option<File>,
     }
 
-    let (files, progress) = match &target.episode {
+    let (files, progress, title) = match &target.episode {
         None => {
             let wire: Item<Book> = decode(body)?;
             wire.check(&target.item, MediaType::Book)?;
-            (wire.media.tracks, wire.user_media_progress)
+            let title = wire.media.metadata.and_then(|metadata| metadata.title);
+            (wire.media.tracks, wire.user_media_progress, title)
         }
         Some(id) => {
             let wire: Item<Podcast> = decode(body)?;
@@ -721,11 +724,12 @@ pub(super) fn originals(body: &[u8], target: &Target) -> Result<Files, Error> {
                 return Err(Error::Malformed);
             }
             let file = row.audio_track.ok_or(Error::Unplayable)?;
+            let title = row.title.clone();
             let file = File {
                 title: row.title.or(file.title),
                 ..file
             };
-            (vec![file], progress)
+            (vec![file], progress, title)
         }
     };
     if files.is_empty() {
@@ -734,6 +738,7 @@ pub(super) fn originals(body: &[u8], target: &Target) -> Result<Files, Error> {
     if files.len() > MAX_ENTRIES {
         return Err(Error::Malformed);
     }
+    label(title.as_deref())?;
     let mut ids = HashSet::with_capacity(files.len());
     for file in &files {
         label(file.title.as_deref())?;
@@ -760,6 +765,7 @@ pub(super) fn originals(body: &[u8], target: &Target) -> Result<Files, Error> {
         tracks: files.into_iter().map(track).collect(),
         bytes,
         start,
+        title,
     })
 }
 

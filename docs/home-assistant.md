@@ -226,7 +226,11 @@ Give the music computer a fixed address, for example with a reservation in your 
 
 To open the player, go to **Settings > Devices & services > Cassist**, select **1 device**, and then select the player under **Controls**. You can also add it to a dashboard. After Stop there is no Play button: select Browse media, the icon with a triangle, and choose music.
 
-With a view-only pairing there are no buttons. The position bar is still shown, but you cannot move it.
+The volume slider sets the volume of the player, not of the sound card. 100% leaves the music as it is. If there is no slider, the player is unavailable or too old, or the pairing is view only. There is no button to mute.
+
+The player keeps its volume over updates and restarts, also of the music computer. **In rare cases it is 100% again, or an older value, and the next music is loud:** after you go back to an older version of the player, after you give it a new key or restore a backup of its key, or when network control was off while the computer restarted. Set the volume before you play music then. The slider alone does not protect your ears or speakers: turn down the amplifier too.
+
+With a view-only pairing there are no buttons and no slider. The position bar is still shown, but you cannot move it.
 
 | Entity | Shows |
 | --- | --- |
@@ -242,7 +246,7 @@ If Status says there is no answer and asks you to reload, check the player first
 
 ## Who can see your names and titles
 
-Titles are file names. Everyone who uses this Home Assistant can see the names of your folders and files, and Home Assistant keeps the title of the current track in its history. View only hides the buttons and Browse media on the screen, but it does not keep names secret: Home Assistant's action `media_player.browse_media` can still read them, also in automations.
+Everyone who uses this Home Assistant can see the names of your folders and files. For what plays, it shows the title, artist and album that the file itself names, or else the name of the file, and keeps them in its history. An older player shows only file names. View only hides the buttons and Browse media on the screen, but it does not keep names secret: Home Assistant's action `media_player.browse_media` can still read them, also in automations.
 
 If you connect the player to an [Audiobookshelf server](local-player.md#audiobookshelf), the same is true for the titles of your books and podcasts. Everyone who uses this Home Assistant can see them, and the one that plays stays in its history.
 

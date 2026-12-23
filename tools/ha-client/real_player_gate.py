@@ -10,7 +10,7 @@ import re
 import sys
 
 VERSIONS = ("2026_12_2", "2026_10_4")
-MINIMUM = 35  # for each version; as in test_real_engine.py
+MINIMUM = 36  # for each version; as in test_real_engine.py
 
 
 def faults(environment):

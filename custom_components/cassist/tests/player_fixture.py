@@ -91,6 +91,7 @@ class SyntheticRuntime:
         self.instance = INSTANCE
         self.listeners = []
         self.commands = []
+        self.volumes = []
         self.browsed = []
         self.reply = Reply("accepted")
         self.waiting = {}  # command kind: an event to wait for
@@ -110,6 +111,16 @@ class SyntheticRuntime:
         self.commands.append((command, person))
         if event := self.waiting.get(command.kind):
             await event.wait()
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        return self.reply
+
+    @property
+    def volume(self):
+        return self.volumes[-1][0] if self.volumes else self.snapshot and self.snapshot.volume
+
+    async def set_volume(self, percent, *, person):
+        self.volumes.append((percent, person))
         if isinstance(self.reply, Exception):
             raise self.reply
         return self.reply
