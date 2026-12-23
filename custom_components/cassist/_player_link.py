@@ -2,7 +2,7 @@
 
 The link never reconnects, never sends a command twice and never asks for the
 state by itself. ``api/app-wire/local-player.md`` defines the rules, and
-``player-volume.md`` beside it those of the volume.
+``player-volume.md`` and ``player-tags.md`` beside it those of the extras.
 """
 
 from __future__ import annotations
@@ -249,9 +249,12 @@ class PlayerLink:
     calling code and raises ``RuntimeError``.
     """
 
-    def __init__(self, messages: _Messages, instance: str, events: LinkEvents, *, volume: bool = False) -> None:
+    def __init__(
+        self, messages: _Messages, instance: str, events: LinkEvents, *, volume: bool = False, tags: bool = False,
+    ) -> None:
         self.instance = instance
         self.volume = volume  # the engine shows it, and takes a command for it
+        self.tags = tags  # the engine shows what the file says about itself
         self._messages = messages
         self._events = events
         self._loop = asyncio.get_running_loop()
@@ -464,7 +467,7 @@ class PlayerLink:
             while True:
                 raw = await self._messages.receive(wire.MESSAGE_LIMIT)
                 if not self._over:
-                    self._handle(wire.message(raw, self._loop.time(), volume=self.volume))
+                    self._handle(wire.message(raw, self._loop.time(), volume=self.volume, tags=self.tags))
                     # Read no more while the engine does not take our answers.
                     await self._messages.writer.drain()
         except (ProtocolError, client.ProtocolFailure):
@@ -525,7 +528,7 @@ class PlayerLink:
         elif request.operation == wire.BROWSE:
             outcome = wire.page(message.body, request.folder)
         else:
-            outcome = wire.watch_result(message.body, self._loop.time(), volume=self.volume)
+            outcome = wire.watch_result(message.body, self._loop.time(), volume=self.volume, tags=self.tags)
             self._watch = _Watch(outcome.watch)
             if request.abandoned:
                 self._close_watch()
@@ -564,7 +567,7 @@ class PlayerLink:
 async def open_link(credentials: client.Credentials, events: LinkEvents) -> PlayerLink:
     """Connect once, and offer and require the local-player extension.
 
-    The volume is offered too, but an engine without it is just as good.
+    The volume and the tags are offered too, but an engine without them is just as good.
 
     The saved instance is not compared: the pin and the accepted bearer prove
     the engine, and a restarted engine has a new instance.
@@ -586,7 +589,10 @@ async def open_link(credentials: client.Credentials, events: LinkEvents) -> Play
             instance, in_flight = client._read_hello(await messages.receive(wire.HELLO_LIMIT))
             if in_flight != wire.MAX_IN_FLIGHT:
                 raise client.ProtocolFailure
-        link = PlayerLink(messages, instance, events, volume=client._VOLUME_HEADER in echoed)
+        link = PlayerLink(
+            messages, instance, events,
+            volume=client._VOLUME_HEADER in echoed, tags=client._TAGS_HEADER in echoed,
+        )
         opened = True
         return link
     except (OSError, TimeoutError):

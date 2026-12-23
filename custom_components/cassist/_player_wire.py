@@ -4,8 +4,9 @@
 closed. Anything that breaks the contract raises ``ProtocolFailure``, which
 never holds a part of the message.
 
-``volume`` says whether the connection negotiated ``api/app-wire/player-volume.md``.
-Without it, a snapshot that has a volume breaks the contract, as before.
+``volume`` and ``tags`` say whether the connection negotiated ``player-volume.md``
+and ``player-tags.md``, in ``api/app-wire`` too. Without that, a snapshot that has
+such a field breaks the contract, as before.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from ._player_types import (
     Reply,
     Skipped,
     Snapshot,
+    Tags,
     Track,
 )
 from .const import REQUEST_SECONDS
@@ -39,6 +41,8 @@ _ID = re.compile(r"[A-Za-z0-9_-]{21}[AQgw]")
 _TITLE = re.compile(
     "[^/\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069]+"
 )
+# Unlike the name of a file, it may hold a slash.
+_TAG = re.compile(_TITLE.pattern.replace("/", "", 1))
 _PLAYBACK_ERRORS = frozenset({
     "decoder_failed", "decoder_unavailable", "output_failed", "output_unavailable",
     "library_io", "not_found", "path_refused", "permission_denied",
@@ -152,7 +156,9 @@ def browse_body(identifier: str | None, cursor: str | None) -> dict | str:
 # Engine to client
 
 
-def message(raw: bytes, received: float, *, volume: bool = False) -> Result | Failure | WatchEvent | WatchEnd:
+def message(
+    raw: bytes, received: float, *, volume: bool = False, tags: bool = False,
+) -> Result | Failure | WatchEvent | WatchEnd:
     """Check one complete message. ``received`` is the loop time of its arrival."""
     try:
         body = client._json(raw)
@@ -183,7 +189,7 @@ def message(raw: bytes, received: float, *, volume: bool = False) -> Result | Fa
             len(raw) <= SNAPSHOT_LIMIT and _is_id(body["watchId"])
             and _is_int(body["sequence"], 1, 2**32 - 1)
         )
-        return WatchEvent(body["watchId"], body["sequence"], _snapshot(body["snapshot"], received, volume))
+        return WatchEvent(body["watchId"], body["sequence"], _snapshot(body["snapshot"], received, volume, tags))
     if kind == "watchEnd":
         _closed(body, {"type", "watchId", "code"})
         _need(_is_id(body["watchId"]) and _one_of(body["code"], _END_CODES))
@@ -191,10 +197,10 @@ def message(raw: bytes, received: float, *, volume: bool = False) -> Result | Fa
     raise client.ProtocolFailure
 
 
-def watch_result(body: object, received: float, *, volume: bool = False) -> WatchStart:
+def watch_result(body: object, received: float, *, volume: bool = False, tags: bool = False) -> WatchStart:
     _closed(body, {"watchId", "sequence", "snapshot"})
     _need(_is_id(body["watchId"]) and _is_int(body["sequence"], 0, 0))
-    return WatchStart(body["watchId"], _snapshot(body["snapshot"], received, volume))
+    return WatchStart(body["watchId"], _snapshot(body["snapshot"], received, volume, tags))
 
 
 def command_result(body: object) -> Reply:
@@ -235,8 +241,9 @@ def page(body: object, asked: str | None) -> Page:
     return Page(body["id"], title, tuple(result), cursor, body["truncated"])
 
 
-def _snapshot(value: object, received: float, volume: bool) -> Snapshot:
-    _closed(value, {"state", "controlAllowed", "track", "queue", "skipped", "error"} | ({"volume"} if volume else set()))
+def _snapshot(value: object, received: float, volume: bool, tags: bool) -> Snapshot:
+    extras = {name for name, wanted in (("volume", volume), ("tags", tags)) if wanted}
+    _closed(value, {"state", "controlAllowed", "track", "queue", "skipped", "error"} | extras)
     _need(not volume or _is_int(value["volume"], 0, 100))
     state, error = value["state"], value["error"]
     _need(
@@ -268,11 +275,17 @@ def _snapshot(value: object, received: float, volume: bool) -> Snapshot:
             and _is_title(raw["lastTitle"]) and _one_of(raw["lastError"], _PLAYBACK_ERRORS)
         )
         skipped = Skipped(raw["count"], raw["lastTitle"], raw["lastError"])
+    names = None
+    if (raw := value.get("tags")) is not None:
+        _closed(raw, {"title", "artist", "album"})
+        _need(track is not None and all(name is None or _is_name(name, _TAG) for name in raw.values()))
+        names = Tags(raw["title"], raw["artist"], raw["album"])
     _need(track is not None or queue is None)
     if state != "failed":
         _need((track is None) == (state == "stopped"))
     return Snapshot(
         PlayerState(state), value["controlAllowed"], track, queue, skipped, error, received, value.get("volume"),
+        names,
     )
 
 
@@ -298,7 +311,11 @@ def _is_id(value: object) -> bool:
 
 
 def _is_title(value: object) -> bool:
-    return isinstance(value, str) and _TITLE.fullmatch(value) is not None and len(value.encode("utf-8")) <= 255
+    return _is_name(value, _TITLE)
+
+
+def _is_name(value: object, pattern: re.Pattern[str]) -> bool:
+    return isinstance(value, str) and pattern.fullmatch(value) is not None and len(value.encode("utf-8")) <= 255
 
 
 def _text(body: dict) -> str:

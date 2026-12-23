@@ -85,7 +85,10 @@ class CassistPlayer(CassistEntity, MediaPlayerEntity):
             snapshot.volume / 100 if snapshot and snapshot.volume is not None else None
         )
         track = snapshot.track if snapshot else None
-        self._attr_media_title = track.title if track else None
+        tags = snapshot.tags if snapshot else None
+        self._attr_media_title = (tags and tags.title) or (track.title if track else None)
+        self._attr_media_artist = tags.artist if tags else None
+        self._attr_media_album_name = tags.album if tags else None
         self._attr_media_duration = None
         self._attr_media_position = None
         self._attr_media_position_updated_at = None

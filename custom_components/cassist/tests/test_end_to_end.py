@@ -580,7 +580,7 @@ class EndToEndTest(WholeCase):
 
 
 class VolumeTest(WholeCase):
-    """Not against the real player: that needs an engine with the volume."""
+    """test_real_engine.py has a test of its own for the volume."""
 
     def make_engine(self):
         engine = FakeEngine()

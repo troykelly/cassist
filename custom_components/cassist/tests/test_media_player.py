@@ -25,6 +25,7 @@ from custom_components.cassist._player_types import (
     Refused,
     Reply,
     RequestFailed,
+    Tags,
 )
 from custom_components.cassist.entity import is_person
 from custom_components.cassist.tests.player_fixture import (
@@ -206,6 +207,26 @@ class MediaPlayerTest(PlayerCase):
         self.assertEqual(self.state().attributes["volume_level"], 0)
         self.runtime.publish(snapshot=snapshot(PlayerState.STOPPED, volume=7))
         self.assertEqual(self.state().attributes["volume_level"], 0.07)
+
+    async def test_names_from_the_file(self):
+        self.runtime.snapshot = snapshot()
+        attributes = (await self.add_player()).attributes
+        self.assertEqual(attributes["media_title"], TITLE)
+        for name in ("media_artist", "media_album_name"):
+            self.assertNotIn(name, attributes)
+        for paused in (False, True):
+            state = PlayerState.PAUSED if paused else PlayerState.PLAYING
+            for tags, title in ((Tags("Synthetic name", "Synthetic artist", "Synthetic album"), "Synthetic name"),
+                                (Tags(None, "Synthetic artist", None), TITLE)):
+                with self.subTest(paused=paused, title=title):
+                    self.runtime.publish(snapshot=snapshot(state, tags=tags))
+                    attributes = self.state().attributes
+                    self.assertEqual(attributes["media_title"], title)
+                    self.assertEqual(attributes["media_artist"], "Synthetic artist")
+                    self.assertEqual(attributes.get("media_album_name"), tags.album)
+        # They never stay for the next track.
+        self.runtime.publish(snapshot=snapshot())
+        self.assertNotIn("media_artist", self.state().attributes)
 
     async def test_quick_volume_steps_add_up(self):
         self.runtime.snapshot = snapshot(volume=75)
