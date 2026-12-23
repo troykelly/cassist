@@ -1711,13 +1711,15 @@ class PrivateInstallTest(unittest.TestCase):
         for settings, text in (({'ffmpeg': str(inside)},
                                 'ffmpeg at .* is in a home folder, .*--ffmpeg /usr/bin/ffmpeg'),
                                ({'ffmpeg': str(link)}, 'ffmpeg at .* is in a home folder'),
-                               ({'library': str(quoted)}, 'has a quote or a backslash in its name')):
+                               ({'library': str(quoted)}, 'has a quote, a backslash, a line break')):
             with self.subTest(text):
                 self.refuse(text, lambda: self.install(**settings))
                 self.assertEqual(self.record(), before)
         tool = self.installer()
         self.assertIn('contains your whole home folder', tool.home_problems(
             {**before['active'], 'library': str(self.home)})[0])
+        lan = {**before['active']['lan'], 'state': '/home/u/a\nb'}
+        self.assertIn('The folder for the key', ' '.join(tool.home_problems({**before['active'], 'lan': lan})))
         tool.home_folders = (Path('/nonexistent'),)
         self.assertIn('is not below /home', tool.home_problems(before['active'])[0])
         linked = self.world / 'home link'
@@ -1781,7 +1783,9 @@ class PrivateInstallTest(unittest.TestCase):
                 '/run', '/dev', '/dev/shm', '/tmp', '/var/tmp', '/run/user', str(home), str(run))]
             unit += [(path, path, 'rw', 'ext4') for path in (
                 '/dev/null', '/dev/snd', str(self.root), str(self.music), lan['state'], f'{run}/cassist')]
-            table = ['1 0 0:1 / / ro - ext4 x rw', f'2 1 0:1 /secret {escaped(home)}/.ssh ro - ext4 x rw']  # Covered.
+            table = ['1 0 0:1 / / ro - ext4 x rw']
+            if str(home) not in drop:  # Covered by the empty home folder.
+                table.append(f'2 1 0:1 /secret {escaped(home)}/.ssh ro - ext4 x rw')
             points = {'/': 1}
             for number, (point, base, options, kind) in enumerate(
                     [row for row in unit if row[0] not in drop] + list(rows), 3):
@@ -1802,13 +1806,16 @@ class PrivateInstallTest(unittest.TestCase):
         def bound(path, base=None, options='ro'):
             return str(path), str(base or path), options, 'ext4'
         self.assertEqual(weakness(), [])
-        self.assertEqual(weakness(bound('/mnt/other')), [])  # Not a place that is hidden.
+        self.assertEqual(weakness(bound('/mnt/other')), [])  # What the machine has there, read-only.
+        self.assertEqual(weakness(('/opt', '/', 'rw', 'tmpfs')), [])  # A new empty folder.
         for row, name in (
                 *((bound(home / more), 'ProtectHome') for more in (
                     '.local', '.local/share', '.local/share/keyrings', '.ssh', 'x')),
                 (bound(Path(lan['state']) / 'inside', home / '.ssh'), 'ProtectHome'),  # In a shown folder.
                 (bound(self.music, home / '.ssh'), 'TemporaryFileSystem'),  # In the place of one; it is in /tmp here.
                 (bound(lan['state'], home / '.ssh'), 'ProtectHome'), (bound(home), 'ProtectHome'),
+                (bound('/opt', '/run/lower'), 'ProtectSystem'), (bound('/etc', options='rw'), 'ProtectSystem'),
+                (bound('/opt/s', '/run/docker.sock'), 'ProtectSystem'),
                 (bound('/run/docker.sock'), 'TemporaryFileSystem'), (bound('/run/user/1/bus'), 'TemporaryFileSystem'),
                 (bound(run / 'bus'), 'TemporaryFileSystem'), (bound(run / 'pulse'), 'TemporaryFileSystem'),
                 (bound(run / 'pipewire-0'), 'TemporaryFileSystem'), (bound('/dev/pts'), 'TemporaryFileSystem'),
@@ -4725,8 +4732,9 @@ class RealProtectionTest(unittest.TestCase):
             elif name in ('TemporaryFileSystem', 'BindPaths', 'BindReadOnlyPaths'):
                 value = value.replace('%t', f'/run/user/{os.getuid()}')
                 kind = {'BindPaths': 'bind-path', 'BindReadOnlyPaths': 'bind-read-only-path'}.get(name)
-                lines += [f'{kind}={word}:{word.lstrip("-")}:rbind' if kind else f'temporary-filesystems={word}'
-                          for word in shlex.split(value)]
+                for word in shlex.split(value):
+                    pair = word if ':' in word else f'{word}:{word.lstrip("-")}'
+                    lines.append(f'{kind}={pair}:rbind' if kind else f'temporary-filesystems={word}')
             elif name == 'SystemCallFilter':
                 if value.startswith('~'):
                     allowed -= self.calls(value[1:].split())  # Fails if it comes first.
@@ -5029,6 +5037,15 @@ class RealProtectionTest(unittest.TestCase):
                                    change=lambda settings: [*settings, *(('BindReadOnlyPaths', path) for path in more)])
             with self.subTest(more):
                 self.assertEqual(json.loads(output.split('\n')[1])[0], weak)
+        for lan in (False, True):  # Under another name, outside all hidden folders.
+            for setting, weak in ((('BindReadOnlyPaths', '/run/podman:/opt'), ['ProtectSystem']),
+                                  (('BindReadOnlyPaths', '/home/player/.ssh:/opt'), ['ProtectSystem']),
+                                  (('UMask', '0077'), [])):  # A writable /etc cannot be shown here: bwrap forbids it.
+                _, output = self.start(
+                    sys.executable, '-I', '-S', '-c', wait, *(words if lan else words[:2]), watch=WATCH, lan=lan,
+                    check=False, change=lambda settings, add=setting: [*settings, add])
+                with self.subTest(setting, lan=lan):
+                    self.assertEqual(json.loads(output.split('\n')[1])[0], weak)
         _, output = self.start(sys.executable, '-I', '-S', '-c', wait, *words, watch=WATCH, lan=True, check=False,
                                change=lambda settings: [
                                    ('ProtectHome', 'read-only') if item[0] == 'ProtectHome' else item

@@ -1100,9 +1100,10 @@ class Installer:
         # Tried with systemd 257: the service does not find such a folder. The cause is not known.
         for what, path in (('The music folder', entry['library']), ('The install folder', str(self.root)),
                            ('The folder for the key', recorded_lan(entry)['state'])):
-            if re.search(r'["\'\\]', path):
-                problems.append(f'{what} {shown(path)} has a quote or a backslash in its name. With network control '
-                                'on, systemd cannot show such a folder to the player.')
+            if re.search(r'["\'\\\x00-\x1f\x7f]', path):
+                problems.append(f'{what} {shown(path)} has a quote, a backslash, a line break or another control '
+                                'character in its name. With network control on, systemd cannot show such a folder to '
+                                'the player.')
         return problems
 
     # Preflight: read-only, and collects every problem before refusing.
@@ -2251,8 +2252,9 @@ class Installer:
         for mount in inside:
             place = mount.point
             at_home = below(place, homes)
-            if not at_home and not below(place, hidden) or self.visible(place, inside).number != mount.number:
-                continue  # Elsewhere, or covered by a later one.
+            special = not at_home and below(place, hidden)
+            if self.visible(place, inside).number != mount.number:
+                continue  # Covered by a later one.
             if place in hidden:
                 # A new empty one, not one that the machine has, such as /run in the place of /tmp.
                 expected = mount.kind == b'tmpfs' and mount.device not in devices
@@ -2263,12 +2265,15 @@ class Installer:
                 if drive and place in (library, real(drive)):  # It may be gone, or back as another device.
                     expected = (mount.base == base if self.is_drive(drive) else
                                 place != library or not entry['place'] or as_listed(mount.base) == entry['place'])
-            elif lan or not at_home:  # What is mounted in a shown folder comes with it.
+            elif special or lan and at_home:  # What is mounted in a shown folder comes with it.
                 expected = below(place, shown_folders) and (place, mount.device, mount.base) in there
-            else:  # The home folder is readable, but nothing in it may be written to.
-                expected = b'ro' in mount.options or any(place == point for point, _, _ in there)
+            elif mount.device not in devices:
+                expected = True  # A new empty folder, or a drive that was removed: nothing that the machine has now.
+            else:  # Everywhere else: the same as the machine has there, and read-only unless it was mounted later.
+                expected = ((mount.device, mount.base) == original(place)
+                            and (b'ro' in mount.options or any(place == point for point, _, _ in there)))
             if not expected:
-                missing.add('ProtectHome' if at_home else 'TemporaryFileSystem')
+                missing.add('ProtectHome' if at_home else 'TemporaryFileSystem' if special else 'ProtectSystem')
         return missing
 
     def running_weakness(self, entry=None):
@@ -2301,7 +2306,8 @@ class Installer:
             ('SystemCallFilter', status.get('Seccomp', '').strip() != '2'),
             ('LimitCORE', not re.search(r'^Max core file size +0 +0 ', limits, re.M)),
             ('PrivateUsers', users[2:3] != ['1']), ('PrivateNetwork', network),
-            ('ProtectSystem', 'ro' not in root), ('TemporaryFileSystem', seen or 'TemporaryFileSystem' in more),
+            ('ProtectSystem', 'ro' not in root or 'ProtectSystem' in more),
+            ('TemporaryFileSystem', seen or 'TemporaryFileSystem' in more),
             ('ProtectHome', home or 'ProtectHome' in more)) if missing]
         return weak
 
