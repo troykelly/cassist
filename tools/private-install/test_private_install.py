@@ -1178,6 +1178,54 @@ class PrivateInstallTest(unittest.TestCase):
         self.refuse('not offered yet: it has not been tried with a second device', self.turn_on)
         self.assertIn('Network control: off', '\n'.join(self.healthy_output()))
 
+    def test_the_record_of_a_key_that_is_kept(self):
+        self.install()
+        active = {**self.record()['active'], 'sound': 'direct'}
+        key = {'state': '/home/u/.local/state/cassist-player', 'mode': 'limited'}
+        self.save_world('no key')
+        for change, damaged in (
+                ({'key': key}, False), ({'key': None}, False), ({'key': {**key, 'mode': 'x'}}, True),
+                ({'key': {**key, 'state': 'relative'}}, True), ({'key': {**key, 'state': '/a\0b'}}, True),
+                ({'key': {'state': key['state']}}, True), ({'key': 'x'}, True), ({'key': key, 'lan': self.LAN}, True),
+                ({'key': key, 'sound': 'pulse'}, True),
+                ({'key': {**key, 'mode': 'hidden'}, 'sound': 'pulse'}, False)):
+            self.load_world('no key')
+            self.edit_record(active={**active, **change})
+            with self.subTest(change):
+                if damaged:
+                    self.refuse('is damaged', lambda: self.installer().load())
+                else:
+                    self.assertEqual(self.installer().load()['active']['key'], change['key'])
+        for schema in (5, 4):  # An older record has no key to name.
+            self.load_world('no key')
+            older = {name: value for name, value in active.items() if name != 'key'}
+            self.edit_record(active=older, schema=schema)
+            self.assertIsNone(self.installer().load()['active']['key'])
+        self.edit_record(schema=6)
+        self.refuse('is damaged', lambda: self.installer().load())
+
+    def test_only_the_unit_with_a_kept_key_differs(self):
+        entry = {'commit': 'a' * 40, 'version': '', 'library': '/m', 'mount': '', 'place': '', 'device': 'plughw:0',
+                 'sound': 'direct', 'ffmpeg': '/f', 'aplay': '/a', 'lan': None}
+        engine = Path('/root/x/current/cassist-engine')
+        plain = unit_text(engine, {**entry, 'key': None}).splitlines()
+        self.assertEqual(plain, unit_text(engine, entry).splitlines())
+        kept = unit_text(engine, {**entry, 'key': {'state': '/home/u/a b', 'mode': 'limited'}}).splitlines()
+        self.assertEqual([line for line in kept if line not in plain and not line.startswith('ExecStart=')],
+                         ['SystemCallFilter=seccomp', 'BindPaths="-/home/u/a b"', 'InaccessiblePaths="-/home/u/a b-old"'])
+        hidden = unit_text(engine, {**entry, 'key': {'state': '/home/u/a b', 'mode': 'hidden'}}).splitlines()
+        self.assertEqual([line for line in hidden if line not in plain],
+                         ['InaccessiblePaths="-/home/u/a b"', 'InaccessiblePaths="-/home/u/a b-old"'])
+        self.assertEqual([line for line in plain if line not in hidden], [])  # The same command, too.
+        self.assertEqual([line for line in plain if line not in kept and not line.startswith('ExecStart=')], [])
+        self.assertEqual(kept.index('SystemCallFilter=seccomp'), kept.index('SystemCallFilter=@system-service') + 1)
+        words = command_words('\n'.join(kept))
+        self.assertEqual(words[:-4], command_words('\n'.join(plain)))
+        self.assertEqual(words[-4:], ['--state', '/home/u/a b', '--lan-listener', 'none'])
+        self.assertFalse(private_install.listens(words))
+        self.assertTrue(private_install.listens([*words[:-1], 'systemd']))
+        self.assertNotIn('Wants=', '\n'.join(kept))
+
     def test_the_port_is_kept_if_none_is_given(self):
         self.install()
         self.allow_lan()
@@ -2452,7 +2500,8 @@ os.{0} = broken
                 if word in text:
                     readers.setdefault(word, set()).add(function.name)
         self.assertEqual(readers["['lan']"], {'recorded_lan', 'valid_entry', 'newer'})
-        self.assertEqual(readers[".get('lan')"], {'newer', 'lan_report', 'off_report', 'lan_failure'})  # But for the first: the player's.
+        # But for the first: the player's.
+        self.assertEqual(readers[".get('lan')"], {'newer', 'lan_report', 'off_report', 'lan_failure'})
         self.assertEqual(readers['LAN_OFFERED'], {'lan_verdict', 'lan_on', 'status'})
         self.assertIn('lan, why = self.lan_verdict(entry)', ast.get_source_segment(source, next(
             node for node in ast.walk(ast.parse(source)) if getattr(node, 'name', '') == 'apply')))
@@ -2709,7 +2758,7 @@ os.{0} = broken
             (self.root / 'state.json').write_text(json.dumps({**record, 'schema': schema}))
             self.assertIsNone(self.installer().load()['active']['lan'])
         self.installer().rollback()
-        self.assertEqual((self.record()['schema'], self.record()['active']['lan']), (5, None))
+        self.assertEqual((self.record()['schema'], self.record()['active']['lan']), (6, None))
         (self.root / 'state.json').write_text(json.dumps({**record, 'schema': 4}))
         self.refuse('is damaged', lambda: self.installer().status())  # Schema 4 always has it.
 
@@ -2726,7 +2775,7 @@ os.{0} = broken
         self.upgrade_to('two')
         self.save_world('two versions')
         active = self.record()['active']
-        for change in ({'future': None}, {'schema': 6}, {'active': {**active, 'future': 'x'}},
+        for change in ({'future': None}, {'schema': 7}, {'active': {**active, 'key': {'future': 1}}}, {'active': {**active, 'future': 'x'}},
                        {'pending': {**active, 'future': 'x'}}):
             self.load_world('two versions')
             self.edit_record(**change)
@@ -2914,7 +2963,7 @@ os.{0} = broken
     def test_a_record_of_the_first_schema_is_read_and_renewed(self):
         self.install()
         self.upgrade_to('two')
-        self.assertEqual(self.record()['schema'], 5)  # So that older tools say that it is newer.
+        self.assertEqual(self.record()['schema'], 6)  # So that older tools say that it is newer.
         self.edit_record(schema=1)
         self.save_world('first schema')
         for name, active, previous in (('install', 'two', 'one'), ('rollback', 'one', 'two')):
@@ -2923,7 +2972,7 @@ os.{0} = broken
             self.assertEqual(self.record()['schema'], 1)
             (self.state / 'active').unlink()  # So that install has something to do.
             self.commands()[name]()
-            self.assertEqual(self.record()['schema'], 5)
+            self.assertEqual(self.record()['schema'], 6)
             self.assert_running(active, previous)
         self.load_world('first schema')
         self.installer().uninstall()
@@ -3579,7 +3628,7 @@ os.{0} = broken
             self.load_world(f'schema {schema}')
             self.healthy_output()
             self.installer().rollback()
-            self.assertEqual((self.record()['active']['sound'], self.record()['schema']), ('any', 5))
+            self.assertEqual((self.record()['active']['sound'], self.record()['schema']), ('any', 6))
             self.assertTrue(set(private_install.SOUND['any'][0]) <= set(self.unit.read_text().splitlines()))
             self.assertIn('can reach a sound server', '\n'.join(self.healthy_output()))
             self.sounds('ALSA <-> PulseAudio PCM I/O Plugin')
@@ -4635,7 +4684,7 @@ os.{0} = broken
         self.assertIn(f'/blob/{self.RELEASE}/docs/private-install.md', tool.output[-1])
         self.assertFalse((self.state / 'cargo').exists() or (self.root / 'build').exists())
         active = self.record()['active']
-        self.assertEqual((active['version'], active['commit'], self.record()['schema']), (self.RELEASE, 'c' * 64, 5))
+        self.assertEqual((active['version'], active['commit'], self.record()['schema']), (self.RELEASE, 'c' * 64, 6))
         self.assertEqual(os.readlink(self.root / 'current'), f'versions/{self.RELEASE}-{"c" * 64}')
         said = '\n'.join(self.healthy_output())
         self.assertIn(f'Active version: {self.RELEASE}, commit {"c" * 64}', said)
@@ -4987,7 +5036,7 @@ os.{0} = broken
         (self.root / 'state.json').write_text(json.dumps({**record, 'schema': 4}))
         self.healthy_output()
         self.installer().rollback()
-        self.assertEqual((self.record()['schema'], self.record()['active']['version']), (5, ''))
+        self.assertEqual((self.record()['schema'], self.record()['active']['version']), (6, ''))
         (self.root / 'state.json').write_text(json.dumps({**record, 'schema': 5}))
         self.refuse('is damaged', lambda: self.installer().status())  # Schema 5 always has it.
 
@@ -5730,8 +5779,9 @@ class RealProtectionTest(unittest.TestCase):
         for name, value in settings:
             if name in same:
                 lines.append(f'{same[name]}={value}')
-            elif name in ('ReadOnlyPaths', 'ReadWritePaths'):
-                kind = 'read-only-paths' if name == 'ReadOnlyPaths' else 'read-write-paths'
+            elif name in ('ReadOnlyPaths', 'ReadWritePaths', 'InaccessiblePaths'):
+                kind = {'ReadOnlyPaths': 'read-only-paths', 'ReadWritePaths': 'read-write-paths'}.get(
+                    name, 'inaccessible-paths')
                 lines += [f'{kind}={word}' for word in shlex.split(value.replace('%%', '%'))]
             elif name in ('TemporaryFileSystem', 'BindPaths', 'BindReadOnlyPaths'):
                 value = value.replace('%t', f'/run/user/{os.getuid()}')
@@ -5750,7 +5800,7 @@ class RealProtectionTest(unittest.TestCase):
         return [*lines, 'syscall-allow-list=yes', *(f'syscall-filter={number} -1' for number in sorted(numbers))]
 
     def start(self, *words, change=lambda settings: settings, network=True, times=1, sound='any', watch='', check=True,
-              lan=False, port=False, name='', drive='', music='', mount='', place='', home='/home/player',
+              lan=False, key=False, port=False, name='', drive='', music='', mount='', place='', home='/home/player',
               disk=False):
         """Run the unit's own command with other words in place of the player. Returns the last exit code and output.
 
@@ -5764,6 +5814,7 @@ class RealProtectionTest(unittest.TestCase):
                  'sound': sound, 'ffmpeg': '/bin/true', 'aplay': '/bin/true'}
         entry['lan'] = {'address': '192.168.1.20', 'port': 8443, 'state': f'{home}/.local/state/cassist-player'
                         } if lan else None
+        entry['key'] = {'state': f'{home}/.local/state/cassist-player', 'mode': 'limited'} if key else None
         if port:
             entry['ffmpeg'] = entry['aplay'] = f'{home}/shows-open-files'
         engine = root / 'current/cassist-engine'
@@ -6111,6 +6162,37 @@ class RealProtectionTest(unittest.TestCase):
                                   'ls -l /proc/$$/fd | grep -c " 3 -> socket:"', port=True)
         self.assertEqual((code, output.split()),
                          (0, ['seen--version', '0', 'seen---version', '0', 'player', '1']))
+
+    def test_a_player_that_only_guards_the_key(self):
+        """It may change its folder, to keep it closed, and nothing else in the home. The check before it passes."""
+        folder = '/home/player/.local/state/cassist-player'
+        script = (
+            'import json, os\n'
+            'def attempt(call, *words):\n'
+            '    try: call(*words)\n'
+            '    except OSError as error: return error.strerror\n'
+            '    return "ok"\n'
+            f'folder = {folder!r}\n'
+            'print(json.dumps([attempt(os.chmod, folder, 0o400), attempt(os.chmod, folder, 0o700),\n'
+            '    attempt(os.mkdir, folder + "/identity"), attempt(os.mkdir, folder + "/../x"),\n'
+            '    attempt(os.mkdir, "/home/player/x"), attempt(os.chmod, "/home/player/.ssh", 0o700),\n'
+            '    os.path.exists("/home/player/.ssh"), attempt(os.rename, folder, folder + "-x")]))\n')
+        code, output = self.start(sys.executable, '-I', '-S', '-c', script, key=True, sound='direct')
+        self.assertEqual(code, 0, self.said)
+        closed = 'Read-only file system'
+        self.assertEqual(json.loads(output)[:7], ['ok', 'ok', 'ok', closed, closed, closed, True])
+        self.assertNotEqual(json.loads(output)[7], 'ok')
+
+    def test_a_player_that_only_guards_the_key_is_no_weakness(self):
+        wait = 'import time; print("up", flush=True); time.sleep(60)'
+        folder = '/home/player/.local/state/cassist-player'
+        words = ('--library', '/home/player/Music', '--state', folder, '--lan-listener', 'none')
+        for more, weak in (((), []), ((('ReadWritePaths', '/home/player/.ssh'),), ['ProtectHome']),
+                           ((('BindPaths', '/home/player/.local/share'),), ['ProtectHome'])):
+            _, output = self.start(sys.executable, '-I', '-S', '-c', wait, *words, watch=WATCH, key=True,
+                                   sound='direct', check=False, change=lambda settings: [*settings, *more])
+            with self.subTest(more):
+                self.assertEqual(json.loads(output.split('\n')[1])[0], weak)
 
     def test_without_the_state_folder_the_player_still_starts(self):
         code, output = self.start('/bin/sh', '-c', '[ -e "$HOME/.local/state" ] || echo gone', lan='missing')

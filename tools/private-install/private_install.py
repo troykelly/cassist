@@ -43,8 +43,10 @@ TARGETS = {'aarch64': 'aarch64-unknown-linux-gnu', 'arm64': 'aarch64-unknown-lin
            'x86_64': 'x86_64-unknown-linux-gnu'}
 PIN_FILE = '.github/workflows/scaffold.yml'
 SETTINGS = ('library', 'device', 'ffmpeg', 'aplay')
-ENTRY_KEYS = {'commit', 'version', 'mount', 'place', 'sound', 'lan', *SETTINGS}
+ENTRY_KEYS = {'commit', 'version', 'mount', 'place', 'sound', 'lan', 'key', *SETTINGS}
 LAN_KEYS = {'address', 'port', 'state'}
+KEY_KEYS = {'state', 'mode'}
+OLD_KEYS = '-old'  # Added to the name of the state folder: where keys lie that are not used any more.
 LAN_PORT = 8443  # Unless the owner gives another one.
 # Off until it was tried with a real second device. The commit that changes this also changes the guides.
 LAN_OFFERED = False
@@ -70,9 +72,14 @@ KEEP = 3  # Active, rollback and one more.
 # the port that was open last, and whether it was proven closed; until then, network
 # control must be off, whatever an entry says. 'delete_pairings' is part of an uninstall
 # that has started. 'place' is where the music is on its drive: see music_place(). Older
-# ones are still read, and become 5 when written. Schema 5 added 'version' in version
-# entries: that of the release, or '' for one that was built from a checkout.
-EMPTY = {'schema': 5, 'unit': None, 'unit_digest': None, 'command': None, 'active': None, 'previous': None,
+# ones are still read, and become 6 when written. Schema 5 added 'version' in version
+# entries: that of the release, or '' for one that was built from a checkout. Schema 6
+# added 'key': None, or, if network control is off but its key is still there, the state
+# folder and how the service is kept from the key. 'limited': the player knows the folder,
+# opens no port, keeps the folder closed and limits ffmpeg and aplay. 'hidden': the player
+# does not know the folder, and the service does not see it. With network control on, 'key'
+# is None, because 'lan' names the folder.
+EMPTY = {'schema': 6, 'unit': None, 'unit_digest': None, 'command': None, 'active': None, 'previous': None,
          'pending': None, 'lan_off': None, 'delete_pairings': False}
 UNINSTALL = 'uninstall'
 # In place of the unit's digest until a player started from that unit was healthy.
@@ -454,15 +461,23 @@ def start_command(entry):
 
 def sandbox_lines(root, entry, specifiers=True):
     """The protection for this entry, except the read-only line for the music."""
-    lan = recorded_lan(entry)
+    lan, key = recorded_lan(entry), recorded_key(entry)
     lines = [*SANDBOX]
+    if key and key['mode'] == 'limited':
+        # The player closes the folder, so it must be able to change it. The home folders stay read-only.
+        lines.insert(lines.index('SystemCallFilter=@system-service') + 1, LAN_SANDBOX[1])
+        lines += [f'BindPaths={quote("-" + key["state"], specifiers)}']
     if lan:
         lines[lines.index('ProtectHome=read-only')] = LAN_SANDBOX[0]
         lines.insert(lines.index('SystemCallFilter=@system-service') + 1, LAN_SANDBOX[1])
         lines += LAN_HOMES
         lines += [f'BindReadOnlyPaths={quote("-" + path, specifiers)}' for path in (str(root), entry['library'])]
         lines += [f'BindPaths={quote("-" + lan["state"], specifiers)}']
-    return [*lines, *SOUND[entry['sound']][0], *drive_lines(entry, specifiers)]
+    lines += [*SOUND[entry['sound']][0], *drive_lines(entry, specifiers)]
+    if key:
+        hidden = [key['state']] if key['mode'] == 'hidden' else []
+        lines += [f'InaccessiblePaths={quote("-" + path, specifiers)}' for path in (*hidden, key['state'] + OLD_KEYS)]
+    return lines
 
 
 def drive_lines(entry, specifiers=True):
@@ -500,6 +515,8 @@ def unit_text(binary, entry):
     lan = recorded_lan(entry)
     if lan:
         words += ['--state', lan['state'], '--lan-listener', 'systemd']
+    elif recorded_key(entry) and recorded_key(entry)['mode'] == 'limited':
+        words += ['--state', recorded_key(entry)['state'], '--lan-listener', 'none']
     # The library is listed too, in case neither ProtectSystem nor ProtectHome covers it;
     # '-' lets the check report a missing one. None covers a filesystem that is mounted
     # after the start. A sound server's socket must be there first to be seen.
@@ -630,6 +647,31 @@ def recorded_lan(entry):
     return entry['lan'] if entry else None
 
 
+def recorded_key(entry):
+    """The key that is kept while network control is off: see EMPTY."""
+    return entry.get('key') if entry else None
+
+
+def listens(words):
+    """Whether these words start a player with network control, not one that only guards the key."""
+    return '--lan-listener' in words and words[words.index('--lan-listener') + 1:][:1] != ['none']
+
+
+def valid_key(entry):
+    key = entry['key']
+    if key is None:
+        return True
+    if (not isinstance(key, dict) or set(key) != KEY_KEYS or key['mode'] not in ('limited', 'hidden')
+            or not valid_path(key['state']) or recorded_lan(entry)
+            or key['mode'] == 'limited' and entry['sound'] != 'direct'):
+        return False
+    try:
+        quote(key['state'])
+    except ValueError:
+        return False
+    return True
+
+
 def valid_lan_off(port):
     return port is None or (isinstance(port, dict) and set(port) == {'address', 'port', 'proven'}
                             and type(port['proven']) is bool and isinstance(port['address'], str)
@@ -643,7 +685,7 @@ def lan_fits(entry):
 
 def but_for_lan(first, second):
     """Whether two entries differ at most in network control, which is a choice of its own."""
-    same = {'lan': None, 'place': ''}  # The place follows from the music folder.
+    same = {'lan': None, 'key': None, 'place': ''}  # The place follows from the music folder.
     return bool(first and second) and {**first, **same} == {**second, **same}
 
 
@@ -663,7 +705,7 @@ def valid_lan(lan):
 def valid_entry(entry):
     if not isinstance(entry, dict) or set(entry) != ENTRY_KEYS or not valid_lan(entry['lan']):
         return False
-    texts = [value for name, value in entry.items() if name != 'lan']
+    texts = [value for name, value in entry.items() if name not in ('lan', 'key')]
     if not all(isinstance(value, str) for value in texts):
         return False
     try:
@@ -672,7 +714,7 @@ def valid_entry(entry):
     except ValueError:
         return False
     return (bool(COMMIT.match(entry['commit'])) and (entry['version'] == '' or valid_version(entry['version']))
-            and entry['sound'] in SOUND and lan_fits(entry))
+            and entry['sound'] in SOUND and lan_fits(entry) and valid_key(entry))
 
 
 def valid_version(text):
@@ -701,7 +743,9 @@ def newer(state):
     entries = [state.get(key) for key in ('active', 'previous', 'pending')]
     return (type(state.get('schema')) is int and state['schema'] > EMPTY['schema'] or bool(set(state) - set(EMPTY))
             or any(isinstance(entry, dict) and (set(entry) - ENTRY_KEYS or isinstance(entry.get('lan'), dict)
-                                                and set(entry['lan']) - LAN_KEYS) for entry in entries))
+                                                and set(entry['lan']) - LAN_KEYS
+                                                or isinstance(entry.get('key'), dict)
+                                                and set(entry['key']) - KEY_KEYS) for entry in entries))
 
 
 def real(path):
@@ -1030,7 +1074,9 @@ class Installer:
                     entry.setdefault('place', '')
                 if isinstance(entry, dict) and state.get('schema') in (1, 2, 3, 4):
                     entry.setdefault('version', '')
-        if (not isinstance(state, dict) or set(state) != set(EMPTY) or state['schema'] not in (1, 2, 3, 4, 5)
+                if isinstance(entry, dict) and state.get('schema') in (1, 2, 3, 4, 5):
+                    entry.setdefault('key', None)
+        if (not isinstance(state, dict) or set(state) != set(EMPTY) or state['schema'] not in (1, 2, 3, 4, 5, 6)
                 or not (state['unit_digest'] is None or isinstance(state['unit_digest'], str))
                 or not all(state[key] is None or valid_path(state[key]) for key in ('unit', 'command'))
                 or not all(state[key] is None or valid_entry(state[key]) for key in ('active', 'previous'))
@@ -2526,7 +2572,7 @@ class Installer:
                                      for table in (inside, outside))
         there = set(mounts_there)
         devices = {mount.device for mount in outside}
-        run, lan = real(self.run_folder), '--lan-listener' in words
+        run, lan = real(self.run_folder), listens(words)
         homes = {real(path) for path in self.home_folders}
         # Each as given and without links: systemd mounts at the one or the other.
         hidden = {path for name in (*HIDDEN, self.run_folder) for path in (Path(name), real(name))}
@@ -2603,7 +2649,7 @@ class Installer:
                 # systemd itself leaves the kernel's own folders and unused automounts writable.
                 kernel = below(place, (Path('/proc'), Path('/sys'))) or mount.kind == b'autofs'
                 expected = (mount.device, mount.base) == original(place) and (
-                    b'ro' in mount.options or later or kernel)
+                    b'ro' in mount.options or later or kernel or place in state)
             if not expected and library and real(place) == library:
                 missing.add(MUSIC)
             elif not expected:
@@ -2631,7 +2677,7 @@ class Installer:
             os.stat(process / 'root')
             seen = [path for path in {real(path) for path in (*HIDDEN, self.run_folder)} if self.sees(process, path)]
             words = [os.fsdecode(word) for word in (process / 'cmdline').read_bytes().split(b'\0')]
-            home = '--lan-listener' in words and self.sees(process, real(self.home))
+            home = listens(words) and self.sees(process, real(self.home))
             more = self.unexpected_mounts(process, words, entry or self.load(any_unit=True)['active'])
         except (OSError, ValueError, IndexError, Refused):
             return None
@@ -2708,7 +2754,8 @@ class Installer:
             return True if os.path.lexists(process / 'root') else None
         except OSError:
             return None
-        known = [self.run_folder + '/' + RUNTIME, *([recorded_lan(entry)['state']] if recorded_lan(entry) else [])]
+        known = [self.run_folder + '/' + RUNTIME,
+                 *(kept['state'] for kept in (recorded_lan(entry), recorded_key(entry)) if kept)]
         try:
             known = [os.stat(path) for path in known if os.path.exists(path)]
             folders = [found for found in (os.stat(process / 'fd' / name) for name in os.listdir(process / 'fd'))
@@ -2791,7 +2838,14 @@ class Installer:
     def for_lan(self):
         """Whether the installed service file starts the player with network control."""
         try:
-            return '"--lan-listener"' in self.unit.read_text()
+            return '"--lan-listener" "systemd"' in self.unit.read_text()
+        except (OSError, ValueError):
+            return False
+
+    def guards_key(self):
+        """Whether the installed service file starts a player that only keeps the key closed."""
+        try:
+            return '"--lan-listener" "none"' in self.unit.read_text()
         except (OSError, ValueError):
             return False
 
@@ -2812,6 +2866,8 @@ class Installer:
         if self.for_lan():
             wanted[wanted.index('ProtectHome=read-only')] = LAN_SANDBOX[0]
             wanted += [LAN_SANDBOX[1], *LAN_HOMES]
+        elif self.guards_key():
+            wanted += [LAN_SANDBOX[1]]
         missing = [line for line in wanted if line not in lines]
         if lines and not any(line.startswith('ExecStart=') and f'"{CHECK_NAME}"' in line for line in lines):
             missing.append('the check and the player as one command, without which the player gets no separate network')
@@ -3278,6 +3334,7 @@ class Installer:
             self.refuse_silent_music({'library': library})
         self.deploy({'library': library, 'device': device, 'mount': self.drive(library) if library else '',
                      'sound': active['sound'] if active.get('device') == device else '', 'lan': recorded_lan(active),
+                     'key': recorded_key(active),
                      'ffmpeg': tool('ffmpeg', ffmpeg), 'aplay': tool('aplay', aplay)})
 
     def installed(self):
@@ -3293,7 +3350,7 @@ class Installer:
         if self.load()['pending'] != UNINSTALL:
             self.settle()
         state = self.installed()
-        self.deploy({name: state['active'][name] for name in (*SETTINGS, 'mount', 'sound', 'lan')}, state)
+        self.deploy({name: state['active'][name] for name in (*SETTINGS, 'mount', 'sound', 'lan', 'key')}, state)
 
     def rollback(self):
         """Needs no network or git: both versions are already installed."""
@@ -3394,7 +3451,7 @@ class Installer:
         current = recorded_lan(active)
         folder = current['state'] if current else next(iter(self.lan_folders()), None)
         self.refuse_silent_music(active)
-        entry = {**active, 'place': self.music_place(active), 'lan': {'address': normal, 'port': port,
+        entry = {**active, 'key': None, 'place': self.music_place(active), 'lan': {'address': normal, 'port': port,
                                    'state': folder or str(self.base('XDG_STATE_HOME', '.local/state')
                                                           / 'cassist-player')}}
         problems = self.address_problems(recorded_lan(entry), current) + self.folder_problems(entry)
@@ -4057,7 +4114,8 @@ class Installer:
         except NoRecord:
             state = EMPTY
         entries = [state[key] for key in ('active', 'previous', 'pending') if isinstance(state[key], dict)]
-        folders = dict.fromkeys(recorded_lan(entry)['state'] for entry in entries if recorded_lan(entry))
+        folders = dict.fromkeys(kept['state'] for entry in entries for kept in (
+            recorded_lan(entry), recorded_key(entry)) if kept)
         try:  # Also after network control was turned off and forgotten.
             if usual.is_dir() and not usual.is_symlink() and set(os.listdir(usual)) <= LAN_FOLDERS:
                 folders[str(usual)] = None
