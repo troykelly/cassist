@@ -1468,6 +1468,19 @@ class PauseAfterPlayTest(RuntimeCase):
         self.assertEqual(await pause, Reply("error", "cancelled"))
         self.assertEqual(self.sent(), ["play", "stop"])
 
+    async def test_a_refused_stop_does_not_take_the_pause_away(self):
+        player, play, pause = await self.held()
+        send = player._link.command
+
+        async def refuse(command):
+            return Reply("error", "rate_limited") if command.kind == "stop" else await send(command)
+
+        with patch.object(player._link, "command", refuse):
+            self.assertEqual(await player.command(STOP, person=True), Reply("error", "rate_limited"))
+            await self.engine.release()
+            self.assertEqual(await asyncio.gather(play, pause), [Reply("accepted")] * 2)
+        self.assertEqual(self.sent(), ["play", "pause"])
+
     async def test_it_does_not_outlive_an_unknown_outcome(self):
         _, play, pause = await self.held()
         self.expire()

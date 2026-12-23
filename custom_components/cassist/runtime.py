@@ -191,6 +191,7 @@ class PlayerRuntime:
         self._volume_run: _VolumeRun | None = None
         self._volume_task: asyncio.Task[Reply] | None = None  # sent, without a reply
         self._play_task: asyncio.Task[Reply] | None = None  # the same
+        self._last_stop: asyncio.Task[Reply] | None = None
         self._volume_sent: int | None = None  # the last value that was accepted
         self._volume_over = float("-inf")  # when the last reply came
         self._volume_aim: int | None = None
@@ -240,6 +241,8 @@ class PlayerRuntime:
             if self._commands and not stop:
                 return Reply("error", "rate_limited")  # as the engine would say
             task = self._launch(link, command)
+        if stop:
+            self._last_stop = task
         # A cancelled script must not lose the outcome.
         return await asyncio.shield(task)
 
@@ -253,10 +256,13 @@ class PlayerRuntime:
         epoch, stops = self._guard.epoch, self._stops
         while (before := self._volume_task or (self._play_task if kind == "pause" else None)) is not None:
             await asyncio.wait([before])
+            if stops != self._stops:
+                # Only a Stop that worked makes this needless.
+                stops = self._stops
+                if await asyncio.shield(self._last_stop) == Reply("accepted"):
+                    return Reply("error", "cancelled")  # as the engine does with a play
             if self._gone(link):
                 return Reply("not_sent")
-            if stops != self._stops:
-                return Reply("error", "cancelled")  # as the engine does with a play
             if epoch != self._guard.epoch:
                 raise self._undecided(person)
         return None
